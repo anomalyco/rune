@@ -4,7 +4,11 @@ use rune_highlights::SessionConfig;
 impl<K: Eq> SyntaxSessionPool<K> {
     /// Default maximum number of active sessions kept simultaneously.
     pub const DEFAULT_MAX_SESSIONS: usize = 8;
-    /// Default total heap ceiling across pooled sessions (16 MiB).
+    /// Default total heap ceiling across pooled sessions (16 MiB native, 3 MiB browser `wasm32`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub const DEFAULT_MAX_BYTES: usize = 3 << 20;
+    /// Default total heap ceiling across pooled sessions (16 MiB native, 3 MiB browser `wasm32`).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub const DEFAULT_MAX_BYTES: usize = 16 << 20;
 
     /// Creates a pool bounded to at least 1 session (`max_sessions.max(1)`) and `max_bytes`.
@@ -100,6 +104,12 @@ impl<K: Eq> SyntaxSessionPool<K> {
             session.set_config(config);
             session.reset_with_lang(lang, src);
         } else {
+            // On browser `wasm32`, freeze settled older sessions before opening a new one so their
+            // live `WebAssembly.Instance` recycles immediately into `IDLE_INSTANCE` for reuse.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            for (_, existing) in &mut self.entries {
+                let _ = existing.freeze_if_ready();
+            }
             let session = SyntaxSession::with_config(lang, src, config);
             self.evict_lru_with(Some(session.memory_bytes()), false, |_, _| {});
             self.entries.push((key, session));
@@ -240,10 +250,13 @@ impl<K: Eq> SyntaxSessionPool<K> {
         if self.entries.is_empty() { None } else { Some(self.entries.remove(0)) }
     }
 
-    /// Drops every pooled session and shrinks the backing vector.
+    /// Drops every pooled session and shrinks the backing vector (also releasing any idle
+    /// recycled browser `WebAssembly.Instance` on `wasm32` so resting apps hold zero instances).
     pub fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to_fit();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        rune_highlights::release_web_idle_instance();
     }
 
     /// Moves every pooled `(key, session)` pair in LRU-to-MRU order into `evicted`, shrinks the
@@ -269,10 +282,18 @@ impl<K: Eq> SyntaxSessionPool<K> {
                     session.compact_if_bloated();
                 }
             } else {
-                session.shrink_scratch();
-                session.compact_if_bloated();
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                let froze = session.freeze_if_ready();
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                let froze = false;
+                if !froze {
+                    session.shrink_scratch();
+                    session.compact_if_bloated();
+                }
             }
         }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        rune_highlights::release_web_idle_instance();
         self.compact_capacity();
     }
 

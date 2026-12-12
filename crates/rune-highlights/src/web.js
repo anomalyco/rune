@@ -1,0 +1,544 @@
+// Off-thread browser Web Worker host for vendored `highlights.wasm` using the `RW01` transferable
+// `ArrayBuffer` framing protocol (matching `crates/rune-spell/src/web.js` and
+// `crates/rune/src/platform/web/wasm_worker.js`).
+//
+// Zero changes to `vendor/highlights.wasm`: supplies `env.is_id_start` and `env.is_id_continue`
+// inside the Worker's JS import shim via `TextDecoder('utf-8', { fatal: true })`, Unicode regexes
+// `/^\p{ID_Start}/u` and `/^[\u200C\u200D\p{ID_Continue}]/u`, and the exact 23 / 19 supplemental
+// codepoints from `crates/rune-highlights/src/env.rs`.
+
+export const WIRE_MAGIC_0 = 0x52; // 'R'
+export const WIRE_MAGIC_1 = 0x57; // 'W'
+export const WIRE_MAGIC_2 = 0x30; // '0'
+export const WIRE_MAGIC_3 = 0x31; // '1'
+export const WIRE_VERSION = 1;
+export const WIRE_HEADER_BYTES = 16;
+export const WIRE_KIND_REQUEST = 1;
+export const WIRE_KIND_REPLY_OK = 2;
+export const WIRE_KIND_REPLY_ERR = 3;
+
+export const OP_HIGHLIGHT = 1;
+export const OP_HIGHLIGHT_LINES = 2;
+
+export const ERR_REJECTED = 1;
+export const ERR_TRAPPED = 2;
+export const ERR_OVER_MEMORY = 3;
+
+export const WORKER_RECYCLE_MEMORY_BYTES = 2 * 1024 * 1024;
+export const WORKER_MAX_MEMORY_BYTES = 8 * 1024 * 1024;
+export const MAX_WORKER_REPLY_BYTES = 4 * 1024 * 1024;
+
+// Exact 23 `ID_Start` supplemental codepoints from `crates/rune-highlights/src/env.rs`.
+export const ID_START_ONLY = Object.freeze([
+    0x037a, 0x0e33, 0x0eb3, 0x309b, 0x309c,
+    0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+    0xfdfa, 0xfdfb,
+    0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+    0xff9e, 0xff9f,
+]);
+
+// Exact 19 `ID_Continue` supplemental codepoints from `crates/rune-highlights/src/env.rs`.
+export const ID_CONTINUE_ONLY = Object.freeze([
+    0x037a, 0x309b, 0x309c,
+    0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+    0xfdfa, 0xfdfb,
+    0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+]);
+
+const ID_START_ONLY_SET = new Set(ID_START_ONLY);
+const ID_CONTINUE_ONLY_SET = new Set(ID_CONTINUE_ONLY);
+const RE_ID_START = /^\p{ID_Start}/u;
+const RE_ID_CONTINUE = /^[\u200C\u200D\p{ID_Continue}]/u;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function decodeGuestChar(bytes, ptr, len) {
+    const uptr = ptr >>> 0;
+    const ulen = len >>> 0;
+    if (ulen === 0 || uptr + ulen > bytes.byteLength) return '';
+    try {
+        return UTF8_FATAL_DECODER.decode(bytes.subarray(uptr, uptr + ulen));
+    } catch {
+        return '';
+    }
+}
+
+export function isIdStartBytes(bytes, ptr, len) {
+    const s = decodeGuestChar(bytes, ptr, len);
+    if (!s) return 0;
+    const cp = s.codePointAt(0);
+    return (RE_ID_START.test(s) || ID_START_ONLY_SET.has(cp)) ? 1 : 0;
+}
+
+export function isIdContinueBytes(bytes, ptr, len) {
+    const s = decodeGuestChar(bytes, ptr, len);
+    if (!s) return 0;
+    const cp = s.codePointAt(0);
+    return (RE_ID_CONTINUE.test(s) || ID_CONTINUE_ONLY_SET.has(cp)) ? 1 : 0;
+}
+
+let pageHideCallback = null;
+let pageShowCallback = null;
+let pageLifecycleInstalled = false;
+
+// Registers synchronous browser `pagehide` and BFCache `pageshow` callbacks so Rust's
+// `HighlightsWorkerMachine` owns deterministic teardown, Blob URL revocation, and lazy respawn.
+export function registerHighlightsPageLifecycle(onPageHide, onPageShow) {
+    pageHideCallback = typeof onPageHide === 'function' ? onPageHide : null;
+    pageShowCallback = typeof onPageShow === 'function' ? onPageShow : null;
+    if (pageLifecycleInstalled || typeof globalThis.addEventListener !== 'function') return;
+    pageLifecycleInstalled = true;
+    globalThis.addEventListener('pagehide', () => {
+        if (typeof pageHideCallback === 'function') {
+            try { pageHideCallback(); } catch {}
+        }
+    });
+    globalThis.addEventListener('pageshow', (ev) => {
+        if (typeof pageShowCallback === 'function') {
+            try { pageShowCallback(Boolean(ev && ev.persisted)); } catch {}
+        }
+    });
+}
+
+export function supportsHighlightsWorker() {
+    return (
+        typeof globalThis.Worker === 'function' &&
+        typeof globalThis.Blob === 'function' &&
+        typeof globalThis.URL?.createObjectURL === 'function'
+    );
+}
+
+export function buildHighlightsWorkerScript() {
+    const startList = ID_START_ONLY.map((cp) => '0x' + cp.toString(16)).join(',');
+    const contList = ID_CONTINUE_ONLY.map((cp) => '0x' + cp.toString(16)).join(',');
+    return `
+const PAGE = 65536;
+const INPUT = PAGE;
+const SLACK = 96;
+const RECORDS = 3;
+const FLAG_WIDE32 = 4;
+const STAT_PENDING = 9;
+const OP_HIGHLIGHT = ${OP_HIGHLIGHT};
+const OP_HIGHLIGHT_LINES = ${OP_HIGHLIGHT_LINES};
+const ERR_REJECTED = ${ERR_REJECTED};
+const ERR_TRAPPED = ${ERR_TRAPPED};
+const ERR_OVER_MEMORY = ${ERR_OVER_MEMORY};
+const RECYCLE_MEMORY_BYTES = ${WORKER_RECYCLE_MEMORY_BYTES};
+const MAX_MEMORY_BYTES = ${WORKER_MAX_MEMORY_BYTES};
+const MAX_REPLY_BYTES = ${MAX_WORKER_REPLY_BYTES};
+const ID_START_ONLY = new Set([${startList}]);
+const ID_CONTINUE_ONLY = new Set([${contList}]);
+const RE_ID_START = /^\\p{ID_Start}/u;
+const RE_ID_CONTINUE = /^[\\u200C\\u200D\\p{ID_Continue}]/u;
+const DEC = new TextDecoder('utf-8', { fatal: true });
+
+let compiledModule = null;
+let ex = null;
+let memRef = null;
+let poisoned = false;
+
+function decodeChar(ptr, len) {
+  if (!memRef) return '';
+  const uptr = ptr >>> 0;
+  const ulen = len >>> 0;
+  const buf = memRef.buffer;
+  if (ulen === 0 || uptr + ulen > buf.byteLength) return '';
+  try {
+    return DEC.decode(new Uint8Array(buf, uptr, ulen));
+  } catch (_) {
+    return '';
+  }
+}
+
+function makeImports() {
+  return {
+    env: {
+      is_id_start(ptr, len) {
+        const s = decodeChar(ptr, len);
+        if (!s) return 0;
+        const cp = s.codePointAt(0);
+        return (RE_ID_START.test(s) || ID_START_ONLY.has(cp)) ? 1 : 0;
+      },
+      is_id_continue(ptr, len) {
+        const s = decodeChar(ptr, len);
+        if (!s) return 0;
+        const cp = s.codePointAt(0);
+        return (RE_ID_CONTINUE.test(s) || ID_CONTINUE_ONLY.has(cp)) ? 1 : 0;
+      },
+    },
+  };
+}
+
+function validateExports(e) {
+  return Boolean(
+    e &&
+    e.memory instanceof WebAssembly.Memory &&
+    typeof e.liveStage === 'function' &&
+    typeof e.liveInitDoc === 'function' &&
+    typeof e.liveApplyEdits === 'function' &&
+    typeof e.liveRun === 'function' &&
+    typeof e.liveLineCount === 'function' &&
+    typeof e.liveLineLen === 'function' &&
+    typeof e.liveLineByteLen === 'function' &&
+    typeof e.liveLineTextPtr === 'function' &&
+    typeof e.liveLineFlags === 'function' &&
+    typeof e.liveLineTokPtr === 'function' &&
+    typeof e.liveLineTokCount === 'function' &&
+    typeof e.liveChangesPtr === 'function' &&
+    typeof e.liveStats === 'function' &&
+    typeof e.highlight === 'function' &&
+    typeof e.highlightStream === 'function'
+  );
+}
+
+async function instantiateFresh() {
+  if (!compiledModule) return false;
+  const imports = makeImports();
+  const instantiated = await WebAssembly.instantiate(compiledModule, imports);
+  const instance = instantiated && instantiated.exports ? instantiated : instantiated.instance;
+  const e = instance && instance.exports;
+  if (!validateExports(e)) return false;
+  ex = e;
+  memRef = e.memory;
+  poisoned = false;
+  return true;
+}
+
+async function maybeRecycleAfterJob(force) {
+  if (!compiledModule) return;
+  if (force || !ex || ex.memory.buffer.byteLength > RECYCLE_MEMORY_BYTES) {
+    ex = null;
+    memRef = null;
+    try {
+      await instantiateFresh();
+    } catch (_) {
+      ex = null;
+      memRef = null;
+      poisoned = true;
+    }
+  }
+}
+
+function makeReply(kind, id, payload) {
+  const len = payload ? payload.byteLength : 0;
+  const out = new Uint8Array(16 + len);
+  const dv = new DataView(out.buffer);
+  out[0] = 0x52; out[1] = 0x57; out[2] = 0x30; out[3] = 0x31;
+  out[4] = 1; out[5] = kind;
+  dv.setUint16(6, 0, true);
+  dv.setUint32(8, id >>> 0, true);
+  dv.setUint32(12, len >>> 0, true);
+  if (len > 0) out.set(payload, 16);
+  return out;
+}
+
+function sendOk(id, payload) {
+  const frame = makeReply(2, id, payload);
+  self.postMessage({ kind: 'res', frame: frame.buffer, fatal: false }, [frame.buffer]);
+}
+
+function sendErr(id, code, fatal) {
+  const frame = makeReply(3, id, new Uint8Array([code]));
+  self.postMessage({ kind: 'res', frame: frame.buffer, fatal: Boolean(fatal) }, [frame.buffer]);
+}
+
+function ensureCapacityCapped(need) {
+  if (need > MAX_MEMORY_BYTES) return false;
+  const cur = ex.memory.buffer.byteLength;
+  if (cur >= need) return true;
+  const delta = Math.ceil((need - cur) / PAGE);
+  let prev = -1;
+  try {
+    prev = ex.memory.grow(delta);
+  } catch (_) {
+    prev = -1;
+  }
+  return prev >= 0 && ex.memory.buffer.byteLength <= MAX_MEMORY_BYTES;
+}
+
+async function handleHighlight(id, body) {
+  if (body.byteLength < 8) return sendErr(id, ERR_REJECTED, false);
+  const langId = body[1];
+  const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  if (langId === 0 || langId === 255 || dv.getUint16(2, true) !== 0) {
+    return sendErr(id, ERR_REJECTED, false);
+  }
+  const srcLen = dv.getUint32(4, true);
+  if (body.byteLength - 8 !== srcLen) return sendErr(id, ERR_REJECTED, false);
+  if (srcLen === 0) return sendOk(id, null);
+
+  const need = (1 + Math.ceil((srcLen + SLACK) / PAGE)) * PAGE;
+  if (!ensureCapacityCapped(need)) {
+    await maybeRecycleAfterJob(true);
+    return sendErr(id, ERR_OVER_MEMORY, false);
+  }
+  const u8 = new Uint8Array(ex.memory.buffer);
+  u8.set(body.subarray(8, 8 + srcLen), INPUT);
+  u8[INPUT + srcLen] = 0;
+  u8[0] = langId;
+  u8[1] = RECORDS;
+  new DataView(ex.memory.buffer).setUint32(2, srcLen >>> 0, true);
+
+  ex.highlight();
+
+  const memBytes = ex.memory.buffer.byteLength;
+  if (memBytes > MAX_MEMORY_BYTES) {
+    await maybeRecycleAfterJob(true);
+    return sendErr(id, ERR_OVER_MEMORY, false);
+  }
+  const outDv = new DataView(ex.memory.buffer);
+  const outPtr = outDv.getUint32(6, true);
+  const outLen = outDv.getUint32(10, true);
+  if (outLen > MAX_REPLY_BYTES || (outLen & 7) !== 0 || outPtr + outLen > memBytes) {
+    await maybeRecycleAfterJob(true);
+    return sendErr(id, ERR_REJECTED, false);
+  }
+  const payload = outLen > 0
+    ? new Uint8Array(ex.memory.buffer, outPtr, outLen)
+    : null;
+  sendOk(id, payload);
+  await maybeRecycleAfterJob(false);
+}
+
+async function handleHighlightLines(id, body) {
+  if (body.byteLength < 8) return sendErr(id, ERR_REJECTED, false);
+  const langId = body[1];
+  const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  if (langId === 0 || langId === 255 || dv.getUint16(2, true) !== 0) {
+    return sendErr(id, ERR_REJECTED, false);
+  }
+  const srcLen = dv.getUint32(4, true);
+  if (body.byteLength - 8 !== srcLen || srcLen > MAX_MEMORY_BYTES / 2) {
+    return sendErr(id, srcLen > MAX_MEMORY_BYTES / 2 ? ERR_OVER_MEMORY : ERR_REJECTED, false);
+  }
+
+  const ptr = ex.liveStage(srcLen | 0) >>> 0;
+  if (ex.memory.buffer.byteLength > MAX_MEMORY_BYTES || ptr + srcLen > ex.memory.buffer.byteLength) {
+    await maybeRecycleAfterJob(true);
+    return sendErr(id, ERR_OVER_MEMORY, false);
+  }
+  if (srcLen > 0) {
+    new Uint8Array(ex.memory.buffer).set(body.subarray(8, 8 + srcLen), ptr);
+  }
+  ex.liveInitDoc(ptr | 0, srcLen | 0, langId | 0);
+  while ((ex.liveStats(STAT_PENDING) | 0) !== 0) {
+    ex.liveRun(256, 0, 0);
+    if (ex.memory.buffer.byteLength > MAX_MEMORY_BYTES) {
+      await maybeRecycleAfterJob(true);
+      return sendErr(id, ERR_OVER_MEMORY, false);
+    }
+  }
+
+  const lineCount = ex.liveLineCount() >>> 0;
+  const memBytes = ex.memory.buffer.byteLength;
+  let total = 4;
+  const meta = new Array(lineCount);
+  for (let i = 0; i < lineCount; i++) {
+    const flags = ex.liveLineFlags(i | 0) & 0xff;
+    const tokCount = ex.liveLineTokCount(i | 0) >>> 0;
+    const tokPtr = tokCount > 0 ? (ex.liveLineTokPtr(i | 0) >>> 0) : 0;
+    const wide = (flags & FLAG_WIDE32) !== 0;
+    const byteLen = tokCount * (wide ? 8 : 4);
+    if (tokPtr + byteLen > memBytes) {
+      await maybeRecycleAfterJob(true);
+      return sendErr(id, ERR_REJECTED, false);
+    }
+    total += 5 + byteLen;
+    if (total > MAX_REPLY_BYTES) {
+      await maybeRecycleAfterJob(true);
+      return sendErr(id, ERR_OVER_MEMORY, false);
+    }
+    meta[i] = { flags, tokCount, tokPtr, byteLen };
+  }
+  const out = new Uint8Array(total);
+  const odv = new DataView(out.buffer);
+  odv.setUint32(0, lineCount >>> 0, true);
+  let off = 4;
+  const guest = new Uint8Array(ex.memory.buffer);
+  for (let i = 0; i < lineCount; i++) {
+    const m = meta[i];
+    out[off++] = m.flags;
+    odv.setUint32(off, m.tokCount >>> 0, true);
+    off += 4;
+    if (m.byteLen > 0) {
+      out.set(guest.subarray(m.tokPtr, m.tokPtr + m.byteLen), off);
+      off += m.byteLen;
+    }
+  }
+  sendOk(id, out);
+  await maybeRecycleAfterJob(false);
+}
+
+self.onmessage = async (ev) => {
+  const msg = ev && ev.data;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.kind === 'init') {
+    compiledModule = msg.module || null;
+    try {
+      const ok = await instantiateFresh();
+      if (!ok) {
+        ex = null;
+        memRef = null;
+        self.postMessage({ kind: 'init_err' });
+        return;
+      }
+      self.postMessage({ kind: 'ready' });
+    } catch (_) {
+      ex = null;
+      memRef = null;
+      self.postMessage({ kind: 'init_err' });
+    }
+    return;
+  }
+  if (msg.kind === 'req') {
+    if (!(msg.frame instanceof ArrayBuffer) || msg.frame.byteLength < 16) return;
+    const raw = new Uint8Array(msg.frame);
+    if (
+      raw[0] !== 0x52 || raw[1] !== 0x57 || raw[2] !== 0x30 || raw[3] !== 0x31 ||
+      raw[4] !== 1 || raw[5] !== 1
+    ) {
+      return;
+    }
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (dv.getUint16(6, true) !== 0) return;
+    const id = dv.getUint32(8, true);
+    const inLen = dv.getUint32(12, true);
+    if (id === 0 || inLen !== raw.byteLength - 16 || inLen === 0) {
+      if (id !== 0) sendErr(id, ERR_REJECTED, false);
+      return;
+    }
+    if (!ex || poisoned) {
+      sendErr(id, ERR_TRAPPED, true);
+      return;
+    }
+    const body = raw.subarray(16);
+    const op = body[0];
+    try {
+      if (op === OP_HIGHLIGHT) await handleHighlight(id, body);
+      else if (op === OP_HIGHLIGHT_LINES) await handleHighlightLines(id, body);
+      else sendErr(id, ERR_REJECTED, false);
+    } catch (_) {
+      ex = null;
+      memRef = null;
+      poisoned = true;
+      sendErr(id, ERR_TRAPPED, true);
+    }
+  }
+};
+`;
+}
+
+function revokeWorkerUrl(handle) {
+    if (!handle || handle.revoked || !handle.url) return;
+    handle.revoked = true;
+    try {
+        if (typeof globalThis.URL?.revokeObjectURL === 'function') {
+            globalThis.URL.revokeObjectURL(handle.url);
+        }
+    } catch {}
+    handle.url = null;
+}
+
+export function spawnHighlightsWorker(module, onReady, onInitErr, onReply, onError) {
+    if (!supportsHighlightsWorker() || !module) {
+        try { if (typeof onInitErr === 'function') onInitErr(); } catch {}
+        return null;
+    }
+    let url = null;
+    try {
+        const blob = new Blob([buildHighlightsWorkerScript()], { type: 'application/javascript' });
+        url = URL.createObjectURL(blob);
+    } catch {
+        try { if (typeof onInitErr === 'function') onInitErr(); } catch {}
+        return null;
+    }
+
+    let worker = null;
+    try {
+        worker = new Worker(url);
+    } catch {
+        try { URL.revokeObjectURL(url); } catch {}
+        try { if (typeof onInitErr === 'function') onInitErr(); } catch {}
+        return null;
+    }
+
+    const handle = { worker, url, revoked: false, terminated: false };
+
+    worker.onmessage = (ev) => {
+        if (handle.terminated) return;
+        const msg = ev && ev.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.kind === 'ready') {
+            revokeWorkerUrl(handle);
+            if (typeof onReady === 'function') onReady();
+            return;
+        }
+        if (msg.kind === 'init_err') {
+            terminateHighlightsWorker(handle);
+            if (typeof onInitErr === 'function') onInitErr();
+            return;
+        }
+        if (msg.kind === 'res' && msg.frame instanceof ArrayBuffer) {
+            if (typeof onReply === 'function') onReply(new Uint8Array(msg.frame), Boolean(msg.fatal));
+        }
+    };
+
+    worker.onerror = () => {
+        if (handle.terminated) return;
+        terminateHighlightsWorker(handle);
+        if (typeof onError === 'function') onError();
+    };
+
+    worker.onmessageerror = () => {
+        if (handle.terminated) return;
+        terminateHighlightsWorker(handle);
+        if (typeof onError === 'function') onError();
+    };
+
+    try {
+        worker.postMessage({ kind: 'init', module });
+    } catch {
+        terminateHighlightsWorker(handle);
+        try { if (typeof onInitErr === 'function') onInitErr(); } catch {}
+        return null;
+    }
+
+    return handle;
+}
+
+export function postHighlightsWorkerRequest(handle, frame) {
+    if (!handle || handle.terminated || !handle.worker) return false;
+    try {
+        const view = frame instanceof Uint8Array
+            ? frame
+            : ArrayBuffer.isView(frame)
+                ? new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength)
+                : new Uint8Array(frame);
+        const copy = new Uint8Array(view.byteLength);
+        copy.set(view);
+        handle.worker.postMessage({ kind: 'req', frame: copy.buffer }, [copy.buffer]);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function terminateHighlightsWorker(handle) {
+    if (!handle || handle.terminated) return;
+    handle.terminated = true;
+    if (handle.worker) {
+        try { handle.worker.onmessage = null; } catch {}
+        try { handle.worker.onerror = null; } catch {}
+        try { handle.worker.onmessageerror = null; } catch {}
+        try { handle.worker.terminate(); } catch {}
+        handle.worker = null;
+    }
+    revokeWorkerUrl(handle);
+}
+
+export function scheduleHighlightsTimer(ms, callback) {
+    return setTimeout(callback, Math.max(0, ms | 0)) | 0;
+}
+
+export function cancelHighlightsTimer(id) {
+    clearTimeout(id);
+}

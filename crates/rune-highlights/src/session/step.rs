@@ -100,6 +100,7 @@ impl HighlightSession {
                     // the engine advances fewer source bytes per call than `chunk`, so switching
                     // to 0 would finish an arbitrarily long line tail in one unbudgeted call.
                     let chunk = rem_bytes.clamp(1, i32::MAX as usize) as i32;
+                    wasm.set_mid_line(true);
                     let _ = wasm.live_run(1, target_end_i32, chunk);
                     let slice_bytes = chunk as usize;
                     let next = read_pending(wasm);
@@ -128,8 +129,9 @@ impl HighlightSession {
         match run {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
+                wasm.set_mid_line(next_pending.is_some_and(|c| c.mid_line));
                 if next_pending.is_none() {
-                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                    record_settled_floor(compact_floor, wasm.memory_bytes(), *byte_len);
                 }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 let settled_lines =
@@ -229,8 +231,9 @@ impl HighlightSession {
         match run {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
+                wasm.set_mid_line(next_pending.is_some_and(|c| c.mid_line));
                 if next_pending.is_none() {
-                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                    record_settled_floor(compact_floor, wasm.memory_bytes(), *byte_len);
                 }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 StepResult {

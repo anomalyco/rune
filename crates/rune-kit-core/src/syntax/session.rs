@@ -194,9 +194,11 @@ impl SyntaxSession {
     }
 
     /// Freezes a settled ([`SessionPhase::Ready`]) session into a compact flat token table,
-    /// releasing its backing WebAssembly linear-memory arena and raw-token scratch while keeping
-    /// line queries bit-exact and updating the heap gauge. Subsequent edits transparently
-    /// re-hydrate the live lexer. Returns `true` when the session transitioned to compact storage.
+    /// releasing its backing WebAssembly linear-memory arena (and immediately returning its browser
+    /// `WebAssembly.Instance` to the shared idle recycle slot on `wasm32`) and raw-token scratch
+    /// while keeping line queries bit-exact and updating the heap gauge. Subsequent edits
+    /// transparently re-hydrate the live lexer. Returns `true` when the session transitioned to
+    /// compact storage.
     pub fn freeze_if_ready(&mut self) -> bool {
         let froze = self.inner.freeze_if_ready();
         if froze {

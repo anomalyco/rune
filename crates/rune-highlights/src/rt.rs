@@ -164,5 +164,93 @@ mod native_rt {
                 .unwrap_or_else(|| trap())
                 .fill(v as u8);
         }
+
+        #[inline(always)]
+        pub(crate) fn memory_bytes(&self) -> usize {
+            self.mem.capacity()
+        }
+
+        #[inline(always)]
+        pub(crate) fn set_mid_line(&mut self, _mid_line: bool) {}
+
+        #[inline(always)]
+        pub(crate) fn write_staged(&mut self, ptr: usize, bytes: &[u8]) {
+            let end = ptr.checked_add(bytes.len()).unwrap_or_else(|| trap());
+            self.mem
+                .get_mut(ptr..end)
+                .unwrap_or_else(|| trap())
+                .copy_from_slice(bytes);
+        }
+
+        #[inline(always)]
+        pub(crate) fn stage_slice_mut(&mut self, ptr: usize, len: usize) -> &mut [u8] {
+            let end = ptr.checked_add(len).unwrap_or_else(|| trap());
+            self.mem.get_mut(ptr..end).unwrap_or_else(|| trap())
+        }
+
+        #[inline(always)]
+        pub(crate) fn commit_staged(&mut self, _ptr: usize, _len: usize) {}
+
+        #[inline(always)]
+        pub(crate) fn read_guest(&mut self, start: usize, len: usize) -> Option<&[u8]> {
+            let end = start.checked_add(len)?;
+            self.mem.get(start..end)
+        }
+
+        #[inline(always)]
+        pub(crate) fn read_guest_fixed<const N: usize>(&self, start: usize) -> Option<[u8; N]> {
+            let end = start.checked_add(N)?;
+            let slice = self.mem.get(start..end)?;
+            let mut out = [0u8; N];
+            out.copy_from_slice(slice);
+            Some(out)
+        }
+
+        #[inline(always)]
+        pub(crate) fn read_line_bytes(&mut self, ptr: usize, len: usize) -> Option<&[u8]> {
+            let end = ptr.checked_add(len)?;
+            self.mem.get(ptr..end)
+        }
+
+        #[inline(always)]
+        pub(crate) fn read_line_and_tokens(
+            &mut self,
+            text_ptr: usize,
+            text_len: usize,
+            tok_ptr: usize,
+            tok_len: usize,
+        ) -> Option<(&[u8], &[u8])> {
+            let text_end = text_ptr.checked_add(text_len)?;
+            let tok_end = tok_ptr.checked_add(tok_len)?;
+            let text = self.mem.get(text_ptr..text_end)?;
+            let toks = self.mem.get(tok_ptr..tok_end)?;
+            Some((text, toks))
+        }
+
+        pub(crate) fn highlight_records(&mut self, lang: crate::Lang, src: &str) -> &[u8] {
+            let len = src.len();
+            let need = (1 + (len + crate::SLACK).div_ceil(PAGE)) * PAGE;
+            if self.mem.len() < need {
+                self.mem.resize(need, 0);
+            }
+            self.mem[crate::INPUT..crate::INPUT + len].copy_from_slice(src.as_bytes());
+            self.mem[crate::INPUT + len] = 0;
+            self.mem[0] = lang.0;
+            self.mem[1] = crate::RECORDS;
+            self.mem[2..6].copy_from_slice(&(len as u32).to_le_bytes());
+            self.highlight();
+            let word = |at: usize| {
+                u32::from_le_bytes([
+                    self.mem[at],
+                    self.mem[at + 1],
+                    self.mem[at + 2],
+                    self.mem[at + 3],
+                ]) as usize
+            };
+            let at = word(6);
+            let n = word(10);
+            let end = at.checked_add(n).unwrap_or_else(|| trap());
+            self.mem.get(at..end).unwrap_or_else(|| trap())
+        }
     }
 }

@@ -1,11 +1,18 @@
 use crate::web_state::{
-    ALL_EXPORTS_MASK, DEFAULT_WEB_HIGHLIGHTS_URL, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect,
-    ModuleEvent, ModuleMachine, ModuleState, is_supported_import, is_valid_wasm_header,
+    ALL_EXPORTS_MASK, DEFAULT_WEB_HIGHLIGHTS_URL, ERR_OVER_MEMORY, ERR_REJECTED, ERR_TRAPPED,
+    HighlightsWorkerEffect, HighlightsWorkerEvent, HighlightsWorkerMachine, HighlightsWorkerState,
+    MAX_WASM_BYTES, MAX_WORKER_CACHE_BYTES, MAX_WORKER_CACHE_ENTRIES, MAX_WORKER_CONSECUTIVE_FAULTS,
+    MAX_WORKER_IN_FLIGHT, MAX_WORKER_REPLY_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent,
+    ModuleMachine, ModuleState, OP_HIGHLIGHT, OP_HIGHLIGHT_LINES, WIRE_HEADER_BYTES,
+    WIRE_KIND_REPLY_ERR, WIRE_KIND_REPLY_OK, WIRE_KIND_REQUEST, WIRE_MAGIC, WIRE_VERSION,
+    WORKER_JOB_WATCHDOG_MS, WORKER_MAX_MEMORY_BYTES, WORKER_RECYCLE_MEMORY_BYTES, WorkerCacheKey,
+    WorkerResultCache, decode_highlight_reply, decode_rw01_reply, encode_highlight_lines_payload,
+    encode_highlight_payload, encode_rw01_request, is_supported_import, is_valid_wasm_header,
     required_export_bit,
 };
 use crate::{
-    HighlightSession, LEXER_DIGEST, Lang, set_web_highlights_url, set_web_waker,
-    web_ready_generation,
+    HighlightSession, LEXER_DIGEST, Lang, Token, release_web_idle_instance, set_web_highlights_url,
+    set_web_waker, web_ready_generation,
 };
 
 #[test]
@@ -91,10 +98,11 @@ fn set_url_from_ready_resets_to_unloaded_and_reloads_on_next_request() {
     );
     assert_eq!(m.ready_module(), Some(&42));
 
-    // Configuring a different URL drops the ready module and returns to Unloaded lazily.
+    // Configuring a different URL drops the ready module, emits ResetForNewUrl so idle instances
+    // and the off-thread Worker tear down cleanly, and returns to Unloaded lazily.
     assert_eq!(
         m.step(ModuleEvent::SetUrl(" /v2/highlights.wasm ".to_owned())),
-        None
+        Some(ModuleEffect::ResetForNewUrl)
     );
     assert_eq!(*m.state(), ModuleState::Unloaded);
     assert_eq!(m.url(), "/v2/highlights.wasm");
@@ -357,8 +365,274 @@ fn fallback_auto_stamp_differs_from_live_and_explicit_auto_sessions() {
 fn public_web_hooks_are_safe_noops_on_non_browser_targets() {
     set_web_highlights_url("/custom/highlights.wasm");
     set_web_waker(|| {});
+    release_web_idle_instance();
     let generation = web_ready_generation();
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     assert_eq!(generation, 0);
     let _ = generation;
+}
+
+#[test]
+fn worker_machine_lifecycle_pagehide_bfcache_watchdog_and_csp_fallback() {
+    assert_eq!(WORKER_RECYCLE_MEMORY_BYTES, 2 * 1024 * 1024);
+    assert_eq!(WORKER_MAX_MEMORY_BYTES, 8 * 1024 * 1024);
+    assert_eq!(WORKER_JOB_WATCHDOG_MS, 250);
+
+    let mut m = HighlightsWorkerMachine::default();
+    assert_eq!(m.state(), HighlightsWorkerState::Idle);
+    assert!(!m.is_ready() && !m.is_fallback() && !m.is_disposed());
+
+    // Start spawns worker 1; duplicate Start is ignored while starting.
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Start { supports_worker: true }),
+        Some(HighlightsWorkerEffect::SpawnWorker { worker_id: 1 })
+    );
+    assert_eq!(m.state(), HighlightsWorkerState::Starting { worker_id: 1 });
+    assert_eq!(m.step(HighlightsWorkerEvent::Start { supports_worker: true }), None);
+
+    // Stale worker_id events are ignored.
+    assert_eq!(m.step(HighlightsWorkerEvent::Ready { worker_id: 99 }), None);
+    assert_eq!(m.step(HighlightsWorkerEvent::InitFailed { worker_id: 99 }), None);
+
+    // Matching Ready flushes queued requests.
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Ready { worker_id: 1 }),
+        Some(HighlightsWorkerEffect::FlushQueued { worker_id: 1 })
+    );
+    assert_eq!(m.state(), HighlightsWorkerState::Ready { worker_id: 1 });
+    assert!(m.is_ready());
+
+    // Browser pagehide terminates synchronously and returns to Idle; non-persisted pageshow is a
+    // no-op while BFCache persisted pageshow emits WakeAfterPageShow for lazy respawn.
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::PageHide),
+        Some(HighlightsWorkerEffect::TerminateForPageHide { worker_id: 1 })
+    );
+    assert_eq!(m.state(), HighlightsWorkerState::Idle);
+    assert_eq!(m.step(HighlightsWorkerEvent::PageHide), None);
+    assert_eq!(m.step(HighlightsWorkerEvent::PageShow { persisted: false }), None);
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::PageShow { persisted: true }),
+        Some(HighlightsWorkerEffect::WakeAfterPageShow)
+    );
+    assert_eq!(m.state(), HighlightsWorkerState::Idle);
+
+    // Lazy respawn on next request assigns worker_id 2.
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Start { supports_worker: true }),
+        Some(HighlightsWorkerEffect::SpawnWorker { worker_id: 2 })
+    );
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Ready { worker_id: 2 }),
+        Some(HighlightsWorkerEffect::FlushQueued { worker_id: 2 })
+    );
+
+    // Watchdog timeout terminates worker 2 and returns to Idle for lazy restart; a subsequent
+    // JobCompleted resets the consecutive fault counter.
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::TimedOut { worker_id: 2 }),
+        Some(HighlightsWorkerEffect::TerminateForRestart { worker_id: 2 })
+    );
+    assert_eq!(m.state(), HighlightsWorkerState::Idle);
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Start { supports_worker: true }),
+        Some(HighlightsWorkerEffect::SpawnWorker { worker_id: 3 })
+    );
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Ready { worker_id: 3 }),
+        Some(HighlightsWorkerEffect::FlushQueued { worker_id: 3 })
+    );
+    assert_eq!(m.step(HighlightsWorkerEvent::JobCompleted { worker_id: 3 }), None);
+
+    // MAX_WORKER_CONSECUTIVE_FAULTS consecutive timeouts/faults escalate cleanly to Fallback.
+    for i in 0..MAX_WORKER_CONSECUTIVE_FAULTS {
+        let wid = 3 + u64::from(i);
+        if i > 0 {
+            assert_eq!(
+                m.step(HighlightsWorkerEvent::Start { supports_worker: true }),
+                Some(HighlightsWorkerEffect::SpawnWorker { worker_id: wid })
+            );
+            assert_eq!(
+                m.step(HighlightsWorkerEvent::Ready { worker_id: wid }),
+                Some(HighlightsWorkerEffect::FlushQueued { worker_id: wid })
+            );
+        }
+        let expected = if i + 1 == MAX_WORKER_CONSECUTIVE_FAULTS {
+            HighlightsWorkerEffect::TerminateAndFallback { worker_id: wid }
+        } else {
+            HighlightsWorkerEffect::TerminateForRestart { worker_id: wid }
+        };
+        assert_eq!(m.step(HighlightsWorkerEvent::Faulted { worker_id: wid }), Some(expected));
+    }
+    assert!(m.is_fallback());
+    assert_eq!(m.step(HighlightsWorkerEvent::Start { supports_worker: true }), None);
+
+    // Reset clears Fallback back to Idle; Dispose blocks further starts until Reset.
+    assert_eq!(m.step(HighlightsWorkerEvent::Reset), Some(HighlightsWorkerEffect::RejectPending));
+    assert_eq!(m.state(), HighlightsWorkerState::Idle);
+
+    // Unsupported Worker/Blob (or CSP InitFailed) enters Fallback immediately.
+    let mut no_worker = HighlightsWorkerMachine::default();
+    assert_eq!(no_worker.step(HighlightsWorkerEvent::Start { supports_worker: false }), None);
+    assert!(no_worker.is_fallback());
+
+    let mut csp_blocked = HighlightsWorkerMachine::default();
+    assert_eq!(
+        csp_blocked.step(HighlightsWorkerEvent::Start { supports_worker: true }),
+        Some(HighlightsWorkerEffect::SpawnWorker { worker_id: 1 })
+    );
+    assert_eq!(
+        csp_blocked.step(HighlightsWorkerEvent::InitFailed { worker_id: 1 }),
+        Some(HighlightsWorkerEffect::TerminateAndFallback { worker_id: 1 })
+    );
+    assert!(csp_blocked.is_fallback());
+
+    // Dispose terminates live worker and ignores subsequent starts until Reset.
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Start { supports_worker: true }),
+        Some(HighlightsWorkerEffect::SpawnWorker { worker_id: 6 })
+    );
+    assert_eq!(
+        m.step(HighlightsWorkerEvent::Dispose),
+        Some(HighlightsWorkerEffect::TerminateAndDispose { worker_id: 6 })
+    );
+    assert!(m.is_disposed());
+    assert_eq!(m.step(HighlightsWorkerEvent::Start { supports_worker: true }), None);
+    assert_eq!(m.step(HighlightsWorkerEvent::Reset), Some(HighlightsWorkerEffect::RejectPending));
+    assert_eq!(m.state(), HighlightsWorkerState::Idle);
+}
+
+#[test]
+fn rw01_framing_and_highlight_payload_codecs_validate_boundaries() {
+    assert_eq!(encode_rw01_request(0, b"x"), None);
+    let payload = encode_highlight_payload(58, "fn main() {}").unwrap();
+    assert_eq!(payload[0], OP_HIGHLIGHT);
+    assert_eq!(payload[1], 58);
+    assert_eq!(&payload[2..4], &[0, 0]);
+    assert_eq!(u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]), 12);
+    assert_eq!(&payload[8..], b"fn main() {}");
+
+    // Plain (0) and Auto (255) are rejected from Worker payloads.
+    assert_eq!(encode_highlight_payload(0, "x"), None);
+    assert_eq!(encode_highlight_payload(u8::MAX, "x"), None);
+    assert_eq!(encode_highlight_lines_payload(0, "x"), None);
+    assert_eq!(encode_highlight_lines_payload(u8::MAX, "x"), None);
+    let lines_payload = encode_highlight_lines_payload(58, "let x = 1;\n").unwrap();
+    assert_eq!(lines_payload[0], OP_HIGHLIGHT_LINES);
+
+    // Encode RW01 request and verify exact 16-byte little-endian header.
+    let req = encode_rw01_request(7, &payload).unwrap();
+    assert_eq!(req.len(), WIRE_HEADER_BYTES + payload.len());
+    assert_eq!(&req[0..4], &WIRE_MAGIC);
+    assert_eq!(req[4], WIRE_VERSION);
+    assert_eq!(req[5], WIRE_KIND_REQUEST);
+    assert_eq!(&req[6..8], &[0, 0]);
+    assert_eq!(u32::from_le_bytes([req[8], req[9], req[10], req[11]]), 7);
+    assert_eq!(
+        u32::from_le_bytes([req[12], req[13], req[14], req[15]]) as usize,
+        payload.len()
+    );
+
+    // Decode valid OK and ERR replies.
+    let mut ok_frame = Vec::new();
+    ok_frame.extend_from_slice(&WIRE_MAGIC);
+    ok_frame.push(WIRE_VERSION);
+    ok_frame.push(WIRE_KIND_REPLY_OK);
+    ok_frame.extend_from_slice(&0u16.to_le_bytes());
+    ok_frame.extend_from_slice(&42u32.to_le_bytes());
+    ok_frame.extend_from_slice(&8u32.to_le_bytes());
+    ok_frame.extend_from_slice(&2u32.to_le_bytes());
+    ok_frame.extend_from_slice(&14u32.to_le_bytes());
+    let (kind, id, body) = decode_rw01_reply(&ok_frame, MAX_WORKER_REPLY_BYTES).unwrap();
+    assert_eq!((kind, id), (WIRE_KIND_REPLY_OK, 42));
+    assert_eq!(decode_highlight_reply(body).unwrap().len(), 8);
+
+    // Malformed reply frames fail strictly.
+    assert_eq!(decode_rw01_reply(&ok_frame[..15], MAX_WORKER_REPLY_BYTES), None);
+    let mut bad = ok_frame.clone();
+    bad[0] = b'X';
+    assert_eq!(decode_rw01_reply(&bad, MAX_WORKER_REPLY_BYTES), None);
+    let mut bad_ver = ok_frame.clone();
+    bad_ver[4] = 2;
+    assert_eq!(decode_rw01_reply(&bad_ver, MAX_WORKER_REPLY_BYTES), None);
+    let mut bad_kind = ok_frame.clone();
+    bad_kind[5] = WIRE_KIND_REQUEST;
+    assert_eq!(decode_rw01_reply(&bad_kind, MAX_WORKER_REPLY_BYTES), None);
+    let mut bad_res = ok_frame.clone();
+    bad_res[6] = 1;
+    assert_eq!(decode_rw01_reply(&bad_res, MAX_WORKER_REPLY_BYTES), None);
+    let mut zero_id = ok_frame.clone();
+    zero_id[8..12].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(decode_rw01_reply(&zero_id, MAX_WORKER_REPLY_BYTES), None);
+    assert_eq!(decode_rw01_reply(&ok_frame, 4), None);
+
+    // Non-8-byte-aligned highlight record payloads are rejected.
+    assert_eq!(decode_highlight_reply(&[0u8; 7]), None);
+    assert_eq!(decode_highlight_reply(&[]), Some(&[][..]));
+
+    // ERR replies preserve error code byte.
+    for code in [ERR_REJECTED, ERR_TRAPPED, ERR_OVER_MEMORY] {
+        let mut err_frame = Vec::new();
+        err_frame.extend_from_slice(&WIRE_MAGIC);
+        err_frame.push(WIRE_VERSION);
+        err_frame.push(WIRE_KIND_REPLY_ERR);
+        err_frame.extend_from_slice(&0u16.to_le_bytes());
+        err_frame.extend_from_slice(&9u32.to_le_bytes());
+        err_frame.extend_from_slice(&1u32.to_le_bytes());
+        err_frame.push(code);
+        let (ek, eid, eb) = decode_rw01_reply(&err_frame, MAX_WORKER_REPLY_BYTES).unwrap();
+        assert_eq!((ek, eid, eb), (WIRE_KIND_REPLY_ERR, 9, &[code][..]));
+    }
+}
+
+#[test]
+fn worker_result_cache_enforces_bounds_in_flight_dedup_and_epoch_invalidation() {
+    let mut cache = WorkerResultCache::default();
+    let epoch0 = cache.epoch();
+    let src = "fn main() {}";
+    let key = WorkerCacheKey::new(58, src);
+    let runs = vec![(0..2, Token::from_name("keyword").unwrap())];
+
+    assert!(cache.mark_in_flight(key));
+    assert!(cache.is_in_flight(key));
+    assert!(!cache.mark_in_flight(key));
+
+    // Stale epoch insert is rejected without clearing current state.
+    assert!(!cache.insert(epoch0 + 1, key, src.into(), runs.clone()));
+    assert!(cache.get(key, src).is_none());
+
+    // Matching epoch stores result and clears in-flight mark.
+    assert!(cache.insert(epoch0, key, src.into(), runs.clone()));
+    assert!(!cache.is_in_flight(key));
+    assert_eq!(cache.get(key, src), Some(runs.as_slice()));
+    // Source text verification rejects hash collisions.
+    assert_eq!(cache.get(key, "fn other() {}"), None);
+
+    // In-flight cap stops unbounded queueing.
+    for i in 0..MAX_WORKER_IN_FLIGHT {
+        let s = format!("let v_{i} = {i};");
+        assert!(cache.mark_in_flight(WorkerCacheKey::new(58, &s)));
+    }
+    assert!(!cache.mark_in_flight(WorkerCacheKey::new(58, "overflow")));
+    cache.clear_in_flight();
+
+    // Evicts oldest entries beyond MAX_WORKER_CACHE_ENTRIES.
+    for i in 0..(MAX_WORKER_CACHE_ENTRIES + 8) {
+        let s = format!("let x_{i} = {i};");
+        let k = WorkerCacheKey::new(58, &s);
+        assert!(cache.insert(epoch0, k, s.into_boxed_str(), runs.clone()));
+    }
+    assert!(cache.len() <= MAX_WORKER_CACHE_ENTRIES);
+    assert!(cache.total_bytes() <= MAX_WORKER_CACHE_BYTES);
+
+    // Failed keys are remembered until epoch invalidation.
+    let bad_key = WorkerCacheKey::new(58, "timeout_doc");
+    cache.mark_failed(epoch0, bad_key);
+    assert!(cache.is_failed(bad_key));
+
+    cache.invalidate();
+    assert_ne!(cache.epoch(), epoch0);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.total_bytes(), 0);
+    assert!(!cache.is_failed(bad_key));
 }
