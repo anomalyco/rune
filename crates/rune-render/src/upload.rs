@@ -57,6 +57,26 @@ fn pack((w, h): (u32, u32)) -> u64 {
     u64::from(w) << 32 | u64::from(h)
 }
 
+/// Whether `device_type` is a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. Windows WARP
+/// or Mesa `llvmpipe`/`lavapipe`) whose Windfoil atlas masks must fill on CPU instead of GPU
+/// `FillPass`.
+#[inline]
+pub(crate) const fn is_software_device_type(device_type: wgpu::DeviceType) -> bool {
+    matches!(device_type, wgpu::DeviceType::Cpu)
+}
+
+/// Flushes queued Windfoil masks that must be rasterized on CPU before `sync_glyph_atlas_pages`:
+/// all pending fills on software adapters (`is_software_adapter == true`), or CPU-only BGR fills
+/// on hardware GPUs.
+#[inline]
+pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, is_software_adapter: bool) -> bool {
+    if is_software_adapter {
+        atlas.flush_all_fills_on_cpu()
+    } else {
+        atlas.flush_cpu_only_fills()
+    }
+}
+
 /// How dirty `Globals` fields are uploaded to the GPU uniform buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlobalsWritePlan {
@@ -461,9 +481,11 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
-        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`) into their atlas pages strictly before
-        // glyph atlas page uploads so touched pages are dirty and reach the GPU on this frame.
-        atlas.flush_cpu_only_fills();
+        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`), or all queued Windfoil masks when
+        // running on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP), into their atlas
+        // pages strictly before glyph atlas page uploads so touched pages reach the GPU without
+        // invoking GPU `FillPass`.
+        flush_pre_upload_fills(atlas, self.is_software_adapter);
         let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         let pages::GlyphPageSync {
@@ -492,8 +514,9 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated =
-            atlas.has_pending_fills() && self.fill_atlas(device, queue, &staging, atlas);
+        let fills_mutated = !self.is_software_adapter
+            && atlas.has_pending_fills()
+            && self.fill_atlas(device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
         // Sample and persist `atlas.clock()` strictly AFTER uploads and fills complete because
         // `rows_uploaded()` can evict overlapping `GpuMask` entries mid-frame.
@@ -513,7 +536,7 @@ impl Renderer {
         } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
-        Self::release_cpu_outlines(atlas, retain_cpu);
+        Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure(device, instances.len());
         if buffer_reallocated {

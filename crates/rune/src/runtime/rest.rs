@@ -354,7 +354,12 @@ impl RuntimeCore {
         self.tree.rest(false, !self.commit.memo.is_empty());
         self.commit.trim_after_view_close();
         self.touch_visible_glyph_cache();
-        self.text.trim_after_view_close();
+        if self.text.trim_after_view_close() {
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+            self.invalidate();
+        }
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
         #[cfg(not(target_arch = "wasm32"))]
@@ -406,7 +411,12 @@ impl RuntimeCore {
         self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.rest();
         self.touch_visible_glyph_cache();
-        self.text.rest();
+        if self.text.rest() {
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+            self.invalidate();
+        }
         if unseen_budgeted {
             self.images.rest_unseen();
         } else {

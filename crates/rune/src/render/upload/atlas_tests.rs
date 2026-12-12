@@ -470,7 +470,8 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0, "flat CPU shadow dropped");
-    if !cfg!(target_vendor = "apple") {
+    let gpu_outline_backing = !cfg!(target_vendor = "apple") && !renderer.core.is_software_adapter();
+    if gpu_outline_backing {
         assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
         assert_eq!(text.atlas.outlines.cpu_texel_bytes(), 0, "outline CPU texel shadow dropped after upload");
     }
@@ -490,7 +491,7 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     // icon with 0 flat CPU shadow bytes.
     drop(renderer);
     text.atlas.invalidate();
-    if !cfg!(target_vendor = "apple") {
+    if gpu_outline_backing {
         assert!(!text.atlas.outlines.has_records(), "GPU-backed outline store resets cleanly on invalidate");
         outlined(&mut text.atlas);
     }
@@ -727,20 +728,30 @@ fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
     renderer.submit_uploads();
     assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
-    assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
+    let software = renderer.core.is_software_adapter();
+    if software {
+        assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Cpu);
+    } else {
+        assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
+    }
     let before_px = (gpu.backend() != wgpu::Backend::Noop).then(|| read_page(device, queue, &renderer.atlas));
 
-    // Rest promotes Filled -> GpuMask and shrinks outlines back to MIN_ROWS (4 rows = 64 KiB).
+    // Rest promotes Filled -> GpuMask and shrinks outlines back to MIN_ROWS on hardware GPUs;
+    // software adapters fill masks on CPU and retain CPU outlines.
     let images = ImageAtlas::default();
     text.rest();
     renderer.core.sync_outline_used_rows(text.atlas.outlines.rows());
     renderer.give_back(false, &mut text.atlas.resident_caches, &images);
-    assert_eq!(text.atlas.outlines.rows(), 0);
-    assert_eq!(
-        renderer.uber.outlines().expect("Windfoil outline texture").height(),
-        crate::render::outlines::MIN_ROWS,
-    );
-    assert!(text.atlas.has_gpu_masks_on_page(0));
+    if !software {
+        assert_eq!(text.atlas.outlines.rows(), 0);
+        assert_eq!(
+            renderer.uber.outlines().expect("Windfoil outline texture").height(),
+            crate::render::outlines::MIN_ROWS,
+        );
+        assert!(text.atlas.has_gpu_masks_on_page(0));
+    } else {
+        assert!(!text.atlas.has_gpu_masks_on_page(0));
+    }
 
     // Grow page 0 past ATLAS_PAGE0_START_ROWS without evicting promoted GpuMasks.
     let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
@@ -751,7 +762,9 @@ fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
     assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
-    assert!(text.atlas.has_gpu_masks_on_page(0), "copy_gpu growth must keep promoted GpuMasks");
+    if !software {
+        assert!(text.atlas.has_gpu_masks_on_page(0), "copy_gpu growth must keep promoted GpuMasks");
+    }
     assert_eq!(text.atlas.clock(), clock_before, "copy_gpu growth must not evict promoted GpuMasks");
 
     if let Some(before) = before_px {

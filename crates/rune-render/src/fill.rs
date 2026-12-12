@@ -413,7 +413,7 @@ impl Renderer {
 
     /// Records per-page live row counts after glyph uploads so `trim_unused` / `give_back`
     /// can shrink oversized non-Apple pages without disturbing externally populated pages.
-    pub(crate) fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
+    pub fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
         self.uploads.atlas_used_rows.clear();
         let used0 = if self.uploads.external_atlas_rows(0) > 0 { self.atlas.height() } else { atlas.page_rows(0) };
         self.uploads.atlas_used_rows.push(used0);

@@ -369,6 +369,7 @@ macro_rules! def_renderer {
             $vis uploads: upload::Uploads,
             $vis fills: std::sync::Mutex<Option<fill::PendingFills>>,
             $vis device_key: DeviceKey,
+            $vis is_software_adapter: bool,
             $vis prefer_backdrop_blit: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
@@ -397,6 +398,20 @@ impl Renderer {
     #[inline]
     pub fn set_device_key(&mut self, key: DeviceKey) {
         self.device_key = key;
+    }
+
+    /// Whether this renderer runs on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP).
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_software_adapter(&self) -> bool {
+        self.is_software_adapter
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_software_adapter_for_test(&mut self, software: bool) {
+        self.is_software_adapter = software;
     }
 
     #[doc(hidden)]

@@ -666,3 +666,40 @@ fn flush_cpu_only_fills_lands_pending_bgr_masks_before_gpu_page_upload() {
         assert_eq!(got, read_atlas_lcd_bytes(&sync, sq));
     }
 }
+
+#[test]
+fn flush_all_fills_on_cpu_drains_gray_and_rgb_windfoil_masks_into_sparse_gpu_atlas() {
+    note_dual_source(true);
+    let style = TextStyle::new(15.0, 400.0);
+
+    // Both grayscale (WindfoilChromium) and subpixel RGB (WindfoilRgb) masks queue as
+    // Residency::Pending under Support::Drawn, then flush completely on CPU when
+    // flush_all_fills_on_cpu() runs (bypassing GPU FillPass for DeviceType::Cpu adapters).
+    for smoothing in [FontSmoothing::WindfoilChromium, FontSmoothing::WindfoilRgb] {
+        let mut ts = TextSystem::default();
+        let _c = ts.set_respect_user_font_smoothing(false);
+        ts.atlas.set_backing(crate::AtlasBacking::Gpu);
+        ts.atlas.outlines.set_support(outline::Support::Drawn);
+        ts.set_font_smoothing(smoothing);
+        let layout = ts.layout_rich("Software WARP 012345", &[], style, 1.0, None);
+        let mut quads = Vec::new();
+        ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [4.0, 18.0], 1.0, false, &mut quads);
+        assert!(!quads.is_empty());
+        assert!(ts.atlas.has_pending_fills(), "{smoothing:?} must queue pending fills before flush");
+        assert!(!ts.atlas.page_needs_upload(0));
+
+        assert!(ts.atlas.flush_all_fills_on_cpu(), "{smoothing:?} must flush all fills on CPU");
+        assert!(!ts.atlas.has_pending_fills(), "{smoothing:?} must leave zero pending fills for GPU FillPass");
+        assert!(ts.atlas.page_needs_upload(0), "{smoothing:?} CPU flush must dirty page 0 for sparse upload");
+        assert!(ts.atlas.take_fills().is_empty(), "GPU FillPass must receive zero fills after CPU flush");
+
+        let mut scratch = Vec::new();
+        let mut uploads = 0usize;
+        let mut nonzero = false;
+        ts.atlas.drain_sparse_uploads(0, false, &mut scratch, |_, _, _, _, bytes| {
+            uploads += 1;
+            nonzero |= bytes.iter().any(|&b| b != 0);
+        });
+        assert!(uploads > 0 && nonzero, "{smoothing:?} sparse upload must contain non-zero CPU-filled masks");
+    }
+}

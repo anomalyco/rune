@@ -316,26 +316,23 @@ impl Renderer {
                 BatchBind::Image(_) => 0,
                 BatchBind::Glyph(page) => (page + 1) as u32,
             };
-            let mut draw_vis = |vis: std::ops::Range<u32>| {
-                if vis.is_empty() {
-                    return;
+            let bind = match (*bind_kind, target) {
+                (BatchBind::Image(page), Some(index)) => {
+                    let t = self.layers.targets[index].as_ref().unwrap();
+                    t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
                 }
-                let bind = match (*bind_kind, target) {
-                    (BatchBind::Image(page), Some(index)) => {
-                        let t = self.layers.targets[index].as_ref().unwrap();
-                        t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                    }
-                    (BatchBind::Image(page), None) => {
-                        self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
-                    }
-                    (BatchBind::Glyph(page), Some(index)) => {
-                        let t = self.layers.targets[index].as_ref().unwrap();
-                        t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                    }
-                    (BatchBind::Glyph(page), None) => {
-                        self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
-                    }
-                };
+                (BatchBind::Image(page), None) => self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, b)| b),
+                (BatchBind::Glyph(page), Some(index)) => match self.layers.targets[index].as_ref().unwrap().glyphs.get(page).and_then(Option::as_ref) {
+                    Some(b) => b,
+                    None => { debug_assert!(false, "missing layer glyph page {}", page + 1); continue; }
+                },
+                (BatchBind::Glyph(page), None) => match self.atlas_pages.get(page) {
+                    Some((_, b)) => b,
+                    None => { debug_assert!(false, "missing glyph atlas page {}", page + 1); continue; }
+                },
+            };
+            let mut draw_vis = |vis: std::ops::Range<u32>| {
+                if vis.is_empty() { return; }
                 if state.set_group0(renderer_id, std::ptr::from_ref(bind).addr()) {
                     raw_pass.set_bind_group(0, bind, &[]);
                     if let Some(stats) = &mut local_glyph_pack {

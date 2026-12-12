@@ -208,3 +208,61 @@ fn cpu_backed_same_row_texel_append_triggers_outline_upload() {
         &store, MIN_ROWS, max_rows, false, false
     ));
 }
+
+#[test]
+fn software_adapter_routes_windfoil_fills_to_cpu_and_retains_cpu_outlines() {
+    use crate::upload::{flush_pre_upload_fills, is_software_device_type};
+
+    assert!(is_software_device_type(wgpu::DeviceType::Cpu));
+    for hw in [
+        wgpu::DeviceType::IntegratedGpu,
+        wgpu::DeviceType::DiscreteGpu,
+        wgpu::DeviceType::VirtualGpu,
+        wgpu::DeviceType::Other,
+    ] {
+        assert!(!is_software_device_type(hw), "{hw:?} must not route to software CPU fills");
+    }
+
+    // Software adapter retains CPU outlines (`retain_cpu = true` in `release_cpu_outlines`),
+    // while non-Apple hardware adapters transition to `OutlineBacking::Gpu`.
+    let mut sw_atlas = rune_text::Atlas::new();
+    sw_atlas.outlines = OutlineStore::from_texels(vec![[1u32; 4]; WIDTH as usize + 4]);
+    sw_atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    crate::Renderer::release_cpu_outlines(&mut sw_atlas, is_software_device_type(wgpu::DeviceType::Cpu));
+    assert_eq!(sw_atlas.outlines.backing(), OutlineBacking::Cpu);
+
+    let mut hw_atlas = rune_text::Atlas::new();
+    hw_atlas.outlines = OutlineStore::from_texels(vec![[1u32; 4]; WIDTH as usize + 4]);
+    hw_atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    crate::Renderer::release_cpu_outlines(&mut hw_atlas, is_software_device_type(wgpu::DeviceType::DiscreteGpu));
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(hw_atlas.outlines.backing(), OutlineBacking::Cpu);
+    } else {
+        assert_eq!(hw_atlas.outlines.backing(), OutlineBacking::Gpu);
+    }
+
+    // Pending Windfoil fills flush completely on CPU when `is_software_adapter == true`, and stay
+    // queued for GPU `FillPass` when `is_software_adapter == false`.
+    let mut ts_sw = rune_text::TextSystem::default();
+    let _c1 = ts_sw.set_respect_user_font_smoothing(false);
+    ts_sw.set_font_smoothing(rune_text::FontSmoothing::WindfoilChromium);
+    ts_sw.atlas.outlines.set_support(Support::Drawn);
+    let l1 = ts_sw.layout_rich("WARP CPU fill", &[], rune_core::TextStyle::new(15.0, 400.0), 1.0, None);
+    let mut q1 = Vec::new();
+    ts_sw.glyphs_in_lines_cached(&l1, 0..l1.len(), [0.0, 16.0], 1.0, false, &mut q1);
+    assert!(ts_sw.atlas.has_pending_fills());
+    assert!(flush_pre_upload_fills(&mut ts_sw.atlas, true));
+    assert!(!ts_sw.atlas.has_pending_fills(), "software adapter must drain all pending fills on CPU");
+    assert!(ts_sw.atlas.page_needs_upload(0));
+
+    let mut ts_hw = rune_text::TextSystem::default();
+    let _c2 = ts_hw.set_respect_user_font_smoothing(false);
+    ts_hw.set_font_smoothing(rune_text::FontSmoothing::WindfoilChromium);
+    ts_hw.atlas.outlines.set_support(Support::Drawn);
+    let l2 = ts_hw.layout_rich("HW GPU fill", &[], rune_core::TextStyle::new(15.0, 400.0), 1.0, None);
+    let mut q2 = Vec::new();
+    ts_hw.glyphs_in_lines_cached(&l2, 0..l2.len(), [0.0, 16.0], 1.0, false, &mut q2);
+    assert!(ts_hw.atlas.has_pending_fills());
+    assert!(!flush_pre_upload_fills(&mut ts_hw.atlas, false));
+    assert!(ts_hw.atlas.has_pending_fills(), "hardware adapter must keep non-BGR fills queued for FillPass");
+}
