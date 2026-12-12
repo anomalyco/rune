@@ -289,7 +289,7 @@ thread_local! {
 }
 
 /// Browser `wasm32` hinting policy: never references `Engine::Auto` / `Engine::AutoFallback`
-/// so the FreeType auto-hinter (~340 KiB) stays dead code in web builds. Uses `Engine::Interpreter`
+/// so the FreeType auto-hinter stays unreachable in web builds. Uses `Engine::Interpreter`
 /// for hinted TrueType (`glyf` with `fpgm`/`prep`) and returns `None` (unhinted outlines) for
 /// `HintKind::Auto`, CFF/CFF2, or unhinted WOFF2 fonts.
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]

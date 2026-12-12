@@ -172,6 +172,7 @@ export function divert(device) {
         standIn: null,
         started: [],
         entries: [],
+        groupScopes: [],
         modules: new Map(),
         bgls: new Map(),
         layouts: new Map(),
@@ -226,6 +227,48 @@ export function divert(device) {
         return state.standIn;
     };
     return state;
+}
+
+// Pushes validation, out-of-memory, and internal WebGPU error scopes around an optional pre-warm
+// group's shader-module and layout creation so errors in optional pipelines stay isolated from the
+// core uber pipeline and never surface as uncaptured errors on `device`.
+export function pushGroupScope(device) {
+    if (typeof device?.pushErrorScope !== 'function' || typeof device?.popErrorScope !== 'function') {
+        return false;
+    }
+    device.pushErrorScope('validation');
+    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('internal');
+    return true;
+}
+
+// Pops the three WebGPU error scopes pushed by `pushGroupScope`, records the settled scope verdict
+// on `diverted`, and returns its index (or `-1` if `pushed` is false).
+export function popGroupScope(diverted, pushed) {
+    if (!diverted || !pushed) return -1;
+    const device = diverted.device;
+    if (typeof device?.popErrorScope !== 'function') return -1;
+    const caught = [
+        device.popErrorScope().catch((e) => e ?? new Error('popErrorScope failed')),
+        device.popErrorScope().catch((e) => e ?? new Error('popErrorScope failed')),
+        device.popErrorScope().catch((e) => e ?? new Error('popErrorScope failed')),
+    ];
+    const ok = Promise.all(caught).then((errors) => !errors.some(Boolean));
+    const index = diverted.groupScopes.length;
+    diverted.groupScopes.push(ok);
+    return index;
+}
+
+// Resolves to an array of booleans indicating whether each recorded optional group's WebGPU error
+// scopes completed with zero errors.
+export function settleGroupScopes(diverted) {
+    return Promise.all(Array.isArray(diverted?.groupScopes) ? diverted.groupScopes : []);
+}
+
+// Whether optional group scope `index` (from `popGroupScope`) completed without errors.
+export function groupScopeOk(scopes, index) {
+    if (index < 0) return true;
+    return Array.isArray(scopes) && index < scopes.length && Boolean(scopes[index]);
 }
 
 // Ends the diversion synchronously (restoring original own property descriptors) and resolves to
@@ -363,6 +406,7 @@ export function endReplay(diverted) {
     diverted.modules?.clear();
     if (Array.isArray(diverted.entries)) diverted.entries.length = 0;
     if (Array.isArray(diverted.started)) diverted.started.length = 0;
+    if (Array.isArray(diverted.groupScopes)) diverted.groupScopes.length = 0;
     diverted.standIn = null;
 }
 

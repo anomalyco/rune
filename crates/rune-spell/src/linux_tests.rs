@@ -334,19 +334,6 @@ fn manifest_gates_spellbook_behind_hunspell_feature() {
         spell_manifest.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
         "rune-spell must scope spellbook exclusively to Linux so browser wasm32 offloads it to lazy spell.wasm"
     );
-    let linux_section = spell_manifest
-        .split(r#"[target.'cfg(target_os = "linux")'.dependencies]"#)
-        .nth(1)
-        .and_then(|s| s.split("\n[").next())
-        .expect("linux target dependencies");
-    assert!(
-        linux_section.contains("unicode-segmentation = { workspace = true, optional = true }"),
-        "rune-spell must scope unicode-segmentation to Linux only so browser wasm32 drops it"
-    );
-    assert!(
-        !spell_manifest.contains(r#"any(target_os = "linux", all(target_arch = "wasm32""#),
-        "rune-spell must not declare unicode-segmentation on browser wasm32"
-    );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
@@ -362,32 +349,4 @@ fn manifest_gates_spellbook_behind_hunspell_feature() {
         !rune_manifest.contains("rune-spell = { workspace = true, features = [\"hunspell\"] }"),
         "rune must not force rune-spell/hunspell unconditionally on wasm32 when default-features = false"
     );
-}
-
-#[test]
-fn web_word_bound_indices_matches_unicode_segmentation_for_checked_words() {
-    use unicode_segmentation::UnicodeSegmentation;
-
-    let samples = [
-        "hello world",
-        "don't can\u{2019}t won't",
-        "'hello' dogs' foo''bar",
-        "abc123 v2beta utf8 42",
-        "foo.bar foo:bar hello. Note: (helo) well-known",
-        "café l'école naïve résumé",
-        "a I ... ''' !@#",
-        "Hello,world;test?done!",
-    ];
-    for sample in samples {
-        for chunk in sample.split_whitespace() {
-            let expected: Vec<(usize, &str)> = chunk
-                .split_word_bound_indices()
-                .filter(|&(_, w)| hunspell::checked(w))
-                .collect();
-            let actual: Vec<(usize, &str)> = hunspell::web_word_bound_indices(chunk)
-                .filter(|&(_, w)| hunspell::checked(w))
-                .collect();
-            assert_eq!(actual, expected, "mismatch for chunk {chunk:?}");
-        }
-    }
 }

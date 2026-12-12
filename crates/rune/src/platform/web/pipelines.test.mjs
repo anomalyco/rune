@@ -8,9 +8,13 @@ import {
     divert,
     endReplay,
     entriesCount,
+    groupScopeOk,
+    popGroupScope,
+    pushGroupScope,
     rangeReady,
     replayMissed,
     settle,
+    settleGroupScopes,
 } from './pipelines.js';
 
 async function withGlobals(overrides, fn) {
@@ -420,5 +424,55 @@ test('beginPartialReplay isolates optional effect failures while replaying core 
         assert.equal(replayMissed(diverted), true);
         assert.equal(counts.syncPipe, 1);
         endReplay(diverted);
+    });
+});
+
+test('pushGroupScope/popGroupScope isolates optional group validation errors per group', async () => {
+    class ScopedGpuDevice {
+        constructor() {
+            this.stack = [];
+            this.pendingError = null;
+        }
+        pushErrorScope(filter) {
+            this.stack.push({ filter, error: null });
+        }
+        recordValidationError(message) {
+            for (let i = this.stack.length - 1; i >= 0; i--) {
+                if (this.stack[i].filter === 'validation' && !this.stack[i].error) {
+                    this.stack[i].error = { message };
+                    return;
+                }
+            }
+            this.pendingError = message;
+        }
+        popErrorScope() {
+            const top = this.stack.pop();
+            return Promise.resolve(top ? top.error : null);
+        }
+        createRenderPipeline() { return { standIn: true }; }
+        createRenderPipelineAsync(desc) { return Promise.resolve({ async: desc.label }); }
+    }
+
+    await withGlobals({ GPUDevice: ScopedGpuDevice }, async () => {
+        const device = new ScopedGpuDevice();
+        const diverted = divert(device);
+
+        const pushedOk = pushGroupScope(device);
+        assert.equal(pushedOk, true);
+        const okScopeIdx = popGroupScope(diverted, pushedOk);
+
+        const pushedBad = pushGroupScope(device);
+        assert.equal(pushedBad, true);
+        device.recordValidationError('invalid optional shader module');
+        const badScopeIdx = popGroupScope(diverted, pushedBad);
+
+        assert.equal(device.stack.length, 0);
+        assert.equal(device.pendingError, null);
+        const settledScopes = await settleGroupScopes(diverted);
+        assert.equal(groupScopeOk(settledScopes, okScopeIdx), true);
+        assert.equal(groupScopeOk(settledScopes, badScopeIdx), false);
+        assert.equal(groupScopeOk(settledScopes, -1), true);
+        endReplay(diverted);
+        assert.equal(diverted.groupScopes.length, 0);
     });
 });

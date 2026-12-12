@@ -84,6 +84,11 @@ impl Renderer {
         }
     }
 
+    /// Marks the compact gray-glyph stream unsupported so Frame 1 stays on the wide stream
+    /// without retrying a synchronous compile after async WebGPU pre-warming failed.
+    #[doc(hidden)]
+    pub fn mark_compact_glyphs_failed(&mut self) { self.apply_compact_lifecycle(CompactLifecycleEvent::Failed); }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn build_spawn_event(
         &self,

@@ -23,6 +23,14 @@ extern "C" {
     fn divert(device: &JsValue) -> JsValue;
     #[wasm_bindgen(js_name = entriesCount)]
     fn entries_count(diverted: &JsValue) -> u32;
+    #[wasm_bindgen(js_name = pushGroupScope)]
+    fn push_group_scope(device: &JsValue) -> bool;
+    #[wasm_bindgen(js_name = popGroupScope)]
+    fn pop_group_scope(diverted: &JsValue, pushed: bool) -> i32;
+    #[wasm_bindgen(js_name = settleGroupScopes)]
+    fn settle_group_scopes(diverted: &JsValue) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = groupScopeOk)]
+    fn group_scope_ok(scopes: &JsValue, index: i32) -> bool;
     fn settle(diverted: &JsValue) -> js_sys::Promise;
     #[wasm_bindgen(js_name = rangeReady)]
     fn range_ready(diverted: &JsValue, pipelines: &JsValue, start: u32, end: u32) -> bool;
@@ -65,13 +73,38 @@ pub(super) fn surface_render_format(
     Some(super::web_math::select_surface_formats(preferred, &caps.formats, backend, srgb_blend).render)
 }
 
+/// Runs one optional Pass-1 discovery step inside its own WebGPU error scope so validation, OOM,
+/// or internal errors from optional shader modules or layouts stay isolated from the core uber
+/// pipeline. Returns `(end_entry_index, scope_index)`.
+fn discover_optional_group(diverted: &JsValue, device_js: &JsValue, build: impl FnOnce()) -> (u32, i32) {
+    struct ScopeGuard<'a> {
+        diverted: &'a JsValue,
+        pushed: bool,
+    }
+    impl Drop for ScopeGuard<'_> {
+        fn drop(&mut self) {
+            if self.pushed {
+                let _ = pop_group_scope(self.diverted, true);
+            }
+        }
+    }
+    let mut guard = ScopeGuard { diverted, pushed: push_group_scope(device_js) };
+    build();
+    let pushed = guard.pushed;
+    guard.pushed = false;
+    let scope = pop_group_scope(diverted, pushed);
+    (entries_count(diverted), scope)
+}
+
 /// Compiles the renderer's core, `CompactGlyphGpu` (`glyph_compact.wgsl`), and optional effect
 /// (`Isolation`, `BackdropBlur`, `LayerBlur`, `BlurAtlas`) WebGPU pipelines asynchronously for
 /// `format`, installs the exact compiled `GPUShaderModule`s, layouts, and `wgpu::RenderPipeline`s
 /// into `DevicePipelineCache`, and returns the live Pass-2 [`Renderer`] directly for `ReadyGpu`
-/// so Frame-1 text, fades, blurs, and popovers hit cached pipelines without blocking the browser
-/// main thread. Returns `None` when async compilation is unsupported or any core pipeline failed
-/// (leaving `DevicePipelineCache` untouched); any failed optional effect group is skipped cleanly.
+/// so Frame-1 text, fades, blurs, and popovers can reuse pre-compiled pipelines instead of
+/// compiling them synchronously on the main thread. Returns `None` when async compilation is
+/// unsupported or any core pipeline failed (leaving `DevicePipelineCache` untouched); any failed
+/// optional group is isolated in its own error scope and skipped cleanly (transitioning
+/// `CompactGlyphState` to `Failed` when `CompactGlyphGpu` warming fails).
 pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Renderer> {
     use crate::render::PrewarmEffects;
 
@@ -86,93 +119,103 @@ pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> 
     struct WarmPlan {
         effects: PrewarmEffects,
         core_end: u32,
-        compact_end: u32,
-        isolation_end: u32,
-        backdrop_end: u32,
-        layer_blur_end: u32,
-        blur_atlas_end: u32,
+        compact: (u32, i32),
+        isolation: (u32, i32),
+        backdrop: (u32, i32),
+        layer_blur: (u32, i32),
+        blur_atlas: (u32, i32),
     }
     let discovered = crate::render::without_pipeline_cache(|| {
         let mut renderer = Renderer::try_new(device, format)?;
         let core_end = entries_count(&diverted);
-        renderer.core.prewarm_compact_glyph_pipeline(device);
-        let compact_end = entries_count(&diverted);
+        let compact = discover_optional_group(&diverted, js, || {
+            renderer.core.prewarm_compact_glyph_pipeline(device);
+        });
         let effects = renderer.core.web_async_prewarm_effects();
-        if effects.contains(PrewarmEffects::ISOLATION) {
-            renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::ISOLATION);
-        }
-        let isolation_end = entries_count(&diverted);
-        if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
-            renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::BACKDROP_BLUR);
-        }
-        let backdrop_end = entries_count(&diverted);
-        if effects.contains(PrewarmEffects::LAYER_BLUR) {
-            renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::LAYER_BLUR);
-        }
-        let layer_blur_end = entries_count(&diverted);
-        if effects.contains(PrewarmEffects::LAYER_BLUR) {
-            renderer.core.prewarm_blur_atlas_for_cache(device, false);
-        }
-        let blur_atlas_end = entries_count(&diverted);
+        let isolation = if effects.contains(PrewarmEffects::ISOLATION) {
+            discover_optional_group(&diverted, js, || {
+                renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::ISOLATION);
+            })
+        } else {
+            (entries_count(&diverted), -1)
+        };
+        let backdrop = if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
+            discover_optional_group(&diverted, js, || {
+                renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::BACKDROP_BLUR);
+            })
+        } else {
+            (entries_count(&diverted), -1)
+        };
+        let layer_blur = if effects.contains(PrewarmEffects::LAYER_BLUR) {
+            discover_optional_group(&diverted, js, || {
+                renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::LAYER_BLUR);
+            })
+        } else {
+            (entries_count(&diverted), -1)
+        };
+        let blur_atlas = if effects.contains(PrewarmEffects::LAYER_BLUR) {
+            discover_optional_group(&diverted, js, || {
+                renderer.core.prewarm_blur_atlas_for_cache(device, false);
+            })
+        } else {
+            (entries_count(&diverted), -1)
+        };
         Ok::<(Renderer, WarmPlan), String>((
             renderer,
-            WarmPlan {
-                effects,
-                core_end,
-                compact_end,
-                isolation_end,
-                backdrop_end,
-                layer_blur_end,
-                blur_atlas_end,
-            },
+            WarmPlan { effects, core_end, compact, isolation, backdrop, layer_blur, blur_atlas },
         ))
     });
     // Always settle synchronously so temporary hooks on `device` are removed before awaiting.
     let settled = settle(&diverted);
+    let settled_scopes = settle_group_scopes(&diverted);
     divert_guard.active = false;
     drop(divert_guard);
     // Drop the discovery scaffold (atlases, buffers, stand-in pipelines) immediately before awaiting.
     let (discovered, plan) = discovered.ok()?;
     drop(discovered);
     let pipelines = wasm_bindgen_futures::JsFuture::from(settled).await.ok()?;
+    let scopes = wasm_bindgen_futures::JsFuture::from(settled_scopes).await.unwrap_or(JsValue::UNDEFINED);
     // Pass 2 (replay): run `Renderer::try_new` plus every optional group whose async pipelines
-    // resolved cleanly, with `DevicePipelineCache` enabled while `begin_partial_replay` hands
-    // back the exact `GPUShaderModule`s, layouts, and async-compiled `GPURenderPipeline`s from
-    // Pass 1. Return that live `Renderer` directly so `gpu_side` reuses it without a 3rd `try_new`.
+    // and WebGPU error scopes all succeeded, with `DevicePipelineCache` enabled while
+    // `begin_partial_replay` hands back the exact `GPUShaderModule`s, layouts, and async-compiled
+    // `GPURenderPipeline`s from Pass 1.
     if !begin_partial_replay(&diverted, &pipelines, plan.core_end) {
         return None;
     }
-    let replay_compact = range_ready(&diverted, &pipelines, plan.core_end, plan.compact_end);
+    let compact_scope_ok = group_scope_ok(&scopes, plan.compact.1);
+    let replay_compact = compact_scope_ok && range_ready(&diverted, &pipelines, plan.core_end, plan.compact.0);
+    let compact_attempted = plan.compact.0 > plan.core_end || !compact_scope_ok;
     let replay_isolation = plan.effects.contains(PrewarmEffects::ISOLATION)
-        && range_ready(&diverted, &pipelines, plan.compact_end, plan.isolation_end);
+        && group_scope_ok(&scopes, plan.isolation.1)
+        && range_ready(&diverted, &pipelines, plan.compact.0, plan.isolation.0);
     let replay_backdrop = plan.effects.contains(PrewarmEffects::BACKDROP_BLUR)
-        && range_ready(&diverted, &pipelines, plan.isolation_end, plan.backdrop_end);
+        && group_scope_ok(&scopes, plan.backdrop.1)
+        && range_ready(&diverted, &pipelines, plan.isolation.0, plan.backdrop.0);
     let replay_layer_blur = plan.effects.contains(PrewarmEffects::LAYER_BLUR)
-        && range_ready(&diverted, &pipelines, plan.backdrop_end, plan.layer_blur_end);
+        && group_scope_ok(&scopes, plan.layer_blur.1)
+        && range_ready(&diverted, &pipelines, plan.backdrop.0, plan.layer_blur.0);
     let replay_blur_atlas = plan.effects.contains(PrewarmEffects::LAYER_BLUR)
-        && range_ready(&diverted, &pipelines, plan.layer_blur_end, plan.blur_atlas_end);
+        && group_scope_ok(&scopes, plan.blur_atlas.1)
+        && range_ready(&diverted, &pipelines, plan.layer_blur.0, plan.blur_atlas.0);
     let replay_guard = HookGuard { diverted: &diverted, active: true };
     let populated = Renderer::try_new(device, format).map(|mut renderer| {
         if replay_compact {
             renderer.core.prewarm_compact_glyph_pipeline(device);
+        } else if compact_attempted {
+            renderer.core.mark_compact_glyphs_failed();
         }
-        let mut warmed = PrewarmEffects::NONE;
         if replay_isolation {
             renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::ISOLATION);
-            warmed |= PrewarmEffects::ISOLATION;
         }
         if replay_backdrop {
             renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::BACKDROP_BLUR);
-            warmed |= PrewarmEffects::BACKDROP_BLUR;
         }
         if replay_layer_blur {
             renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::LAYER_BLUR);
-            warmed |= PrewarmEffects::LAYER_BLUR;
         }
         if replay_blur_atlas {
             renderer.core.prewarm_blur_atlas_for_cache(device, true);
         }
-        renderer.core.note_web_async_effects_warmed(warmed);
         renderer
     });
     let missed = replay_missed(&diverted);

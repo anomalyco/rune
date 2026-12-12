@@ -566,7 +566,6 @@ pub const WEB_ASYNC_DEFAULT: PrewarmEffects = PrewarmEffects::ISOLATION
 #[derive(Default)]
 pub struct EffectWarm {
     pub wanted: PrewarmEffects,
-    pub warmed: PrewarmEffects,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -575,44 +574,14 @@ impl EffectWarm {
         self.wanted = wanted;
     }
 
-    pub fn shader_changed(&mut self) {
-        self.warmed = PrewarmEffects::NONE;
-    }
-
-    /// Effects to pre-warm asynchronously on browser WebGPU for the current shader: includes
-    /// [`WEB_ASYNC_DEFAULT`] plus any extra effects named via `set_prewarm_effects`, minus those
-    /// already warmed.
-    pub fn pending_web_async(&self) -> PrewarmEffects {
-        self.wanted.with(WEB_ASYNC_DEFAULT).without(self.warmed)
-    }
-
-    /// Records effects whose pipelines have been populated for the current shader.
-    pub fn note_warmed(&mut self, effects: PrewarmEffects) {
-        self.warmed |= effects;
-    }
+    pub fn shader_changed(&mut self) {}
 }
 
 impl Renderer {
     /// Returns the optional effect pipelines to warm asynchronously on browser WebGPU.
     #[doc(hidden)]
     pub fn web_async_prewarm_effects(&self) -> PrewarmEffects {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.effect_warm.pending_web_async()
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.effect_warm.wanted.with(WEB_ASYNC_DEFAULT)
-        }
-    }
-
-    /// Records effects whose pipelines were populated asynchronously on browser WebGPU.
-    #[doc(hidden)]
-    pub fn note_web_async_effects_warmed(&mut self, effects: PrewarmEffects) {
-        #[cfg(target_arch = "wasm32")]
-        self.effect_warm.note_warmed(effects);
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = effects;
+        self.effect_warm.wanted.with(WEB_ASYNC_DEFAULT)
     }
 
     /// Builds (and caches in `DevicePipelineCache` unless bypassed via `without_pipeline_cache`)
@@ -681,7 +650,6 @@ impl Renderer {
                     ensure_uber(layer_fmt, "vs", Blend::PlusLighter);
                 }
             }
-            drop(ensure_uber);
             if self.shader.is_none() && shader.is_some() {
                 self.shader = shader;
             }
