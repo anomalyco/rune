@@ -101,10 +101,25 @@ fn os_release_parses_quoted_unquoted_and_escaped_fields() {
     assert_eq!(os.patch(), Some(3));
     assert_eq!(os.to_string(), "Alpine Linux 3.20.3");
 
-    let escaped = "NAME=\"Foo \\\"Bar\\\" OS\"\nVERSION_ID=\"1.0\"\n";
-    let os = parse_os_release(escaped).unwrap();
-    assert_eq!(os.name(), "Foo \"Bar\" OS");
-    assert_eq!(os.to_string(), "Foo \"Bar\" OS 1.0");
+    // Double-quoted: unescapes only \", \\, \$, and \`, keeping other \x intact.
+    let double_quoted = "NAME=\"Foo \\\"Bar\\\" \\$1 \\`ok\\` \\\\ \\n\"\nVERSION_ID=\"1.0\"\n";
+    let os = parse_os_release(double_quoted).unwrap();
+    assert_eq!(os.name(), "Foo \"Bar\" $1 `ok` \\ \\n");
+    assert_eq!(os.to_string(), "Foo \"Bar\" $1 `ok` \\ \\n 1.0");
+
+    // Single-quoted: literal, no backslash unescaping.
+    let single_quoted = "NAME='Literal \\\" \\$ \\\\ \\n'\nVERSION_ID='2.0'\n";
+    let os = parse_os_release(single_quoted).unwrap();
+    assert_eq!(os.name(), "Literal \\\" \\$ \\\\ \\n");
+    assert_eq!(os.version(), "2.0");
+
+    // Unquoted: unescapes backslash-escaped characters (spaces, punctuation, backslashes).
+    let unquoted = "NAME=Custom\\ Linux\\ \\(Dev\\)\\ \\\\x\nVERSION_ID=9\\.1\n";
+    let os = parse_os_release(unquoted).unwrap();
+    assert_eq!(os.name(), "Custom Linux (Dev) \\x");
+    assert_eq!(os.version(), "9.1");
+    assert_eq!(os.major(), Some(9));
+    assert_eq!(os.minor(), Some(1));
 }
 
 #[test]
@@ -179,7 +194,7 @@ fn android_and_uname_fallbacks_parse_cleanly() {
     assert_eq!(from_uname("", ""), None);
 }
 
-#[cfg(any(target_vendor = "apple", windows, unix))]
+#[cfg(any(target_vendor = "apple", windows, all(unix, not(target_arch = "wasm32"))))]
 #[test]
 fn os_version_smoke_and_cached_zero_alloc() {
     let first = os_version().expect("os_version should succeed on host target");
@@ -214,7 +229,7 @@ fn os_version_smoke_and_cached_zero_alloc() {
     assert!(std::ptr::eq(first, second));
 }
 
-#[cfg(not(any(target_vendor = "apple", windows, unix)))]
+#[cfg(not(any(target_vendor = "apple", windows, all(unix, not(target_arch = "wasm32")))))]
 #[test]
 fn os_version_is_none_on_unsupported_targets() {
     assert_eq!(os_version(), None);

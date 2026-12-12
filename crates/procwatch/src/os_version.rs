@@ -19,7 +19,7 @@ pub struct OsVersion {
 }
 
 impl OsVersion {
-    #[cfg(any(unix, test))]
+    #[cfg(any(all(unix, not(target_arch = "wasm32")), test))]
     fn from_dotted(name: impl Into<String>, version: impl Into<String>) -> Self {
         let version = version.into();
         let (major, minor, patch) = parse_dotted_version(&version);
@@ -74,15 +74,15 @@ impl fmt::Display for OsVersion {
 ///   application manifest).
 /// - Linux: `/etc/os-release` (falling back to `/usr/lib/os-release` and then `uname`).
 /// - Android: `__system_property_get("ro.build.version.release")` (falling back to `uname`).
-/// - Other Unix targets: `uname`.
+/// - Other non-Wasm Unix targets: `uname`.
 /// - Web (`wasm32`) and other targets: `None`.
 pub fn os_version() -> Option<&'static OsVersion> {
-    #[cfg(any(target_vendor = "apple", windows, unix))]
+    #[cfg(any(target_vendor = "apple", windows, all(unix, not(target_arch = "wasm32"))))]
     {
         static OS_VERSION: std::sync::OnceLock<Option<OsVersion>> = std::sync::OnceLock::new();
         OS_VERSION.get_or_init(query_os_version).as_ref()
     }
-    #[cfg(not(any(target_vendor = "apple", windows, unix)))]
+    #[cfg(not(any(target_vendor = "apple", windows, all(unix, not(target_arch = "wasm32")))))]
     {
         None
     }
@@ -112,7 +112,7 @@ fn contains_version_token(haystack: &str, needle: &str) -> bool {
 
 /// Parses up to three leading dotted numeric components (`major[.minor[.patch]]`) from a version
 /// string such as `"26.2"`, `"15.4.1"`, `"24.04"`, or `"6.8.0-45-generic"`.
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_arch = "wasm32")), test))]
 pub(crate) fn parse_dotted_version(s: &str) -> (Option<u32>, Option<u32>, Option<u32>) {
     let s = s.trim();
     if s.is_empty() {
@@ -187,6 +187,10 @@ pub(crate) fn parse_os_release(contents: &str) -> Option<OsVersion> {
 #[cfg(any(target_os = "linux", test))]
 fn non_empty(s: String) -> Option<String> { (!s.is_empty()).then_some(s) }
 
+/// Unquotes an `os-release(5)` assignment value using shell-compatible quoting rules:
+/// - double-quoted: unescapes only `\"`, `\\`, `\$`, and `` \` `` (leaving other `\x` intact);
+/// - single-quoted: literal bytes with no unescaping;
+/// - unquoted: unescapes backslash-escaped characters (`\x` -> `x`).
 #[cfg(any(target_os = "linux", test))]
 fn unquote_os_release_value(raw: &str) -> String {
     let raw = raw.trim();
@@ -195,8 +199,13 @@ fn unquote_os_release_value(raw: &str) -> String {
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
             if c == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
+                match chars.next() {
+                    Some(esc @ ('"' | '\\' | '$' | '`')) => out.push(esc),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
                 }
             } else {
                 out.push(c);
@@ -207,7 +216,20 @@ fn unquote_os_release_value(raw: &str) -> String {
     if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         return inner.trim().to_owned();
     }
-    raw.to_owned()
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_owned()
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -216,7 +238,7 @@ pub(crate) fn from_android_release(raw: &str) -> Option<OsVersion> {
     (!version.is_empty()).then(|| OsVersion::from_dotted("Android", version))
 }
 
-#[cfg(any(all(unix, not(target_vendor = "apple")), test))]
+#[cfg(any(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")), test))]
 pub(crate) fn from_uname(sysname: &str, release: &str) -> Option<OsVersion> {
     let (name, version) = (sysname.trim(), release.trim());
     if name.is_empty() && version.is_empty() {
@@ -236,26 +258,49 @@ const fn apple_os_name() -> &'static str {
 }
 
 #[cfg(target_vendor = "apple")]
+fn parse_apple_sysctl_bytes(slice: &[u8]) -> Option<OsVersion> {
+    if slice.is_empty() {
+        return None;
+    }
+    let slice = slice.split(|&b| b == 0).next().unwrap_or(slice);
+    from_apple_product_version(apple_os_name(), std::str::from_utf8(slice).ok()?)
+}
+
+#[cfg(target_vendor = "apple")]
 #[allow(unsafe_code)]
 fn query_os_version() -> Option<OsVersion> {
+    const MAX_LEN: usize = 1024;
+    let name = c"kern.osproductversion".as_ptr();
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: `sysctlbyname` writes at most `len` bytes into `buf` and updates `len`.
     let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.osproductversion".as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
+        libc::sysctlbyname(name, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
     };
-    if rc != 0 || len == 0 {
+    if rc == 0 {
+        return parse_apple_sysctl_bytes(&buf[..len.min(buf.len())]);
+    }
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
         return None;
     }
-    let slice = &buf[..len.min(buf.len())];
-    let slice = slice.split(|&b| b == 0).next().unwrap_or(slice);
-    from_apple_product_version(apple_os_name(), std::str::from_utf8(slice).ok()?)
+    let mut needed = 0usize;
+    // SAFETY: passing a null output pointer queries the required byte length into `needed`.
+    let rc = unsafe {
+        libc::sysctlbyname(name, std::ptr::null_mut(), &mut needed, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 || needed == 0 || needed > MAX_LEN {
+        return None;
+    }
+    let mut heap = vec![0u8; needed];
+    let mut got = heap.len();
+    // SAFETY: `heap` has `got` writable bytes; `sysctlbyname` writes at most `got` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(name, heap.as_mut_ptr().cast(), &mut got, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    parse_apple_sysctl_bytes(&heap[..got.min(heap.len())])
 }
 
 #[cfg(windows)]
@@ -355,16 +400,20 @@ fn query_os_version() -> Option<OsVersion> {
     query_uname(Some("Android"))
 }
 
-#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))))]
+#[cfg(all(
+    unix,
+    not(target_arch = "wasm32"),
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+))]
 fn query_os_version() -> Option<OsVersion> { query_uname(None) }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")))]
 fn c_chars_to_string(buf: &[std::ffi::c_char]) -> String {
     let bytes: Vec<u8> = buf.iter().map(|c| c.to_ne_bytes()[0]).take_while(|&b| b != 0).collect();
-    String::from_utf8_lossy(&bytes).trim().into_owned()
+    String::from_utf8_lossy(&bytes).trim().to_owned()
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")))]
 #[allow(unsafe_code)]
 fn query_uname(override_name: Option<&str>) -> Option<OsVersion> {
     let mut info = std::mem::MaybeUninit::<libc::utsname>::zeroed();
