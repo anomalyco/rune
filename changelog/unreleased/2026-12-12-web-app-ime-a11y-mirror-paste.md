@@ -1,0 +1,1 @@
+- `rune` (web): route app-IME `paste` events targeting non-editable accessibility mirror elements (such as a mirrored `<button>` or `<p>` holding an active DOM selection) through the shared clipboard paste handler so `Ctrl+V`/`Cmd+V` over a selection reaches `on_paste` without double-delivery or hijacking native inputs.

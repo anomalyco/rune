@@ -1,0 +1,490 @@
+//! Tests for web focus proxy semantic container projection (`co`, `cl`, `cms`, `cor`, `crc`,
+//! `ccc`, `rri`) and non-virtual / levelled ordered-set `[pos, size]` fallback.
+
+use serde_json::{Value, json};
+
+use crate::runtime::web_a11y::A11yMirror;
+use crate::{Cx, El, Env, GrowthSpec, Orientation, Runtime, ScrollSpec, col, el, row, text};
+
+fn focus_of<S: 'static>(rt: &mut Runtime<S>, mirror: &mut A11yMirror, key: &str) -> Value {
+    let key = key.to_owned();
+    rt.update(move |_, tx| tx.focus(key, true));
+    rt.frame(0.0);
+    serde_json::from_str(rt.core().web_a11y_focus(mirror).expect("focus proxy json"))
+        .expect("valid focus json")
+}
+
+#[test]
+fn web_focus_proxy_projects_container_roles_and_attributes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .w_full()
+            .gap(4.0)
+            .child(
+                col()
+                    .key("inbox")
+                    .role("list")
+                    .label("Inbox")
+                    .child(row().key("li-0").role("listitem").label("First").focusable(true).size(120.0, 24.0))
+                    .child(row().key("li-1").role("listitem").label("Second").focusable(true).size(120.0, 24.0)),
+            )
+            .child(
+                col()
+                    .key("fruits")
+                    .role("listbox")
+                    .label("Fruits")
+                    .multiselectable(true)
+                    .orientation(Orientation::Vertical)
+                    .child(row().key("opt-0").role("option").label("Apple").focusable(true).size(120.0, 24.0))
+                    .child(row().key("opt-1").role("option").label("Banana").focusable(true).size(120.0, 24.0)),
+            )
+            .child(
+                row()
+                    .key("tabs")
+                    .role("tablist")
+                    .label("Sections")
+                    .orientation(Orientation::Horizontal)
+                    .child(el().key("tab-0").role("tab").label("Code").focusable(true).size(80.0, 24.0))
+                    .child(el().key("tab-1").role("tab").label("Issues").focusable(true).size(80.0, 24.0)),
+            )
+            .child(
+                col()
+                    .key("file-menu")
+                    .role("menu")
+                    .label("File")
+                    .child(el().key("mi-0").role("menuitem").label("New").focusable(true).size(100.0, 24.0))
+                    .child(el().key("mi-1").role("menuitemcheckbox").label("Wrap").focusable(true).size(100.0, 24.0))
+                    .child(el().key("mi-2").role("menuitemradio").label("Spaces").focusable(true).size(100.0, 24.0)),
+            )
+            .child(
+                row()
+                    .key("top-bar")
+                    .role("menubar")
+                    .label("Application")
+                    .child(el().key("mb-0").role("menuitem").label("Edit").focusable(true).size(80.0, 24.0)),
+            )
+            .child(
+                row()
+                    .key("size-group")
+                    .role("radiogroup")
+                    .label("Size")
+                    .orientation(Orientation::Horizontal)
+                    .child(el().key("rad-0").role("radio").label("Small").focusable(true).size(60.0, 24.0))
+                    .child(el().key("rad-1").role("radio").label("Large").focusable(true).size(60.0, 24.0)),
+            )
+            .child(
+                col()
+                    .key("news")
+                    .role("feed")
+                    .label("Updates")
+                    .child(el().key("art-0").role("article").label("Release 1").focusable(true).size(160.0, 24.0))
+                    .child(el().key("art-1").role("article").label("Release 2").focusable(true).size(160.0, 24.0)),
+            )
+            .child(
+                col()
+                    .key("sheet")
+                    .role("grid")
+                    .label("Budget")
+                    .multiselectable(true)
+                    .row_count(12)
+                    .column_count(4)
+                    .child(
+                        row()
+                            .key("grid-r1")
+                            .role("row")
+                            .row_index(2)
+                            .focusable(true)
+                            .size(200.0, 24.0)
+                            .child(
+                                el().key("cell-a")
+                                    .role("gridcell")
+                                    .label("Q1")
+                                    .column_index(1)
+                                    .focusable(true)
+                                    .size(80.0, 24.0),
+                            )
+                            .child(
+                                el().key("grid-plain-cell")
+                                    .role("cell")
+                                    .label("Q2")
+                                    .column_index(2)
+                                    .focusable(true)
+                                    .size(80.0, 24.0),
+                            )
+                            .child(
+                                el().key("col-hdr")
+                                    .role("columnheader")
+                                    .label("Amount")
+                                    .column_index(3)
+                                    .focusable(true)
+                                    .size(80.0, 24.0),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .key("tbl")
+                    .role("table")
+                    .label("Summary")
+                    .row_count(5)
+                    .column_count(3)
+                    .child(
+                        row()
+                            .key("tbl-r1")
+                            .role("row")
+                            .row_index(3)
+                            .child(
+                                el().key("tbl-cell")
+                                    .role("cell")
+                                    .label("Total")
+                                    .focusable(true)
+                                    .size(80.0, 24.0),
+                            )
+                            .child(
+                                el().key("row-hdr")
+                                    .role("rowheader")
+                                    .label("EMEA")
+                                    .focusable(true)
+                                    .size(80.0, 24.0),
+                            ),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    let li = focus_of(&mut rt, &mut mirror, "li-0");
+    assert_eq!(li["o"], json!("listitem"));
+    assert_eq!(li["co"], json!("list"));
+    assert_eq!(li["cl"], json!("Inbox"));
+    assert_eq!(li["n"], json!([1, 2]));
+
+    let opt = focus_of(&mut rt, &mut mirror, "opt-1");
+    assert_eq!(opt["o"], json!("option"));
+    assert_eq!(opt["co"], json!("listbox"));
+    assert_eq!(opt["cl"], json!("Fruits"));
+    assert_eq!(opt["cms"], json!(true));
+    assert_eq!(opt["cor"], json!("vertical"));
+    assert_eq!(opt["n"], json!([2, 2]));
+
+    let tab = focus_of(&mut rt, &mut mirror, "tab-0");
+    assert_eq!(tab["o"], json!("tab"));
+    assert_eq!(tab["co"], json!("tablist"));
+    assert_eq!(tab["cl"], json!("Sections"));
+    assert_eq!(tab["cor"], json!("horizontal"));
+    assert_eq!(tab["n"], json!([1, 2]));
+
+    // Mixed menuitem / menuitemcheckbox / menuitemradio count together inside `menu`.
+    let mi = focus_of(&mut rt, &mut mirror, "mi-1");
+    assert_eq!(mi["o"], json!("menuitemcheckbox"));
+    assert_eq!(mi["co"], json!("menu"));
+    assert_eq!(mi["cl"], json!("File"));
+    assert_eq!(mi["n"], json!([2, 3]));
+
+    let mb = focus_of(&mut rt, &mut mirror, "mb-0");
+    assert_eq!(mb["o"], json!("menuitem"));
+    assert_eq!(mb["co"], json!("menubar"));
+    assert_eq!(mb["cl"], json!("Application"));
+    assert_eq!(mb["n"], json!([1, 1]));
+
+    let rad = focus_of(&mut rt, &mut mirror, "rad-1");
+    assert_eq!(rad["o"], json!("radio"));
+    assert_eq!(rad["co"], json!("radiogroup"));
+    assert_eq!(rad["cl"], json!("Size"));
+    assert_eq!(rad["cor"], json!("horizontal"));
+    assert_eq!(rad["n"], json!([2, 2]));
+
+    let art = focus_of(&mut rt, &mut mirror, "art-1");
+    assert_eq!(art["o"], json!("article"));
+    assert_eq!(art["co"], json!("feed"));
+    assert_eq!(art["cl"], json!("Updates"));
+    assert_eq!(art["n"], json!([2, 2]));
+
+    let grid_row = focus_of(&mut rt, &mut mirror, "grid-r1");
+    assert_eq!(grid_row["o"], json!("row"));
+    assert_eq!(grid_row["co"], json!("grid"));
+    assert_eq!(grid_row["cl"], json!("Budget"));
+    assert_eq!(grid_row["cms"], json!(true));
+    assert_eq!(grid_row["crc"], json!(12));
+    assert_eq!(grid_row["ccc"], json!(4));
+    assert_eq!(grid_row.get("n"), None, "plain grid rows are not ordered-set items");
+
+    let cell = focus_of(&mut rt, &mut mirror, "cell-a");
+    assert_eq!(cell["o"], json!("gridcell"));
+    assert_eq!(cell["co"], json!("grid"));
+    assert_eq!(cell["cl"], json!("Budget"));
+    assert_eq!(cell["crc"], json!(12));
+    assert_eq!(cell["ccc"], json!(4));
+    assert_eq!(cell["rri"], json!(2));
+    assert_eq!(cell["ci"], json!(1));
+    assert_eq!(cell.get("n"), None);
+
+    let grid_plain_cell = focus_of(&mut rt, &mut mirror, "grid-plain-cell");
+    assert_eq!(grid_plain_cell["o"], json!("gridcell"));
+    assert_eq!(grid_plain_cell["co"], json!("grid"));
+    assert_eq!(grid_plain_cell["rri"], json!(2));
+
+    let col_hdr = focus_of(&mut rt, &mut mirror, "col-hdr");
+    assert_eq!(col_hdr["o"], json!("columnheader"));
+    assert_eq!(col_hdr["co"], json!("grid"));
+    assert_eq!(col_hdr["rri"], json!(2));
+
+    let tbl_cell = focus_of(&mut rt, &mut mirror, "tbl-cell");
+    assert_eq!(tbl_cell["o"], json!("cell"));
+    assert_eq!(tbl_cell["co"], json!("table"));
+    assert_eq!(tbl_cell["cl"], json!("Summary"));
+    assert_eq!(tbl_cell["crc"], json!(5));
+    assert_eq!(tbl_cell["ccc"], json!(3));
+    assert_eq!(tbl_cell["rri"], json!(3));
+
+    let row_hdr = focus_of(&mut rt, &mut mirror, "row-hdr");
+    assert_eq!(row_hdr["o"], json!("rowheader"));
+    assert_eq!(row_hdr["co"], json!("table"));
+    assert_eq!(row_hdr["rri"], json!(3));
+}
+
+#[test]
+fn web_focus_proxy_counts_live_non_virtual_peers_and_levelled_tree_branches() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .w_full()
+            .gap(4.0)
+            // Non-virtual list with hidden, inert, zero-opacity, non-item heading, and nested sublist.
+            .child(
+                col()
+                    .key("tasks")
+                    .role("list")
+                    .label("Tasks")
+                    .child(text("Header").key("list-hdr").role("heading").level(2))
+                    .child(
+                        col()
+                            .key("t0")
+                            .role("listitem")
+                            .label("Alpha")
+                            .focusable(true)
+                            .size(160.0, 24.0)
+                            .child(
+                                col()
+                                    .key("sub-list")
+                                    .role("list")
+                                    .label("Subtasks")
+                                    .child(el().key("sub-0").role("listitem").label("Sub A").focusable(true).size(120.0, 20.0))
+                                    .child(el().key("sub-1").role("listitem").label("Sub B").focusable(true).size(120.0, 20.0)),
+                            ),
+                    )
+                    .child(el().key("t-hidden").role("listitem").label("Hidden").a11y_hidden().size(120.0, 20.0))
+                    .child(el().key("t-inert").role("listitem").label("Inert").inert().size(120.0, 20.0))
+                    .child(el().key("t-zero").role("listitem").label("Invisible").opacity(0.0).size(120.0, 20.0))
+                    .child(el().key("t1").role("listitem").label("Beta").focusable(true).size(160.0, 24.0))
+                    .child(el().key("t2").role("listitem").label("Gamma").focusable(true).size(160.0, 24.0)),
+            )
+            // Flat levelled tree: 2 level-1 roots; first root has 2 level-2 children (first has a level-3 child);
+            // second root has 1 level-2 child plus a hidden level-2 sibling.
+            .child(
+                col()
+                    .key("explorer")
+                    .role("tree")
+                    .label("Files")
+                    .child(el().key("src").role("treeitem").label("src").level(1).focusable(true).size(120.0, 20.0))
+                    .child(el().key("mod-a").role("treeitem").label("a.rs").level(2).focusable(true).size(120.0, 20.0))
+                    .child(el().key("mod-a1").role("treeitem").label("a1.rs").level(3).focusable(true).size(120.0, 20.0))
+                    .child(el().key("mod-b").role("treeitem").label("b.rs").level(2).focusable(true).size(120.0, 20.0))
+                    .child(el().key("docs").role("treeitem").label("docs").level(1).focusable(true).size(120.0, 20.0))
+                    .child(el().key("doc-hid").role("treeitem").label("draft.md").level(2).a11y_hidden().size(120.0, 20.0))
+                    .child(el().key("doc-0").role("treeitem").label("guide.md").level(2).focusable(true).size(120.0, 20.0)),
+            )
+            // Unlevelled tree with keyed layout wrappers (`col().key(...)`) vs intentional semantic
+            // `role("group")` branch: keyed wrappers must not fragment peers into 1 of 1.
+            .child(
+                col()
+                    .key("keyed-tree")
+                    .role("tree")
+                    .label("Project")
+                    .child(
+                        col()
+                            .key("wrap-0")
+                            .child(el().key("kt-0").role("treeitem").label("Cargo.toml").focusable(true).size(120.0, 20.0)),
+                    )
+                    .child(
+                        col()
+                            .key("wrap-1")
+                            .child(el().key("kt-1").role("treeitem").label("src").focusable(true).size(120.0, 20.0)),
+                    )
+                    .child(
+                        col()
+                            .key("src-branch")
+                            .role("group")
+                            .child(
+                                col()
+                                    .key("sub-wrap-0")
+                                    .child(el().key("kt-sub-0").role("treeitem").label("main.rs").focusable(true).size(120.0, 20.0)),
+                            )
+                            .child(
+                                col()
+                                    .key("sub-wrap-1")
+                                    .child(el().key("kt-sub-1").role("treeitem").label("lib.rs").focusable(true).size(120.0, 20.0)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("wrap-2")
+                            .child(el().key("kt-2").role("treeitem").label("README.md").focusable(true).size(120.0, 20.0)),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    // Outer list has 3 live items (Alpha, Beta, Gamma); hidden/inert/zero/heading/sublist excluded.
+    let t0 = focus_of(&mut rt, &mut mirror, "t0");
+    assert_eq!((t0["co"].as_str(), t0["cl"].as_str(), &t0["n"]), (Some("list"), Some("Tasks"), &json!([1, 3])));
+    let t2 = focus_of(&mut rt, &mut mirror, "t2");
+    assert_eq!((t2["co"].as_str(), &t2["n"]), (Some("list"), &json!([3, 3])));
+
+    // Nested sublist counts only its own 2 items and uses its own label.
+    let sub1 = focus_of(&mut rt, &mut mirror, "sub-1");
+    assert_eq!((sub1["co"].as_str(), sub1["cl"].as_str(), &sub1["n"]), (Some("list"), Some("Subtasks"), &json!([2, 2])));
+
+    // Flat levelled tree: level 1 has 2 roots (src, docs).
+    let src = focus_of(&mut rt, &mut mirror, "src");
+    assert_eq!((src["co"].as_str(), src["cl"].as_str(), &src["l"], &src["n"]), (Some("tree"), Some("Files"), &json!(1), &json!([1, 2])));
+    let docs = focus_of(&mut rt, &mut mirror, "docs");
+    assert_eq!((&docs["l"], &docs["n"]), (&json!(1), &json!([2, 2])));
+
+    // Level 2 under `src`: a.rs (1 of 2) and b.rs (2 of 2), skipping deeper level 3 a1.rs.
+    let mod_a = focus_of(&mut rt, &mut mirror, "mod-a");
+    assert_eq!((&mod_a["l"], &mod_a["n"]), (&json!(2), &json!([1, 2])));
+    let mod_b = focus_of(&mut rt, &mut mirror, "mod-b");
+    assert_eq!((&mod_b["l"], &mod_b["n"]), (&json!(2), &json!([2, 2])));
+
+    // Level 3 under `a.rs`: 1 of 1.
+    let mod_a1 = focus_of(&mut rt, &mut mirror, "mod-a1");
+    assert_eq!((&mod_a1["l"], &mod_a1["n"]), (&json!(3), &json!([1, 1])));
+
+    // Level 2 under `docs`: 1 of 1 (hidden sibling excluded, earlier `src` branch excluded).
+    let doc0 = focus_of(&mut rt, &mut mirror, "doc-0");
+    assert_eq!((&doc0["l"], &doc0["n"]), (&json!(2), &json!([1, 1])));
+
+    // Unlevelled tree with keyed layout wrappers counts all 3 root items together (excluding
+    // items inside the explicit semantic `role("group")` branch).
+    let kt0 = focus_of(&mut rt, &mut mirror, "kt-0");
+    assert_eq!((kt0["co"].as_str(), kt0["cl"].as_str(), &kt0["n"]), (Some("tree"), Some("Project"), &json!([1, 3])));
+    let kt2 = focus_of(&mut rt, &mut mirror, "kt-2");
+    assert_eq!((kt2["co"].as_str(), &kt2["n"]), (Some("tree"), &json!([3, 3])));
+
+    // Items inside the explicit semantic `role("group")` branch count within that branch (even
+    // when individually wrapped in keyed layout containers).
+    let kt_sub0 = focus_of(&mut rt, &mut mirror, "kt-sub-0");
+    assert_eq!((kt_sub0["co"].as_str(), &kt_sub0["n"]), (Some("tree"), &json!([1, 2])));
+    let kt_sub1 = focus_of(&mut rt, &mut mirror, "kt-sub-1");
+    assert_eq!((kt_sub1["co"].as_str(), &kt_sub1["n"]), (Some("tree"), &json!([2, 2])));
+}
+
+#[test]
+fn web_focus_proxy_preserves_virtual_and_explicit_set_pos_and_omits_standalone_containers() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .w_full()
+            .gap(4.0)
+            // Virtual listbox with 40 total items (only viewport slice mounted): must report [1, 40].
+            .child(
+                col()
+                    .size(300.0, 120.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("vlist")
+                            .role("listbox")
+                            .label("Virtual Options")
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                40,
+                                30.0,
+                                |_: &(), i| format!("vopt-{i}").into(),
+                                |_: &(), i| {
+                                    let item = row()
+                                        .role("option")
+                                        .label(format!("Option {i}"))
+                                        .focusable(true)
+                                        .h(30.0);
+                                    if i == 1 { item.position_in_set(7, 99) } else { item }
+                                },
+                            ),
+                    ),
+            )
+            // Standalone controls & button inside a list item must omit container fields.
+            .child(
+                col()
+                    .key("outer-list")
+                    .role("list")
+                    .label("Outer")
+                    .child(
+                        row()
+                            .key("row-with-btn")
+                            .role("listitem")
+                            .label("Row")
+                            .child(
+                                el().key("inner-btn")
+                                    .role("button")
+                                    .label("Delete")
+                                    .focusable(true)
+                                    .on_press(|_: &mut ()| {})
+                                    .size(80.0, 24.0),
+                            ),
+                    ),
+            )
+            .child(
+                el().key("standalone-btn")
+                    .role("button")
+                    .label("Save")
+                    .focusable(true)
+                    .on_press(|_: &mut ()| {})
+                    .size(80.0, 24.0),
+            )
+            .child(
+                el().key("standalone-article")
+                    .role("article")
+                    .label("Post")
+                    .focusable(true)
+                    .size(120.0, 24.0),
+            )
+            .child(
+                el().key("orphan-li")
+                    .role("listitem")
+                    .label("Orphan")
+                    .focusable(true)
+                    .size(120.0, 24.0),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.016);
+    let mut mirror = A11yMirror::default();
+
+    // Virtual list reports total 40 (not just mounted slice), plus container role & label.
+    let v0 = focus_of(&mut rt, &mut mirror, "vopt-0");
+    assert_eq!(v0["o"], json!("option"));
+    assert_eq!(v0["co"], json!("listbox"));
+    assert_eq!(v0["cl"], json!("Virtual Options"));
+    assert_eq!(v0["n"], json!([1, 40]));
+
+    // Explicit `position_in_set` still wins over virtual and peer counts.
+    let v1 = focus_of(&mut rt, &mut mirror, "vopt-1");
+    assert_eq!(v1["n"], json!([7, 99]));
+
+    // Standalone controls, standalone article, and button inside a listitem emit no container fields.
+    for key in ["inner-btn", "standalone-btn", "standalone-article", "orphan-li"] {
+        let f = focus_of(&mut rt, &mut mirror, key);
+        for field in ["co", "cl", "cms", "cor", "crc", "ccc", "rri"] {
+            assert_eq!(f.get(field), None, "{key} must not emit {field}: {f}");
+        }
+    }
+}

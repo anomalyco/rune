@@ -1,7 +1,7 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextStyle, col, el, text};
 use rune_kit::{
     Button, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, DialogMetrics, Kit, Menu,
-    MenuEntry, MenuItem, MenuMetrics, Metrics, Popover, PopoverMetrics, PopupItem, PopupList,
+    MenuCheckPlacement, MenuEntry, MenuItem, MenuMetrics, Metrics, Popover, PopoverMetrics, PopupItem, PopupList,
     PopupRowMetrics, Radius, Select, SelectAppearance, SelectMetrics, root,
 };
 
@@ -46,6 +46,9 @@ fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
             border_width: 0.0,
             border_color: None,
             fill: None,
+            check_placement: MenuCheckPlacement::Trailing,
+            check_color: None,
+            selected_fill: None,
         },
     );
 
@@ -73,6 +76,9 @@ fn overlay_metrics_defaults_follow_radius_scale_and_sanitize_bad_floats() {
                 border_width: *bad,
                 border_color: None,
                 fill: None,
+                check_placement: MenuCheckPlacement::Trailing,
+                check_color: None,
+                selected_fill: None,
             });
             let mut layer = Vec::new();
             Dialog::new("d", "Title").open(true).fit().build(&k, &mut layer);

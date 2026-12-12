@@ -1,24 +1,24 @@
 use crate::{TextStyle, TextSystem};
 
 #[test]
-fn rest_evicts_previous_commit_layouts_while_active_keeps_two_commit_grace() {
+fn rest_evicts_previous_commit_layouts_while_active_keeps_within_stale_budget() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: shape 500 distinct paragraphs (large document).
-    for i in 0..500 {
-        let s = format!("Paragraph {i}: verifying active two-commit grace and rest-time eviction.");
+    // Commit 0: shape 70 distinct paragraphs (~300 KiB, fits inside STALE_BYTES on every target).
+    for i in 0..70 {
+        let s = format!("Paragraph {i}: verifying active stale LRU retention and rest eviction.");
         let _ = text.layout_rich(&s, &[], style, 1.0, Some(600.0));
     }
     text.end_commit();
-    assert_eq!(text.cached_layout_count(), 500);
+    assert_eq!(text.cached_layout_count(), 70);
 
     // Commit 1: replace with one small label (start page).
     let _ = text.layout_rich("Open a Markdown file", &[], style, 1.0, Some(600.0));
     text.end_commit();
 
-    // While active (no rest), the two-commit grace keeps the previous view's 500 layouts warm.
-    assert_eq!(text.cached_layout_count(), 501, "two-commit grace stays active before rest");
+    // While active (no rest), entries within STALE_BYTES stay warm across tab switches.
+    assert_eq!(text.cached_layout_count(), 71, "previous view fits inside STALE_BYTES before rest");
 
     // Once the window rests, layouts unused by the last commit are evicted and tables shrink.
     text.rest();
@@ -108,7 +108,7 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(350);
     // 22 entries * (361 * 40 + 1280) = 345,840 B (~338 KiB): exceeds 256 KiB while fitting
-    // comfortably inside the 384 KiB STALE_BYTES budget so inactive tabs return warm.
+    // comfortably inside STALE_BYTES on every target so inactive tabs return warm.
     let entries: Vec<String> = (0..22).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
@@ -161,15 +161,17 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     // Remove key 2.
     cache.remove(&2);
     assert_eq!(cache.total_bytes(), c1_big);
-    // Insert a stale entry and confirm `evict_to` skips when within budget and evicts when over.
+    // Insert a stale entry and confirm `evict_to` accounts for `map_bytes()` in its budget.
     let e3 = Entry::new(3, 0, 100, 3);
     let c3 = e3.cost as u64;
     cache.insert(3, e3);
-    evict_to(&mut cache, 5, (c1_big + c3) as usize);
-    assert_eq!(cache.len(), 2, "fits inside total byte budget");
+    let map_b = cache.map_bytes();
+    assert!(map_b > 0);
+    evict_to(&mut cache, 5, (c1_big + c3) as usize + map_b);
+    assert_eq!(cache.len(), 2, "fits inside total byte budget including map_bytes");
     assert_eq!(cache.total_bytes(), c1_big + c3);
-    evict_to(&mut cache, 5, c1_big as usize);
-    assert_eq!(cache.len(), 1, "oldest stale entry evicted once over budget");
+    evict_to(&mut cache, 5, (c1_big + c3) as usize);
+    assert_eq!(cache.len(), 1, "map_bytes counted in budget -> oldest stale entry evicted");
     assert!(cache.contains_key(&1));
     assert_eq!(cache.total_bytes(), c1_big);
     // Retain & clear keep total_bytes in sync.
@@ -201,11 +203,11 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     assert_eq!(take_shapes_retains(), 0, "within STALE_BYTES -> shapes.retain skipped");
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
 
-    // Superseding a layout that was not used this commit shrinks `layouts` and runs `shapes.retain`.
+    // Superseding a single layout removes its `shapes` entry in O(1) without sweeping `shapes`.
     let gone_shape = crate::shape_key("steady label 1", &[], style, 1.0, false, &[]);
     text.supersede(gone_shape);
     text.end_commit();
-    assert_eq!(take_shapes_retains(), 1, "superseded layout removed -> shapes.retain runs");
+    assert_eq!(take_shapes_retains(), 0, "single superseded eviction amortises shapes.retain");
     assert!(!text.shapes.contains_key(&gone_shape));
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
 
@@ -221,19 +223,17 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected);
 
-    // `evict` overflowing `STALE_BYTES` removes old layouts and runs `shapes.retain`.
+    // `evict` overflowing `STALE_BYTES` on age == 1 removes old layouts and runs `shapes.retain`.
     let pad = "x".repeat(4000);
     for i in 0..80 {
         text.layout_rich(&format!("bulk {i:03} {pad}"), &[], style, 1.0, None);
     }
     text.end_commit();
-    // Advance two commits so the 80 bulk layouts become stale (> 16 MiB total).
-    text.layout_rich("tiny", &[], style, 1.0, None);
-    text.end_commit();
+    // Next commit puts the 80 bulk layouts at age == 1 (> 12 MiB > STALE_BYTES), evicting immediately.
     take_shapes_retains();
     text.layout_rich("tiny", &[], style, 1.0, None);
     text.end_commit();
-    assert_eq!(take_shapes_retains(), 1, "stale eviction shrank layouts -> shapes.retain runs");
+    assert_eq!(take_shapes_retains(), 1, "stale eviction at age == 1 shrank layouts -> shapes.retain runs");
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
     let expected: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected);
@@ -258,45 +258,19 @@ fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
 }
 
 #[test]
-fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_commit() {
-    let mut text = TextSystem::default();
-    let style = TextStyle::new(14.0, 400.0);
-
-    // Commit 0: keep one mounted layout Rc alive and drop 300 others.
-    let held = text.layout_rich("Mounted memoized label from earlier commit", &[], style, 1.0, Some(400.0));
-    for i in 0..300 {
-        let s = format!("Stale paragraph {i} from an unmounted view");
-        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
-    }
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 301);
-
-    // Commit 1: small active view label (does not re-touch `held`).
-    drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 302);
-
-    // Soft active trim keeps both the held Rc layout and commit 1's label, dropping the 300 stale ones.
-    text.trim_unused();
-    assert_eq!(text.cached_layout_count(), 2, "trim_unused keeps held and last-commit layouts");
-    assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-
-    // Dropping the external Rc lets the next trim_unused reclaim it too.
-    drop(held);
-    text.trim_unused();
-    assert_eq!(text.cached_layout_count(), 1);
-}
-
-#[test]
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 384 << 10);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 96 << 10);
-    assert_eq!(STALE_ELISION_BYTES, 96 << 10);
-    assert_eq!(STALE_RUN_BYTES, 96 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 672 << 10);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (2 << 20, 512 << 10, 256 << 10, 256 << 10),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(
+        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (384 << 10, 96 << 10, 96 << 10, 96 << 10),
+    );
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -312,8 +286,8 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     let g = text.generation;
 
     // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry):
-    // 70 layouts (~1.42 MiB > 384 KiB) and 30 entries each (~623 KiB > 96 KiB) in secondary caches.
-    for i in 0..70u64 {
+    // 220 layouts (~4.46 MiB > 4 MiB) and 30 entries each (~623 KiB > 512 KiB / 256 KiB).
+    for i in 0..220u64 {
         text.layouts.insert(i + 1, Entry::new(base.clone(), g, 500, 0));
     }
     for i in 0..30u64 {
@@ -331,28 +305,28 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     text.end_commit();
 
     assert!(
-        text.layouts.total_bytes() <= STALE_BYTES as u64
-            && text.layouts.total_bytes() > (STALE_BYTES * 9 / 10) as u64,
-        "layouts outside 384 KiB stale budget: {}",
-        text.layouts.total_bytes(),
+        text.layouts.heap_bytes() <= STALE_BYTES
+            && text.layouts.heap_bytes() > STALE_BYTES * 9 / 10,
+        "layouts heap_bytes outside stale budget: {}",
+        text.layouts.heap_bytes(),
     );
     assert!(
-        text.paragraphs.total_bytes() <= STALE_PARAGRAPH_BYTES as u64
-            && text.paragraphs.total_bytes() > (STALE_PARAGRAPH_BYTES * 8 / 10) as u64,
-        "paragraphs outside 96 KiB stale budget: {}",
-        text.paragraphs.total_bytes(),
+        text.paragraphs.heap_bytes() <= STALE_PARAGRAPH_BYTES
+            && text.paragraphs.heap_bytes() > STALE_PARAGRAPH_BYTES * 8 / 10,
+        "paragraphs heap_bytes outside stale budget: {}",
+        text.paragraphs.heap_bytes(),
     );
     assert!(
-        text.elisions.total_bytes() <= STALE_ELISION_BYTES as u64
-            && text.elisions.total_bytes() > (STALE_ELISION_BYTES * 8 / 10) as u64,
-        "elisions outside 96 KiB stale budget: {}",
-        text.elisions.total_bytes(),
+        text.elisions.heap_bytes() <= STALE_ELISION_BYTES
+            && text.elisions.heap_bytes() > STALE_ELISION_BYTES * 8 / 10,
+        "elisions heap_bytes outside stale budget: {}",
+        text.elisions.heap_bytes(),
     );
     assert!(
-        text.runs.total_bytes() <= STALE_RUN_BYTES as u64
-            && text.runs.total_bytes() > (STALE_RUN_BYTES * 8 / 10) as u64,
-        "runs outside 96 KiB stale budget: {}",
-        text.runs.total_bytes(),
+        text.runs.heap_bytes() <= STALE_RUN_BYTES
+            && text.runs.heap_bytes() > STALE_RUN_BYTES * 8 / 10,
+        "runs heap_bytes outside stale budget: {}",
+        text.runs.heap_bytes(),
     );
 }
 

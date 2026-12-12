@@ -55,10 +55,33 @@ web-sys = { workspace = true, optional = true, features = [
 
 [features]
 default = ["syntax"]
-# Authoring and studio components (`ansi_log`, `chart`, `code_editor`, `media_viewer`,
-# `node_graph`, `number_pad`, `sortable`, `swipe_row`, `timeline`, `wheel_picker`, `zoom_pan`).
-# Off by default here; always enabled by the `rune-kit` compatibility facade.
-studio = []
+# Individual authoring and studio components (off by default here; bundled by `studio` and always
+# enabled by the `rune-kit` compatibility facade).
+ansi-log = []
+chart = []
+code-editor = []
+media-viewer = ["timeline", "zoom-pan"]
+node-graph = ["zoom-pan"]
+number-pad = []
+sortable = []
+swipe-row = []
+timeline = ["zoom-pan"]
+wheel-picker = []
+zoom-pan = []
+# Convenience bundle enabling every authoring and studio component.
+studio = [
+    "ansi-log",
+    "chart",
+    "code-editor",
+    "media-viewer",
+    "node-graph",
+    "number-pad",
+    "sortable",
+    "swipe-row",
+    "timeline",
+    "wheel-picker",
+    "zoom-pan",
+]
 # Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.

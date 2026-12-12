@@ -1,0 +1,1 @@
+- Virtual list remounts can stay bounded when a layout read on the list keeps the same projected value. `ScrollBarStyle::fill_viewport` opts inside tracks into fixed-footprint layout, and performance captures break down cross-boundary fallbacks by reason.

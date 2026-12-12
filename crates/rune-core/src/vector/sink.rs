@@ -266,7 +266,7 @@ impl<'a> ShapeSink<'a> {
                     self.out.ops.push(Op::FillCompoundGradient {
                         contours,
                         rule,
-                        gradient: transformed,
+                        gradient: Box::new(transformed),
                     });
                 }
             }

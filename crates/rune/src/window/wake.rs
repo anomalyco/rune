@@ -102,6 +102,11 @@ pub(crate) enum WakeEvent {
     /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
     #[cfg(not(target_arch = "wasm32"))]
     ClipboardChange,
+    /// Windows / X11: queued global desktop pointer samples are ready for UI-thread dispatch
+    /// (`crate::desktop_pointer::drain`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
+    DesktopPointer,
     /// Desktop OS memory-pressure warning (`crate::platform::memory_pressure`); trims Rune's own
     /// caches and runs `App::on_rest` / `App::on_memory_warning` on every live host.
     #[cfg(not(target_arch = "wasm32"))]
@@ -206,6 +211,12 @@ pub(crate) trait AnyHost {
     /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
     #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     fn as_inspect_host_ref(&self) -> Option<&Host> { None }
+    /// Direct mutable access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay(&mut self) -> Option<&mut crate::overlay::OverlayHost> { None }
+    /// Direct shared access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay_ref(&self) -> Option<&crate::overlay::OverlayHost> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.
@@ -260,6 +271,14 @@ pub(crate) trait AnyHost {
     /// Ends a tracking pop-up menu and answers waiting ones `None`, before the host drops or
     /// the loop exits.
     fn cancel_menus(&mut self) {}
+    /// Polls any in-flight native file dialog so completed dialogs clear before suspension
+    /// reconciliation runs (ensuring suspended overlays restore before delivering `on_answer`).
+    fn poll_file_dialog(&mut self) {}
+    /// Whether this host currently owns an active native (or virtual `--inspect-socket`) file dialog.
+    fn has_active_file_dialog(&self) -> bool { false }
+    /// Reconciles opt-in overlay suspension against whether any host in the app currently has an
+    /// active file dialog. Regular windows are no-ops.
+    fn sync_file_dialog_suspension(&mut self, _event_loop: &ActiveEventLoop, _active: bool) {}
     /// Hard-stops an active or coasting macOS display link immediately when a panic is caught so
     /// no further display ticks fire while the loop unwinds.
     #[cfg(target_os = "macos")]

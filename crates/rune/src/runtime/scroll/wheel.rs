@@ -140,7 +140,11 @@ impl WheelEase {
             },
             WheelCurve::CubicBezier(x1, y1, x2, y2) => {
                 let base = sanitize_bezier(x1, y1, x2, y2);
-                CurveKind::Bezier { base, ease: base, duration: duration(to - from, scale) }
+                CurveKind::Bezier {
+                    base,
+                    ease: base,
+                    duration: duration(to - from, scale),
+                }
             }
             WheelCurve::FastStart => CurveKind::Spring {
                 spring: WheelCurve::FAST_START_SPRING,
@@ -153,22 +157,54 @@ impl WheelEase {
                 landed: false,
             },
         };
-        WheelEase { from, to, t: 0.0, kind, fresh: true, applied: from, to_end: false }
+        WheelEase {
+            from,
+            to,
+            t: 0.0,
+            kind,
+            fresh: true,
+            applied: from,
+            to_end: false,
+        }
     }
 
     /// No ease, at rest at `at`: where a notch's ease starts from when none is running. It is
     /// finished, so a notch that sends it nowhere new moves nothing and changes no mode.
     pub(crate) fn still(at: f64, curve: WheelCurve) -> Self {
         let kind = match curve {
-            WheelCurve::Chromium => CurveKind::Bezier { base: CHROMIUM_BEZIER, ease: CHROMIUM_BEZIER, duration: 0.0 },
+            WheelCurve::Chromium => CurveKind::Bezier {
+                base: CHROMIUM_BEZIER,
+                ease: CHROMIUM_BEZIER,
+                duration: 0.0,
+            },
             WheelCurve::CubicBezier(x1, y1, x2, y2) => {
                 let base = sanitize_bezier(x1, y1, x2, y2);
-                CurveKind::Bezier { base, ease: base, duration: 0.0 }
+                CurveKind::Bezier {
+                    base,
+                    ease: base,
+                    duration: 0.0,
+                }
             }
-            WheelCurve::FastStart => CurveKind::Spring { spring: WheelCurve::FAST_START_SPRING, v0: 0.0, landed: true },
-            WheelCurve::Spring(s) => CurveKind::Spring { spring: sanitize_spring(s), v0: 0.0, landed: true },
+            WheelCurve::FastStart => CurveKind::Spring {
+                spring: WheelCurve::FAST_START_SPRING,
+                v0: 0.0,
+                landed: true,
+            },
+            WheelCurve::Spring(s) => CurveKind::Spring {
+                spring: sanitize_spring(s),
+                v0: 0.0,
+                landed: true,
+            },
         };
-        WheelEase { from: at, to: at, t: 0.0, kind, fresh: false, applied: at, to_end: false }
+        WheelEase {
+            from: at,
+            to: at,
+            t: 0.0,
+            kind,
+            fresh: false,
+            applied: at,
+            to_end: false,
+        }
     }
 
     /// The viewport's offset is `offset` before the ease steps: whatever moved it since the ease
@@ -184,29 +220,44 @@ impl WheelEase {
     }
 
     /// The ease put the viewport at `offset`.
-    pub(crate) fn applied(&mut self, offset: f64) { self.applied = offset; }
+    pub(crate) fn applied(&mut self, offset: f64) {
+        self.applied = offset;
+    }
 
     /// Where it heads.
-    pub(crate) fn target(&self) -> f64 { self.to }
+    pub(crate) fn target(&self) -> f64 {
+        self.to
+    }
 
     /// Whether a notch sent it to the viewport's end (`Self::aimed_at_end`).
-    pub(crate) fn ends_at_end(&self) -> bool { self.to_end }
+    pub(crate) fn ends_at_end(&self) -> bool {
+        self.to_end
+    }
 
     /// A notch sent it to the end: the viewport's end when `at_end`.
-    pub(crate) fn aimed_at_end(&mut self, at_end: bool) { self.to_end = at_end; }
+    pub(crate) fn aimed_at_end(&mut self, at_end: bool) {
+        self.to_end = at_end;
+    }
 
     /// The offset now.
     pub(crate) fn value(&self) -> f64 {
         match self.kind {
             CurveKind::Bezier { ease, duration, .. } => {
-                if duration <= 0.0 || self.t >= duration { return self.to; }
+                if duration <= 0.0 || self.t >= duration {
+                    return self.to;
+                }
                 let (y, _) = ease.eval_with_slope((self.t / duration) as f32);
                 self.from + (self.to - self.from) * f64::from(y)
             }
             CurveKind::Spring { spring, v0, landed } => {
-                if landed { return self.to; }
-                if self.t <= 0.0 { return self.from; }
-                let (d, _) = spring.sample((self.from - self.to) as f32, v0 as f32, 0.0, self.t as f32);
+                if landed {
+                    return self.to;
+                }
+                if self.t <= 0.0 {
+                    return self.from;
+                }
+                let (d, _) =
+                    spring.sample((self.from - self.to) as f32, v0 as f32, 0.0, self.t as f32);
                 self.to + f64::from(d)
             }
         }
@@ -216,17 +267,30 @@ impl WheelEase {
     pub(crate) fn velocity(&self) -> f64 {
         match self.kind {
             CurveKind::Bezier { ease, duration, .. } => {
-                if duration <= 0.0 || self.t >= duration { return 0.0; }
+                if duration <= 0.0 || self.t >= duration {
+                    return 0.0;
+                }
                 let (_, slope) = ease.eval_with_slope((self.t / duration) as f32);
                 f64::from(slope) * (self.to - self.from) / duration
             }
             CurveKind::Spring { spring, v0, landed } => {
-                if landed { return 0.0; }
-                if self.t <= 0.0 { return v0; }
-                let (_, v) = spring.sample((self.from - self.to) as f32, v0 as f32, 0.0, self.t as f32);
+                if landed {
+                    return 0.0;
+                }
+                if self.t <= 0.0 {
+                    return v0;
+                }
+                let (_, v) =
+                    spring.sample((self.from - self.to) as f32, v0 as f32, 0.0, self.t as f32);
                 f64::from(v)
             }
         }
+    }
+
+    /// Whether this ease has not yet taken its first real frame step since starting from rest.
+    #[inline]
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.fresh
     }
 
     /// It has reached its target.
@@ -250,13 +314,17 @@ impl WheelEase {
             return;
         }
         // A step of nothing (a commit's `step_scroll(0.0)`) isn't the first frame.
-        if dt == 0.0 { return; }
+        if dt == 0.0 {
+            return;
+        }
         // A Bézier ease from rest starts at its first frame, as Chromium's does (the animation's
         // start time is that frame's, so the first frame after a notch draws where it was and the
         // next frame moves). A spring ease skips pre-notch catch-up time and steps immediately on
         // its first real frame for fast-start responsiveness.
         if self.fresh {
-            if catch_up { return; }
+            if catch_up {
+                return;
+            }
             self.fresh = false;
             if matches!(self.kind, CurveKind::Bezier { .. }) {
                 return;
@@ -267,10 +335,14 @@ impl WheelEase {
                 self.t = (self.t + dt).min(duration.max(0.0));
             }
             CurveKind::Spring { spring, v0, landed } => {
-                if *landed { return; }
+                if *landed {
+                    return;
+                }
                 self.t += dt;
-                let (d, v) = spring.sample((self.from - self.to) as f32, *v0 as f32, 0.0, self.t as f32);
-                if (d.abs() < SPRING_LAND && v.abs() < 40.0 * SPRING_LAND) || self.t >= SPRING_MAX_T {
+                let (d, v) =
+                    spring.sample((self.from - self.to) as f32, *v0 as f32, 0.0, self.t as f32);
+                if (d.abs() < SPRING_LAND && v.abs() < 40.0 * SPRING_LAND) || self.t >= SPRING_MAX_T
+                {
                     *landed = true;
                 }
             }
@@ -332,7 +404,11 @@ impl WheelEase {
                     self.from = at;
                     self.to = to;
                     self.t = 0.0;
-                    self.kind = CurveKind::Bezier { base, ease: base, duration: dur };
+                    self.kind = CurveKind::Bezier {
+                        base,
+                        ease: base,
+                        duration: dur,
+                    };
                     return true;
                 }
                 let v = self.velocity();
@@ -340,7 +416,11 @@ impl WheelEase {
                 // segment after a fast one would make it rubber-band (`VelocityBasedDurationBound`).
                 // Heading the other way, there's no bound.
                 let bound = delta / v * 2.5;
-                let bound = if (v * scale).abs() < THERE || bound < 0.0 { f64::INFINITY } else { bound };
+                let bound = if (v * scale).abs() < THERE || bound < 0.0 {
+                    f64::INFINITY
+                } else {
+                    bound
+                };
                 let dur = duration(delta, scale).min(bound);
                 if dur < THERE {
                     self.land_at(to);
@@ -350,11 +430,16 @@ impl WheelEase {
                 // keeps whether its first frame has come.
                 let slope = (v * dur / delta).clamp(-1000.0, 1000.0) as f32;
                 let rx1 = if base.x1 > 1e-3 { base.x1 } else { 0.1 };
-                let ease = CubicBezier::new(rx1, (rx1 * slope).clamp(-1000.0, 1000.0), base.x2, base.y2);
+                let ease =
+                    CubicBezier::new(rx1, (rx1 * slope).clamp(-1000.0, 1000.0), base.x2, base.y2);
                 self.from = at;
                 self.to = to;
                 self.t = 0.0;
-                self.kind = CurveKind::Bezier { base, ease, duration: dur };
+                self.kind = CurveKind::Bezier {
+                    base,
+                    ease,
+                    duration: dur,
+                };
                 true
             }
             WheelCurve::FastStart | WheelCurve::Spring(_) => {
@@ -362,12 +447,20 @@ impl WheelEase {
                     WheelCurve::Spring(s) => sanitize_spring(s),
                     _ => WheelCurve::FAST_START_SPRING,
                 };
-                let v = if self.fresh && self.t == 0.0 { 0.0 } else { self.velocity() };
+                let v = if self.fresh && self.t == 0.0 {
+                    0.0
+                } else {
+                    self.velocity()
+                };
                 let v0 = f64::from(super::offset::retarget_v(spring, at, v as f32, to));
                 self.from = at;
                 self.to = to;
                 self.t = 0.0;
-                self.kind = CurveKind::Spring { spring, v0, landed: false };
+                self.kind = CurveKind::Spring {
+                    spring,
+                    v0,
+                    landed: false,
+                };
                 true
             }
         }
@@ -379,18 +472,27 @@ impl WheelEase {
 /// test hands the next run on, and a stick-to-bottom viewport pins) rather than a fraction short.
 pub(crate) fn on_grid_or_end(offset: f64, max: f64, scale: f64) -> f64 {
     let v = device_pixel(offset, scale);
-    if (max - v) * scale < 1.0 { max } else { v.clamp(0.0, max) }
+    if (max - v) * scale < 1.0 {
+        max
+    } else {
+        v.clamp(0.0, max)
+    }
 }
 
 /// `offset` points on the nearest whole device pixel, `scale` of them to a point.
 pub(crate) fn device_pixel(offset: f64, scale: f64) -> f64 {
-    if scale > 0.0 { (offset * scale).round() / scale } else { offset }
+    if scale > 0.0 {
+        (offset * scale).round() / scale
+    } else {
+        offset
+    }
 }
 
 /// How long a Bézier wheel ease over `delta` points lasts, in seconds.
 fn duration(delta: f64, scale: f64) -> f64 {
     let slope = (SHORTEST - LONGEST) / (RAMP_END - RAMP_START);
-    let frames = (LONGEST - RAMP_START * slope + (delta * scale).abs() * slope).clamp(SHORTEST, LONGEST);
+    let frames =
+        (LONGEST - RAMP_START * slope + (delta * scale).abs() * slope).clamp(SHORTEST, LONGEST);
     frames / 60.0
 }
 

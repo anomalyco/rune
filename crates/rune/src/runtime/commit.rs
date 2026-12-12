@@ -327,11 +327,25 @@ impl CommitState {
         self.apply_scratch.prev_summary.invalidate();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         self.memo.trim_unused(now_s);
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
+        self.layout_seen.trim_unused(now_s);
+        self.layout.trim_in_place(false);
+        self.shrink_tables();
+        self.sync_layout_gauge();
+    }
+
+    /// Immediately flushes cold memos, parked subtrees, and parked `recent_virtuals` tables
+    /// after closing a heavy view (`Tx::request_cold_trim`), keeping all currently mounted memos,
+    /// virtual lists, and layout state intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn trim_after_view_close(&mut self) {
+        self.memo.flush_cold_after_view_close();
+        self.retained.trim_unused();
+        self.recent_virtuals.clear();
+        self.layout_seen.flush_cold();
         self.layout.trim_in_place(false);
         self.shrink_tables();
         self.sync_layout_gauge();
@@ -341,6 +355,7 @@ impl CommitState {
         self.memo.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
+        self.layout_seen.flush_cold();
         self.layout.trim_in_place(true);
         self.shrink_tables();
         self.sync_layout_gauge();
@@ -349,7 +364,15 @@ impl CommitState {
     /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
-        if procwatch::gauges_enabled() { self.gauges.set_layout(self.layout.storage_stats().total_retained_bytes.saturating_add(self.apply_scratch.estimated_bytes())); }
+        if procwatch::gauges_enabled() {
+            self.gauges.set_layout(
+                self.layout
+                    .storage_stats()
+                    .total_retained_bytes
+                    .saturating_add(self.apply_scratch.estimated_bytes())
+                    .saturating_add(self.layout_seen.estimated_bytes()),
+            );
+        }
         self.sync_virtuals_gauge();
     }
 
@@ -376,11 +399,7 @@ impl CommitState {
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
         self.apply_scratch.rest();
-        // Asked through `Deref` first: rects shared with the last view's memo are copied only to
-        // shrink them, never to find out whether they need it.
-        if self.layout_seen.rects.capacity() > (self.layout_seen.rects.len().saturating_mul(2)).max(32) { shrink_map(&mut self.layout_seen.rects, 32); }
-        let reads_cap = (self.layout_seen.reads.len().saturating_mul(2)).max(32);
-        if self.layout_seen.reads.capacity() > reads_cap { self.layout_seen.reads.shrink_to(reads_cap); }
+        self.layout_seen.shrink_tables();
         self.layout_fired.rest();
         self.screen_fired.rest();
         self.drawn_fired.rest();
@@ -413,12 +432,12 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn window_size_read(&self) -> bool {
-        self.reuse.window_size_read
+    pub(in crate::runtime) fn window_size_read(&self) -> cx::WindowSizeRead {
+        self.reuse.window_size_read.merge(self.retained.window_size_read())
     }
 
     #[inline]
-    pub(in crate::runtime) fn set_window_size_read(&mut self, read: bool) {
+    pub(in crate::runtime) fn set_window_size_read(&mut self, read: cx::WindowSizeRead) {
         self.reuse.window_size_read = read;
     }
 
@@ -428,7 +447,16 @@ impl CommitState {
         self.reuse.scale = scale;
     }
 
-    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } self.sync_virtuals_gauge(); }
+    #[inline]
+    pub(crate) fn clear_memo(&mut self) {
+        self.memo.clear();
+        self.recent_virtuals.clear();
+        self.layout_seen.flush_cold();
+        for v in self.virtuals.values_mut() {
+            v.clear_heights_stamp();
+        }
+        self.sync_layout_gauge();
+    }
     #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
     #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
@@ -580,6 +608,7 @@ impl RuntimeCore {
         let cold_now_s = self.memo_cold_clock();
         self.commit.memo.keep_since(self.commit.memo_since, cold_now_s);
         self.commit.recent_virtuals.stamp_pending(cold_now_s);
+        self.commit.layout_seen.stamp_pending_cold(cold_now_s);
         if self.commit.layout.needs_compact() {
             let nodes = &mut self.tree.nodes;
             self.commit.layout.trim(false, None, |me, slot| {

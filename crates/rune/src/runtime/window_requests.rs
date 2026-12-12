@@ -256,6 +256,9 @@ pub(crate) struct HostState {
     /// True when the embedding host presents user-presence prompts itself rather than refusing them.
     #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     pub(crate) user_presence_host: bool,
+    /// Updated by the window host before each `a11y_turn` so `SemanticView::motion_active`
+    /// paces accessibility updates during animated window frame/opacity transitions.
+    pub(crate) window_motion_moving: bool,
     /// The user-presence request (`Tx::request_user_presence`) and id-fenced callbacks.
     pub(in crate::runtime) user_presence: crate::user_presence::Presence,
     /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
@@ -441,6 +444,7 @@ impl HostState {
             share_sheets: false,
             sharing: Default::default(),
             user_presence_host: false,
+            window_motion_moving: false,
             user_presence: Default::default(),
             frame_captures: Default::default(),
             after_presented: Default::default(),
@@ -563,6 +567,12 @@ impl HostState {
     #[inline]
     pub(crate) fn push_path_request(&mut self, request: crate::open_path::PathRequest) {
         self.path_requests.push(request);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn window_motion_moving(&self) -> bool {
+        self.window_motion_moving
     }
 
     #[inline]

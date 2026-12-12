@@ -19,8 +19,26 @@ pub enum ButtonVariant {
 
 /// Resolved surface tokens for a button variant: fill, sheen, shadows, ring, hover/press
 /// overlays, ink, icon colour and disabled layer opacity. Construct from a [`ButtonVariant`] via
-/// [`ButtonSkin::for_variant`] and apply to any custom element via [`ButtonSkin::paint`].
-#[derive(Clone, Debug)]
+/// [`ButtonSkin::for_variant`] and pass to [`Button::skin`](super::Button::skin) or
+/// [`IconButton::skin`](super::IconButton::skin) (or customize a variant's skin in place with
+/// [`Button::skin_with`](super::Button::skin_with) /
+/// [`IconButton::skin_with`](super::IconButton::skin_with)), or apply to any custom element via
+/// [`ButtonSkin::paint`].
+///
+/// ```
+/// # use rune::Color;
+/// # use rune_kit_core::{Button, ButtonSkin, ButtonVariant, ControlSize, Kit};
+/// # let k = Kit::neutral(true);
+/// let skin = ButtonSkin::for_variant(&k, ButtonVariant::Contrast)
+///     .fill(Color { r: 0.14, g: 0.56, b: 0.30, a: 1.0 })
+///     .ink(Color::WHITE)
+///     .icon(Color::WHITE);
+/// let _btn = Button::new("Accept")
+///     .control_size(ControlSize::Regular)
+///     .skin(skin)
+///     .build(&k);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct ButtonSkin {
     pub fill: Color,
     pub sheen: Option<[Color; 2]>,
@@ -65,6 +83,28 @@ impl ButtonSkin {
                 pressed: Color::TRANSPARENT, disabled_opacity: 1.0, ..ghost(c.text_base, c.text_base)
             },
         }
+    }
+
+    /// Sets the resting surface fill colour.
+    pub fn fill(mut self, fill: Color) -> Self { self.fill = fill; self }
+    /// Sets the optional top-to-bottom sheen gradient overlay.
+    pub fn sheen(mut self, sheen: Option<[Color; 2]>) -> Self { self.sheen = sheen; self }
+    /// Sets the elevation box-shadow layers.
+    pub fn shadows(mut self, shadows: Vec<rune::Shadow>) -> Self { self.shadows = shadows; self }
+    /// Sets the optional inset ring `(width, color)`.
+    pub fn ring(mut self, ring: Option<(f32, Color)>) -> Self { self.ring = ring; self }
+    /// Sets the hover overlay colour.
+    pub fn hover(mut self, hover: Color) -> Self { self.hover = hover; self }
+    /// Sets the pressed overlay colour.
+    pub fn pressed(mut self, pressed: Color) -> Self { self.pressed = pressed; self }
+    /// Sets the label text colour.
+    pub fn ink(mut self, ink: Color) -> Self { self.ink = ink; self }
+    /// Sets the icon and slot colour.
+    pub fn icon(mut self, icon: Color) -> Self { self.icon = icon; self }
+    /// Sets the layer opacity applied when disabled.
+    pub fn disabled_opacity(mut self, disabled_opacity: f32) -> Self {
+        self.disabled_opacity = disabled_opacity;
+        self
     }
 
     /// Paints this button skin onto `e` for `state`. `State::Rest` leaves live hover/press

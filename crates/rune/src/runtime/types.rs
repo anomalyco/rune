@@ -11,6 +11,7 @@ mod tree_state;
 pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
 pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
@@ -111,11 +112,30 @@ impl AnimSource {
     pub const ICON_ANIM: u16 = 2048;
     pub const SHADER_CLOCK: u16 = 4096;
     pub const CARET_PULSE: u16 = 8192;
-    pub const NAMES: [&'static str; 14] =
-        ["tracks", "growth", "scroll", "reveal", "loop", "scale-settle", "video", "text-flight", "live", "virtual-fill", "text-fill", "icon-anim", "shader-clock", "caret-pulse"];
+    pub const NAMES: [&'static str; 14] = [
+        "tracks",
+        "growth",
+        "scroll",
+        "reveal",
+        "loop",
+        "scale-settle",
+        "video",
+        "text-flight",
+        "live",
+        "virtual-fill",
+        "text-fill",
+        "icon-anim",
+        "shader-clock",
+        "caret-pulse",
+    ];
 
     pub fn names(bits: u16) -> Vec<&'static str> {
-        Self::NAMES.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, n)| *n).collect()
+        Self::NAMES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bits & (1 << i) != 0)
+            .map(|(_, n)| *n)
+            .collect()
     }
 }
 
@@ -141,7 +161,10 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to) => Some(to),
+            GlideTo::Offset(to)
+            | GlideTo::OffsetDetached(to)
+            | GlideTo::ShrunkEnd(to)
+            | GlideTo::Snap(to) => Some(to),
         }
     }
 }
@@ -156,6 +179,8 @@ pub(crate) struct ScrollState {
     pub(super) at_bottom: Option<bool>,
     /// State last sent to `El::on_far_from_bottom`.
     pub(super) far_from_bottom: Option<bool>,
+    /// State last sent to `El::on_near_top`.
+    pub(super) near_top: Option<bool>,
     /// Whether the last frame drew the content's bottom on the viewport's (see `stuck_offset`).
     pub(super) held: bool,
     /// Content shrank out from under a reader who had scrolled up, clamping them to its new
@@ -192,6 +217,12 @@ pub(crate) struct ScrollState {
     pub(super) stop: super::scroll::stop::StopState,
     /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
     pub(super) snap: super::scroll::snap::SnapState,
+    /// Direct/user or explicit scroll (`ScrollState::moved`) ran since the last scroll step;
+    /// promoted into `user_scrolling` by `step_scroll` independently of scroll observers.
+    pub(super) user_direct: bool,
+    /// A direct/user or explicit scroll (or vertical coast) was active on the last scroll step;
+    /// cleared on every `step_scroll` independently of scroll observers.
+    pub(super) user_scrolling: bool,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -204,7 +235,12 @@ pub(super) enum XMotion {
     Momentum(f32),
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second to `aim`
     /// (`Tx::scroll_to` / `Tx::scroll_to_with_hand`).
-    Glide { v: f32, aim: f64, direct: bool, snap: bool },
+    Glide {
+        v: f32,
+        aim: f64,
+        direct: bool,
+        snap: bool,
+    },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
     Wheel(scroll_wheel::WheelEase),
 }
@@ -224,18 +260,28 @@ impl AxisScroll {
     /// How far left the content draws, in points: `offset`, or less it in a right-to-left
     /// viewport.
     pub(in crate::runtime) fn shift(&self) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => self.offset, crate::el::Flow::Rtl => -self.offset }
+        match self.flow {
+            crate::el::Flow::Ltr => self.offset,
+            crate::el::Flow::Rtl => -self.offset,
+        }
     }
 
     /// `delta` points of physical movement (positive moving content right) as a change of
     /// `offset`.
     pub(crate) fn toward(&self, delta: f64) -> f64 {
-        match self.flow { crate::el::Flow::Ltr => -delta, crate::el::Flow::Rtl => delta }
+        match self.flow {
+            crate::el::Flow::Ltr => -delta,
+            crate::el::Flow::Rtl => delta,
+        }
     }
 
     /// Current target offset: in-flight glide aim or wheel-ease target, else `offset`.
     pub(in crate::runtime) fn target(&self) -> f64 {
-        let hi = if self.max.is_finite() && self.max > 0.0 { self.max } else { 0.0 };
+        let hi = if self.max.is_finite() && self.max > 0.0 {
+            self.max
+        } else {
+            0.0
+        };
         match self.motion {
             XMotion::Glide { aim, .. } => aim.clamp(0.0, hi),
             XMotion::Wheel(curve) => curve.target().clamp(0.0, hi),
@@ -245,7 +291,10 @@ impl AxisScroll {
 
     /// Its momentum (points a second), 0 unless coasting.
     pub(super) fn coast(&self) -> f32 {
-        match self.motion { XMotion::Momentum(v) => v, _ => 0.0 }
+        match self.motion {
+            XMotion::Momentum(v) => v,
+            _ => 0.0,
+        }
     }
 
     /// A glide or a wheel's ease moves it on its own.
@@ -255,7 +304,11 @@ impl AxisScroll {
 
     /// Coasting at `v` from here; at 0 a coast stops, and a glide or a wheel's ease runs on.
     pub(super) fn set_coast(&mut self, v: f32) {
-        if v != 0.0 { self.motion = XMotion::Momentum(v); } else if matches!(self.motion, XMotion::Momentum(_)) { self.motion = XMotion::Rest; }
+        if v != 0.0 {
+            self.motion = XMotion::Momentum(v);
+        } else if matches!(self.motion, XMotion::Momentum(_)) {
+            self.motion = XMotion::Rest;
+        }
     }
 }
 
@@ -297,7 +350,10 @@ impl Stack {
     #[inline]
     pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
         g.target > g.h + 1.0 / 128.0
-            || self.pending_heights.get(id).is_some_and(|&h| h > g.h + 1.0 / 128.0)
+            || self
+                .pending_heights
+                .get(id)
+                .is_some_and(|&h| h > g.h + 1.0 / 128.0)
     }
 }
 
@@ -319,7 +375,10 @@ impl WidthHold {
 
     /// The width changed at `now`.
     pub(super) fn rewrap(now: f64) -> WidthHold {
-        WidthHold::Rewrap { until: now + Self::HOLD, shrink_from: now + Self::SHRINK }
+        WidthHold::Rewrap {
+            until: now + Self::HOLD,
+            shrink_from: now + Self::SHRINK,
+        }
     }
 
     /// Whether a height set at `at` waits for the width to settle.
@@ -342,6 +401,9 @@ pub enum TitlebarAction {
     DoubleClick,
 }
 
+/// Runtime frame statistics. The `remount_blocked_*` counters and
+/// `remount_cross_boundary_reasons` count bounded-remount admission attempts, including
+/// attempts whose measurement later settles layout reads or rebuilds the view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     /// View commits run since the runtime started (always equals `rebuilds + relayouts + remounts`).
@@ -395,6 +457,8 @@ pub struct FrameStats {
     /// Remounts blocked from `LayoutBoundary` due to layout reads, exterior anchors/`span_y_of`,
     /// nested scrolls, active selection/IME/focus relocation, or active motion crossing the boundary.
     pub remount_blocked_cross_boundary: u64,
+    /// Breakdown of `remount_blocked_cross_boundary`; each rejected attempt counts once.
+    pub remount_cross_boundary_reasons: CrossBoundaryCounts,
     /// Remounts whose speculative subtree solve was rejected before publish (e.g. synchronous
     /// mid-pass font-epoch advance or boundary box drift) and fell back to a full-root solve.
     pub remount_blocked_post_check: u64,

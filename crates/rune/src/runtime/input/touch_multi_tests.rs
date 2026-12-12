@@ -470,3 +470,478 @@ fn split_ancestor_owners_and_phased_trackpad_rotate_lock_independently() {
     assert_eq!(rt.state.inner_rotates[1].degrees, 12.0);
     assert_eq!(rt.state.inner_rotates[3].degrees, 7.0);
 }
+
+#[test]
+fn second_finger_without_gesture_cancels_press_hold_payload_and_web_activation() {
+    struct Guard;
+    impl Guard {
+        fn acquire() -> Self {
+            crate::app_drag::reset_global_for_test();
+            Self
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::app_drag::reset_global_for_test();
+        }
+    }
+    let _guard = Guard::acquire();
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ItemId(u32);
+
+    #[derive(Default)]
+    struct HoldPressState {
+        taps: usize,
+        secondary: usize,
+        pressing: Vec<bool>,
+        starts: usize,
+    }
+    fn hold_press_view(_: &HoldPressState, _: &mut Cx<HoldPressState>) -> El {
+        col().size(300.0, 200.0).child(
+            el().key("btn")
+                .size(200.0, 120.0)
+                .on_press(|s: &mut HoldPressState| s.taps += 1)
+                .on_secondary_press(|s: &mut HoldPressState, _, _| s.secondary += 1)
+                .on_pressing_change(|s: &mut HoldPressState, on, _| s.pressing.push(on))
+                .drag_payload(ItemId(7))
+                .on_payload_drag_start(|s: &mut HoldPressState, _, _| s.starts += 1),
+        )
+    }
+
+    // 1. DirectTimer: second finger cancels press/hold/payload and suppresses web DOM activation.
+    let mut rt = Runtime::new(HoldPressState::default(), hold_press_view, (300.0, 200.0), Env::default());
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Started, 80.0, 60.0, 0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true]);
+    assert!(rt.pointer.touch.hold_deadline().is_some());
+    assert!(!rt.core().touch_suppresses_activation());
+
+    rt.touch(2, TouchPhase::Started, 140.0, 60.0, 0.05);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::MultiPending { scroll: None }));
+    assert_eq!(rt.pointer.touch.hold_deadline(), None);
+    assert!(rt.core().touch_suppresses_activation());
+    assert!(rt.pointer.app_drag.is_idle());
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true, false], "second finger emits paired pressing(false)");
+
+    // Hold both fingers > 1.6 s: 0 taps, 0 context menus, 0 payload lifts.
+    rt.frame(0.6);
+    rt.frame(1.1);
+    assert_eq!((rt.state.taps, rt.state.secondary, rt.state.starts), (0, 0, 0));
+    assert!(!rt.is_app_dragging());
+    assert!(!rt.core().touch_in_menu());
+
+    rt.touch(2, TouchPhase::Ended, 140.0, 60.0, 1.75);
+    rt.touch(1, TouchPhase::Ended, 80.0, 60.0, 1.8);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.taps, rt.state.secondary, rt.state.starts), (0, 0, 0));
+    assert_eq!(rt.state.pressing, [true, false], "lifting cancelled press emits no extra pressing change");
+    assert!(!rt.touching());
+
+    // 2. ConfirmingTimer: second finger during Confirming cancels confirmation cleanly.
+    let mut rt_conf = Runtime::new(HoldPressState::default(), hold_press_view, (300.0, 200.0), Env::default());
+    rt_conf.core_mut().set_touch_hold_policy(TouchHoldPolicy::ConfirmingTimer);
+    rt_conf.frame(0.0);
+    rt_conf.touch(1, TouchPhase::Started, 80.0, 60.0, 0.0);
+    rt_conf.frame(LONG_PRESS + 0.05);
+    let Some(TouchHoldCommand::Confirm(attempt)) = rt_conf.core_mut().take_touch_hold_command() else {
+        panic!("expected ConfirmHold");
+    };
+    rt_conf.touch(2, TouchPhase::Started, 140.0, 60.0, 0.6);
+    assert_eq!(rt_conf.core_mut().take_touch_hold_command(), Some(TouchHoldCommand::Cancel));
+    let stale_fired = {
+        let (core, app) = rt_conf.split_mut();
+        core.confirm_touch_hold(&app, attempt)
+    };
+    assert!(!stale_fired, "stale ConfirmHold must not fire after second finger cancels press");
+    rt_conf.touch(2, TouchPhase::Ended, 140.0, 60.0, 0.65);
+    rt_conf.touch(1, TouchPhase::Ended, 80.0, 60.0, 0.7);
+    rt_conf.frame(1.0 / 60.0);
+    assert_eq!((rt_conf.state.taps, rt_conf.state.secondary, rt_conf.state.starts), (0, 0, 0));
+
+    // 3. HostContextMenu: browser contextmenu after second finger must be rejected.
+    let mut rt_host = Runtime::new(HoldPressState::default(), hold_press_view, (300.0, 200.0), Env::default());
+    rt_host.core_mut().set_touch_hold_policy(TouchHoldPolicy::HostContextMenu);
+    rt_host.frame(0.0);
+    rt_host.touch(1, TouchPhase::Started, 80.0, 60.0, 0.0);
+    rt_host.touch(2, TouchPhase::Started, 140.0, 60.0, 0.05);
+    let host_fired = {
+        let (core, app) = rt_host.split_mut();
+        core.host_touch_hold(&app, 1)
+    };
+    assert!(!host_fired, "host_touch_hold must return false in Mode::MultiPending");
+    rt_host.touch(1, TouchPhase::Ended, 80.0, 60.0, 0.1);
+    rt_host.touch(2, TouchPhase::Ended, 140.0, 60.0, 0.12);
+    rt_host.frame(1.0 / 60.0);
+    assert_eq!((rt_host.state.taps, rt_host.state.secondary, rt_host.state.starts), (0, 0, 0));
+}
+
+#[test]
+fn two_finger_tap_cancels_press_in_both_lift_orders_preserves_textbox_and_ignores_third_finger() {
+    #[derive(Default)]
+    struct TapState {
+        taps: usize,
+        pressing: Vec<bool>,
+        field: crate::TextEdit,
+    }
+    fn tap_view(s: &TapState, _: &mut Cx<TapState>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .size(300.0, 240.0)
+            .child(
+                el().key("btn")
+                    .size(200.0, 60.0)
+                    .on_press(|s: &mut TapState| s.taps += 1)
+                    .on_pressing_change(|s: &mut TapState, on, _| s.pressing.push(on)),
+            )
+            .child(
+                crate::text_input(&s.field, style)
+                    .key("field")
+                    .label("Field")
+                    .size(200.0, 40.0)
+                    .on_edit(|s: &mut TapState| &mut s.field),
+            )
+            .child(el().key("empty").size(300.0, 140.0))
+    }
+
+    let mut state = TapState { field: crate::TextEdit::new("hello world"), ..Default::default() };
+    state.field.set_caret(5);
+    let mut rt = Runtime::new(state, tap_view, (300.0, 240.0), Env::default());
+    rt.frame(0.0);
+
+    // Focus textbox with a normal single-finger tap first.
+    let (fx, fy) = rt.find("field").unwrap();
+    rt.touch(1, TouchPhase::Started, fx, fy, 0.0);
+    rt.touch(1, TouchPhase::Ended, fx, fy, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.field.focused);
+    let saved_sel = (rt.state.field.anchor, rt.state.field.focus);
+
+    // 1. Two-finger tap on button: lift finger 2 then finger 1 (also with 3rd finger ignored).
+    let (bx, by) = rt.find("btn").unwrap();
+    rt.touch(10, TouchPhase::Started, bx, by, 0.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.pressing, [true]);
+    rt.touch(11, TouchPhase::Started, bx + 20.0, by, 0.11);
+    rt.touch(12, TouchPhase::Started, bx + 40.0, by, 0.12); // 3rd finger: no duplicate cancel
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    rt.touch(12, TouchPhase::Ended, bx + 40.0, by, 0.13);
+    rt.touch(11, TouchPhase::Ended, bx + 20.0, by, 0.14);
+    rt.touch(10, TouchPhase::Ended, bx, by, 0.15);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.taps, 0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert!(rt.state.field.focused && (rt.state.field.anchor, rt.state.field.focus) == saved_sel);
+    assert!(!rt.touching());
+
+    // 2. Reverse lift order (finger 1 lifts while finger 2 stays down): state drains remaining
+    //    contacts, suppresses web activation on final lift, and ignores a 3rd finger landing
+    //    while finger 2 is still on the glass.
+    rt.state.pressing.clear();
+    rt.touch(20, TouchPhase::Started, bx, by, 0.2);
+    rt.frame(1.0 / 60.0);
+    rt.touch(21, TouchPhase::Started, bx + 20.0, by, 0.21);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().touch_suppresses_activation());
+    rt.touch(20, TouchPhase::Ended, bx, by, 0.22);
+    assert!(rt.touching(), "finger 2 is still down in TouchState::Draining");
+    assert!(rt.core().touch_suppresses_activation(), "Draining keeps web activation suppressed");
+    // Landing a 3rd finger while finger 2 is still down must not start a fresh press or hold.
+    rt.touch(22, TouchPhase::Started, bx + 40.0, by, 0.225);
+    rt.frame(LONG_PRESS + 0.1);
+    assert_eq!(rt.state.taps, 0);
+    assert_eq!(rt.state.pressing, [true, false], "3rd finger during Draining starts no press");
+    rt.touch(21, TouchPhase::Ended, bx + 20.0, by, 0.85);
+    assert!(rt.touching(), "finger 3 is still down until final lift");
+    assert!(rt.core().touch_suppresses_activation(), "final lift must suppress web DOM activation");
+    rt.touch(22, TouchPhase::Ended, bx + 40.0, by, 0.86);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.taps, 0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert!(rt.state.field.focused && (rt.state.field.anchor, rt.state.field.focus) == saved_sel);
+    assert!(!rt.touching());
+    assert!(!rt.core().touch_suppresses_activation());
+
+    // 3. Two-finger tap over the focused textbox (both orders) and over empty background: no blur/caret shift.
+    for (base_id, (tx, ty), lift_first_first) in [
+        (30u64, (fx, fy), false),
+        (40u64, (fx, fy), true),
+        (50u64, rt.find("empty").unwrap(), false),
+    ] {
+        rt.touch(base_id, TouchPhase::Started, tx, ty, 0.3);
+        rt.touch(base_id + 1, TouchPhase::Started, tx + 20.0, ty, 0.31);
+        if lift_first_first {
+            rt.touch(base_id, TouchPhase::Ended, tx, ty, 0.32);
+            rt.touch(base_id + 1, TouchPhase::Ended, tx + 20.0, ty, 0.33);
+        } else {
+            rt.touch(base_id + 1, TouchPhase::Ended, tx + 20.0, ty, 0.32);
+            rt.touch(base_id, TouchPhase::Ended, tx, ty, 0.33);
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.field.focused, "two-finger tap must not blur textbox");
+        assert_eq!((rt.state.field.anchor, rt.state.field.focus), saved_sel);
+        assert!(!rt.touching());
+    }
+
+    // 4. Pure state-machine checks for Mode::MultiPending predicates, 3rd finger no-op, and TwoFinger handoff.
+    let vp = NodeId(99);
+    let mp = Mode::MultiPending { scroll: Some(vp) };
+    assert_eq!(mp.scroll(), Some(vp));
+    assert!(!mp.horizontal());
+    assert!(!mp.hold_eligible());
+    assert!(!mp.has_press());
+    assert!(mp.pinch_eligible());
+
+    let mut st = TouchState::Idle;
+    let _ = step_touch(
+        &mut st,
+        TouchInput::StartSingle {
+            id: 1,
+            pos: (50.0, 50.0),
+            time: 0.0,
+            mode: Mode::Pending { scroll: Some(vp), edge: [None; 4], tap_focus: true },
+        },
+    );
+    let second_no_target: Vec<TouchEffect> = step_touch(
+        &mut st,
+        TouchInput::SecondDown { id: 2, pos: (90.0, 50.0), targets: TwoFingerTargets::default() },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(second_no_target, vec![TouchEffect::CancelHold, TouchEffect::CancelPointer]);
+    assert_eq!(st.single().map(|f| f.mode), Some(mp));
+
+    // 3rd finger with no targets emits nothing (no duplicate CancelPointer).
+    assert!(
+        step_touch(
+            &mut st,
+            TouchInput::SecondDown { id: 3, pos: (120.0, 50.0), targets: TwoFingerTargets::default() },
+        )
+        .is_empty()
+    );
+    // Subsequent finger with a two-finger target hands off to TwoFinger with PointerLeave (not CancelPointer).
+    let handoff: Vec<TouchEffect> = step_touch(
+        &mut st,
+        TouchInput::SecondDown {
+            id: 4,
+            pos: (150.0, 50.0),
+            targets: TwoFingerTargets { magnify: true, ..TwoFingerTargets::default() },
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        handoff,
+        vec![
+            TouchEffect::CancelHold,
+            TouchEffect::EndScroll { scroll: Some(vp), velocity: 0.0 },
+            TouchEffect::PointerLeave,
+        ]
+    );
+    assert!(matches!(st, TouchState::TwoFinger(_)));
+}
+
+#[test]
+fn two_finger_swipe_scrolls_vertical_and_horizontal_lists_without_tap_selection_or_window_drag() {
+    // 1. Vertical ScrollSpec list: second finger while Pending cancels press, moving finger 1 still pans & flings.
+    #[derive(Default)]
+    struct ListState {
+        taps: usize,
+        pressing: Vec<bool>,
+    }
+    fn list_view(_: &ListState, _: &mut Cx<ListState>) -> El {
+        col()
+            .key("list")
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..30).map(|i| {
+                el().key(format!("r{i}"))
+                    .w_full()
+                    .h(40.0)
+                    .on_press(|s: &mut ListState| s.taps += 1)
+                    .on_pressing_change(|s: &mut ListState, on, _| s.pressing.push(on))
+            }))
+    }
+    let mut rt_v = Runtime::new(ListState::default(), list_view, (300.0, 300.0), Env::default());
+    rt_v.frame(0.0);
+    let list_id = rt_v.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    rt_v.touch(1, TouchPhase::Started, 100.0, 220.0, 0.0);
+    rt_v.frame(0.0);
+    rt_v.touch(2, TouchPhase::Started, 180.0, 220.0, 0.01);
+    assert_eq!(rt_v.pointer.touch.single().map(|f| f.mode), Some(Mode::MultiPending { scroll: Some(list_id) }));
+    rt_v.frame(0.0);
+    assert_eq!(rt_v.state.pressing, [true, false]);
+    for i in 1..=4 {
+        rt_v.touch(1, TouchPhase::Moved, 100.0, 220.0 - 20.0 * i as f32, 0.01 + i as f64 * 0.01);
+    }
+    assert_eq!(
+        rt_v.pointer.touch.single().map(|f| f.mode),
+        Some(Mode::Pan { scroll: list_id, horizontal: false, origin: PanOrigin::Caught(None) })
+    );
+    assert!((rt_v.scroll.scrolls[&list_id].offset - 80.0).abs() < 1.0, "1:1 vertical pan from MultiPending");
+    rt_v.touch(2, TouchPhase::Ended, 180.0, 220.0, 0.055);
+    rt_v.touch(1, TouchPhase::Ended, 100.0, 140.0, 0.06);
+    let lifted_v = rt_v.scroll.scrolls[&list_id].offset;
+    for _ in 0..30 { rt_v.frame(1.0 / 60.0); }
+    assert!(rt_v.scroll.scrolls[&list_id].offset > lifted_v + 30.0, "vertical pan from MultiPending flings");
+    assert_eq!(rt_v.state.taps, 0);
+
+    // 2. Horizontal scroll_x strip: second finger while Pending cancels press, horizontal swipe pans & flings.
+    fn strip_view(_: &ListState, _: &mut Cx<ListState>) -> El {
+        crate::row().key("strip").size(240.0, 120.0).scroll_x().children((0..15).map(|i| {
+            el().key(format!("c{i}"))
+                .size(80.0, 120.0)
+                .on_press(|s: &mut ListState| s.taps += 1)
+        }))
+    }
+    let mut rt_h = Runtime::new(ListState::default(), strip_view, (240.0, 120.0), Env::default());
+    rt_h.frame(0.0);
+    let strip_id = rt_h.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+    rt_h.touch(1, TouchPhase::Started, 180.0, 60.0, 0.0);
+    rt_h.touch(2, TouchPhase::Started, 180.0, 90.0, 0.01);
+    assert_eq!(rt_h.pointer.touch.single().map(|f| f.mode), Some(Mode::MultiPending { scroll: None }));
+    for i in 1..=4 {
+        rt_h.touch(1, TouchPhase::Moved, 180.0 - 20.0 * i as f32, 60.0, 0.01 + i as f64 * 0.01);
+    }
+    assert_eq!(
+        rt_h.pointer.touch.single().map(|f| f.mode),
+        Some(Mode::Pan { scroll: strip_id, horizontal: true, origin: PanOrigin::Caught(None) })
+    );
+    assert!((rt_h.scroll.scrolls[&strip_id].x.offset - 80.0).abs() < 1.0, "1:1 horizontal pan from MultiPending");
+    rt_h.touch(2, TouchPhase::Ended, 180.0, 90.0, 0.055);
+    rt_h.touch(1, TouchPhase::Ended, 100.0, 60.0, 0.06);
+    let lifted_h = rt_h.scroll.scrolls[&strip_id].x.offset;
+    for _ in 0..30 { rt_h.frame(1.0 / 60.0); }
+    assert!(rt_h.scroll.scrolls[&strip_id].x.offset > lifted_h + 20.0, "horizontal pan from MultiPending flings");
+    assert_eq!(rt_h.state.taps, 0);
+
+    // 3. Selectable text outside any scroll viewport: two-finger swipe enters Mode::Absorbed with zero selection.
+    fn selectable_view(_: &(), _: &mut Cx<()>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(300.0, 120.0).child(
+            crate::text("selectable transcript line for two-finger test")
+                .key("copy")
+                .font(style)
+                .size(300.0, 40.0)
+                .selectable(true),
+        )
+    }
+    let mut rt_sel = Runtime::new((), selectable_view, (300.0, 120.0), Env::default());
+    rt_sel.frame(0.0);
+    rt_sel.touch(1, TouchPhase::Started, 20.0, 16.0, 0.0);
+    rt_sel.touch(2, TouchPhase::Started, 120.0, 16.0, 0.01);
+    rt_sel.touch(1, TouchPhase::Moved, 140.0, 16.0, 0.02);
+    assert_eq!(rt_sel.pointer.touch.single().map(|f| f.mode), Some(Mode::Absorbed));
+    rt_sel.touch(2, TouchPhase::Ended, 120.0, 16.0, 0.03);
+    rt_sel.touch(1, TouchPhase::Ended, 140.0, 16.0, 0.04);
+    rt_sel.frame(1.0 / 60.0);
+    assert_eq!(rt_sel.selected_text(), None, "two-finger swipe over selectable text must not start selection drag");
+    assert!(!rt_sel.touching());
+
+    // 4. Bare .window_drag() region: second finger enters Mode::Absorbed -> zero drag, zero window menu, zero blur.
+    fn bar_view(_: &(), _: &mut Cx<()>) -> El {
+        crate::row().key("bar").size(400.0, 44.0).window_drag()
+    }
+    let mut rt_bar = Runtime::new((), bar_view, (400.0, 120.0), Env::default());
+    rt_bar.set_window_menu_trigger(WindowMenuTrigger::OnRelease);
+    rt_bar.frame(0.0);
+    rt_bar.touch(1, TouchPhase::Started, 100.0, 20.0, 0.0);
+    assert_eq!(rt_bar.pointer.touch.single().map(|f| f.mode), Some(Mode::WindowDragPending));
+    rt_bar.touch(2, TouchPhase::Started, 220.0, 20.0, 0.01);
+    assert_eq!(rt_bar.pointer.touch.single().map(|f| f.mode), Some(Mode::Absorbed));
+    assert_eq!(rt_bar.pointer.touch.hold_deadline(), None);
+    // Holding past LONG_PRESS opens no window menu; moving past slop starts no window drag.
+    rt_bar.frame(LONG_PRESS + 0.2);
+    assert_eq!(rt_bar.take_window_menu(), None);
+    rt_bar.touch(1, TouchPhase::Moved, 180.0, 20.0, 0.75);
+    assert_eq!(rt_bar.take_titlebar_action(), None);
+    rt_bar.touch(2, TouchPhase::Ended, 220.0, 20.0, 0.76);
+    rt_bar.touch(1, TouchPhase::Ended, 180.0, 20.0, 0.77);
+    rt_bar.frame(1.0 / 60.0);
+    assert_eq!(rt_bar.take_titlebar_action(), None);
+    assert_eq!(rt_bar.take_window_menu(), None);
+    assert!(!rt_bar.touching());
+}
+
+#[test]
+fn declined_raw_on_touch_second_finger_at_hold_deadline_cancels_menu_while_claimed_coexists() {
+    #[derive(Default)]
+    struct RawHoldState {
+        claim_pad: bool,
+        taps: usize,
+        secondary: usize,
+        pressing: Vec<bool>,
+        raw_seen: Vec<(u64, TouchPhase)>,
+    }
+    fn raw_hold_view(s: &RawHoldState, _: &mut Cx<RawHoldState>) -> El {
+        let claim = s.claim_pad;
+        col()
+            .size(300.0, 200.0)
+            .child(
+                el().key("btn")
+                    .size(200.0, 80.0)
+                    .on_press(|s: &mut RawHoldState| s.taps += 1)
+                    .on_secondary_press(|s: &mut RawHoldState, _, _| s.secondary += 1)
+                    .on_pressing_change(|s: &mut RawHoldState, on, _| s.pressing.push(on)),
+            )
+            .child(
+                el().key("pad")
+                    .size(200.0, 80.0)
+                    .on_touch(move |s: &mut RawHoldState, ev: crate::TouchEvent, _| {
+                        s.raw_seen.push((ev.id, ev.phase));
+                        claim
+                    }),
+            )
+    }
+
+    // 1. Declining on_touch second finger arrives right before the hold deadline frame:
+    //    must defer fire_touch_hold until raw dispatch runs so finger 2 cancels finger 1's hold.
+    let mut rt = Runtime::new(RawHoldState::default(), raw_hold_view, (300.0, 200.0), Env::default());
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Started, 80.0, 40.0, 0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressing, [true]);
+    assert!(rt.pointer.touch.hold_deadline().is_some());
+
+    // Finger 2 lands on declining on_touch pad (queued in frame.queue); next frame crosses LONG_PRESS.
+    rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.49);
+    rt.frame(LONG_PRESS + 0.05);
+    assert_eq!(rt.state.secondary, 0, "declined raw second finger must cancel pending hold before menu fires");
+    assert_eq!(rt.state.taps, 0);
+    assert_eq!(rt.state.pressing, [true, false]);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::MultiPending { scroll: None }));
+    assert!(!rt.core().touch_in_menu());
+    assert_eq!(rt.state.raw_seen, [(2, TouchPhase::Started)]);
+
+    // Reverse lift order drains finger 2 cleanly with zero tap.
+    rt.touch(1, TouchPhase::Ended, 80.0, 40.0, 0.6);
+    assert!(rt.touching() && rt.core().touch_suppresses_activation());
+    rt.touch(2, TouchPhase::Ended, 80.0, 120.0, 0.61);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.taps, rt.state.secondary), (0, 0));
+    assert!(!rt.touching());
+
+    // 2. Claiming on_touch pad on finger 2 right at the hold deadline still lets finger 1's
+    //    long-press context menu fire on that same frame.
+    let mut rt_claim = Runtime::new(
+        RawHoldState { claim_pad: true, ..Default::default() },
+        raw_hold_view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    rt_claim.frame(0.0);
+    rt_claim.touch(1, TouchPhase::Started, 80.0, 40.0, 0.0);
+    rt_claim.frame(0.0);
+    rt_claim.touch(2, TouchPhase::Started, 80.0, 120.0, 0.49);
+    rt_claim.frame(LONG_PRESS + 0.05);
+    assert_eq!(rt_claim.state.secondary, 1, "claimed raw on_touch finger must not block unrelated long-press");
+    assert!(rt_claim.core().touch_in_menu());
+    rt_claim.touch(1, TouchPhase::Ended, 80.0, 40.0, 0.6);
+    rt_claim.touch(2, TouchPhase::Ended, 80.0, 120.0, 0.61);
+    rt_claim.frame(1.0 / 60.0);
+    assert_eq!(rt_claim.state.taps, 0);
+    assert!(!rt_claim.touching());
+}

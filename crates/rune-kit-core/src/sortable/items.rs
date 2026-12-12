@@ -1,10 +1,11 @@
 //! Item, group, drag-presentation builders, stable key helpers, and shared slot styling for
 //! [`SortableList`](super::SortableList).
 
-use rune::{Anim, Color, El, IntoPressHandler, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
+use rune::{Anim, Color, El, IntoPressHandler, Live, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
 
+use super::ghost::{SortableGhostContent, drag_count_badge};
+use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::machine::{SortableState, SortableTarget};
-use super::measure::SortableMeasure;
 use crate::{Kit, nonblank};
 
 /// Default opacity of the floating dragged copy in [`SortableDragPresentation::Ghost`].
@@ -174,6 +175,7 @@ pub struct SortableItem {
     pub(crate) label: String,
     pub(crate) description: Option<String>,
     pub(crate) content: SortableItemContent,
+    pub(crate) ghost: Option<SortableGhostContent>,
     pub(crate) selected: bool,
     pub(crate) draggable: bool,
     pub(crate) allow_drop_onto: Option<bool>,
@@ -214,6 +216,7 @@ impl SortableItem {
             label,
             description: None,
             content,
+            ghost: None,
             selected: false,
             draggable: true,
             allow_drop_onto: None,
@@ -234,6 +237,27 @@ impl SortableItem {
     /// of pickup/move/drop announcements.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = nonblank(description);
+        self
+    }
+
+    /// Supplies custom floating drag-ghost content rendered when this item is pointer-dragged
+    /// under [`SortableDragPresentation::Ghost`] instead of cloning the full item `content`.
+    ///
+    /// Unlike the default cloned ghost (which sizes to `SortableState::dragged_rect()`), a custom
+    /// ghost sizes naturally to `ghost` so dragging a tall expanded card or accordion section can
+    /// render a compact chip or header bar. Use [`Self::ghost_with`] to construct the element
+    /// lazily only while this item is actively dragged.
+    pub fn ghost(mut self, ghost: El) -> Self {
+        self.ghost = Some(SortableGhostContent::El(ghost));
+        self
+    }
+
+    /// Lazily supplies custom floating drag-ghost content under [`SortableDragPresentation::Ghost`],
+    /// invoking `build` only when this item is actively dragged.
+    ///
+    /// Sizes naturally to the returned element without forcing the source item's full height.
+    pub fn ghost_with(mut self, build: impl FnOnce() -> El + 'static) -> Self {
+        self.ghost = Some(SortableGhostContent::Lazy(Box::new(build)));
         self
     }
 
@@ -593,44 +617,6 @@ pub(crate) fn attach_drop_indicator(
     slot
 }
 
-/// Builds the host-level floating copy used by [`SortableDragPresentation::Ghost`] and by virtual
-/// [`SortableDragPresentation::Lift`] once the source row scrolls outside the visible viewport.
-pub(crate) fn build_ghost_el(
-    list_key: &str,
-    content: El,
-    opacity: f32,
-    snapshot: &SortableState,
-    measure: &SortableMeasure,
-    k: &Kit,
-) -> El {
-    let alpha = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { DEFAULT_GHOST_OPACITY };
-    let mut ghost = el()
-        .key(drag_ghost_key(list_key))
-        .absolute(0.0, 0.0)
-        .live_offset(measure.ghost_offset())
-        .radius(k.radius.sm)
-        .fill(crate::over(k.c.layer_02, k.c.bg_base))
-        .layer_opacity(alpha)
-        .raise()
-        .transition(Transition::none())
-        .motion_intent(MotionIntent::CUT)
-        .a11y_hidden()
-        .focusable(false)
-        .hover_passes_below()
-        .child(content);
-    let drag_count = snapshot.dragging_ids().len();
-    if drag_count > 1 {
-        ghost = ghost.child(drag_count_badge(list_key, drag_count, k));
-    }
-    if let Some([_, _, w, h]) = snapshot.dragged_rect()
-        && w > 0.0
-        && h > 0.0
-    {
-        ghost = ghost.size(w, h);
-    }
-    k.elevate(ghost, &k.elevation.raised)
-}
-
 pub(crate) fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
     el().key(format!("{list_key}-drop-bar"))
         .h(DROP_INDICATOR_HEIGHT)
@@ -640,58 +626,56 @@ pub(crate) fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
         .motion_intent(MotionIntent::CUT)
 }
 
-pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
-    el().key(drag_count_badge_key(list_key))
-        .pin(None, Some(4.0), Some(6.0), None)
-        .h(18.0)
-        .min_w(18.0)
-        .px(5.0)
-        .radius(9.0)
-        .center()
-        .fill(k.c.bg_accent)
-        .a11y_hidden()
-        .focusable(false)
-        .hover_passes_below()
-        .child(text(count.to_string()).font(k.ty.small_medium).color(k.c.text_contrast))
-}
-
-pub(crate) struct ScrollWrapOptions {
-    pub no_scroll_anchor: bool,
-    pub on_viewport_layout: Option<LayoutHandler>,
-    pub decorate_viewport: Option<Box<dyn FnOnce(El) -> El>>,
-}
-
-pub(crate) fn wrap_with_scroll(
+pub(crate) fn build_group_header_el(
     list_key: &str,
-    list: El,
-    ghost_el: Option<El>,
-    scroll: Option<rune::ScrollSpec>,
-    opts: ScrollWrapOptions,
-    measure: &std::rc::Rc<SortableMeasure>,
+    gid: &str,
+    glabel: &str,
+    custom_header: Option<El>,
+    header_rect: &Live<[f32; 4]>,
+    targeted: bool,
+    k: &Kit,
 ) -> El {
-    if let Some(spec) = scroll {
-        let sk = scroll_viewport_key(list_key);
-        let mut viewport = rune::col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list);
-        if opts.no_scroll_anchor {
-            viewport = viewport.no_scroll_anchor();
-        }
-        if let Some(layout) = opts.on_viewport_layout {
-            viewport = viewport.chain_on_layout_handler(layout);
-        }
-        if let Some(decorate) = opts.decorate_viewport {
-            viewport = decorate(viewport);
-        }
-        let viewport = super::measure::watch_scroll_inner(viewport, measure);
-        el().key(format!("{list_key}-host"))
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .drawn_rect_into(measure.host_rect())
-            .child(viewport)
-            .children(ghost_el)
-    } else {
-        list.drawn_rect_into(measure.host_rect()).children(ghost_el)
+    let header_content = custom_header.unwrap_or_else(|| {
+        el().w_full().px(8.0).py(4.0).child(text(glabel).font(k.ty.small_medium).color(k.c.text_muted))
+    });
+    let mut header_el = el()
+        .key(group_header_key(list_key, gid))
+        .w_full()
+        .radius(k.radius.sm)
+        .drawn_rect_into(header_rect)
+        .child(header_content);
+    if targeted {
+        header_el = header_el
+            .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+            .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
     }
+    header_el
+}
+
+pub(crate) fn build_empty_group_el(
+    list_key: &str,
+    gid: &str,
+    custom_placeholder: Option<El>,
+    labels: Option<&LabelsFn>,
+    body_rect: &Live<[f32; 4]>,
+    targeted: bool,
+    k: &Kit,
+) -> El {
+    let placeholder = custom_placeholder.unwrap_or_else(|| {
+        el().w_full()
+            .min_h(k.text_size(36.0))
+            .px(10.0)
+            .py(8.0)
+            .radius(k.radius.sm)
+            .border(1.0, k.c.border_muted)
+            .child(text(resolve_label(labels, SortableLabel::DropItemsHere)).font(k.ty.small).color(k.c.text_muted))
+    });
+    let mut empty_wrap =
+        el().key(format!("{list_key}-empty-{gid}")).w_full().radius(k.radius.sm).drawn_rect_into(body_rect).child(placeholder);
+    if targeted {
+        empty_wrap = empty_wrap.fill(k.c.bg_accent.alpha(0.12)).border(1.5, k.c.border_focus);
+    }
+    empty_wrap
 }
 
 pub(crate) fn collect_selected_ids_from<'a>(

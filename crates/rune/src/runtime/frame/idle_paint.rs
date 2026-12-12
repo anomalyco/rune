@@ -1,5 +1,4 @@
-//! Zero-allocation paint-pass skip for completely unchanged resting timer frames
-//! (`Gate::QuietTimer` / [`crate::el::PassiveShapeMode::Hold`]).
+//! Reuse an unchanged paint pass on quiet timer or ordinary draw frames.
 //!
 //! When an idle window wakes solely for a background poll timer (e.g. `tab_hibernate.poll`) that
 //! neither mutates app state nor lands a commit, animation, scroll, focus, pointer, selection,
@@ -10,6 +9,15 @@
 use std::hash::{Hash, Hasher};
 
 use super::*;
+
+/// Outcome of [`RuntimeCore::try_skip_idle_build`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IdleBuildSkip {
+    /// Fall back to a full [`RuntimeCore::build`] pass.
+    Rebuild,
+    /// Skipped `build()` (zero-patch idle/pixels/shape splice or quiet in-place loop/icon patch).
+    Skipped { animating: bool },
+}
 
 /// Compact snapshot of every external paint input read by [`RuntimeCore::build`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,68 +48,139 @@ pub(in crate::runtime) struct IdlePaintStamp {
 impl IdlePaintStamp {
     #[inline]
     fn matches_ignoring_active_shapes(self, other: Self) -> bool {
-        Self { active_shape_hash: 0, ..self } == Self { active_shape_hash: 0, ..other }
+        Self {
+            active_shape_hash: 0,
+            ..self
+        } == Self {
+            active_shape_hash: 0,
+            ..other
+        }
     }
 }
 
 impl RuntimeCore {
-    /// Whether the last completed paint pass left the runtime free of any time-varying or
-    /// externally-polled paint inputs, so a subsequent quiet frame with an identical
-    /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
-    fn idle_paint_eligible(&self) -> bool {
+    /// Whether any mounted `NativeSurface` carries a pull-driven video player
+    /// (`video().is_some()`). Push-driven surfaces (such as embedded browser/office views) never
+    /// run `pull_video` during `RuntimeCore::build`: their latest frame is latched later in
+    /// `SurfaceRenderer::prepare`, while `Presented` compares `SurfaceStamp::revision` so newly
+    /// pushed frames still present.
+    #[inline]
+    pub(crate) fn has_pull_video_surface(&self) -> bool {
+        #[cfg(feature = "media")]
+        {
+            if !self.paint.fast.had_any_surface && self.surfaces.is_empty() {
+                return false;
+            }
+            self.surfaces.iter().any(|s| s.surface.video().is_some())
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = self.paint.fast.had_any_surface;
+            false
+        }
+    }
+
+    /// Whether all active `scroll.requests.keeps()` are strictly passive and unchanged since the
+    /// painted frame, so skipping `build()` (and `follow_keeps()` / `finish_keeps()`) is
+    /// indistinguishable from running them. Fails closed if any reveal is active, any keep target
+    /// moved by `>= 1/64 pt`, any fold-hold flag or scroll motion is active, or `finish_keeps()`
+    /// would prune the keep on this frame.
+    fn scroll_keeps_passive_and_unchanged(&self) -> bool {
+        if !self.scroll.requests.has_keeps() {
+            return true;
+        }
+        if !self.scroll.requests.glide_reveal_is_idle()
+            || self.scroll.requests.reveals().next().is_some()
+            || self.paint.drawn.len() != self.tree.nodes.len()
+        {
+            return false;
+        }
+        for keep in self.scroll.requests.keeps() {
+            if let Some(hold) = &keep.hold
+                && (hold.just_finished_give
+                    || hold.just_finished_shut
+                    || self.fold_header_giving(&hold.path)
+                    || self.fold_header_shut(&hold.path))
+            {
+                return false;
+            }
+            let Some(i) = self.live_index(&keep.path) else {
+                return false;
+            };
+            let Some(s) = self
+                .viewport_of(i)
+                .filter(|&s| self.tree.nodes[s].path == keep.viewport)
+            else {
+                return false;
+            };
+            let scale = self.paint.drawn_scale_at(s);
+            if scale <= 1e-4 {
+                return false;
+            }
+            let delta = (self.paint.drawn[i][1] - self.paint.drawn[s][1]) / scale - keep.was;
+            if !delta.is_finite() || delta.abs() >= 1.0 / 64.0 {
+                return false;
+            }
+            let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[s].id) else {
+                return false;
+            };
+            if st.moving()
+                || st.direct()
+                || st.coast() != 0.0
+                || st.held
+                || st.nudge.due().is_some()
+                || st.slack.moving()
+                || st.slack.height() == 0.0
+                || st.slack.hold_wake_at().is_some_and(|at| at <= self.t)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Universal preconditions shared by zero-patch idle skips and quiet loop/icon/caret patching.
+    fn idle_paint_base_eligible(&self, allow_slide_moved: bool, allow_caret_pulse: bool) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
             || !self.pointer.active_tracks_empty()
             || self.pointer.captured();
-        // A future hard-blink caret wake (`BlinkEffect::WakeAt`) lives in `motion.loop_wake`.
-        // Permit skipping while `self.clock < due` and the sole armed wake matches `caret_blink.due()`,
-        // keeping the armed wake intact across skipped quiet frames.
-        let loop_wake_ok = match self.motion.loop_wake() {
-            None => true,
-            Some((due, at)) => {
-                self.clock < due
-                    && (self
-                        .edit
-                        .caret_blink
-                        .due()
-                        .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
-                        || self
-                            .slack_hold_wake_at()
-                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
-            }
+        let paint_ready = if allow_slide_moved {
+            self.paint.idle_paint_state_ready_ignoring_moved()
+        } else {
+            self.paint.idle_paint_state_ready()
         };
         self.tree.built
             && self.tree.built_matches()
             && !self.text.atlas.missed_this_frame()
-            && self.paint.idle_paint_state_ready()
+            && paint_ready
             && !self.tracing()
             && !raster_check::on()
             && self.motion.rewind_can_record_unchanged(self.viewport)
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
-            && !self.motion.loops_active()
             && !self.motion.has_fading_reveals(&self.scene)
-            && loop_wake_ok
-            && !self.motion.launches().placeholder_fading(self.t, self.reduced_motion)
+            && !self
+                .motion
+                .launches()
+                .placeholder_fading(self.t, self.reduced_motion)
             && !self.scene.store().running()
             && self.scene.exiting().is_empty()
             && !self.text_fill_due()
-            && !self.paint.fast.had_any_surface
-            && self.surfaces.is_empty()
+            && !self.has_pull_video_surface()
             && !self.paint.fast.had_unkeepable_image
             && !self.paint.fast.image_resume_pending
-            && !self.paint.fast.had_painted_loop
-            && !self.paint.fast.last_build_interaction
+            && (!self.paint.fast.last_build_interaction
+                || (!self.pointer.hover_dirty
+                    && !self.scene.store().running()
+                    && self.frame.queue.is_empty()))
             && !self.paint.videos_active()
-            && !self.paint.animated_icons()
-            && !self.paint.animated_icons_shown()
-            && self.paint.icon_anim_wake().is_none()
             && !self.paint.shader_clocks_active()
             && !self.paint.scale_settling()
             && !self.paint.drawn_rect_wrote
-            && !self.edit.caret_blink.is_pulsing()
+            && (allow_caret_pulse || !self.edit.caret_blink.is_pulsing())
             && !self.edit.app_ime_composing()
-            && !self.scroll.requests.has_keeps()
+            && self.scroll_keeps_passive_and_unchanged()
             && (!interaction_active || !self.pointer.hover_dirty)
             && !self.pointer.hover_held()
             && !self.pointer.any_button_down()
@@ -122,6 +201,36 @@ impl RuntimeCore {
             && self.host.titlebar.action.is_none()
             && self.edit.text_drag.drop_caret().is_none()
             && crate::app_drag::peek_global().is_none()
+    }
+
+    /// Whether the last completed paint pass left the runtime free of any time-varying or
+    /// externally-polled paint inputs, so a subsequent quiet frame with an identical
+    /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
+    fn idle_paint_eligible(&self) -> bool {
+        // A future hard-blink caret wake (`BlinkEffect::WakeAt`) lives in `motion.loop_wake`.
+        // Permit skipping while `self.clock < due` and the sole armed wake matches `caret_blink.due()`,
+        // keeping the armed wake intact across skipped quiet frames.
+        let loop_wake_ok = match self.motion.loop_wake() {
+            None => true,
+            Some((due, at)) => {
+                self.clock < due
+                    && (self
+                        .edit
+                        .caret_blink
+                        .due()
+                        .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
+                        || self
+                            .slack_hold_wake_at()
+                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
+            }
+        };
+        self.idle_paint_base_eligible(false, false)
+            && !self.motion.loops_active()
+            && loop_wake_ok
+            && !self.paint.fast.had_painted_loop
+            && !self.paint.animated_icons()
+            && !self.paint.animated_icons_shown()
+            && self.paint.icon_anim_wake().is_none()
     }
 
     fn compute_idle_paint_stamp(&self) -> IdlePaintStamp {
@@ -146,10 +255,16 @@ impl RuntimeCore {
             self.text.font_smoothing(),
             self.host.page.is_some(),
             self.images.animated_images_paused(),
+            self.host.system_invert_colors,
         )
             .hash(&mut h);
         let (page_win_top, page_win_h) = self.page_window();
-        for v in [self.root_y_offset(), self.page_scroll_y(), page_win_top, page_win_h] {
+        for v in [
+            self.root_y_offset(),
+            self.page_scroll_y(),
+            page_win_top,
+            page_win_h,
+        ] {
             h.write_u32(v.to_bits());
         }
         for c in self.clear_color() {
@@ -168,7 +283,9 @@ impl RuntimeCore {
             .hash(&mut h);
         if let Some(ring) = self.commit.defaults.focus_ring {
             let c = ring.color;
-            [ring.width, ring.offset, c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
+            [ring.width, ring.offset, c.r, c.g, c.b, c.a]
+                .map(f32::to_bits)
+                .hash(&mut h);
         }
         self.commit.defaults.marks.hash(&mut h);
         self.pointer.left().hash(&mut h);
@@ -226,20 +343,25 @@ impl RuntimeCore {
             scroll_mix = scroll_mix.wrapping_add(sh.finish());
         }
         h.write_u64(scroll_mix);
-
-        let mut bh = rune_motion::Fx::default();
-        bh.write_u64(self.edit.caret_blink.paint_stamp());
-        self.caret_blink_eligible().hash(&mut bh);
-        self.caret_window_focused().hash(&mut bh);
-        if let Some(timing) = self.host.system_caret_blink {
-            let (on, off) = timing.as_secs_pair();
-            bh.write_u8(1);
-            bh.write_u64(on.to_bits());
-            bh.write_u64(off.to_bits());
-        } else {
-            bh.write_u8(0);
+        for keep in self.scroll.requests.keeps() {
+            h.write_u8(1);
+            keep.path.hash(&mut h);
+            keep.viewport.hash(&mut h);
+            h.write_u32(keep.was.to_bits());
+            keep.explicit.hash(&mut h);
+            if let Some(hold) = &keep.hold {
+                h.write_u8(1);
+                hold.path.hash(&mut h);
+                h.write_u32(hold.inset.to_bits());
+                hold.just_finished_give.hash(&mut h);
+                hold.just_finished_shut.hash(&mut h);
+            } else {
+                h.write_u8(0);
+            }
         }
+        h.write_u8(0);
 
+        let caret_blink_stamp = self.compute_caret_blink_stamp();
         let active_shape_hash = self.active_shape_hash(false);
 
         IdlePaintStamp {
@@ -262,9 +384,25 @@ impl RuntimeCore {
             image_max_side: crate::pixels::max_side(),
             image_layout_gen: self.images.layout_gen(),
             active_shape_hash,
-            caret_blink_stamp: bh.finish(),
+            caret_blink_stamp,
             state_hash: h.finish(),
         }
+    }
+
+    fn compute_caret_blink_stamp(&self) -> u64 {
+        let mut bh = rune_motion::Fx::default();
+        bh.write_u64(self.edit.caret_blink.paint_stamp());
+        self.caret_blink_eligible().hash(&mut bh);
+        self.caret_window_focused().hash(&mut bh);
+        if let Some(timing) = self.host.system_caret_blink {
+            let (on, off) = timing.as_secs_pair();
+            bh.write_u8(1);
+            bh.write_u64(on.to_bits());
+            bh.write_u64(off.to_bits());
+        } else {
+            bh.write_u8(0);
+        }
+        bh.finish()
     }
 
     fn active_shape_hash(&self, painted: bool) -> u64 {
@@ -295,85 +433,88 @@ impl RuntimeCore {
         sh.finish()
     }
 
-    /// Attempts to skip [`RuntimeCore::build`] either during a quiet resting timer step
-    /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is unchanged, or
-    /// during a content-only same-size/same-format `Pixels` update where every shown atlas slot
-    /// refreshes in place without changing any emitted instances.
-    pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> bool {
-        if self.paint.is_snapshot()
-            || !motion_clean
-            || !self.frame.queue.is_empty()
-            || !self.scene.changed().is_empty()
-        {
-            return false;
+    /// Attempts to skip [`RuntimeCore::build`] during a quiet resting frame (zero-patch idle
+    /// skip, content-only same-size `Pixels` refresh, active/passive versioned-shape splice, or
+    /// in-place patching of `loop_step`-compatible loops and animated SVG icons).
+    pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> IdleBuildSkip {
+        if self.paint.is_snapshot() || !motion_clean || !self.frame.queue.is_empty() {
+            return IdleBuildSkip::Rebuild;
         }
         let Some(prev) = self.paint.fast.idle_stamp else {
-            return false;
+            return IdleBuildSkip::Rebuild;
         };
-        if !self.idle_paint_eligible()
-            || self.text.has_pending_smoothing_change()
-            || self.help_changes()
-        {
-            return false;
+        if self.text.has_pending_smoothing_change() || self.help_changes() {
+            return IdleBuildSkip::Rebuild;
+        }
+        if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
+            return self.try_skip_quiet_loop_build(prev);
         }
         let all_images_current = self.images.all_shown_current();
-        let dirty_active_shape = self.has_dirty_active_shape();
+        let mode = self.paint.passive_shape_mode;
+        let dirty_shape = self.has_dirty_shape_for_mode();
         let idle_quiet = self.paint.fast.frame_quiet
             && all_images_current
-            && ((self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
-                && !dirty_active_shape)
-                || (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live
-                    && self.pointer.moved_for_frame
-                    && !self.has_dirty_shape_for_mode()));
-        let pixels_in_place = !all_images_current
-            && self.paint.fast.frame_pixels_candidate
-            && !self.has_dirty_shape_for_mode();
-        let active_shape_only = dirty_active_shape
-            && all_images_current
+            && matches!(
+                mode,
+                crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
+            )
+            && !dirty_shape;
+        let pixels_in_place =
+            !all_images_current && self.paint.fast.frame_pixels_candidate && !dirty_shape;
+        let passive_only = mode == crate::el::PassiveShapeMode::Live
+            && dirty_shape
+            && self.paint.fast.frame_quiet
+            && !self.has_dirty_active_shape();
+        let active_only = dirty_shape
             && self.paint.fast.frame_active_shape_candidate
+            && (mode == crate::el::PassiveShapeMode::Hold
+                || (mode == crate::el::PassiveShapeMode::Live && !self.has_dirty_passive_shape()));
+        let shape_only = (active_only || passive_only)
+            && all_images_current
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready()
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
-            && self.frame.live_text_reflows.is_empty()
-            && matches!(
-                self.paint.passive_shape_mode,
-                crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold
-            )
-            && (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
-                || !self.has_dirty_passive_shape());
-        if !idle_quiet && !pixels_in_place && !active_shape_only {
-            return false;
+            && self.frame.live_text_reflows.is_empty();
+        if !idle_quiet && !pixels_in_place && !shape_only {
+            return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
-        if active_shape_only {
-            if !cur.matches_ignoring_active_shapes(prev) {
-                return false;
-            }
-            if !self.try_splice_active_shapes() {
-                return false;
+        if shape_only {
+            let spliced = if passive_only {
+                cur == prev && self.try_splice_passive_frame()
+            } else {
+                cur.matches_ignoring_active_shapes(prev) && self.try_splice_active_shapes()
+            };
+            if !spliced {
+                return IdleBuildSkip::Rebuild;
             }
             if let Some(after) = self.text.mask_cache_frame(false) {
                 self.schedule_wakes([after]);
             }
             self.motion.set_anim_sources(0);
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged(
+                self.clock,
+                self.viewport,
+                &self.tree.nodes,
+                &self.paint,
+            );
             let mut next_stamp = cur;
             next_stamp.active_shape_hash = self.active_shape_hash(true);
             self.paint.fast.idle_stamp = Some(next_stamp);
             #[cfg(test)]
             {
-                self.paint.fast.active_shape_splices += 1;
+                self.paint.fast.active_shape_splices += u64::from(active_only);
             }
-            return true;
+            return IdleBuildSkip::Skipped { animating: false };
         }
         if cur != prev {
-            return false;
+            return IdleBuildSkip::Rebuild;
         }
         if pixels_in_place {
             let Some(updated) = self.images.try_refresh_shown_in_place() else {
-                return false;
+                return IdleBuildSkip::Rebuild;
             };
             for held in &mut self.paint.keep.images {
                 for &(id, generation) in &updated {
@@ -386,42 +527,109 @@ impl RuntimeCore {
             self.paint.fast.upload_prefix.hold_build_frame = None;
             self.paint.record_idle_skip_hits(self.tree.nodes.len());
             self.motion.set_anim_sources(0);
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged(
+                self.clock,
+                self.viewport,
+                &self.tree.nodes,
+                &self.paint,
+            );
             #[cfg(test)]
             {
                 self.paint.fast.pixels_build_skips += 1;
             }
-            return true;
+            return IdleBuildSkip::Skipped { animating: false };
         }
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
-        self.paint.fast.upload_prefix.hold_build_frame = None;
+        self.sync_quiet_idle_upload_prefix(&[], (self.paint_count(), self.instances.len()));
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         self.motion.set_anim_sources(0);
-        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+        self.motion.record_rewind_unchanged(
+            self.clock,
+            self.viewport,
+            &self.tree.nodes,
+            &self.paint,
+        );
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
         }
-        true
+        IdleBuildSkip::Skipped { animating: false }
+    }
+
+    fn try_skip_quiet_loop_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
+        let has_dirty_shapes = self.has_dirty_shape_for_mode();
+        if !self.paint.fast.frame_quiet
+            || !self.images.all_shown_current()
+            || !matches!(
+                self.paint.passive_shape_mode,
+                crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
+            )
+            || !self.idle_paint_base_eligible(true, true)
+            || !self.quiet_scene_and_moved_clean()
+            || !self.quiet_loop_slots_eligible()
+        {
+            return IdleBuildSkip::Rebuild;
+        }
+        if has_dirty_shapes
+            && (self.needs_commit()
+                || self.commit.relayout
+                || self.text.async_fallbacks_ready()
+                || self.frame.live_size_springs
+                || !self.frame.live_size_patches.is_empty()
+                || !self.frame.live_text_reflows.is_empty()
+                || self.motion.rewind().is_some())
+        {
+            return IdleBuildSkip::Rebuild;
+        }
+        let cur = self.compute_idle_paint_stamp();
+        let stamp_ok = if has_dirty_shapes && self.has_dirty_active_shape() {
+            cur.matches_ignoring_active_shapes(prev)
+        } else {
+            cur == prev
+        };
+        if !stamp_ok {
+            return IdleBuildSkip::Rebuild;
+        }
+        let Some(animating) = self.try_patch_quiet_loops(has_dirty_shapes) else {
+            return IdleBuildSkip::Rebuild;
+        };
+        let mut next_stamp = cur;
+        next_stamp.caret_blink_stamp = self.compute_caret_blink_stamp();
+        next_stamp.active_shape_hash = self.active_shape_hash(true);
+        self.paint.fast.idle_stamp = Some(next_stamp);
+        #[cfg(test)]
+        {
+            self.paint.fast.quiet_loop_patches += 1;
+        }
+        IdleBuildSkip::Skipped { animating }
     }
 
     /// Updates the cached [`IdlePaintStamp`] after a full [`RuntimeCore::build`] completes.
-    pub(in crate::runtime) fn record_idle_paint_stamp(&mut self, animating: bool, build_anim: bool) {
-        self.paint.fast.idle_stamp = if !self.paint.is_snapshot()
-            && !animating
+    pub(in crate::runtime) fn record_idle_paint_stamp(
+        &mut self,
+        other_anim: bool,
+        animating: bool,
+        build_anim: bool,
+    ) {
+        let base_ok = !self.paint.is_snapshot()
             && !build_anim
             && self.frame.queue.is_empty()
             && !self.has_dirty_active_shape()
-            && self.idle_paint_eligible()
             && !self.text.has_pending_smoothing_change()
-            && self.images.all_shown_current()
-        {
-            Some(self.compute_idle_paint_stamp())
-        } else {
-            None
-        };
+            && self.images.all_shown_current();
+        let quiet_allowed_sources =
+            AnimSource::LOOP | AnimSource::ICON_ANIM | AnimSource::CARET_PULSE;
+        let only_quiet_anim = !other_anim
+            || (self.edit.caret_blink.is_pulsing()
+                && (self.motion.anim_sources() & !quiet_allowed_sources) == 0);
+        let eligible = base_ok
+            && ((!animating && self.idle_paint_eligible())
+                || (only_quiet_anim
+                    && self.idle_paint_base_eligible(false, true)
+                    && self.quiet_loop_slots_eligible()));
+        self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }
 
     #[cfg(test)]
@@ -432,14 +640,25 @@ impl RuntimeCore {
             self.paint.fast.active_shape_splices,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn clear_idle_stamp_for_test(&mut self) {
+        self.paint.fast.clear_idle_stamp();
+    }
 }
 
 #[cfg(test)]
-#[path = "idle_paint_tests.rs"]
-mod tests;
+#[path = "idle_paint_draw_tests.rs"]
+mod draw_tests;
+#[cfg(test)]
+#[path = "idle_paint_hover_tests.rs"]
+mod hover_tests;
 #[cfg(test)]
 #[path = "pixels_fast_tests.rs"]
 mod pixels_fast_tests;
 #[cfg(test)]
-#[path = "idle_paint_hover_tests.rs"]
-mod hover_tests;
+#[path = "idle_paint_loop_tests.rs"]
+mod loop_tests;
+#[cfg(test)]
+#[path = "idle_paint_tests.rs"]
+mod tests;

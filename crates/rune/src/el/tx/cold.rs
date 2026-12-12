@@ -240,6 +240,8 @@ tx_cold_fields! {
             recover_panic: bool,
             /// `Tx::release_damage_copy`: drops the retained full-window partial-damage texture.
             release_damage_copy: bool,
+            /// `Tx::request_cold_trim`: runs one post-frame cold-cache trim after closing a heavy view.
+            cold_trim: bool,
             /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
             register_remote_notifications: bool,
         }

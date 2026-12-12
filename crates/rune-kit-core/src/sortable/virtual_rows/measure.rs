@@ -33,6 +33,7 @@ pub(crate) struct VirtualRowEntry {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VirtualDragSnapshot {
     pub viewport_rect: Option<[f32; 4]>,
+    pub list_rect: Option<[f32; 4]>,
     pub scroll_offset: f32,
     pub max_scroll: f32,
     pub dragged_rect: Option<[f32; 4]>,
@@ -56,9 +57,10 @@ pub(crate) struct VirtualMeasure {
     /// Sorted ascending original indices of `dragged_ids` captured on `Phase::Down` for O(log K)
     /// multi-item target resolution on `Phase::Move`.
     drag_indices: RefCell<Vec<usize>>,
-    /// Cached content `El` of the actively pressed/dragged row so `Ghost` and offscreen `Lift`
-    /// floating copies stay rendered after the original row scrolls out of the mounted window.
-    drag_content: RefCell<Option<(String, El)>>,
+    /// Cached `(item_id, content, is_custom)` of the actively pressed/dragged row so `Ghost` and
+    /// offscreen `Lift` floating copies stay rendered after the original row scrolls out of the
+    /// mounted window.
+    drag_content: RefCell<Option<(String, El, bool)>>,
     /// Focus target `(item_id, handle_key)` captured when lifting a `SortableItem::with_handle`
     /// row via keyboard so commit or cancel restores focus to that row's handle instead of the
     /// outer slot. Stored per-list on `VirtualMeasure` rather than via TLS `runtime_slot` inside
@@ -297,16 +299,20 @@ impl VirtualMeasure {
         self.drag_indices.borrow_mut().clear();
     }
 
-    pub(crate) fn cache_drag_content(&self, item_id: &str, content: El) {
-        *self.drag_content.borrow_mut() = Some((item_id.to_owned(), content));
+    pub(crate) fn cache_drag_content(&self, item_id: &str, content: El, is_custom: bool) {
+        *self.drag_content.borrow_mut() = Some((item_id.to_owned(), content, is_custom));
     }
 
     pub(crate) fn has_cached_drag_content(&self, item_id: &str) -> bool {
-        self.drag_content.borrow().as_ref().is_some_and(|(id, _)| id == item_id)
+        self.drag_content.borrow().as_ref().is_some_and(|(id, _, _)| id == item_id)
     }
 
-    pub(crate) fn cached_drag_content(&self, item_id: &str) -> Option<El> {
-        self.drag_content.borrow().as_ref().filter(|(id, _)| id == item_id).map(|(_, el)| el.clone())
+    pub(crate) fn cached_drag_content(&self, item_id: &str) -> Option<(El, bool)> {
+        self.drag_content
+            .borrow()
+            .as_ref()
+            .filter(|(id, _, _)| id == item_id)
+            .map(|(_, el, is_custom)| (el.clone(), *is_custom))
     }
 
     pub(crate) fn clear_drag_content(&self) {

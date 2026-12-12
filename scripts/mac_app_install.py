@@ -15,9 +15,147 @@ import time
 
 from mac_app_bundle import Bundle
 
+LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
+VALID_DOCUMENT_ROLES = ("Editor", "Viewer", "Shell", "QLGenerator", "None")
+
 
 def command(*args, check=True):
     return subprocess.run(args, check=check, capture_output=True, text=True, timeout=10)
+
+
+def _valid_uti_char(c):
+    if c.isascii():
+        return c.isalnum() or c == "-"
+    return not c.isspace()
+
+
+def _validate_uti(uti, flag):
+    parts = uti.split(".")
+    if len(parts) < 2 or any(not part or not all(_valid_uti_char(c) for c in part) for part in parts):
+        raise ValueError(
+            f"invalid {flag} UTI {uti!r}; expected reverse-DNS identifier (e.g. com.example.note)"
+        )
+    return uti
+
+
+def _validate_role(role, flag):
+    if role not in VALID_DOCUMENT_ROLES:
+        raise ValueError(
+            f"invalid {flag} role {role!r}; expected one of {', '.join(VALID_DOCUMENT_ROLES)}"
+        )
+    return role
+
+
+def parse_document_type(spec):
+    parts = spec.split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(
+            f"invalid --document-type {spec!r}; expected <uti>:<extension>[:<role>]"
+        )
+    uti = _validate_uti(parts[0], "--document-type")
+    extensions = []
+    for raw in parts[1].split(","):
+        ext = raw[1:] if raw.startswith(".") else raw
+        if not ext or any(c.isspace() or c in "/:\\." for c in ext):
+            raise ValueError(f"invalid --document-type extension {raw!r} in {spec!r}")
+        if ext not in extensions:
+            extensions.append(ext)
+    if not extensions:
+        raise ValueError(f"invalid --document-type {spec!r}; at least one extension is required")
+    role = _validate_role(parts[2], "--document-type") if len(parts) == 3 else "Viewer"
+    return (uti, extensions, role)
+
+
+def parse_import_type(spec):
+    parts = spec.split(":")
+    if len(parts) not in (1, 2):
+        raise ValueError(f"invalid --import-type {spec!r}; expected <uti>[:<role>]")
+    uti = _validate_uti(parts[0], "--import-type")
+    role = _validate_role(parts[1], "--import-type") if len(parts) == 2 else "Viewer"
+    return (uti, role)
+
+
+def parse_type_declarations(document_specs, import_specs):
+    seen = set()
+    document_types = []
+    for spec in document_specs:
+        parsed = parse_document_type(spec)
+        key = parsed[0].casefold()
+        if key in seen:
+            raise ValueError(
+                f"duplicate UTI {parsed[0]!r}; combine multiple extensions with commas "
+                f"(e.g. {parsed[0]}:ext1,ext2)"
+            )
+        seen.add(key)
+        document_types.append(parsed)
+    import_types = []
+    for spec in import_specs:
+        parsed = parse_import_type(spec)
+        key = parsed[0].casefold()
+        if key in seen:
+            raise ValueError(f"duplicate UTI {parsed[0]!r}")
+        seen.add(key)
+        import_types.append(parsed)
+    return document_types, import_types
+
+
+def register_launch_services(live):
+    if Path(LSREGISTER).is_file():
+        command(LSREGISTER, "-f", str(live), check=False)
+
+
+def build_plist(args, document_types=(), import_types=()):
+    plist = dict(
+        CFBundleName=args.name,
+        CFBundleDisplayName=args.name,
+        CFBundleIdentifier=args.id,
+        CFBundleExecutable=args.exe,
+        CFBundleIconFile="icon",
+        CFBundlePackageType="APPL",
+        CFBundleShortVersionString="0.0.1",
+        LSMinimumSystemVersion="13.0",
+        NSHighResolutionCapable=True,
+    )
+    if args.scheme:
+        plist["CFBundleURLTypes"] = [dict(CFBundleURLName=args.id, CFBundleURLSchemes=[args.scheme])]
+    if args.mic:
+        plist["NSMicrophoneUsageDescription"] = args.mic
+    bundle_document_types = []
+    exported_types = []
+    for uti, extensions, role in document_types:
+        bundle_document_types.append(
+            dict(
+                CFBundleTypeName=uti,
+                CFBundleTypeRole=role,
+                LSHandlerRank="Owner",
+                LSItemContentTypes=[uti],
+            )
+        )
+        exported_types.append(
+            dict(
+                UTTypeIdentifier=uti,
+                UTTypeDescription=uti,
+                UTTypeConformsTo=["public.data", "public.content"],
+                UTTypeTagSpecification={"public.filename-extension": extensions},
+            )
+        )
+    for uti, role in import_types:
+        bundle_document_types.append(
+            dict(
+                CFBundleTypeName=uti,
+                CFBundleTypeRole=role,
+                LSHandlerRank="Alternate",
+                LSItemContentTypes=[uti],
+            )
+        )
+    if bundle_document_types:
+        plist["CFBundleDocumentTypes"] = bundle_document_types
+    if exported_types:
+        plist["UTExportedTypeDeclarations"] = exported_types
+    return plist
 
 
 def running(exe):
@@ -110,7 +248,7 @@ def wait_idle(bundle_id, seconds):
         time.sleep(2)
 
 
-def build(stage, args):
+def build(stage, args, document_types=(), import_types=()):
     if args.bundle:
         source = Path(args.bundle)
         if not (source / "Contents/MacOS" / args.exe).is_file():
@@ -124,15 +262,7 @@ def build(stage, args):
     shutil.copy2(args.bin, macos / args.exe)
     if args.icon:
         shutil.copy2(args.icon, resources / "icon.icns")
-    plist = dict(CFBundleName=args.name, CFBundleDisplayName=args.name,
-                 CFBundleIdentifier=args.id, CFBundleExecutable=args.exe,
-                 CFBundleIconFile="icon", CFBundlePackageType="APPL",
-                 CFBundleShortVersionString="0.0.1", LSMinimumSystemVersion="13.0",
-                 NSHighResolutionCapable=True)
-    if args.scheme:
-        plist["CFBundleURLTypes"] = [dict(CFBundleURLName=args.id, CFBundleURLSchemes=[args.scheme])]
-    if args.mic:
-        plist["NSMicrophoneUsageDescription"] = args.mic
+    plist = build_plist(args, document_types, import_types)
     with (stage / "Contents/Info.plist").open("wb") as file:
         plistlib.dump(plist, file)
     identity = os.environ.get("MAC_APP_SIGN") or "-"
@@ -152,6 +282,20 @@ def main():
     source.add_argument("--bundle", help="install an already signed bundle")
     for name in ("icon", "scheme", "mic"):
         parser.add_argument(f"--{name}")
+    parser.add_argument(
+        "--document-type",
+        action="append",
+        default=[],
+        metavar="UTI:EXT[:ROLE]",
+        help="declare an owned document type (repeatable; extensions may be comma-separated; role defaults to Viewer)",
+    )
+    parser.add_argument(
+        "--import-type",
+        action="append",
+        default=[],
+        metavar="UTI[:ROLE]",
+        help="declare support for an existing system type (repeatable; role defaults to Viewer)",
+    )
     parser.add_argument("--wait-idle", type=float)
     parser.add_argument("--no-rune-ready", action="store_true", help="for binaries predating Rune readiness")
     parser.add_argument("--only-relaunch", action="store_true", help="do not open an app that was not running")
@@ -163,6 +307,12 @@ def main():
         args.args = args.args[1:]
     if args.bin and not os.access(args.bin, os.X_OK):
         parser.error(f"no executable binary at {args.bin}")
+    if args.bundle and (args.document_type or args.import_type):
+        parser.error("--document-type and --import-type cannot be used with --bundle")
+    try:
+        document_types, import_types = parse_type_declarations(args.document_type, args.import_type)
+    except ValueError as error:
+        parser.error(str(error))
     if bool(args.stamp) != bool(args.revision):
         parser.error("--stamp and --revision must be used together")
     for name in (args.name, args.exe):
@@ -173,8 +323,9 @@ def main():
     exe = live / "Contents/MacOS" / args.exe
     ready_root = home / ".local/state/rune/ready"
     ready_root.mkdir(parents=True, exist_ok=True)
+    needs_register = bool(args.scheme or document_types or import_types)
     with Bundle(live) as bundle:
-        build(bundle.stage, args)
+        build(bundle.stage, args, document_types, import_types)
         wait_idle(args.id, args.wait_idle)
         busy = home / "Library/Caches/mac-app/busy"
         deadline = time.monotonic() + 900
@@ -191,15 +342,16 @@ def main():
             launch_args = captured[0]
 
         def start(rollback):
-            if args.scheme:
-                command("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-                        "-f", str(live), check=False)
+            if needs_register:
+                register_launch_services(live)
             launch(live, exe, args.id, launch_args, ready_root,
                    require_ready=not (rollback or args.no_rune_ready))
 
         if args.only_relaunch and not old:
             bundle.publish()
             bundle.committed = True
+            if needs_register:
+                register_launch_services(live)
         else:
             bundle.replace(lambda: quit_apps(exe, old), start,
                            lambda: quit_apps(exe, running(exe)))

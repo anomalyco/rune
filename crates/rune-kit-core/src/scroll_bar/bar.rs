@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 use rune::{Color, Live, PointerEvent, ScrollPos};
 
+#[cfg(doc)]
+use super::ScrollBar;
 use super::press::BarPress;
 use super::reach::{self, Reach, ReachEffect, ReachEvent};
 #[cfg(test)]
@@ -14,8 +16,6 @@ use super::style::MIN_THUMB;
 use super::style::{KEPT, REVEAL, ScrollBarStyle, Track};
 use super::visibility::{self, BarState, Event as BarEvent, FADE_TAIL, Follow, Opacity, Phase};
 use crate::grip::Grip;
-#[cfg(doc)]
-use super::ScrollBar;
 
 /// Opacity used on armed, unpainted overlay hit strips: well above Rune's `0.001` hit-test
 /// threshold (even inside semi-transparent ancestors) while staying at or below `motion_gate`'s
@@ -37,12 +37,14 @@ pub(super) enum ArrowHit {
 pub(super) enum HitGate {
     #[default]
     Off,
-    Pending { since: f64 },
+    Pending {
+        since: f64,
+    },
     Ready,
 }
 
 impl HitGate {
-    fn is_ready(self, delay: f64, now: f64) -> bool {
+    pub(super) fn is_ready(self, delay: f64, now: f64) -> bool {
         match self {
             Self::Off => false,
             Self::Pending { since } => now >= since + delay,
@@ -384,7 +386,13 @@ impl Bar {
         let at = self.pos.get();
         let (len, shows) = self.track_len(at);
         let strip_len = if shows { len + 2.0 * style.track.arrow } else { 0.0 };
-        let (top, h) = style.track.pill(thumb_along(at, len.max(0.0), style.track.min_thumb, style.track.along(), style.track.pixels));
+        let (top, h) = style.track.pill(thumb_along(
+            at,
+            len.max(0.0),
+            style.track.min_thumb,
+            style.track.along(),
+            style.track.pixels,
+        ));
         let h = if shows { h } else { 0.0 };
         let (start_r, end_r) = self.arrow_rects(strip_len, shows);
         let track_r = self.track_rect(at, strip_len);
@@ -472,9 +480,7 @@ impl Bar {
             BarState::Overlay { phase: Phase::Held | Phase::HeldScrolled { .. }, .. } => {
                 self.hit_gate.get().is_ready(delay, now)
             }
-            BarState::Overlay { phase: Phase::Hidden, .. }
-            | BarState::NoOverflow
-            | BarState::Uninit => false,
+            BarState::Overlay { phase: Phase::Hidden, .. } | BarState::NoOverflow | BarState::Uninit => false,
         };
         match next {
             BarState::Uninit | BarState::NoOverflow | BarState::Overlay { phase: Phase::Hidden, .. } => {
@@ -524,6 +530,20 @@ impl Bar {
         }
     }
 
+    /// Ends an expired unrevealed post-`PoseOnly` overlay scroll hold directly into `Phase::Hidden`
+    /// and eases opacity to `0.0` via `style.track.leave` without starting a second hold pulse.
+    pub(super) fn expire_pose_hold(&self, now: f64) {
+        let BarState::Overlay { glide, .. } = self.state.get() else {
+            return;
+        };
+        self.note_now(now);
+        self.state.set(BarState::Overlay { phase: Phase::Hidden, glide });
+        self.hit_gate.set(HitGate::Off);
+        self.hit.snap(0.0);
+        self.hover_hit.snap(0.0);
+        self.fade(Opacity::Set(0.0));
+    }
+
     /// Sets the bar's opacity at once, eases it, or pulses it up and back down after a hold.
     pub(super) fn fade(&self, change: Opacity) {
         match change {
@@ -558,7 +578,9 @@ impl Bar {
         let p = p.map(|p| (if self.rtl() { at.viewport[0] - p.x } else { p.x }, p.y));
         let p = p.map(|(x, y)| if t.x { (y, x) } else { (x, y) });
         let (top, h) = thumb_along(at, len.max(0.0), t.min_thumb, a, t.pixels);
-        let in_strip = |across: f32, along: f32| (bar_end - track..=bar_end).contains(&across) && (lo..=lo + strip_len).contains(&along);
+        let in_strip = |across: f32, along: f32| {
+            (bar_end - track..=bar_end).contains(&across) && (lo..=lo + strip_len).contains(&along)
+        };
         let hit_arrow = |(across, along): (f32, f32)| -> ArrowHit {
             if t.arrow <= 0.0 || !shows || !in_strip(across, along) {
                 return ArrowHit::None;
@@ -587,7 +609,9 @@ impl Bar {
                 _ if t.scroll_only => on_thumb((across, along)) && (self.reach.get().near() || seen),
                 (true, _) => on_thumb((across, along)),
                 (false, true) => (0.0..=w + gutter).contains(&across) && (0.0..=h_all).contains(&along),
-                (false, false) => across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + strip_len).contains(&along),
+                (false, false) => {
+                    across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + strip_len).contains(&along)
+                }
             });
         let arrow_hover = if near || seen { p.map_or(ArrowHit::None, hit_arrow) } else { ArrowHit::None };
         let on_thumb = p.is_some_and(on_thumb);
@@ -608,7 +632,9 @@ impl Bar {
     /// bar's own area.
     pub(super) fn revealed(&self) -> bool {
         let t = self.style().track;
-        self.reach.get().near() || self.target.get() || (self.inside.get() && t.area_reveals && !t.targeted && !t.scroll_only)
+        self.reach.get().near()
+            || self.target.get()
+            || (self.inside.get() && t.area_reveals && !t.targeted && !t.scroll_only)
     }
 
     /// Runs `change`, then holds the bar up or lets it go if that showed or hid it.

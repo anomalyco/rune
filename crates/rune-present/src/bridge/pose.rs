@@ -159,6 +159,12 @@ impl PresentBridge {
         self.pending_pose_wheel = pending;
     }
 
+    /// Returns `true` when a direct wheel/pan delta was already staged for this frame.
+    #[inline]
+    pub fn has_pending_pose_wheel(&self) -> bool {
+        self.pending_pose_wheel
+    }
+
     /// Returns `true` when an armed layer is ready and either a pose-eligible wheel arrived or the
     /// presenter has a newer uncomposited/animating pose frame ready to draw.
     #[inline]

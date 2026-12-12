@@ -146,10 +146,10 @@ fn only_a_window_that_switched_goes_back() {
 }
 
 #[test]
-fn only_an_automatic_auto_hand_over_leaves_a_software_gpu_alone() {
+fn only_automatic_auto_or_gpu_hand_over_leaves_a_software_gpu_alone() {
     assert!(defers_software(CpuFirst::Auto, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Auto, Policy::Pinned));
-    assert!(!defers_software(CpuFirst::Gpu, Policy::Automatic));
+    assert!(defers_software(CpuFirst::Gpu, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Gpu, Policy::Pinned));
     assert!(!defers_software(CpuFirst::Only, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Off, Policy::Automatic));
@@ -246,9 +246,10 @@ fn opaque_second_window_ignores_pooled_software_gpu_under_auto_automatic() {
         assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
-    // CpuFirst::Gpu opens on CPU when pool is empty, and reuses even a live software pool GPU.
+    // CpuFirst::Gpu stays off a live software pool GPU under Automatic, and reuses hardware or pinned GPUs.
     assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
-    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
     assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
 
     // Transparent windows, own GPU, CpuFirst::Off, and CpuFirst::Only remain unchanged.
@@ -434,14 +435,19 @@ fn cosmetic_needs_gpu_keeps_software_deferred_and_only_on_cpu_while_hardware_and
         assert_eq!(step_pick(&mut hard_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
     }
 
-    // 4. Policy::Pinned (WGPU_ADAPTER_NAME), CpuFirst::Gpu, and CpuFirst::Off escalate allowing software.
+    // 4. Policy::Pinned (WGPU_ADAPTER_NAME) and CpuFirst::Off escalate allowing software, while
+    // CpuFirst::Gpu + Policy::Automatic probes hardware only for cosmetic modifiers.
     assert_eq!(
         CpuFirst::Auto.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
         NeedsGpuEscalation::EscalateAllowSoftware,
     );
     assert_eq!(
-        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
         NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+    assert_eq!(
+        CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        NeedsGpuEscalation::ProbeHardwareOnly,
     );
     assert_eq!(
         CpuFirst::Off.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
@@ -450,7 +456,7 @@ fn cosmetic_needs_gpu_keeps_software_deferred_and_only_on_cpu_while_hardware_and
 }
 
 #[test]
-fn cpu_first_gpu_opens_on_cpu_hands_over_to_software_gpu_and_survives_gpu_failure() {
+fn cpu_first_gpu_defers_software_under_automatic_and_hands_over_when_pinned_or_hard_needs_gpu() {
     use crate::render::cpu_boot::NeedsGpu;
     use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
 
@@ -460,16 +466,37 @@ fn cpu_first_gpu_opens_on_cpu_hands_over_to_software_gpu_and_survives_gpu_failur
     assert!(CpuFirst::Gpu.gpu_owed(true));
     assert!(!CpuFirst::Gpu.gpu_owed(false));
 
-    // Idle handover with software adapter (lavapipe/llvmpipe): runs warm_frame then SwitchToGpu.
+    // Idle handover with software adapter (lavapipe/llvmpipe) under Policy::Automatic: defers cleanly.
     let defer = defers_software(CpuFirst::Gpu, Policy::Automatic);
-    assert!(!defer, "CpuFirst::Gpu must never defer software adapters");
+    assert!(defer, "CpuFirst::Gpu + Policy::Automatic must defer software adapters");
     let mut pick = PickState::Pending { defer_software: defer };
     assert_eq!(
         step_pick(&mut pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(),
-        vec![PickEffect::RunWarmFrame],
+        vec![PickEffect::SkipWarmFrame],
     );
     assert_eq!(
         step_pick(&mut pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::DeferSoftware],
+    );
+
+    // Policy::Pinned and hard NeedsGpu escalation still warm and switch to the software GPU.
+    let mut pinned_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Gpu, Policy::Pinned) };
+    assert_eq!(
+        step_pick(&mut pinned_pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RunWarmFrame],
+    );
+    assert_eq!(
+        step_pick(&mut pinned_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::SwitchToGpu],
+    );
+    let mut hard_pick = PickState::Pending { defer_software: defer };
+    assert!(step_pick(&mut hard_pick, PickEvent::NeedsGpu).is_empty());
+    assert_eq!(
+        step_pick(&mut hard_pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::RunWarmFrame],
+    );
+    assert_eq!(
+        step_pick(&mut hard_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
         vec![PickEffect::SwitchToGpu],
     );
 

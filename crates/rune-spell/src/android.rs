@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 /// Async checking is handled natively by Android's `SpellCheckerSession` binder service, not a
 /// Rust background worker thread.
@@ -433,7 +433,7 @@ pub fn deliver(request_id: u64, spans: &[RawAndroidSpan]) -> bool {
 
 /// Drains completed async Android spell-check replies into the caller's `checked` cache.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(super) fn drain_async(generation: u64, checked: &mut FxHashMap<u64, Rc<[(usize, usize)]>>) {
+pub(super) fn drain_async(generation: u64, checked: &mut super::CheckedCache) {
     if !ASYNC_HAS_DONE.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -449,9 +449,7 @@ pub(super) fn drain_async(generation: u64, checked: &mut FxHashMap<u64, Rc<[(usi
         for (item_gen, key, ranges) in done {
             st.in_flight.remove(&key);
             if item_gen == generation {
-                if checked.len() > 256 {
-                    checked.clear();
-                }
+                checked.clear_overflow();
                 let rc: Rc<[(usize, usize)]> = Rc::from(ranges);
                 st.last_had_marks = !rc.is_empty();
                 st.last_ranges = Rc::clone(&rc);
@@ -459,6 +457,7 @@ pub(super) fn drain_async(generation: u64, checked: &mut FxHashMap<u64, Rc<[(usi
             }
         }
     });
+    checked.sync_gauge();
 }
 
 /// Schedules a non-blocking Android `SpellCheckerSession.getSentenceSuggestions` check for `text`

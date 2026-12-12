@@ -19,6 +19,7 @@ use super::Markdown;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Dialect {
     pub(super) autolink: bool,
+    pub(super) autolink_code: bool,
     pub(super) hard_breaks: bool,
     pub(super) html_as_text: bool,
     pub(super) math_allow_suffix: bool,
@@ -31,16 +32,29 @@ impl Default for Dialect {
 }
 
 impl Dialect {
-    /// Default Markdown dialect: `autolink(true)`, `hard_breaks(false)`, `html_as_text(false)`,
-    /// `math_allow_suffix(false)`.
+    /// Default Markdown dialect: `autolink(true)`, `autolink_code(false)`, `hard_breaks(false)`,
+    /// `html_as_text(false)`, `math_allow_suffix(false)`.
     pub const fn new() -> Self {
-        Self { autolink: true, hard_breaks: false, html_as_text: false, math_allow_suffix: false }
+        Self {
+            autolink: true,
+            autolink_code: false,
+            hard_breaks: false,
+            html_as_text: false,
+            math_allow_suffix: false,
+        }
     }
 
     /// Whether bare `https://…`, `http://…` and `www.…` URLs are autolinked (`true` by default;
     /// see [`Markdown::autolink`]).
     pub const fn autolink(mut self, on: bool) -> Self {
         self.autolink = on;
+        self
+    }
+
+    /// Whether `https://…` and `http://…` URLs inside inline code spans are autolinked (`false`
+    /// by default; see [`Markdown::autolink_code`]).
+    pub const fn autolink_code(mut self, on: bool) -> Self {
+        self.autolink_code = on;
         self
     }
 
@@ -78,6 +92,21 @@ impl Markdown {
     /// This is URL-only: bare email addresses remain text; `<name@example.org>` still links.
     pub fn autolink(mut self, on: bool) -> Self {
         self.dialect.autolink = on;
+        self
+    }
+
+    /// Whether `https://…` and `http://…` URLs inside inline code spans are autolinked (`false`
+    /// by default).
+    ///
+    /// Matches both whole-span URLs (`` `https://example.com` ``) and URLs embedded inside inline
+    /// code commands or snippets (`` `curl -fsSL https://example.com/install | bash` ``). Matched
+    /// URLs keep the calm inline-code monospace pill look at rest and underline in the link hover
+    /// colour under the pointer without injecting leading link icons. Explicit outer links
+    /// (`` [`https://foo.com`](https://bar.com) ``), fenced and indented code blocks, bare
+    /// `www.` domains, non-HTTP(S) schemes, and placeholder URLs (`<id>`, `{id}`, `${id}`,
+    /// `$id`, `...`) stay plain.
+    pub fn autolink_code(mut self, on: bool) -> Self {
+        self.dialect.autolink_code = on;
         self
     }
 

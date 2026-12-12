@@ -249,6 +249,9 @@ impl Atlas {
     /// Drains GPU uploads for `page` when its flat `page.data` is empty (GPU-backed mode).
     /// Calls `upload(x, y, w, h, bytes)` for each dirty or resent sparse mask, clears dirty
     /// state, advances `upload_gen`, and re-queues Windfoil GPU fills if a full-page resend ran.
+    ///
+    /// Returns `true` when the drain was not strictly append-only (full-page resend, external dirty
+    /// rows, or an in-place slot overwrite such as `write_bordered`).
     #[doc(hidden)]
     pub fn drain_sparse_uploads(
         &mut self,
@@ -256,13 +259,13 @@ impl Atlas {
         force_full: bool,
         scratch: &mut Vec<u8>,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
-    ) {
+    ) -> bool {
         let (dirty, dirty_rect, shelf, sparse) = if page == 0 {
             (&mut self.dirty, &mut self.dirty_rect, &mut self.shelf, &mut self.sparse)
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             (&mut p.dirty, &mut p.dirty_rect, &mut p.shelf, &mut p.sparse)
         } else {
-            return;
+            return false;
         };
         let raw_dirty = dirty.take();
         let tracked = dirty_rect.take();
@@ -273,11 +276,11 @@ impl Atlas {
         }
         let external_dirty = clamped.is_some() && !sparse.has_pending_work() && !force_full;
         if !force_full && !sparse.has_pending_work() && clamped.is_none() {
-            return;
+            return false;
         }
         let resend = force_full || sparse.full_resend || external_dirty;
         let full_rows = union_rows(clamped, shelf.used_rows());
-        let did_full = sparse.drain_uploads(resend, scratch, &mut upload);
+        let (did_full, sparse_overwrote) = sparse.drain_uploads(resend, scratch, &mut upload);
         if did_full {
             if let Some(rows) = full_rows {
                 self.rows_uploaded(page, rows);
@@ -289,6 +292,7 @@ impl Atlas {
         }
         self.maybe_mark_page_drained(page);
         self.sync_gauge();
+        did_full || sparse_overwrote || external_dirty
     }
 
     /// Copies tightly packed `w × h` coverage bytes for the mask at `(x, y)` on `page`, reading

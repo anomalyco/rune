@@ -6,7 +6,7 @@ use bytemuck::Zeroable;
 
 use super::*;
 use crate::pixels::DirtyAtlasRect;
-use crate::render::{KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_RECT, LayerSpec, NO_CLIP};
+use crate::render::{KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP};
 
 fn rect(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], fill: [f32; 4], clip: [f32; 4]) -> Instance {
     Instance {
@@ -254,12 +254,23 @@ fn scroll_blit_fails_closed_on_hazards_inplace_atlas_dirty_images_and_fractional
         Plan::ScrollBlit { .. },
     ));
 
-    // 6. Non-empty `dirty_images` -> fail closed (no `ScrollBlit`).
+    // 6. Dirty image inside an `El::cache` (`params[3] == 1.0`) layer -> `ImageDamage::Whole` -> fail closed.
+    let mut cache_layer = Instance::begin_layer([0.0, 48.0, 1280.0, 672.0], NO_CLIP, LayerSpec::default());
+    cache_layer.params[3] = 1.0;
+    let cached_img = image_tile(64.0, 96.0, 64.0, 64.0, 0.0, [0.0, 0.0, 64.0, 64.0], NO_CLIP);
+    let mut c0 = frame0.clone();
+    c0.push(cache_layer);
+    c0.push(cached_img);
+    c0.push(Instance::end_layer());
+    let mut c1 = frame1.clone();
+    c1.push(cache_layer);
+    c1.push(image_tile(64.0, 72.0, 64.0, 64.0, 0.0, [0.0, 0.0, 64.0, 64.0], NO_CLIP));
+    c1.push(Instance::end_layer());
     let mut dmg = Damage::default();
-    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, clean, [0.0; 2], true, false, &[]);
-    let dirty_img = [DirtyAtlasRect { page: 0, rect: [0, 0, 16, 16], slot: [0, 0, 16, 16] }];
+    let _ = dmg.plan_with_images_and_whole(None, &c0, size, clear, 1, clean, [0.0; 2], true, false, &[]);
+    let dirty_img = [DirtyAtlasRect { page: 0, rect: [0, 0, 64, 64], slot: [0, 0, 64, 64] }];
     assert!(matches!(
-        dmg.plan_with_images_and_whole(Some(&frame0), &frame1, size, clear, 1, clean, [0.0; 2], true, false, &dirty_img).plan,
+        dmg.plan_with_images_and_whole(Some(&c0), &c1, size, clear, 1, clean, [0.0; 2], true, false, &dirty_img).plan,
         Plan::All(_),
     ));
 
@@ -373,5 +384,446 @@ fn shifted_layer_with_moving_clip_dirties_scope_exterior_outside_dst_rect() {
     assert!(
         ext_covered,
         "shifted layer exterior pixel (250, 20) on stationary child above vp_clip must be in draw={draw:?}",
+    );
+}
+
+fn image_tile(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    page: f32,
+    uv: [f32; 4],
+    clip: [f32; 4],
+) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        params: [page, KIND_IMAGE, 0.0, 0.0],
+        uv,
+        clip,
+        ..Instance::zeroed()
+    }
+}
+
+fn build_photo_grid_scene(scroll_y: f32) -> Vec<Instance> {
+    let vp_clip = [0.0, 0.0, 1080.0, 1920.0];
+    let mut out = Vec::new();
+    // Pure `Kind::Image` 4-column photo grid (`0` rects, `0` glyphs).
+    for row in 0..12usize {
+        let y = row as f32 * 240.0 - scroll_y;
+        if y + 240.0 <= 0.0 || y >= 1920.0 {
+            continue;
+        }
+        for col in 0..4usize {
+            let x = 24.0 + col as f32 * 260.0;
+            let tile_id = row * 4 + col;
+            let page = (tile_id / 16) as f32;
+            let slot_idx = tile_id % 16;
+            let ux = (slot_idx % 4) as f32 * 256.0;
+            let uy = (slot_idx / 4) as f32 * 256.0;
+            out.push(image_tile(
+                x,
+                y + 4.0,
+                252.0,
+                232.0,
+                page,
+                [ux, uy, 256.0, 256.0],
+                vp_clip,
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn pure_image_photo_grid_emits_scroll_blit_without_rects_or_glyphs() {
+    let size = (1080u32, 1920u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let atlas = GlyphAtlas::default();
+    let frame0 = build_photo_grid_scene(0.0);
+    let frame1 = build_photo_grid_scene(48.0);
+    assert!(
+        frame0.iter().all(|i| i.kind() == Some(Kind::Image)) && frame0.len() >= 8,
+        "photo grid must contain only Kind::Image tiles (>= 8)",
+    );
+
+    let mut dmg = Damage::default();
+    assert!(matches!(
+        dmg.plan_with(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false),
+        Plan::All(_),
+    ));
+    let Plan::ScrollBlit { blit, draw, present } =
+        dmg.plan_with(Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("pure Kind::Image photo grid must emit Plan::ScrollBlit on integer scroll");
+    };
+    assert!(blit.is_valid_for(size));
+    assert_eq!(blit.delta(), (0, -48));
+    assert!(blit.height >= 1600, "blit must span most of the photo grid: {blit:?}");
+    let draw_area: u64 = draw.iter().map(|&[_, _, w, h]| u64::from(w) * u64::from(h)).sum();
+    let viewport_area = u64::from(size.0) * u64::from(size.1);
+    assert!(
+        (draw_area as f32) < 0.15 * viewport_area as f32,
+        "photo-grid scroll draw strip must stay narrow (< 15%), got {draw_area} / {viewport_area} ({draw:?})",
+    );
+    assert!(!present.is_empty());
+}
+
+#[test]
+fn scroll_blit_unions_dirty_image_tiles_and_fails_closed_on_whole_or_large_dirty() {
+    let size = (1080u32, 1920u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let atlas = GlyphAtlas::default();
+    let frame0 = build_photo_grid_scene(0.0);
+    let frame1 = build_photo_grid_scene(48.0);
+
+    // 1. Single visible thumbnail uploading (`DirtyAtlasRect` on page 0, row 2 col 1 -> slot 9)
+    //    stays on `Plan::ScrollBlit` and includes that tile's new screen bounds in `draw`.
+    let dirty_tile = [DirtyAtlasRect {
+        page: 0,
+        rect: [256, 512, 256, 256],
+        slot: [256, 512, 256, 256],
+    }];
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false, &dirty_tile,
+    );
+    let Plan::ScrollBlit { blit, draw, .. } = planned.plan else {
+        panic!("single dirty thumbnail during photo-grid scroll must emit Plan::ScrollBlit, got {:?}", planned.plan);
+    };
+    assert_eq!(blit.delta(), (0, -48));
+    assert!(planned.first_dirty_image.is_some());
+    // Row 2 col 1 at `scroll_y = 48.0`: `x = 284..536`, `y = 436..668`.
+    let tile_rect = [284u32, 436, 536, 668];
+    let tile_covered = draw.iter().any(|&[x, y, w, h]| {
+        rect_contains([x, y, x + w, y + h], tile_rect)
+    });
+    assert!(
+        tile_covered,
+        "dirty thumbnail rect {tile_rect:?} must be included in scroll draw={draw:?}",
+    );
+
+    // 2. Dirty rect on an unrelated page (`page: 7`, not sampled by any visible quad) still blits.
+    let unrelated = [DirtyAtlasRect {
+        page: 7,
+        rect: [0, 0, 1024, 1024],
+        slot: [0, 0, 1024, 1024],
+    }];
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned_unrelated = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false, &unrelated,
+    );
+    assert!(matches!(planned_unrelated.plan, Plan::ScrollBlit { .. }));
+    assert_eq!(planned_unrelated.first_dirty_image, None);
+
+    // 3. Combined dirty image area `>= 45%` of viewport (all of page 0 + page 1 = 32 visible tiles)
+    //    fails closed to `Plan::All`.
+    let large_dirty = [
+        DirtyAtlasRect { page: 0, rect: [0, 0, 1024, 1024], slot: [0, 0, 1024, 1024] },
+        DirtyAtlasRect { page: 1, rect: [0, 0, 1024, 1024], slot: [0, 0, 1024, 1024] },
+    ];
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned_large = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], true, false, &large_dirty,
+    );
+    assert!(
+        matches!(planned_large.plan, Plan::All(_)),
+        "dirty image area >= 45% must fail closed to Plan::All, got {:?}",
+        planned_large.plan,
+    );
+
+    // 4. Whole-atlas invalidation (`in_place = false`, matching `DirtyImages::Whole`) fails closed.
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_and_whole(None, &frame0, size, clear, 1, atlas, [0.0; 2], true, false, &[]);
+    let planned_whole = dmg.plan_with_images_and_whole(
+        Some(&frame0), &frame1, size, clear, 1, atlas, [0.0; 2], false, false, &[],
+    );
+    assert!(
+        matches!(planned_whole.plan, Plan::All(_)),
+        "in_place=false (DirtyImages::Whole) must fail closed to Plan::All, got {:?}",
+        planned_whole.plan,
+    );
+}
+
+#[test]
+fn repeated_identical_placeholder_images_do_not_misdetect_scroll_shift() {
+    let size = (1080u32, 1920u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [0.0, 0.0, 1080.0, 1920.0];
+
+    // 1. Pure repeated-placeholder grid (32 identical tiles sharing page 0 `[0, 0, 64, 64]`)
+    //    scrolling by 48 px (< half the 240 px row pitch) detects exact `(0, -48)`.
+    let build_placeholders = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = Vec::new();
+        for row in 0..10usize {
+            let y = row as f32 * 240.0 - scroll_y;
+            if y + 240.0 <= 0.0 || y >= 1920.0 {
+                continue;
+            }
+            for col in 0..4usize {
+                out.push(image_tile(
+                    24.0 + col as f32 * 260.0,
+                    y + 4.0,
+                    252.0,
+                    232.0,
+                    0.0,
+                    [0.0, 0.0, 64.0, 64.0],
+                    vp_clip,
+                ));
+            }
+        }
+        out
+    };
+    let p0 = build_placeholders(0.0);
+    let p1 = build_placeholders(48.0);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &p0, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::ScrollBlit { blit, .. } =
+        dmg.plan_with(Some(&p0), &p1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("repeated placeholder grid scrolling 48 px must emit Plan::ScrollBlit");
+    };
+    assert_eq!(blit.delta(), (0, -48));
+
+    // 2. Mixed grid: 24 identical placeholders + 12 unique thumbnails scrolling by 140 px (> half
+    //    the 240 px pitch, where identical placeholders alone could vote for +100). Any plan
+    //    returned must either fall back to `Plan::All` or cover every unique tile whose shifted
+    //    source pixel does not match in `draw` (never misblitting unique tiles).
+    let build_mixed = |scroll_y: f32| -> (Vec<Instance>, Vec<[u32; 4]>) {
+        let mut out = Vec::new();
+        let mut unique_rects = Vec::new();
+        for row in 0..12usize {
+            let y = row as f32 * 240.0 - scroll_y;
+            if y + 240.0 <= 0.0 || y >= 1920.0 {
+                continue;
+            }
+            for col in 0..4usize {
+                let x = 24.0 + col as f32 * 260.0;
+                let is_unique = row < 3;
+                let uv = if is_unique {
+                    let id = row * 4 + col + 1;
+                    [(id % 8) as f32 * 64.0, (id / 8) as f32 * 64.0 + 64.0, 64.0, 64.0]
+                } else {
+                    [0.0, 0.0, 64.0, 64.0]
+                };
+                out.push(image_tile(x, y + 4.0, 252.0, 232.0, 0.0, uv, vp_clip));
+                if is_unique {
+                    let y0 = (y + 4.0).max(0.0).min(1920.0) as u32;
+                    let y1 = (y + 236.0).max(0.0).min(1920.0) as u32;
+                    if y1 > y0 {
+                        unique_rects.push([x as u32, y0, (x + 252.0) as u32, y1]);
+                    }
+                }
+            }
+        }
+        (out, unique_rects)
+    };
+    let (m0, _) = build_mixed(0.0);
+    let (m1, unique_m1) = build_mixed(140.0);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &m0, size, clear, 1, atlas, [0.0; 2], true, false);
+    match dmg.plan_with(Some(&m0), &m1, size, clear, 1, atlas, [0.0; 2], true, false) {
+        Plan::All(_) => {}
+        Plan::ScrollBlit { blit, draw, .. } => {
+            if blit.delta() != (0, -140) {
+                for ur in &unique_m1 {
+                    assert!(
+                        draw.iter().any(|&[x, y, w, h]| rect_contains([x, y, x + w, y + h], *ur)),
+                        "alternate placeholder shift {:?} must still mark unique tile {ur:?} dirty in draw={draw:?}",
+                        blit.delta(),
+                    );
+                }
+            }
+        }
+        other => panic!("unexpected plan for large mixed placeholder scroll: {other:?}"),
+    }
+
+    // 3. Over-cap (`> MAX_VOTE_BUCKET` = 70 identical placeholder badges sharing `x = 24`) alongside
+    //    12 unique thumbnails spanning the viewport: oversized placeholder bucket is skipped in
+    //    O(N), and unique thumbnails cleanly vote for the exact `(0, -48)` shift covering the
+    //    entire viewport including all 70 placeholders.
+    let build_overcap = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = Vec::new();
+        // 70 identical 16x16 placeholder badges sharing `x = 24` (`70 > MAX_VOTE_BUCKET`).
+        for i in 0..70usize {
+            out.push(image_tile(
+                24.0,
+                120.0 + i as f32 * 24.0 - scroll_y,
+                16.0,
+                16.0,
+                0.0,
+                [0.0, 0.0, 64.0, 64.0],
+                vp_clip,
+            ));
+        }
+        // 12 unique loaded thumbnails spanning top and bottom of the viewport (`x = 24..1056`,
+        // `y = 48..1840`) so `vote_rect` covers all 70 placeholders cleanly.
+        for i in 0..12usize {
+            let col = i % 4;
+            let y_base = if i < 4 {
+                48.0
+            } else if i < 8 {
+                900.0
+            } else {
+                1720.0
+            };
+            out.push(image_tile(
+                24.0 + col as f32 * 260.0,
+                y_base - scroll_y,
+                252.0,
+                120.0,
+                1.0,
+                [(i % 4) as f32 * 128.0, (i / 4) as f32 * 128.0, 128.0, 128.0],
+                vp_clip,
+            ));
+        }
+        out
+    };
+    let oc0 = build_overcap(0.0);
+    let oc1 = build_overcap(48.0);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &oc0, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::ScrollBlit { blit, .. } =
+        dmg.plan_with(Some(&oc0), &oc1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("over-cap identical placeholders + unique thumbnails must emit Plan::ScrollBlit");
+    };
+    assert_eq!(blit.delta(), (0, -48));
+}
+
+#[test]
+fn middle_slice_stationary_backdrop_blur_carves_and_moving_or_center_blur_fails_closed() {
+    let size = (1280u32, 720u32);
+    let clear = [0.06, 0.07, 0.09, 1.0];
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [0.0, 48.0, 1260.0, 720.0];
+
+    // Full-width top rows (`x = 16..1244`) plus narrower bottom rows (`x = 16..880`) produce an
+    // uncarved `vote_rect` / `init_dst` of `[15, 48, 1245, 695]` (`init_src` `y1 = 719`) for
+    // `dy = -24`, while leaving `x = 925..1215, y = 605..695` clear of scrolled primitives unless
+    // `underlay_wide` puts a full-width scrolling row directly beneath the blur.
+    let build_scene =
+        |scroll_y: f32, blur_rect: Option<[f32; 4]>, thumb_y: f32, underlay_wide: bool| -> Vec<Instance> {
+            let mut out = Vec::new();
+            out.push(rect(0.0, 0.0, 1280.0, 48.0, [0.0; 4], [0.1, 0.1, 0.12, 1.0], NO_CLIP));
+            out.push(rect(0.0, 48.0, 1280.0, 672.0, [0.0; 4], clear, NO_CLIP));
+            for row in 0..40usize {
+                let y = 48.0 + row as f32 * 24.0 - scroll_y;
+                if y + 24.0 <= 48.0 || y >= 720.0 {
+                    continue;
+                }
+                let shade = 0.12 + (row % 5) as f32 * 0.02;
+                let row_w = if row < 20 || underlay_wide { 1228.0 } else { 864.0 };
+                out.push(rect(16.0, y + 2.0, row_w, 20.0, [4.0; 4], [shade, 0.14, 0.18, 1.0], vp_clip));
+                for col in 0..4usize {
+                    out.push(glyph(
+                        32.0 + col as f32 * 160.0,
+                        y + 5.0,
+                        (row * 10 + col) as f32,
+                        vp_clip,
+                    ));
+                }
+            }
+            if let Some(br) = blur_rect {
+                out.push(Instance {
+                    rect: br,
+                    params: [4.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+                    clip: NO_CLIP,
+                    ..Instance::zeroed()
+                });
+            }
+            // Trailing changing scrollbar thumb guarantees `suffix == 0`, placing the blur inside
+            // the differing middle slice (`prefix..suffix_start`).
+            out.push(rect(1268.0, thumb_y, 8.0, 48.0, [3.0; 4], [0.45, 0.48, 0.55, 1.0], NO_CLIP));
+            out
+        };
+
+    // 1. Stationary middle-slice bottom-right BackdropBlur (`[940, 620, 260, 60]`, `sigma = 4` ->
+    //    expanded `[925, 605, 1215, 695]`) lies strictly inside uncarved `init_dst` (`y1 = 695`)
+    //    and `init_src` (`y1 = 719`), forcing `carve_stationary_borders` to trim `dst_rect.y1`
+    //    down to `<= 581` (`src_rect.y1 <= 605`) so `Plan::ScrollBlit` succeeds!
+    let footer_blur = [940.0, 620.0, 260.0, 60.0];
+    let blur_exp = [925u32, 605, 1215, 695];
+    let f0 = build_scene(0.0, Some(footer_blur), 80.0, false);
+    let f1 = build_scene(24.0, Some(footer_blur), 104.0, false);
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &f0, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::ScrollBlit { blit, draw, .. } =
+        dmg.plan_with(Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, false)
+    else {
+        panic!("stationary middle-slice border BackdropBlur must carve and emit Plan::ScrollBlit");
+    };
+    assert_eq!(blit.delta(), (0, -24));
+    let dst = [blit.dst_x, blit.dst_y, blit.dst_x + blit.width, blit.dst_y + blit.height];
+    let src = [blit.src_x, blit.src_y, blit.src_x + blit.width, blit.src_y + blit.height];
+    assert!(
+        dst[3] <= 581 && src[3] <= blur_exp[1],
+        "carve_stationary_borders must actively trim dst.y1 ({}) <= 581 and src.y1 ({}) <= blur_exp.y0 ({})",
+        dst[3],
+        src[3],
+        blur_exp[1],
+    );
+    assert!(
+        intersect_rect(dst, blur_exp).is_none() && intersect_rect(src, blur_exp).is_none(),
+        "carved blit dst={dst:?} and src={src:?} must stay disjoint from blur {blur_exp:?}",
+    );
+    assert!(
+        draw.iter().all(|&[x, y, w, h]| intersect_rect([x, y, x + w, y + h], blur_exp).is_none()),
+        "draw rects {draw:?} must stay strictly disjoint from blur {blur_exp:?}",
+    );
+
+    // 2. Scrolling row moving directly underneath the stationary BackdropBlur must fail closed
+    //    (never emitting `Plan::ScrollBlit`).
+    let u0 = build_scene(0.0, Some(footer_blur), 80.0, true);
+    let u1 = build_scene(24.0, Some(footer_blur), 104.0, true);
+    let mut dmg_under = Damage::default();
+    let _ = dmg_under.plan_with(None, &u0, size, clear, 1, atlas, [0.0; 2], true, false);
+    let plan_under = dmg_under.plan_with(Some(&u0), &u1, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        !matches!(plan_under, Plan::ScrollBlit { .. }),
+        "scrolling content moving underneath BackdropBlur must never emit Plan::ScrollBlit, got {plan_under:?}"
+    );
+
+    // 3. Moving middle-slice BackdropBlur (`+1 px`) must fail closed to `Plan::All`.
+    let f1_moved = build_scene(24.0, Some([940.0, 621.0, 260.0, 60.0]), 104.0, false);
+    let mut dmg_m = Damage::default();
+    let _ = dmg_m.plan_with(None, &f0, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg_m.plan_with(Some(&f0), &f1_moved, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::All(_)
+        ),
+        "moving BackdropBlur must fail closed to Plan::All"
+    );
+
+    // 4. Unmatched/added BackdropBlur must fail closed to `Plan::All`.
+    let f0_none = build_scene(0.0, None, 80.0, false);
+    let mut dmg_u = Damage::default();
+    let _ = dmg_u.plan_with(None, &f0_none, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg_u.plan_with(Some(&f0_none), &f1, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::All(_)
+        ),
+        "newly added BackdropBlur must fail closed to Plan::All"
+    );
+
+    // 5. Center-overlapping stationary BackdropBlur over scrolling rows must fail closed.
+    let center_pill = [520.0, 320.0, 240.0, 40.0];
+    let c0 = build_scene(0.0, Some(center_pill), 80.0, false);
+    let c1 = build_scene(24.0, Some(center_pill), 104.0, false);
+    let mut dmg_c = Damage::default();
+    let _ = dmg_c.plan_with(None, &c0, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg_c.plan_with(Some(&c0), &c1, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::All(_)
+        ),
+        "center-overlapping BackdropBlur must fail closed to Plan::All"
     );
 }

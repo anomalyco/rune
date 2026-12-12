@@ -3,13 +3,12 @@
 use super::*;
 use crate::native_surface::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw, render};
 use ::windows::Win32::Graphics::Direct3D12::{
-    D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
 use ::windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -49,11 +48,19 @@ impl Drop for TestSharedFence {
     }
 }
 
-fn make_shared_texture(device: &wgpu::Device, prefix: &str, width: u32, height: u32) -> ProducerTexture {
+fn make_shared_texture(
+    device: &wgpu::Device,
+    prefix: &str,
+    width: u32,
+    height: u32,
+) -> ProducerTexture {
     // SAFETY: borrows the raw DX12 device to create a shared BGRA8 texture for testing.
     let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
     let raw = hal.raw_device();
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Alignment: 0,
@@ -62,7 +69,10 @@ fn make_shared_texture(device: &wgpu::Device, prefix: &str, width: u32, height: 
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
     };
@@ -82,9 +92,15 @@ fn make_shared_texture(device: &wgpu::Device, prefix: &str, width: u32, height: 
     let resource = resource.expect("shared resource");
     let name = unique_name(prefix);
     // SAFETY: creates a named shared NT handle for the live resource.
-    let handle = unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
-        .expect("CreateSharedHandle texture");
-    ProducerTexture { name, size: [width, height], _resource: resource, handle }
+    let handle =
+        unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
+            .expect("CreateSharedHandle texture");
+    ProducerTexture {
+        name,
+        size: [width, height],
+        _resource: resource,
+        handle,
+    }
 }
 
 fn make_shared_fence(device: &wgpu::Device, prefix: &str) -> TestSharedFence {
@@ -92,12 +108,18 @@ fn make_shared_fence(device: &wgpu::Device, prefix: &str) -> TestSharedFence {
     let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
     let raw = hal.raw_device();
     // SAFETY: creates a shared fence starting at 0 on a live D3D12 device.
-    let fence: ID3D12Fence = unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.expect("CreateFence shared");
+    let fence: ID3D12Fence =
+        unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.expect("CreateFence shared");
     let name = unique_name(prefix);
     // SAFETY: creates a named shared NT handle for the live fence.
-    let handle = unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
-        .expect("CreateSharedHandle fence");
-    TestSharedFence { name, fence, handle }
+    let handle =
+        unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
+            .expect("CreateSharedHandle fence");
+    TestSharedFence {
+        name,
+        fence,
+        handle,
+    }
 }
 
 fn wait_zero(gpu: &Gpu, counter: &std::sync::atomic::AtomicUsize, label: &str) {
@@ -111,7 +133,9 @@ fn wait_zero(gpu: &Gpu, counter: &std::sync::atomic::AtomicUsize, label: &str) {
 
 #[test]
 fn shared_importer_pools_copies_and_prunes_on_resize_and_clear() {
-    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let surface = NativeSurface::new();
     let fence = make_shared_fence(&gpu.device, "fence");
@@ -129,22 +153,41 @@ fn shared_importer_pools_copies_and_prunes_on_resize_and_clear() {
         let tex = &ring_16[i % ring_16.len()];
         surface
             .push_shared(
-                SharedTexture::named(&tex.name, tex.size[0], tex.size[1]).release_fence(&fence.name, frame_id),
+                SharedTexture::named(&tex.name, tex.size[0], tex.size[1])
+                    .release_fence(&fence.name, frame_id),
                 frame_id,
             )
             .unwrap();
-        let _ = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+        let _ = render(
+            &gpu,
+            &mut renderer,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
     }
-    let imp = renderer.windows_importer().expect("windows importer created");
+    let imp = renderer
+        .windows_importer()
+        .expect("windows importer created");
     let in_flight = imp.in_flight_fences_counter();
-    assert_eq!(imp.cached_texture_names().len(), 2, "only the 2 active shared handles stay cached");
+    assert_eq!(
+        imp.cached_texture_names().len(),
+        2,
+        "only the 2 active shared handles stay cached"
+    );
     assert_eq!(imp.cached_fence_count(), 1);
     let pools = imp.copy_pool_counts();
     assert_eq!(pools.len(), 1);
     assert_eq!(pools[0].0, surface.key());
     assert_eq!(pools[0].1, [16, 16]);
-    assert!(pools[0].2 <= COPY_SLOTS && pools[0].2 >= 2, "expected 2..={COPY_SLOTS} pooled slots, got {}", pools[0].2);
-    assert!(renderer.kept_bind_counts()[0] < COPY_SLOTS, "bind cache stays capped to the copy ring");
+    assert!(
+        pools[0].2 <= COPY_SLOTS && pools[0].2 >= 2,
+        "expected 2..={COPY_SLOTS} pooled slots, got {}",
+        pools[0].2
+    );
+    assert!(
+        renderer.kept_bind_counts()[0] < COPY_SLOTS,
+        "bind cache stays capped to the copy ring"
+    );
     // SAFETY: plain read of the completed fence value after render() polled the device.
     assert!(unsafe { fence.fence.GetCompletedValue() } >= frame_id);
 
@@ -158,11 +201,28 @@ fn shared_importer_pools_copies_and_prunes_on_resize_and_clear() {
             frame_id,
         )
         .unwrap();
-    let _ = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 32.0, 32.0])], (32, 32));
+    let _ = render(
+        &gpu,
+        &mut renderer,
+        &[draw(&surface, [0.0, 0.0, 32.0, 32.0])],
+        (32, 32),
+    );
     let imp = renderer.windows_importer().unwrap();
-    assert_eq!(imp.cached_texture_names(), vec![tex_32_old.name.as_str()], "old-size shared handles evicted immediately");
-    assert_eq!(imp.copy_pool_counts(), vec![(surface.key(), [32, 32], 1)], "copy ring reset lazily on resize");
-    assert_eq!(renderer.kept_bind_counts(), vec![0], "old-size bind groups cleared on resize");
+    assert_eq!(
+        imp.cached_texture_names(),
+        vec![tex_32_old.name.as_str()],
+        "old-size shared handles evicted immediately"
+    );
+    assert_eq!(
+        imp.copy_pool_counts(),
+        vec![(surface.key(), [32, 32], 1)],
+        "copy ring reset lazily on resize"
+    );
+    assert_eq!(
+        renderer.kept_bind_counts(),
+        vec![0],
+        "old-size bind groups cleared on resize"
+    );
 
     // 3. Switching to new texture names at the same 32x32 size evicts abandoned names after
     // STALE_IMPORTS imports.
@@ -175,10 +235,19 @@ fn shared_importer_pools_copies_and_prunes_on_resize_and_clear() {
                 frame_id,
             )
             .unwrap();
-        let _ = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 32.0, 32.0])], (32, 32));
+        let _ = render(
+            &gpu,
+            &mut renderer,
+            &[draw(&surface, [0.0, 0.0, 32.0, 32.0])],
+            (32, 32),
+        );
     }
     let imp = renderer.windows_importer().unwrap();
-    assert_eq!(imp.cached_texture_names(), vec![tex_32_new.name.as_str()], "abandoned same-size handle evicted");
+    assert_eq!(
+        imp.cached_texture_names(),
+        vec![tex_32_new.name.as_str()],
+        "abandoned same-size handle evicted"
+    );
     assert!(imp.copy_pool_counts()[0].2 <= COPY_SLOTS);
     assert!(renderer.kept_bind_counts()[0] < COPY_SLOTS);
 
@@ -186,11 +255,26 @@ fn shared_importer_pools_copies_and_prunes_on_resize_and_clear() {
     // and wakes CompletionWorker so the retired ID3D12Fence drops on an idle window without
     // requiring any further frames or manual device.poll().
     surface.clear();
-    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 32.0, 32.0])], (32, 32));
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &[draw(&surface, [0.0, 0.0, 32.0, 32.0])],
+        (32, 32),
+    );
     let imp = renderer.windows_importer().unwrap();
-    assert!(imp.cached_texture_names().is_empty(), "cleared surface retains no shared textures");
-    assert_eq!(imp.cached_fence_count(), 0, "cleared surface retains no active fences");
-    assert!(imp.copy_pool_counts().is_empty(), "cleared surface retains no owned copy ring");
+    assert!(
+        imp.cached_texture_names().is_empty(),
+        "cleared surface retains no shared textures"
+    );
+    assert_eq!(
+        imp.cached_fence_count(),
+        0,
+        "cleared surface retains no active fences"
+    );
+    assert!(
+        imp.copy_pool_counts().is_empty(),
+        "cleared surface retains no owned copy ring"
+    );
     assert!(renderer.kept_bind_counts().is_empty());
     wait_zero(&gpu, &in_flight, "retired fence on idle window");
     // SAFETY: plain read of the completed fence value.
@@ -199,7 +283,9 @@ fn shared_importer_pools_copies_and_prunes_on_resize_and_clear() {
 
 #[test]
 fn shared_fence_zero_and_renderer_drop_retire_safely() {
-    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
     let surface = NativeSurface::new();
     let tex = make_shared_texture(&gpu.device, "zero", 16, 16);
     let fence = make_shared_fence(&gpu.device, "zero-fence");
@@ -209,12 +295,23 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
     let in_flight = {
         let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
         surface
-            .push_shared(SharedTexture::named(&tex.name, 16, 16).release_fence(&fence.name, 0), 0)
+            .push_shared(
+                SharedTexture::named(&tex.name, 16, 16).release_fence(&fence.name, 0),
+                0,
+            )
             .unwrap();
         let target = Offscreen::new(&gpu.device, 16, 16);
-        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+        renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
         assert_eq!(surface.last_error(), None);
-        let in_flight = renderer.windows_importer().unwrap().in_flight_fences_counter();
+        let in_flight = renderer
+            .windows_importer()
+            .unwrap()
+            .in_flight_fences_counter();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -222,7 +319,10 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 ..Default::default()
             });
@@ -232,27 +332,47 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
 
         // Also queue a higher value right before dropping SurfaceRenderer with no wait.
         surface
-            .push_shared(SharedTexture::named(&tex.name, 16, 16).release_fence(&fence.name, 7), 7)
+            .push_shared(
+                SharedTexture::named(&tex.name, 16, 16).release_fence(&fence.name, 7),
+                7,
+            )
             .unwrap();
-        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+        renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
         assert_eq!(surface.last_error(), None);
         in_flight
         // `renderer` drops here, retiring the signaled fence behind an empty wgpu barrier.
     };
 
     // Once the device polls, the barrier submission completes and drops the retained fence.
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
     gpu.assert_alive();
-    assert_eq!(in_flight.load(Ordering::SeqCst), 0, "dropped importer's retired fence must release after GPU work");
+    assert_eq!(
+        in_flight.load(Ordering::SeqCst),
+        0,
+        "dropped importer's retired fence must release after GPU work"
+    );
     // SAFETY: plain read of the completed fence value.
     assert!(unsafe { fence.fence.GetCompletedValue() } >= 7);
 }
 
 #[test]
 fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submit() {
-    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let surfaces = [NativeSurface::new(), NativeSurface::new(), NativeSurface::new()];
+    let surfaces = [
+        NativeSurface::new(),
+        NativeSurface::new(),
+        NativeSurface::new(),
+    ];
     let textures = [
         make_shared_texture(&gpu.device, "batch-a", 16, 16),
         make_shared_texture(&gpu.device, "batch-b", 16, 16),
@@ -268,7 +388,8 @@ fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submi
     for i in 0..3 {
         surfaces[i]
             .push_shared(
-                SharedTexture::named(&textures[i].name, 16, 16).release_fence(&fences[i].name, 10 + i as u64),
+                SharedTexture::named(&textures[i].name, 16, 16)
+                    .release_fence(&fences[i].name, 10 + i as u64),
                 10 + i as u64,
             )
             .unwrap();
@@ -280,9 +401,15 @@ fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submi
         .collect();
     renderer.prepare(&gpu.device, &gpu.queue, &draws, (48, 16));
     let imp = renderer.windows_importer().expect("windows importer");
-    assert_eq!(imp.submit_count(), 1, "3 shared surfaces in one prepare must batch into 1 submit");
+    assert_eq!(
+        imp.submit_count(),
+        1,
+        "3 shared surfaces in one prepare must batch into 1 submit"
+    );
 
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
     for i in 0..3 {
         // SAFETY: plain read of completed fence value after poll.
         assert!(unsafe { fences[i].fence.GetCompletedValue() } >= 10 + i as u64);
@@ -290,18 +417,29 @@ fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submi
 
     // 2. Preparing unchanged frames submits nothing.
     renderer.prepare(&gpu.device, &gpu.queue, &draws, (48, 16));
-    assert_eq!(renderer.windows_importer().unwrap().submit_count(), 1, "unchanged frames must perform 0 submits");
+    assert_eq!(
+        renderer.windows_importer().unwrap().submit_count(),
+        1,
+        "unchanged frames must perform 0 submits"
+    );
 
     // 3. Switching surface 0's release fence while copying merges the old fence retirement into
     //    the copy submission (1 submit total, not 2).
     let replacement = make_shared_fence(&gpu.device, "batch-fa-v2");
     surfaces[0]
-        .push_shared(SharedTexture::named(&textures[0].name, 16, 16).release_fence(&replacement.name, 20), 20)
+        .push_shared(
+            SharedTexture::named(&textures[0].name, 16, 16).release_fence(&replacement.name, 20),
+            20,
+        )
         .unwrap();
     renderer.prepare(&gpu.device, &gpu.queue, &draws, (48, 16));
     let imp = renderer.windows_importer().unwrap();
     let in_flight = imp.in_flight_fences_counter();
-    assert_eq!(imp.submit_count(), 2, "fence retirement must piggyback on the copy submission");
+    assert_eq!(
+        imp.submit_count(),
+        2,
+        "fence retirement must piggyback on the copy submission"
+    );
     wait_zero(&gpu, &in_flight, "piggybacked retired fence");
     // SAFETY: plain read of completed fence value.
     assert!(unsafe { replacement.fence.GetCompletedValue() } >= 20);
@@ -319,8 +457,14 @@ fn try_make_shared_d3d12_array(
     // SAFETY: borrows the raw DX12 device to create a shared texture array for testing.
     let hal = unsafe { device.as_hal::<Dx12>() }?;
     let raw = hal.raw_device();
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    for flags in [D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_NONE] {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    for flags in [
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        D3D12_RESOURCE_FLAG_NONE,
+    ] {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Alignment: 0,
@@ -329,7 +473,10 @@ fn try_make_shared_d3d12_array(
             DepthOrArraySize: array_size,
             MipLevels: 1,
             Format: dxgi_format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: flags,
         };
@@ -364,13 +511,20 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
     let surface = NativeSurface::new();
 
     // BGRA8 2-slice array works on every D3D12 adapter (including WARP).
-    if let Some(bgra_res) = try_make_shared_d3d12_array(&device, 16, 16, 2, DXGI_FORMAT_B8G8R8A8_UNORM) {
+    if let Some(bgra_res) =
+        try_make_shared_d3d12_array(&device, 16, 16, 2, DXGI_FORMAT_B8G8R8A8_UNORM)
+    {
         let bgra = SharedTexture::from_d3d12_resource(&bgra_res, 1).unwrap();
         assert_eq!(bgra.format(), Format::Bgra);
         assert_eq!(bgra.array_slice_index(), 1);
         assert!(SharedTexture::from_d3d12_resource(&bgra_res, 2).is_err());
         surface.push_shared(bgra, 1).unwrap();
-        renderer.prepare(&device, &queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+        renderer.prepare(
+            &device,
+            &queue,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
         assert_eq!(surface.last_error(), None);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
@@ -396,7 +550,12 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
         assert_eq!(frame.color, nv12_color);
         assert_eq!(frame.hdr_peak_nits, None);
 
-        renderer.prepare(&device, &queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+        renderer.prepare(
+            &device,
+            &queue,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
         assert_eq!(surface.last_error(), None);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
@@ -418,7 +577,12 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
         assert_eq!(frame.color, hdr_color);
         assert_eq!(frame.hdr_peak_nits, Some(2500.0));
 
-        renderer.prepare(&device, &queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+        renderer.prepare(
+            &device,
+            &queue,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
         assert_eq!(surface.last_error(), None);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
@@ -435,9 +599,10 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     else {
         return;
     };
-    let Some((_, luid)) = rune_gpu::d3d11_interop::d3d12_device_luid(&device) else { return };
-    let Ok(d3d11) = rune_gpu::d3d11_interop::create_d3d11_device_for_luid(luid, false, true)
-    else {
+    let Some((_, luid)) = rune_gpu::d3d11_interop::d3d12_device_luid(&device) else {
+        return;
+    };
+    let Ok(d3d11) = rune_gpu::d3d11_interop::create_d3d11_device_for_luid(luid, false, true) else {
         return;
     };
 
@@ -449,7 +614,10 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         MipLevels: 1,
         ArraySize: 4,
         Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
@@ -457,8 +625,12 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     };
     let mut non_shared: Option<ID3D11Texture2D> = None;
     // SAFETY: valid descriptor and out-pointer on live D3D11 device.
-    unsafe { d3d11.device.CreateTexture2D(&non_shared_desc, None, Some(&mut non_shared)) }
-        .expect("CreateTexture2D non-shared NV12 array");
+    unsafe {
+        d3d11
+            .device
+            .CreateTexture2D(&non_shared_desc, None, Some(&mut non_shared))
+    }
+    .expect("CreateTexture2D non-shared NV12 array");
     let non_shared = non_shared.expect("non-shared texture");
     assert!(
         SharedTexture::from_d3d11_texture(&non_shared, 0)
@@ -474,7 +646,12 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     for seq in 1..=6u64 {
         let r = released.clone();
         let frame = bridge
-            .import_slice_rect(&d3d11.context, &non_shared, (seq % 4) as u32, [0, 0, 12, 12])
+            .import_slice_rect(
+                &d3d11.context,
+                &non_shared,
+                (seq % 4) as u32,
+                [0, 0, 12, 12],
+            )
             .unwrap()
             .with_color(ColorInfo {
                 matrix: Matrix::Bt709,
@@ -488,12 +665,25 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         assert_eq!(frame.format(), Format::Nv12Video);
         assert!(frame.has_producer_fence());
         surface.push_shared(frame, seq).unwrap();
-        renderer.prepare(&device, &queue, &[draw(&surface, [0.0, 0.0, 12.0, 12.0])], (12, 12));
+        renderer.prepare(
+            &device,
+            &queue,
+            &[draw(&surface, [0.0, 0.0, 12.0, 12.0])],
+            (12, 12),
+        );
         assert_eq!(surface.last_error(), None);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
-    assert!(bridge.slot_count() <= 2, "synchronous frames reuse pooled bridge slots: {}", bridge.slot_count());
-    assert_eq!(released.load(Ordering::SeqCst), 6, "user on_release composes independently with bridge slot lease");
+    assert!(
+        bridge.slot_count() <= 2,
+        "synchronous frames reuse pooled bridge slots: {}",
+        bridge.slot_count()
+    );
+    assert_eq!(
+        released.load(Ordering::SeqCst),
+        6,
+        "user on_release composes independently with bridge slot lease"
+    );
     assert!(renderer.windows_importer().unwrap().cached_texture_count() <= 2);
 
     // 2. Shared D3D11 P010 texture (D3D11_RESOURCE_MISC_SHARED_NTHANDLE) imports directly via
@@ -504,7 +694,10 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_P010,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
@@ -513,7 +706,9 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     let mut shared_p010: Option<ID3D11Texture2D> = None;
     // SAFETY: valid descriptor and out-pointer on live D3D11 device.
     let created = unsafe {
-        d3d11.device.CreateTexture2D(&shared_p010_desc, None, Some(&mut shared_p010))
+        d3d11
+            .device
+            .CreateTexture2D(&shared_p010_desc, None, Some(&mut shared_p010))
     };
     if let (Ok(()), Some(tex)) = (created, shared_p010) {
         let hdr = ColorInfo {
@@ -527,8 +722,95 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
             .with_hdr_peak_nits(1000.0);
         assert_eq!(frame.format(), Format::P010Video);
         surface.push_shared(frame, 10).unwrap();
-        renderer.prepare(&device, &queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
+        renderer.prepare(
+            &device,
+            &queue,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
         assert_eq!(surface.last_error(), None);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
+}
+
+#[test]
+fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_copy_ring() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    let ring = [
+        make_shared_texture(&gpu.device, "hal-wrap-a", 16, 16),
+        make_shared_texture(&gpu.device, "hal-wrap-b", 16, 16),
+    ];
+
+    // 1. Streaming 12 frames over 2 shared textures wraps each shared ID3D12Resource once (2 wraps total).
+    for i in 1..=12u64 {
+        let tex = &ring[(i as usize) % ring.len()];
+        surface
+            .push_shared(SharedTexture::named(&tex.name, 16, 16), i)
+            .unwrap();
+        let _ = render(
+            &gpu,
+            &mut renderer,
+            &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+            (16, 16),
+        );
+    }
+    assert_eq!(
+        renderer.windows_importer().unwrap().source_wrap_count(),
+        2,
+        "CachedTexture must reuse its wgpu::Texture HAL wrapper across frames"
+    );
+
+    // 2. Opening 8 distinct shared textures caps cached shared handles at OPENED == 6.
+    let burst: Vec<_> = (0..8)
+        .map(|i| make_shared_texture(&gpu.device, &format!("cap6-{i}"), 16, 16))
+        .collect();
+    let mut held = Vec::new();
+    for (idx, tex) in burst.iter().enumerate() {
+        surface
+            .push_shared(SharedTexture::named(&tex.name, 16, 16), 100 + idx as u64)
+            .unwrap();
+        if idx < 3 {
+            // Hold 3 ImportedSurface leases simultaneously so CopyRing grows to COPY_SLOTS (3).
+            held.push(
+                renderer
+                    .surface_texture(&gpu.queue, &surface)
+                    .unwrap()
+                    .unwrap(),
+            );
+        } else {
+            let _ = renderer.surface_texture(&gpu.queue, &surface).unwrap();
+        }
+    }
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let imp = renderer.windows_importer().unwrap();
+    assert_eq!(
+        imp.cached_texture_count(),
+        6,
+        "OPENED cap must hold at 6 shared handles"
+    );
+    assert_eq!(
+        imp.copy_pool_counts(),
+        vec![(surface.key(), [16, 16], COPY_SLOTS)]
+    );
+
+    // 3. Once leases drop and pending imports are submitted and completed on the GPU, trim_unused
+    //    shrinks CopyRing 3 -> 1.
+    drop(held);
+    let drain_enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.submit(&gpu.queue, drain_enc);
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    renderer.trim_unused();
+    assert_eq!(
+        renderer.windows_importer().unwrap().copy_pool_counts(),
+        vec![(surface.key(), [16, 16], 1)],
+        "trim_unused must shrink idle CopyRing from COPY_SLOTS (3) down to 1"
+    );
 }

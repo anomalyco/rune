@@ -8,7 +8,7 @@ pub mod fullscreen;
 pub mod vulkan_cache;
 
 use super::{
-    ATLAS_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
+    ATLAS_PAGE0_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
     shader_check::{self, ShaderError, UberCheck},
     variant,
     warm::WarmRenderer,
@@ -75,13 +75,13 @@ impl Renderer {
         let limits = device.limits();
         let globals_target_offset =
             u64::from(limits.min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64);
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+        let globals = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: globals_target_offset + 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let stand_in = Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1);
+        }));
+        let stand_in = rune_staging::OwnedTexture::from(Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1));
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -185,8 +185,9 @@ impl Renderer {
         cache::flush_pipeline_cache_async(device);
         #[cfg(not(target_arch = "wasm32"))]
         crate::host::maybe_trim_heap_post_compile();
-        let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
+        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_PAGE0_START_ROWS));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
+        let adapter_info = device.adapter_info();
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -236,7 +237,10 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled: true,
             count: 0,
-            layers: Default::default(),
+            span_run_policy: crate::draw::SpanRunPolicy::for_backend(adapter_info.backend),
+            layers: super::layers::Layers::with_spare_policy(
+                super::layers::SparePolicy::for_adapter_info(&adapter_info),
+            ),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
             backdrops: Vec::new(),
@@ -250,6 +254,7 @@ impl Renderer {
             uploads: Default::default(),
             fills: Default::default(),
             device_key: crate::DeviceKey::next(),
+            is_software_adapter: crate::upload::is_software_device_type(adapter_info.device_type),
             max_texture_dim: {
                 let max = limits.max_texture_dimension_2d;
                 rune_image::pixels::limit_side(max);

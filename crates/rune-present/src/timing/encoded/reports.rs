@@ -304,6 +304,11 @@ impl FrameReports {
         self.0.as_ref().map(|r| r.seq)
     }
 
+    /// Sequence number of the most recently reported frame attempt, or `None` before frame 0.
+    pub fn last_seq(&self) -> Option<u64> {
+        self.0.as_ref().and_then(|r| r.seq.checked_sub(1))
+    }
+
     pub fn set_refresh(&mut self, hz: Option<f64>) {
         if let Some(r) = &mut self.0 {
             r.refresh_hz = hz.filter(|hz| hz.is_finite() && *hz > 0.0);

@@ -230,7 +230,8 @@ impl RuntimeCore {
 
     /// Moves focus out of `caret_row_stops` host `host_path` to the next (`!back`) or previous
     /// (`back`) Tab stop outside its subtree, supporting nested and adjacent `caret_row_stops`
-    /// hosts and wrap-around when no outside stop exists.
+    /// hosts, host-boundary exit under `preserve_host_focus(true)`, and wrap-around when no
+    /// outside stop exists.
     fn exit_caret_row_stops_host(
         &mut self,
         app: &mut dyn AppDriver,
@@ -238,14 +239,15 @@ impl RuntimeCore {
         back: bool,
         ctx: &TabFilterCtx,
         tx: &mut Tx,
-    ) {
-        let Some(host) = self.live(host_path) else { return };
+    ) -> crate::runtime::input::focus::FocusKeyOutcome {
+        use crate::runtime::input::focus::FocusKeyOutcome;
+        let Some(host) = self.live(host_path) else { return FocusKeyOutcome::Handled };
         // If nested inside an outer `caret_row_stops` host, continue stepping inside the outer one
         // from `host`'s own position as an inner control.
         if let Some(outer) = self.tree.nodes[host].parent().and_then(|p| self.caret_row_stops_host_of(p)) {
-            self.step_from_inner_control(app, outer, host, back, ctx, tx);
-            return;
+            return self.step_from_inner_control(app, outer, host, back, ctx, tx);
         }
+        let exit_at_boundary = self.tab_ctx_exits_host(ctx);
         let order = self.filtered_tab_order(ctx);
         let host_end = self.tree.subtree_end(host);
         let outside = |&j: &usize| !(j >= host && j <= host_end);
@@ -255,12 +257,18 @@ impl RuntimeCore {
             .position(|&j| j == host)
             .unwrap_or_else(|| order.iter().position(|&j| crate::runtime::input::focus::tab_sort_key(&self.tree.nodes, j) > host_key).unwrap_or(order.len()));
         let picked = if back {
-            order[..host_pos]
-                .iter()
-                .rev()
-                .chain(order[host_pos..].iter().rev())
-                .copied()
-                .find(outside)
+            if exit_at_boundary {
+                order[..host_pos].iter().rev().copied().find(outside)
+            } else {
+                order[..host_pos]
+                    .iter()
+                    .rev()
+                    .chain(order[host_pos..].iter().rev())
+                    .copied()
+                    .find(outside)
+            }
+        } else if exit_at_boundary {
+            order[host_pos..].iter().copied().find(outside)
         } else {
             order[host_pos..]
                 .iter()
@@ -275,9 +283,21 @@ impl RuntimeCore {
                 } else {
                     self.focus_row_control(app, next, back, tx);
                 }
+                tx.local_only = true;
+                FocusKeyOutcome::Handled
+            }
+            None if exit_at_boundary => {
+                let exit = if back { crate::FocusExit::Backward } else { crate::FocusExit::Forward };
+                if self.exit_host_focus(app, exit, tx) {
+                    FocusKeyOutcome::Handled
+                } else {
+                    FocusKeyOutcome::FocusExited
+                }
             }
             None => {
                 self.enter_caret_row_stops_host(app, host, back, ctx, tx);
+                tx.local_only = true;
+                FocusKeyOutcome::Handled
             }
         }
     }
@@ -291,14 +311,14 @@ impl RuntimeCore {
         back: bool,
         ctx: &TabFilterCtx,
         tx: &mut Tx,
-    ) {
+    ) -> crate::runtime::input::focus::FocusKeyOutcome {
+        use crate::runtime::input::focus::FocusKeyOutcome;
         let host_path = self.tree.nodes[host].path.clone();
         // Collapse any lingering non-empty selection inside `host` before moving.
         self.collapse_selection_for_tab(host, back);
         let order = self.filtered_tab_order(ctx);
         let Some(row_node) = self.caret_row_owner(host, ctrl) else {
-            self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
-            return;
+            return self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
         };
         let controls = self.row_controls(row_node, &order);
         let ctrl_pos = controls.iter().position(|&j| j == ctrl);
@@ -323,17 +343,21 @@ impl RuntimeCore {
         };
         if let Some(nc) = next_ctrl {
             self.focus_control_or_nested(app, host, nc, back, ctx, tx);
-            return;
+            tx.local_only = true;
+            return FocusKeyOutcome::Handled;
         }
         // Shift+Tab before the row's first inner control returns to that row's caret stop (if any).
         if back && let Some(ft) = self.first_row_text(host, row_node) {
             self.focus_host_at_row_start(app, host, ft);
-            return;
+            tx.local_only = true;
+            return FocusKeyOutcome::Handled;
         }
         let start = self.row_pos_of_node(host, ctrl);
         if !self.scan_caret_rows(app, &host_path, start, false, back, ctx, tx) {
-            self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
+            return self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
         }
+        tx.local_only = true;
+        FocusKeyOutcome::Handled
     }
 
     /// Enters `caret_row_stops` host `host` from outside (`!back`: first row's caret stop or
@@ -355,36 +379,37 @@ impl RuntimeCore {
     }
 
     /// Handles `Tab` (`!back`) or `Shift+Tab` (`back`) when keyboard focus is currently on or
-    /// inside a `caret_row_stops(true)` host. Returns `false` when focus is outside all such hosts.
+    /// inside a `caret_row_stops(true)` host. Returns `Ignored` when focus is outside all such hosts.
     pub(in crate::runtime) fn caret_row_tab(
         &mut self,
         app: &mut dyn AppDriver,
         back: bool,
         ctx: &TabFilterCtx,
         tx: &mut Tx,
-    ) -> bool {
-        let Some(focused) = self.focused_index() else { return false };
-        let Some(host) = self.caret_row_stops_host_of(focused) else { return false };
+    ) -> crate::runtime::input::focus::FocusKeyOutcome {
+        use crate::runtime::input::focus::FocusKeyOutcome;
+        let Some(focused) = self.focused_index() else { return FocusKeyOutcome::Ignored };
+        let Some(host) = self.caret_row_stops_host_of(focused) else { return FocusKeyOutcome::Ignored };
         if let Some(lp) = ctx.layer_scope_path.as_deref()
             && let Some(layer) = self.live(lp)
             && !crate::runtime::input::focus::path_inside(&self.tree.nodes, host, layer)
         {
-            return false;
+            return FocusKeyOutcome::Ignored;
         }
         let host_path = self.tree.nodes[host].path.clone();
 
         if focused != host {
-            self.step_from_inner_control(app, host, focused, back, ctx, tx);
-            return true;
+            return self.step_from_inner_control(app, host, focused, back, ctx, tx);
         }
 
         // Focus is on `host` at a message caret stop (possibly with an active selection).
         let current_row = self.collapse_selection_for_tab(host, back);
         let Some(cur_pos) = current_row else {
             if !self.scan_caret_rows(app, &host_path, None, true, back, ctx, tx) {
-                self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
+                return self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
             }
-            return true;
+            tx.local_only = true;
+            return FocusKeyOutcome::Handled;
         };
 
         // Forward Tab from a row's caret stop visits that row's mounted inner controls first.
@@ -403,14 +428,16 @@ impl RuntimeCore {
                 let order = self.filtered_tab_order(ctx);
                 if let Some(&first_ctrl) = self.row_controls(rn, &order).first() {
                     self.focus_control_or_nested(app, host, first_ctrl, false, ctx, tx);
-                    return true;
+                    tx.local_only = true;
+                    return FocusKeyOutcome::Handled;
                 }
             }
         }
 
         if !self.scan_caret_rows(app, &host_path, Some(cur_pos), false, back, ctx, tx) {
-            self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
+            return self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
         }
-        true
+        tx.local_only = true;
+        FocusKeyOutcome::Handled
     }
 }

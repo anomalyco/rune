@@ -203,3 +203,47 @@ fn clip_alpha_stops(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>, stops: vec2<f
 fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     return clip_alpha_stops(p, c, packed, vec2<f32>(0.0));
 }
+
+fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
+    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
+}
+
+// CSS Color 4 linear Display P3 / Rec. 2020 -> extended linear sRGB (D65).
+fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(1.2249402 * c.r - 0.22494018 * c.g, -0.042056955 * c.r + 1.042057 * c.g, -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b);
+}
+fn bt2020_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(1.660491 * c.r - 0.5876411 * c.g - 0.07284986 * c.b, -0.12455048 * c.r + 1.1328999 * c.g - 0.008349422 * c.b, -0.018150764 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
+}
+
+// Wraps integer texel index `k` into `[0, n)` (`n >= 1`) so wrapped images never bleed into
+// neighbouring atlas slots: 3 = Repeat, 4 = Mirror (period 2n), otherwise Extend (2, clamp).
+fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
+    if (mode == 3u) {
+        var m = k % n;
+        if (m < 0) {
+            m = m + n;
+        }
+        return m;
+    }
+    if (mode == 4u) {
+        let p = 2 * n;
+        var m = k % p;
+        if (m < 0) {
+            m = m + p;
+        }
+        if (m >= n) {
+            return p - 1 - m;
+        }
+        return m;
+    }
+    return clamp(k, 0, n - 1);
+}
+
+// A layer composite's round hole (`El::cutout_circle`): centre `h.xy`, clear within `h.z`, whole
+// from `h.w`, linear between and at least a pixel wide; none when `h.w` is zero.
+fn hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {
+    if (h.w <= 0.0) { return 1.0; }
+    return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
+}

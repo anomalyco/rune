@@ -15,7 +15,11 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 
 #[inline]
 pub(super) fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
-    if opt.is_some() { std::mem::size_of::<T>() } else { 0 }
+    if opt.is_some() {
+        std::mem::size_of::<T>()
+    } else {
+        0
+    }
 }
 
 /// Bitpacked subtree flags collected in one pass by [`seal_memo_el`].
@@ -73,6 +77,7 @@ impl SealFlags {
 pub(super) struct SubtreeSeal {
     pub(super) flags: SealFlags,
     pub(super) own_bytes: usize,
+    pub(super) closure_extra: usize,
     pub(super) max_sub: usize,
 }
 
@@ -99,7 +104,8 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             .saturating_add(opt_box_bytes(&r.keymap))
             .saturating_add(opt_box_bytes(&r.drop))
             .saturating_add(opt_box_bytes(&r.app_drag))
-            .saturating_add(opt_box_bytes(&r.app_drop));
+            .saturating_add(opt_box_bytes(&r.app_drop))
+            .saturating_add(r.app_drop.as_deref().map_or(0, |d| d.extra_heap_bytes()));
         closures += usize::from(r.on_a11y_action.is_some())
             + usize::from(r.on_magic_tap.is_some())
             + usize::from(r.on_paste.is_some())
@@ -130,6 +136,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_growth_settled.is_some())
             + usize::from(r.on_anim_complete.is_some())
             + usize::from(r.on_far_from_bottom.is_some())
+            + usize::from(r.on_near_top.is_some())
             + usize::from(r.on_visible_rows.is_some())
             + usize::from(r.on_fully_visible_rows.is_some())
             + usize::from(r.on_visible_rows_detail.is_some())
@@ -257,7 +264,10 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
         }
         if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
-            bytes = bytes.saturating_add(fr.len().saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()));
+            bytes = bytes.saturating_add(
+                fr.len()
+                    .saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()),
+            );
         }
         if let Some(target) = &r.help_cut_target {
             bytes = bytes.saturating_add(target.capacity());
@@ -331,6 +341,7 @@ pub(super) fn seal_memo_el(
     scale: f32,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
+    closure_seen: &mut crate::runtime::HashSet<usize>,
 ) -> SubtreeSeal {
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
     if el.cold.input.is_none()
@@ -367,6 +378,7 @@ pub(super) fn seal_memo_el(
 
     let mut flags = SealFlags::EMPTY;
     let mut portal_bytes = 0usize;
+    let mut closure_extra = 0usize;
     let mut max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
     let (cold_shared, cold_rare_shared) = {
         let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
@@ -393,9 +405,10 @@ pub(super) fn seal_memo_el(
                     p.portals.shrink_to_fit();
                 }
                 for entry in &mut p.portals {
-                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes);
+                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes, closure_seen);
                     flags = flags.union(ps.flags.intersect(SealFlags::PORTAL_PROPAGATE));
                     portal_bytes = portal_bytes.saturating_add(ps.own_bytes);
+                    closure_extra = closure_extra.saturating_add(ps.closure_extra);
                     max_sub = max_sub.max(ps.max_sub);
                 }
             }
@@ -453,7 +466,9 @@ pub(super) fn seal_memo_el(
         }
     }
     if let Some(ex) = el.vis.cold.extra_get() {
-        if !shared.is_some_and(|r| crate::el::VisualColdSlot::extra_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+        if !shared
+            .is_some_and(|r| crate::el::VisualColdSlot::extra_ptr_eq(&el.vis.cold, &r.vis.cold))
+        {
             bytes = bytes.saturating_add(std::mem::size_of_val(ex));
         }
         if let Some(vc) = ex.cold.get() {
@@ -465,11 +480,16 @@ pub(super) fn seal_memo_el(
                     flags.insert_if(SealFlags::HAS_SURFACE, true);
                 }
             }
-            if !shared.is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold)) {
+            if !shared
+                .is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold))
+            {
                 bytes = bytes.saturating_add(std::mem::size_of_val(vc));
                 if let Some(vr) = vc.rare.get()
                     && !shared.is_some_and(|r| {
-                        r.vis.cold.get().is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
+                        r.vis
+                            .cold
+                            .get()
+                            .is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
                     })
                 {
                     bytes = bytes
@@ -485,9 +505,18 @@ pub(super) fn seal_memo_el(
         }
         if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers)) {
             let shared_rare = shared.is_some_and(|r| {
-                r.handlers.get().is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
+                r.handlers
+                    .get()
+                    .is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
             });
+            if let Some(sh) = shared.and_then(|r| r.handlers.get()) {
+                // Pre-seed shared closure pointers so CoW-cloned `Handlers` never double-count
+                // closures inherited from a wrapped inner memo.
+                let _ = sh.memo_closure_extra_bytes(false, closure_seen);
+            }
             bytes = bytes.saturating_add(handlers_heap_bytes(h, shared_rare));
+            closure_extra = closure_extra
+                .saturating_add(h.memo_closure_extra_bytes(shared_rare, closure_seen));
         }
     }
     if let Some(c) = el.cold.get() {
@@ -542,11 +571,17 @@ pub(super) fn seal_memo_el(
     }
 
     for child in &mut el.children {
-        let cs = seal_memo_el(child, scale, None, hashes);
+        let cs = seal_memo_el(child, scale, None, hashes, closure_seen);
         flags = flags.union(cs.flags);
         bytes = bytes.saturating_add(cs.own_bytes);
+        closure_extra = closure_extra.saturating_add(cs.closure_extra);
         max_sub = max_sub.max(cs.max_sub);
     }
 
-    SubtreeSeal { flags, own_bytes: bytes, max_sub }
+    SubtreeSeal {
+        flags,
+        own_bytes: bytes,
+        closure_extra,
+        max_sub,
+    }
 }

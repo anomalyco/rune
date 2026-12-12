@@ -96,10 +96,11 @@ mod verify_tests;
 pub(crate) use built::Shared;
 pub(crate) use built::{Built, BuiltRc, RetainedSiblingPlan, el_flatten_reusable, el_has_pixels, has_focused_input};
 pub(crate) use reads::{
-    Reads, Replayed, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    Reads, Replayed, in_retained_region_window_reads, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
-    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_size,
+    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_height,
+    read_window_size, read_window_width,
     recording,
     recording_with,
 };
@@ -108,6 +109,12 @@ use key::{DigestKey, EntryKey, MemoKeySlot};
 use reads::Seen;
 #[cfg(test)]
 use reads::dedup_states;
+
+/// Shared `rune.runtime.memo.cold` gauge leased by cold memo entries and parked subtrees.
+#[inline]
+pub(crate) fn cold_gauge() -> &'static procwatch::Gauge {
+    &retention::MEMO_COLD_GAUGE
+}
 
 #[cfg(test)]
 /// Whether the innermost active memo scope is running a debug stale-`region` verification pass.
@@ -119,7 +126,7 @@ pub(crate) fn is_verifying() -> bool {
 pub(crate) use region::{Verification, print_el};
 
 #[doc(hidden)]
-pub use cached::{PairHasher, build_scope, cached, digest};
+pub use cached::{PairHasher, build_scope, build_scope_pass, cached, digest};
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -157,7 +164,6 @@ struct Entry {
     cold_since: u64,
     /// `NaN` while live; otherwise the clock seconds (`RuntimeCore::now_clock`) when this entry
     /// first went unmounted, for native age expiry on `TrimUnused` (see `cold_age`).
-    #[cfg(not(target_arch = "wasm32"))]
     cold_at_s: f64,
     /// `0` when built in `view`, else [`virtual_row_tag`] of the `virtual_rows` row that built it.
     virtual_row: u64,
@@ -175,6 +181,17 @@ struct ColdEvictItem {
     id: EntryKey,
 }
 
+/// Runtime-owned record of the scrollport whose interior subtree passed
+/// `validate_interior_subtree` on an accepted committing bounded remount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CleanScrollport {
+    pub(crate) scroll_id: rune_motion::NodeId,
+    pub(crate) scroll_taffy: rune_taffy::prelude::SlotId,
+    pub(crate) commit: u64,
+    pub(crate) scroll_idx: usize,
+    pub(crate) scroll_end: usize,
+}
+
 /// One window's cached subtrees.
 #[derive(Default)]
 pub(crate) struct MemoCache {
@@ -183,12 +200,17 @@ pub(crate) struct MemoCache {
     pub(crate) flattened: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) flattened_lists: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) flattened_siblings: crate::runtime::HashMap<crate::runtime::memo_reuse::SiblingSpanKey, crate::runtime::memo_reuse::FlattenedMemo>,
+    pub(crate) parked: crate::runtime::memo_reuse::ParkedSubtrees,
+    pub(crate) park_staging: Vec<crate::runtime::memo_reuse::ParkedFlatSubtree>,
+    pub(crate) park_staging_commit: Option<u64>,
+    pub(crate) committed_text_epoch: u64,
     pub(crate) pending_scratch: Vec<crate::runtime::memo_reuse::PendingFlat>,
     pub(crate) reused_scratch: Vec<crate::runtime::memo_reuse::ReusedSpan>,
     pub(crate) skip_scratch: Vec<crate::runtime::memo_reuse::CleanApplySpan>,
     pub(crate) split_scratch: Vec<bool>,
     pub(crate) remount_spine: Vec<bool>,
     pub(crate) remount_old_to_new: Vec<u32>,
+    pub(crate) remount_clean_scrollport: Option<CleanScrollport>,
     pub(crate) path_scratch: String,
     id_scratch: String,
     pure_counts: HashMap<(u64, u64, u64, u64), u32>,
@@ -214,18 +236,45 @@ pub(crate) struct MemoCache {
     pub(crate) dep_pull_validations: usize,
     #[cfg(test)]
     pub(crate) last_reused_nodes: usize,
+    #[cfg(test)]
+    pub(crate) remount_last_interior_visited: usize,
 }
 
 impl MemoCache {
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.digest_entries.clear();
-        self.flattened.clear();
-        self.flattened_lists.clear();
-        self.flattened_siblings.clear();
+        self.entries = HashMap::default();
+        self.digest_entries = HashMap::default();
+        self.flattened = crate::runtime::HashMap::default();
+        self.flattened_lists = crate::runtime::HashMap::default();
+        self.flattened_siblings = crate::runtime::HashMap::default();
+        self.pure_counts = HashMap::default();
+        self.parked.clear();
+        self.park_staging = Vec::new();
+        self.park_staging_commit = None;
+        self.pending_scratch = Vec::new();
+        self.reused_scratch = Vec::new();
+        self.skip_scratch = Vec::new();
+        self.split_scratch = Vec::new();
+        self.remount_spine = Vec::new();
+        self.remount_old_to_new = Vec::new();
+        self.path_scratch = String::new();
+        self.id_scratch = String::new();
+        self.nested_scratch = Vec::new();
+        self.live_ids_scratch = crate::runtime::HashSet::default();
+        self.cold_evict_scratch = Vec::new();
+        self.remount_clean_scrollport = None;
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();
+        self.sync_tables_gauge();
+    }
+
+    /// Flushes all parked flattened subtrees and staged snapshots (called on rest/hide).
+    #[inline]
+    pub(crate) fn clear_parked(&mut self) {
+        self.parked.clear();
+        self.park_staging.clear();
+        self.park_staging_commit = None;
     }
 
     #[inline]
@@ -451,15 +500,6 @@ pub(crate) fn note_retained_seen() {
             s.replayed.retained_seen = true;
         }
     });
-}
-
-#[inline]
-pub(crate) fn take_retained_seen() -> bool {
-    SCOPES.with_borrow_mut(|scopes| {
-        scopes
-            .last_mut()
-            .is_some_and(|s| std::mem::take(&mut s.replayed.retained_seen))
-    })
 }
 
 struct ScopeFieldGuard {

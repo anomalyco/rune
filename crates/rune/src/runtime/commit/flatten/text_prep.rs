@@ -68,6 +68,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.line_layouts(..)`")
     } else if t.cold.text_columns.is_active() {
         Some("it has `.text_columns(..)`")
+    } else if t.cold.text_path.is_some() {
+        Some("it has `.text_path(..)`")
     } else {
         None
     }
@@ -90,9 +92,10 @@ fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reaso
 
 #[cold]
 #[inline(never)]
-fn scrub_redacted_text_cold(t: &mut TextSpec, no_input: bool) {
+fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     // Rich links carry URLs and can expose them through hover, copy and tree children.
-    let keep_revealed_deco = no_input && t.cold.secure_revealed;
+    let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
+    let keep_revealed_input_span_styles = input.is_some_and(|inp| !inp.edit.is_masked());
     t.selectable = false;
     if let Some(cold) = t.cold.get_mut_if_some() {
         cold.text_indent = 0.0;
@@ -103,10 +106,19 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, no_input: bool) {
             } else {
                 (Vec::new(), Vec::new())
             };
+            let span_styles = if keep_revealed_input_span_styles {
+                std::mem::take(&mut cold.rare.span_styles)
+                    .into_iter()
+                    .filter_map(|s| s.for_text_input())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             cold.clear_content_ranges(true);
             if let Some(rare) = cold.rare.get_mut_if_some() {
                 rare.strikes = strikes;
                 rare.highlights = highlights;
+                rare.span_styles = span_styles;
                 rare.trailing_last_line = None;
                 rare.hanging_indent = crate::text::HangingIndent::None;
                 rare.line_layouts.clear();
@@ -169,7 +181,7 @@ pub(super) fn prepare_text(
         }
     }
     if let Some(t) = text && t.redacted {
-        scrub_redacted_text_cold(t, input.is_none());
+        scrub_redacted_text_cold(t, input);
     }
     if input.is_some_and(|i| i.edit.is_hidden_multiline()) && let Some(t) = text {
         // The fixed mask stays one line even in a field narrower than twelve bullets.
@@ -182,6 +194,18 @@ pub(super) fn prepare_text(
         if !t.cold.secure_revealed {
             t.conceal();
         }
+    }
+    if input.is_none()
+        && text.as_deref().is_some_and(TextSpec::has_text_path)
+        && let Some(t) = text
+    {
+        t.selectable = false;
+        t.flags.set(crate::el::TextFlags::SELECTABLE_CURSOR, false);
+        t.wrap = false;
+        t.truncate = false;
+        t.truncate_fade = false;
+        t.max_lines = 0;
+        t.by_line = false;
     }
     if text.as_deref().and_then(TextSpec::positioned).is_some() {
         return text_measure_key(text.as_deref(), input, scale);
@@ -231,6 +255,7 @@ pub(super) fn text_measure_key(
         ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
         ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
         ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts)
+        ^ t.text_path().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
         ^ super::super::text_layout::placeholder_measure_key(input, t, scale).rotate_left(29));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.is_some_and(|t| t.redacted);

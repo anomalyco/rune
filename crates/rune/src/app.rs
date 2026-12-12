@@ -64,7 +64,7 @@ pub use quit_request::QuitResponse;
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
 pub use service::ServiceInput;
-pub use web::{GpuFallback, GpuFallbackStage};
+pub use web::{FocusExit, GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_island::IslandControl;
@@ -114,6 +114,8 @@ pub struct App<S: 'static> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) prewarm_effects_explicit: bool,
     pub(crate) prewarm_shaders: Vec<crate::ShaderSpec>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) accessory: bool,
@@ -286,6 +288,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_effects_explicit: false,
             prewarm_shaders: Vec::new(),
             accessory: false,
             standard_menus: false,

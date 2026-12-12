@@ -159,10 +159,7 @@ impl TextSystem {
 
     /// Inserts (or deduplicates) an [`OwnedIcon`] into the bounded dynamic icon cache and purges
     /// derived caches for any LRU-evicted entries.
-    pub fn register_dynamic_icon(
-        &mut self,
-        icon: OwnedIcon,
-    ) -> Result<DynamicIconId, DynamicIconError> {
+    pub fn register_dynamic_icon(&mut self, icon: OwnedIcon) -> Result<DynamicIconId, DynamicIconError> {
         with_dynamic_evict!(self, |dc, ev| dc.register_owned_with_evict(icon, &mut ev))
     }
 
@@ -218,7 +215,9 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn icon_anim_clip_info(&mut self, icon: &'static Icon) -> Option<(f64, bool)> {
-        if self.icon_kind(icon) != IconKind::AnimatedMono { return None; }
+        if self.icon_kind(icon) != IconKind::AnimatedMono {
+            return None;
+        }
         self.animated_icons.clip_info(static_icon_key(icon))
     }
 
@@ -226,7 +225,9 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn icon_anim_clip_info_source(&mut self, icon: &IconSource) -> Option<(f64, bool)> {
-        if self.icon_kind_source(icon) != IconKind::AnimatedMono { return None; }
+        if self.icon_kind_source(icon) != IconKind::AnimatedMono {
+            return None;
+        }
         self.animated_icons.clip_info(icon.resolved().1)
     }
 
@@ -260,34 +261,101 @@ impl TextSystem {
     /// evicting a glyph page.
     #[doc(hidden)]
     pub fn icon_anim_slots_ready(&self, icon: &'static Icon, sized: (u32, f32), facing: Facing, scope_id: u64) -> bool {
-        self.icon_anim_slots_ready_with_playback(icon, sized, facing, 1.0, AnimRate::ICON_DEFAULT, AnimPlayback::AUTO, scope_id)
+        self.icon_anim_slots_ready_with_playback(
+            icon,
+            sized,
+            facing,
+            1.0,
+            AnimRate::ICON_DEFAULT,
+            AnimPlayback::AUTO,
+            scope_id,
+        )
     }
 
     /// [`Self::icon_anim_slots_ready`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
     #[doc(hidden)]
-    pub fn icon_anim_slots_ready_scaled(&self, icon: &'static Icon, sized: (u32, f32), facing: Facing, stroke_scale: f32, scope_id: u64) -> bool {
-        self.icon_anim_slots_ready_with_playback(icon, sized, facing, stroke_scale, AnimRate::ICON_DEFAULT, AnimPlayback::AUTO, scope_id)
+    pub fn icon_anim_slots_ready_scaled(
+        &self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        facing: Facing,
+        stroke_scale: f32,
+        scope_id: u64,
+    ) -> bool {
+        self.icon_anim_slots_ready_with_playback(
+            icon,
+            sized,
+            facing,
+            stroke_scale,
+            AnimRate::ICON_DEFAULT,
+            AnimPlayback::AUTO,
+            scope_id,
+        )
     }
 
     /// [`Self::icon_anim_slots_ready_scaled`] with an explicit sampling [`AnimRate`].
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn icon_anim_slots_ready_with_rate(&self, icon: &'static Icon, sized: (u32, f32), facing: Facing, stroke_scale: f32, rate: AnimRate, scope_id: u64) -> bool {
+    pub fn icon_anim_slots_ready_with_rate(
+        &self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        scope_id: u64,
+    ) -> bool {
         self.icon_anim_slots_ready_with_playback(icon, sized, facing, stroke_scale, rate, AnimPlayback::AUTO, scope_id)
     }
 
     /// [`Self::icon_anim_slots_ready_with_rate`] with explicit [`AnimPlayback`].
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn icon_anim_slots_ready_with_playback(&self, icon: &'static Icon, sized: (u32, f32), facing: Facing, stroke_scale: f32, rate: AnimRate, playback: AnimPlayback, scope_id: u64) -> bool {
-        self.animated_icons.slots_ready(&self.atlas, static_icon_key(icon), sized, facing, stroke_scale, rate, playback, scope_id)
+    pub fn icon_anim_slots_ready_with_playback(
+        &self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        playback: AnimPlayback,
+        scope_id: u64,
+    ) -> bool {
+        self.animated_icons.slots_ready(
+            &self.atlas,
+            static_icon_key(icon),
+            sized,
+            facing,
+            stroke_scale,
+            rate,
+            playback,
+            scope_id,
+        )
     }
 
     /// Like [`Self::icon_anim_slots_ready_with_playback`], for either a static or dynamic [`IconSource`].
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn icon_anim_slots_ready_with_playback_source(&self, icon: &IconSource, sized: (u32, f32), facing: Facing, stroke_scale: f32, rate: AnimRate, playback: AnimPlayback, scope_id: u64) -> bool {
-        self.animated_icons.slots_ready(&self.atlas, icon.resolved().1, sized, facing, stroke_scale, rate, playback, scope_id)
+    pub fn icon_anim_slots_ready_with_playback_source(
+        &self,
+        icon: &IconSource,
+        sized: (u32, f32),
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        playback: AnimPlayback,
+        scope_id: u64,
+    ) -> bool {
+        self.animated_icons.slots_ready(
+            &self.atlas,
+            icon.resolved().1,
+            sized,
+            facing,
+            stroke_scale,
+            rate,
+            playback,
+            scope_id,
+        )
     }
 
     impl_anim_quad_ladder!(
@@ -323,7 +391,13 @@ impl TextSystem {
 
     /// [`Self::icon_quad`], drawn facing `facing` (`El::mirror_in_rtl` mirrors it).
     #[doc(hidden)]
-    pub fn icon_quad_facing(&mut self, icon: &'static Icon, px: u32, origin: [f32; 2], facing: Facing) -> Option<GlyphQuad> {
+    pub fn icon_quad_facing(
+        &mut self,
+        icon: &'static Icon,
+        px: u32,
+        origin: [f32; 2],
+        facing: Facing,
+    ) -> Option<GlyphQuad> {
         self.icon_quad_sized_scaled(icon, (px, px as f32), origin, facing, 1.0)
     }
 
@@ -336,13 +410,26 @@ impl TextSystem {
     /// [`Self::icon_quad_facing`] for an icon `size` device pixels across on a `px` canvas, `px`
     /// the size rounded up: the drawing keeps its exact scale where the size isn't whole.
     #[doc(hidden)]
-    pub fn icon_quad_sized(&mut self, icon: &'static Icon, sized: (u32, f32), origin: [f32; 2], facing: Facing) -> Option<GlyphQuad> {
+    pub fn icon_quad_sized(
+        &mut self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+    ) -> Option<GlyphQuad> {
         self.icon_quad_sized_scaled(icon, sized, origin, facing, 1.0)
     }
 
     /// [`Self::icon_quad_sized`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
     #[doc(hidden)]
-    pub fn icon_quad_sized_scaled(&mut self, icon: &'static Icon, (px, size): (u32, f32), origin: [f32; 2], facing: Facing, stroke_scale: f32) -> Option<GlyphQuad> {
+    pub fn icon_quad_sized_scaled(
+        &mut self,
+        icon: &'static Icon,
+        (px, size): (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+    ) -> Option<GlyphQuad> {
         let icon = icon::swapped(icon);
         let key_id = IconCacheKey::Static(std::ptr::from_ref(icon).addr());
         self.icon_quad_inner(Some(icon), IconData::from_icon(icon), key_id, (px, size), origin, facing, stroke_scale)
@@ -352,7 +439,14 @@ impl TextSystem {
     /// Dynamic icons bypass the cross-launch disk `mask_cache` so transient runtime icons never
     /// bloat `masks.icons` or evict startup catalog masks.
     #[doc(hidden)]
-    pub fn icon_quad_sized_scaled_source(&mut self, icon: &IconSource, sized: (u32, f32), origin: [f32; 2], facing: Facing, stroke_scale: f32) -> Option<GlyphQuad> {
+    pub fn icon_quad_sized_scaled_source(
+        &mut self,
+        icon: &IconSource,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+    ) -> Option<GlyphQuad> {
         match icon {
             IconSource::Static(ic) => self.icon_quad_sized_scaled(ic, sized, origin, facing, stroke_scale),
             IconSource::Dynamic(owned) => {
@@ -386,7 +480,7 @@ impl TextSystem {
         let entry = match self.atlas.icons.get(&key) {
             Some(&e) => {
                 if let Some(a) = e {
-                    self.atlas.touch(u16::from(a.page), a.texels());
+                    self.atlas.touch_mask(a);
                 }
                 e
             }

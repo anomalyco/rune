@@ -1,36 +1,42 @@
-//! Declarative `PoseOnly` scroll-chrome adapter for certified vertical native `ScrollBarStyle`s.
+//! Declarative `PoseOnly` scroll-chrome adapter for certified vertical `ScrollBarStyle`s.
 //!
-//! Certifies only vertical, arrow-free, trough-free, zero-hold, instant-fade, spring-free native
-//! bars (`ScrollBarStyle::native(...)`, including `.inside()`, `.gutter()`, `.always_visible()`,
-//! `.device_pixels(scale)`, `.thumb_only()`, `.track_offset(...)`, and `.webkit_parts(...)`).
-//! All other styles (arrows, springs, timed holds, animated fades, horizontal or 2-axis bars,
-//! hover-targeted bars, and user `on_scroll_offset` compositions) stay on the normal full-frame
+//! Certifies vertical, arrow-free, trough-free native and `ScrollView` overlay pill bars
+//! (`ScrollBarStyle::native(...)` and `ScrollBarStyle::scroll_view(...)`, including `.inside()`,
+//! `.gutter()`, `.always_visible()`, `.device_pixels(scale)`, `.thumb_only()`,
+//! `.track_offset(...)`, `.webkit_parts(...)`, and `.hover_target()`). Styles with end arrows,
+//! trough fills/borders, widening hover widths (`from_kit`), `scroll_only` (`menu_scroll`),
+//! horizontal/2-axis bars, and user `on_scroll_offset` compositions stay on the normal full-frame
 //! observer lane fail-closed.
 
 use std::rc::Rc;
 
 use rune::present::{ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativeChromeSpec};
 
-use super::bar::{Bar, HitGate, track_len_with};
-use super::style::ScrollBarStyle;
-use super::visibility::{BarState, Glide, Phase};
+use super::bar::{Bar, track_len_with};
+use super::style::{ScrollBarStyle, ShowMode};
+use super::visibility::{BarState, FADE_TAIL, Glide, Phase};
 
 impl ScrollBarStyle {
-    /// Returns `true` when this style belongs to the certified declarative vertical native subset
-    /// eligible for `PoseOnly` GPU scroll-chrome patching.
+    /// Returns `true` when this style belongs to the certified declarative vertical subset
+    /// eligible for `PoseOnly` GPU scroll-chrome patching once its opacity/width/tint animations
+    /// have settled.
     pub(super) fn is_certified_vertical_native(&self) -> bool {
+        let instant_native = self.track.hold.is_zero()
+            && self.track.enter == rune::Anim::INSTANT
+            && self.track.leave == rune::Anim::INSTANT
+            && self.track.tint == rune::Spring::NONE;
+        let scroll_view_pill = matches!(self.track.show, ShowMode::Overlay | ShowMode::Always)
+            && self.track.thumb_only
+            && (self.width - self.hover_width).abs() <= 1e-4
+            && (self.track.area_reveals || self.track.hold.is_zero());
         !self.track.x
             && self.arrows.is_none()
             && self.track.arrow == 0.0
             && self.track_fill.is_none()
             && self.track_hover.is_none()
             && self.track_border.is_none()
-            && self.track.hold.is_zero()
-            && self.track.enter == rune::Anim::INSTANT
-            && self.track.leave == rune::Anim::INSTANT
-            && self.track.tint == rune::Spring::NONE
-            && !self.track.targeted
             && !self.track.scroll_only
+            && (instant_native || scroll_view_pill)
     }
 }
 
@@ -62,20 +68,59 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
         }
         let at = self.bar.pos.get();
         let (_, shows) = track_len_with(at, &style.track, 0.0);
+        let thumb_width = if self.bar.wide() { style.hover_width } else { style.width };
+        let settled_thumb = || {
+            (self.bar.thumb.get()[2] - thumb_width).abs() <= 1e-3
+                && self.bar.fill.get() == self.bar.thumb_fill()
+        };
+        let settled_visuals = || (self.bar.opacity.get() - 1.0).abs() <= 1e-4 && settled_thumb();
         let visible = match state {
             BarState::NoOverflow if !shows => false,
-            BarState::Always { glide: Glide::Idle } if shows && !self.overlay => true,
-            BarState::Overlay { phase: Phase::Held | Phase::HeldScrolled { .. }, glide: Glide::Idle }
-                if shows && self.overlay && self.bar.revealed() =>
+            BarState::Always { glide: Glide::Idle } if shows && !self.overlay => {
+                if !settled_visuals() {
+                    return None;
+                }
+                true
+            }
+            BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle }
+                if self.overlay && self.bar.opacity.get() <= 1e-4 =>
             {
-                if !style.track.gutter && self.bar.hit_gate.get() != HitGate::Ready {
+                false
+            }
+            BarState::Overlay { phase: Phase::Pulsing { until }, glide: Glide::Idle }
+                if shows && self.overlay && now < until - FADE_TAIL =>
+            {
+                let delay = f64::from(style.reveal_hit_delay());
+                if !style.track.gutter && !self.bar.hit_gate.get().is_ready(delay, now) {
+                    return None;
+                }
+                // `Live::pulse(1.0, 0.0, hold)` stores rest `0.0` in `opacity.get()` while the
+                // active hold plateau renders at `1.0`; `chrome.rs` verifies `!is_node_animating`
+                // and exact 128-byte `thumb` quad parity before arming.
+                if !settled_thumb()
+                    || (self.bar.opacity.get() > 1e-4 && (self.bar.opacity.get() - 1.0).abs() > 1e-4)
+                {
+                    return None;
+                }
+                true
+            }
+            BarState::Overlay { phase: Phase::Held | Phase::HeldScrolled { .. }, glide: Glide::Idle }
+                if shows
+                    && self.overlay
+                    && (self.bar.revealed()
+                        || matches!(state, BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, .. } if now < hold_until)) =>
+            {
+                let delay = f64::from(style.reveal_hit_delay());
+                if !style.track.gutter && !self.bar.hit_gate.get().is_ready(delay, now) {
+                    return None;
+                }
+                if !settled_visuals() {
                     return None;
                 }
                 true
             }
             _ => return None,
         };
-        let thumb_width = if self.bar.wide() { style.hover_width } else { style.width };
         Some(VerticalNativeBarSnapshot {
             spec: VerticalNativeChromeSpec {
                 viewport_size: at.viewport,
@@ -111,13 +156,66 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
         at.viewport = at.drawn;
         self.bar.pos.set(at);
         self.bar.note_now(now);
-        if overlay && self.bar.revealed() && matches!(self.bar.state.get(), BarState::Overlay { .. }) {
-            self.bar
-                .state
-                .set(BarState::Overlay { phase: Phase::HeldScrolled { hold_until: now }, glide: Glide::Idle });
+        if overlay
+            && matches!(
+                self.bar.state.get(),
+                BarState::Overlay {
+                    phase: Phase::Held | Phase::HeldScrolled { .. } | Phase::Pulsing { .. },
+                    ..
+                }
+            )
+        {
+            let was_pulsing = matches!(
+                self.bar.state.get(),
+                BarState::Overlay { phase: Phase::Pulsing { .. }, .. }
+            );
+            let hold_until = now + self.bar.style().track.hold.as_secs_f64();
+            self.bar.state.set(BarState::Overlay {
+                phase: Phase::HeldScrolled { hold_until },
+                glide: Glide::Idle,
+            });
+            if was_pulsing {
+                // Synchronize the underlying live opacity/hit slots with `HeldScrolled` without
+                // waking `live_pending`, so subsequent `settled_visuals()` checks see `opacity == 1.0`
+                // instead of `Live::pulse`'s rest value `0.0`.
+                self.bar.opacity.store_quiet(1.0);
+                self.bar.hit.store_quiet(0.019);
+                self.bar.hit_gate.set(super::bar::HitGate::Ready);
+            }
         }
         self.bar.slot.store_quiet(slot_local_rect);
         self.bar.slot_hit.store_quiet([0.0, 0.0, slot_local_rect[2], slot_local_rect[3]]);
         self.bar.thumb.store_quiet(thumb_local_rect);
+    }
+
+    fn post_pose_hold_wake_at(&self, now: f64) -> Option<f64> {
+        if !self.overlay || self.bar.revealed() || self.bar.pressed() {
+            return None;
+        }
+        let style = self.bar.style.get()?;
+        if style.track.hold.is_zero() {
+            return None;
+        }
+        match self.bar.state.get() {
+            BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, .. }
+                if hold_until.is_finite() && hold_until > now =>
+            {
+                Some(hold_until)
+            }
+            _ => None,
+        }
+    }
+
+    fn poll_expired_pose_hold(&self, now: f64) -> bool {
+        if !self.overlay || self.bar.revealed() || self.bar.pressed() {
+            return false;
+        }
+        if let BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, .. } = self.bar.state.get()
+            && now >= hold_until
+        {
+            self.bar.expire_pose_hold(now);
+            return true;
+        }
+        false
     }
 }

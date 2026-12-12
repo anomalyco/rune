@@ -81,13 +81,15 @@ impl crate::memo::MemoCache {
             if p.len == 0 || p.start + p.len > present_len {
                 continue;
             }
+            let slice = &nodes[p.start..p.start + p.len];
             let flat = FlattenedMemo {
                 start: p.start,
                 len: p.len,
-                root_id: nodes[p.start].id,
-                last_id: nodes[p.start + p.len - 1].id,
+                root_id: slice[0].id,
+                last_id: slice[p.len - 1].id,
                 inherited: p.inherited,
                 hover_within: p.hover_within,
+                flags: FlattenedMemo::slice_flags(slice),
             };
             match p.target {
                 FlatTarget::Memo(id) => {
@@ -104,6 +106,22 @@ impl crate::memo::MemoCache {
         reused.clear();
         self.pending_scratch = pending;
         self.reused_scratch = reused;
+    }
+
+    /// Commits staged unmounted subtrees into `self.parked` after a rebuild `apply`, evicting
+    /// any parked entries that just remounted live and stamping newly parked entries with `now_s`.
+    pub(crate) fn commit_parked(&mut self, is_rebuild: bool, now_s: f64) {
+        self.park_staging_commit = None;
+        self.parked
+            .remove_live(&self.flattened, &self.flattened_siblings);
+        if is_rebuild && !self.park_staging.is_empty() {
+            for entry in self.park_staging.drain(..) {
+                self.parked.park(entry);
+            }
+            self.parked.stamp_pending(now_s);
+        } else {
+            self.park_staging.clear();
+        }
     }
 
     /// Rebases flattened subtree indices after `prune_exited` compacts `self.nodes`.

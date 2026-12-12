@@ -59,6 +59,7 @@ impl OverlayCore {
         }
         let more = self.draw_frame(app, event_loop, false);
         self.open_popup(app);
+        self.open_file_dialog(app);
         more
     }
 
@@ -356,6 +357,11 @@ impl OverlayCore {
         force_regions_changed: bool,
         commit_layer: impl FnOnce(&mut Self),
     ) -> bool {
+        if self.take_shell_close(app) {
+            self.take_window_requests(app.rt_mut());
+            self.clipboard.flush_core(app.rt_mut());
+            return false;
+        }
         self.take_window_requests(app.rt_mut());
         if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
             crate::frame::host_step::watch_element_shaders(renderer, gpu, app.rt_mut());

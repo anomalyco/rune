@@ -12,6 +12,20 @@ impl SharedCore {
     fn set_follow_pointer(&self, follow: bool) { self.request(|q| q.follow_pointer = Some(follow)); }
     fn refollow_pointer(&self) { self.request(|q| q.refollow = true); }
     fn set_placement(&self, placement: Option<OverlayPlacement>) { self.request(|q| q.placement = Some(placement)); }
+    fn set_pointer_edge(&self, policy: crate::PointerEdgePolicy) {
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            q.pointer_edge = Some(policy);
+            self.pointer_edge.store(policy.to_u8(), Ordering::Release);
+        }
+        self.wake();
+    }
+    fn pointer_edge(&self) -> crate::PointerEdgePolicy {
+        crate::PointerEdgePolicy::from_u8(self.pointer_edge.load(Ordering::Acquire))
+    }
     fn set_display(&self, display: DisplayTarget) { self.request(|q| q.display = Some(display)); }
     fn request_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Take)); }
     fn release_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Release)); }
@@ -53,6 +67,20 @@ impl SharedCore {
         self.wake();
     }
     fn inhibits_shortcuts(&self) -> bool { self.inhibit_shortcuts.load(Ordering::Acquire) }
+    fn set_suspend_during_file_dialog(&self, suspend: bool) {
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            q.suspend_during_file_dialog = Some(suspend);
+            self.suspend_during_file_dialog.store(suspend, Ordering::Release);
+        }
+        self.wake();
+    }
+    fn suspends_during_file_dialog(&self) -> bool {
+        self.suspend_during_file_dialog.load(Ordering::Acquire)
+    }
     fn set_outside(&self, area: Option<crate::OutsideArea>) { self.request(|q| q.outside = Some(area)); }
     fn set_wayland_layer(&self, layer: crate::WaylandLayer) { self.request(|q| q.wayland_layer = Some(layer)); }
     fn set_exclusive_zone(&self, zone: crate::ExclusiveZone) { self.request(|q| q.exclusive_zone = Some(zone)); }
@@ -109,6 +137,22 @@ impl<T: 'static> OverlayHandle<T> {
     /// None restores the spec's legacy edge placement.
     #[inline(always)]
     pub fn set_placement(&self, placement: Option<OverlayPlacement>) { self.shared.core.set_placement(placement); }
+    /// Changes [`OverlaySpec::pointer_edge`](crate::OverlaySpec::pointer_edge) for
+    /// [`OverlayPlacement::FollowPointer`] and [`OverlayPlacement::AtPointer`], shown or not;
+    /// the latest call in one event-loop turn wins. Takes effect immediately without rebuilding
+    /// or redrawing the view when [`OverlayInput::None`] is active. Ignored by non-pointer
+    /// placements.
+    #[inline(always)]
+    pub fn set_pointer_edge(&self, policy: crate::PointerEdgePolicy) {
+        self.shared.core.set_pointer_edge(policy);
+    }
+    /// The pointer edge policy currently requested:
+    /// [`OverlaySpec::pointer_edge`](crate::OverlaySpec::pointer_edge) as built, or the latest
+    /// [`Self::set_pointer_edge`] call, before the event loop has applied it.
+    #[inline(always)]
+    pub fn pointer_edge(&self) -> crate::PointerEdgePolicy {
+        self.shared.core.pointer_edge()
+    }
     #[inline(always)]
     pub fn set_display(&self, display: DisplayTarget) { self.shared.core.set_display(display); }
 
@@ -258,6 +302,24 @@ impl<T: 'static> OverlayHandle<T> {
     /// `OverlayHandle::set_inhibit_shortcuts` call, before the event loop has applied it.
     #[inline(always)]
     pub fn inhibits_shortcuts(&self) -> bool { self.shared.core.inhibits_shortcuts() }
+    /// Changes [`OverlaySpec::suspend_during_file_dialog`](crate::OverlaySpec::suspend_during_file_dialog),
+    /// shown or not; the latest call in one event-loop turn wins.
+    ///
+    /// Enabling it while a file dialog is already open suspends a shown overlay immediately;
+    /// disabling it while suspended restores the overlay immediately without waiting for the
+    /// dialog to close.
+    #[inline(always)]
+    pub fn set_suspend_during_file_dialog(&self, suspend: bool) {
+        self.shared.core.set_suspend_during_file_dialog(suspend);
+    }
+    /// Whether this overlay is configured to temporarily hide while a native file dialog is open:
+    /// [`OverlaySpec::suspend_during_file_dialog`](crate::OverlaySpec::suspend_during_file_dialog)
+    /// as built, or the latest [`Self::set_suspend_during_file_dialog`] call, before the event
+    /// loop has applied it.
+    #[inline(always)]
+    pub fn suspends_during_file_dialog(&self) -> bool {
+        self.shared.core.suspends_during_file_dialog()
+    }
     /// Sets or clears the active outside-press catcher area (requires
     /// [`OverlaySpec::outside`](crate::OverlaySpec::outside)). The area is retained
     /// across hide/show until the next call, and the latest call in one event-loop turn wins.

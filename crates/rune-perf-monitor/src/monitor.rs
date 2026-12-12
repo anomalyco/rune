@@ -433,7 +433,9 @@ impl WindowMonitor {
         }
         match event {
             FrameObservation::Stage(stage_ev) => {
-                self.attempt.on_stage(stage_ev);
+                if let Some((target_seq, dur)) = self.attempt.on_stage(stage_ev) {
+                    self.record_post_frame_a11y(target_seq, dur);
+                }
                 self.spans.on_stage(stage_ev);
             }
             FrameObservation::Interrupted => {
@@ -632,7 +634,9 @@ impl WindowMonitor {
         if self.capture.is_frozen() {
             return;
         }
-        self.attempt.on_stage_parts(at, stage, boundary, seq);
+        if let Some((target_seq, dur)) = self.attempt.on_stage_parts(at, stage, boundary, seq) {
+            self.record_post_frame_a11y(target_seq, dur);
+        }
         self.spans.on_stage_parts(at, stage, boundary, seq);
     }
 

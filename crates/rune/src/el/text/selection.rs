@@ -26,7 +26,7 @@ impl El {
     /// [`El::selectable`] in place.
     pub fn set_selectable(&mut self, on: bool) -> &mut Self {
         if let Some(t) = &mut self.text {
-            if self.cold.input.is_some() || t.redacted { return self; }
+            if self.cold.input.is_some() || t.redacted || t.has_text_path() { return self; }
             t.selectable = on;
             if on && self.handlers.cursor.is_none() {
                 // Keep `handlers` unallocated (864 B `Rc<Handlers>`); cursor hit-testing

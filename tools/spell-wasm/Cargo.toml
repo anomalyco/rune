@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "spell-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Standalone wasm32-unknown-unknown Hunspell spellcheck engine (spellbook) for rune-spell"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+spellbook = "0.4"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -324,21 +324,16 @@ impl Renderer {
         for (i, (tex, _)) in self.atlas_pages.iter().enumerate() {
             let page_idx = i + 1;
             let alloc = texture_logical_bytes(tex);
-            match atlas {
-                Some(a) if page_idx >= a.page_count() || a.page_used_rows(page_idx) == 0 => {
-                    gpu.add_evictable(alloc, 0, 1);
-                }
-                Some(a) => {
-                    let rows = a.page_used_rows(page_idx).min(tex.height());
-                    gpu.add_pinned(
-                        alloc,
-                        u64::from(rows)
-                            .saturating_mul(u64::from(tex.width()))
-                            .min(alloc),
-                        1,
-                    );
-                }
-                None => gpu.add_pinned(alloc, alloc, 1),
+            let used = atlas.map_or(alloc, |a| {
+                let rows = a.page_used_rows(page_idx).min(tex.height());
+                u64::from(rows)
+                    .saturating_mul(u64::from(tex.width()))
+                    .min(alloc)
+            });
+            if atlas.is_some_and(|a| a.gpu_page_evictable(page_idx)) {
+                gpu.add_evictable(alloc, used, 1);
+            } else {
+                gpu.add_pinned(alloc, used, 1);
             }
         }
         if let variant::Uber::Windfoil { outlines, .. } = &self.uber {
@@ -429,8 +424,8 @@ impl Renderer {
             ib.add_pinned(sb_alloc, sb_used, 1);
         }
         if let variant::Uber::Windfoil { fill, .. } = &self.uber {
-            let (bytes, allocs) = fill.buffer_residency();
-            ib.add_pinned(bytes, bytes, allocs);
+            let (alloc, used, allocs) = fill.buffer_residency_usage();
+            ib.add_pinned(alloc, used, allocs);
         }
         self.add_pose_residency(ib);
     }

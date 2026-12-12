@@ -580,6 +580,7 @@ pub(crate) struct LayerSurface {
     regions: std::cell::RefCell<Option<Vec<[i32; 4]>>>,
     seat: Option<WlSeat>,
     options: OverlayOptions,
+    pointer_edge: crate::PointerEdgePolicy,
     layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
     output_area: Option<(f32, f32)>,
     pointer_anchor: Option<(f32, f32)>,

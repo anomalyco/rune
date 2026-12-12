@@ -230,6 +230,10 @@ impl Host {
                 renderer.set_srgb_blend(false);
             }
         }
+        // Keep CPU atlas pages, outline texels, and `Support::MasksOnly` across every
+        // `attach_text` / `prepare*` / compositor call while `SurfaceMode::HandingOver` shares
+        // `rt.text.atlas` with the CPU painter.
+        renderer.set_retain_cpu_for_handover(handover.is_some());
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), &mut self.wide_color_depth, Some(&mut self.meter)) {
                 w.alpha = None;
@@ -357,44 +361,47 @@ impl Host {
         let target_format = crate::window::blend_target(l.config.format, self.app.rt().srgb_blend());
         debug_assert_eq!(renderer.format(), target_format);
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: (target_format != l.config.format).then_some(target_format), ..Default::default() });
-        {
-            let rt = self.app.rt_mut();
-            renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
-            #[cfg(feature = "media")]
-            {
-                renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
-                renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (l.config.width, l.config.height));
-            }
-            renderer.set_frame_wake(rt.live_wake());
-        }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        // The app's compositor draws the current frame into the uncommitted visual. If this frame
-        // contains effect slots (or another GPU-only feature), `prepare_render` held the previous
-        // CPU frame instead of painting blank slots while waiting for this commit.
         let size = (l.config.width, l.config.height);
-        if self.app.has_compositor() {
-            let _ = self.app.render_compositor(CompositorFrame {
-                device: &gpu.device,
-                queue: &gpu.queue,
-                encoder: &mut enc,
-                target: &view,
-                format: target_format,
-                size,
-                dt: 0.0,
-                update_ms: 0.0,
-                ui: &mut *renderer,
-            });
-        } else {
-            let rt = self.app.rt_mut();
-            renderer.set_fade_stops(rt.fade_stops());
-            renderer.set_element_shaders(rt.element_shaders());
-            renderer.set_layer_masks(rt.layer_masks());
-            renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
-            renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
-            renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
-            renderer.set_backdrop_filters(rt.backdrop_filters());
-            renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-            renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
+        {
+            let mut renderer = renderer.retain_cpu_for_handover_guard();
+            {
+                let rt = self.app.rt_mut();
+                renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
+                #[cfg(feature = "media")]
+                {
+                    renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
+                    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+                }
+                renderer.set_frame_wake(rt.live_wake());
+            }
+            // The app's compositor draws the current frame into the uncommitted visual. If this frame
+            // contains effect slots (or another GPU-only feature), `prepare_render` held the previous
+            // CPU frame instead of painting blank slots while waiting for this commit.
+            if self.app.has_compositor() {
+                let _ = self.app.render_compositor(CompositorFrame {
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                    encoder: &mut enc,
+                    target: &view,
+                    format: target_format,
+                    size,
+                    dt: 0.0,
+                    update_ms: 0.0,
+                    ui: &mut *renderer,
+                });
+            } else {
+                let rt = self.app.rt_mut();
+                renderer.set_fade_stops(rt.fade_stops());
+                renderer.set_element_shaders(rt.element_shaders());
+                renderer.set_layer_masks(rt.layer_masks());
+                renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
+                renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+                renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
+                renderer.set_backdrop_filters(rt.backdrop_filters());
+                renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+                renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
+            }
         }
         // Keep `resident_caches` empty while `HandingOver` so a subsequent CPU redraw never sees
         // GPU-only elisions; normal GPU frames repopulate it once committed to `SurfaceMode::Gpu`.
@@ -474,6 +481,7 @@ impl Host {
                 let committed = if lost { Err("its device was lost".to_owned()) } else if let SurfaceMode::HandingOver { handover, .. } = &w.native.mode { handover.commit() } else { unreachable!() };
                 if let Err(error) = committed { return self.fail_gpu(format!("the GPU couldn't take over the window: {error}"), tries); }
                 let SurfaceMode::HandingOver { cpu, handover, readback, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
+                renderer.set_retain_cpu_for_handover(false);
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
                 // worker starts its rest from here.
@@ -517,6 +525,7 @@ impl Host {
                 let tier = crate::render::render_tier_for_adapter(&gpu.adapter.get_info());
                 {
                     let rt = self.app.rt_mut();
+                    renderer.attach_text(&mut rt.text.atlas);
                     rt.set_renderer_kind(crate::RendererKind::Gpu);
                     rt.set_render_tier(Some(tier));
                 }

@@ -32,23 +32,26 @@ impl IslandManager {
             let extra = std::mem::take(&mut pending.extra_windows);
             if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.canvas_id) {
                 error(&err, None, true, false);
-                pending.control.mark_mounted(false);
+                pending.control.fail(err);
                 continue;
             }
             let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
                 self.registry.borrow_mut().unregister(pending.id);
+                pending.control.fail("document is unavailable");
                 continue;
             };
             let Some(el) = doc.get_element_by_id(&pending.canvas_id) else {
-                error(&format!("canvas #{} not found in document", pending.canvas_id), None, true, false);
+                let msg = format!("canvas #{} not found in document", pending.canvas_id);
+                error(&msg, None, true, false);
                 self.registry.borrow_mut().unregister(pending.id);
-                pending.control.mark_mounted(false);
+                pending.control.fail(msg);
                 continue;
             };
             let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-                error(&format!("element #{} is not a <canvas>", pending.canvas_id), None, true, false);
+                let msg = format!("element #{} is not a <canvas>", pending.canvas_id);
+                error(&msg, None, true, false);
                 self.registry.borrow_mut().unregister(pending.id);
-                pending.control.mark_mounted(false);
+                pending.control.fail(msg);
                 continue;
             };
             let mut borrowed = page::Borrowed::default();
@@ -62,10 +65,11 @@ impl IslandManager {
             let window = match event_loop.create_window(attrs) {
                 Ok(w) => Arc::new(w),
                 Err(e) => {
-                    error(&e.to_string(), Some(&canvas), true, false);
+                    let msg = e.to_string();
+                    error(&msg, Some(&canvas), true, false);
                     borrowed.give_back();
                     self.registry.borrow_mut().unregister(pending.id);
-                    pending.control.mark_mounted(false);
+                    pending.control.fail(msg);
                     continue;
                 }
             };
@@ -237,6 +241,8 @@ impl IslandManager {
             let fit_height = pending.fit_height;
             let keep_awake = pending.keep_awake;
             let confirm_leave = pending.confirm_leave;
+            let ambient_period = pending.ambient_period;
+            let unfocused_period = pending.unfocused_period;
             let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
@@ -340,6 +346,7 @@ impl IslandManager {
                 embedded: true, fit_height, document: false, test_id_attr: app.rt().test_id_attribute(),
                 automation: app.rt().host.web_automation, click_through_empty, preserve_host_focus,
             });
+            app.rt_mut().set_preserve_host_focus(input.preserve_host_focus);
             let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
             let nv_window = slot.window.clone();
             native_views.set_wake(Rc::new(move || { nv_window.request_redraw(); }));
@@ -364,9 +371,14 @@ impl IslandManager {
                 font_window.request_redraw();
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
+            let _panic_cleanup = super::super::panic_hook::register_canvas_cleanup(input.handle.clone(), _font_watch.panic_dispose());
+            let doc_focused = web_sys::window().and_then(|w| w.document()).is_none_or(|d| d.has_focus().unwrap_or(true));
             let mut run = Running {
                 draw: Draw::Gpu(side), app, shared: slot.shared.clone(), proxy: proxy.clone(),
+                resize_redraw: slot.resize_redraw.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
+                frame_cap: rune_present::pacing::frame_cap::FrameCap::new(ambient_period, unfocused_period, doc_focused),
+                rest: crate::window::Rest::default(),
                 suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
@@ -375,7 +387,7 @@ impl IslandManager {
                 _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
-                _font_watch, _location_watch, _menus: menus, shortcuts, input,
+                _font_watch, _location_watch, _panic_cleanup, _menus: menus, shortcuts, input,
                 web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
             };
             run.note_redraw_requested();

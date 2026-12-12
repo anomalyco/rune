@@ -4,12 +4,18 @@
 use super::*;
 
 mod cache_commit;
+mod clean_spans;
+mod parked;
 mod same;
 mod siblings;
+pub(crate) use clean_spans::CleanApplySpan;
+pub(in crate::runtime) use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
+pub(crate) use parked::{ParkedFlatSubtree, ParkedSubtrees};
+pub(in crate::runtime) use parked::stage_unmounted_for_park;
 pub(in crate::runtime) use same::same_root_el;
 pub(crate) use same::same_visual;
 pub(crate) use siblings::{FlatTarget, SiblingSpanKey};
-pub(in crate::runtime) use siblings::{attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
+pub(in crate::runtime) use siblings::{SiblingReuse, attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InheritedFlatten {
@@ -40,6 +46,56 @@ pub(crate) struct FlattenedMemo {
     pub(in crate::runtime) last_id: NodeId,
     pub(in crate::runtime) inherited: InheritedFlatten,
     pub(in crate::runtime) hover_within: Option<(Anim, Anim)>,
+    /// Cached slice capability flags (`HAS_INPUT | HAS_OVERFLOW | HAS_PIXEL_ASPECT | HAS_SECURE`)
+    /// computed once when committed so `reuse_flattened_slice` avoids 4 separate pre-scans.
+    pub(in crate::runtime) flags: u8,
+}
+
+impl FlattenedMemo {
+    pub(in crate::runtime) const HAS_INPUT: u8 = 1 << 0;
+    pub(in crate::runtime) const HAS_OVERFLOW: u8 = 1 << 1;
+    pub(in crate::runtime) const HAS_PIXEL_ASPECT: u8 = 1 << 2;
+    pub(in crate::runtime) const HAS_SECURE: u8 = 1 << 3;
+
+    #[inline]
+    pub(in crate::runtime) fn slice_flags(slice: &[Node]) -> u8 {
+        let mut flags = 0u8;
+        for n in slice {
+            if n.input.is_some() {
+                flags |= Self::HAS_INPUT;
+            }
+            if n.has_table_overflow() {
+                flags |= Self::HAS_OVERFLOW;
+            }
+            if n.cold.get().and_then(|c| c.pixel_aspect).is_some() {
+                flags |= Self::HAS_PIXEL_ASPECT;
+            }
+            if n.is_secure() {
+                flags |= Self::HAS_SECURE;
+            }
+        }
+        flags
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_input(&self) -> bool {
+        (self.flags & Self::HAS_INPUT) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_overflow(&self) -> bool {
+        (self.flags & Self::HAS_OVERFLOW) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_pixel_aspect(&self) -> bool {
+        (self.flags & Self::HAS_PIXEL_ASPECT) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn has_secure(&self) -> bool {
+        (self.flags & Self::HAS_SECURE) != 0
+    }
 }
 
 pub(crate) struct PendingFlat {
@@ -64,288 +120,6 @@ pub(crate) struct ReusedSpan {
     pub(in crate::runtime) moved: bool,
 }
 
-/// A contiguous sub-range of `nodes` (`new_start .. new_start + len`, from `old_start`) whose
-/// per-node `apply` diff is a guaranteed no-op.
-#[derive(Clone, Copy)]
-pub(crate) struct CleanApplySpan {
-    pub(in crate::runtime) new_start: usize,
-    pub(in crate::runtime) old_start: usize,
-    pub(in crate::runtime) len: usize,
-}
-
-pub(in crate::runtime) fn is_in_clean_spans(spans: &[CleanApplySpan], i: usize) -> bool {
-    let idx = spans.partition_point(|s| s.new_start <= i);
-    idx > 0 && {
-        let s = &spans[idx - 1];
-        i < s.new_start + s.len
-    }
-}
-
-fn any_outside_sorted_spans(
-    old_len: usize,
-    spans: impl IntoIterator<Item = (usize, usize)>,
-    mut f: impl FnMut(usize) -> bool,
-) -> bool {
-    let mut cur = 0usize;
-    for (start, end) in spans {
-        if (cur..start).any(&mut f) {
-            return true;
-        }
-        cur = cur.max(end);
-    }
-    (cur..old_len).any(f)
-}
-
-/// Visits every index in `0..old_len` outside matching [`ReusedSpan`]s, stopping early if `f`
-/// returns `true`. When `only_moved` is true, skips only spans where every old slot is a
-/// `Node::moved_stub`; otherwise skips every `same_path` span. Fast-paths ordered spans with
-/// zero allocation; falls back to sorting into `spans_scratch` only when spans arrive out of
-/// `old_start` order.
-pub(in crate::runtime) fn any_outside_old_spans(
-    old_len: usize,
-    new_len: usize,
-    reused: &[ReusedSpan],
-    only_moved: bool,
-    spans_scratch: &mut Vec<(usize, usize)>,
-    f: impl FnMut(usize) -> bool,
-) -> bool {
-    if old_len == 0 {
-        return false;
-    }
-    let active = |s: &ReusedSpan| -> bool {
-        let ok = if only_moved { s.moved } else { s.same_path };
-        ok && s.len > 0
-            && s.old_start.checked_add(s.len).is_some_and(|e| e <= old_len)
-            && s.new_start.checked_add(s.len).is_some_and(|e| e <= new_len)
-    };
-    let mut prev_end = 0usize;
-    let mut ordered = true;
-    let mut any_span = false;
-    for s in reused {
-        if !active(s) {
-            continue;
-        }
-        any_span = true;
-        if s.old_start < prev_end {
-            ordered = false;
-            break;
-        }
-        prev_end = s.old_start + s.len;
-    }
-    if !any_span {
-        return any_outside_sorted_spans(old_len, std::iter::empty(), f);
-    }
-    let active_ranges = reused.iter().filter(|s| active(s)).map(|s| (s.old_start, s.old_start + s.len));
-    if ordered {
-        return any_outside_sorted_spans(old_len, active_ranges, f);
-    }
-    spans_scratch.clear();
-    spans_scratch.extend(active_ranges);
-    spans_scratch.sort_unstable_by_key(|&(start, _)| start);
-    any_outside_sorted_spans(old_len, spans_scratch.iter().copied(), f)
-}
-
-/// Visits every index in `0..old_len` outside matching [`ReusedSpan`]s.
-#[inline]
-pub(in crate::runtime) fn for_each_outside_old_spans(
-    old_len: usize,
-    new_len: usize,
-    reused: &[ReusedSpan],
-    only_moved: bool,
-    spans_scratch: &mut Vec<(usize, usize)>,
-    mut f: impl FnMut(usize),
-) {
-    any_outside_old_spans(old_len, new_len, reused, only_moved, spans_scratch, |oi| {
-        f(oi);
-        false
-    });
-}
-
-fn push_clean_span(out: &mut Vec<CleanApplySpan>, new_start: usize, old_start: usize, len: usize) {
-    if let Some(last) = out.last_mut()
-        && last.new_start + last.len == new_start
-        && last.old_start + last.len == old_start
-    {
-        last.len += len;
-    } else {
-        out.push(CleanApplySpan { new_start, old_start, len });
-    }
-}
-
-impl CommitState {
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn node_clean_for_apply(
-        tree: &types::TreeState,
-        scene: &Scene,
-        motion: &tracks::MotionState,
-        live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
-        entering_ids: &HashSet<NodeId>,
-        new_n: &Node,
-        old_n: &Node,
-        any_animating: bool,
-        assume_present: bool,
-        has_entering: bool,
-        has_live_rows: bool,
-        has_flights: bool,
-        has_aspect_snap: bool,
-        span_has_matched_or_loop: bool,
-        span_has_reveal_text: bool,
-    ) -> bool {
-        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden() != old_n.hidden() || old_n.group_fade() || new_n.vis_flags.ride_trailing() {
-            return false;
-        }
-        let is_present = if assume_present {
-            let ok = !has_entering || !entering_ids.contains(&new_n.id);
-            debug_assert_eq!(scene.phase(new_n.id) == Some(PresencePhase::Present), ok);
-            ok
-        } else {
-            scene.phase(new_n.id) == Some(PresencePhase::Present)
-        };
-        is_present
-            && (!any_animating || !scene.store().is_node_animating(new_n.id))
-            && (!span_has_matched_or_loop || new_n.cold.get().is_none_or(|c| c.matched.is_none() && c.looping.is_none()))
-            && (!has_live_rows || !live_rows.contains_key(&new_n.id))
-            && (!has_flights || !motion.flying.iter().any(|f| f.0 == new_n.id))
-            && !motion.has_retreating_shadows(new_n.id)
-            && (!has_aspect_snap || !tree.aspect_snap.contains(&new_n.id))
-            && (!span_has_reveal_text || new_n.text().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up_content(new_n.id, t.display_str(new_n.input.as_deref()))))
-    }
-
-    fn growth_scene_rect(&self, nodes: &[Node], parent: usize, mut rect: MRect) -> MRect {
-        if !self.virtuals.is_empty()
-            && let Some(v) = self.virtuals.get(nodes[parent].path.as_str())
-            && v.uses_growth_rows()
-        {
-            rect.y = v.scene_y(rect.y);
-        }
-        rect
-    }
-
-    fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], i: usize) -> bool {
-        let n = &nodes[i];
-        if n.in_row() != RowLayout::Snaps || i == 0 || n.parent() != Some(i - 1) || n.has_live_rect() {
-            return false;
-        }
-        scene.get(n.id, prop::FRAME) != Some(self.growth_scene_rect(nodes, i - 1, n.local))
-    }
-
-    /// Fills `out` with maximal contiguous clean sub-runs inside reused memo slices that can
-    /// skip `apply`'s per-node diff loop.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime) fn clean_apply_spans(
-        &self,
-        tree: &types::TreeState,
-        scene: &Scene,
-        motion: &tracks::MotionState,
-        live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
-        nodes: &[Node],
-        reused: &[ReusedSpan],
-        can_skip: bool,
-        reorder_jump: impl Fn(usize) -> f32,
-        out: &mut Vec<CleanApplySpan>,
-    ) {
-        let empty_entering = HashSet::default();
-        self.clean_apply_spans_with_summary(
-            tree, scene, motion, live_rows, None, &empty_entering, false, 0,
-            nodes, reused, can_skip, reorder_jump, out,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime) fn clean_apply_spans_with_summary(
-        &self,
-        tree: &types::TreeState,
-        scene: &Scene,
-        motion: &tracks::MotionState,
-        live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
-        summary: Option<&super::apply::scan::TreeScanSummary>,
-        entering_ids: &HashSet<NodeId>,
-        assume_old_present: bool,
-        prev_present_len: usize,
-        nodes: &[Node],
-        reused: &[ReusedSpan],
-        can_skip: bool,
-        reorder_jump: impl Fn(usize) -> f32,
-        out: &mut Vec<CleanApplySpan>,
-    ) {
-        out.clear();
-        if !can_skip || reused.is_empty() { return; }
-        out.reserve(reused.len());
-        let any_animating = scene.store().active_len() > 0;
-        let has_entering = !entering_ids.is_empty();
-        let has_live_rows = !live_rows.is_empty();
-        let has_flights = !motion.flying.is_empty();
-        let has_aspect_snap = !tree.aspect_snap.is_empty();
-        for span in reused {
-            if !span.same_path || span.len == 0 || span.old_start + span.len > tree.nodes.len() || span.new_start + span.len > nodes.len() { continue; }
-            let (r_new, r_old) = (&nodes[span.new_start], &tree.nodes[span.old_start]);
-            if !scene.contains(r_new.id) || matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. })) { continue; }
-            let span_assume_present = assume_old_present && span.old_start + span.len <= prev_present_len;
-            let span_end = span.new_start + span.len;
-            let span_has_matched_or_loop = summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
-            let span_has_reveal_text = summary.is_none_or(|s| s.has_any_in_reveal_text(span.new_start, span_end));
-            let scene_rect = r_new.parent().map_or(r_new.local, |p| self.growth_scene_rect(nodes, p, r_new.local));
-            let parent_top_clean = r_new.in_row() != RowLayout::Snaps
-                || r_new.parent().is_none_or(|p| {
-                    nodes.get(p + 1).is_none_or(|first_sib| {
-                        first_sib.has_live_rect()
-                            || scene.get(first_sib.id, prop::FRAME) == Some(self.growth_scene_rect(nodes, p, first_sib.local))
-                    })
-                });
-            let root_clean = Self::node_clean_for_apply(
-                tree, scene, motion, live_rows, entering_ids, r_new, r_old,
-                any_animating, span_assume_present, has_entering, has_live_rows, has_flights,
-                has_aspect_snap, span_has_matched_or_loop, span_has_reveal_text,
-            )
-                && parent_top_clean
-                && r_new.parent().map(|p| nodes[p].id) == r_old.parent().map(|p| tree.nodes[p].id)
-                && (self.virtuals.is_empty() || !self.virtuals.contains_key(r_new.path.as_str()))
-                && scene.is_resting_at(r_new.id, scene_rect)
-                && (motion.stacks.is_empty() || reorder_jump(span.new_start) == 0.0)
-                && (self.virtuals.is_empty()
-                    || !r_new.parent().and_then(|p| self.virtuals.get(nodes[p].path.as_str())).is_some_and(crate::el::virtual_list::VirtualList::replaced_view));
-            // While any matched flight is active, avoid skipping ancestors of a flying node so
-            // `slid[parent] -> slid[child]` propagation in `apply` stays intact.
-            if has_flights {
-                if !root_clean { continue; }
-                let span_has_flying = (1..span.len).any(|k| {
-                    let id = nodes[span.new_start + k].id;
-                    motion.flying.iter().any(|f| f.0 == id)
-                });
-                if span_has_flying { continue; }
-            }
-            if !root_clean && span.len <= 1 { continue; }
-            let mut run_start = root_clean.then_some(0usize);
-            for k in 1..span.len {
-                let ni = span.new_start + k;
-                let oi = span.old_start + k;
-                if Self::node_clean_for_apply(
-                    tree, scene, motion, live_rows, entering_ids, &nodes[ni], &tree.nodes[oi],
-                    any_animating, span_assume_present, has_entering, has_live_rows, has_flights,
-                    has_aspect_snap, span_has_matched_or_loop, span_has_reveal_text,
-                ) {
-                    run_start.get_or_insert(k);
-                } else {
-                    if let Some(start) = run_start.take() {
-                        push_clean_span(out, span.new_start + start, span.old_start + start, k - start);
-                    }
-                    // An un-resting first `RowLayout::Snaps` child writes `top_moved[parent]` for
-                    // its later siblings; stop skipping the rest of this span so those siblings
-                    // run `slide_with_row`.
-                    if self.first_child_snaps_moved(scene, nodes, ni) {
-                        break;
-                    }
-                }
-            }
-            if let Some(start) = run_start {
-                push_clean_span(out, span.new_start + start, span.old_start + start, span.len - start);
-            }
-        }
-    }
-}
-
 pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) old_nodes: &'a mut [Node],
     pub(in crate::runtime) old_present_len: usize,
@@ -355,6 +129,7 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) committed: &'a HashMap<u64, FlattenedMemo>,
     pub(in crate::runtime) committed_lists: &'a HashMap<u64, FlattenedMemo>,
     pub(in crate::runtime) committed_siblings: Option<&'a HashMap<SiblingSpanKey, FlattenedMemo>>,
+    pub(in crate::runtime) parked: Option<(&'a ParkedSubtrees, u64)>,
     pub(in crate::runtime) retained: Option<&'a crate::memo::retained::RetainedRegistry>,
     pub(in crate::runtime) pending: Vec<PendingFlat>,
     pub(in crate::runtime) reused: Vec<ReusedSpan>,
@@ -473,24 +248,55 @@ fn reuse_flattened_slice(
     if el.key.as_deref() != old_slice[0].key.as_deref() {
         return None;
     }
-    if !old_slice.iter().all(|old| !old.is_moved_stub() && !old.path.is_empty() && taffy.can_reuse(old.id.0, old.taffy)) {
-        return None;
-    }
-    // A picture that takes a side from its image's ratio keeps its layout only while the image
-    // keeps that ratio: one still loading when it was flattened gets its size later.
-    if !old_slice.iter().all(|old| old.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| old.vis.pixels.as_ref().is_some_and(|p| super::flatten::pixel_ratio(p) == r))) {
-        return None;
-    }
-
     let old_root_path = old_slice[0].path.as_str();
     let same_path = path_matches(old_root_path, parent_path, el.key.as_deref(), index);
-    let has_input = old_slice.iter().any(|old| old.input.is_some());
-    let has_overflow = old_slice.iter().any(Node::has_table_overflow);
+    let has_input = flat.has_input();
     if !same_path && (!allow_rebase || has_input) {
         return None;
     }
-    if has_input && old_slice.iter().any(Node::is_secure) {
+    if has_input && flat.has_secure() {
         return None;
+    }
+    let check_pixel_aspect = flat.has_pixel_aspect();
+    let mut has_overflow = flat.has_overflow();
+    #[cfg(debug_assertions)]
+    let (mut dbg_input, mut dbg_pixel_aspect) = (false, false);
+    for old in old_slice {
+        if old.is_moved_stub() || old.path.is_empty() || !taffy.can_reuse(old.id.0, old.taffy) {
+            return None;
+        }
+        // `sync_focus` (`input/focus/set.rs`) can promote an already-mounted input to secure in
+        // place without updating `FlattenedMemo::flags`; re-check inline whenever the slice holds
+        // any input so dynamically promoted secure inputs never pass reuse.
+        if has_input && old.is_secure() {
+            return None;
+        }
+        // `live_size` or `relayout` can push an inset into table overflow after `commit_flattened`;
+        // checking the inline `u8` indices here keeps `has_overflow` exact without an extra scan.
+        if !has_overflow && old.has_table_overflow() {
+            has_overflow = true;
+        }
+        // A picture that takes a side from its image's ratio keeps its layout only while the image
+        // keeps that ratio: one still loading when it was flattened gets its size later.
+        if check_pixel_aspect
+            && !old
+                .cold
+                .get()
+                .and_then(|c| c.pixel_aspect)
+                .is_none_or(|r| old.vis.pixels.as_ref().is_some_and(|p| super::flatten::pixel_ratio(p) == r))
+        {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        {
+            dbg_input |= old.input.is_some();
+            dbg_pixel_aspect |= old.cold.get().and_then(|c| c.pixel_aspect).is_some();
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        debug_assert_eq!(has_input, dbg_input, "FlattenedMemo::HAS_INPUT out of sync");
+        debug_assert_eq!(check_pixel_aspect, dbg_pixel_aspect, "FlattenedMemo::HAS_PIXEL_ASPECT out of sync");
     }
     let new_start = nodes.len();
     let can_move = same_path && ctx.committing;
@@ -643,14 +449,16 @@ pub(in crate::runtime) fn try_reuse_memo(
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
-) -> Option<SlotId> {
+) -> Option<(SlotId, bool)> {
     let built = el.memo_built()?;
     if !built.reusable || !same_root_el(el, built, false) {
         return None;
     }
-    let flat = ctx.committed.get(&built.id)?;
     let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
-    reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
+    if let Some(flat) = ctx.committed.get(&built.id) {
+        return reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx).map(|slot| (slot, false));
+    }
+    parked::try_splice_parked_memo(built, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx).map(|slot| (slot, true))
 }
 
 #[allow(clippy::too_many_arguments)]

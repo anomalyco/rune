@@ -322,12 +322,37 @@ impl VisualRare {
 
     /// Retained heap bytes owned by this `VisualRare` box (excluding the enclosing `Rc` header).
     pub(crate) fn retained_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let radial_bytes = self.radial.as_ref().map_or(0, |r| {
+            std::mem::size_of::<RadialGradient>()
+                .saturating_add(r.stops.len().saturating_mul(std::mem::size_of::<(f32, Color)>()))
+        });
+        let mask_bytes = self.mask.as_ref().map_or(0, |m| {
+            std::mem::size_of::<LinearMask>()
+                .saturating_add(m.stops.len().saturating_mul(std::mem::size_of::<(f32, f32)>()))
+        });
+        let shape_bytes = self.shape.as_ref().map_or(0, |s| {
+            rc_hdr
+                .saturating_add(std::mem::size_of::<Shape>())
+                .saturating_add(s.retained_bytes())
+        });
+        let builder_bytes = self
+            .shape_builder
+            .as_ref()
+            .map_or(0, |sb| rc_hdr.saturating_add(sb.retained_bytes()));
+        let grid_bytes = self
+            .grid
+            .as_ref()
+            .map_or(0, |g| rc_hdr.saturating_add(g.retained_bytes()));
         std::mem::size_of::<Self>()
             .saturating_add(vec_cap_bytes(&self.shadows))
             .saturating_add(vec_cap_bytes(&self.cutouts))
             .saturating_add(opt_box_bytes(&self.blur_motion))
             .saturating_add(opt_box_bytes(&self.gradient))
-            .saturating_add(opt_box_bytes(&self.radial))
+            .saturating_add(radial_bytes)
+            .saturating_add(shape_bytes)
+            .saturating_add(builder_bytes)
+            .saturating_add(grid_bytes)
             .saturating_add(opt_box_bytes(&self.dot_cycle))
             .saturating_add(opt_box_bytes(&self.offset_motion))
             .saturating_add(opt_box_bytes(&self.scale_motion))
@@ -342,7 +367,7 @@ impl VisualRare {
             .saturating_add(opt_box_bytes(&self.color_matrix))
             .saturating_add(opt_box_bytes(&self.affine))
             .saturating_add(opt_box_bytes(&self.transform_3d))
-            .saturating_add(opt_box_bytes(&self.mask))
+            .saturating_add(mask_bytes)
             .saturating_add(opt_box_bytes(&self.motion_blur))
     }
 }

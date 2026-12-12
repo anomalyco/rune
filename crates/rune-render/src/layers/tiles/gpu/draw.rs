@@ -130,6 +130,26 @@ impl Renderer {
                     break;
                 }
                 let span = batch.start.max(run.start)..batch.end.min(run.end);
+                let bind = match *bind_kind {
+                    BatchBind::Image(page) => {
+                        target.images.get(page).and_then(Option::as_ref).unwrap_or(&target.base)
+                    }
+                    BatchBind::Glyph(page) => {
+                        let Some(b) = crate::draw::runs::resolve_glyph_bind(
+                            target.glyphs.get(page).and_then(Option::as_ref),
+                            &target.base,
+                            crate::draw::runs::span_has_glyph(&self.kinds, span.clone()),
+                            page,
+                        ) else {
+                            if batch.end > run.end {
+                                break;
+                            }
+                            batch_idx += 1;
+                            continue;
+                        };
+                        b
+                    }
+                };
                 let mut draw_vis = |vis: Range<u32>| {
                     // The first draw binds the pipeline, instances, and a bind group together.
                     if bound_group.is_none() {
@@ -137,12 +157,7 @@ impl Renderer {
                         pass.set_vertex_buffer(0, self.instances.slice(..));
                     }
                     if bound_group != Some(*bind_kind) {
-                        let (pages, page) = match *bind_kind {
-                            BatchBind::Image(page) => (&target.images, page),
-                            BatchBind::Glyph(page) => (&target.glyphs, page),
-                        };
-                        let bind = pages.get(page).and_then(Option::as_ref);
-                        pass.set_bind_group(0, bind.unwrap_or(&target.base), &[]);
+                        pass.set_bind_group(0, bind, &[]);
                         bound_group = Some(*bind_kind);
                     }
                     #[cfg(any(test, feature = "test-hooks"))]

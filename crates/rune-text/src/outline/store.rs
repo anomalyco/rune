@@ -182,7 +182,7 @@ impl OutlineStore {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.gauge.set(self.texels.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
+        self.gauge.set(self.cpu_heap_bytes());
     }
 
     fn prune_empty_glyphs(&mut self) {
@@ -198,15 +198,38 @@ impl OutlineStore {
             return g.map_or(Found::Empty, Found::Outline);
         }
         let Some(built) = build() else {
-            if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
-                self.prune_empty_glyphs();
-            }
-            if self.glyphs.len() < MAX_GLYPHS {
-                self.glyphs.insert(key, None);
-                self.empty_glyphs += 1;
-            }
+            self.record_empty_glyph(key);
             return Found::Empty;
         };
+        self.insert_glyph_texels(key, &built.texels, built.bbox, built.upem)
+    }
+
+    /// Like [`Self::glyph`], reusing `scratch` for extracted `[u32; 4]` texels so repeated
+    /// re-extractions avoid temporary `Vec` ownership churn and clones.
+    pub(crate) fn glyph_with(
+        &mut self,
+        key: Key,
+        scratch: &mut Vec<[u32; 4]>,
+        build: impl FnOnce(&mut Vec<[u32; 4]>) -> Option<super::ExtractedMeta>,
+    ) -> Found {
+        if let Some(g) = self.glyphs.get(&key) {
+            return g.map_or(Found::Empty, Found::Outline);
+        }
+        let Some(meta) = build(scratch) else {
+            self.record_empty_glyph(key);
+            return Found::Empty;
+        };
+        self.insert_glyph_texels(key, scratch, meta.bbox, meta.upem)
+    }
+
+    /// Inserts an already-extracted `texels` slice under `key` without copying into a `Built`.
+    pub(crate) fn insert_glyph_texels(
+        &mut self,
+        key: Key,
+        texels: &[[u32; 4]],
+        bbox: [f32; 4],
+        upem: f32,
+    ) -> Found {
         if self.glyphs.len() >= MAX_GLYPHS {
             self.prune_empty_glyphs();
             if self.glyphs.len() >= MAX_GLYPHS {
@@ -214,10 +237,22 @@ impl OutlineStore {
                 return Found::Full;
             }
         }
-        let Some(record) = self.push(&built.texels, true) else { return Found::Full };
-        let g = Glyph { record, bbox: built.bbox, upem: built.upem };
+        let Some(record) = self.push(texels, true) else { return Found::Full };
+        let g = Glyph { record, bbox, upem };
         self.glyphs.insert(key, Some(g));
+        self.sync_gauge();
         Found::Outline(g)
+    }
+
+    fn record_empty_glyph(&mut self, key: Key) {
+        if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
+            self.prune_empty_glyphs();
+        }
+        if self.glyphs.len() < MAX_GLYPHS {
+            self.glyphs.insert(key, None);
+            self.empty_glyphs += 1;
+            self.sync_gauge();
+        }
     }
 
     /// The record of a CoreGraphics hint transform (`HintTransform::values`), or 0 without room.
@@ -237,6 +272,7 @@ impl OutlineStore {
         ];
         let Some(at) = self.push(&texels, false) else { return 0 };
         self.hints.insert(bits, at);
+        self.sync_gauge();
         at
     }
 
@@ -248,7 +284,6 @@ impl OutlineStore {
             &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
-            &mut self.gauge,
             self.max_rows,
             texels,
             relative,
@@ -257,6 +292,7 @@ impl OutlineStore {
         if record.is_none() {
             self.full = true;
         }
+        self.sync_gauge();
         record
     }
 
@@ -380,7 +416,6 @@ impl OutlineStore {
                 &mut self.texel_base,
                 &mut self.used,
                 &mut self.dirty_texels,
-                &mut self.gauge,
                 self.max_rows,
                 texels,
                 true,
@@ -388,6 +423,7 @@ impl OutlineStore {
             ) else {
                 return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
             };
+            self.sync_gauge();
             Some((record, needed, bbox, stats))
         } else {
             None
@@ -427,7 +463,6 @@ impl OutlineStore {
             &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
-            &mut self.gauge,
             self.max_rows,
             &compiled.texels,
             true,
@@ -435,6 +470,7 @@ impl OutlineStore {
         ) else {
             return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
         };
+        self.sync_gauge();
         self.diagram_texels_used = self.diagram_texels_used.saturating_add(needed);
         let (bbox, stats) = (compiled.bbox, compiled.stats);
         self.diagrams.insert_compiled_and_resident(spec.clone(), compiled, generation, record);
@@ -506,6 +542,7 @@ impl OutlineStore {
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
         self.diagrams.clear_residents();
+        self.sync_gauge();
         true
     }
 

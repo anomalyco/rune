@@ -312,12 +312,38 @@ fn find_link_url(links: &[(usize, usize, String)], a: usize, b: usize) -> Option
     links.get(idx).filter(|l| (l.0, l.1) == (a, b)).map(|l| l.2.as_str())
 }
 
+/// Whether any link in sorted, disjoint `links` overlaps byte range `a..b` (`O(log M)`).
+#[inline]
+pub(super) fn links_overlap(links: &[(usize, usize, String)], a: usize, b: usize) -> bool {
+    if links.is_empty() {
+        return false;
+    }
+    let idx = links.partition_point(|l| l.0 < b);
+    idx > 0 && a < links[idx - 1].1
+}
+
+/// Whether link `a..b` is an autolinked URL inside an inline code span (not a
+/// [`Markdown::code_link`] and not an enclosing outer link like `` [`code`](url) ``).
+#[inline]
+pub(super) fn is_inline_code_autolink(
+    code_spans: &link_icon::CodeSpans,
+    a: usize,
+    b: usize,
+    code_ranges: &[(usize, usize)],
+) -> bool {
+    code_spans.contains(a, b) && code_ranges.binary_search(&(a, b)).is_err()
+}
+
 impl Renderer<'_> {
     /// `inl` with [`Markdown::code_link`] destinations added and destinations refused by
-    /// [`Markdown::link_targets`] removed from both `links` and `Style::Link` spans.
-    pub(super) fn resolve_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
+    /// [`Markdown::link_targets`] removed from both `links` and `Style::Link` spans, together
+    /// with the sorted `(start, end)` byte ranges actually added by `code_link`.
+    pub(super) fn resolve_links_with_code<'a>(
+        &self,
+        inl: &'a Inline,
+    ) -> (std::borrow::Cow<'a, Inline>, Vec<(usize, usize)>) {
         if self.code_link.is_none() && self.link_targets.is_none() {
-            return std::borrow::Cow::Borrowed(inl);
+            return (std::borrow::Cow::Borrowed(inl), Vec::new());
         }
         let allow = |url: &str| self.link_targets.as_ref().is_none_or(|f| f(url));
         let found: Vec<(usize, usize, String)> = match &self.code_link {
@@ -326,12 +352,7 @@ impl Renderer<'_> {
                 .iter()
                 .filter(|&&(a, b, st)| {
                     let (a, b) = (a as usize, b as usize);
-                    matches!(st, Style::Code)
-                        && !inl
-                            .links
-                            .partition_point(|l| l.0 <= a)
-                            .checked_sub(1)
-                            .is_some_and(|i| b <= inl.links[i].1)
+                    matches!(st, Style::Code) && !links_overlap(&inl.links, a, b)
                 })
                 .filter_map(|&(a, b, _)| {
                     let (a, b) = (a as usize, b as usize);
@@ -345,7 +366,7 @@ impl Renderer<'_> {
         });
         let dropped_any = keep.as_ref().is_some_and(|k| k.iter().any(|&ok| !ok));
         if found.is_empty() && !dropped_any {
-            return std::borrow::Cow::Borrowed(inl);
+            return (std::borrow::Cow::Borrowed(inl), Vec::new());
         }
         let mut out = inl.clone();
         if let Some(keep) = keep
@@ -359,12 +380,15 @@ impl Renderer<'_> {
             });
             out.spans.retain(|sp| !matches!(sp.2, Style::Link) || find_link_url(&out.links, sp.0 as usize, sp.1 as usize).is_some());
         }
+        let mut code_ranges = Vec::with_capacity(found.len());
         if !found.is_empty() {
             for (a, b, url) in found {
                 if push_span(&mut out.spans, a, b, Style::Link) {
                     out.links.push((a, b, url));
+                    code_ranges.push((a, b));
                 }
             }
+            code_ranges.sort_unstable();
             out.links.sort_unstable_by_key(|l| (l.0, l.1));
             let mut k = 0;
             for sp in &mut out.spans {
@@ -376,22 +400,14 @@ impl Renderer<'_> {
                 }
             }
         }
-        std::borrow::Cow::Owned(out)
+        (std::borrow::Cow::Owned(out), code_ranges)
     }
 
-    /// Sorted `Style::Code` byte ranges of `inl` when `Markdown::code_link` is set (empty otherwise).
-    pub(super) fn code_link_ranges(&self, inl: &Inline) -> Vec<(usize, usize)> {
-        if self.code_link.is_none() {
-            return Vec::new();
-        }
-        let mut ranges: Vec<(usize, usize)> = inl
-            .spans
-            .iter()
-            .filter(|s| matches!(s.2, Style::Code))
-            .map(|&(a, b, _)| (a as usize, b as usize))
-            .collect();
-        ranges.sort_unstable();
-        ranges
+    /// `inl` with [`Markdown::code_link`] destinations added and destinations refused by
+    /// [`Markdown::link_targets`] removed from both `links` and `Style::Link` spans.
+    #[cfg(test)]
+    pub(super) fn resolve_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
+        self.resolve_links_with_code(inl).0
     }
 
     /// The colour of the code link over `a..b`, when that range is one.
@@ -412,6 +428,7 @@ impl Renderer<'_> {
         b: usize,
         inl: &Inline,
         code_ranges: &[(usize, usize)],
+        code_spans: &link_icon::CodeSpans,
     ) -> Span {
         if let Some(color) = self.code_link_color_in(a, b, code_ranges, &inl.links) {
             return Span { color: Some(color), ..Span::new(a, b) };
@@ -420,6 +437,8 @@ impl Renderer<'_> {
         let url = find_link_url(&inl.links, a, b);
         if let Some((own, _)) = self.link_look.as_ref().and_then(|look| url.and_then(|u| look(u))) {
             Span { start: a as u32, end: b as u32, ..own }
+        } else if is_inline_code_autolink(code_spans, a, b, code_ranges) {
+            Span::new(a, b)
         } else {
             Span { color: Some(s.accent), underline: Some(s.link_underline), ..Span::new(a, b) }
         }
@@ -488,12 +507,13 @@ impl Renderer<'_> {
     }
 
     /// The single place a link press is connected: each of `inl.links` (already resolved via
-    /// [`Self::resolve_links`]) becomes a pressable span of `e` (the text element holding it)
-    /// reporting its destination.
+    /// [`Self::resolve_links_with_code`]) becomes a pressable span of `e` (the text element
+    /// holding it) reporting its destination.
     pub(super) fn wire_link_resolved(
         &self,
         mut e: El,
         inl: &Inline,
+        code_ranges: &[(usize, usize)],
         link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
     ) -> El {
         if let Some(ring) = self.link_ring.as_ref().filter(|_| !inl.links.is_empty()) {
@@ -515,17 +535,23 @@ impl Renderer<'_> {
             Some(c) => LinkPaint::new().color(c).underline(c),
             None => LinkPaint::new().underline(self.s.accent),
         };
-        let hover = |url: &str| self.link_look.as_ref().and_then(|f| f(url)).map_or(default, |l| l.1);
         let help = |url: &str| self.link_help.as_ref().and_then(|(f, _)| f(url)).unwrap_or_default();
-        let code_ranges = self.code_link_ranges(inl);
+        let code_spans = link_icon::CodeSpans::from_inline(inl);
         let hover_at = |a: usize, b: usize, url: &str| {
             if is_link_pill(link_pills, a, b) {
                 return LinkPaint::new();
             }
-            match self.code_link_color_in(a, b, &code_ranges, &inl.links) {
-                Some(c) => LinkPaint::new().underline(c.alpha(0.4)),
-                None => hover(url),
+            if let Some(c) = self.code_link_color_in(a, b, code_ranges, &inl.links) {
+                return LinkPaint::new().underline(c.alpha(0.4));
             }
+            if let Some((_, paint)) = self.link_look.as_ref().and_then(|f| f(url)) {
+                return paint;
+            }
+            if is_inline_code_autolink(&code_spans, a, b, code_ranges) {
+                let c = self.s.link_hover.unwrap_or(self.s.accent);
+                return LinkPaint::new().color(c).underline(c);
+            }
+            default
         };
         let e = inl.links.iter().fold(e, |e, (a, b, url)| e.link(Link::new(*a..*b, url.clone()).hover(hover_at(*a, *b, url)).help(help(url))));
         let e = if self.link_menu { e } else { e.link_menu(false) };

@@ -2,6 +2,135 @@
 
 use super::{Line, push_span_chunks};
 
+/// Maximum characters per `Role::TextRun`: `accesskit_consumer` truncates `character_index` to
+/// `u8` before binary-searching `Node::word_starts(&[u8])`.
+const A11Y_MAX_CHARS: usize = 255;
+
+pub(in crate::a11y::text) fn strip_trailing_break<'a>(text: &'a str, lengths: &'a [u8]) -> (&'a str, &'a [u8]) {
+    if let Some(p) = text.strip_suffix("\r\n") && lengths.last() == Some(&2) {
+        return (p, &lengths[..lengths.len() - 1]);
+    }
+    if let Some(p) = text.strip_suffix('\n') && lengths.last() == Some(&1) {
+        return (p, &lengths[..lengths.len() - 1]);
+    }
+    (text, lengths)
+}
+
+/// Full-run Unicode (UAX #29) word-start character indices (`1..lengths.len()`) computed once
+/// over the complete logical run so `> 255`-char chunk splits never sever contractions or words.
+fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut out = Vec::new();
+    let mut byte_pos = 0usize;
+    let mut char_idx = 0usize;
+    for (w, _) in text.split_word_bound_indices() {
+        if w == 0 || w >= text.len() {
+            continue;
+        }
+        while char_idx < lengths.len() && byte_pos < w {
+            byte_pos += usize::from(lengths[char_idx]);
+            char_idx += 1;
+        }
+        if byte_pos == w && char_idx < lengths.len() {
+            out.push(char_idx);
+        }
+    }
+    out
+}
+
+/// Splits any `Line` in `lines` exceeding [`A11Y_MAX_CHARS`] characters into linked chunks.
+pub(in crate::a11y::text) fn chunk_lines(content: &str, lines: Vec<Line>) -> Vec<Line> {
+    if lines.iter().all(|l| l.lengths.len() <= A11Y_MAX_CHARS) {
+        return lines;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        push_chunked_line(line, content, &mut out);
+    }
+    out
+}
+
+/// Pushes `line` into `out`, splitting runs exceeding [`A11Y_MAX_CHARS`] into linked chunks after
+/// computing full-run Unicode word starts once and rebasing them into each chunk.
+pub(in crate::a11y::text) fn push_chunked_line(line: Line, content: &str, out: &mut Vec<Line>) {
+    if line.lengths.len() <= A11Y_MAX_CHARS {
+        out.push(line);
+        return;
+    }
+    let full = line
+        .text
+        .as_deref()
+        .unwrap_or_else(|| content.get(line.range.clone()).unwrap_or_default());
+    let (vis_full, vis_lens) = strip_trailing_break(full, &line.lengths);
+    let mut all_ws = full_word_starts(vis_full, vis_lens);
+    if line.word_starts.first() == Some(&0) && !vis_lens.is_empty() {
+        all_ws.insert(0, 0);
+    }
+    let (mut c_start, mut t_start, mut ws_idx) = (0usize, 0usize, 0usize);
+    while c_start < line.lengths.len() {
+        let mut c_end = (c_start + A11Y_MAX_CHARS).min(line.lengths.len());
+        if c_end < line.lengths.len() && let Some(raw) = &line.raw_offsets {
+            let mut b = c_end;
+            while b > c_start && raw[b] == raw[b - 1] {
+                b -= 1;
+            }
+            if b > c_start {
+                c_end = b;
+            }
+        }
+        let chunk_lengths = line.lengths[c_start..c_end].to_vec();
+        let chunk_bytes: usize = chunk_lengths.iter().map(|&n| usize::from(n)).sum();
+        let t_end = (t_start + chunk_bytes).min(full.len());
+        let (min_p, max_p) = line.positions[c_start..c_end]
+            .iter()
+            .zip(&line.widths[c_start..c_end])
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (&p, &w)| {
+                (lo.min(p), hi.max(p + w.max(0.0)))
+            });
+        let (min_p, max_p) = if min_p.is_finite() { (min_p, max_p) } else { (0.0, 0.0) };
+        let chunk_x0 = if line.rtl {
+            line.rect[0] + line.rect[2] - max_p
+        } else {
+            line.rect[0] + min_p
+        };
+        let (range, text, raw_offsets) = match (&line.text, &line.raw_offsets) {
+            (Some(s), Some(raw)) => (
+                raw[c_start]..raw[c_end],
+                Some(s.get(t_start..t_end).unwrap_or_default().to_owned()),
+                Some(raw[c_start..=c_end].to_vec()),
+            ),
+            (Some(s), None) => (
+                t_start..t_end,
+                Some(s.get(t_start..t_end).unwrap_or_default().to_owned()),
+                None,
+            ),
+            (None, _) => ((line.range.start + t_start)..(line.range.start + t_end), None, None),
+        };
+        let mut word_starts = Vec::new();
+        while ws_idx < all_ws.len() && all_ws[ws_idx] < c_end {
+            word_starts.push((all_ws[ws_idx] - c_start) as u8);
+            ws_idx += 1;
+        }
+        out.push(Line {
+            range,
+            text,
+            raw_offsets,
+            rect: [chunk_x0, line.rect[1], (max_p - min_p).max(0.0), line.rect[3]],
+            lengths: chunk_lengths,
+            positions: line.positions[c_start..c_end]
+                .iter()
+                .map(|&p| (p - min_p).max(0.0))
+                .collect(),
+            widths: line.widths[c_start..c_end].to_vec(),
+            word_starts,
+            rtl: line.rtl,
+            continues_line: c_start > 0 || line.continues_line,
+            spelling_error: line.spelling_error,
+        });
+        (c_start, t_start) = (c_end, t_end);
+    }
+}
+
 pub(super) fn push_piece_runs(
     p: crate::text::Piece<'_>,
     content: &str,

@@ -18,6 +18,7 @@ fn has(effects: &[Effect], target: Effect) -> bool {
 
 fn frame_done(animating: bool, wake_after_secs: Option<f64>) -> Event {
     Event::FrameDone {
+        drew: true,
         animating,
         wake_after_secs,
         editor: None,
@@ -535,6 +536,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Focusing an editable field enables the InputConnection and shows the keyboard.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -546,6 +548,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Steady frame while focused emits no duplicate IME calls.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -557,6 +560,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Resetting mid-composition (e.g. caret jump) restarts input while keeping keyboard open.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -582,6 +586,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
     assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
     assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),
@@ -593,6 +598,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Blurring hides the keyboard.
     let e = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: None,
@@ -604,6 +610,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
 
     // Destroying while enabled hides the keyboard without restarting input.
     let _ = run(&mut s, Event::FrameDone {
+        drew: true,
         animating: false,
         wake_after_secs: None,
         editor: Some(text),

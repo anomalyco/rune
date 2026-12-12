@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
@@ -24,6 +24,7 @@ use wgpu::custom::*;
 use crate::lazy_init::{LazyInit, SubresourceRange};
 use super::format::{compact_pixel_format, try_pixel_format, try_view_pixel_format};
 use super::store::Store;
+use super::submit::TextureUses;
 use super::{Obj, Owner, Shared, send_sync};
 
 /// A buffer's storage, which its CPU pointer stays valid with.
@@ -77,7 +78,7 @@ pub(crate) struct TextureRaw {
     shared_storage: bool,
     /// Active encoders and in-flight command buffers referencing this texture; `Some` iff
     /// allocated as `MTLStorageMode::Shared` with `COPY_DST` for CPU `replaceRegion` uploads.
-    pub(super) uses: Option<Arc<AtomicUsize>>,
+    pub(super) uses: Option<Arc<TextureUses>>,
     /// Per-(mip, layer) lazy zero-init state for Private `RENDER_ATTACHMENT` and `Shared` textures.
     pub(super) lazy_init: Option<LazyInit>,
     /// Per-subresource CPU zeroing invocations on this texture (test hook).
@@ -109,7 +110,7 @@ pub(crate) struct ViewRaw {
     pub(super) device_id: Option<usize>,
     pub(super) drawable: bool,
     /// Its texture's in-flight usage counter, when the texture uses `MTLStorageMode::Shared`.
-    pub(super) uses: Option<Arc<AtomicUsize>>,
+    pub(super) uses: Option<Arc<TextureUses>>,
     /// Parent texture when it uses lazy render-pass zeroing; `None` for Shared/eager textures.
     pub(super) texture: Option<Arc<TextureRaw>>,
     /// Mip and array-layer subresources exposed by this view.
@@ -440,7 +441,7 @@ impl MetalTexture {
             return Self::invalid(shared, desc);
         };
         let size = texture_extent(&mtl, desc.dimension, layers);
-        let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(AtomicUsize::new(0)));
+        let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(TextureUses::new()));
         let lazy_init = if is_shared || lazy_clear_texture(desc, is_shared) {
             Some(LazyInit::new(desc.mip_level_count, layers))
         } else {
@@ -473,7 +474,7 @@ impl MetalTexture {
         let raw_type = descriptor_texture_type(desc.dimension, layers, 1);
         let (mtl, is_shared) = device_texture(shared, desc, mtl_format, layers, raw_type, 1)?;
         let size = texture_extent(&mtl, desc.dimension, layers);
-        let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(AtomicUsize::new(0)));
+        let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(TextureUses::new()));
         let lazy_init = if is_shared || lazy_clear_texture(desc, is_shared) {
             Some(LazyInit::new(desc.mip_level_count, layers))
         } else {
@@ -546,7 +547,7 @@ impl MetalTexture {
         d.setStorageMode(MTLStorageMode::Shared);
         let mtl = shared.device.newTextureWithDescriptor(&d).expect("shared test texture");
         let size = texture_extent(&mtl, desc.dimension, layers);
-        let uses = desc.usage.contains(wgpu::TextureUsages::COPY_DST).then(|| Arc::new(AtomicUsize::new(0)));
+        let uses = desc.usage.contains(wgpu::TextureUsages::COPY_DST).then(|| Arc::new(TextureUses::new()));
         let raw = TextureRaw {
             raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count: 1, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: true, uses,

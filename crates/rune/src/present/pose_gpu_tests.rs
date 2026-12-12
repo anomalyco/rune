@@ -166,7 +166,8 @@ fn arm_gpu_on_commit(
             .expect("single direct retained layer must be armable");
         let z = bridge.contents[0].z_slot.min(bridge.base_instances.len());
         renderer.set_element_shaders(paint.element_shaders());
-        renderer.set_layer_masks(paint.layer_masks()); renderer.set_layer_motion_blurs(paint.layer_motion_blurs());
+        renderer.set_layer_masks(paint.layer_masks());
+        renderer.set_layer_motion_blurs(paint.layer_motion_blurs());
         renderer.set_layer_drop_shadows(paint.layer_drop_shadows());
         assert!(renderer.arm_pose_ui(
             &gpu.device,
@@ -713,7 +714,7 @@ fn scroll_chain_handoff_and_scroll_observer_callback_reject_with_exact_reasons()
         1
     );
 
-    // Viewport with `on_scroll_offset` observer MUST reject with `UnsupportedSubtree`!
+    // Viewport with `on_scroll_offset` observer MUST block pose-only arming with `UnsupportedSubtree`!
     fn view_with_observer(_: &TwoScrollers, _: &mut Cx<TwoScrollers>) -> El {
         let rows = (0..12).map(|i| el().key(format!("o{i}")).size(120.0, 30.0).fill(ROW_A));
         let spec = RetainedLayerSpec::new(RetainedLayerId(6)).with_scroll(ScrollConfig::vertical(
@@ -726,9 +727,7 @@ fn scroll_chain_handoff_and_scroll_observer_callback_reject_with_exact_reasons()
                 .absolute(0.0, 0.0)
                 .size(120.0, 120.0)
                 .scroll(ScrollSpec::default())
-                .on_at_bottom(|s: &mut TwoScrollers, at| {
-                    s.observed.push(if at { 1.0 } else { 0.0 })
-                })
+                .on_scroll_offset(|_| {})
                 .children(rows)
                 .retained_layer(spec),
         )
@@ -743,20 +742,13 @@ fn scroll_chain_handoff_and_scroll_observer_callback_reject_with_exact_reasons()
     );
     let _ = rt_obs.frame(0.0);
     {
-        let bridge = rt_obs.core_mut().paint.present.as_deref_mut().unwrap();
+        let bridge = rt_obs.core().paint.present.as_deref().unwrap();
         let frame = bridge.latest_frame().unwrap();
-        let (armed, _) = bridge
-            .plan_arm_single_layer(&frame, [300, 200], 1, 1)
-            .unwrap();
-        let _ = bridge.commit_armed_pose(armed);
+        assert_eq!(
+            bridge.plan_arm_single_layer(&frame, [300, 200], 1, 1),
+            Err(PoseRejectReason::UnsupportedSubtree)
+        );
     }
-    rt_obs.wheel_event(WheelEvent::new(0.0, -24.0).at(60.0, 60.0).precise(true));
-    assert_eq!(
-        rt_obs
-            .present_pose_telemetry()
-            .rejection_count(PoseRejectReason::UnsupportedSubtree),
-        1
-    );
 
     // Descendant observer (`on_visible`) inside scrolled subtree MUST block arming with UnsupportedSubtree!
     fn view_descendant_observer(_: &TwoScrollers, _: &mut Cx<TwoScrollers>) -> El {

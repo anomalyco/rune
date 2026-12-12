@@ -1,6 +1,6 @@
 use crate::edit::{Ime, TextEdit};
 use crate::el::{El, LineFill, el, text_input};
-use crate::text::TextDecoration;
+use crate::text::{LineHeightMode, SpanFamily, SpanStyle, TextDecoration};
 use crate::{Color, Span, TextStyle, Tx};
 
 const RED: Color = Color { r: 1.0, g: 0.2, b: 0.2, a: 1.0 };
@@ -72,6 +72,12 @@ fn sync_input_rich_matches_per_span_mapping_for_512_concealed_ranges_and_styled_
         .take(16)
         .cloned()
         .collect();
+    let span_styles: Vec<SpanStyle> = span_ranges
+        .iter()
+        .skip(250)
+        .take(16)
+        .map(|r| SpanStyle::new(r.start, r.end).family(SpanFamily::named("IBM Plex Mono")).feature(*b"zero", 1))
+        .collect();
     let widget_before = span_ranges[10].start;
     let widget_after = span_ranges[400].start;
 
@@ -85,6 +91,7 @@ fn sync_input_rich_matches_per_span_mapping_for_512_concealed_ranges_and_styled_
         .text_decorations(text_decos.clone())
         .line_fills(fills.clone())
         .no_wrap_ranges(no_wraps.clone())
+        .span_styles(span_styles.clone())
         .line_widget(widget_before, 20.0, el())
         .line_widget(widget_after, 20.0, el());
 
@@ -157,6 +164,21 @@ fn sync_input_rich_matches_per_span_mapping_for_512_concealed_ranges_and_styled_
     super::wrap::merge_no_wrap_ranges(&mut expected_no_wraps);
     assert_eq!(ts.cold.no_wrap_ranges, expected_no_wraps);
 
+    let expected_span_styles: Vec<SpanStyle> = span_styles
+        .iter()
+        .flat_map(|s| {
+            edit.map_range_to_display(s.start() as usize, s.end() as usize)
+                .into_iter()
+                .map(move |(ds, de)| s.with_range(ds, de))
+        })
+        .collect();
+    assert_eq!(ts.cold.span_styles, expected_span_styles);
+    assert_eq!(
+        ts.cold.span_styles.len(),
+        span_styles.len() + 1,
+        "middle span_style must split around active IME preedit",
+    );
+
     let dmap = edit.display_map();
     assert_eq!(ts.cold.line_widgets.len(), 2);
     assert_eq!(ts.cold.line_widgets[0].at, dmap.model_to_display(widget_before) as u32);
@@ -179,7 +201,8 @@ fn sync_input_rich_drops_mapped_decorations_when_masked_and_keeps_them_when_reve
         .overlines([(0, 6, Some(BLUE))])
         .text_decorations([TextDecoration::underline(0..6).color(RED)])
         .line_fill(LineFill::new(0, 6).bg(BLUE))
-        .no_wrap_range(0..6);
+        .no_wrap_range(0..6)
+        .span_family(0..6, "IBM Plex Mono");
     let hts = hidden.text.as_ref().expect("hidden text_input carries TextSpec");
     assert!(hts.spans.is_empty());
     assert!(hts.cold.strikes.is_empty());
@@ -189,13 +212,30 @@ fn sync_input_rich_drops_mapped_decorations_when_masked_and_keeps_them_when_reve
     assert!(hts.cold.text_decorations.is_empty());
     assert!(hts.cold.line_fills.is_empty());
     assert!(hts.cold.no_wrap_ranges.is_empty());
+    assert!(hts.cold.span_styles.is_empty());
+
+    let plain_edit = TextEdit::new("secret token");
+    let masked_after = text_input(&plain_edit, style)
+        .span_family(0..6, "IBM Plex Mono")
+        .secure();
+    assert!(masked_after.text.as_ref().unwrap().cold.span_styles.is_empty());
 
     let revealed_edit = TextEdit::new("secret token").secure().revealed(true);
     let revealed = text_input(&revealed_edit, style)
         .spans([Span::new(0, 6).color(RED)])
-        .no_wrap_range(0..6);
+        .no_wrap_range(0..6)
+        .span_style(
+            SpanStyle::new(0, 6)
+                .family("IBM Plex Mono")
+                .baseline_offset(4.0)
+                .line_height_mode(LineHeightMode::Absolute),
+        );
     let rts = revealed.text.as_ref().expect("revealed text_input carries TextSpec");
     assert_eq!(rts.spans.len(), 1);
     assert_eq!((rts.spans[0].start, rts.spans[0].end), (0, 6));
     assert_eq!(rts.cold.no_wrap_ranges, vec![(0, 6)]);
+    assert_eq!(
+        rts.cold.span_styles,
+        vec![SpanStyle::new(0, 6).family("IBM Plex Mono")],
+    );
 }

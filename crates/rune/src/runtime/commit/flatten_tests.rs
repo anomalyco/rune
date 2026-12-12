@@ -60,6 +60,7 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, ty
         committed: &committed,
         committed_lists: &committed,
         committed_siblings: None,
+        parked: None,
         retained: None,
         pending: Vec::new(),
         reused: Vec::new(),

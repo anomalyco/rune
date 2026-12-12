@@ -9,118 +9,20 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
-
 use super::*;
 
 #[path = "upload_prefix/certify.rs"]
 mod certify;
+#[path = "upload_prefix/retained.rs"]
+mod retained;
+#[path = "upload_prefix/spans.rs"]
+mod spans;
+#[path = "upload_prefix/tracker.rs"]
+mod tracker;
 
-/// Minimum instance count (and minimum combined skipped prefix + suffix) required to engage
-/// `PaintKeep` upload-prefix certification (`1` upload diff block = `64` instances).
-///
-/// Below one block, `diff_with_shadow` compares the entire frame in a single vectorized sub-block
-/// pass, which is cheaper than tree certification plus renderer-side proof and sentinel guards.
-pub(in crate::runtime) const MIN_UPLOAD_PREFIX_INSTANCES: usize = 64;
-
-static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
-
-/// Lightweight `O(1)` snapshot captured at the end of [`RuntimeCore::build`] so prefix/suffix
-/// certification can run lazily on the first [`RuntimeCore::upload_prefix_proof`] query.
-#[derive(Clone, Copy)]
-pub(in crate::runtime) struct PendingBuildProof {
-    pub(in crate::runtime) paint_count: u64,
-    pub(in crate::runtime) keep_frame: u64,
-    pub(in crate::runtime) nodes_gen: u64,
-    pub(in crate::runtime) scale_bits: u32,
-    pub(in crate::runtime) paint_vp_bits: [u32; 2],
-    pub(in crate::runtime) text_emit_key: u64,
-    pub(in crate::runtime) eligible: bool,
-}
-
-/// Per-runtime stream generation and lazily materialized certified same-offset prefix/suffix proof
-/// emitted by `build()` or synchronized across in-place `loop_step` and shape-splice mutations.
-pub(in crate::runtime) struct UploadPrefixTracker {
-    pub(in crate::runtime) active_stream_gen: u64,
-    pub(in crate::runtime) active_len: usize,
-    pub(in crate::runtime) prev_paint: u64,
-    pub(in crate::runtime) prev_stream_gen: u64,
-    pub(in crate::runtime) prev_len: usize,
-    pub(in crate::runtime) loop_dirty_min_inst: usize,
-    pub(in crate::runtime) loop_dirty_max_end: usize,
-    pub(in crate::runtime) prev_loop_dirty_min: usize,
-    pub(in crate::runtime) prev_loop_dirty_max_end: usize,
-    pub(in crate::runtime) hold_build_frame: Option<u64>,
-    #[cfg(debug_assertions)]
-    pub(in crate::runtime) check_mismatches_before: usize,
-    #[cfg(debug_assertions)]
-    pub(in crate::runtime) verify_mismatches_before: usize,
-    pub(in crate::runtime) pending_build: Option<PendingBuildProof>,
-    pub(in crate::runtime) last_proof: Cell<Option<crate::render::UploadPrefixProof>>,
-    #[cfg(test)]
-    pub(in crate::runtime) cert_scans: Cell<u64>,
-    #[cfg(test)]
-    pub(in crate::runtime) inh_eq_calls: Cell<u64>,
-}
-
-impl Default for UploadPrefixTracker {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            active_stream_gen: 0,
-            active_len: 0,
-            prev_paint: 0,
-            prev_stream_gen: 0,
-            prev_len: 0,
-            loop_dirty_min_inst: usize::MAX,
-            loop_dirty_max_end: 0,
-            prev_loop_dirty_min: usize::MAX,
-            prev_loop_dirty_max_end: 0,
-            hold_build_frame: None,
-            #[cfg(debug_assertions)]
-            check_mismatches_before: 0,
-            #[cfg(debug_assertions)]
-            verify_mismatches_before: 0,
-            pending_build: None,
-            last_proof: Cell::new(None),
-            #[cfg(test)]
-            cert_scans: Cell::new(0),
-            #[cfg(test)]
-            inh_eq_calls: Cell::new(0),
-        }
-    }
-}
-
-impl UploadPrefixTracker {
-    #[inline]
-    pub(in crate::runtime) fn alloc_stream_gen(&self) -> u64 {
-        NEXT_UPLOAD_STREAM_GEN
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .max(1)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn invalidate(&mut self) {
-        self.active_stream_gen = 0;
-        self.active_len = 0;
-        self.prev_paint = 0;
-        self.prev_stream_gen = 0;
-        self.prev_len = 0;
-        self.loop_dirty_min_inst = usize::MAX;
-        self.loop_dirty_max_end = 0;
-        self.prev_loop_dirty_min = usize::MAX;
-        self.prev_loop_dirty_max_end = 0;
-        self.hold_build_frame = None;
-        #[cfg(debug_assertions)]
-        {
-            self.check_mismatches_before = 0;
-            self.verify_mismatches_before = 0;
-        }
-        self.pending_build = None;
-        self.last_proof.set(None);
-    }
-}
+pub(in crate::runtime) use tracker::{
+    MIN_UPLOAD_PREFIX_INSTANCES, PendingBuildProof, UploadPrefixTracker,
+};
 
 impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
@@ -129,9 +31,7 @@ impl RuntimeCore {
         &self,
         base: (u64, u64, usize),
         next_stream_gen: u64,
-        edges: (usize, usize),
-        prefix_has_layers: bool,
-        proof_compared_instances: u64,
+        ranges: spans::CertifiedUploadRanges,
         scale_bits: u32,
         paint_vp_bits: [u32; 2],
         text_emit_key: u64,
@@ -145,13 +45,15 @@ impl RuntimeCore {
             base_stream_gen: base.1,
             base_len: base.2,
             next_stream_gen,
-            prefix_len: edges.0,
-            suffix_len: edges.1,
-            prefix_has_layers,
+            prefix_len: ranges.prefix_len,
+            suffix_len: ranges.suffix_len,
+            clean_spans: ranges.clean_spans,
+            span_count: ranges.span_count,
+            prefix_has_layers: ranges.prefix_has_layers,
             scale_bits,
             paint_vp_bits,
             text_emit_key,
-            proof_compared_instances,
+            proof_compared_instances: ranges.proof_compared,
             strict_verify,
         }
     }
@@ -166,12 +68,17 @@ impl RuntimeCore {
         proof_compared_instances: u64,
     ) -> crate::render::UploadPrefixProof {
         let s = self.env.scale;
+        let ranges = spans::CertifiedUploadRanges {
+            prefix_len: edges.0,
+            suffix_len: edges.1,
+            prefix_has_layers,
+            proof_compared: proof_compared_instances,
+            ..spans::CertifiedUploadRanges::EMPTY
+        };
         self.make_upload_prefix_proof_with_meta(
             base,
             next_stream_gen,
-            edges,
-            prefix_has_layers,
-            proof_compared_instances,
+            ranges,
             s.to_bits(),
             [(self.viewport.0 * s).to_bits(), (self.viewport.1 * s).to_bits()],
             self.text.emit_key(),
@@ -184,11 +91,8 @@ impl RuntimeCore {
             && self.motion.flying.is_empty()
             && self.motion.flights().is_empty()
             && self.paint.paint_rank.is_none()
-            && !self.paint.has_active_retained_layers()
             && !self.paint.has_busy_retained_layers()
-            && self.paint.eligible_retained_capture_count() == 0
-            && self.surfaces.is_empty()
-            && !self.paint.fast.had_any_surface
+            && !self.paint.has_manual_retained_layers()
             && !self.paint.has_compositor_markers
             && !self.paint.keep.has_marks
             && crate::app_drag::peek_global().is_none()
@@ -203,14 +107,16 @@ impl RuntimeCore {
             && k.verify_mismatches == t.verify_mismatches_before;
         #[cfg(not(debug_assertions))]
         let debug_clean = true;
+        let retained_mode = self.paint.has_active_retained_layers() || t.retained_prev.is_some();
         t.prev_stream_gen != 0
-            && k.unshifted_kept > 0
+            && (retained_mode || k.unshifted_kept > 0)
             && self.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES
-            && k.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES
+            && t.prev_len >= MIN_UPLOAD_PREFIX_INSTANCES
+            && (retained_mode || k.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES)
             && k.on
             && k.recording
             && !k.off_once
-            && k.instances.len() == t.prev_len
+            && k.instances.len() == t.prev_keep_len
             && debug_clean
             && self.cert_frame_preconditions()
     }
@@ -256,19 +162,28 @@ impl RuntimeCore {
     /// `self.instances` into `PaintKeep::instances` and advances `cycles.paint`.
     #[inline]
     pub(in crate::runtime) fn begin_upload_prefix_frame(&mut self) {
-        let (prev_paint, cur_len) = (self.paint_count(), self.instances.len());
+        let (fallback_paint, keep_len) = (self.paint_count(), self.instances.len());
         let t = &mut self.paint.fast.upload_prefix;
-        t.prev_paint = prev_paint;
-        t.prev_stream_gen = if t.active_stream_gen != 0 && t.active_len == cur_len {
+        let gpu_len = t.retained_prev.map_or(keep_len, |r| r.comp_len);
+        let active_valid = t.active_stream_gen != 0 && t.active_len == gpu_len;
+        t.prev_paint = if active_valid && t.active_paint != 0 {
+            t.active_paint
+        } else {
+            fallback_paint
+        };
+        t.prev_stream_gen = if active_valid {
             t.active_stream_gen
         } else {
             0
         };
-        t.prev_len = cur_len;
+        t.prev_len = gpu_len;
+        t.prev_keep_len = keep_len;
+        t.active_retained_single = None;
         t.prev_loop_dirty_min = t.loop_dirty_min_inst;
         t.prev_loop_dirty_max_end = t.loop_dirty_max_end;
         t.loop_dirty_min_inst = usize::MAX;
         t.loop_dirty_max_end = 0;
+        t.active_paint = 0;
         t.active_stream_gen = 0;
         t.active_len = 0;
         t.hold_build_frame = None;
@@ -303,7 +218,9 @@ impl RuntimeCore {
             text_emit_key: self.text.emit_key(),
             eligible: self.upload_prefix_build_eligible(),
         };
+        let paint_count = pending.paint_count;
         let t = &mut self.paint.fast.upload_prefix;
+        t.active_paint = paint_count;
         t.active_stream_gen = next_gen;
         t.active_len = self.instances.len();
         t.hold_build_frame = hold_frame;
@@ -328,17 +245,23 @@ impl RuntimeCore {
         let Some(pending) = t.pending_build else {
             return;
         };
-        let (prefix_len, suffix_len, compared, prefix_has_layers) = if pending.eligible
+        let ranges = if pending.eligible
             && pending.paint_count == self.paint_count()
             && pending.keep_frame == self.paint.keep.frame
             && pending.nodes_gen == self.tree.nodes_gen()
             && self.cert_frame_preconditions()
         {
-            self.compute_certified_upload_prefix()
+            if self.paint.has_active_retained_layers() {
+                self.compute_retained_certified_upload_prefix()
+            } else if t.retained_prev.is_none() {
+                self.compute_certified_upload_prefix()
+            } else {
+                spans::CertifiedUploadRanges::EMPTY
+            }
         } else {
-            (0, 0, 0, false)
+            spans::CertifiedUploadRanges::EMPTY
         };
-        let base = if prefix_len > 0 || suffix_len > 0 {
+        let base = if ranges.has_clean_ranges() {
             (t.prev_paint, t.prev_stream_gen, t.prev_len)
         } else {
             (0, 0, 0)
@@ -346,9 +269,7 @@ impl RuntimeCore {
         let proof = self.make_upload_prefix_proof_with_meta(
             base,
             t.active_stream_gen,
-            (prefix_len, suffix_len),
-            prefix_has_layers,
-            compared,
+            ranges,
             pending.scale_bits,
             pending.paint_vp_bits,
             pending.text_emit_key,
@@ -366,7 +287,7 @@ impl RuntimeCore {
         let mut sync_failed = false;
         if let Some(bridge) = self.paint.present.as_deref_mut()
             && bridge.has_active_layers()
-            && !bridge.sync_base_instances_from_composited(&self.instances, patched)
+            && !Self::sync_retained_loop_patches(bridge, &self.instances, patched)
         {
             self.paint.keep.off_once = true;
             sync_failed = true;
@@ -394,7 +315,11 @@ impl RuntimeCore {
             let t = &self.paint.fast.upload_prefix;
             if !self.paint.is_snapshot() && t.active_stream_gen != 0 && t.active_len == cur_len {
                 let active_gen = t.active_stream_gen;
-                let paint = self.paint_count();
+                let paint = if t.active_paint != 0 {
+                    t.active_paint
+                } else {
+                    self.paint_count()
+                };
                 let proof = self.make_upload_prefix_proof(
                     (paint, active_gen, cur_len),
                     active_gen,
@@ -421,7 +346,13 @@ impl RuntimeCore {
             .fold((usize::MAX, 0usize), |(lo, hi), &slot| {
                 (lo.min(slot as usize), hi.max(slot as usize + 1))
             });
-        let (base_paint, base_gen) = (self.paint_count(), t.active_stream_gen);
+        let cur_paint = self.paint_count();
+        let base_paint = if t.active_paint != 0 {
+            t.active_paint
+        } else {
+            cur_paint
+        };
+        let base_gen = t.active_stream_gen;
         let next_gen = crate::render::upload::prefix::next_patched_stream_gen();
         let proof = self.make_upload_prefix_proof(
             (base_paint, base_gen, cur_len),
@@ -432,6 +363,7 @@ impl RuntimeCore {
         );
         let t = &mut self.paint.fast.upload_prefix;
         (t.prev_paint, t.prev_stream_gen, t.prev_len) = (base_paint, base_gen, cur_len);
+        t.active_paint = cur_paint;
         (t.active_stream_gen, t.active_len, t.hold_build_frame) = (next_gen, cur_len, None);
         t.loop_dirty_min_inst = t.loop_dirty_min_inst.min(min_slot);
         t.loop_dirty_max_end = t.loop_dirty_max_end.max(max_end);
@@ -494,13 +426,18 @@ impl RuntimeCore {
                 s_cap,
             )
         } else if t.active_stream_gen != 0 && t.active_len == pre_len {
+            let base_paint = if t.active_paint != 0 {
+                t.active_paint
+            } else {
+                pre_paint
+            };
             let s_cap = if any_delta || cur_len != pre_len {
                 0
             } else {
                 cur_len
             };
             (
-                (pre_paint, t.active_stream_gen, pre_len),
+                (base_paint, t.active_stream_gen, pre_len),
                 pre_len.min(cur_len),
                 s_cap,
             )
@@ -508,16 +445,98 @@ impl RuntimeCore {
             ((0, 0, 0), 0, 0)
         };
 
+        let (prefix_len, suffix_len, prefix_has_layers) = if base.1 != 0 {
+            self.certified_clean_prefix_suffix(
+                base.2,
+                (dirty_min, dirty_max_end),
+                any_delta,
+                (p_cap, s_cap),
+            )
+        } else {
+            (0, 0, false)
+        };
+        let next_gen = self.paint.fast.upload_prefix.alloc_stream_gen();
+        let proof_base = if prefix_len > 0 || suffix_len > 0 {
+            base
+        } else {
+            (0, 0, 0)
+        };
+        let proof = self.make_upload_prefix_proof(
+            proof_base,
+            next_gen,
+            (prefix_len, suffix_len),
+            prefix_has_layers,
+            0,
+        );
+        let cur_paint = self.paint_count();
+        let t = &mut self.paint.fast.upload_prefix;
+        t.active_paint = cur_paint;
+        (t.active_stream_gen, t.active_len, t.hold_build_frame) = (next_gen, cur_len, None);
+        t.loop_dirty_min_inst = t.loop_dirty_min_inst.min(dirty_min);
+        t.loop_dirty_max_end = t.loop_dirty_max_end.max(dirty_max_end);
+        t.pending_build = None;
+        t.last_proof.set(Some(proof));
+    }
+
+    /// Synchronizes `UploadPrefixTracker` after an idle-skipped frame (`try_skip_idle_build`),
+    /// either certifying the unchanged prefix/suffix around in-place quiet loop patches or
+    /// emitting a zero-scan identity proof keeping `active_stream_gen` intact when nothing moved.
+    pub(in crate::runtime) fn sync_quiet_idle_upload_prefix(
+        &mut self,
+        patched: &[u32],
+        pre: (u64, usize),
+    ) {
+        if !patched.is_empty() {
+            self.sync_loop_step_upload_prefix(patched, Some(pre));
+            return;
+        }
+        let cur_len = self.instances.len();
+        let (active_paint, active_gen, active_len) = {
+            let t = &self.paint.fast.upload_prefix;
+            (t.active_paint, t.active_stream_gen, t.active_len)
+        };
+        if self.paint.is_snapshot() || active_gen == 0 || active_len != cur_len {
+            self.paint.fast.upload_prefix.hold_build_frame = None;
+            return;
+        }
+        let base_paint = if active_paint != 0 { active_paint } else { pre.0 };
+        let (prefix_len, suffix_len, prefix_has_layers) =
+            self.certified_clean_prefix_suffix(cur_len, (cur_len, 0), false, (cur_len, cur_len));
+        let proof_base = if prefix_len > 0 || suffix_len > 0 {
+            (base_paint, active_gen, cur_len)
+        } else {
+            (0, 0, 0)
+        };
+        let proof = self.make_upload_prefix_proof(
+            proof_base,
+            active_gen,
+            (prefix_len, suffix_len),
+            prefix_has_layers,
+            0,
+        );
+        let t = &mut self.paint.fast.upload_prefix;
+        t.hold_build_frame = None;
+        t.pending_build = None;
+        t.last_proof.set(Some(proof));
+    }
+
+    fn certified_clean_prefix_suffix(
+        &self,
+        base_len: usize,
+        (dirty_min, dirty_max_end): (usize, usize),
+        any_delta: bool,
+        (p_cap, s_cap): (usize, usize),
+    ) -> (usize, usize, bool) {
+        let cur_len = self.instances.len();
         let k = &self.paint.keep;
         let (mut prefix_len, mut suffix_len) = (0usize, 0usize);
-        if base.1 != 0
-            && cur_len >= MIN_UPLOAD_PREFIX_INSTANCES
-            && base.2 >= MIN_UPLOAD_PREFIX_INSTANCES
+        if cur_len >= MIN_UPLOAD_PREFIX_INSTANCES
+            && base_len >= MIN_UPLOAD_PREFIX_INSTANCES
             && self.cert_frame_preconditions()
         {
             let pass0_end = k.recs.first().map_or(0, |r| r.inst[1] as usize);
             let (mut custom_limit, mut custom_suffix_floor) =
-                self.custom_layer_draw_bounds(cur_len.min(base.2));
+                self.custom_layer_draw_bounds(cur_len.min(base_len));
             let mut raw_prefix = dirty_min.min(p_cap);
             if k.has_lifted && raw_prefix > pass0_end {
                 raw_prefix = pass0_end;
@@ -530,7 +549,7 @@ impl RuntimeCore {
                 }
             }
             prefix_len = raw_prefix.min(custom_limit);
-            if !any_delta && cur_len == base.2 && s_cap > 0 {
+            if !any_delta && cur_len == base_len && s_cap > 0 {
                 if custom_suffix_floor > 0 {
                     if let Some((_, hi)) =
                         self.enclosing_layer_bounds_for_instance(custom_suffix_floor - 1)
@@ -558,25 +577,7 @@ impl RuntimeCore {
                 || k.recs
                     .first()
                     .is_none_or(|r| r.end as usize != self.tree.nodes.len()));
-        let next_gen = self.paint.fast.upload_prefix.alloc_stream_gen();
-        let proof_base = if prefix_len > 0 || suffix_len > 0 {
-            base
-        } else {
-            (0, 0, 0)
-        };
-        let proof = self.make_upload_prefix_proof(
-            proof_base,
-            next_gen,
-            (prefix_len, suffix_len),
-            prefix_has_layers,
-            0,
-        );
-        let t = &mut self.paint.fast.upload_prefix;
-        (t.active_stream_gen, t.active_len, t.hold_build_frame) = (next_gen, cur_len, None);
-        t.loop_dirty_min_inst = t.loop_dirty_min_inst.min(dirty_min);
-        t.loop_dirty_max_end = t.loop_dirty_max_end.max(dirty_max_end);
-        t.pending_build = None;
-        t.last_proof.set(Some(proof));
+        (prefix_len, suffix_len, prefix_has_layers)
     }
 
     /// Widens `(abs_start, abs_end)` around any ancestor (or self) opening a `KIND_LAYER` scope.
@@ -599,6 +600,63 @@ impl RuntimeCore {
             cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
         }
         (lo, hi)
+    }
+
+    /// Records the `(paint, stream_gen, len)` actually handed to `Renderer::next_instances_with_prefix`
+    /// so intervening `Unchanged` frames that skip GPU submission can re-anchor to the renderer's
+    /// live shadow baseline instead of triggering `RejectReason::StreamOrPaintMismatch`.
+    #[inline]
+    pub(crate) fn note_upload_prefix_submitted(
+        &mut self,
+        paint: u64,
+        proof: Option<crate::render::UploadPrefixProof>,
+        len: usize,
+    ) {
+        let t = &mut self.paint.fast.upload_prefix;
+        if let Some(p) = proof
+            && p.next_stream_gen != 0
+        {
+            t.uploaded_paint = paint;
+            t.uploaded_stream_gen = p.next_stream_gen;
+            t.uploaded_len = len;
+            if t.active_stream_gen == p.next_stream_gen && t.active_len == len {
+                t.active_paint = paint;
+            }
+        } else {
+            t.uploaded_paint = 0;
+            t.uploaded_stream_gen = 0;
+            t.uploaded_len = 0;
+        }
+    }
+
+    /// Re-anchors `UploadPrefixTracker` to the last frame actually submitted to `Renderer` when an
+    /// `Unchanged` frame skipped GPU upload after running `build()`.
+    ///
+    /// Sound because `Presented::same_shown_surface` already verified that `self.instances` has the
+    /// exact length and digest of the uploaded stream, so the next `build()` certifies clean spans
+    /// against bit-identical `PaintKeep::instances` bytes.
+    #[inline]
+    pub(crate) fn restore_unchanged_upload_prefix(&mut self) {
+        if self.paint.is_snapshot() {
+            return;
+        }
+        let cur_len = self.instances.len();
+        let t = &mut self.paint.fast.upload_prefix;
+        if t.active_stream_gen == 0
+            || t.uploaded_stream_gen == 0
+            || t.active_len != cur_len
+            || t.uploaded_len != cur_len
+        {
+            return;
+        }
+        if t.active_stream_gen != t.uploaded_stream_gen || t.active_paint != t.uploaded_paint {
+            t.active_paint = t.uploaded_paint;
+            t.active_stream_gen = t.uploaded_stream_gen;
+            t.active_len = t.uploaded_len;
+            t.hold_build_frame = None;
+            t.pending_build = None;
+            t.last_proof.set(None);
+        }
     }
 
     /// Returns the certified [`crate::render::UploadPrefixProof`] for the current `self.instances`
@@ -698,3 +756,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "upload_prefix_tests.rs"]
 mod upload_prefix_tests;
+#[cfg(test)]
+#[path = "upload_prefix_layers_tests.rs"]
+mod upload_prefix_layers_tests;

@@ -1,0 +1,217 @@
+//! Focus rescue when the focused control unmounts or becomes disabled.
+
+use super::*;
+
+impl RuntimeCore {
+    /// Where focus goes when the element holding it leaves the tree or can't hold it anymore (a
+    /// deleted row, a closed tab, a decided prompt, a control disabled while focused, a pane closed
+    /// under it) and nothing else asked for it. It and [`Self::fallback_in_new`] (a region kept
+    /// from an earlier commit, or a control rebuilt disabled) share one rule, [`rescue`], looking
+    /// first inside its nearest container that survived and then further out:
+    /// - **It was a Tab stop:** the next Tab stop after it in that container, else the one before,
+    ///   else the container itself when it is one, then the same in the next container out; only
+    ///   when no container out to the root has a Tab stop left does focus go to any control. A
+    ///   keyboard user lands where Tab would go, as a desktop agent app's focus rescue does,
+    ///   not on a control Tab never reaches.
+    /// - **Before either:** focus that was in a roving group (on an item, or on a control inside one,
+    ///   a tab's Close button) goes to another of that group's items, the next, else the previous:
+    ///   the next tab, not the next tab's Close button.
+    /// - **It wasn't** (an item of a roving group, a control out of the Tab order): the next control
+    ///   after it that can take focus, else the one before, else the container, as a native list
+    ///   hands its selection to the neighbour.
+    ///
+    /// Without a rescue focus fell to nothing: a screen reader went back to the window and Tab
+    /// started over at its top. Windows that want focus to end with the control that held it can
+    /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
+    /// left to the modal machine, which returns it where it was.
+    pub(in crate::runtime::input::focus) fn focus_fallback(
+        &self,
+        nodes: &[Node],
+    ) -> Option<String> {
+        // A field that Escape blurred and that then closed (a comment box cancelled, gone once
+        // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.
+        let gone = self.kbd.focus.path().or_else(|| {
+            self.kbd
+                .focus
+                .now_or_blurred()
+                .or(self.kbd.focus.tab_start())
+                .filter(|_| self.kbd.focus.keyboard())
+        })?;
+        // `Tx::blur` says nothing has focus: it hands nothing on, unlike Escape or a deleted row.
+        if self.kbd.focus.path().is_none() && !self.kbd.focus.handoff() {
+            return None;
+        }
+        let Some(at) = self.tree.find_path(gone, |_| true) else {
+            // An offscreen field had no layout node. Only a moved node lost its path, or one whose
+            // rebuilt replacement took it over: a control rebuilt disabled (Send as its prompt
+            // sends) still has to hand focus on, which `fallback_in_new` does from the new tree.
+            let old = self
+                .tree
+                .nodes
+                .get(*self.tree.node_index.get(self.tree.path_ids.get(gone)?)?)?;
+            let disabled_here = nodes
+                .iter()
+                .enumerate()
+                .any(|(j, n)| n.path == gone && !self.can_take_focus_in(nodes, j));
+            if !old.is_moved_stub() && !disabled_here {
+                return None;
+            }
+            return self.fallback_in_new(gone, nodes);
+        };
+        // The control that held it is still in the tree, even when a model cleared its flag or a
+        // commit hid it: nothing takes its keyboard. One that can't hold focus any more (disabled
+        // while focused, as a Send button is while its prompt sends) hands it on as if it had left,
+        // as a desktop agent app's focus rescue does; focus never falls to the window.
+        if nodes
+            .iter()
+            .enumerate()
+            .any(|(j, n)| n.path == gone && self.can_take_focus_in(nodes, j))
+        {
+            return None;
+        }
+        if self.kbd.focus.path().is_none() && self.tree.nodes[at].input.is_none() {
+            return None;
+        }
+        if self.modal_containing(at).is_some() {
+            return None;
+        }
+        let new: rustc_hash::FxHashMap<&str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(j, n)| (n.path.as_str(), j))
+            .collect();
+        // Building the new tree hands an old node's path and id to the node that replaces it and
+        // leaves it without a path, so a control still here can look absent. Resolve those by id.
+        let at_new = |i: usize| -> Option<usize> {
+            let n = &self.tree.nodes[i];
+            if !n.path.is_empty() {
+                return new.get(n.path.as_str()).copied();
+            }
+            self.tree
+                .node_index
+                .get(&n.id)
+                .copied()
+                .filter(|&j| nodes.get(j).is_some_and(|m| m.id == n.id))
+        };
+        // A node built this commit may have no box yet, and is judged by the size its old node
+        // had; one laid out keeps its own box, so a collapsed or hidden control takes no focus.
+        let unlaid = |j: usize| nodes[j].local.w <= 0.0 && nodes[j].local.h <= 0.0;
+        let survivor = |i: usize| {
+            at_new(i).filter(|&j| {
+                self.locally_focusable(&nodes[j])
+                    && (node_sized(nodes, j) || (unlaid(j) && node_sized(&self.tree.nodes, i)))
+                    && node_visible(nodes, j)
+                    && !ancestor_disabled(nodes, j)
+            })
+        };
+        let within = |j: usize, s: usize| {
+            // Compare in the new tree where both ends are in it; a node that left keeps its old
+            // path, so the scan still reaches the siblings after it.
+            let (p, root) = match (at_new(j), at_new(s)) {
+                (Some(p), Some(r)) => (nodes[p].path.as_str(), nodes[r].path.as_str()),
+                _ => (
+                    self.tree.nodes[j].path.as_str(),
+                    self.tree.nodes[s].path.as_str(),
+                ),
+            };
+            root.is_empty()
+                || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
+        };
+        // Each surviving container, nearest first, with its descendants' span in the old tree.
+        let mut scopes = Vec::new();
+        for s in ancestor_indices(&self.tree.nodes, self.tree.nodes[at].parent()) {
+            if at_new(s).is_some() {
+                scopes.push((
+                    s,
+                    (s + 1..self.tree.nodes.len())
+                        .find(|&j| !within(j, s))
+                        .unwrap_or(self.tree.nodes.len()),
+                ));
+            }
+        }
+        // The container itself counts after its children, when it takes focus (a list row whose
+        // comment box closed under it).
+        // Focus that was in a roving group (on an item, or on a control inside one: a tab's Close
+        // button) goes first to another item of that group, where the keys move inside it (the
+        // next tab, not the next tab's Close button).
+        let home = self.roving_home_in(&self.tree.nodes, at).and_then(at_new);
+        let item =
+            |i: usize| survivor(i).filter(|&j| home.is_some() && self.group_in(nodes, j) == home);
+        let tab = |i: usize| survivor(i).filter(|&j| self.tab_stop_in(nodes, j));
+        let lost_tab_stop = self.tree.nodes[at].focus.order >= 0 && self.focus_group(at).is_none();
+        rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor)
+            .map(|j| nodes[j].path.to_string())
+    }
+
+    /// [`Self::focus_fallback`] when the old tree holds the part that had focus only as a moved
+    /// stub (a region kept from an earlier commit, a virtual row): the nearest container of it in
+    /// the new tree takes focus when it can (a diff line whose comment box closed), else its first
+    /// control.
+    /// A control still here that can't take focus any more (disabled while focused, inside a
+    /// region kept from an earlier commit) hands it on as [`Self::focus_fallback`] does: the next
+    /// control after it in its nearest container that has one, else the one before, else that
+    /// container.
+    pub(in crate::runtime::input::focus) fn fallback_in_new(
+        &self,
+        gone: &str,
+        nodes: &[Node],
+    ) -> Option<String> {
+        if self.has_window_modal() {
+            return None;
+        }
+        let can = |j: usize| {
+            self.locally_focusable(&nodes[j])
+                && node_shown(nodes, j)
+                && !ancestor_disabled(nodes, j)
+        };
+        if let Some(at) = nodes.iter().position(|n| n.path == gone) {
+            if self.can_take_focus_in(nodes, at) {
+                return None;
+            }
+            let mut scopes = Vec::new();
+            let mut p = gone;
+            while let Some(k) = p.rfind('/') {
+                p = &p[..k];
+                let Some(c) = nodes.iter().position(|n| n.path == p) else {
+                    continue;
+                };
+                let inside = |m: usize| {
+                    nodes[m].path.len() > p.len()
+                        && nodes[m].path.starts_with(p)
+                        && nodes[m].path.as_bytes()[p.len()] == b'/'
+                };
+                scopes.push((
+                    c,
+                    (c + 1..nodes.len())
+                        .find(|&m| !inside(m))
+                        .unwrap_or(nodes.len()),
+                ));
+            }
+            let any = |m: usize| can(m).then_some(m);
+            let home = self.roving_home_in(nodes, at);
+            let item = |m: usize| {
+                (can(m) && home.is_some() && self.group_in(nodes, m) == home).then_some(m)
+            };
+            let tab = |m: usize| (can(m) && self.tab_stop_in(nodes, m)).then_some(m);
+            return rescue(self.tab_stop_in(nodes, at), at, &scopes, &item, &tab, &any)
+                .map(|m| nodes[m].path.to_string());
+        }
+        let mut p = gone;
+        while let Some(k) = p.rfind('/') {
+            p = &p[..k];
+            let Some(j) = nodes.iter().position(|n| n.path == p) else {
+                continue;
+            };
+            let inside = |m: usize| {
+                nodes[m].path.len() > p.len()
+                    && nodes[m].path.starts_with(p)
+                    && nodes[m].path.as_bytes()[p.len()] == b'/'
+            };
+            return std::iter::once(j)
+                .chain((j + 1..nodes.len()).take_while(|&m| inside(m)))
+                .find(|&m| can(m))
+                .map(|m| nodes[m].path.to_string());
+        }
+        None
+    }
+}

@@ -346,7 +346,7 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
         assert!(
             matches!(
                 rt.core().pointer.touch_scroll(),
-                Some(crate::runtime::scroll_touch::TouchScroll::Coasting { id, horizontal: false })
+                Some(crate::runtime::scroll_touch::TouchScroll::Coasting { id, horizontal: false, .. })
                     if id == board_id
             ),
             "vertical touch coast must be active before notch takeover"
@@ -444,7 +444,7 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
         assert!(
             matches!(
                 rt.core().pointer.touch_scroll(),
-                Some(crate::runtime::scroll_touch::TouchScroll::Coasting { id, horizontal: true })
+                Some(crate::runtime::scroll_touch::TouchScroll::Coasting { id, horizontal: true, .. })
                     if id == board_id
             ),
             "horizontal touch coast must be active before notch takeover"

@@ -259,6 +259,13 @@ impl Context {
         placeholder_root.take()
     }
 
+    pub(crate) fn platform_node_count(&self) -> usize {
+        self.platform_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     pub(crate) fn take_platform_nodes(&self) -> Vec<ComObject<PlatformNode>> {
         let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
         if platform_nodes.is_empty() {

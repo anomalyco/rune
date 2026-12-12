@@ -696,3 +696,79 @@ fn synchronous_redraw_nested_inside_none_scope_delivers_both_stages_and_encoded(
         ]
     );
 }
+
+#[test]
+fn runtime_sub_stages_nest_cleanly_without_spurious_idle_input() {
+    let events = Rc::new(RefCell::new(Vec::<FrameStageEvent>::new()));
+    let sink = events.clone();
+    let mut app = App::new(spec()).on_frame_stage(move |e| sink.borrow_mut().push(e.clone()));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
+
+    let mut rt = Runtime::new(
+        0u32,
+        |count, _| {
+            el().key("btn")
+                .size(80.0, 30.0)
+                .on_press(|c: &mut u32| *c += 1)
+                .child(text(format!("count {count}")))
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+
+    // Frame 0: initial commit + layout + paint + motion.
+    events.borrow_mut().clear();
+    {
+        let _scope = obs.scope_stages(Some(0));
+        let _rt = StageGuard::enter(FrameStage::Runtime);
+        rt.frame(0.0);
+    }
+    let frame0 = events.borrow().clone();
+    assert_balanced(&frame0, Some(0));
+
+    // Frame 1: steady idle frame with empty queue must stay balanced and emit no spurious Input.
+    events.borrow_mut().clear();
+    {
+        let _scope = obs.scope_stages(Some(1));
+        let _rt = StageGuard::enter(FrameStage::Runtime);
+        rt.frame(1.0 / 60.0);
+    }
+    let idle = events.borrow().clone();
+    assert_balanced(&idle, Some(1));
+    assert!(
+        !idle.iter().any(|e| e.stage() == FrameStage::Input),
+        "steady idle frame must not emit spurious FrameStage::Input: {idle:?}"
+    );
+    assert!(
+        idle.iter()
+            .any(|e| e.stage() == FrameStage::Motion && e.boundary() == StageBoundary::Begin),
+        "idle frame must still emit FrameStage::Motion: {idle:?}"
+    );
+
+    // Frame 2: pointer press -> Input + Commit + Motion all nest cleanly inside Runtime.
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    events.borrow_mut().clear();
+    {
+        let _scope = obs.scope_stages(Some(2));
+        let _rt = StageGuard::enter(FrameStage::Runtime);
+        rt.frame(1.0 / 60.0);
+    }
+    let active = events.borrow().clone();
+    assert_balanced(&active, Some(2));
+    assert_eq!(rt.state, 1);
+    for required in [
+        FrameStage::Runtime,
+        FrameStage::Input,
+        FrameStage::Commit,
+        FrameStage::Motion,
+    ] {
+        assert!(
+            active
+                .iter()
+                .any(|e| e.stage() == required && e.boundary() == StageBoundary::Begin),
+            "interactive frame must emit {required:?}: {active:?}"
+        );
+    }
+}

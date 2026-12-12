@@ -420,7 +420,7 @@ impl RuntimeCore {
             if let Some(t) = self.pointer.touch_scroll() {
                 self.interrupt_scroll_coast(Some((t.id(), t.horizontal())));
             }
-        } else if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() {
+        } else if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal, .. }) = self.pointer.touch_scroll() {
             self.interrupt_scroll_coast(Some((id, horizontal)));
         }
     }
@@ -581,7 +581,7 @@ impl RuntimeCore {
     }
 
     fn trackpad_catch(&mut self) {
-        if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() {
+        if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal, .. }) = self.pointer.touch_scroll() {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 let origin = if horizontal {
                     st.x.motion = XMotion::Rest;
@@ -613,7 +613,7 @@ impl RuntimeCore {
                 && !self.reduced_motion
                 && !self.settled
             {
-                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal });
+                *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal, touch_origin: false });
             } else {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     if horizontal {
@@ -688,7 +688,7 @@ impl RuntimeCore {
             self.snap_at_rest(id, horizontal);
             return;
         }
-        self.touch_scroll_end(Some(id), velocity);
+        self.trackpad_scroll_end(Some(id), velocity);
     }
 }
 

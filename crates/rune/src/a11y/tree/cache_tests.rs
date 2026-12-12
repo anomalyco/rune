@@ -563,5 +563,130 @@ fn property_mutations_invalidate_with_exact_parity() {
     assert_eq!(mirror.by_key("live").unwrap().1.live(), Some(Live::Off));
 }
 
+#[test]
+fn hidden_subtrees_skip_geom_hashing_and_preserve_unhide_parity() {
+    struct S {
+        hide_a11y: bool,
+        hide_node: bool,
+        zero_opacity: bool,
+        pad: f32,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let make_block = |prefix: &'static str, count: usize| {
+            let mut c = col().w_full().padding(s.pad);
+            for i in 0..count {
+                c = c.child(
+                    el().key(format!("{prefix}-{i}"))
+                        .role("button")
+                        .label(format!("{prefix} {i}"))
+                        .size(120.0, 20.0),
+                );
+            }
+            c
+        };
+        let mut a = make_block("ah", 30).key("sec-a11y");
+        if s.hide_a11y {
+            a = a.a11y_hidden();
+        }
+        let mut b = make_block("hd", 30).key("sec-hidden");
+        if s.hide_node {
+            b = b.hidden(true);
+        }
+        let mut c = make_block("op", 30).key("sec-opacity");
+        if s.zero_opacity {
+            c = c.opacity(0.0);
+        }
+        col().size(320.0, 900.0)
+            .child(el().key("vis").role("button").label("Visible").size(100.0, 24.0))
+            .child(a)
+            .child(b)
+            .child(c)
+    }
+
+    let mut rt = Runtime::new(
+        S { hide_a11y: true, hide_node: true, zero_opacity: true, pad: 0.0 },
+        view,
+        (320.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let hidden_stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        hidden_stats.geom_hashed <= 4,
+        "hidden subtrees (90+ descendants) must skip node_geom_hash, hashed={}",
+        hidden_stats.geom_hashed
+    );
+    assert!(mirror.by_key("ah-0").is_none());
+    assert!(mirror.by_key("hd-0").is_none());
+    assert!(mirror.by_key("op-0").is_none());
+
+    // Mutate layout padding while hidden: still skips geom hashing on hidden subtrees.
+    rt.update(|s, _| s.pad = 12.0);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "hidden layout shift");
+    assert!(rt.core().a11y_last_walk_stats().geom_hashed <= 4);
+
+    // Un-hide all three subtrees: full parity checked by `check_sent` + mirror contains all items.
+    rt.update(|s, _| {
+        s.hide_a11y = false;
+        s.hide_node = false;
+        s.zero_opacity = false;
+    });
+    step_and_assert(&mut rt, &mut link, &mut mirror, "unhide all");
+    let visible_stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        visible_stats.geom_hashed >= 90,
+        "unhidden subtrees must resume geometry hashing, got {}",
+        visible_stats.geom_hashed
+    );
+    assert!(mirror.by_key("ah-29").is_some());
+    assert!(mirror.by_key("hd-29").is_some());
+    assert!(mirror.by_key("op-29").is_some());
+}
+
+#[test]
+fn oversized_a11y_tree_auto_shrinks_after_large_to_small_transition() {
+    struct S {
+        count: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut c = col().size(320.0, 800.0);
+        for i in 0..s.count {
+            c = c.child(
+                el().key(format!("item-{i}"))
+                    .role("button")
+                    .label(format!("Item {i}"))
+                    .size(160.0, 20.0),
+            );
+        }
+        c
+    }
+
+    let mut rt = Runtime::new(S { count: 600 }, view, (320.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let (peak_sent_cap, peak_cache_cap) = crate::a11y::tree::sent_and_cache_capacity(rt.core().semantic_view());
+    assert!(peak_sent_cap >= 600, "peak sent capacity={peak_sent_cap}");
+    assert!(peak_cache_cap >= 600, "peak cache capacity={peak_cache_cap}");
+
+    // Drop to 4 items (> 4x hysteresis threshold): update_with_revision shrinks buffers automatically.
+    rt.update(|s, _| s.count = 4);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "shrink to 4");
+    let (shrunk_sent_cap, shrunk_cache_cap) =
+        crate::a11y::tree::sent_and_cache_capacity(rt.core().semantic_view());
+    assert!(
+        shrunk_sent_cap < peak_sent_cap / 2,
+        "sent capacity should shrink promptly: {peak_sent_cap} -> {shrunk_sent_cap}"
+    );
+    assert!(
+        shrunk_cache_cap < peak_cache_cap / 2,
+        "cache capacity should shrink promptly: {peak_cache_cap} -> {shrunk_cache_cap}"
+    );
+    assert!(mirror.by_key("item-0").is_some());
+    assert!(mirror.by_key("item-3").is_some());
+    assert!(mirror.by_key("item-4").is_none());
+}
+
 #[path = "cache_context_tests.rs"]
 mod context_tests;

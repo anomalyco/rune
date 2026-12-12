@@ -333,8 +333,13 @@ fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_liv
         assert!(per_rt.peek("live_tab").is_some(), "per-runtime current entry must stay warm");
         assert_eq!(per_rt.gauge_bytes(), 256 + per_rt.table_bytes());
 
-        // Hit-refresh test: touching at t = 10 s keeps an entry alive at t = 20 s (> 15 s
-        // after insert) and evicts it at t = 26 s (>= 15 s after refresh) with zero commits.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        assert_eq!(STALE_WALL_AGE, Duration::from_secs(60));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        assert_eq!(STALE_WALL_AGE, Duration::from_secs(15));
+
+        // Hit-refresh test: touching at t = 10 s keeps an entry alive past STALE_WALL_AGE + 5 s
+        // after insert and evicts it at STALE_WALL_AGE + 11 s (>= STALE_WALL_AGE from refresh).
         let mut hit_b = Budget::new(64 * 1024);
         let t0 = rune::time::now();
         rt_a.invalidate();
@@ -348,13 +353,13 @@ fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_liv
         rt_a.frame(0.01);
         hit_b.insert_at_wall("active", (), 128, t0 + Duration::from_secs(11));
 
-        hit_b.trim_unused_at_wall(t0 + Duration::from_secs(20));
-        assert!(hit_b.peek("untouched").is_none(), "untouched entry evicts at t = 20 s");
-        assert!(hit_b.peek("refreshed").is_some(), "entry refreshed at t = 10 s stays warm at t = 20 s");
+        hit_b.trim_unused_at_wall(t0 + STALE_WALL_AGE + Duration::from_secs(5));
+        assert!(hit_b.peek("untouched").is_none(), "untouched entry evicts past STALE_WALL_AGE");
+        assert!(hit_b.peek("refreshed").is_some(), "entry refreshed at t = 10 s stays warm");
         assert!(hit_b.peek("active").is_some());
 
-        hit_b.trim_unused_at_wall(t0 + Duration::from_secs(26));
-        assert!(hit_b.peek("refreshed").is_none(), "refreshed entry evicts at t = 26 s (>= 15 s from hit)");
+        hit_b.trim_unused_at_wall(t0 + STALE_WALL_AGE + Duration::from_secs(11));
+        assert!(hit_b.peek("refreshed").is_none(), "refreshed entry evicts >= STALE_WALL_AGE from hit");
         assert!(hit_b.peek("active").is_some());
     })
     .join()

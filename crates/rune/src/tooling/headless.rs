@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
 
 use super::*;

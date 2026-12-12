@@ -491,13 +491,14 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         }
     }
     excursion::check(rec, &loops, &mut geo);
+    scroll::pinned_tail_jitter(rec, &loops, &mut geo);
     // A child that rides its parent's motion is reported at the parent.
     let reported: HashSet<(usize, &str, usize)> = geo.iter().map(|(i, f)| (*i, f.kind, f.frame)).collect();
     for (i, f) in geo.iter() {
         let mut p = tr[*i].parent;
         let mut dup = false;
         while let Some(j) = p {
-            if ["reversal", "overshoot", "jiggle", "excursion", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"].contains(&f.kind) && (0..=2).any(|o| reported.contains(&(j, f.kind, f.frame.saturating_sub(o))) || reported.contains(&(j, f.kind, f.frame + o))) {
+            if ["reversal", "overshoot", "jiggle", "excursion", "pinned-tail-jitter", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"].contains(&f.kind) && (0..=2).any(|o| reported.contains(&(j, f.kind, f.frame.saturating_sub(o))) || reported.contains(&(j, f.kind, f.frame + o))) {
                 dup = true;
                 break;
             }
@@ -511,6 +512,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     commits::scroll_commits(rec, &mut out);
     scroll::check(rec, &mut out);
     scroll::unpinned(rec, &mut out);
+    scroll::fold_header_overlap(rec, &mut out);
     overlap::check(rec, &mut out);
     series::transient_dwell(rec, &loops, &parents, &mut out);
     kicks::kicks(rec, &loops, &mut out);

@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
-use winit::raw_window_handle::{HandleError, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle};
 
 use crate::platform::win32::is_live_hwnd;
 
@@ -190,6 +190,11 @@ impl Backend {
         unsafe { !GetWindow(self.container_hwnd, GW_CHILD).is_null() }
     }
 
+    #[inline]
+    pub(crate) fn supports_tab_focus(&self) -> bool {
+        true
+    }
+
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         if !self.is_backed() {
             return Err(HandleError::Unavailable);
@@ -202,6 +207,16 @@ impl Backend {
         // verified both liveness and thread ownership); `WindowHandle` borrows `&self`, and
         // `alive` is cleared before teardown.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawDisplayHandle::Windows(WindowsDisplayHandle::new());
+        // SAFETY: `WindowsDisplayHandle` carries no raw pointer and `is_backed()` verified thread
+        // ownership and window liveness; `DisplayHandle` borrows `&self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
     pub(super) fn set_inbox(&self, inbox: Weak<FocusInbox>) {

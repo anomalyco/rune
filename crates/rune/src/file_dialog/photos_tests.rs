@@ -232,7 +232,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
 
 #[test]
 fn pick_photos_unsupported_on_overlay_embedded_android_and_desktop_host() {
-    // 1. Native overlay answers PhotoPickerError::Unsupported immediately.
+    // 1. Native overlay standalone presenter answers PhotoPickerError::Unsupported immediately.
     let mut overlay = new_rt();
     overlay.host.native_overlay = true;
     overlay.update(|_, tx| {
@@ -240,6 +240,13 @@ fn pick_photos_unsupported_on_overlay_embedded_android_and_desktop_host() {
             s.results.push(res);
         });
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut presenter = crate::file_dialog::Presenter::default();
+        assert!(presenter.open_standalone_core(overlay.core_mut()));
+    }
+    #[cfg(target_arch = "wasm32")]
+    overlay.core_mut().refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
     assert!(overlay.file_dialog().is_none());
     overlay.frame(1.0 / 60.0);
     assert_eq!(overlay.state.results[0].as_ref().err(), Some(&PhotoPickerError::Unsupported));

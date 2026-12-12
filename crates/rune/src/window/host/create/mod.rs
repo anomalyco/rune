@@ -44,7 +44,7 @@ mod plan;
 mod recovery;
 mod surface;
 
-#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+#[cfg(all(test, any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 #[path = "a11y_tests.rs"]
 mod a11y_tests;
 
@@ -171,20 +171,22 @@ impl Host {
             }
         }
         crate::marks::mark("window.framed");
-        // First, before anything observes the view (macOS) or an assistive client asks. On Windows,
-        // with no screen reader running, UI Automation's adapter (about 7,500 µs) waits for the
-        // loop's first idle turn after the first frame: it subclasses the window, which works at
-        // any time (`a11y_after_frame`). Linux waits just as long for AT-SPI's adapter: making it
-        // spawns its D-Bus thread and connects to the session bus, and both belong after Frame 1.
+        // On Windows, with no screen reader running, UI Automation's adapter (~7,500 us) waits for
+        // the loop's first idle turn after Frame 1 (`a11y_after_frame`). Linux always defers
+        // AT-SPI's D-Bus thread and session bus connection past Frame 1. On macOS, when no system
+        // assistive client (VoiceOver / Switch Control / app-level AX) is active, the adapter
+        // waits until right after `flush_launch_transaction()` on the same startup turn.
         #[cfg(target_os = "windows")]
         let a11y_start = if crate::platform::win32::screen_reader() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
         #[cfg(target_os = "linux")]
         let a11y_start = native::A11yStart::AfterFirstFrame;
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let a11y_start = if crate::a11y::macos_assistive_client_active() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut a11y = if a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        #[allow(unused_mut)] // macOS reassigns it after a rejected `open_on_cpu`; other Unix borrows it.
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        #[allow(unused_mut)]
         let mut a11y = self.a11y_adapter(&window);
         #[cfg(target_os = "macos")]
         crate::native_menu::adopt_standard_view();
@@ -243,8 +245,6 @@ impl Host {
             rt.host.represented_file.mark_applied();
             rt.host.document_edited.mark_applied();
         }
-        #[cfg(target_os = "macos")]
-        let mut drop_target = crate::platform::macos::drop::install(&window);
         if self.options.click_through {
             if let Err(error) = window.set_cursor_hittest(false) {
                 let key = self.native_handle.key();
@@ -354,15 +354,13 @@ impl Host {
                 window,
                 a11y,
                 panel,
-                drop_target,
-                crate::window::macos::OpenStage { built, visible, launcher, focus },
+                crate::window::macos::OpenStage { built, visible, launcher, focus, a11y_start },
             ) {
                 Ok(()) => return Ok(()),
-                Err((w, a, p, d)) => {
+                Err((w, a, p)) => {
                     window = w;
                     a11y = a;
                     panel = p;
-                    drop_target = d;
                 }
             }
         }
@@ -442,6 +440,13 @@ impl Host {
         self.idle = true;
         self.app.set_live_visible(visible);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
+        self.native_handle.set_shown(visible);
+        #[cfg(target_os = "windows")]
+        self.native_handle.set_win32_hwnd(&window);
+        #[cfg(target_os = "macos")]
+        let miniaturize_observer = self
+            .native_handle
+            .attach_macos_minimized(&window, panel.is_some());
         #[cfg(target_os = "linux")]
         if let Some(app_id) = self.app_id.as_deref() {
             crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
@@ -528,8 +533,10 @@ impl Host {
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
             slot_wake,
             mode: crate::window::macos::SurfaceMode::Gpu,
+            a11y_start,
             _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
-            _drop: drop_target,
+            _drop: None,
+            _miniaturize: miniaturize_observer,
         };
         // Making the GPU and surface took part of the cloak's wait; the frame gets all of it.
         #[cfg(target_os = "windows")]
@@ -575,26 +582,36 @@ impl Host {
             }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let native = Native {
-            wayland_present: (self.wayland && self.frame_presented.wanted())
-                .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
-                .flatten(),
-            wayland_present_probed: self.frame_presented.wanted(),
-            wayland_transient,
-            #[cfg(x11)]
-            x11_drag_window: (!self.wayland)
-                .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
-                .flatten(),
-            #[cfg(x11)]
-            x11_pending_show: std::cell::Cell::new(x11_pending_show.map(|mut pending| {
-                pending.deadline = crate::time::now() + crate::window::surface::win::READY_FALLBACK;
-                pending
-            })),
-            float_on_open: float_on_open::State::new(self.float_on_open),
-            own_frame,
-            #[cfg(target_os = "linux")]
-            a11y_start,
-            ..Default::default()
+        let native = {
+            let native_views = {
+                let mut nv = crate::native_view::linux::NativeViews::default();
+                nv.set_owned_display(event_loop.owned_display_handle());
+                let handle = self.native_handle.clone();
+                nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+                nv
+            };
+            Native {
+                native_views,
+                wayland_present: (self.wayland && self.frame_presented.wanted())
+                    .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
+                    .flatten(),
+                wayland_present_probed: self.frame_presented.wanted(),
+                wayland_transient,
+                #[cfg(x11)]
+                x11_drag_window: (!self.wayland)
+                    .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
+                    .flatten(),
+                #[cfg(x11)]
+                x11_pending_show: std::cell::Cell::new(x11_pending_show.map(|mut pending| {
+                    pending.deadline = crate::time::now() + crate::window::surface::win::READY_FALLBACK;
+                    pending
+                })),
+                float_on_open: float_on_open::State::new(self.float_on_open),
+                own_frame,
+                #[cfg(target_os = "linux")]
+                a11y_start,
+                ..Default::default()
+            }
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native = Native::default();
@@ -649,7 +666,11 @@ impl Host {
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]
         if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
-        if !self.announce_created(true) { return Ok(()); }
+        if !self.announce_created(true) {
+            #[cfg(target_os = "macos")]
+            self.finish_macos_post_frame_setup();
+            return Ok(());
+        }
         self.first_frame_after_create(event_loop, visible, launcher);
         Ok(())
     }

@@ -251,7 +251,6 @@ fn concurrent_fields_and_learned_words_work_cleanly() {
 fn unavailable_service_clears_in_flight_and_unknown_replies_are_dropped() {
     use std::sync::atomic::{AtomicBool, AtomicU64};
 
-    use rustc_hash::FxHashMap;
 
     use super::android::{
         deliver, drain_async, invalidate, is_in_flight, request_misspelled, session_pending_len,
@@ -335,7 +334,7 @@ fn unavailable_service_clears_in_flight_and_unknown_replies_are_dropped() {
     assert!(!deliver(active_req, &[span(0, 3, &["tea"])]));
     assert_eq!(wake_hits.load(Ordering::Acquire), 1);
 
-    let mut checked = FxHashMap::default();
+    let mut checked = crate::CheckedCache::default();
     drain_async(generation, &mut checked);
     assert!(!is_in_flight(key));
     assert_eq!(checked.get(&key).map(|r| r.to_vec()), Some(vec![(0, 3)]));

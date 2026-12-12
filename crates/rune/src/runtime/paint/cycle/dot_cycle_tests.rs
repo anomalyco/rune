@@ -856,3 +856,140 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
         "overlap fallback under partial scroll_fade must match fresh GPU paint bit-for-bit"
     );
 }
+
+#[test]
+fn dot_cycle_fps_quantization_skips_substep_resamples_and_preserves_display_rate() {
+    let spec_30 = DotCycle {
+        view: 16.0,
+        color: Color::WHITE,
+        fps: 30.0,
+        dots: test_dots(),
+        essential: false,
+    };
+    assert_eq!(spec_30.sample_clock(0.0), 0.0);
+    assert_eq!(spec_30.sample_clock(1.0 / 165.0), 0.0);
+    assert_eq!(spec_30.sample_clock(5.0 / 165.0), 0.0);
+    assert_eq!(spec_30.sample_clock(6.0 / 165.0), 1.0 / 30.0);
+
+    for raw_fps in [Cycle::DISPLAY_RATE, -10.0, f32::NAN] {
+        let spec_disp = DotCycle { fps: raw_fps, ..spec_30 };
+        let t = 1.0 / 165.0;
+        assert_eq!(spec_disp.sample_clock(t).to_bits(), t.to_bits());
+    }
+
+    struct TickState {
+        fps: f32,
+        counter: u32,
+    }
+    fn tick_view(s: &TickState, _: &mut Cx<TickState>) -> El {
+        col()
+            .key("root")
+            .size(160.0, 64.0)
+            .child(el().key("spin_wrap").size(24.0, 24.0).child(spinner_el(Color::WHITE, s.fps).key("spin")))
+            .child(text(format!("c{}", s.counter)).key("ctr"))
+    }
+
+    // 30 Hz spinner driven at 165 Hz: >= 4 of every 5 kept-copy frames keep bit-identical dots.
+    let dt_165 = 1.0 / 165.0;
+    let mut rt = Runtime::new(
+        TickState { fps: 30.0, counter: 0 },
+        tick_view,
+        (160.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().set_paint_keep_force_copy(true);
+    rt.frame(0.0);
+    let mut prev_dots = gpu_dot_instances(&rt);
+    let (mut unchanged, mut changed) = (0usize, 0usize);
+    for step in 1..=15u32 {
+        rt.update(|s, _| s.counter = step);
+        rt.frame(dt_165);
+        let cur_dots = gpu_dot_instances(&rt);
+        assert_eq!(cur_dots.len(), 25);
+        if bytemuck::cast_slice::<_, u8>(&cur_dots) == bytemuck::cast_slice::<_, u8>(&prev_dots) {
+            unchanged += 1;
+        } else {
+            changed += 1;
+        }
+        prev_dots = cur_dots;
+    }
+    assert!(unchanged >= 12, "30 Hz at 165 Hz must skip >= 12/15 frames, got {unchanged}");
+    assert!(changed >= 2, "30 Hz at 165 Hz must advance across step boundaries, got {changed}");
+
+    let final_clock = rt.clock;
+    let mut fresh = Runtime::new(
+        TickState { fps: 30.0, counter: 15 },
+        tick_view,
+        (160.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    fresh.frame(final_clock);
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&prev_dots),
+        bytemuck::cast_slice::<_, u8>(&gpu_dot_instances(&fresh)),
+        "quantized PaintKeep-copied dots must match fresh paint bit-for-bit"
+    );
+
+    // Cycle::DISPLAY_RATE spinner at 165 Hz updates on every single frame (never quantized).
+    let mut disp = Runtime::new(
+        TickState { fps: Cycle::DISPLAY_RATE, counter: 0 },
+        tick_view,
+        (160.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    disp.core_mut().set_paint_keep_force_copy(true);
+    disp.frame(0.0);
+    let mut prev_disp = gpu_dot_instances(&disp);
+    for step in 1..=6u32 {
+        disp.update(|s, _| s.counter = step);
+        disp.frame(dt_165);
+        let cur = gpu_dot_instances(&disp);
+        assert_ne!(
+            bytemuck::cast_slice::<_, u8>(&cur),
+            bytemuck::cast_slice::<_, u8>(&prev_disp),
+            "DISPLAY_RATE spinner must update on every 165 Hz frame (step={step})"
+        );
+        prev_disp = cur;
+    }
+}
+
+#[test]
+fn single_dot_cycle_under_folded_translucent_parent_preserves_opacity_across_ticks() {
+    static ONE_DOT: &[DotCycleDot] = &[DotCycleDot {
+        x: 4.0, y: 4.0, size: 4.0, radius: 0.5, still: 0.5,
+        cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: TEST_STOPS, still: 0.5, fps: 30.0 }),
+    }];
+    fn view(counter: &u32, _: &mut Cx<u32>) -> El {
+        let dot = el().key("dot").size(16.0, 16.0).pixel_snap(false)
+            .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: ONE_DOT, essential: false });
+        col().key("root").size(120.0, 64.0)
+            .child(el().key("faded").size(20.0, 20.0).layer_opacity(0.5).child(dot))
+            .child(text(format!("c{counter}")).key("ctr"))
+    }
+    let mut rt = Runtime::new(0u32, view, (120.0, 64.0), Env::new(true, 1.0));
+    rt.core_mut().set_paint_keep_force_copy(true);
+    rt.frame(0.0);
+    let d0 = gpu_dot_instances(&rt);
+    assert_eq!(d0.len(), 1);
+    assert!((d0[0].params[3] - 0.5).abs() < 1e-4, "initial folded opacity must be 0.5, got {}", d0[0].params[3]);
+
+    // Sub-step inside the same 30 Hz quantum keeps the folded dot bit-identical.
+    rt.update(|c, _| *c = 1);
+    rt.frame(1.0 / 165.0);
+    assert_eq!(bytemuck::cast_slice::<_, u8>(&gpu_dot_instances(&rt)), bytemuck::cast_slice::<_, u8>(&d0));
+
+    // Next 30 Hz tick must resample with the folded 0.5 opacity (never snap back to 1.0).
+    rt.update(|c, _| *c = 2);
+    rt.frame(1.0 / 30.0);
+    let d2 = gpu_dot_instances(&rt);
+    assert_eq!(d2.len(), 1);
+    assert!(d2[0].params[3] < d0[0].params[3] && d2[0].params[3] <= 0.51, "folded dot opacity drifted: {}", d2[0].params[3]);
+
+    let mut fresh = Runtime::new(2u32, view, (120.0, 64.0), Env::new(true, 1.0));
+    fresh.frame(rt.clock);
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&d2),
+        bytemuck::cast_slice::<_, u8>(&gpu_dot_instances(&fresh)),
+        "quantized kept-copy tick under folded layer_opacity must match fresh paint bit-for-bit"
+    );
+}

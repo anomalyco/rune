@@ -158,6 +158,13 @@ pub enum FrameStage {
     /// On-demand system font fallback lookup (`load_fallbacks`, missing-slot fallback, or
     /// `system_mono`).
     SystemFontFallback,
+    /// Queued input and action dispatch (`run_action_queue`) inside `Runtime`.
+    Input,
+    /// Motion, spring, scroll, text-fill, and post-paint layout-report stepping (`step_motion`)
+    /// inside `Runtime`.
+    Motion,
+    /// Accessibility tree diffing and platform adapter dispatch (`Host::a11y_turn`).
+    A11y,
 }
 
 /// One stage boundary event delivered to `App::on_frame_stage`

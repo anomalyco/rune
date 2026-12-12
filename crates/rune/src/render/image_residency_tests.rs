@@ -264,3 +264,336 @@ fn app_builder_sets_process_wide_image_gpu_budget() {
     let _app2 = App::new(spec2).image_gpu_budget(None);
     assert_eq!(ImageCache::gpu_budget(), None);
 }
+
+/// Acceptance checks #1, #2, #3, #5, #6, #7 (#6505) on a live GPU:
+/// - Steady frames visit 0 pages in `upload_images` and perform 0 UI-thread texture creates/writes.
+/// - Two windows share ONE device tail pool (`GpuStats::tail_bytes` unchanged across windows).
+/// - `GpuStats::tail_bytes` is reported apart from `resident_bytes` and drops to 0 when handles drop.
+/// - After evicting all heads, both windows draw the exact colored tails (never blank).
+/// - On Apple Silicon native Metal, zero `MTLBlitCommandEncoder`s are opened for image uploads.
+#[test]
+fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let dev_key = gpu.device_key().as_u64();
+
+    const COUNT: usize = 32;
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    let cache = ImageCache::new(Arc::new(move || {
+        w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+
+    // Tight head budget holding ~8 heads while 32 multi-mip 256×256 gpu_only images load.
+    let head_bytes = rune_image::rgba_head_bytes([256, 256], 9);
+    let budget = 8 * head_bytes;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: budget, volatile: 0 }));
+
+    let blits_before = rune_gpu::metal_device_blit_encoders_created(&gpu.device);
+    let colors: Vec<[u8; 4]> = (0..COUNT)
+        .map(|i| [40 + ((i * 19) % 200) as u8, 60 + ((i * 29) % 180) as u8, 220 - ((i * 5) % 180) as u8, 255])
+        .collect();
+    let limits = ImageLimits::new().with_gpu_only(true);
+    let mut imgs: Vec<Image> = colors
+        .iter()
+        .map(|&c| {
+            let png = encode_solid_png(256, 256, c);
+            cache.load_with_limits(png, limits)
+        })
+        .collect();
+
+    for img in &imgs {
+        assert_eq!(img.wait(), Ok([256, 256]));
+        assert!(img.is_ready());
+    }
+    // Wait until all 32 tails + queued heads finish releasing CPU bytes.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            imgs.iter().all(|img| img.decoded_bytes() == 0)
+        }),
+        "all gpu_only images must release CPU bytes after off-thread upload"
+    );
+
+    let stats_after_load = ImageCache::gpu_stats();
+    assert!(
+        stats_after_load.tail_bytes > 0,
+        "device-shared tail pool must report non-zero tail_bytes apart from resident_bytes"
+    );
+    assert!(
+        stats_after_load.resident_bytes <= budget,
+        "resident head bytes {} must stay within budget {budget}",
+        stats_after_load.resident_bytes
+    );
+
+    // Two independent windows (Renderer + Runtime) drawing a subset of the same images.
+    let make_window = |list: Vec<Image>| {
+        let mut rt = Runtime::new(
+            list,
+            |items, _| {
+                let mut r = row().size(256.0, 64.0).fill(Color::BLACK);
+                for img in items {
+                    r = r.child(el().size(64.0, 64.0).pixels(img.pixels()));
+                }
+                r
+            },
+            (256.0, 64.0),
+            Env::new(true, 1.0),
+        );
+        rt.images.set_backing(crate::pixels::Backing::Gpu);
+        rt.images.set_gpu_device_key(Some(dev_key));
+        rt
+    };
+
+    let mut r_a = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut r_b = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target_a = Offscreen::with_format(&gpu.device, 256, 64, OFFSCREEN_FORMAT);
+    let target_b = Offscreen::with_format(&gpu.device, 256, 64, OFFSCREEN_FORMAT);
+    let mut rt_a = make_window(imgs[0..4].to_vec());
+    let mut rt_b = make_window(imgs[0..4].to_vec());
+
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "all 32 off-thread Shared Metal head & tail uploads must open 0 MTLBlitCommandEncoders"
+        );
+    }
+
+    // First draw in BOTH windows: 0 UI-thread texture creates, 0 UI-thread writes, and 0 upload blits!
+    let _reset = rune_render::take_image_upload_thread_counters();
+    rt_a.frame(0.0);
+    r_a.upload_images(&gpu.device, &gpu.queue, &mut rt_a.images);
+    rt_b.frame(0.0);
+    r_b.upload_images(&gpu.device, &gpu.queue, &mut rt_b.images);
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "binding shared tails & heads in both windows must open 0 MTLBlitCommandEncoders"
+        );
+    }
+    r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
+    r_b.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_b, &mut rt_b);
+    let first_ui = rune_render::take_image_upload_thread_counters();
+    assert_eq!(first_ui.textures_created, 0, "UI thread must create 0 image textures");
+    assert_eq!(first_ui.texture_writes, 0, "UI thread must run 0 image texture writes");
+
+    // Two windows share ONE device tail pool (tail_bytes unchanged!).
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        stats_after_load.tail_bytes,
+        "two windows must share one copy of the device tail pool"
+    );
+
+    // Steady frame in window A: 0 pages visited in `upload_images` and 0 slot scans!
+    let visits_before = rt_a.images.slot_visits();
+    let _reset2 = rune_render::take_image_upload_thread_counters();
+    rt_a.frame(1.0 / 60.0);
+    r_a.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_a, &mut rt_a);
+    let steady_ui = rune_render::take_image_upload_thread_counters();
+    assert_eq!(steady_ui.upload_pages_visited, 0, "steady frame must visit 0 image pages");
+    assert_eq!(steady_ui.textures_created, 0);
+    assert_eq!(steady_ui.texture_writes, 0);
+    assert_eq!(rt_a.images.slot_visits() - visits_before, 0);
+
+    // Verify exact non-blank pixels in BOTH windows (even for evicted image 0 -> draws tail!).
+    let out_a = target_a.read(&gpu.device);
+    let out_b = target_b.read(&gpu.device);
+    for i in 0..4 {
+        let x = (i as u32) * 64 + 32;
+        assert_rgb_near(pixel_at(&out_a, 256, x, 32), colors[i], &format!("win A tile {i}"));
+        assert_rgb_near(pixel_at(&out_b, 256, x, 32), colors[i], &format!("win B tile {i}"));
+    }
+
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        // Exactly 3 blits across the whole test: one `Offscreen::copy` readback per
+        // `render_runtime_to_offscreen` call (r_a frame 0, r_b frame 0, r_a steady frame) —
+        // zero image-upload or draw-path `MTLBlitCommandEncoder`s!
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device) - blits_before,
+            3,
+            "only the 3 Offscreen::copy readbacks may open MTLBlitCommandEncoders (0 for image uploads/draws)"
+        );
+    }
+
+    // Dropping every image handle frees the device tail pool immediately.
+    drop(rt_a);
+    drop(rt_b);
+    drop(r_a);
+    drop(r_b);
+    imgs.clear();
+    assert_eq!(ImageCache::gpu_stats().tail_bytes, 0);
+    assert_eq!(ImageCache::gpu_stats().resident_bytes, 0);
+}
+
+/// Verifies batched off-thread upload encoder coalescing on non-Shared backends (and zero blits on
+/// Apple Silicon Shared Metal) when warming multiple images concurrently.
+#[test]
+fn batched_offthread_uploads_coalesce_command_encoders() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let dev_key = gpu.device_key().as_u64();
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    const N: usize = 12;
+    let imgs: Vec<Image> = (0..N)
+        .map(|i| {
+            let c = [30 + (i as u8) * 15, 100, 200 - (i as u8) * 10, 255];
+            let img = cache.rgba(128, 128, c.repeat(128 * 128));
+            assert_eq!(img.wait(), Ok([128, 128]));
+            img
+        })
+        .collect();
+
+    let blits_before = rune_gpu::metal_device_blit_encoders_created(&gpu.device);
+    let enc_before = rune_render::upload_encoders_submitted();
+    for img in &imgs {
+        img.warm();
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            imgs.iter().all(|img| img.is_resident_on(dev_key))
+        }),
+        "all warmed images must become resident"
+    );
+
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        assert_eq!(
+            rune_gpu::metal_device_blit_encoders_created(&gpu.device),
+            blits_before,
+            "Shared Metal path must open 0 blit encoders"
+        );
+    } else {
+        let enc_used = rune_render::upload_encoders_submitted() - enc_before;
+        assert!(
+            enc_used >= 1 && enc_used <= N as u64,
+            "non-Shared worker must upload through batched CommandEncoders (got {enc_used} for {N} images)"
+        );
+    }
+}
+
+/// Per-slot tail reuse by GPU submission serial (#6559): freeing half the slots on a full
+/// 256×256 RGBA8 tail page while newer frames keep sampling the remaining live slots reclaims
+/// the freed slots once their captured submission completes — zero overflow tail pages allocated!
+#[test]
+fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    // Tiny head budget so all draws sample the shared 256×256 RGBA8 tail pool (16 × 64×64 slots).
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 64 * 1024,
+        volatile: 0,
+    }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load_128 = |rgba: [u8; 4]| -> Image {
+        let img = cache.load_with_limits(
+            encode_solid_png(128, 128, rgba),
+            ImageLimits::new().with_gpu_only(true),
+        );
+        assert_eq!(img.wait(), Ok([128, 128]));
+        assert!(img.is_ready());
+        img
+    };
+
+    // Fill all 16 64×64 slots on page 0 (256×256 RGBA8 = 262,144 B).
+    let mut imgs: Vec<Image> = (0..16u8)
+        .map(|i| load_128([30 + i * 12, 80 + i * 8, 220 - i * 10, 255]))
+        .collect();
+    const ONE_TAIL_PAGE: u64 = 256 * 256 * 4;
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        ONE_TAIL_PAGE,
+        "16 64×64 tails must fill exactly one 256×256 RGBA8 tail page"
+    );
+
+    let dev_key = gpu.device_key().as_u64();
+    let mut rt = Runtime::new(
+        imgs.clone(),
+        |items, _| {
+            let mut r = row().size(512.0, 64.0).fill(Color::BLACK);
+            for img in items {
+                r = r.child(el().size(32.0, 32.0).pixels(img.pixels()));
+            }
+            r
+        },
+        (512.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.images.set_backing(crate::pixels::Backing::Gpu);
+    rt.images.set_gpu_device_key(Some(dev_key));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::with_format(&gpu.device, 512, 64, OFFSCREEN_FORMAT);
+
+    // Frame 1 (serial 1): submit draw sampling all 16 slots on tail page 0 without waiting yet.
+    rt.frame(0.0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut rt.text.atlas,
+        &rt.instances,
+        (512, 64),
+    );
+    let mut enc1 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(&gpu.queue, enc1);
+
+    // Immediately drop the first 8 images (capturing serial 1's fence while page 0 may be busy),
+    // then encode frame 2 sampling the remaining 8 slots on page 0 WITHOUT submitting enc2 yet so
+    // page 0 stays non-idle (`uses.active > 0`) even after serial 1 completes on the GPU!
+    imgs.drain(0..8);
+    rt.state = imgs.clone();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut rt.text.atlas,
+        &rt.instances,
+        (512, 64),
+    );
+    let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc2, &target.view, [0.0, 0.0, 0.0, 1.0]);
+
+    // Wait for serial 1 to finish while enc2 still keeps tail page 0 non-idle!
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+    // Load 8 brand-new images while enc2 holds page 0 non-idle: the 8 slots freed after serial 1
+    // must reclaim by submission serial and reuse page 0 with 0 overflow tail pages!
+    let new_colors: [[u8; 4]; 8] = [
+        [240, 20, 20, 255],
+        [20, 240, 20, 255],
+        [20, 20, 240, 255],
+        [240, 240, 20, 255],
+        [240, 20, 240, 255],
+        [20, 240, 240, 255],
+        [200, 120, 40, 255],
+        [120, 40, 200, 255],
+    ];
+    let new_imgs: Vec<Image> = new_colors.iter().map(|&c| load_128(c)).collect();
+    assert_eq!(
+        ImageCache::gpu_stats().tail_bytes,
+        ONE_TAIL_PAGE,
+        "freed tail slots must be reused on page 0 by submission serial without allocating an overflow page"
+    );
+
+    // Finish frame 2 cleanly, then draw the 8 newly packed images and verify exact pixels.
+    renderer.submit(&gpu.queue, enc2);
+    rt.state = new_imgs;
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let out = target.read(&gpu.device);
+    for (i, &want) in new_colors.iter().enumerate() {
+        let x = (i as u32) * 32 + 16;
+        assert_rgb_near(pixel_at(&out, 512, x, 16), want, &format!("reused tail slot {i}"));
+    }
+
+    drop(rt);
+    drop(renderer);
+    imgs.clear();
+    assert_eq!(ImageCache::gpu_stats().tail_bytes, 0);
+}

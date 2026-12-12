@@ -273,6 +273,7 @@ impl OverlayCore {
                 self.advance(app);
             }
         }
+        let _ = self.file_dialog_due(app);
         if app.rt().live_pending() || app.rt().text.async_fallbacks_ready() {
             self.dirty = true;
             self.release_frame_hold();
@@ -299,23 +300,18 @@ impl OverlayCore {
         if let Some(inhibit) = requests.inhibit_shortcuts {
             self.options.inhibit_shortcuts = inhibit;
         }
+        let mut suspend_policy_changed = false;
+        if let Some(suspend) = requests.suspend_during_file_dialog
+            && self.suspend_during_file_dialog != suspend
+        {
+            self.suspend_during_file_dialog = suspend;
+            suspend_policy_changed = true;
+        }
         if let Some(area) = requests.outside.clone() {
             self.outside_area = area;
         }
         if let Some(follow) = requests.follow_pointer {
             self.options.follow_pointer = follow;
-            #[cfg(target_os = "macos")]
-            if let Some(panel) = &self.panel {
-                panel.set_follow_pointer(follow);
-            }
-            #[cfg(target_os = "windows")]
-            if let Some(native) = &mut self.native {
-                native.set_follow_pointer(follow);
-            }
-            #[cfg(x11)]
-            if let Some(x11) = &self.x11 {
-                x11.set_follow_pointer(follow);
-            }
         }
         let reset_position = self.position_owner.apply_requests(&requests);
         let prev_stretched = self.compositor_sized_axes();
@@ -350,7 +346,7 @@ impl OverlayCore {
             not(any(target_os = "macos", target_os = "ios", target_os = "android"))
         ))]
         if recreate_layer {
-            self.hide(app);
+            self.hide_fading_inner(app, Duration::ZERO);
         }
         let layer_delta = self.wayland_layer.apply_requests(
             requests.wayland_layer,
@@ -398,8 +394,35 @@ impl OverlayCore {
                 }
             }
         }
+        let prev_policy = self.pointer_edge;
+        let policy_changed = requests.pointer_edge.is_some_and(|p| p != prev_policy);
+        if let Some(policy) = requests.pointer_edge {
+            self.pointer_edge = policy;
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            if policy_changed && let Some(layer) = self.active_layer_mut() { layer.set_pointer_edge(policy); }
+        }
+        let reposition_policy = policy_changed
+            && self.position_owner.is_managed()
+            && self.options.placement.is_some_and(|p| p.pointer_offset().is_some());
+        let policy_bounds_changed = cfg!(target_os = "windows")
+            && reposition_policy
+            && (prev_policy == crate::PointerEdgePolicy::AllowOverflow || self.pointer_edge == crate::PointerEdgePolicy::AllowOverflow);
         if let Some(display) = requests.display {
             self.options.display = display;
+        }
+        if options_changed {
+            self.last_pointer = None;
+        }
+        if options_changed || requests.follow_pointer == Some(true) {
+            self.clear_pinned_display();
+        }
+        if requests.follow_pointer.is_some()
+            || options_changed
+            || policy_changed
+            || requests.refollow
+            || reset_position
+        {
+            self.sync_native_follow();
         }
         self.apply_wake(app, requests.woken);
         let mut at = self.at;
@@ -425,7 +448,7 @@ impl OverlayCore {
             }
         }
         at.size = size.unwrap_or(at.size);
-        if at != self.at || options_changed || layer_changed || reset_position {
+        if at != self.at || options_changed || layer_changed || reset_position || reposition_policy {
             self.at = at;
             let newly_stretched = (next_stretched.width && !prev_stretched.width)
                 || (next_stretched.height && !prev_stretched.height);
@@ -436,6 +459,7 @@ impl OverlayCore {
             if self.sizing_active()
                 && (requests.size.is_some()
                     || options_changed
+                    || policy_bounds_changed
                     || span_changed
                     || pre_configure_insets_changed
                     || requests.edge.is_some()
@@ -558,9 +582,13 @@ impl OverlayCore {
             requests.keys,
         );
         match requests.visibility {
-            Some(Visibility::Show(fade)) => self.show_fading(app, event_loop, fade),
+            Some(Visibility::Show(fade)) => self.show_or_suspend(app, event_loop, fade),
             Some(Visibility::Hide(fade)) => self.hide_fading(app, fade),
-            None => {}
+            None => {
+                if suspend_policy_changed {
+                    self.on_suspend_policy_changed(app, event_loop);
+                }
+            }
         }
         #[cfg(all(
             unix,
@@ -568,7 +596,7 @@ impl OverlayCore {
         ))]
         if recreate_layer && self.surface.live().is_none() && !self.has_pending_layer() {
             if layer_was_visible && !matches!(requests.visibility, Some(Visibility::Hide(_))) {
-                self.show_fading(app, event_loop, Duration::ZERO);
+                self.show_or_suspend(app, event_loop, Duration::ZERO);
             } else if self.options.prewarm {
                 self.prepare(app, event_loop, false);
             }
@@ -583,17 +611,39 @@ impl OverlayCore {
             self.dirty = true;
             self.release_frame_hold();
         }
-        if requests.refollow
-            && self.presence.shown()
-            && let Some(point) = super::placement::sample_pointer(event_loop)
-        {
-            self.refollow(app, event_loop, point);
+        if requests.refollow && self.presence.shown() {
+            if let Some(point) = super::placement::sample_pointer(event_loop) {
+                self.refollow(app, event_loop, point);
+                #[cfg(any(target_os = "windows", x11))]
+                if self
+                    .options
+                    .placement
+                    .is_some_and(OverlayPlacement::is_follow_pointer)
+                {
+                    self.reposition_at_pointer(app, event_loop, point);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if self
+                .options
+                .placement
+                .is_some_and(OverlayPlacement::is_follow_pointer)
+                && let Some(panel) = &self.panel
+            {
+                panel.place_sized(self.at, &self.options, self.sizing.mode, self.pointer_edge);
+                self.sync_live_origin(app.rt_mut());
+            }
         }
         self.apply_input(app.rt());
         self.drain_injected_pointers(app);
-        if self.frameless() && (app.rt().has_input_waiting() || app.rt().drag_ends_pending()) {
+        let _ = self.take_shell_close(app);
+        if self.frameless()
+            && !self.dialog_suspend.is_suspended()
+            && (app.rt().has_input_waiting() || app.rt().drag_ends_pending())
+        {
             self.advance(app);
         }
+        self.open_file_dialog(app);
         if self.presence.shown() {
             #[cfg(target_os = "macos")]
             if let Some(panel) = &self.panel {

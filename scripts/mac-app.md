@@ -3,9 +3,10 @@
 `scripts/mac-app --name Demo --id com.example.demo --exe demo --bin target/release/demo`
 stages and signs a bundle beside its destination, asks the running app to quit,
 atomically exchanges the bundles, then launches the replacement. `--icon`,
-`--scheme`, `--mic`, `--wait-idle SECONDS`, `MAC_APP_SIGN`, and arguments after `--`
-work as before. Launches are normal, not occluded: an occluded first frame can
-prevent Rune from reaching readiness.
+`--scheme`, `--document-type`, `--import-type`, `--mic`, `--wait-idle SECONDS`,
+`MAC_APP_SIGN`, and arguments after `--` configure the bundle and relaunch.
+Launches are normal, not occluded: an occluded first frame can prevent Rune from
+reaching readiness.
 
 Use `--bundle path/to/Demo.app` instead of `--bin` to install an already signed
 bundle. `--only-relaunch` updates a closed app without opening it. When no explicit
@@ -39,7 +40,22 @@ never force-quit.
   - `NSHighResolutionCapable`: `true`
   - `CFBundleURLTypes` (when `--scheme` is given, with `CFBundleURLName` set to
     `<id>` and `CFBundleURLSchemes` set to `[<scheme>]`)
+  - `CFBundleDocumentTypes` and `UTExportedTypeDeclarations` (for each repeatable
+    `--document-type <uti>:<extension>[:<role>]`: writes a `CFBundleDocumentTypes`
+    entry with `CFBundleTypeName` `<uti>`, `LSItemContentTypes` `[<uti>]`,
+    `CFBundleTypeRole` `<role>` defaulting to `Viewer`, and `LSHandlerRank`
+    `Owner`, plus a `UTExportedTypeDeclarations` entry with `UTTypeIdentifier`
+    and `UTTypeDescription` `<uti>`, `UTTypeConformsTo`
+    `["public.data", "public.content"]`, and `public.filename-extension` tags;
+    `<extension>` may be comma-separated and strips an optional leading `.`)
+  - `CFBundleDocumentTypes` for existing system types (for each repeatable
+    `--import-type <uti>[:<role>]`: writes only a `CFBundleDocumentTypes` entry
+    with `CFBundleTypeRole` `<role>` defaulting to `Viewer` and `LSHandlerRank`
+    `Alternate`)
   - `NSMicrophoneUsageDescription` (when `--mic` is given)
+- Registers the installed bundle with `lsregister -f` when `--scheme`,
+  `--document-type`, or `--import-type` is given so LaunchServices picks up URL
+  schemes and document types for `App::on_open_url` and `App::on_open_files`.
 - Signs the bundle with `codesign --force --sign <identity>`, where `<identity>`
   is `MAC_APP_SIGN` if set or ad hoc (`-`) otherwise. It does not pass
   `--options runtime`, `--timestamp`, or `--entitlements`. If signing with

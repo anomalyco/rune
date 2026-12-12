@@ -386,6 +386,16 @@ impl crate::runtime::selection::caret::TextInputState {
             && from.5 == phase.dragging()
     }
 
+    /// Whether `selection_changes` has a changed basis to scan for `commits`.
+    #[inline]
+    pub(in crate::runtime) fn selection_basis_changed(&self, commits: u64) -> bool {
+        !self
+            .sel_heard
+            .from
+            .as_ref()
+            .is_some_and(|f| self.same_selection_basis(commits, f))
+    }
+
     fn selection_basis(&self, commits: u64) -> Basis {
         let phase = &self.selectable.phase;
         let sel = phase.selection();

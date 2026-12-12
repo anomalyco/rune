@@ -464,38 +464,17 @@ impl GpuSinkDriver {
         Ok(true)
     }
 }
-impl super::frame::HeadlessLoop<'_> {
+impl super::frame::HeadlessGpu {
     #[inline]
-    pub(super) fn requested_gpu_format(&self) -> Option<wgpu::TextureFormat> {
-        self.gpu_sink.as_ref().and_then(GpuSinkDriver::requested_format)
-    }
-
-    #[inline]
-    pub(super) fn gpu_encode(&self) -> CaptureEncode {
-        self.gpu_sink.as_ref().map_or(CaptureEncode::Native, GpuSinkDriver::encode)
-    }
-
-    #[inline]
-    pub(super) fn has_hdr_gpu_encode(&self) -> bool {
-        self.gpu_encode().is_hdr()
-    }
-
-    #[inline]
-    pub(super) fn sink_gpu_format(&self) -> wgpu::TextureFormat {
-        resolve_capture_plan(self.requested_gpu_format(), self.gpu_encode(), self.renderer.srgb_blend())
-            .sink_format
-    }
-
-    #[inline]
-    pub(super) fn new_target(&self, width: u32, height: u32) -> Offscreen {
-        let wants_snap = self.args.snap.is_some();
-        let shutter_active = self.args.shutter.is_some_and(super::shutter::Shutter::is_active);
-        let hdr_encode = self.has_hdr_gpu_encode();
+    pub(super) fn new_target(&self, args: &crate::tooling::Args, width: u32, height: u32) -> Offscreen {
+        let wants_snap = args.snap.is_some();
+        let shutter_active = args.shutter.is_some_and(super::shutter::Shutter::is_active);
+        let hdr_encode = self.gpu_sink.as_ref().is_some_and(|d| d.encode().is_hdr());
         let copy_dst = (wants_snap
             && !hdr_encode
-            && self.args.until_idle.is_some()
-            && self.args.at.is_none()
-            && self.args.at_mark.is_none())
+            && args.until_idle.is_some()
+            && args.at.is_none()
+            && args.at_mark.is_none())
             || (shutter_active && hdr_encode);
         make_headless_target_with_binding(
             &self.gpu.device,
@@ -507,6 +486,34 @@ impl super::frame::HeadlessLoop<'_> {
             hdr_encode,
         )
     }
+}
+
+impl super::frame::HeadlessLoop<'_> {
+    #[inline]
+    pub(super) fn has_gpu_sink(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|g| g.gpu_sink.is_some())
+    }
+
+    #[inline]
+    pub(super) fn requested_gpu_format(&self) -> Option<wgpu::TextureFormat> {
+        self.gpu.as_ref().and_then(|g| g.gpu_sink.as_ref()).and_then(GpuSinkDriver::requested_format)
+    }
+
+    #[inline]
+    pub(super) fn gpu_encode(&self) -> CaptureEncode {
+        self.gpu.as_ref().and_then(|g| g.gpu_sink.as_ref()).map_or(CaptureEncode::Native, GpuSinkDriver::encode)
+    }
+
+    #[inline]
+    pub(super) fn has_hdr_gpu_encode(&self) -> bool {
+        self.gpu_encode().is_hdr()
+    }
+
+    #[inline]
+    pub(super) fn sink_gpu_format(&self) -> wgpu::TextureFormat {
+        let srgb_blend = self.gpu.as_ref().is_none_or(|g| g.renderer.srgb_blend());
+        resolve_capture_plan(self.requested_gpu_format(), self.gpu_encode(), srgb_blend).sink_format
+    }
 
     pub(super) fn acquire_gpu_frame_for_shutter(
         &mut self,
@@ -514,12 +521,13 @@ impl super::frame::HeadlessLoop<'_> {
         time_s: f64,
     ) -> Option<AcquiredGpuFrame> {
         let in_range = k >= self.start_frame && k < self.start_frame.saturating_add(self.frames);
-        if !in_range || self.error.is_some() {
+        if !in_range || self.error.is_some() || !self.has_gpu_sink() {
             return None;
         }
         let hdr_encode = self.has_hdr_gpu_encode();
         let encode = self.gpu_encode();
         let format = self.sink_gpu_format();
+        let srgb_blend = self.gpu.as_ref().is_none_or(|g| g.renderer.srgb_blend());
         let required_usage = if hdr_encode {
             wgpu::TextureUsages::RENDER_ATTACHMENT
         } else {
@@ -532,18 +540,20 @@ impl super::frame::HeadlessLoop<'_> {
             index: k - self.start_frame,
             time_s,
             format,
-            color: encode.color_info(format, self.renderer.srgb_blend()),
+            color: encode.color_info(format, srgb_blend),
             required_usage,
         };
-        match self.gpu_sink.as_mut() {
-            Some(driver) => match driver.acquire(&self.gpu.device, request) {
-                Ok(frame) => Some(frame),
-                Err(err) => {
-                    self.error.get_or_insert(err);
-                    None
-                }
-            },
-            None => None,
+        let acquired = {
+            let g = self.gpu.as_mut()?;
+            let driver = g.gpu_sink.as_mut()?;
+            driver.acquire(&g.gpu.device, request)
+        };
+        match acquired {
+            Ok(frame) => Some(frame),
+            Err(err) => {
+                self.error.get_or_insert(err);
+                None
+            }
         }
     }
 
@@ -557,13 +567,13 @@ impl super::frame::HeadlessLoop<'_> {
         let hdr_encode = self.has_hdr_gpu_encode();
         let copy_for_implicit_snap = in_range
             && !hdr_encode
-            && self.gpu_sink.is_some()
+            && self.has_gpu_sink()
             && self.args.snap.is_some()
             && self.args.until_idle.is_some()
             && k < self.snap_frame
             && self.args.at.is_none()
             && self.args.at_mark.is_none();
-        if !in_range || self.error.is_some() {
+        if !in_range || self.error.is_some() || !self.has_gpu_sink() {
             return (None, copy_for_implicit_snap);
         }
         let mut required_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -572,6 +582,7 @@ impl super::frame::HeadlessLoop<'_> {
         }
         let encode = self.gpu_encode();
         let format = self.sink_gpu_format();
+        let srgb_blend = self.gpu.as_ref().is_none_or(|g| g.renderer.srgb_blend());
         let request = GpuFrameRequest {
             width: self.wp,
             height: self.hp,
@@ -579,44 +590,56 @@ impl super::frame::HeadlessLoop<'_> {
             index: k - self.start_frame,
             time_s,
             format,
-            color: encode.color_info(format, self.renderer.srgb_blend()),
+            color: encode.color_info(format, srgb_blend),
             required_usage,
         };
-        let frame = match self.gpu_sink.as_mut() {
-            Some(driver) => match driver.acquire(&self.gpu.device, request) {
-                Ok(frame) => Some(frame),
-                Err(err) => {
-                    self.error.get_or_insert(err);
-                    None
-                }
-            },
-            None => None,
+        let acquired = {
+            let Some(g) = self.gpu.as_mut() else { return (None, copy_for_implicit_snap) };
+            let Some(driver) = g.gpu_sink.as_mut() else { return (None, copy_for_implicit_snap) };
+            driver.acquire(&g.gpu.device, request)
+        };
+        let frame = match acquired {
+            Ok(frame) => Some(frame),
+            Err(err) => {
+                self.error.get_or_insert(err);
+                None
+            }
         };
         (frame, copy_for_implicit_snap)
     }
 
     pub(super) fn reblend_offscreen(&mut self, rt: &mut crate::runtime::RuntimeCore) {
+        if self.gpu.is_none() {
+            return;
+        }
         let plan = resolve_capture_plan(self.requested_gpu_format(), self.gpu_encode(), rt.srgb_blend());
         let (new_format, new_srgb) = (plan.render_format, plan.srgb_blend);
         rt.set_srgb_blend(new_srgb);
-        if self.target_format == new_format && self.renderer.srgb_blend() == new_srgb {
-            return;
+        let (args, wp, hp) = (self.args, self.wp, self.hp);
+        let mut sink_err = None;
+        if let Some(g) = self.gpu.as_mut() {
+            if g.target_format == new_format && g.renderer.srgb_blend() == new_srgb {
+                return;
+            }
+            if let Some(driver) = g.gpu_sink.as_mut()
+                && let Err(err) = driver.finish_in_flight(&g.gpu.device)
+            {
+                sink_err = Some(err);
+            }
+            g.target_format = new_format;
+            crate::window::rebuild_renderer_core(&g.gpu.device, &mut g.renderer, g.target_format, rt);
+            g.renderer.set_srgb_blend(new_srgb);
+            g.target = g.new_target(args, wp, hp);
+            if g.alpha.is_some() {
+                g.alpha = Some(crate::render::surface_alpha::AlphaSurface::new(&g.gpu.device, g.target_format, (wp, hp)));
+            }
+            if let Some((ov, ui)) = g.overlay.as_mut() {
+                ov.set_srgb_blend(new_srgb);
+                ui.set_format(&g.gpu.device, g.target_format);
+            }
         }
-        if let Some(driver) = self.gpu_sink.as_mut()
-            && let Err(err) = driver.finish_in_flight(&self.gpu.device)
-        {
+        if let Some(err) = sink_err {
             self.error.get_or_insert(err);
-        }
-        self.target_format = new_format;
-        crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, self.target_format, rt);
-        self.renderer.set_srgb_blend(new_srgb);
-        self.target = self.new_target(self.wp, self.hp);
-        if self.alpha.is_some() {
-            self.alpha = Some(crate::render::surface_alpha::AlphaSurface::new(&self.gpu.device, self.target_format, (self.wp, self.hp)));
-        }
-        if let Some((ov, ui)) = self.overlay.as_mut() {
-            ov.set_srgb_blend(new_srgb);
-            ui.set_format(&self.gpu.device, self.target_format);
         }
     }
 
@@ -625,14 +648,19 @@ impl super::frame::HeadlessLoop<'_> {
         encoder: &mut wgpu::CommandEncoder,
         gpu_frame: Option<&AcquiredGpuFrame>,
     ) {
+        let mut sink_err = None;
         if self.error.is_none()
-            && let Some(g) = gpu_frame
-            && let Some(driver) = self.gpu_sink.as_mut()
+            && let Some(gf) = gpu_frame
+            && let Some(g) = self.gpu.as_mut()
+            && let Some(driver) = g.gpu_sink.as_mut()
         {
-            driver.encode_hdr_frame(&self.gpu.device, &self.gpu.queue, encoder, &self.target.view, g);
-            if let Err(err) = driver.before_submit(encoder, &g.request) {
-                self.error.get_or_insert(err);
+            driver.encode_hdr_frame(&g.gpu.device, &g.gpu.queue, encoder, &g.target.view, gf);
+            if let Err(err) = driver.before_submit(encoder, &gf.request) {
+                sink_err = Some(err);
             }
+        }
+        if let Some(err) = sink_err {
+            self.error.get_or_insert(err);
         }
     }
 
@@ -645,17 +673,24 @@ impl super::frame::HeadlessLoop<'_> {
             if !shot.dump && !shot.video && !shot.sink {
                 self.gpu_only_frames += 1;
             }
-            if let Some(driver) = self.gpu_sink.as_mut() {
-                driver.submitted(&self.gpu.queue, frame);
+            if let Some(g) = self.gpu.as_mut()
+                && let Some(driver) = g.gpu_sink.as_mut()
+            {
+                driver.submitted(&g.gpu.queue, frame);
             }
         }
     }
 
     pub(super) fn poll_gpu_sink(&mut self) {
+        let mut sink_err = None;
         if self.error.is_none()
-            && let Some(driver) = self.gpu_sink.as_mut()
-            && let Err(err) = driver.try_ready(&self.gpu.device)
+            && let Some(g) = self.gpu.as_mut()
+            && let Some(driver) = g.gpu_sink.as_mut()
+            && let Err(err) = driver.try_ready(&g.gpu.device)
         {
+            sink_err = Some(err);
+        }
+        if let Some(err) = sink_err {
             self.error.get_or_insert(err);
         }
     }

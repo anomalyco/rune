@@ -469,6 +469,7 @@ impl<S: 'static> Runtime<S> {
         }
         let handle = crate::WindowHandle::new(self.core().window_key().unwrap_or("main"));
         if self.core().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ready(&handle);
             })) {

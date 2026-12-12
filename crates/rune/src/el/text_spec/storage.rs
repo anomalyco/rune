@@ -121,6 +121,7 @@ pub(crate) struct TextRare {
     pub(crate) text_shadows: Vec<TextShadow>,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) text_gradient: Option<Box<crate::Gradient>>,
+    pub(crate) text_path: Option<Box<super::TextPath>>,
 }
 
 impl TextCold {
@@ -178,6 +179,7 @@ impl Empty for TextRare {
         pills: Vec::new(), isolates: Vec::new(), pill_colors: None,
         rich_style: None, text_stroke: None, text_shadows: Vec::new(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
+        text_path: None,
     };
 }
 
@@ -197,7 +199,9 @@ impl TextRare {
             + vec_cap_bytes(&self.font_features) + vec_cap_bytes(&self.inline_boxes) + vec_cap_bytes(&self.inline_anchors)
             + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.highlights) + vec_cap_bytes(&self.line_fills)
             + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
-            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.text_gradient);
+            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.text_gradient)
+            + opt_box_bytes(&self.text_path)
+            + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes);
         if let Some(src) = &self.source {
             bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
         }
@@ -212,6 +216,7 @@ impl TextRare {
             bytes = bytes.saturating_add(s.capacity());
         }
         for p in &self.pills { bytes = bytes.saturating_add(opt_box_bytes(&p.bare)); }
+        for s in &self.span_styles { bytes = bytes.saturating_add(s.heap_bytes()); }
         bytes
     }
 }

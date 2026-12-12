@@ -242,6 +242,13 @@ fn page_stack_trim_memory_reclaims_caches_and_invokes_hooks_in_order() {
     assert!(log.lock().unwrap().is_empty(), "Soft must not invoke on_rest or on_memory_warning");
     {
         let core = stack.top_runtime_core().unwrap();
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        assert!(
+            core.text.cached_layout_count() >= 80,
+            "desktop Soft trim_unused keeps recent stale text layouts warm within STALE_BYTES: {}",
+            core.text.cached_layout_count(),
+        );
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         assert!(
             core.text.cached_layout_count() <= 4,
             "Soft trim_unused evicted stale text layouts: {}",

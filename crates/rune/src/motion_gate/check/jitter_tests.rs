@@ -173,34 +173,73 @@ fn motion_gate_pixel_jitter_rule_catches_stationary_glyph_and_box_shifts() {
 }
 
 #[test]
-fn stationary_text_label_1px_glyph_snap_passes_pixel_jitter() {
+fn stationary_text_label_1px_glyph_jitter_triggers_pixel_jitter() {
     for scale in [1.0f32, 1.5, 2.0] {
         let (els, base_paints) = sample_scene(label_view, scale);
         let label_path = path_of(&els, "label");
 
-        // Exact rect, painted box, and scale all hold still while glyph quads snap by 1.00 px
-        // across frames (outer y snap on frame 2, back on frame 3; interior x snap on frame 4,
-        // back on frame 5), matching macOS/CoreText integer-pixel rasterization snaps.
-        let mut rec = motion_gate::Recording::new((400.0, 200.0), 60.0);
-        rec.start = 0;
-        for step in 0..6usize {
-            rec.commits(false, 0);
+        // A 1.00 px glyph shift on a stationary text row must never be silently ignored on
+        // virtual-clock runs.
+        let mut rec_y = motion_gate::Recording::new((400.0, 200.0), 60.0);
+        rec_y.start = 0;
+        for step in 0..4usize {
+            rec_y.commits(false, 0);
             let mut paints = base_paints.clone();
-            if let Some(p) = paints.get_mut(&(label_path.clone(), false))
+            if step == 2
+                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
                 && let Some(ref mut g) = p.glyph_px
             {
-                if step == 2 {
-                    shift_glyph_y(g, 1.0);
-                } else if step == 4 {
-                    shift_mid_glyph_x(g, 1.0);
-                }
+                shift_glyph_y(g, 1.0);
             }
-            rec.sample_with(&els, Some(&paints));
+            rec_y.sample_with(&els, Some(&paints));
         }
-        let findings = pixel_jitter_findings(&rec);
+        let findings_y = pixel_jitter_findings(&rec_y);
+        assert_eq!(
+            findings_y.len(),
+            1,
+            "scale={scale}: 1.00 px stationary glyph y jitter must trigger pixel-jitter: {findings_y:?}"
+        );
+        assert_eq!(findings_y[0].frame, 2, "{findings_y:?}");
+
+        // Interior 1.00 px glyph shift on a stationary text label is also caught.
+        let mut rec_x = motion_gate::Recording::new((400.0, 200.0), 60.0);
+        rec_x.start = 0;
+        for step in 0..4usize {
+            rec_x.commits(false, 0);
+            let mut paints = base_paints.clone();
+            if step == 2
+                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
+                && let Some(ref mut g) = p.glyph_px
+            {
+                shift_mid_glyph_x(g, 1.0);
+            }
+            rec_x.sample_with(&els, Some(&paints));
+        }
+        let findings_x = pixel_jitter_findings(&rec_x);
+        assert_eq!(
+            findings_x.len(),
+            1,
+            "scale={scale}: 1.00 px interior glyph jitter must trigger pixel-jitter: {findings_x:?}"
+        );
+        assert_eq!(findings_x[0].frame, 2, "{findings_x:?}");
+
+        // Sub-threshold (< 0.25 px) sub-pixel variance still passes cleanly.
+        let mut rec_sub = motion_gate::Recording::new((400.0, 200.0), 60.0);
+        rec_sub.start = 0;
+        for step in 0..4usize {
+            rec_sub.commits(false, 0);
+            let mut paints = base_paints.clone();
+            if step == 2
+                && let Some(p) = paints.get_mut(&(label_path.clone(), false))
+                && let Some(ref mut g) = p.glyph_px
+            {
+                shift_glyph_y(g, 0.15);
+            }
+            rec_sub.sample_with(&els, Some(&paints));
+        }
         assert!(
-            findings.is_empty(),
-            "scale={scale}: 1.00 px glyph snap on stationary text label must pass pixel-jitter: {findings:?}"
+            pixel_jitter_findings(&rec_sub).is_empty(),
+            "scale={scale}: sub-threshold 0.15 px shift must pass"
         );
     }
 }
@@ -283,7 +322,7 @@ fn stationary_text_label_over_1px_pixel_shift_still_triggers_pixel_jitter() {
     assert_eq!(jump_findings[0].frame, 2, "{jump_findings:?}");
     assert!(jump_findings[0].detail.contains("glyph"), "{jump_findings:?}");
 
-    // 2. Cumulative +1.0 px then +1.0 px stationary glyph drift (2.0 px total): caught.
+    // 2. Cumulative sub-threshold +0.18 px then +0.18 px stationary glyph drift (0.36 px total): caught on frame 3.
     let mut rec_creep = motion_gate::Recording::new((400.0, 200.0), 60.0);
     rec_creep.start = 0;
     for step in 0..4usize {
@@ -291,8 +330,8 @@ fn stationary_text_label_over_1px_pixel_shift_still_triggers_pixel_jitter() {
         let mut paints = base_paints.clone();
         let shift = match step {
             0 | 1 => 0.0,
-            2 => 1.0,
-            _ => 2.0,
+            2 => 0.18,
+            _ => 0.36,
         };
         if shift > 0.0
             && let Some(p) = paints.get_mut(&(label_path.clone(), false))
@@ -303,7 +342,7 @@ fn stationary_text_label_over_1px_pixel_shift_still_triggers_pixel_jitter() {
         rec_creep.sample_with(&els, Some(&paints));
     }
     let creep_findings = pixel_jitter_findings(&rec_creep);
-    assert_eq!(creep_findings.len(), 1, "2.0 px cumulative stationary glyph drift must trigger pixel-jitter: {creep_findings:?}");
+    assert_eq!(creep_findings.len(), 1, "cumulative stationary glyph drift must trigger pixel-jitter: {creep_findings:?}");
     assert_eq!(creep_findings[0].frame, 3, "{creep_findings:?}");
 
     // 3. Stationary label whose painted box_px shifts by 1.0 px while exact_px holds still: caught.

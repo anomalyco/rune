@@ -8,9 +8,21 @@ fn layer_host_options_defaults_to_opaque_and_toggles() {
     assert!(!default_opts.is_transparent());
     assert_eq!(default_opts, LayerHostOptions::new());
 
+    assert_eq!(default_opts.requested_frame_latency(), None);
+
     let transparent_opts = default_opts.transparent(true);
     assert!(transparent_opts.is_transparent());
     assert!(!transparent_opts.transparent(false).is_transparent());
+
+    assert_eq!(default_opts.frame_latency(0).requested_frame_latency(), Some(1));
+    assert_eq!(default_opts.frame_latency(1).requested_frame_latency(), Some(1));
+    assert_eq!(default_opts.frame_latency(2).requested_frame_latency(), Some(2));
+    assert_eq!(default_opts.frame_latency(3).requested_frame_latency(), Some(2));
+    assert_eq!(default_opts.frame_latency(u32::MAX).requested_frame_latency(), Some(2));
+
+    let combined = LayerHostOptions::new().transparent(true).frame_latency(1);
+    assert!(combined.is_transparent());
+    assert_eq!(combined.requested_frame_latency(), Some(1));
 }
 
 #[test]

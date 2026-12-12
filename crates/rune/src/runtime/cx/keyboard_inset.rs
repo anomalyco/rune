@@ -481,8 +481,13 @@ impl RuntimeCore {
     }
 
     /// Dismisses an open software keyboard on scroll drag (`OnDrag`): latches a host dismiss
-    /// request, blurs any active editable focus, and smoothly animates `keyboard_inset` to `0.0`.
+    /// request, blurs any active editable focus, and—except on web where live `visualViewport`
+    /// samples track the real browser dismissal—smoothly animates `keyboard_inset` to `0.0`.
     fn trigger_keyboard_dismiss_on_drag(&mut self) {
+        self.trigger_keyboard_dismiss_on_drag_with_anim(!cfg!(target_arch = "wasm32"));
+    }
+
+    fn trigger_keyboard_dismiss_on_drag_with_anim(&mut self, animate_inset: bool) {
         let open = self.host.keyboard_inset.target() > 0.0
             || self.host.keyboard_inset.current() > 0.0
             || self.keyboard_target().is_some();
@@ -493,13 +498,17 @@ impl RuntimeCore {
         if self.keyboard_target().is_some() {
             self.frame.queue.push(Action::Blur);
         }
-        let reduced = self.effective_keyboard_reduced_motion();
-        if self.host.animate_keyboard_inset(
-            0.0,
-            DEFAULT_KEYBOARD_ANIM_SECS,
-            KeyboardCurve::IosKeyboard,
-            reduced,
-        ) {
+        if animate_inset {
+            let reduced = self.effective_keyboard_reduced_motion();
+            if self.host.animate_keyboard_inset(
+                0.0,
+                DEFAULT_KEYBOARD_ANIM_SECS,
+                KeyboardCurve::IosKeyboard,
+                reduced,
+            ) {
+                self.commit.dirty = true;
+            }
+        } else {
             self.commit.dirty = true;
         }
     }

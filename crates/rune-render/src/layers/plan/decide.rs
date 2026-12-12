@@ -7,13 +7,23 @@ use super::{
 use crate::Blend;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::layers::MAX_RETAINED_TARGETS;
-use crate::layers::{MAX_SPARE_TARGETS, spare_bytes_for_bpp};
+#[cfg(test)]
+use crate::layers::spare_bytes_for_bpp;
+use crate::layers::SparePolicy;
 
 /// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`), used alike
 /// when keeping a slot's target, handing one to a later layer, and claiming a parked spare.
 /// Exact-bucket targets always fit even when bucket rounding alone exceeds twice the layer's area,
 /// and the 2x area cap floors each axis to one bucket so tiny or thin layers keep a spare they
 /// claimed and do not thrash on every step.
+/// Buckets `bounds` to 64-pixel steps clamped to `max_target` so layers up to the device limit
+/// allocate within `max_target` instead of overflowing due to bucket rounding.
+#[inline]
+fn clamped_bucket_of(bounds: [f32; 4], max_target: u32) -> ([u32; 2], u32, u32) {
+    let (raw, width, height) = bucket_of(bounds);
+    ([raw[0].min(max_target), raw[1].min(max_target)], width, height)
+}
+
 fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool {
     size[0] >= width
         && size[1] >= height
@@ -45,6 +55,7 @@ impl Planner {
             pools,
             budget,
             MAX_RETAINED_TARGETS,
+            SparePolicy::STANDARD,
             isolate,
             max_dim,
             max_target,
@@ -58,11 +69,14 @@ impl Planner {
         pools: &Pools<'_, T>,
         budget: u64,
         max_caches: usize,
+        spare_policy: SparePolicy,
         isolate: bool,
         max_dim: u32,
         max_target: u32,
     ) {
         let bpp = pools.bpp;
+        let spare_cap = spare_policy.max_bytes_for_bpp(bpp);
+        let max_spare_targets = spare_policy.max_targets;
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
         self.slots.clear();
@@ -110,6 +124,28 @@ impl Planner {
                 from: Kept::Retained(at),
             });
         }
+        // Any layer directly scoping a visible non-normal `BlendMode` child must keep its own
+        // transparent offscreen backing instead of inlining into an opaque parent pass. Allocate
+        // the flag table only when at least one visible layer uses a non-normal blend mode.
+        let mut scopes_blend: Option<Vec<bool>> = None;
+        for layer in plan {
+            if layer.blend_mode.is_normal() || layer.planned == Planned::Hidden {
+                continue;
+            }
+            let r = rect_of(layer.edges);
+            if r[2] == 0.0 || r[3] == 0.0 {
+                continue;
+            }
+            if let Some(p) = layer.parent {
+                let flags = scopes_blend.get_or_insert_with(|| vec![false; plan.len()]);
+                flags[p] = true;
+            }
+        }
+        // Tracks isolation layers that scoped a non-normal `BlendMode` child but still exceeded
+        // `max_target` even after clamping to `vis` and had to fall back to `Disposition::Inline`.
+        // Their direct non-normal blend children are skipped rather than leaking onto the opaque
+        // backdrop. Allocated only on that rare overflow path.
+        let mut overflowed_blend_parent: Option<Vec<bool>> = None;
         // Settle every remaining layer's disposition and retained cache claims before assigning
         // targets, so an outgrown slot knows which later layers render offscreen and can take it.
         for (index, layer) in plan.iter().enumerate() {
@@ -118,11 +154,16 @@ impl Planner {
             }
             let rect = rect_of(layer.edges);
             let parent = layer.parent.map(|p| self.dispositions[p]);
+            let parent_overflowed_blend = !layer.blend_mode.is_normal()
+                && layer
+                    .parent
+                    .is_some_and(|p| overflowed_blend_parent.as_ref().is_some_and(|f| f[p]));
             // A layer inside a cache that composites from its texture, or inside a transparent one,
             // draws nothing: what a cache kept comes from its texture.
             if layer.planned == Planned::Hidden
                 || rect[2] == 0.0
                 || rect[3] == 0.0
+                || parent_overflowed_blend
                 || matches!(
                     parent,
                     Some(
@@ -154,6 +195,10 @@ impl Planner {
             }
             if layer.scroll_fade_blur.is_some() {
                 self.dispositions[index] = Disposition::ScrollFadeBlur { rect };
+                continue;
+            }
+            if layer.blur_atlas {
+                self.dispositions[index] = Disposition::BlurAtlas { rect };
                 continue;
             }
             let mut bounds = rect;
@@ -193,9 +238,9 @@ impl Planner {
                                     || prev_kept_bytes
                                         <= needed.saturating_add(budget.saturating_sub(active)));
                             let slot_empty_or_oversized = self.slots[index]
-                                .is_none_or(|s| pools.held(s).bytes > spare_bytes_for_bpp(bpp));
+                                .is_none_or(|s| pools.held(s).bytes > spare_cap);
                             if prev_fits || slot_empty_or_oversized {
-                                if self.park_slot_untrimmed(index, pools) {
+                                if self.park_slot_untrimmed(index, spare_cap, pools) {
                                     parked_needs_trim = true;
                                 }
                                 self.slots[index] = Some(self.kept.swap_remove(at));
@@ -226,6 +271,7 @@ impl Planner {
             // group draws straight into its parent too (`Renderer::draw_layer_range`). That keeps a
             // clipped pane's video in the window's own pass, where its own layer can show it.
             let scissor_clip = is_scissor_clip(layer.clip, layer.fade);
+            let has_blend_child = scopes_blend.as_ref().is_some_and(|flags| flags[index]);
             if cache.is_none()
                 && layer.shader.is_none()
                 && layer.mask.is_none()
@@ -233,6 +279,8 @@ impl Planner {
                 && layer.opacity == 1.0
                 && layer.blend == Blend::SourceOver
                 && layer.blend_mode.is_normal()
+                && !layer.isolated
+                && !has_blend_child
                 && !additive_parent
                 && layer.blur == 0.0
                 && layer.fade[3] == 0
@@ -243,10 +291,22 @@ impl Planner {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            let (bucket, width, height) = bucket_of(bounds);
+            let (_, mut width, mut height) = clamped_bucket_of(bounds, max_target);
+            // If an uncached layer's full bounds exceed `max_target` while its visible/clipped
+            // rect fits, clamp to `vis` so isolation (especially for Porter-Duff children) stays
+            // intact instead of falling back to `Disposition::Inline`.
+            if cache.is_none() && (width > max_target || height > max_target) {
+                let vis_bounds = rect_of(layer.vis);
+                let (_, vw, vh) = clamped_bucket_of(vis_bounds, max_target);
+                if vw > 0 && vh > 0 && vw <= max_target && vh <= max_target {
+                    bounds = vis_bounds;
+                    width = vw;
+                    height = vh;
+                }
+            }
             self.dispositions[index] = if width == 0 || height == 0 {
                 Disposition::Skip
-            } else if bucket[0] > max_target || bucket[1] > max_target {
+            } else if width > max_target || height > max_target {
                 // No texture that size can be made: drawn unisolated beats failing the frame.
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
@@ -267,8 +327,7 @@ impl Planner {
                     });
                 if first_log || first_emit {
                     let msg = format!(
-                        "layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
-                        bucket[0], bucket[1],
+                        "layer target {width}x{height} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
                     );
                     if first_log {
                         eprintln!("rune: {msg}");
@@ -282,6 +341,10 @@ impl Planner {
                             &msg,
                         );
                     }
+                }
+                if has_blend_child {
+                    let flags = overflowed_blend_parent.get_or_insert_with(|| vec![false; plan.len()]);
+                    flags[index] = true;
                 }
                 Disposition::Inline
             } else {
@@ -299,15 +362,15 @@ impl Planner {
         for (index, layer) in plan.iter().enumerate() {
             let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
-                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } => {
-                    if self.park_slot_untrimmed(index, pools) {
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
+                    if self.park_slot_untrimmed(index, spare_cap, pools) {
                         parked_needs_trim = true;
                     }
                     continue;
                 }
                 Disposition::Render { rect, cache } => (rect, cache.is_some()),
             };
-            let (bucket, width, height) = bucket_of(bounds);
+            let (bucket, width, height) = clamped_bucket_of(bounds, max_target);
             let reserved_cache_bytes = if is_cached {
                 u64::from(bucket[0]) * u64::from(bucket[1]) * bpp
             } else {
@@ -359,7 +422,7 @@ impl Planner {
                     }
                     break;
                 }
-                if let Some(later) = self.later_taker(index, held.size, pools) {
+                if let Some(later) = self.later_taker(index, held.size, max_target, pools) {
                     self.slots.swap(index, later);
                     self.moves.push(Move::Swap(index, later));
                     if plan[later].blur == 0.0 {
@@ -374,7 +437,6 @@ impl Planner {
                     // oscillating targets whose combined size exceeds `spare_cap`, while each
                     // fits on its own). Defer `trim_parked` until before any `Move::Create` or
                     // end of Pass 3 so later layers can still claim their spares first.
-                    let spare_cap = spare_bytes_for_bpp(bpp);
                     if held.bytes <= spare_cap {
                         let at = self
                             .parked
@@ -409,7 +471,7 @@ impl Planner {
                             }
                             parked_needs_trim = true;
                         } else {
-                            if self.park_slot_untrimmed(index, pools) {
+                            if self.park_slot_untrimmed(index, spare_cap, pools) {
                                 parked_needs_trim = true;
                             }
                             spare_missed = true;
@@ -458,7 +520,7 @@ impl Planner {
                     }
                     None => {
                         if parked_needs_trim {
-                            self.trim_parked(spare_bytes_for_bpp(bpp), pools);
+                            self.trim_parked(spare_cap, max_spare_targets, pools);
                             parked_needs_trim = false;
                         }
                         self.slots[index] = Some(Source::New(bucket));
@@ -478,7 +540,7 @@ impl Planner {
             }
         }
         if parked_needs_trim {
-            self.trim_parked(spare_bytes_for_bpp(bpp), pools);
+            self.trim_parked(spare_cap, max_spare_targets, pools);
         }
     }
 
@@ -501,26 +563,31 @@ impl Planner {
         &self,
         after: usize,
         size: [u32; 2],
+        max_target: u32,
         pools: &Pools<'_, T>,
     ) -> Option<usize> {
         ((after + 1)..self.dispositions.len()).find(|&later| {
             let Disposition::Render { rect, .. } = self.dispositions[later] else {
                 return false;
             };
-            let (bucket, width, height) = bucket_of(rect);
+            let (bucket, width, height) = clamped_bucket_of(rect, max_target);
             !self.slot_fits(later, width, height, bucket, pools)
                 && size_fits(size, width, height, bucket)
         })
     }
 
     /// Parks slot `index`'s target into `self.parked` without running spare-pool LRU eviction yet
-    /// (dropping it directly if it exceeds `spare_bytes_for_bpp(pools.bpp)`). Returns `true` when
-    /// a target was pushed onto `self.parked` and a subsequent `trim_parked` is required.
-    fn park_slot_untrimmed<T: Describe>(&mut self, index: usize, pools: &Pools<'_, T>) -> bool {
+    /// (dropping it directly if it exceeds `spare_cap`). Returns `true` when a target was pushed
+    /// onto `self.parked` and a subsequent `trim_parked` is required.
+    fn park_slot_untrimmed<T: Describe>(
+        &mut self,
+        index: usize,
+        spare_cap: u64,
+        pools: &Pools<'_, T>,
+    ) -> bool {
         let Some(source) = self.slots[index].take() else {
             return false;
         };
-        let spare_cap = spare_bytes_for_bpp(pools.bpp);
         if pools.held(source).bytes > spare_cap {
             self.moves.push(Move::DropSlot(index));
             return false;
@@ -531,10 +598,15 @@ impl Planner {
     }
 
     /// Evicts least recently used spares until `self.parked` fits within `spare_cap` and
-    /// `MAX_SPARE_TARGETS`.
-    fn trim_parked<T: Describe>(&mut self, spare_cap: u64, pools: &Pools<'_, T>) {
+    /// `max_spare_targets`.
+    fn trim_parked<T: Describe>(
+        &mut self,
+        spare_cap: u64,
+        max_spare_targets: usize,
+        pools: &Pools<'_, T>,
+    ) {
         let mut bytes = self.parked.bytes(pools);
-        while bytes > spare_cap || self.parked.len as usize > MAX_SPARE_TARGETS {
+        while bytes > spare_cap || self.parked.len as usize > max_spare_targets {
             let oldest = self.parked.oldest(pools);
             bytes -= self.parked.held(oldest, pools).bytes;
             self.parked.swap_remove(oldest);
@@ -593,7 +665,9 @@ mod tests {
             opacity: 0.5,
             blend: Blend::SourceOver,
             blend_mode: rune_core::BlendMode::Normal,
+            isolated: false,
             blur: 0.0,
+            blur_atlas: false,
             shader: None,
             mask: None,
             motion_blur: None,
@@ -1015,5 +1089,280 @@ mod tests {
             final_spare_bytes <= spare_cap,
             "final spare bytes {final_spare_bytes} must be <= {spare_cap}",
         );
+    }
+
+    #[test]
+    fn mobile_tbdr_inline_transition_parks_and_reclaims_fullscreen_sheet_spare() {
+        let mk = |size: [u32; 2], last_used: u64| {
+            HeldTarget(super::super::Held {
+                size,
+                bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
+                cache: None,
+                last_used,
+                content: [0.0; 2],
+            })
+        };
+        let sheet_bucket = [1280u32, 2752u32]; // 1220x2712 rounded to 64 px = 13.44 MiB SDR
+        let budget = crate::layers::default_cache_budget_for_bpp(4);
+        let inline_plan = [layer_with(1220.0, 2712.0, 1.0, 0.0, None)];
+        let offscreen_plan = [layer_with(1220.0, 2712.0, 0.9, 0.0, None)];
+
+        // 1. MOBILE_TBDR (16 MiB SDR cap): Offscreen -> Inline parks the 13.44 MiB target instead
+        //    of dropping it, and Inline -> Offscreen reclaims it from Spare without Move::Create.
+        let mut planner = Planner::default();
+        let slots_open = [Some(mk(sheet_bucket, 1))];
+        let pools_inline = Pools {
+            slots: &slots_open,
+            retained: &[],
+            spare: &[],
+            bpp: 4,
+        };
+        planner.decide_with_target_cap(
+            &inline_plan,
+            &pools_inline,
+            budget,
+            MAX_RETAINED_TARGETS,
+            SparePolicy::MOBILE_TBDR,
+            true,
+            4096,
+            16384,
+        );
+        assert_eq!(planner.dispositions, [Disposition::Inline]);
+        assert!(
+            planner.moves.contains(&Move::Park(0)),
+            "MOBILE_TBDR must park 1220x2712 target on Offscreen -> Inline: {:?}",
+            planner.moves,
+        );
+        assert!(
+            !planner.moves.contains(&Move::DropSlot(0)),
+            "MOBILE_TBDR must not drop 1220x2712 target on Offscreen -> Inline: {:?}",
+            planner.moves,
+        );
+        assert!(
+            !planner.moves.contains(&Move::Drop(Kept::Spare(0))),
+            "MOBILE_TBDR must not trim parked 13.44 MiB spare: {:?}",
+            planner.moves,
+        );
+
+        let slots_empty: [Option<HeldTarget>; 1] = [None];
+        let spare_parked = [mk(sheet_bucket, 1)];
+        let pools_reopen = Pools {
+            slots: &slots_empty,
+            retained: &[],
+            spare: &spare_parked,
+            bpp: 4,
+        };
+        planner.decide_with_target_cap(
+            &offscreen_plan,
+            &pools_reopen,
+            budget,
+            MAX_RETAINED_TARGETS,
+            SparePolicy::MOBILE_TBDR,
+            true,
+            4096,
+            16384,
+        );
+        assert!(
+            planner.moves.contains(&Move::Set {
+                slot: 0,
+                from: Kept::Spare(0),
+            }),
+            "MOBILE_TBDR must reclaim parked 1220x2712 target on Inline -> Offscreen: {:?}",
+            planner.moves,
+        );
+        assert!(
+            !planner.moves.iter().any(|m| matches!(m, Move::Create { .. })),
+            "MOBILE_TBDR must not allocate a fresh texture on reopen: {:?}",
+            planner.moves,
+        );
+
+        // 2. Desktop STANDARD (8 MiB SDR) and INTEGRATED_GPU (2 MiB SDR) keep dropping 13.44 MiB.
+        for policy in [SparePolicy::STANDARD, SparePolicy::INTEGRATED_GPU] {
+            planner.decide_with_target_cap(
+                &inline_plan,
+                &pools_inline,
+                budget,
+                MAX_RETAINED_TARGETS,
+                policy,
+                true,
+                4096,
+                16384,
+            );
+            assert!(
+                planner.moves.contains(&Move::DropSlot(0)),
+                "{policy:?} must drop 13.44 MiB target on Offscreen -> Inline: {:?}",
+                planner.moves,
+            );
+        }
+    }
+
+    fn plain_scissor_layer(
+        begin: u32,
+        end: u32,
+        parent: Option<usize>,
+        edges: [f32; 4],
+        clip: [f32; 4],
+        blend_mode: rune_core::BlendMode,
+        isolated: bool,
+    ) -> Layer {
+        Layer {
+            begin,
+            end,
+            parent,
+            edges,
+            vis: edges,
+            clip,
+            opacity: 1.0,
+            blend_mode,
+            isolated,
+            frame: edges,
+            ..oversized_layer()
+        }
+    }
+
+    #[test]
+    fn outer_scissor_layer_isolates_for_porter_duff_child_and_explicit_flag_but_inlines_normal() {
+        use rune_core::BlendMode;
+
+        let outer_bounds = [100.0, 100.0, 500.0, 180.0];
+        let inner_bounds = [100.0, 100.0, 500.0, 180.0];
+        let mut planner = Planner::default();
+
+        // 1. Integer-aligned outer layer + BlendMode::Normal child: both stay Disposition::Inline.
+        let normal_plan = [
+            plain_scissor_layer(0, 5, None, outer_bounds, outer_bounds, BlendMode::Normal, false),
+            plain_scissor_layer(2, 4, Some(0), inner_bounds, NO_CLIP, BlendMode::Normal, false),
+        ];
+        let slots2: [Option<TestTarget>; 2] = [None, None];
+        let pools2 = Pools { slots: &slots2, retained: &[], spare: &[], bpp: 4 };
+        planner.decide(&normal_plan, &pools2, 64 << 20, true, 4096, 8192);
+        assert_eq!(planner.dispositions, vec![Disposition::Inline, Disposition::Inline]);
+
+        // 2. Same outer layer + any non-normal BlendMode child: outer MUST NOT inline!
+        for mode in [
+            BlendMode::SrcAtop,
+            BlendMode::SrcIn,
+            BlendMode::DstIn,
+            BlendMode::DstOut,
+            BlendMode::Xor,
+            BlendMode::Multiply,
+        ] {
+            let plan = [
+                plain_scissor_layer(0, 5, None, outer_bounds, outer_bounds, BlendMode::Normal, false),
+                plain_scissor_layer(2, 4, Some(0), inner_bounds, NO_CLIP, mode, false),
+            ];
+            planner.decide(&plan, &pools2, 64 << 20, true, 4096, 8192);
+            assert!(
+                matches!(planner.dispositions[0], Disposition::Render { cache: None, .. }),
+                "outer scissor layer scoping {mode:?} child must render offscreen, got {:?}",
+                planner.dispositions[0],
+            );
+            assert!(
+                matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }),
+                "{mode:?} child must render offscreen, got {:?}",
+                planner.dispositions[1],
+            );
+        }
+
+        // 3. Hidden or empty non-normal child does NOT force outer layer to isolate.
+        let mut hidden_child =
+            plain_scissor_layer(2, 4, Some(0), inner_bounds, NO_CLIP, BlendMode::SrcIn, false);
+        hidden_child.planned = Planned::Hidden;
+        let hidden_plan = [
+            plain_scissor_layer(0, 5, None, outer_bounds, outer_bounds, BlendMode::Normal, false),
+            hidden_child,
+        ];
+        planner.decide(&hidden_plan, &pools2, 64 << 20, true, 4096, 8192);
+        assert_eq!(planner.dispositions, vec![Disposition::Inline, Disposition::Skip]);
+
+        // 4. Grandparent (Normal) -> middle (Normal) -> child (SrcIn): middle isolates the SrcIn
+        //    child while grandparent composites middle with SourceOver and stays Disposition::Inline.
+        let nested_plan = [
+            plain_scissor_layer(0, 7, None, outer_bounds, outer_bounds, BlendMode::Normal, false),
+            plain_scissor_layer(1, 6, Some(0), outer_bounds, outer_bounds, BlendMode::Normal, false),
+            plain_scissor_layer(3, 5, Some(1), inner_bounds, NO_CLIP, BlendMode::SrcIn, false),
+        ];
+        let slots3: [Option<TestTarget>; 3] = [None, None, None];
+        let pools3 = Pools { slots: &slots3, retained: &[], spare: &[], bpp: 4 };
+        planner.decide(&nested_plan, &pools3, 64 << 20, true, 4096, 8192);
+        assert_eq!(planner.dispositions[0], Disposition::Inline);
+        assert!(matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }));
+        assert!(matches!(planner.dispositions[2], Disposition::Render { cache: None, .. }));
+
+        // 5. Explicit `isolated: true` isolates an integer-aligned layer even with Normal children.
+        let explicit_plan = [
+            plain_scissor_layer(0, 3, None, outer_bounds, outer_bounds, BlendMode::Normal, true),
+        ];
+        let slots1: [Option<TestTarget>; 1] = [None];
+        let pools1 = Pools { slots: &slots1, retained: &[], spare: &[], bpp: 4 };
+        planner.decide(&explicit_plan, &pools1, 64 << 20, true, 4096, 8192);
+        assert!(matches!(planner.dispositions[0], Disposition::Render { cache: None, .. }));
+    }
+
+    #[test]
+    fn oversized_isolation_layer_clamps_to_vis_or_skips_porter_duff_children() {
+        use rune_core::BlendMode;
+
+        let mut planner = Planner::default();
+        let child_bounds = [100.0, 100.0, 400.0, 180.0];
+
+        // 1. Oversized container edges (10000x400 > max_target=4096) whose visible rect (400x200)
+        //    fits within max_target: clamps to `vis` and stays isolated so SrcIn/SrcAtop still work.
+        for mode in [BlendMode::SrcIn, BlendMode::SrcAtop] {
+            let mut parent = plain_scissor_layer(
+                0,
+                5,
+                None,
+                [0.0, 0.0, 10_000.0, 400.0],
+                NO_CLIP,
+                BlendMode::Normal,
+                false,
+            );
+            parent.vis = [0.0, 0.0, 400.0, 200.0];
+            let child = plain_scissor_layer(2, 4, Some(0), child_bounds, NO_CLIP, mode, false);
+            let plan = [parent, child];
+            let slots2: [Option<TestTarget>; 2] = [None, None];
+            let pools2 = Pools { slots: &slots2, retained: &[], spare: &[], bpp: 4 };
+            planner.decide(&plan, &pools2, 64 << 20, true, 4096, 4096);
+            assert_eq!(
+                planner.dispositions[0],
+                Disposition::Render { rect: [0.0, 0.0, 400.0, 200.0], cache: None },
+                "oversized parent with fitting vis must clamp to vis and stay isolated for {mode:?}",
+            );
+            assert!(
+                matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }),
+                "{mode:?} child inside clamped isolated parent must still render",
+            );
+        }
+
+        // 2. Truly oversized container (both edges and vis = 10000x400 > max_target=4096):
+        //    parent falls back to Inline, normal child still inlines, and SrcIn/SrcAtop child is
+        //    skipped rather than compositing against an unisolated opaque backdrop.
+        for mode in [BlendMode::SrcIn, BlendMode::SrcAtop] {
+            let parent = plain_scissor_layer(
+                0,
+                7,
+                None,
+                [0.0, 0.0, 10_000.0, 400.0],
+                NO_CLIP,
+                BlendMode::Normal,
+                false,
+            );
+            let normal_child =
+                plain_scissor_layer(1, 3, Some(0), child_bounds, NO_CLIP, BlendMode::Normal, false);
+            let blend_child =
+                plain_scissor_layer(4, 6, Some(0), child_bounds, NO_CLIP, mode, false);
+            let plan = [parent, normal_child, blend_child];
+            let slots3: [Option<TestTarget>; 3] = [None, None, None];
+            let pools3 = Pools { slots: &slots3, retained: &[], spare: &[], bpp: 4 };
+            planner.decide(&plan, &pools3, 64 << 20, true, 4096, 4096);
+            assert_eq!(planner.dispositions[0], Disposition::Inline);
+            assert_eq!(planner.dispositions[1], Disposition::Inline);
+            assert_eq!(
+                planner.dispositions[2],
+                Disposition::Skip,
+                "{mode:?} child must be skipped when parent overflows max_target to Inline",
+            );
+        }
     }
 }

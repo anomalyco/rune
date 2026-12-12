@@ -92,7 +92,7 @@ pub(super) fn resolve_spans(
                     a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
                 });
                 raw.sort_by_key(|s| s.start);
-                (SharedSource::new(code), raw.into())
+                (SharedSource::new(code), raw.into(), false)
             });
         }
     };
@@ -110,16 +110,16 @@ pub(super) fn resolve_spans(
         extra_key,
     )));
     cached(hash_of((0u8, hl_id, lang, theme_hash, code)), hl_id, lang, theme_hash, code, || {
-        let (src, highlights) = match extra_key {
-            Some(ek) => highlighter.clone().key(ek).highlight_with_src(lang, code),
-            None => highlighter.highlight_with_src(lang, code),
+        let (src, highlights, provisional) = match extra_key {
+            Some(ek) => highlighter.clone().key(ek).highlight_with_src_checked(lang, code),
+            None => highlighter.highlight_with_src_checked(lang, code),
         };
-        (src, theme.spans(&highlights, 0).into())
+        (src, theme.spans(&highlights, 0).into(), provisional)
     })
 }
 
 /// The spans cached under `key` for exactly this highlighter `id`, `lang`, `theme_hash` and
-/// `code`, or `compute`'s `(src, spans)`, cached for the next call.
+/// `code`, or `compute`'s `(src, spans, provisional)`, caching settled results for the next call.
 ///
 /// Charges `src.len()` against `SPAN_CACHE`'s 1 MiB eviction cap while reporting only disjoint
 /// span bytes on `SPAN_CACHE`'s `Budget` lease; `SharedSource` leases `src.len()` directly on
@@ -130,7 +130,7 @@ fn cached(
     lang: Option<&str>,
     theme_hash: u64,
     code: &str,
-    compute: impl FnOnce() -> (Rc<SharedSource>, Rc<[Span]>),
+    compute: impl FnOnce() -> (Rc<SharedSource>, Rc<[Span]>, bool),
 ) -> Rc<[Span]> {
     if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
         c.get(&key)
@@ -139,7 +139,10 @@ fn cached(
     }) {
         return hit;
     }
-    let (src, spans) = compute();
+    let (src, spans, provisional) = compute();
+    if provisional {
+        return spans;
+    }
     let disjoint_bytes = lang.map_or(0, str::len) + spans.len() * size_of::<Span>() + 96;
     let budget_bytes = src.len() + disjoint_bytes;
     let entry = SpanEntry { id, lang: lang.map(Into::into), theme_hash, src, spans: Rc::clone(&spans) };

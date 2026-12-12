@@ -91,6 +91,12 @@ pub(in crate::runtime) struct PaintFastState {
     /// after non-recording or non-spliceable passes.
     pub(super) painted_revs: HashMap<NodeId, (u32, u64)>,
     pub(in crate::runtime::paint) pending_shape_slot: Option<PendingShapeSlot>,
+    pub(in crate::runtime::paint) node_unshiftable_shape: bool,
+    pub(in crate::runtime::paint) retained_unshiftable_shape: bool,
+    pub(in crate::runtime::paint) retained_unquantized_tri: bool,
+    pub(in crate::runtime::paint) retained_parent_rigid: [f32; 2],
+    pub(in crate::runtime::paint) retained_outer_fade: [f32; 4],
+    pub(in crate::runtime::paint) retained_outer_fade_origin: [f32; 4],
     pub(super) splice_scratch: Vec<Instance>,
     pub(in crate::runtime) had_any_surface: bool,
     pub(in crate::runtime) had_unkeepable_image: bool,
@@ -129,12 +135,20 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) pixels_build_skips: u64,
     #[cfg(test)]
     pub(in crate::runtime) active_shape_splices: u64,
+    #[cfg(test)]
+    pub(in crate::runtime) quiet_loop_patches: u64,
 }
 
 impl PaintFastState {
     #[inline]
     pub(in crate::runtime) fn begin_build(&mut self, tree_order: bool) {
         self.pending_shape_slot = None;
+        self.node_unshiftable_shape = false;
+        self.retained_unshiftable_shape = false;
+        self.retained_unquantized_tri = false;
+        self.retained_parent_rigid = [0.0; 2];
+        self.retained_outer_fade = [0.0; 4];
+        self.retained_outer_fade_origin = crate::render::NO_CLIP;
         self.had_any_surface = false;
         self.had_unkeepable_image = false;
         self.had_painted_loop = false;
@@ -268,7 +282,7 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     s: f32,
     srgb: bool,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
-) {
+) -> crate::runtime::paint::shape::ShapeEmitFlags {
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
     let k_px = a.sc * s;
@@ -294,8 +308,8 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
         paint::shape::RectSnap::Window {
             origin_pt: shape.view_box.is_none().then_some(a.origin_pt),
             s,
-            rigid: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid },
-            shift: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid_shift },
+            rigid: if shape.view_box.is_some() { a.rigid_shift } else { a.rigid },
+            shift: a.rigid_shift,
         }
     } else {
         let exact_origin = match shape.view_box {
@@ -307,11 +321,11 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else if a.draw < 1.0 {
-        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else {
-        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     }
 }
 
@@ -623,9 +637,9 @@ impl RuntimeCore {
             }
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             let scratch_start = scratch.len();
-            if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
-            }
+            let shape_flags = new_shape
+                .as_deref()
+                .map_or_else(Default::default, |shape| emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None));
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
@@ -643,7 +657,7 @@ impl RuntimeCore {
             patches.push(LoopShapePatch {
                 node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
                 shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
-                abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
+                shape_flags, abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
             });
         }
 
@@ -699,7 +713,7 @@ impl RuntimeCore {
                 slot.had_overlaps = p.new_overlaps;
             }
             self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
@@ -731,6 +745,7 @@ struct LoopShapePatch {
     shape_size: [f32; 2],
     staged_shape: Option<std::rc::Rc<crate::Shape>>,
     new_overlaps: bool,
+    shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     abs_start: usize,
     abs_end: usize,
     scratch_start: usize,

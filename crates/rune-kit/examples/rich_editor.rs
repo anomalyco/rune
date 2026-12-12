@@ -196,6 +196,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             TextArea::new(&s.edit)
                 .width(None)
                 .rows(11)
+                // Multi-line layout keeps Return on submit by default; opt in for editor newlines.
+                .return_inserts_newline(true)
                 .decorations(spans)
                 .pill_style(pill_style(&k, s.agents.clone()))
                 .on_edit(|s: &mut State| &mut s.edit)

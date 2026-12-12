@@ -243,7 +243,7 @@ pub enum Uber {
     /// shader.wgsl alone, and no outline store.
     Classic,
     /// shader.wgsl and outline.wgsl, with the outline store's texture and the atlas fill pass.
-    Windfoil { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Windfoil { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil was asked for and couldn't be built: Classic from now on.
     Unavailable,
 }
@@ -253,7 +253,7 @@ pub enum Event {
     /// Text drew glyphs from outlines.
     OutlinesWanted,
     /// Windfoil's pipeline was built.
-    Built { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Built { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil's pipeline couldn't be built, and why.
     Refused(String),
 }
@@ -393,7 +393,12 @@ impl Renderer {
     /// first draws, so the first frame's glyph masks are queued for the GPU fill rather than
     /// filled on the CPU. `prepare` tells it again every frame.
     pub fn attach_text(&self, atlas: &mut Atlas) {
-        atlas.outlines.set_support(self.uber.support());
+        if self.is_software_adapter {
+            atlas.ensure_cpu_outlines();
+        }
+        atlas
+            .outlines
+            .set_support(self.effective_outline_support(self.uploads.retain_cpu_for_handover));
         atlas.outlines.limit_rows(self.max_texture_dim);
     }
 
@@ -421,7 +426,7 @@ impl Renderer {
             match effect {
                 Effect::Build => {
                     use super::pipelines::cache;
-                    let outlines = Self::outline_texture(device, outlines::MIN_ROWS);
+                    let outlines = rune_staging::OwnedTexture::from(Self::outline_texture(device, outlines::MIN_ROWS));
 
                     #[cfg(any(test, feature = "test-hooks"))]
                     let refuse_windfoil = super::shader_check::refuse_windfoil();
@@ -587,18 +592,19 @@ impl Renderer {
             atlas_changed = true;
         }
         let page_height = |page: usize, cur: u32, ext: u32| {
+            let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
             let rows = atlas.page_rows(page);
             if rows == 0 && ext == 0 {
-                ATLAS_START_ROWS
+                min_rows
             } else {
-                cur.max(rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE))
+                cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
             }
         };
         let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));
-        self.atlas = Self::atlas_texture(device, true, h0);
+        self.atlas = Self::atlas_texture(device, true, h0).into();
         for (i, page) in self.atlas_pages.iter_mut().enumerate() {
             let hi = page_height(i + 1, page.0.height(), self.uploads.external_atlas_rows(i + 1));
-            page.0 = Self::atlas_texture(device, true, hi);
+            page.0 = Self::atlas_texture(device, true, hi).into();
         }
         if !self.atlas_pages.is_empty() {
             glyph_dropped_or_replaced = true;

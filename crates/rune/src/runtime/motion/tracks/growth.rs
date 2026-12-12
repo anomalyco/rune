@@ -44,7 +44,7 @@ impl RuntimeCore {
         let win_scale = f64::from(self.time_scale.max(0.0));
         let mut moving = false;
         let mut placed = false;
-        let (mut restored, mut gave) = (Vec::new(), Vec::new());
+        let (mut restored, mut gave, mut landed_shut) = (Vec::new(), Vec::new(), Vec::new());
         for (cid, stack) in self.motion.stacks.iter_mut() {
             let Some(&ci) = self.tree.node_index.get(cid) else {
                 continue;
@@ -175,22 +175,25 @@ impl RuntimeCore {
                 if r > 0.0 {
                     restored.push((ci, *id, r));
                 }
-                if let Some(share) = g.give {
-                    gave.push((*id, (h0 - g.h) * share));
-                }
                 let now_moving = g.moving();
+                if let Some(share) = g.give {
+                    gave.push((*id, (h0 - g.h) * share, !now_moving));
+                }
                 g.rested_at = (!now_moving && g.paced()).then_some(self.clock);
                 if !now_moving {
                     g.give = None;
                 }
-                if g.was_moving
-                    && !now_moving
-                    && let Some(&ri) = self.tree.node_index.get(id)
-                    && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
-                {
-                    self.frame
-                        .queue
-                        .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
+                if g.was_moving && !now_moving {
+                    if g.shut() {
+                        landed_shut.push(*id);
+                    }
+                    if let Some(&ri) = self.tree.node_index.get(id)
+                        && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                    {
+                        self.frame
+                            .queue
+                            .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
+                    }
                 }
                 g.was_moving = now_moving;
                 if held_zero {
@@ -239,8 +242,11 @@ impl RuntimeCore {
         for (ci, id, r) in restored {
             self.restore_above(ci, id, r);
         }
-        for (id, d) in gave {
-            self.lower_hold(id, d);
+        for (id, d, finished) in gave {
+            self.lower_hold(id, d, finished);
+        }
+        for id in landed_shut {
+            self.finish_shut_hold(id);
         }
         moving
     }

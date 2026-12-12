@@ -1,0 +1,1 @@
+- Fixed bottom-clamped shutting fold headers held by `Tx::keep_on_screen` injecting spurious `SnapPhase::AnchorShift` and missing `RigidGlide` target-locking when collapsing without `give_way`, preventing stationary lifted interior and following glyphs from drifting or snapping by 1 px across fractional DPIs.

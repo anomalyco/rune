@@ -2,16 +2,57 @@
 
 use super::*;
 
-pub(super) fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold<crate::el::FocusSpec>) -> bool {
+pub(super) fn same_focus(
+    a: &crate::cold::Cold<crate::el::FocusSpec>,
+    b: &crate::cold::Cold<crate::el::FocusSpec>,
+) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
         return true;
     }
     let crate::el::FocusSpec {
-        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, landmark_entry, tab_always, order, group,
-        directional, selected, reveal_selected, selected_row, preserve_on_press, ring, ring_radius,
-        within, ring_off, flat_within, within_keyboard, ring_for, ring_always, ring_except, default, press_on_return, highlight,
-        fill, border, follows, return_to, below, hover_below, wheel_dismiss, set_value, step,
-        step_limit, key_up, key, key_preview, caret_browsing, caret_row_stops,
+        physical,
+        focus_lost,
+        enabled,
+        opt_out,
+        disabled,
+        press_focus,
+        autofocus,
+        landmark_entry,
+        tab_always,
+        order,
+        group,
+        directional,
+        selected,
+        reveal_selected,
+        selected_row,
+        preserve_on_press,
+        ring,
+        ring_radius,
+        within,
+        ring_off,
+        flat_within,
+        within_keyboard,
+        ring_for,
+        ring_always,
+        ring_except,
+        default,
+        press_on_return,
+        highlight,
+        fill,
+        border,
+        follows,
+        return_to,
+        below,
+        hover_below,
+        wheel_dismiss,
+        set_value,
+        step,
+        step_limit,
+        key_up,
+        key,
+        key_preview,
+        caret_browsing,
+        caret_row_stops,
     } = &**b;
     a.physical.is_some() == physical.is_some()
         && a.focus_lost.is_some() == focus_lost.is_some()
@@ -62,7 +103,13 @@ fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::el::ModalSpec { dismiss, outside, wheel_outside, secondary_repost, scope } = y;
+            let crate::el::ModalSpec {
+                dismiss,
+                outside,
+                wheel_outside,
+                secondary_repost,
+                scope,
+            } = y;
             x.dismiss.is_some() == dismiss.is_some()
                 && x.outside == *outside
                 && x.wheel_outside == *wheel_outside
@@ -80,7 +127,16 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, gesture_arena, buttons } = &**y;
+            let crate::input::canvas_input::CanvasInput {
+                wheel,
+                magnify,
+                rotate,
+                smart_magnify,
+                button,
+                touch,
+                gesture_arena,
+                buttons,
+            } = &**y;
             x.buttons == *buttons
                 && x.wheel.is_some() == wheel.is_some()
                 && x.magnify.is_some() == magnify.is_some()
@@ -99,8 +155,19 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
         (None, None) => true,
         (Some(x), Some(y)) => {
             let crate::el::DropSpec {
-                on_drop, on_drop_handles, on_drop_text, accepts, accepts_drag, feedback, on_hover,
-                on_reject, on_reject_handles, on_reject_hover, on_move, on_hover_within, on_move_within,
+                on_drop,
+                on_drop_handles,
+                on_drop_text,
+                accepts,
+                accepts_drag,
+                feedback,
+                on_hover,
+                on_reject,
+                on_reject_handles,
+                on_reject_hover,
+                on_move,
+                on_hover_within,
+                on_move_within,
             } = &**y;
             x.on_drop.is_some() == on_drop.is_some()
                 && x.on_drop_handles.is_some() == on_drop_handles.is_some()
@@ -127,7 +194,13 @@ fn same_app_drag(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::app_drag::AppDragSourceSpec { payload, preview, preview_el, on_start, on_end } = &**y;
+            let crate::app_drag::AppDragSourceSpec {
+                payload,
+                preview,
+                preview_el,
+                on_start,
+                on_end,
+            } = &**y;
             x.payload.is_some() == payload.is_some()
                 && x.preview == *preview
                 && x.preview_el.is_some() == preview_el.is_some()
@@ -145,23 +218,36 @@ fn same_app_drop(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::app_drag::AppDropSpec { required_type, accepts, on_hover, on_drop } = &**y;
-            x.required_type == *required_type
-                && x.accepts.is_some() == accepts.is_some()
+            let crate::app_drag::AppDropSpec {
+                accepts,
+                on_hover,
+                drops,
+            } = &**y;
+            x.accepts.is_some() == accepts.is_some()
                 && x.on_hover.is_some() == on_hover.is_some()
-                && x.on_drop.is_some() == on_drop.is_some()
+                && x.drops.same_shape(drops)
         }
         _ => false,
     }
 }
 
-pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Cold<crate::el::Handlers>) -> bool {
+pub(super) fn same_handlers(
+    a: &crate::cold::Cold<crate::el::Handlers>,
+    b: &crate::cold::Cold<crate::el::Handlers>,
+) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
         return true;
     }
     let crate::el::Handlers {
-        rare, on_press, on_secondary_press, on_hover, on_hover_change,
-        press_scale, press_offset, cursor, no_disabled_cursor,
+        rare,
+        on_press,
+        on_secondary_press,
+        on_hover,
+        on_hover_change,
+        press_scale,
+        press_offset,
+        cursor,
+        no_disabled_cursor,
         press_on_down,
     } = &**b;
     // Paint inspects which handlers exist and the non-closure settings beside them, never calling
@@ -180,23 +266,88 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
 
 fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
     let crate::el::HandlersRare {
-        on_a11y_action, custom_a11y_actions, on_magic_tap, on_paste, on_window_focus, on_spellcheck,
-        on_spellcheck_languages, modal, on_escape, on_back_gesture, key_layer, key_layer_up, menu_bar_key, menu_shortcut, menu_shortcut_fallback, on_double_press,
-        on_middle_press, modified_presses, on_any_press, on_pressing_change, on_focus_change,
-        on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
-        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
-        edge_drags, long_press, system_context_menu, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
-        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_fully_visible_rows, on_visible_rows_detail, on_layout, on_layout_exact, on_screen_layout,
-        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
-        selection_copy_html, virtual_document_copy, on_selection_change, local_only,
+        on_a11y_action,
+        custom_a11y_actions,
+        on_magic_tap,
+        on_paste,
+        on_window_focus,
+        on_spellcheck,
+        on_spellcheck_languages,
+        modal,
+        on_escape,
+        on_back_gesture,
+        key_layer,
+        key_layer_up,
+        menu_bar_key,
+        menu_shortcut,
+        menu_shortcut_fallback,
+        on_double_press,
+        on_middle_press,
+        modified_presses,
+        on_any_press,
+        on_pressing_change,
+        on_focus_change,
+        on_focus_within_change,
+        hover_delay,
+        hover_tracks_bounds,
+        wheel_passes_below,
+        on_pointer_move,
+        pointer_lock,
+        gestures,
+        on_drag,
+        drag_out,
+        drag_threshold,
+        click_slop,
+        touch_at_once,
+        touch_drag_axis,
+        claims_drag_axis,
+        edge_drags,
+        long_press,
+        system_context_menu,
+        keymap,
+        control_click_presses,
+        on_drag_start,
+        on_drag_end,
+        drop,
+        app_drag,
+        app_drop,
+        on_at_bottom,
+        on_scroll_snap,
+        on_growth_settled,
+        on_anim_complete,
+        on_far_from_bottom,
+        on_near_top,
+        on_visible_rows,
+        on_fully_visible_rows,
+        on_visible_rows_detail,
+        on_layout,
+        on_layout_exact,
+        on_screen_layout,
+        on_drawn_layout,
+        on_visible,
+        on_intersection,
+        on_mount,
+        drawn_rect,
+        reveal_caret,
+        on_scroll_offset,
+        selection_copy,
+        selection_copy_html,
+        virtual_document_copy,
+        on_selection_change,
+        local_only,
         #[cfg(debug_assertions)]
-        sites: _,
+            sites: _,
     } = b;
     a.on_a11y_action.is_some() == on_a11y_action.is_some()
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
-            (Some(xa), Some(xb)) => xa.len() == xb.len()
-                && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label),
+            (Some(xa), Some(xb)) => {
+                xa.len() == xb.len()
+                    && xa
+                        .iter()
+                        .zip(xb.iter())
+                        .all(|(x, y)| x.id == y.id && x.label == y.label)
+            }
             _ => false,
         }
         && a.on_magic_tap.is_some() == on_magic_tap.is_some()
@@ -216,8 +367,9 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.on_middle_press.is_some() == on_middle_press.is_some()
         && match (&a.modified_presses, modified_presses) {
             (None, None) => true,
-            (Some(ma), Some(mb)) => ma.len() == mb.len()
-                && ma.iter().zip(mb.iter()).all(|(x, y)| x.mods == y.mods),
+            (Some(ma), Some(mb)) => {
+                ma.len() == mb.len() && ma.iter().zip(mb.iter()).all(|(x, y)| x.mods == y.mods)
+            }
             _ => false,
         }
         && a.on_any_press.is_some() == on_any_press.is_some()
@@ -268,6 +420,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
             (Some((da, ba, _)), Some((db, bb, _))) => da.to_bits() == db.to_bits() && ba == bb,
+            _ => false,
+        }
+        && match (&a.on_near_top, on_near_top) {
+            (None, None) => true,
+            (Some((da, _)), Some((db, _))) => da.to_bits() == db.to_bits(),
             _ => false,
         }
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()

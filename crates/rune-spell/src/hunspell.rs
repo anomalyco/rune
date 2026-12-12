@@ -1,6 +1,9 @@
-//! Shared Hunspell dictionary parsing, word filtering, checking and suggestions via `spellbook`,
-//! used by both the Linux (`linux.rs`) and web (`web.rs`) spellcheck backends.
+//! Shared Hunspell dictionary decoding, word filtering, checking and suggestions used by the
+//! Linux (`linux.rs`, direct `spellbook`) and browser web (`web.rs`, lazy `spell.wasm`) backends.
 
+#![forbid(unsafe_code)]
+
+#[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,28 +16,44 @@ enum Encoding {
     Other,
 }
 
-/// Misspelled word byte ranges in `text`: a word is misspelled when every active dictionary
-/// rejects it, matching Chromium's multilingual spell checking.
-pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(usize, usize)> {
-    if dicts.is_empty() {
-        return Vec::new();
-    }
+/// Misspelled word byte ranges in `text` using a caller-supplied word predicate (`is_correct`
+/// returns `true` when any active dictionary accepts the word), matching Chromium's multilingual
+/// spell checking.
+pub(crate) fn misspelled_with(
+    text: &str,
+    mut is_correct: impl FnMut(&str) -> bool,
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    for (chunk_at, chunk) in text.split_whitespace().map(|c| (c.as_ptr().addr() - text.as_ptr().addr(), c)) {
+    for (chunk_at, chunk) in text
+        .split_whitespace()
+        .map(|c| (c.as_ptr().addr() - text.as_ptr().addr(), c))
+    {
         // Paths, URLs, addresses and code are not prose.
-        if chunk.contains(['/', '@', '`', '_', '\\', '=', '<', '>', '{', '}']) || chunk.contains("::") {
+        if chunk.contains(['/', '@', '`', '_', '\\', '=', '<', '>', '{', '}'])
+            || chunk.contains("::")
+        {
             continue;
         }
         for (at, word) in chunk.split_word_bound_indices() {
             if !checked(word) {
                 continue;
             }
-            if dicts.iter().all(|d| !d.check(word)) {
+            if !is_correct(word) {
                 out.push((chunk_at + at, chunk_at + at + word.len()));
             }
         }
     }
     out
+}
+
+/// Misspelled word byte ranges in `text`: a word is misspelled when every active dictionary
+/// rejects it, matching Chromium's multilingual spell checking.
+#[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
+pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(usize, usize)> {
+    if dicts.is_empty() {
+        return Vec::new();
+    }
+    misspelled_with(text, |word| dicts.iter().any(|d| d.check(word)))
 }
 
 /// A word worth checking: letters (an apostrophe inside), at least two, no digits, and no
@@ -56,6 +75,7 @@ pub(crate) fn checked(word: &str) -> bool {
 }
 
 /// Suggestions for `word` across `dicts`, deduplicated in dictionary order.
+#[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 pub(crate) fn suggest(dicts: &[&spellbook::Dictionary], word: &str) -> Vec<String> {
     let mut out = Vec::new();
     // One scratch list, drained after each dictionary, rather than a new one per dictionary.
@@ -73,13 +93,15 @@ pub(crate) fn suggest(dicts: &[&spellbook::Dictionary], word: &str) -> Vec<Strin
 
 /// Escapes a plain word for `spellbook::Dictionary::add`, which parses `.dic` lines where `/`
 /// starts flags and `\\` escapes.
-#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+#[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 pub(crate) fn escape_dic_word(word: &str) -> Cow<'_, str> {
     if !word.contains(['/', '\\']) {
         return Cow::Borrowed(word);
     }
     // Exact size: one extra `\` byte per `/` or `\`, so a word with three never regrows.
-    let mut escaped = String::with_capacity(word.len() + word.bytes().filter(|&b| b == b'/' || b == b'\\').count());
+    let mut escaped = String::with_capacity(
+        word.len() + word.bytes().filter(|&b| b == b'/' || b == b'\\').count(),
+    );
     for ch in word.chars() {
         if ch == '/' || ch == '\\' {
             escaped.push('\\');
@@ -91,14 +113,13 @@ pub(crate) fn escape_dic_word(word: &str) -> Cow<'_, str> {
 
 /// Decodes a Hunspell `.aff` / `.dic` byte pair honoring the `.aff` `SET` directive
 /// (UTF-8 with optional BOM, ISO-8859-1, and ISO-8859-15).
-#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 pub(crate) fn decode_pair(aff: &[u8], dic: &[u8]) -> Option<(String, String)> {
     let enc = detect_encoding(aff);
     Some((decode_bytes(aff, enc)?, decode_bytes(dic, enc)?))
 }
 
 /// Decodes and parses a Hunspell `.aff` / `.dic` byte pair into a `spellbook::Dictionary`.
-#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+#[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 pub(crate) fn parse(aff: &[u8], dic: &[u8]) -> Option<spellbook::Dictionary> {
     let (aff_str, dic_str) = decode_pair(aff, dic)?;
     spellbook::Dictionary::new(&aff_str, &dic_str).ok()
@@ -108,15 +129,24 @@ fn detect_encoding(aff: &[u8]) -> Encoding {
     let aff = aff.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(aff);
     for line in aff.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let start = line.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(line.len());
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
         let trimmed = &line[start..];
         if trimmed.is_empty() || trimmed[0] == b'#' {
             continue;
         }
-        let mut parts = trimmed.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty());
-        let Some(keyword) = parts.next() else { continue };
+        let mut parts = trimmed
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|s| !s.is_empty());
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
         if keyword.eq_ignore_ascii_case(b"SET") {
-            let Some(enc) = parts.next() else { return Encoding::Utf8 };
+            let Some(enc) = parts.next() else {
+                return Encoding::Utf8;
+            };
             let enc = std::str::from_utf8(enc).unwrap_or("");
             if enc.eq_ignore_ascii_case("UTF-8") || enc.eq_ignore_ascii_case("UTF8") {
                 return Encoding::Utf8;

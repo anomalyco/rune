@@ -6,9 +6,19 @@ impl RuntimeCore {
     /// found, say whether it can be copied.
     pub(in crate::runtime) fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
+        let node_unquantized_tri = std::mem::take(&mut self.paint.keep.node_unquantized_tri);
+        let node_unshiftable_shape = std::mem::take(&mut self.paint.fast.node_unshiftable_shape);
         if !self.paint.keep.recording || self.paint.keep.in_lifted { return; }
         if let Some(info) = shift_node {
-            shift::note_painted(self, i, info);
+            shift::note_painted(
+                self,
+                i,
+                info,
+                crate::runtime::paint::shape::ShapeEmitFlags {
+                    unquantized_tri: node_unquantized_tri,
+                    unshiftable: node_unshiftable_shape,
+                },
+            );
         }
         let missed = self.text.atlas.missed();
         let k = &mut self.paint.keep;
@@ -60,6 +70,7 @@ impl RuntimeCore {
                 if owner < r { break; }
                 layers.pop();
                 let before = self.instances.len();
+                let layer_opacity = self.instances[start].fill[3];
                 let folded = if active_cache.is_some_and(|ac| ac.instance_start == start) {
                     let ac = active_cache.take().unwrap();
                     self.paint.close_cached_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
@@ -71,7 +82,7 @@ impl RuntimeCore {
                 // recorded after the marker moved down one.
                 if folded {
                     let owner_slot = self.retained_unmark_owner_slot(owner);
-                    scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot);
+                    scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     self.paint.keep.recs[owner].keep = false;

@@ -68,7 +68,7 @@ impl El {
     /// macOS's traffic lights on the left), or a pin that must not swap sides. Its own subtree
     /// still lays out in its direction.
     pub fn unmirrored(mut self) -> Self {
-        self.flags.set(ElFlags::UNMIRRORED, true);
+        self.cold_mut().unmirrored = true;
         self
     }
 
@@ -77,7 +77,8 @@ impl El {
     /// `data-directional` icons do. Icons that don't point keep their drawing. A turned element
     /// or icon (`El::rotate`, `El::icon_rotation`) turns the other way, as a CSS `scaleX(-1)`
     /// outside its rotation: a collapsed disclosure's chevron turned to point right points left.
-    /// Diagonal resize cursors (`Cursor::ResizeNwse` and `Cursor::ResizeNesw`) swap in kind.
+    /// Diagonal resize cursors (`Cursor::ResizeNwse` and `Cursor::ResizeNesw`) swap in kind,
+    /// and horizontal `LoopSpec::slide` offsets reverse along X in right-to-left flow.
     pub fn mirror_in_rtl(mut self) -> Self {
         self.vis.cold_mut().mirror_rtl = true;
         self
@@ -95,7 +96,7 @@ pub(crate) enum Pin {
 
 impl Pin {
     pub(crate) fn of(el: &El) -> Pin {
-        if el.flags.has(ElFlags::UNMIRRORED) { Pin::Physical } else { Pin::Flowing }
+        if el.cold.get().is_some_and(|c| c.unmirrored) { Pin::Physical } else { Pin::Flowing }
     }
 }
 

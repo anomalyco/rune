@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) mod linux;
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -17,7 +17,7 @@ pub struct Usage {
     pub footprint_peak: Option<u64>,
     /// Resident memory / working set in bytes.
     pub resident: Option<u64>,
-    /// Lifetime peak of [`Self::resident`] (Windows `PeakWorkingSetSize`, Linux `VmHWM`).
+    /// Lifetime peak of [`Self::resident`] (Windows `PeakWorkingSetSize`, Linux / Android `VmHWM`).
     pub resident_peak: Option<u64>,
     /// Committed private memory in bytes (Windows `PrivateUsage`).
     pub private_commit: Option<u64>,
@@ -27,7 +27,7 @@ pub struct Usage {
     ///   Manager's Memory column; resident pages private to the process, including private
     ///   copy-on-write dirtied pages in addition to private anonymous allocations). `None` on
     ///   older Windows builds without `EX2`.
-    /// - Linux: `RssAnon` from `/proc/self/status` (anonymous resident pages, excluding
+    /// - Linux / Android: `RssAnon` from `/proc/self/status` (anonymous resident pages, excluding
     ///   file-backed mappings; may still include fork-shared copy-on-write anonymous pages).
     /// - macOS: `None` (use [`Self::footprint`]).
     pub anonymous_resident: Option<u64>,
@@ -46,9 +46,9 @@ pub struct Usage {
 ///   `anonymous_resident` (`PrivateWorkingSetSize` via `PROCESS_MEMORY_COUNTERS_EX2`, falling
 ///   back to `PROCESS_MEMORY_COUNTERS_EX` with `anonymous_resident: None` on older Windows) via
 ///   `K32GetProcessMemoryInfo`, plus `cpu_time` via `GetProcessTimes`.
-/// - Linux: `resident` (`VmRSS`), `resident_peak` (`VmHWM`), and `anonymous_resident` (`RssAnon`)
-///   from `/proc/self/status`, plus `cpu_time` via `getrusage(RUSAGE_SELF)`.
-/// - Other targets (including `wasm32`, Android, and iOS): all fields `None`.
+/// - Linux / Android: `resident` (`VmRSS`), `resident_peak` (`VmHWM`), and `anonymous_resident`
+///   (`RssAnon`) from `/proc/self/status`, plus `cpu_time` via `getrusage(RUSAGE_SELF)`.
+/// - Other targets (including `wasm32` and iOS): all fields `None`.
 ///
 /// Each counter is read independently; a failed read leaves its fields `None`.
 pub fn usage() -> Usage {
@@ -60,11 +60,11 @@ pub fn usage() -> Usage {
     {
         windows::usage()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         linux::usage()
     }
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "android")))]
     {
         Usage::default()
     }
@@ -77,9 +77,9 @@ pub fn usage() -> Usage {
 ///   (`RUSAGE_INFO_V4`) call (zero `PROC_PIDLISTFDS` syscalls and zero heap allocations).
 /// - Windows: `resident`, `resident_peak`, `private_commit`, and `anonymous_resident` via
 ///   `K32GetProcessMemoryInfo` (skips `GetProcessTimes`).
-/// - Linux: `resident` (`VmRSS`), `resident_peak` (`VmHWM`), and `anonymous_resident` (`RssAnon`)
-///   from `/proc/self/status` (skips `getrusage(RUSAGE_SELF)`).
-/// - Other targets (including `wasm32`, Android, and iOS): all fields `None`.
+/// - Linux / Android: `resident` (`VmRSS`), `resident_peak` (`VmHWM`), and `anonymous_resident`
+///   (`RssAnon`) from `/proc/self/status` (skips `getrusage(RUSAGE_SELF)`).
+/// - Other targets (including `wasm32` and iOS): all fields `None`.
 pub fn memory_usage() -> Usage {
     #[cfg(target_os = "macos")]
     {
@@ -89,11 +89,11 @@ pub fn memory_usage() -> Usage {
     {
         windows::memory_usage()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         linux::memory_usage()
     }
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "android")))]
     {
         Usage::default()
     }

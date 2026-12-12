@@ -270,6 +270,7 @@ impl RuntimeCore {
         }
         let mut tx = Tx::default();
         let consumed = if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_physical(app, event, None, logical_modifier, &mut tx)
             })) {
@@ -476,6 +477,7 @@ impl RuntimeCore {
         let mut live = None;
         let mut local = None;
         let (consumed, observed) = if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local);
                 let observed = self.observe_focus_lost(app, &mut tx, &mut live, &mut local);

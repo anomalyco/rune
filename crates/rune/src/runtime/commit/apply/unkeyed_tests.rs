@@ -459,3 +459,86 @@ fn skip_ranges_handles_trailing_reordered_and_oob_spans_at_slice_end() {
     assert_eq!(collect(&sorted, 8, 8, true), vec![0, 1, 4, 5]);
     assert_eq!(collect(&sorted, 8, 8, false), vec![0, 1, 4, 5]);
 }
+
+#[test]
+fn release_fast_path_matches_debug_snap_and_short_circuits_without_absolute_children() {
+    #[derive(Clone)]
+    struct State {
+        extra_flow: bool,
+        shift_abs: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut flow_box = col().key("flow_box").size(200.0, 120.0);
+        if s.extra_flow {
+            flow_box = flow_box.child(el().size(40.0, 16.0));
+        }
+        flow_box = flow_box.child(el().size(40.0, 16.0)).child(el().size(40.0, 16.0));
+
+        let mut abs_box = el().key("abs_box").size(200.0, 120.0);
+        if s.shift_abs {
+            abs_box = abs_box
+                .child(el().absolute(0.0, 40.0).size(30.0, 20.0))
+                .child(el().absolute(60.0, 40.0).size(30.0, 20.0));
+        } else {
+            abs_box = abs_box.child(el().absolute(0.0, 0.0).size(30.0, 20.0));
+        }
+
+        // Unchanged parent holding a `Position::Absolute` unkeyed child must not prevent
+        // short-circuiting when only `flow_box` changes.
+        let static_abs = el()
+            .key("static_abs")
+            .size(100.0, 60.0)
+            .child(el().absolute(5.0, 5.0).size(10.0, 10.0));
+
+        col().size(400.0, 320.0).child(flow_box).child(abs_box).child(static_abs)
+    }
+
+    let mut rt = Runtime::new(
+        State { extra_flow: false, shift_abs: false },
+        view,
+        (400.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let old0 = rt.core().tree.nodes.clone();
+
+    // Step 1: Only `flow_box` appends an in-flow unkeyed child (`static_abs` is unchanged).
+    rt.update(|s, _| s.extra_flow = true);
+    rt.frame(1.0 / 60.0);
+    let c1 = rt.core();
+    let (mut ou, mut nu, mut snap_dbg, mut snap_rel) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut warnings = None;
+    super::check_unkeyed_shifts(
+        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &c1.commit.layout, &mut warnings,
+        &mut ou, &mut nu, &mut snap_dbg,
+    );
+    super::check_unkeyed_shifts_release(
+        &old0, &c1.tree.nodes, &[], &c1.tree.node_index, &c1.commit.layout,
+        &mut ou, &mut nu, &mut snap_rel,
+    );
+    assert!(snap_dbg.is_empty(), "in-flow unkeyed shift must not snap");
+    assert_eq!(snap_rel, snap_dbg, "release fast path must match debug snap");
+
+    // Step 2: `abs_box` changes unkeyed count and shifts its `Position::Absolute` sibling.
+    let old1 = rt.core().tree.nodes.clone();
+    rt.update(|s, _| s.shift_abs = true);
+    rt.frame(1.0 / 60.0);
+    let c2 = rt.core();
+    super::check_unkeyed_shifts(
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout, &mut warnings,
+        &mut ou, &mut nu, &mut snap_dbg,
+    );
+    super::check_unkeyed_shifts_release(
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout,
+        &mut ou, &mut nu, &mut snap_rel,
+    );
+    assert!(snap_dbg.iter().any(|&s| s), "shifted Position::Absolute unkeyed child must snap");
+    assert_eq!(snap_rel, snap_dbg, "release fast path must match debug snap for shifted absolute child");
+
+    // Repeat call to verify thread-local scratch resets cleanly across commits.
+    super::check_unkeyed_shifts_release(
+        &old1, &c2.tree.nodes, &[], &c2.tree.node_index, &c2.commit.layout,
+        &mut ou, &mut nu, &mut snap_rel,
+    );
+    assert_eq!(snap_rel, snap_dbg);
+}

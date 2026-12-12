@@ -1,0 +1,128 @@
+use super::*;
+
+fn anchor(x: f32, top: f32, bottom: f32, visible: bool) -> HandleAnchor {
+    HandleAnchor { x, top, bottom, visible }
+}
+
+fn range_snap(
+    kind: TouchSelectionKind,
+    start: HandleAnchor,
+    end: HandleAnchor,
+    content_rect: [f32; 4],
+) -> TouchSelectionSnapshot {
+    TouchSelectionSnapshot {
+        kind,
+        start,
+        end: Some(end),
+        content_rect,
+        editable: kind == TouchSelectionKind::FieldRange,
+        can_copy: true,
+        can_select_all: kind == TouchSelectionKind::FieldRange,
+        revision: 1,
+    }
+}
+
+#[test]
+fn mouse_selection_keeps_handles_hidden_and_touch_hold_reveals_them() {
+    let mut state = WebTouchSelectionState::default();
+    let s = anchor(20.0, 10.0, 26.0, true);
+    let e = anchor(90.0, 10.0, 26.0, true);
+    let snap = range_snap(TouchSelectionKind::SelectableRange, s, e, [20.0, 10.0, 90.0, 26.0]);
+
+    // Desktop mouse selection without touch activation emits no visible handles.
+    assert_eq!(state.sync(Some(snap), false, false), None);
+
+    // Touch long-press marks selection touch-owned and publishes both handles.
+    state.note_touch_selection();
+    let shown = state.sync(Some(snap), false, false).expect("touch selection shows handles");
+    assert_eq!(shown, WebTouchHandlesPose { visible: true, start: s, end: e });
+
+    // Identical follow-up sync is deduplicated.
+    assert_eq!(state.sync(Some(snap), false, false), None);
+
+    // Hold-then-drag hides handles while dragging and restores them on lift.
+    let hidden = state.sync(Some(snap), true, true).expect("hide during hold-drag");
+    assert!(!hidden.visible);
+    let restored = state.sync(Some(snap), true, false).expect("restore on lift");
+    assert!(restored.visible);
+    assert_eq!(restored.start, s);
+    assert_eq!(restored.end, e);
+
+    // Mouse input immediately clears touch ownership and hides handles.
+    state.on_mouse_input();
+    let after_mouse = state.sync(Some(snap), false, false).expect("hide on mouse input");
+    assert!(!after_mouse.visible);
+}
+
+#[test]
+fn handle_grab_release_clear_and_blur_lifecycle() {
+    let mut state = WebTouchSelectionState::default();
+    let s = anchor(15.0, 40.0, 56.0, true);
+    let e = anchor(120.0, 60.0, 76.0, true);
+    let snap = range_snap(TouchSelectionKind::FieldRange, s, e, [15.0, 40.0, 120.0, 76.0]);
+
+    assert!(!state.is_dragging());
+    state.on_handle_grab(Handle::End);
+    assert!(state.is_dragging());
+    let shown = state.sync(Some(snap), false, false).expect("grab reveals handles");
+    assert!(shown.visible);
+
+    assert!(state.on_handle_release());
+    assert!(!state.is_dragging());
+    assert!(!state.on_handle_release());
+
+    // Blur/hide hides active handles once and clears ownership.
+    let blurred = state.on_hide_or_blur().expect("blur hides visible handles");
+    assert!(!blurred.visible);
+    assert_eq!(state.on_hide_or_blur(), None);
+
+    // Collapsed FieldCaret never displays range handles.
+    let caret = TouchSelectionSnapshot {
+        kind: TouchSelectionKind::FieldCaret,
+        start: s,
+        end: None,
+        content_rect: [15.0, 40.0, 15.0, 56.0],
+        editable: true,
+        can_copy: false,
+        can_select_all: true,
+        revision: 2,
+    };
+    assert_eq!(state.sync(Some(caret), true, false), None);
+
+    // Off-screen range with both anchors invisible stays hidden.
+    let offscreen = range_snap(
+        TouchSelectionKind::SelectableRange,
+        HandleAnchor::hidden(),
+        HandleAnchor::hidden(),
+        [0.0; 4],
+    );
+    assert_eq!(state.sync(Some(offscreen), true, false), None);
+
+    // If the actively dragged handle scrolls out of view, dragging clears so Rust can release capture.
+    state.on_handle_grab(Handle::End);
+    assert!(state.sync(Some(snap), true, false).is_some());
+    assert!(state.is_dragging());
+    let end_hidden = range_snap(TouchSelectionKind::FieldRange, s, HandleAnchor::hidden(), [15.0, 40.0, 120.0, 76.0]);
+    assert!(state.sync(Some(end_hidden), true, false).is_some());
+    assert!(!state.is_dragging(), "hiding the actively dragged handle must clear drag state");
+}
+
+#[test]
+fn parse_handle_and_menu_anchor_view_respect_zoom_and_fallbacks() {
+    assert_eq!(parse_handle("start"), Some(Handle::Start));
+    assert_eq!(parse_handle("end"), Some(Handle::End));
+    assert_eq!(parse_handle("caret"), None);
+    assert_eq!(parse_handle(""), None);
+
+    let s = anchor(40.0, 20.0, 50.0, true);
+    let e = anchor(200.0, 20.0, 50.0, true);
+    let snap = range_snap(TouchSelectionKind::SelectableRange, s, e, [40.0, 20.0, 200.0, 50.0]);
+    assert_eq!(menu_anchor_view(&snap, 2.0), (60.0, 10.0));
+
+    // Empty content_rect falls back to visible start, then visible end.
+    let start_only = range_snap(TouchSelectionKind::SelectableRange, s, HandleAnchor::hidden(), [0.0; 4]);
+    assert_eq!(menu_anchor_view(&start_only, 2.0), (20.0, 10.0));
+
+    let end_only = range_snap(TouchSelectionKind::SelectableRange, HandleAnchor::hidden(), e, [0.0; 4]);
+    assert_eq!(menu_anchor_view(&end_only, 2.0), (100.0, 10.0));
+}

@@ -120,7 +120,7 @@ impl RuntimeCore {
             surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
             screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, pos_gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
-            direct_shape_turn, mut clip, mut fade, mut fade_origin, rounded, layer_round, mut hit_clip,
+            direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, layer_round, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
@@ -234,11 +234,9 @@ impl RuntimeCore {
                 clip = intersect(r, clip);
             }
             if self.paint.row_mask_at(i) >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
-                let inset = self.fold_lift_clip_top(i);
-                if inset > 0.0 {
-                    clip[1] = clip[1].max((r[1] + inset * sc * s).floor());
-                }
+                clip[1] = clip[1].max(self.fold_lift_clip_top_px(i, r, sc * s));
             }
+            paint_content::clip::trim_round_mask(&mut clip, &mut rounded, false);
             let n = &self.tree.nodes[i];
             let mut dy = pinh.dy;
             let snap_off = snap_disabled || (turn_index != 0 && !node_turn.is_some_and(|t| t.axis_aligned_scale));
@@ -247,6 +245,7 @@ impl RuntimeCore {
             if let Some(crate::el::PaintContain::Origin(o)) = n.vis.cold.get().and_then(|c| c.paint_contain) {
                 next_cold.contain_at(&mut next_rigid, o);
             }
+            let mut scroll_drawn_y = None;
             if n.scroll.is_some()
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
             {
@@ -255,14 +254,15 @@ impl RuntimeCore {
                 let exact_f64 = offset + f64::from(st.slack.height());
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
+                scroll_drawn_y = Some(drawn);
                 let drawn32 = drawn as f32;
                 let wide = drawn != f64::from(drawn32)
                     || drawn.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
                 let id = n.id;
                 let commit_gen = self.commit.commit_gen();
                 let needs = st.snap_phase.needs_sample(commit_gen, pinned, s);
-                let phase_triple = if self.paint.is_masked_snapshot_pass() {
-                    (0.0, 0.0, 0)
+                let phase_quad = if self.paint.is_masked_snapshot_pass() {
+                    (0.0, 0.0, 0.0, 0)
                 } else {
                     self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s)
                 };
@@ -278,7 +278,7 @@ impl RuntimeCore {
                     next_rigid[1] -= drawn32;
                     next_cold.in_scroll = true;
                 }
-                scroll_pose::combine_phase_quad(&mut next_cold, phase_triple);
+                scroll_pose::combine_phase_quad(&mut next_cold, phase_quad);
             }
             let n = &self.tree.nodes[i];
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
@@ -298,7 +298,7 @@ impl RuntimeCore {
             let baked_scroll = self.tree.has_retained_layer
                 && self.apply_baked_retained_fallback_scroll(i, s, &mut dx, &mut dy, &mut next_rigid, &mut next_cold);
             if !baked_scroll {
-                self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, s);
+                self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, scroll_drawn_y, s);
             }
             let n = &self.tree.nodes[i];
             if open_cache && sc > 1e-4 {

@@ -36,7 +36,7 @@ mod tail;
 
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
 pub(crate) use pending::{DeferredGpuOnlyRelease, PendingData, PendingWrite};
-pub use tail::TailPageMeta;
+pub use tail::{SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions, tail_page_logical_bytes};
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
 /// to whole-frame image damage.
@@ -64,6 +64,12 @@ pub struct ImagePage {
     pub(crate) resized: bool,
     /// Whether this page's current live slots have been uploaded to a GPU texture.
     pub(crate) gpu_uploaded: bool,
+    /// Whether this page has a pre-uploaded GPU texture (standalone, block, or shared tail) waiting
+    /// to be adopted by the renderer with `dirty == None`, so partial-damage planning still
+    /// invalidates quads sampling this page.
+    pub(crate) pending_adopt: bool,
+    /// Dedup flag indicating this page index is already queued in `ImageAtlas::dirty_pages`.
+    pub(crate) dirty_queued: bool,
     /// `with_gpu_only(true)` decoded buffers copied into `self.data` while in `Backing::Cpu`
     /// (e.g. CPU-to-GPU handover), tracked per written slot as weak references so
     /// `release_cpu_pages()` releases only buffers this atlas actually wrote and uploaded and
@@ -96,6 +102,15 @@ pub struct ImagePage {
     standalone: Option<crate::gpu_upload::StandalonePageMeta>,
     /// Metadata when this page is a fixed-size shared tail shelf page (budgeted `<= 64 px` tails).
     tail: Option<TailPageMeta>,
+    /// Device-shared GPU tail pool texture alias when uploaded off the UI thread (#6505).
+    shared_tail: Option<SharedTailPageRef>,
+    /// Direct weak reference to the owning source `FrameInner` for standalone/block pages so
+    /// `page_gpu_handle` and fallback decoded lookup are O(1) instead of scanning `slots`.
+    pub(crate) source_live: Option<std::sync::Weak<crate::pixels::FrameInner>>,
+    /// Latest `Slot::upload_rev` for standalone/block single-slot pages (O(1) slot-tag sync).
+    pub(crate) source_upload_rev: u64,
+    /// True once `free_rect` has freed any slot on this shelf page since creation/reset.
+    pub(crate) has_freed_since_reset: bool,
 }
 
 impl ImagePage {
@@ -296,6 +311,8 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
+            dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
@@ -309,6 +326,10 @@ impl ImagePage {
             block: None,
             standalone: None,
             tail: None,
+            shared_tail: None,
+            source_live: None,
+            source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -329,6 +350,8 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
+            dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
@@ -342,6 +365,10 @@ impl ImagePage {
             block: Some(meta),
             standalone: None,
             tail: None,
+            shared_tail: None,
+            source_live: None,
+            source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -365,6 +392,8 @@ impl ImagePage {
             full_upload: !pre_uploaded,
             resized: false,
             gpu_uploaded: pre_uploaded,
+            pending_adopt: pre_uploaded,
+            dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
@@ -378,6 +407,10 @@ impl ImagePage {
             block: None,
             standalone: Some(meta),
             tail: None,
+            shared_tail: None,
+            source_live: None,
+            source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -502,14 +535,17 @@ impl ImagePage {
 
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
         if self.active {
-            match self.tail {
-                Some(TailPageMeta::Rgba8) => self.shelves.free_bounded(true, x, y, w, self.width),
-                Some(TailPageMeta::Block { format, .. }) => {
-                    let (bw, _) = format.block_dimensions();
-                    self.shelves.free_bounded(true, x, y, w.next_multiple_of(bw), self.width);
+            if self.shared_tail.is_none() {
+                match self.tail {
+                    Some(TailPageMeta::Rgba8) => self.shelves.free_bounded(true, x, y, w, self.width),
+                    Some(TailPageMeta::Block { format, .. }) => {
+                        let (bw, _) = format.block_dimensions();
+                        self.shelves.free_bounded(true, x, y, w.next_multiple_of(bw), self.width);
+                    }
+                    None => self.shelves.free(self.is_shelf(), x, y, w),
                 }
-                None => self.shelves.free(self.is_shelf(), x, y, w),
             }
+            self.has_freed_since_reset = true;
             self.pending.retain(|p| !p.same_slot(x, y, w));
             self.deferred_gpu_only_releases
                 .retain(|e| e.uploaded || !(e.x == x && e.y == y && e.w == w));
@@ -525,6 +561,7 @@ impl ImagePage {
 
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
+        self.has_freed_since_reset = false;
         self.pending.clear();
         self.gpu_uploaded = false;
         self.deferred_gpu_only_releases.clear();
@@ -540,6 +577,7 @@ impl ImagePage {
         self.full_upload = false;
         self.resized = false;
         self.gpu_uploaded = false;
+        self.pending_adopt = false;
         self.deferred_gpu_only_releases = Vec::new();
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
@@ -549,6 +587,10 @@ impl ImagePage {
         self.block = None;
         self.standalone = None;
         self.tail = None;
+        self.shared_tail = None;
+        self.source_live = None;
+        self.source_upload_rev = 0;
+        self.has_freed_since_reset = false;
         self.bump_content_gen();
     }
 

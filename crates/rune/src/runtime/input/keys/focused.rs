@@ -439,4 +439,26 @@ impl RuntimeCore {
     pub(crate) fn take_key_consumed(&mut self) -> bool {
         self.kbd.take_key_consumed()
     }
+
+    /// Configures whether Tab at a boundary exits Rune focus back to the host page
+    /// (`App::preserve_host_focus(true)` / `WebIsland::preserve_host_focus(true)`).
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn set_preserve_host_focus(&mut self, enabled: bool) {
+        self.kbd.preserve_host_focus = enabled;
+    }
+
+    /// Whether host-focus preservation (and Tab boundary exit) is active on this runtime.
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn preserve_host_focus(&self) -> bool {
+        self.kbd.preserve_host_focus
+    }
+
+    /// Returns and clears any pending Tab boundary exit recorded by the last key dispatch.
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_tab_exit(&mut self) -> Option<crate::FocusExit> {
+        self.kbd.take_tab_exit()
+    }
 }

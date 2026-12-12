@@ -20,7 +20,11 @@ impl PresentBridge {
         binding_epoch: u64,
     ) -> Result<(ArmedPoseLayer, PosePlan), PoseRejectReason> {
         if self.contents.is_empty() || frame.layers.is_empty() {
-            return Err(PoseRejectReason::NoArmedLayer);
+            return Err(if !self.last_fallback_poses.is_empty() {
+                PoseRejectReason::UnsupportedSubtree
+            } else {
+                PoseRejectReason::NoArmedLayer
+            });
         }
         if self.contents.len() > POSE_MAX_ARMED_LAYERS || frame.layers.len() > POSE_MAX_ARMED_LAYERS
         {
@@ -52,6 +56,13 @@ impl PresentBridge {
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
+        if !content
+            .painted_coverage
+            .threshold_bounds
+            .admits(f64::from(sample.scroll_offset.y))
+        {
+            return Err(PoseRejectReason::OutsidePaintedCoverage);
+        }
         if let Some(cert) = &content.virtual_window {
             if !cert.validate_static(content.root_node, frame.viewport, frame.dpi_scale) {
                 return Err(PoseRejectReason::GenerationMismatch);
@@ -61,7 +72,7 @@ impl PresentBridge {
                 f64::from(sample.scroll_offset.x),
                 f64::from(sample.scroll_offset.y),
                 vp_size,
-            ) || !cert.admits_scroll_offset(
+            ) || !cert.admits_visual_scroll_offset(
                 f64::from(sample.snapped_scroll_offset.x),
                 f64::from(sample.snapped_scroll_offset.y),
                 vp_size,

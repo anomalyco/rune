@@ -184,7 +184,7 @@ impl Image {
             None => crate::ColorGamut::Srgb,
         }
     }
-    pub fn is_ready(&self) -> bool { self.0.decoded.get().is_some() }
+    pub fn is_ready(&self) -> bool { self.0.is_ready() }
     /// Requests background decoding and off-UI-thread GPU texture upload for this still image
     /// ahead of drawing.
     ///
@@ -251,7 +251,11 @@ impl Image {
             }
         };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let decoded = self.0.decoded.wait();
+        let decoded = {
+            let d = self.0.decoded.wait();
+            self.0.wait_ready();
+            d
+        };
         match decoded.as_ref().map_err(|f| &f.error)? {
             DecodedSlot::Retained(d) => Ok(d.size().unwrap_or([0, 0])),
             DecodedSlot::GpuOnly(h) => Ok(h.meta.size),
@@ -270,11 +274,39 @@ impl Image {
             Err(f) => Err(&f.error),
         })
     }
-    // Pixels are stored before `decoded` is published (so `Image::wait` and `is_ready` never see
-    // empty pixels), and windows wake after `decoded` is set (so a woken frame sees `size`).
+    // Pixels (and, under a GPU budget with a live uploader, the device-shared tail) are published
+    // before `ready` flips true so `is_ready` (and `wait` when a GPU uploader is live) never
+    // observes an undrawable image, and windows wake once when ready.
     pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
+        let _ = self.finish_inner(decoded, false, false);
+    }
+
+    /// Synchronous `ImageCache` completion (`Blocks` or inline `Rgba <= 64x64`): returns `true`
+    /// when a GPU budget is active and tail publication + `ready` flip must run off-thread.
+    pub(crate) fn finish_sync_for_cache(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) -> bool {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let defer = self.0.gpu_budget_active();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let defer = false;
+        !self.finish_inner(decoded, false, defer)
+    }
+
+    /// Worker completion: returns `true` when `ready` flipped to `true` and the caller should fire
+    /// the cache waker once (returns `false` when deferred to `PENDING_PRE_DEVICE_TAILS`).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn finish_from_worker(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) -> bool {
+        self.finish_inner(decoded, true, false)
+    }
+
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables))]
+    fn finish_inner(
+        &self,
+        decoded: Result<Decoded, impl Into<DecodeFailure>>,
+        on_worker: bool,
+        defer_sync_tail: bool,
+    ) -> bool {
         let reload = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let (slot, has_mips) = match (decoded, reload) {
+        let (slot, has_mips, still_non_empty, budget_plan) = match (decoded, reload) {
             (Ok(decoded), Some(reload)) if decoded.motion.is_none() && decoded.is_non_empty() => {
                 let decoded = Arc::new(decoded);
                 let handle = crate::GpuOnlyImage::new(
@@ -282,26 +314,162 @@ impl Image {
                     reload,
                     Arc::downgrade(&self.0),
                 );
-                self.0.pixels.store_gpu_only(Arc::clone(&handle), decoded);
-                (Ok(DecodedSlot::GpuOnly(handle)), true)
+                self.0.pixels.store_gpu_only(Arc::clone(&handle), Arc::clone(&decoded));
+                let plan = if on_worker {
+                    crate::gpu_upload::publish_budget_tails_on_decode(&self.0, &decoded, Some(&handle))
+                } else {
+                    None
+                };
+                (Ok(DecodedSlot::GpuOnly(handle)), true, true, plan)
             }
             (Ok(decoded), reload) => {
                 drop(reload);
+                let still = decoded.motion.is_none() && decoded.is_non_empty();
                 let decoded = Arc::new(decoded);
                 self.0.pixels.store_mips(Arc::clone(&decoded));
-                (Ok(DecodedSlot::Retained(decoded)), true)
+                let plan = if on_worker && still {
+                    crate::gpu_upload::publish_budget_tails_on_decode(&self.0, &decoded, None)
+                } else {
+                    None
+                };
+                (Ok(DecodedSlot::Retained(decoded)), true, still, plan)
             }
             (Err(err), reload) => {
                 drop(reload);
-                (Err(err.into()), false)
+                (Err(err.into()), false, false, None)
             }
         };
-        if self.0.decoded.set(slot).is_ok() && has_mips {
+        if self.0.decoded.set(slot).is_err() {
+            return false;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if still_non_empty && defer_sync_tail {
+            return false;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if on_worker && still_non_empty && budget_plan.is_none() && self.0.gpu_budget_active() {
+            self.notify_followers_decoded();
+            crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
+            return false;
+        }
+        let won = self.0.mark_ready();
+        if won && has_mips {
+            self.0.pixels.notify_all();
+            if let Some(plan) = budget_plan {
+                crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
+            } else if self.0.gpu.warm_requested() {
+                let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if won {
+            self.drain_followers();
+        }
+        won
+    }
+
+    /// Transitions `followers` from `Decoding` -> `AwaitingTail` and populates every follower's
+    /// `pixels` & `decoded` immediately on CPU decode completion so pure-CPU `wait()` never
+    /// deadlocks while tail publication is deferred before device registration.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn notify_followers_decoded(&self) {
+        let snapshot: Vec<std::sync::Weak<State>> = {
+            let mut guard = self.0.followers.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, crate::Followers::Done) {
+                crate::Followers::Decoding(list) => {
+                    let weaks = list.iter().map(|(w, _)| w.clone()).collect();
+                    *guard = crate::Followers::AwaitingTail(list);
+                    weaks
+                }
+                other => {
+                    *guard = other;
+                    return;
+                }
+            }
+        };
+        for weak in snapshot {
+            if let Some(follower) = weak.upgrade() {
+                Image::new(follower).populate_decoded_from_canonical(&self.0);
+            }
+        }
+    }
+
+    /// Transitions `followers` to `Done` and copies this canonical decode + published tails into
+    /// every live follower `State`, waking each follower once.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn drain_followers(&self) {
+        let list = {
+            let mut guard = self.0.followers.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, crate::Followers::Done) {
+                crate::Followers::Decoding(v) | crate::Followers::AwaitingTail(v) => v,
+                crate::Followers::Done => return,
+            }
+        };
+        for (weak, waker) in list {
+            if let Some(follower) = weak.upgrade()
+                && Image::new(follower).finish_from_canonical(&self.0)
+            {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+            }
+        }
+    }
+
+    /// Populates a follower's `pixels` and `decoded` from `canonical` (idempotently) while keeping
+    /// a strong `Arc<State>` reference to `canonical` for the follower's lifetime so dropping the
+    /// original handle never expires `level_id` dedup while any follower stays alive.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn populate_decoded_from_canonical(&self, canonical: &Arc<State>) -> bool {
+        self.0.set_following(Some(Arc::clone(canonical)));
+        if self.0.decoded.get().is_some() {
+            return matches!(self.0.decoded.get(), Some(Ok(_)));
+        }
+        let _ = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (slot, has_mips) = match canonical.decoded.get() {
+            Some(Ok(DecodedSlot::Retained(decoded))) => {
+                self.0.pixels.store_mips(Arc::clone(decoded));
+                (Ok(DecodedSlot::Retained(Arc::clone(decoded))), true)
+            }
+            Some(Ok(DecodedSlot::GpuOnly(handle))) => {
+                handle.attach_follower_state(Arc::downgrade(&self.0));
+                self.0.pixels.store_gpu_only_opt(Arc::clone(handle), handle.snapshot());
+                (Ok(DecodedSlot::GpuOnly(Arc::clone(handle))), true)
+            }
+            Some(Err(f)) => (Err(DecodeFailure { error: f.error.clone(), not_found: f.not_found }), false),
+            None => (Err(DecodeFailure::from(ImageError("canonical decode cancelled".into()))), false),
+        };
+        if self.0.decoded.set(slot).is_ok()
+            && has_mips
+            && !self.0.has_any_live_uploader()
+        {
+            self.0.pixels.notify_all();
+        }
+        matches!(self.0.decoded.get(), Some(Ok(_)))
+    }
+
+    /// Finalizes a follower `State` from a ready canonical `State`, sharing the canonical
+    /// `Arc<Decoded>` / `Arc<GpuOnlyImage>` and cloning `PublishedTail` (`Arc` texture + `Arc`
+    /// lease) so concurrent KTX2 widths decode once and occupy one tail slot.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn finish_from_canonical(&self, canonical: &Arc<State>) -> bool {
+        let has_mips = self.populate_decoded_from_canonical(canonical);
+        if has_mips {
+            let pixel_gen = self.0.pixels.inner.generation.load(std::sync::atomic::Ordering::Acquire);
+            for mut tail in canonical.gpu.clone_live_tails() {
+                tail.generation = pixel_gen;
+                self.0.gpu.publish_tail(tail);
+            }
+        }
+        let won = self.0.mark_ready();
+        if won && has_mips {
             self.0.pixels.notify_all();
             if self.0.gpu.warm_requested() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
             }
         }
+        if won {
+            self.drain_followers();
+        }
+        won
     }
 }
 
@@ -344,12 +512,34 @@ pub(crate) enum Input {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Input>() <= 40);
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) enum DecodeOutcome {
+    Decoded(Result<Decoded, DecodeFailure>),
+    Followed(Arc<State>),
+}
+
 impl Input {
     /// Decodes this input, returning `None` if `alive` becomes false before or during decode.
     pub(crate) fn decode(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
-        if !alive() {
-            return None;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            match self.decode_with_ktx2_hook(alive, &|_, _| crate::ktx2::Ktx2PreBodyDecision::DecodeBody)? {
+                DecodeOutcome::Decoded(res) => Some(res),
+                DecodeOutcome::Followed(_) => None,
+            }
         }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.decode_with_ktx2_hook(alive)
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn decode_with_ktx2_hook(
+        self,
+        alive: &dyn Fn() -> bool,
+    ) -> Option<Result<Decoded, DecodeFailure>> {
+        if !alive() { return None; }
         match self {
             Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, *limits, alive).map(|r| r.map_err(DecodeFailure::from)),
@@ -365,115 +555,125 @@ impl Input {
                 if !alive() { return None; }
                 Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
             }
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::Icon(_) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
+            Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
+            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
+            Input::UrlLimited(limited) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", limited.0))))),
+            Input::UrlScaled(scaled) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", scaled.0))))),
+            #[cfg(test)]
+            Input::Panic => panic!("decoder bug"),
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn decode_with_ktx2_hook(
+        self,
+        alive: &dyn Fn() -> bool,
+        on_ktx2: &dyn Fn(crate::ktx2::Ktx2FileHeader, usize) -> crate::ktx2::Ktx2PreBodyDecision,
+    ) -> Option<DecodeOutcome> {
+        if !alive() {
+            return None;
+        }
+        let wrap = |r: Result<Decoded, ImageError>| DecodeOutcome::Decoded(r.map_err(DecodeFailure::from));
+        match self {
+            Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(wrap),
+            Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, *limits, alive).map(wrap),
+            Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(wrap),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, *limits, alive).map(wrap),
+            Input::Rgba(w, h, bytes) => Some(wrap(mip_chain(w, h, &bytes))),
+            Input::Blocks(blocks) => Some(wrap(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()))),
+            Input::Svg(bytes, px) => {
+                let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
+                    Ok(v) => v,
+                    Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
+                };
+                if !alive() { return None; }
+                Some(wrap(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic))))
+            }
             Input::Icon(icon) => {
                 let (path, nominal_px, scale, raster_px) = *icon;
-                Some(app_icon::app_icon_decoded(&path, nominal_px, scale, raster_px))
+                Some(DecodeOutcome::Decoded(app_icon::app_icon_decoded(&path, nominal_px, scale, raster_px)))
             }
-            Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::ThemedIcon(req) => Some(DecodeOutcome::Decoded(freedesktop::decode_themed_request(*req))),
             Input::File(path, px) => {
                 let bytes = match crate::ktx2::read_file_or_ktx2(&path, crate::MAX_ALLOC, None, ImageLimits::new(), alive)? {
-                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded }) => return Some(DecodeOutcome::Decoded(Ok(decoded))),
+                    Ok(crate::ktx2::FileOrKtx2::Followed(c)) => return Some(DecodeOutcome::Followed(c)),
                     Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
-                    Err(e) => return Some(Err(e)),
+                    Err(e) => return Some(DecodeOutcome::Decoded(Err(e))),
                 };
                 if !alive() { return None; }
                 if has_svg_extension(&path) || is_svg(&bytes) {
                     let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
                         Ok(v) => v,
-                        Err(e) => return Some(Err(DecodeFailure::from(e))),
+                        Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                     };
                     if !alive() { return None; }
-                    Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
+                    Some(wrap(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic))))
                 } else {
-                    decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from))
+                    decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), alive).map(wrap)
                 }
             }
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileLimited(limited) => {
                 let (path, px, limits) = *limited;
                 let bytes = match crate::ktx2::read_file_or_ktx2(&path, crate::MAX_ALLOC, None, limits, alive)? {
-                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded }) => return Some(DecodeOutcome::Decoded(Ok(decoded))),
+                    Ok(crate::ktx2::FileOrKtx2::Followed(c)) => return Some(DecodeOutcome::Followed(c)),
                     Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
-                    Err(e) => return Some(Err(e)),
+                    Err(e) => return Some(DecodeOutcome::Decoded(Err(e))),
                 };
                 if !alive() { return None; }
                 if has_svg_extension(&path) || is_svg(&bytes) {
                     let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
                         Ok(v) => v,
-                        Err(e) => return Some(Err(DecodeFailure::from(e))),
+                        Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                     };
                     if !alive() { return None; }
-                    Some(
-                        mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips())
-                            .map_err(DecodeFailure::from),
-                    )
+                    Some(wrap(mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips())))
                 } else {
-                    decode_with_limits_alive(Arc::from(bytes), limits, alive)
-                        .map(|r| r.map_err(DecodeFailure::from))
+                    decode_with_limits_alive(Arc::from(bytes), limits, alive).map(wrap)
                 }
             }
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileScaled(scaled) => {
                 let (path, max_px, limits) = *scaled;
                 let max_file_bytes = crate::MAX_ALLOC.max(limits.max_source_alloc());
-                let bytes = match crate::ktx2::read_file_or_ktx2(&path, max_file_bytes, Some(max_px), limits, alive)? {
-                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                let bytes = match crate::ktx2::read_file_or_ktx2_with_hook(&path, max_file_bytes, Some(max_px), limits, alive, on_ktx2)? {
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded }) => return Some(DecodeOutcome::Decoded(Ok(decoded))),
+                    Ok(crate::ktx2::FileOrKtx2::Followed(c)) => return Some(DecodeOutcome::Followed(c)),
                     Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
-                    Err(e) => return Some(Err(e)),
+                    Err(e) => return Some(DecodeOutcome::Decoded(Err(e))),
                 };
                 if !alive() { return None; }
                 if has_svg_extension(&path) || is_svg(&bytes) {
                     let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, max_px, limits) {
                         Ok(v) => v,
-                        Err(e) => return Some(Err(DecodeFailure::from(e))),
+                        Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                     };
                     if !alive() { return None; }
-                    Some(
-                        mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips())
-                            .map_err(DecodeFailure::from),
-                    )
+                    Some(wrap(mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips())))
                 } else {
-                    decode_scaled_with_limits_alive(Arc::from(bytes), max_px, limits, alive)
-                        .map(|r| r.map_err(DecodeFailure::from))
+                    decode_scaled_with_limits_alive(Arc::from(bytes), max_px, limits, alive).map(wrap)
                 }
             }
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::Url(url, px) => {
                 let path = match from_url::file_path(&url) {
                     Ok(p) => p,
-                    Err(e) => return Some(Err(DecodeFailure::from(e))),
+                    Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                 };
-                Input::File(path, px).decode(alive)
-            }
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            Input::Icon(_) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
-            // Fetched asynchronously by `ImageCache::request`.
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            Input::Url(url, _) => {
-                Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded")))))
-            }
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            Input::UrlLimited(limited) => {
-                Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", limited.0)))))
-            }
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            Input::UrlScaled(scaled) => {
-                Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", scaled.0)))))
+                Input::File(path, px).decode(alive).map(DecodeOutcome::Decoded)
             }
             #[cfg(test)]
             Input::Panic => panic!("decoder bug"),
-            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            #[cfg(test)]
             Input::Gated(input, release) => {
                 if release.recv().is_err() {
-                    return Some(Err(DecodeFailure::from(ImageError("test gate dropped".into()))));
+                    return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(ImageError("test gate dropped".into())))));
                 }
                 if !alive() { return None; }
-                input.decode(alive)
+                input.decode_with_ktx2_hook(alive, on_ktx2)
             }
-            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-            Input::Hook(f) => Some(f()),
+            #[cfg(test)]
+            Input::Hook(f) => Some(DecodeOutcome::Decoded(f())),
         }
     }
 
@@ -481,7 +681,22 @@ impl Input {
     /// image instead of unwinding the worker, which would leave it pending and fail every later one.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn decode_caught(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decode(alive))).unwrap_or_else(|panic| {
+        match self.decode_caught_with_ktx2_hook(alive, &|_, _| crate::ktx2::Ktx2PreBodyDecision::DecodeBody)? {
+            DecodeOutcome::Decoded(res) => Some(res),
+            DecodeOutcome::Followed(_) => None,
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn decode_caught_with_ktx2_hook(
+        self,
+        alive: &dyn Fn() -> bool,
+        on_ktx2: &dyn Fn(crate::ktx2::Ktx2FileHeader, usize) -> crate::ktx2::Ktx2PreBodyDecision,
+    ) -> Option<DecodeOutcome> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.decode_with_ktx2_hook(alive, on_ktx2)
+        }))
+        .unwrap_or_else(|panic| {
             let why = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
             let msg = format!("image decoder panicked: {}", why.unwrap_or("no message"));
             rune_core::diagnostic::emit(
@@ -491,7 +706,7 @@ impl Input {
                 None,
                 &msg,
             );
-            Some(Err(DecodeFailure::from(ImageError(msg))))
+            Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(ImageError(msg)))))
         })
     }
 }

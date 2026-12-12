@@ -260,7 +260,7 @@ impl RuntimeCore {
         matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
             | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
             | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
-            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur
+            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
     }
 
@@ -297,7 +297,7 @@ impl RuntimeCore {
         let tx = &self.frame.pending;
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
             || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
-                || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || !cold.highlight_reads.is_empty()
+                || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || cold.cold_trim || !cold.highlight_reads.is_empty()
                 || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
@@ -460,20 +460,32 @@ impl RuntimeCore {
     /// (for example, iOS keyboard dismissal or focus moving outside the canvas). Matches `key` so
     /// a stale blur never clears a field that took focus afterwards.
     pub(crate) fn web_field_blur(&mut self, key: &str) -> bool {
+        self.web_field_blur_with_escape(key, false)
+    }
+
+    /// Like [`Self::web_field_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
+    /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_field_blur_with_escape(&mut self, key: &str, escape: bool) -> bool {
         if key.is_empty() || self.kbd.focus.path() != Some(key) || self.focused_input().is_none() {
             return false;
         }
-        self.frame.queue.push(Action::Blur);
+        self.frame.queue.push(Action::HostBlur(escape.then_some(crate::FocusExit::Escape)));
         true
     }
 
     /// Blurs any focused Rune control when the canvas lost DOM focus to an external host element
     /// under `App::preserve_host_focus(true)`.
     pub(crate) fn web_canvas_blur(&mut self) -> bool {
+        self.web_canvas_blur_with_escape(false)
+    }
+
+    /// Like [`Self::web_canvas_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
+    /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_canvas_blur_with_escape(&mut self, escape: bool) -> bool {
         if !self.has_focus() {
             return false;
         }
-        self.frame.queue.push(Action::Blur);
+        self.frame.queue.push(Action::HostBlur(escape.then_some(crate::FocusExit::Escape)));
         true
     }
 

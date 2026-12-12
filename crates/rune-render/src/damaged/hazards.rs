@@ -1,18 +1,31 @@
 //! Spatial disjointness checks and previous-frame hazard snapshots for GPU partial damage.
 //!
-//! A frame with a `BackdropBlur` or a turned/blurred `Layer` can still take retained partial
-//! damage when:
-//! 1. No active `El::shader` layer is present (custom fragment shaders remain globally whole-frame
-//!    per #4369).
-//! 2. Every active `BackdropBlur` and non-in-place `Layer` has finite geometry matching the
-//!    previous kept frame identically (so additions, removals, moves, resizes, angle/blur/clip/
-//!    opacity/ancestor changes, and content edits inside turned/blurred layers always trigger a
-//!    full redraw).
-//! 3. Every armed dirty rectangle is strictly disjoint from both old and new expanded footprints:
-//!    each `BackdropBlur`'s `+3σ + 2` sample region plus a 1 px bilinear border (unioned with its
-//!    composite quad bounds and transformed through any enclosing isolated layer turns/blurs), and
-//!    each turned/blurred `Layer`'s unrotated local bounds and ancestor-transformed screen bounds
-//!    plus a 1 px AA/bilinear border. A `BackdropBlur`'s `+3σ` source halo may still be overlapped
+//! A frame with a `BackdropBlur` or a non-in-place `Layer` (turned, blurred, element shader,
+//! linear alpha mask, motion blur, drop shadow, scroll-fade blur, or per-layer `fade_stops`) can
+//! still take retained partial damage when:
+//! 1. No unsettled/pending `El::shader` compile or `Isolation` breaker check is in flight, and
+//!    every active hazard has finite geometry and parameters.
+//! 2. Every active `BackdropBlur` matches the previous kept frame identically and every armed
+//!    dirty rectangle stays strictly disjoint from its expanded footprint (with prefix-proven halo
+//!    and cached-pyramid exemptions below).
+//! 3. Every active non-in-place `Layer` satisfies its [`LayerPartialMode`] soundness contract:
+//!    - `DisjointOnly` (turned, `free`, blurred, motion-blurred, drop-shadowed, scroll-fade-blurred,
+//!      or enclosed in any non-pointwise ancestor): matches the previous kept frame identically and
+//!      is strictly disjoint from every dirty rectangle (in both local and transformed screen
+//!      bounds).
+//!    - `SelfContained` (axis-aligned `El::shader` with no spatial spread beyond its bounds and no
+//!      non-pointwise ancestor): when unchanged, may be disjoint or overlapped (its full offscreen
+//!      shader pass encodes before scissored composite); when added, removed, or modified, every
+//!      pixel of both old and new bounds must be completely covered by `rects` (so non-local reads
+//!      like #4369 never leave stale pixels outside `rects`).
+//!    - `Pointwise` (axis-aligned `El::mask_*` or per-layer `fade_stops` with no spatial spread
+//!      and no non-pointwise ancestor): may stay partial when unchanged, when only rendered
+//!      children inside it change, or when added, removed, or parameter-modified if `rects`
+//!      completely covers both old and new bounds.
+//!    When a GPU `ScrollBlit` shift is armed (`!mode.allow_layer_redraw`), all layers fall back to
+//!    `DisjointOnly` because copied scroll regions are not redrawn.
+//!
+//! A `BackdropBlur`'s `+3σ` source halo may still be overlapped
 //!    when global `fade_stops` are unchanged and the retained frame shares a byte-identical
 //!    instance prefix through `blur.at` (so only instances painted strictly after the blur
 //!    changed). Its composite quad (`rect ∩ clip + 1 px`) may also be overlapped under the same
@@ -94,6 +107,16 @@ pub fn rect_intersects(a: &[i32; 4], b: &[i32; 4]) -> bool {
     !rect_empty(a) && !rect_empty(b) && a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
+/// Whether every pixel in half-open `b` is contained within at least one rectangle in `rects`
+/// (empty `b` is trivially covered).
+#[inline]
+pub fn rect_covers(rects: &[[i32; 4]], b: &[i32; 4]) -> bool {
+    rect_empty(b)
+        || rects.iter().any(|r| {
+            !rect_empty(r) && r[0] <= b[0] && r[1] <= b[1] && r[2] >= b[2] && r[3] >= b[3]
+        })
+}
+
 /// Folded signature of every enclosing inline clip and isolated ancestor layer (`parent` chain).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnclosingLayerSig {
@@ -160,14 +183,35 @@ pub enum LayerContentSig {
     Cached { target_identity: u64, cache: Option<(u64, u64)>, content_size: [u32; 2] },
 }
 
-/// Snapshot of one active non-in-place (`turn`, `free`, or `blur > 0`) isolated `Layer`.
+/// How an active non-in-place [`LayerHazard`] interacts with retained partial-damage rectangles.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerPartialMode {
+    /// Spatial spread or coordinate transform (`turn`, `free`, `blur`, `motion_blur`,
+    /// `drop_shadow`, `scroll_fade_blur`, or enclosed in any non-pointwise ancestor): must stay
+    /// unchanged and strictly disjoint from every dirty rectangle.
+    #[default]
+    DisjointOnly = 0,
+    /// Axis-aligned offscreen pass with non-local intra-layer reads (`El::shader`, no spatial
+    /// spread beyond its bounds and no non-pointwise ancestor): may stay partial when unchanged
+    /// (disjoint or overlapped) or when added, removed, or changed if `rects` completely covers
+    /// both old and new bounds (preserving #4369 soundness).
+    SelfContained = 1,
+    /// Axis-aligned pointwise 1:1 layer (`El::mask_*` or per-layer `fade_stops`, no spatial
+    /// spread and no non-pointwise ancestor): may stay partial when unchanged, when only rendered
+    /// children inside it change, or when added, removed, or modified if `rects` completely covers
+    /// both old and new bounds.
+    Pointwise = 2,
+}
+
+/// Snapshot of one active non-in-place isolated `Layer`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerHazard {
     /// Unrotated (local-space) bounds `[x0, y0, x1, y1)` + 1 px pad, catching unrotated child
     /// bounds reported by `Damage::plan` or `arm_loop`.
     pub local_bounds: [i32; 4],
     /// Window/screen-space bounds `[x0, y0, x1, y1)` transformed through this layer's and every
-    /// active ancestor's `turn` and `+3σ` `blur` growth + 1 px AA/bilinear pad.
+    /// active ancestor's `turn`, `+3σ` `blur`, motion-blur, and drop-shadow reach + 1 px pad.
     pub screen_bounds: [i32; 4],
     pub rect_bits: [u32; 4],
     pub clip_bits: [u32; 4],
@@ -179,17 +223,46 @@ pub struct LayerHazard {
     pub free: bool,
     pub fade: [u32; 4],
     pub hole_bits: [u32; 4],
+    /// Dual 64-bit hash of effect-specific parameters (shader spec/uniforms/time/bound textures,
+    /// linear mask stops/box/angle, motion blur, drop shadow, scroll-fade blur, or per-layer
+    /// `fade_stops`); `(0, 0)` when none of those effects are attached.
+    pub effect_sig: (u64, u64),
+    /// Partial-damage soundness class for this layer.
+    pub partial_mode: LayerPartialMode,
     pub content: LayerContentSig,
+}
+
+impl LayerHazard {
+    /// Whether `self` and `other` have identical bounds, clip, enclosing chain, compositing
+    /// parameters, effect signature, and partial mode (differing at most in `content`).
+    #[inline]
+    pub fn same_envelope_and_effect(&self, other: &Self) -> bool {
+        self.local_bounds == other.local_bounds
+            && self.screen_bounds == other.screen_bounds
+            && self.rect_bits == other.rect_bits
+            && self.clip_bits == other.clip_bits
+            && self.enclosing == other.enclosing
+            && self.opacity_bits == other.opacity_bits
+            && self.blur_bits == other.blur_bits
+            && self.blend == other.blend
+            && self.turn_bits == other.turn_bits
+            && self.free == other.free
+            && self.fade == other.fade
+            && self.hole_bits == other.hole_bits
+            && self.effect_sig == other.effect_sig
+            && self.partial_mode == other.partial_mode
+    }
 }
 
 /// Non-in-place layer hazards recorded at the end of `prepare_layers`.
 #[derive(Clone, Debug, Default)]
 pub struct LayerHazards {
-    /// True when any active `Render`/`Cached` layer has a custom `El::shader` (#4369).
+    /// True when an unsettled/pending `El::shader` compile or `Isolation` breaker check is in
+    /// flight, forcing whole-frame redraws until compilation and isolation settle.
     pub has_shader: bool,
     /// True when any active non-in-place layer had non-finite geometry, transform, or clip inputs.
     pub non_finite: bool,
-    /// Index-independent snapshot of active turned/free/blurred isolated layers.
+    /// Index-independent snapshot of active non-in-place isolated layers.
     pub entries: Vec<LayerHazard>,
     /// Inclusive `(begin, end)` instance index spans for fast `arm_loop` / `arm_cycle` slot checks.
     pub scopes: Vec<(u32, u32)>,
@@ -211,6 +284,9 @@ pub struct FrameRenderMode {
     pub dst_copy_src: bool,
     pub srgb_blend: bool,
     pub fade_stops: [u32; 2],
+    /// Whether `rects` are redrawn by the partial render pass (false while a GPU `ScrollBlit`
+    /// shift is armed, since copied scroll regions must stay strictly disjoint from every layer).
+    pub allow_layer_redraw: bool,
 }
 
 /// Painter-order prefix knowledge for exempting a `BackdropBlur`'s `+3σ` source halo (never its
@@ -461,32 +537,124 @@ pub fn check_hazards_for_rects(
     {
         return Err("backdrop blur");
     }
-    if curr_layers.has_shader || curr_layers.non_finite {
-        return Err("layer");
-    }
-    let layer_hit = |l: &LayerHazard| {
-        rects.iter().any(|r| rect_intersects(r, &l.local_bounds) || rect_intersects(r, &l.screen_bounds))
-    };
+    check_layer_hazards(prev.map(|p| p.layers.as_slice()), curr_layers, rects, mode)?;
     if let Some(prev) = prev
-        && (prev.layers != curr_layers.entries || prev.layers.iter().any(layer_hit))
-    {
-        return Err("layer");
-    }
-    if !curr_layers.entries.is_empty() && (!mode.viewport_matches || curr_layers.entries.iter().any(layer_hit)) {
-        return Err("layer");
-    }
-    if let Some(prev) = prev
-        && (!curr_blurs.is_empty() || !curr_layers.entries.is_empty())
+        && (!curr_blurs.is_empty() || !curr_layers.entries.is_empty() || !prev.layers.is_empty())
     {
         let why = if !curr_blurs.is_empty() { "backdrop blur" } else { "layer" };
         if prev.srgb_blend != mode.srgb_blend {
             return Err(why);
         }
         let uses_fade = curr_blurs.iter().any(|b| b.has_fade)
-            || curr_layers.entries.iter().any(|l| l.fade != [0; 4]);
+            || curr_layers.entries.iter().any(|l| l.fade != [0; 4])
+            || prev.layers.iter().any(|l| l.fade != [0; 4]);
         if uses_fade && prev.fade_stops != mode.fade_stops {
             return Err(why);
         }
+    }
+    Ok(())
+}
+
+fn check_layer_hazards(
+    prev: Option<&[LayerHazard]>,
+    curr: &LayerHazards,
+    rects: &[[i32; 4]],
+    mode: FrameRenderMode,
+) -> Result<(), &'static str> {
+    if curr.has_shader || curr.non_finite {
+        return Err("layer");
+    }
+    if !curr.entries.is_empty() && !mode.viewport_matches {
+        return Err("layer");
+    }
+    let eff_mode = |l: &LayerHazard| {
+        if mode.allow_layer_redraw {
+            l.partial_mode
+        } else {
+            LayerPartialMode::DisjointOnly
+        }
+    };
+    let layer_hit = |l: &LayerHazard| {
+        rects
+            .iter()
+            .any(|r| rect_intersects(r, &l.local_bounds) || rect_intersects(r, &l.screen_bounds))
+    };
+    let layer_covered = |l: &LayerHazard| {
+        rect_covers(rects, &l.local_bounds) && rect_covers(rects, &l.screen_bounds)
+    };
+    let unchanged_ok = |l: &LayerHazard| match eff_mode(l) {
+        LayerPartialMode::DisjointOnly => !layer_hit(l),
+        LayerPartialMode::SelfContained | LayerPartialMode::Pointwise => true,
+    };
+    let changed_ok = |l: &LayerHazard| match eff_mode(l) {
+        LayerPartialMode::DisjointOnly => false,
+        LayerPartialMode::SelfContained | LayerPartialMode::Pointwise => layer_covered(l),
+    };
+    let Some(prev) = prev else {
+        for l in &curr.entries {
+            match eff_mode(l) {
+                LayerPartialMode::DisjointOnly => {
+                    if layer_hit(l) {
+                        return Err("layer");
+                    }
+                }
+                LayerPartialMode::SelfContained => {
+                    if layer_hit(l) && !layer_covered(l) {
+                        return Err("layer");
+                    }
+                }
+                LayerPartialMode::Pointwise => {}
+            }
+        }
+        return Ok(());
+    };
+    if prev == curr.entries.as_slice() {
+        return if curr.entries.iter().all(unchanged_ok) { Ok(()) } else { Err("layer") };
+    }
+    let mut start = 0;
+    while start < prev.len() && start < curr.entries.len() && prev[start] == curr.entries[start] {
+        if !unchanged_ok(&curr.entries[start]) {
+            return Err("layer");
+        }
+        start += 1;
+    }
+    let mut p_end = prev.len();
+    let mut c_end = curr.entries.len();
+    while p_end > start && c_end > start && prev[p_end - 1] == curr.entries[c_end - 1] {
+        if !unchanged_ok(&curr.entries[c_end - 1]) {
+            return Err("layer");
+        }
+        p_end -= 1;
+        c_end -= 1;
+    }
+    let prev_mid = &prev[start..p_end];
+    let curr_mid = &curr.entries[start..c_end];
+    let mut c_cursor = 0usize;
+    for p in prev_mid {
+        if let Some(rel) = curr_mid[c_cursor..].iter().position(|c| c == p) {
+            let k = c_cursor + rel;
+            if !curr_mid[c_cursor..k].iter().all(changed_ok) || !unchanged_ok(&curr_mid[k]) {
+                return Err("layer");
+            }
+            c_cursor = k + 1;
+        } else if eff_mode(p) == LayerPartialMode::Pointwise
+            && matches!(p.content, LayerContentSig::Rendered { .. })
+            && let Some(rel) = curr_mid[c_cursor..].iter().position(|c| {
+                p.same_envelope_and_effect(c)
+                    && matches!(c.content, LayerContentSig::Rendered { .. })
+            })
+        {
+            let k = c_cursor + rel;
+            if !curr_mid[c_cursor..k].iter().all(changed_ok) {
+                return Err("layer");
+            }
+            c_cursor = k + 1;
+        } else if !changed_ok(p) {
+            return Err("layer");
+        }
+    }
+    if !curr_mid[c_cursor..].iter().all(changed_ok) {
+        return Err("layer");
     }
     Ok(())
 }

@@ -108,7 +108,7 @@ impl Node {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn move_slice(
+pub(super) fn move_slice(
     old_nodes: &mut [Node],
     range: Range<usize>,
     nodes: &mut Vec<Node>,
@@ -287,6 +287,7 @@ impl EmitCtx<'_> {
             committed: self.empty_committed,
             committed_lists: self.empty_committed,
             committed_siblings: None,
+            parked: None,
             retained: None,
             pending: std::mem::take(&mut self.pending),
             reused: std::mem::take(&mut self.reused),

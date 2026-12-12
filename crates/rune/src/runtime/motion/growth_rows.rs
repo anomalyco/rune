@@ -22,15 +22,42 @@ pub(in crate::runtime) fn virtual_growth_origin_in(
 }
 
 impl RuntimeCore {
-    /// Top inset (in row `i`'s layout points) where a lifted fold row's top clip starts:
-    /// at its held header's top when `fold_headers` names one inside row `i`, else `0.0`.
-    /// Keeps lifted steps from peeking into the row's own top padding above the header.
-    pub(in crate::runtime) fn fold_lift_clip_top(&self, i: usize) -> f32 {
-        let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else { return 0.0 };
-        let Some(&h) = self.tree.path_ids.get(path.as_str()).and_then(|id| self.tree.node_index.get(id)) else { return 0.0 };
+    /// Device-pixel top clip edge for lifted fold row `i` (`GrowTrack::hide_above`), flush with
+    /// its held/sticky header's painted top edge (exact continuous `f32`, matching `r[3]`) so
+    /// lifted body content never peeks above the header and fractional `r[1]` never slices off
+    /// the top of the header itself.
+    pub(in crate::runtime) fn fold_lift_clip_top_px(&self, i: usize, r: [f32; 4], k: f32) -> f32 {
+        let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else {
+            return r[1];
+        };
+        let Some(&h) = self.tree.path_ids.get(path.as_str()).and_then(|id| self.tree.node_index.get(id)) else {
+            return r[1];
+        };
         let inside = std::iter::successors(self.tree.nodes[h].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == i);
-        if !inside { return 0.0; }
-        (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0)
+        if !inside {
+            return r[1];
+        }
+        let inset = (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0);
+        let mut top = r[1] + inset * k;
+        // When the header is stuck or held below the viewport's top edge (unscaled viewport),
+        // align the top clip to the header's stuck top (never past its bottom-clamped stop
+        // inside `r`) so lifted body text never leaks above a stuck nested header.
+        if (k - self.env.scale).abs() <= 1e-4
+            && self.tree.has_sticky
+            && let Some(sf) = self.scroll.sticky_frame.get(i)
+            && sf[0].is_finite()
+            && let Some((crate::el::StickyEdge::Top, st_inset, tail)) = self.scroll.sticky_y_of(&self.tree.nodes, h)
+        {
+            let hdr_h = (self.tree.nodes[h].target[3] - self.tree.nodes[h].target[1]).max(0.0);
+            let eff_inset = if tail { st_inset - hdr_h } else { st_inset };
+            let stuck_top = (sf[0] + eff_inset) * k;
+            let below_hdr = (self.tree.nodes[i].target[3] - self.tree.nodes[h].target[3]).max(0.0);
+            let max_top = r[3] - (hdr_h + below_hdr) * k;
+            if stuck_top > top {
+                top = stuck_top.min(max_top).max(top);
+            }
+        }
+        top
     }
 
     pub(in crate::runtime) fn growth_feather(&self, i: usize) -> f32 {

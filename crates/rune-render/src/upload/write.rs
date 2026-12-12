@@ -9,45 +9,17 @@ use rune_staging::Staging;
 use super::image_fast::SpanImageScan;
 use super::*;
 
+mod env;
+pub(super) mod spans;
+
+use spans::{push_dirty_bytes, slot_in_ranges};
+
 pub(super) struct WriteInstancesOutcome {
     pub(super) matched_ui: bool,
     pub(super) layers_touched: bool,
     pub(super) same_layer_structure: bool,
     pub(super) installed_proof: Option<prefix::UploadPrefixProof>,
     pub(super) batch_resume: Option<(usize, usize)>,
-}
-
-#[inline]
-fn push_dirty_bytes(dirty: &mut Vec<(Range<usize>, SpanImageScan)>, offset: u64, bytes_len: usize) {
-    let stride = std::mem::size_of::<Instance>();
-    let start = (offset as usize) / stride;
-    let end = start + (bytes_len / stride);
-    if start >= end {
-        return;
-    }
-    if let Some((last_span, last_scan)) = dirty.last_mut()
-        && last_span.end == start
-    {
-        last_span.end = end;
-        *last_scan = SpanImageScan::Unknown;
-    } else {
-        dirty.push((start..end, SpanImageScan::Unknown));
-    }
-}
-
-#[inline]
-fn slot_in_ranges(ranges: &[Range<u32>], slot: u32) -> bool {
-    ranges
-        .binary_search_by(|r| {
-            if r.end <= slot {
-                std::cmp::Ordering::Less
-            } else if r.start > slot {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
 }
 
 impl Uploads {
@@ -134,20 +106,16 @@ impl Renderer {
         }
 
         let inst_buf = self.instances.buffer();
+        let promoted = &mut self.uploads.promoted;
         for (span, scan) in dirty_spans {
             if new_skipped.is_empty()
                 || draw::compact_glyph::should_coalesce_wide_span(span, &new_skipped)
             {
                 image_fast::write_promoted_classified(
-                    inst_buf,
-                    staging,
-                    &mut self.uploads.promoted,
-                    span.start,
-                    &instances[span.clone()],
-                    *scan,
+                    inst_buf, staging, promoted, span.start, &instances[span.clone()], *scan,
                 );
             } else {
-                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, |sub| {
+                let flush_sub = |sub: Range<usize>| {
                     let sub_scan = if sub == *span {
                         *scan
                     } else if matches!(scan, SpanImageScan::ProvenNone) {
@@ -156,14 +124,15 @@ impl Renderer {
                         SpanImageScan::Unknown
                     };
                     image_fast::write_promoted_classified(
-                        inst_buf,
-                        staging,
-                        &mut self.uploads.promoted,
-                        sub.start,
-                        &instances[sub],
-                        sub_scan,
+                        inst_buf, staging, promoted, sub.start, &instances[sub], sub_scan,
                     );
-                });
+                };
+                #[cfg(target_arch = "wasm32")]
+                for_each_excluding_coalesced(
+                    span.clone(), &new_skipped, WASM_WIDE_HOLE_COALESCE_MAX, flush_sub,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, flush_sub);
             }
         }
 
@@ -217,6 +186,7 @@ impl Renderer {
         prefix_env: Option<&prefix::PrefixEnv>,
         allow_compact: bool,
     ) -> WriteInstancesOutcome {
+        self.maybe_trim_unfocused_resources();
         let id = (instances.as_ptr().addr(), instances.len());
         let next = self
             .uploads
@@ -334,6 +304,7 @@ impl Renderer {
                             && p.base_len == prev_len
                             && p.prefix_len == 0
                             && p.suffix_len == 0
+                            && p.span_count == 0
                             && p.scale_bits == prev.scale_bits
                             && p.paint_vp_bits == prev.paint_vp_bits
                             && p.text_emit_key == prev.text_emit_key;
@@ -353,6 +324,9 @@ impl Renderer {
                         next_stream_gen,
                         prefix_len: 0,
                         suffix_len: 0,
+                        clean_spans: [prefix::UploadCleanSpan::EMPTY;
+                            prefix::MAX_UPLOAD_CLEAN_SPANS],
+                        span_count: 0,
                         prefix_has_layers: false,
                         scale_bits: prev.scale_bits,
                         paint_vp_bits: prev.paint_vp_bits,
@@ -438,30 +412,27 @@ impl Renderer {
             } => Some((held.as_slice(), *held_paint)),
             _ => None,
         };
-        let decision = match prefix_env {
-            Some(env) => {
-                let baseline_top_scopes =
-                    shadow_view.and_then(|(held, _)| self.layers.top_scopes_for(held.len()));
-                prefix::validate_prefix_proof(
-                    next_prefix.as_ref(),
-                    is_ui,
-                    shadow_view,
-                    self.uploads.shadow_stamp.as_ref(),
-                    env,
-                    baseline_top_scopes,
-                    instances,
-                    self.uploads.strict_prefix_check,
-                )
-            }
-            None => prefix::PrefixDecision::NoCandidate,
-        };
-        let (skip_prefix, skip_suffix) = match decision {
+        let decision = self.validate_upload_prefix(
+            next_prefix.as_ref(),
+            is_ui,
+            shadow_view,
+            prefix_env,
+            instances,
+        );
+        let (skip_prefix, skip_suffix, skip_spans, skip_span_count) = match decision {
             prefix::PrefixDecision::Admitted {
                 prefix_len,
                 suffix_len,
+                clean_spans,
+                span_count,
                 ..
-            } => (prefix_len, suffix_len),
-            _ => (0, 0),
+            } => (prefix_len, suffix_len, clean_spans, span_count),
+            _ => (
+                0,
+                0,
+                [prefix::UploadCleanSpan::EMPTY; prefix::MAX_UPLOAD_CLEAN_SPANS],
+                0,
+            ),
         };
         let proof_compared = next_prefix
             .as_ref()
@@ -498,16 +469,36 @@ impl Renderer {
                 let prev_len = held.len();
                 shadow_prev_len = Some(prev_len);
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
-                let res = block_hash::diff_with_shadow_from_occ_spans(
-                    held,
-                    instances,
-                    occ_valid,
-                    occ_empty_valid,
-                    layer_scopes,
-                    skip_prefix,
-                    skip_suffix,
-                    |span, scan| dirty_spans.push((span, scan)),
-                );
+                let res = if skip_span_count > 0 {
+                    let all_clean = prefix::UploadCleanSpans::from_edges_and_spans(
+                        skip_prefix,
+                        &skip_spans
+                            [..(skip_span_count as usize).min(prefix::MAX_UPLOAD_CLEAN_SPANS)],
+                        skip_suffix,
+                        instances.len().min(prev_len),
+                        instances.len() == prev_len,
+                    );
+                    spans::diff_with_shadow_clean_spans(
+                        held,
+                        instances,
+                        occ_valid,
+                        occ_empty_valid,
+                        layer_scopes,
+                        all_clean,
+                        |span, scan| dirty_spans.push((span, scan)),
+                    )
+                } else {
+                    block_hash::diff_with_shadow_from_occ_spans(
+                        held,
+                        instances,
+                        occ_valid,
+                        occ_empty_valid,
+                        layer_scopes,
+                        skip_prefix,
+                        skip_suffix,
+                        |span, scan| dirty_spans.push((span, scan)),
+                    )
+                };
                 let wide_skipped = self
                     .compact_glyphs
                     .active()
@@ -778,3 +769,7 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "write_tests.rs"]
+mod write_tests;

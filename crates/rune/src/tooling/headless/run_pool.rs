@@ -3,6 +3,49 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static HEADLESS_GPU_INITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn note_headless_gpu_init() {
+    HEADLESS_GPU_INITS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn headless_gpu_init_count() -> usize {
+    HEADLESS_GPU_INITS.with(std::cell::Cell::get)
+}
+
+/// Whether a headless run is a `--tree`-only structure run that can bypass GPU adapter, device,
+/// shader, and offscreen target setup completely.
+///
+/// Any pixel output flag (`--snap`, `--video`, `--out`, `--strip`, `--first-pixels`,
+/// `--cpu-boot`), programmatic sink (`FrameSink`, `GpuFrameSink`), custom compositor, or
+/// explicitly provided `App::gpu` still initializes the GPU upfront. Bare `--frames` / `--script`
+/// runs without `--tree` also keep GPU initialization upfront so CPU/GPU encode benchmarks stay
+/// measured.
+pub(super) fn skip_gpu_upfront(
+    args: &Args,
+    has_frame_sink: bool,
+    has_gpu_sink: bool,
+    has_compositor: bool,
+    has_initial_gpu: bool,
+) -> bool {
+    args.tree.is_some()
+        && args.snap.is_none()
+        && args.video.is_none()
+        && args.out.is_none()
+        && args.strip.is_none()
+        && !args.first_pixels
+        && args.cpu_boot.is_none()
+        && !has_frame_sink
+        && !has_gpu_sink
+        && !has_compositor
+        && !has_initial_gpu
+}
+
 pub(super) fn run_headless_pool(
     args: Args,
     scale: f32,
@@ -47,55 +90,48 @@ pub(super) fn run_headless_pool(
     if size != fallback_size {
         publish_run(&args, &script, &timeline, scale, size);
     }
-    let (wp, hp) = dims_px(size, scale);
-    let writer = crate::tooling::record::Writer::new((wp, hp));
-
     let Timeline { fps, dt, start_frame, frames, snap_frame, ref tree_frames, last_frame } = timeline;
-    let t0 = crate::time::now();
     let features = pool.compositor_features();
     let gpu_sink = pool.take_gpu_frame_sink()
         .map(|s| gpu_sink::GpuSinkDriver::try_new(s, crate::tooling::record::DEPTH))
         .transpose().map_err(StartError::Headless)?;
+    let pending_sink = pool.take_frame_sink();
+    let has_sink = pending_sink.is_some();
+    let initial_gpu = pool.take_initial_gpu();
+    let has_any_comp = pool.windows.iter().any(|w| w.app.has_compositor());
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
-    let plan = gpu_sink::resolve_driver_plan(gpu_sink.as_ref(), cap_win.is_none_or(|w| w.app.rt().srgb_blend()));
-    let (target_format, srgb_blend) = (plan.render_format, plan.srgb_blend);
-    let (gpu, mut renderer) = match pool.take_initial_gpu() {
-        Some(gpu) => {
-            if gpu.is_lost() {
-                return Err(StartError::Headless("the provided GPU device was lost before headless rendering started".into()));
-            }
-            let renderer = Renderer::try_new_classified(&gpu.device, target_format)
-                .map_err(|e| StartError::Headless(e.message))?;
-            (gpu, renderer)
-        }
-        None => {
-            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
-                Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)
-            }).map_err(|e| StartError::Headless(e.message))?;
-            (Arc::new(gpu), renderer)
-        }
-    };
-    renderer.attach_gpu(&gpu);
-    renderer.set_srgb_blend(srgb_blend);
-    if let Some(cap) = pool.capture {
-        let rt = pool.windows[cap].app.rt_mut();
-        rt.set_srgb_blend(srgb_blend);
-        renderer.attach_text(&mut rt.text.atlas);
-    }
-    let target = gpu_sink::make_initial_target(&gpu.device, wp, hp, plan, &args);
-    let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
-    let overlay = if args.keys.is_some() || args.pointer {
-        let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)
-            .map_err(StartError::Headless)?;
-        ov.set_srgb_blend(srgb_blend);
-        let mut ui = Renderer::try_new(&gpu.device, target_format).map_err(StartError::Headless)?;
-        ui.set_srgb_blend(srgb_blend);
-        Some((ov, ui))
+    let rt_srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
+
+    let (gpu_state, init_ms, (wp, hp)) = if skip_gpu_upfront(
+        &args,
+        has_sink,
+        gpu_sink.is_some(),
+        has_any_comp,
+        initial_gpu.is_some(),
+    ) {
+        (None, 0.0, dims_px(size, scale))
     } else {
-        None
+        let t0 = crate::time::now();
+        let (gpu_state, srgb_blend, (wp, hp)) = frame::HeadlessGpu::try_new(
+            initial_gpu,
+            features,
+            gpu_sink,
+            rt_srgb_blend,
+            size,
+            scale,
+            transparent,
+            &args,
+        )
+        .map_err(StartError::Headless)?;
+        if let Some(cap) = pool.capture {
+            let rt = pool.windows[cap].app.rt_mut();
+            rt.set_srgb_blend(srgb_blend);
+            gpu_state.renderer.attach_text(&mut rt.text.atlas);
+        }
+        (Some(gpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
     };
-    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let writer = crate::tooling::record::Writer::new((wp, hp));
 
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
     let (mut reports, trace, gate, limits, has_comp) = if let Some(cap) = pool.capture {
@@ -129,12 +165,11 @@ pub(super) fn run_headless_pool(
     let wall = crate::time::now();
     let mut next_ev = 0;
     let has_video = args.video.is_some();
-    let pending_sink = pool.take_frame_sink();
-    let has_sink = pending_sink.is_some();
     let clip_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let snap_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let cpu_boot = std::cell::RefCell::new(args.cpu_boot.clone().map(|dir| {
-        crate::render::cpu_boot::tool::Tool::new(dir, args.cpu_boot_threads, gpu.adapter.get_info().vendor)
+        let vendor = gpu_state.as_ref().expect("--cpu-boot requires GPU").gpu.adapter.get_info().vendor;
+        crate::render::cpu_boot::tool::Tool::new(dir, args.cpu_boot_threads, vendor)
     }));
     let mut sink = OutputSink {
         args: &args,
@@ -164,6 +199,7 @@ pub(super) fn run_headless_pool(
         size,
         wp,
         hp,
+        transparent,
         limits,
         has_comp,
         has_video,
@@ -174,16 +210,8 @@ pub(super) fn run_headless_pool(
         tree_frames: tree_frames.clone(),
         dt, virtual_clock_s: 0.0, shutter_accum: shutter::ShutterAccumulator::new(),
         desktop: &desktop,
-        gpu: &gpu,
-        target_format,
-        renderer,
-        target,
-        readback: None,
-        gpu_sink,
+        gpu: gpu_state,
         gpu_only_frames: 0,
-        in_flight: crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH),
-        alpha,
-        overlay,
         reports,
         trace,
         gate,
@@ -233,12 +261,19 @@ pub(super) fn run_headless_pool(
         }
         let mut frame_start = crate::time::now();
         let script_before = next_ev;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut script_had_input = false;
         #[cfg(feature = "frame-profile")]
         let events0 = next_ev;
         while next_ev < script.len() && script[next_ev].t <= real_t + 1e-9 {
             let e = &script[next_ev];
             next_ev += 1;
-            if let Some(g) = state.gate.as_mut() && !matches!(e.kind, Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::SelectWindow(_)) {
+            let is_input = !matches!(e.kind, Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::SelectWindow(_));
+            #[cfg(not(target_arch = "wasm32"))]
+            if is_input {
+                script_had_input = true;
+            }
+            if let Some(g) = state.gate.as_mut() && is_input {
                 g.input("script");
             }
             if let Kind::SelectWindow(key) = &e.kind {
@@ -315,7 +350,7 @@ pub(super) fn run_headless_pool(
                     pool.windows[target_idx].app.script_input_at(kind, (x, y), e.t);
                 }
             }
-            if let Some((ov, _)) = state.overlay.as_mut() {
+            if let Some(g) = state.gpu.as_mut() && let Some((ov, _)) = g.overlay.as_mut() {
                 feed_keycap_overlay(ov, e, x, y);
             }
             pool.drain_opened(&args, &desktop, Some(k), false)?;
@@ -339,6 +374,10 @@ pub(super) fn run_headless_pool(
 
         let mut requested_place = pool.drain_all(&args, &desktop, real_t, Some(k))?;
         if pool.exited() { break; }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !script_had_input && pool.run_text_idle_turns(k) {
+            frame_start = crate::time::now();
+        }
         let mut bg = 0;
         while bg < pool.windows.len() {
             if pool.capture != Some(bg) {
@@ -450,8 +489,10 @@ pub(super) fn run_headless_pool(
 
     clip::finish_snapshot(&mut state, &mut pool, last_rendered).map_err(StartError::Headless)?;
     state.finish_readbacks(&mut sink).map_err(StartError::Headless)?;
-    if let Some(driver) = state.gpu_sink.take() {
-        driver.finish_all(&gpu.device).map_err(StartError::Headless)?;
+    if let Some(g) = state.gpu.as_mut()
+        && let Some(driver) = g.gpu_sink.take()
+    {
+        driver.finish_all(&g.gpu.device).map_err(StartError::Headless)?;
     }
     for w in &mut pool.windows { w.app.rt_mut().interaction_flush(); }
     let written = sink.frames_written + state.gpu_only_frames;
@@ -462,7 +503,9 @@ pub(super) fn run_headless_pool(
     if args.video.is_some() && !video_started {
         return Err(StartError::Headless("--video captured no frames; check --start, --frames and the capture window's lifetime".into()));
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    if let Some(g) = state.gpu.as_ref() {
+        rune_gpu::health::poll(&g.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    }
 
     let pixel_size = clip_crop.get().map(|r| (r[2], r[3])).or(sink.video_size).or(sink.strip_size).unwrap_or((state.wp, state.hp));
     if let Some(p) = &args.strip {
@@ -487,3 +530,7 @@ pub(super) fn run_headless_pool(
 fn script_failed(what: &str, e: impl std::fmt::Display) -> StartError {
     StartError::Headless(format!("script {what}: {e}"))
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "run_pool_tests.rs"]
+mod tests;

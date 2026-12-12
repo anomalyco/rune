@@ -116,7 +116,7 @@ pub(super) struct HostInit {
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) keyboard_dispatch: crate::KeyboardDispatch,
     pub(super) pointer_dispatch: crate::PointerDispatch,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(super) resize_sync: crate::ResizeSync,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
@@ -213,7 +213,7 @@ impl Host {
         let cpu_first = app.cpu_first;
         let keyboard_dispatch = app.keyboard_dispatch;
         let pointer_dispatch = app.pointer_dispatch;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let resize_sync = app.resize_sync;
         let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
             app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
@@ -360,7 +360,7 @@ impl Host {
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             resize_sync,
             gpu_loss_policy,
             gpu_loss_latch,
@@ -435,7 +435,7 @@ impl Host {
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             resize_sync,
             gpu_loss_policy,
             gpu_loss_latch,
@@ -564,6 +564,7 @@ impl Host {
         );
         let file_dialog = crate::file_dialog::Presenter::new(waker.clone())
             .with_virtual_dialogs(virtual_file_dialogs);
+        shared.set_native_window(Some(Arc::downgrade(&native_handle.native)));
         native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
         {
@@ -634,7 +635,7 @@ impl Host {
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             resize_sync,
             terminal_loss,
             recover_wake,
@@ -666,6 +667,9 @@ impl Host {
             started: false,
             clock: FrameClock::new(crate::time::now()),
             idle: true,
+            in_draw: false,
+            #[cfg(target_os = "macos")]
+            in_sync_resize_draw: false,
             frame_hold: Default::default(),
             rest: Rest::default(),
             retire: Default::default(),

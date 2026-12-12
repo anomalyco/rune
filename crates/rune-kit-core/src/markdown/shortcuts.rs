@@ -205,16 +205,13 @@ impl Renderer<'_> {
         if !self.s.shortcut_keycaps || !resolved.spans.iter().any(|s| s.2 == Style::Code) {
             return Vec::new();
         }
-        let code_ranges = self.code_link_ranges(resolved);
         let mut out = Vec::new();
         for &(a32, b32, st) in &resolved.spans {
             if st != Style::Code || a32 >= b32 {
                 continue;
             }
             let (a, b) = (a32 as usize, b32 as usize);
-            if resolved.links.iter().any(|&(la, lb, _)| la <= a && b <= lb)
-                || self.code_link_color_in(a, b, &code_ranges, &resolved.links).is_some()
-            {
+            if links::links_overlap(&resolved.links, a, b) {
                 continue;
             }
             let lead_pad = resolved

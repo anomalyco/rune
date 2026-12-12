@@ -537,6 +537,7 @@ mod tests {
                 retained_siblings: None,
                 region: false,
                 own_bytes: 0,
+                closure_extra_bytes: 0,
                 max_subtree_bytes: 0,
                 root: el(),
                 children,

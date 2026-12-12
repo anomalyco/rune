@@ -389,7 +389,10 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(default_live("region"), None);
     assert_eq!(focus_role(Role::DefaultButton), "button");
     assert_eq!(focus_role(Role::Terminal), "textbox");
-    assert_eq!(focus_role(Role::Cell), "gridcell");
+    assert_eq!(focus_role(Role::Cell), "cell");
+    assert_eq!(focus_role(Role::GridCell), "gridcell");
+    assert_eq!(focus_role(Role::ColumnHeader), "columnheader");
+    assert_eq!(focus_role(Role::RowHeader), "rowheader");
     assert_eq!(focus_role(Role::Image), "img");
     assert_eq!(focus_role(Role::List), "group");
 }

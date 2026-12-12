@@ -54,7 +54,7 @@ impl RuntimeCore {
             note([box_x0, y0, box_x1, y1]);
             return;
         }
-        if n.run_layout.is_some() && spec.cold.advance_in.is_some() {
+        if (n.run_layout.is_some() && spec.cold.advance_in.is_some()) || spec.has_text_path() {
             return;
         }
 

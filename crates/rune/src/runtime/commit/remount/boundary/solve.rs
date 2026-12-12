@@ -84,6 +84,75 @@ fn pinned_subtree_style(orig: &CompactStyle, bl: BoxLayout) -> CompactStyle {
     pinned
 }
 
+/// Propagates `new_scroll_idx`'s updated `first_baseline` up its flex ancestor spine whenever
+/// the spine child is the startmost in-flow child of a non-contained `NoWrap` ancestor, keeping
+/// cached ancestor baselines bit-exact for both `--tree` inspection and any subsequent rebuild
+/// that enables `items_baseline()` on an ancestor.
+fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_scroll_idx: usize) {
+    let mut child_idx = new_scroll_idx;
+    while let Some(parent_idx) = nodes[child_idx].parent() {
+        let child_taffy = nodes[child_idx].taffy;
+        let parent_taffy = nodes[parent_idx].taffy;
+        let (child_pos, child_ov_y, child_rel_y, child_bl, child_base) = {
+            let cst = taffy.style(child_taffy);
+            let ins = cst.inset();
+            let rel_y = if cst.position() == Position::Relative {
+                let top = ins.top.into_raw();
+                let bot = ins.bottom.into_raw();
+                if top.tag() == CompactLength::LENGTH_TAG && top.value().is_finite() {
+                    top.value()
+                } else if bot.tag() == CompactLength::LENGTH_TAG && bot.value().is_finite() {
+                    -bot.value()
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            (
+                cst.position(),
+                taffy::style::CoreStyle::overflow(cst).y,
+                rel_y,
+                taffy.box_layout(child_taffy),
+                taffy.first_baseline(child_taffy),
+            )
+        };
+        if child_pos.is_out_of_flow() {
+            break;
+        }
+        let (parent_suppresses, parent_dir, parent_wrap) = {
+            let pst = taffy.style(parent_taffy);
+            (
+                pst.contain().contains(Contain::LAYOUT),
+                pst.flex_direction(),
+                pst.flex_wrap(),
+            )
+        };
+        if parent_suppresses
+            || parent_wrap != FlexWrap::NoWrap
+            || !matches!(
+                parent_dir,
+                FlexDirection::Column | FlexDirection::Row | FlexDirection::RowReverse
+            )
+            || validation::has_preceding_in_flow_sibling(taffy, nodes, parent_idx, child_idx)
+        {
+            break;
+        }
+        let inner_baseline = if child_ov_y.is_scroll_container() {
+            child_base.unwrap_or(child_bl.h).min(child_bl.h).max(0.0)
+        } else {
+            child_base.unwrap_or(child_bl.h)
+        };
+        let baseline_y = if child_rel_y != 0.0 {
+            child_bl.y - child_rel_y
+        } else {
+            child_bl.y
+        };
+        taffy.set_first_baseline(parent_taffy, Some(baseline_y + inner_baseline));
+        child_idx = parent_idx;
+    }
+}
+
 fn place_interior_subtree(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
@@ -128,7 +197,7 @@ impl Measurement<'_> {
         reused: &[memo_reuse::ReusedSpan],
         emit_boundary: EmitBoundary,
         env: &RemountBoundaryEnv,
-    ) -> Result<usize, (RemountBoundaryBlocker, Option<usize>)> {
+    ) -> Result<(usize, crate::memo::CleanScrollport), (RemountBoundaryBlocker, Option<usize>)> {
         #[cfg(not(test))]
         let _ = env;
         let new_scroll_idx = emit_boundary.new_scroll_idx;
@@ -138,9 +207,22 @@ impl Measurement<'_> {
         let Some(new_scroll_idx) = new_scroll_idx else {
             return Err((RemountBoundaryBlocker::Scrollport, None));
         };
-        let Some(new_list_idx) = emit_boundary.new_list_idx else {
+        if emit_boundary.new_plan_indices.is_empty()
+            || emit_boundary.new_plan_indices.iter().any(Option::is_none)
+        {
             return Err((RemountBoundaryBlocker::MultiOrItems, Some(new_scroll_idx)));
-        };
+        }
+        let new_plan_indices: Vec<usize> = emit_boundary
+            .new_plan_indices
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let projected_new_lists: Vec<usize> = emit_boundary
+            .projected_plan_positions
+            .iter()
+            .map(|&pos| new_plan_indices[pos])
+            .collect();
         let mut new_scroll_end = new_scroll_idx + 1;
         while new_scroll_end < nodes.len()
             && nodes[new_scroll_end]
@@ -149,18 +231,56 @@ impl Measurement<'_> {
         {
             new_scroll_end += 1;
         }
-        if let Err(blocker) =
-            validate_interior_subtree(taffy, nodes, new_scroll_idx, new_scroll_end, new_list_idx)
-        {
-            return Err((blocker, Some(new_scroll_idx)));
-        }
-        if super::interior_shadows_deferred_reads(
+        let scroll_id = nodes[new_scroll_idx].id;
+        let scroll_taffy = nodes[new_scroll_idx].taffy;
+        let clean_prev_range = (scroll_id != NodeId(0))
+            .then(|| {
+                self.commits.checked_sub(1).and_then(|prev_commit| {
+                    self.memo.remount_clean_scrollport.and_then(|s| {
+                        (s.scroll_id == scroll_id
+                            && s.scroll_taffy == scroll_taffy
+                            && s.commit == prev_commit
+                            && s.scroll_idx == emit_boundary.old_scroll_idx
+                            && s.scroll_end == emit_boundary.old_scroll_end)
+                            .then_some((s.scroll_idx, s.scroll_end))
+                    })
+                })
+            })
+            .flatten();
+        let interior_visited = match validate_interior_subtree(
+            taffy,
             nodes,
             new_scroll_idx,
             new_scroll_end,
-            &emit_boundary.deferred_layout_reads,
+            &new_plan_indices,
+            reused,
+            clean_prev_range,
         ) {
-            return Err((RemountBoundaryBlocker::CrossBoundary, Some(new_scroll_idx)));
+            Ok(v) => v,
+            Err(blocker) => {
+                self.memo.remount_clean_scrollport = None;
+                return Err((blocker, Some(new_scroll_idx)));
+            }
+        };
+        #[cfg(test)]
+        {
+            self.memo.remount_last_interior_visited = interior_visited;
+        }
+        #[cfg(not(test))]
+        let _ = interior_visited;
+        if emit_boundary.layout_reads.interior_shadows_deferred_reads(
+            nodes,
+            new_scroll_idx,
+            new_scroll_end,
+        ) || emit_boundary.interior_shadows_exterior_above(
+            nodes,
+            new_scroll_idx,
+            new_scroll_end,
+        ) {
+            return Err((
+                RemountBoundaryBlocker::CrossBoundary(CrossBoundarySubreason::ShadowCheck),
+                Some(new_scroll_idx),
+            ));
         }
         if let Err(blocker) = super::overlay::validate_exterior_overlay_targets_post_emit(
             taffy,
@@ -237,12 +357,7 @@ impl Measurement<'_> {
         if text.text_epoch() != start_text_epoch
             || !box_layout_bit_exact(old_scroll_bl, new_scroll_bl)
         {
-            if self.committing {
-                self.stats.layout_solver_visits = self
-                    .stats
-                    .layout_solver_visits
-                    .saturating_add(relayout::taffy_visits(taffy));
-            }
+            self.record_remount_layout_work(taffy, 0, 0);
             return Err((RemountBoundaryBlocker::PostCheck, Some(new_scroll_idx)));
         }
 
@@ -260,6 +375,16 @@ impl Measurement<'_> {
         }
         place_interior_subtree(taffy, nodes, self.tables, new_scroll_idx, new_scroll_end);
         let placed_count = new_scroll_end.saturating_sub(new_scroll_idx + 1);
+
+        if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(
+            nodes,
+            &projected_new_lists,
+            &self.layout_reads,
+            &self.layout_seen,
+        ) {
+            self.record_remount_layout_work(taffy, placed_count, 0);
+            return Err((blocker, Some(new_scroll_idx)));
+        }
 
         let mut any_kept = emit_boundary.any_kept_exterior_text;
         let mut text_visited = 0usize;
@@ -294,29 +419,17 @@ impl Measurement<'_> {
             }
         }
 
-        if text.text_epoch() != start_text_epoch
-            || super::overlay::validate_exterior_overlay_targets_geometry(
-                taffy,
-                nodes,
-                self.tables,
-                &emit_boundary.exterior_overlay_targets,
-            )
-            .is_err()
-        {
-            if self.committing {
-                self.stats.layout_solver_visits = self
-                    .stats
-                    .layout_solver_visits
-                    .saturating_add(relayout::taffy_visits(taffy));
-                self.stats.layout_placed_nodes =
-                    self.stats.layout_placed_nodes.saturating_add(placed_count);
-                self.stats.layout_text_visited_nodes = self
-                    .stats
-                    .layout_text_visited_nodes
-                    .saturating_add(text_visited);
-            }
+        self.record_remount_layout_work(taffy, placed_count, text_visited);
+        if text.text_epoch() != start_text_epoch {
             return Err((RemountBoundaryBlocker::PostCheck, Some(new_scroll_idx)));
         }
+        super::overlay::validate_exterior_overlay_targets_geometry(
+            taffy,
+            nodes,
+            self.tables,
+            &emit_boundary.exterior_overlay_targets,
+        )
+        .map_err(|blocker| (blocker, Some(new_scroll_idx)))?;
 
         self.node_index.rebuild(nodes.len());
         for (i, n) in nodes.iter_mut().enumerate() {
@@ -330,12 +443,30 @@ impl Measurement<'_> {
             self.node_index.insert(id, i);
         }
 
-        if any_kept && self.committing {
-            text.touch_kept_layouts();
-        }
+        propagate_spine_first_baseline(taffy, nodes, new_scroll_idx);
+
+        let _ = any_kept;
+        let clean = crate::memo::CleanScrollport {
+            scroll_id: nodes[new_scroll_idx].id,
+            scroll_taffy,
+            commit: self.commits,
+            scroll_idx: new_scroll_idx,
+            scroll_end: new_scroll_end,
+        };
         self.stats.layout_nodes = nodes.len();
         if self.committing {
             self.stats.layout_total_nodes = nodes.len();
+        }
+        Ok((new_scroll_idx, clean))
+    }
+
+    fn record_remount_layout_work(
+        &mut self,
+        taffy: &LayoutEngine,
+        placed_count: usize,
+        text_visited: usize,
+    ) {
+        if self.committing {
             self.stats.layout_solver_visits = self
                 .stats
                 .layout_solver_visits
@@ -347,11 +478,10 @@ impl Measurement<'_> {
                 .layout_text_visited_nodes
                 .saturating_add(text_visited);
         }
-        Ok(new_scroll_idx)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layout_remount_text_at(
+    pub(in crate::runtime::commit::remount) fn layout_remount_text_at(
         &mut self,
         taffy: &mut LayoutEngine,
         text: &mut TextSystem,

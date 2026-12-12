@@ -10,13 +10,10 @@ impl RuntimeCore {
         self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
     }
 
-    /// Clock seconds stamped on memo entries as they go cold, for native age expiry on
-    /// `RestEffect::TrimUnused`; `NaN` (never stamped) on `wasm32`, which has no such sweep.
+    /// Clock seconds stamped on memo entries as they go cold for age expiry on
+    /// `RestEffect::TrimUnused`.
     #[inline]
     pub(in crate::runtime) fn memo_cold_clock(&self) -> f64 {
-        #[cfg(target_arch = "wasm32")]
-        return f64::NAN;
-        #[cfg(not(target_arch = "wasm32"))]
         self.now_clock()
     }
 
@@ -72,6 +69,10 @@ impl RuntimeCore {
         let fixed_h_same = self.host.content_sizing.fits_height() || viewport.1 == self.viewport.1;
         if self.host.content_sizing.fits_any() && fixed_w_same && fixed_h_same && scale == self.env.scale {
             self.viewport = viewport;
+            if self.window_size_moved() {
+                self.commit.relayout = true;
+                return true;
+            }
             return false;
         }
         let scale_changed = scale != self.env.scale;
@@ -143,6 +144,7 @@ impl RuntimeCore {
             if app.has_on_focus() {
                 let (mut one, stall) = self.begin_update(app);
                 if self.panic_recovery_enabled() {
+                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_focus(focused, &mut one))) {
                         Ok(()) => { self.finish_update(app, stall, one, true, false); }
                         Err(payload) => {
@@ -205,6 +207,7 @@ impl RuntimeCore {
         if app.has_on_url_change() {
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     app.on_url_change(url, &mut one);
                 })) {
@@ -398,6 +401,7 @@ impl RuntimeCore {
     fn poll_wake_deadline_with(&self, next_frame_wake: Option<f64>) -> Option<f64> {
         next_frame_wake.into_iter()
             .chain(self.pointer.touch_hold_deadline())
+            .chain(self.pointer.touch_press_delay_deadline())
             .chain(self.pointer.mouse_long_press_deadline())
             .chain(self.pointer.gesture_arena_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
@@ -431,6 +435,7 @@ impl RuntimeCore {
         if app.has_on_clock_change() && !self.is_panicked() {
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     app.on_clock_change(kind, &mut one);
                 })) {

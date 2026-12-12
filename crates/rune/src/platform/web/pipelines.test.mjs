@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { beginReplay, canDivert, compilesAsync, divert, endReplay, replayMissed, settle } from './pipelines.js';
+import {
+    beginPartialReplay,
+    beginReplay,
+    canDivert,
+    compilesAsync,
+    divert,
+    endReplay,
+    entriesCount,
+    groupScopeOk,
+    popGroupScope,
+    pushGroupScope,
+    rangeReady,
+    replayMissed,
+    settle,
+    settleGroupScopes,
+} from './pipelines.js';
 
 async function withGlobals(overrides, fn) {
     const saved = new Map();
@@ -347,5 +362,117 @@ test('Pass 2 replay yields directly usable async pipelines and preserves unhooke
         assert.equal(diverted.modules.size, 0);
         assert.equal(diverted.entries.length, 0);
         assert.equal(diverted.standIn, null);
+    });
+});
+
+test('beginPartialReplay isolates optional effect failures while replaying core and healthy optional pipelines', async () => {
+    const counts = { syncPipe: 0, asyncPipe: 0 };
+    class FakeGpuDevice {
+        createBindGroupLayout(desc) { return { kind: 'bgl', desc }; }
+        createPipelineLayout(desc) { return { kind: 'layout', desc }; }
+        createShaderModule(desc) { return { kind: 'shader', code: desc.code }; }
+        createRenderPipeline(desc) {
+            counts.syncPipe += 1;
+            return { kind: 'standIn', label: desc.label };
+        }
+        createRenderPipelineAsync(desc) {
+            counts.asyncPipe += 1;
+            if (desc.label === 'blur atlas pass') {
+                return Promise.reject(new Error('driver rejected optional blur atlas'));
+            }
+            return Promise.resolve({ kind: 'async', label: desc.label });
+        }
+    }
+
+    await withGlobals({ GPUDevice: FakeGpuDevice }, async () => {
+        const device = new FakeGpuDevice();
+        const diverted = divert(device);
+        const mod = device.createShaderModule({ label: 'shared', code: 'fn x() {}' });
+        const desc = (label) => ({
+            label,
+            layout: 'auto',
+            vertex: { module: mod, entryPoint: 'vs' },
+            fragment: { module: mod, entryPoint: 'fs', targets: [{ format: 'bgra8unorm' }] },
+        });
+        device.createRenderPipeline(desc('uber'));
+        const coreEnd = entriesCount(diverted);
+        device.createRenderPipeline(desc('compact glyph'));
+        const compactEnd = entriesCount(diverted);
+        device.createRenderPipeline(desc('blur atlas pass'));
+        const blurEnd = entriesCount(diverted);
+
+        const settled = await settle(diverted);
+        assert.equal(coreEnd, 1);
+        assert.equal(compactEnd, 2);
+        assert.equal(blurEnd, 3);
+        assert.equal(rangeReady(diverted, settled, 0, coreEnd), true);
+        assert.equal(rangeReady(diverted, settled, coreEnd, compactEnd), true);
+        assert.equal(rangeReady(diverted, settled, compactEnd, blurEnd), false);
+        assert.equal(rangeReady(diverted, settled, compactEnd, compactEnd), true);
+
+        // Full beginReplay rejects because an optional pipeline failed, whereas beginPartialReplay
+        // succeeds for core + healthy optional ranges.
+        assert.equal(beginReplay(diverted, settled), false);
+        assert.equal(beginPartialReplay(diverted, settled, coreEnd), true);
+        assert.equal(device.createRenderPipeline(desc('uber')), settled[0]);
+        assert.equal(device.createRenderPipeline(desc('compact glyph')), settled[1]);
+        assert.equal(replayMissed(diverted), false);
+        assert.equal(counts.syncPipe, 1);
+
+        // Replaying the failed optional descriptor still trips replayMissed instead of falling back synchronously.
+        device.createRenderPipeline(desc('blur atlas pass'));
+        assert.equal(replayMissed(diverted), true);
+        assert.equal(counts.syncPipe, 1);
+        endReplay(diverted);
+    });
+});
+
+test('pushGroupScope/popGroupScope isolates optional group validation errors per group', async () => {
+    class ScopedGpuDevice {
+        constructor() {
+            this.stack = [];
+            this.pendingError = null;
+        }
+        pushErrorScope(filter) {
+            this.stack.push({ filter, error: null });
+        }
+        recordValidationError(message) {
+            for (let i = this.stack.length - 1; i >= 0; i--) {
+                if (this.stack[i].filter === 'validation' && !this.stack[i].error) {
+                    this.stack[i].error = { message };
+                    return;
+                }
+            }
+            this.pendingError = message;
+        }
+        popErrorScope() {
+            const top = this.stack.pop();
+            return Promise.resolve(top ? top.error : null);
+        }
+        createRenderPipeline() { return { standIn: true }; }
+        createRenderPipelineAsync(desc) { return Promise.resolve({ async: desc.label }); }
+    }
+
+    await withGlobals({ GPUDevice: ScopedGpuDevice }, async () => {
+        const device = new ScopedGpuDevice();
+        const diverted = divert(device);
+
+        const pushedOk = pushGroupScope(device);
+        assert.equal(pushedOk, true);
+        const okScopeIdx = popGroupScope(diverted, pushedOk);
+
+        const pushedBad = pushGroupScope(device);
+        assert.equal(pushedBad, true);
+        device.recordValidationError('invalid optional shader module');
+        const badScopeIdx = popGroupScope(diverted, pushedBad);
+
+        assert.equal(device.stack.length, 0);
+        assert.equal(device.pendingError, null);
+        const settledScopes = await settleGroupScopes(diverted);
+        assert.equal(groupScopeOk(settledScopes, okScopeIdx), true);
+        assert.equal(groupScopeOk(settledScopes, badScopeIdx), false);
+        assert.equal(groupScopeOk(settledScopes, -1), true);
+        endReplay(diverted);
+        assert.equal(diverted.groupScopes.length, 0);
     });
 });

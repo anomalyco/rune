@@ -31,9 +31,25 @@ const BLANK: u32 = 1;
 
 #[wasm_bindgen(module = "/src/fonts/platform_text.js")]
 extern "C" {
-    #[wasm_bindgen(js_name = measurePrefixes)]
-    fn measure_prefixes(font: &str, text: &str, rtl: bool, lang: &str, ends: &[u32]) -> Vec<f64>;
+    #[wasm_bindgen(js_name = measureRun)]
+    fn measure_run(
+        font: &str,
+        text: &str,
+        rtl: bool,
+        lang: &str,
+        spans: &[u32],
+        ends: &[u32],
+    ) -> Vec<f64>;
     fn rasterize(font: &str, text: &str, rtl: bool, lang: &str, phase: f64) -> Vec<u8>;
+    #[wasm_bindgen(js_name = rasterizeBatch)]
+    fn rasterize_batch_js(
+        font: &str,
+        rtl: bool,
+        lang: &str,
+        texts: &str,
+        text_ends: &[u32],
+        phases: &[f64],
+    ) -> Vec<u8>;
 }
 
 static BLOB: OnceLock<Blob<u8>> = OnceLock::new();
@@ -80,6 +96,47 @@ struct Unit {
     generation: u32,
 }
 
+/// Bounded per-font cache of measured whitespace advances so shaping avoids per-space JS calls.
+const MAX_SPACE_CACHE_ENTRIES: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SpaceFontKey {
+    font: String,
+    rtl: bool,
+    lang: String,
+}
+
+#[derive(Default)]
+struct SpaceCache {
+    generation: u32,
+    entries: usize,
+    by_font: HashMap<SpaceFontKey, HashMap<String, f32>>,
+}
+
+impl SpaceCache {
+    fn sync_generation(&mut self, gen_id: u32) {
+        if self.generation != gen_id {
+            self.by_font.clear();
+            self.entries = 0;
+            self.generation = gen_id;
+        }
+    }
+
+    fn insert(&mut self, font_key: &SpaceFontKey, space: &str, width: f32) {
+        if self.entries >= MAX_SPACE_CACHE_ENTRIES {
+            self.by_font.clear();
+            self.entries = 0;
+        }
+        let bucket = match self.by_font.get_mut(font_key) {
+            Some(b) => b,
+            None => self.by_font.entry(font_key.clone()).or_default(),
+        };
+        if bucket.insert(space.to_owned(), width).is_none() {
+            self.entries += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Units {
     ids: HashMap<Unit, u32>,
@@ -88,6 +145,7 @@ struct Units {
 
 thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
+    static SPACE_CACHE: RefCell<SpaceCache> = RefCell::default();
     static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };
 }
 
@@ -127,6 +185,8 @@ fn id_of(unit: Unit) -> u32 {
 
 /// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
 /// blank glyphs of their own, so a space a line hangs past its end never moves the image.
+/// Batches every word prefix and uncached space advance in the run into a single JS call while
+/// serving repeated space advances directly from `SPACE_CACHE`.
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
     let lang = run.language.unwrap_or("");
@@ -138,59 +198,151 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     });
     let current_gen = generation();
     let font = format_canvas_font(run.size, weight, run.italic, &family);
+    let font_key = SpaceFontKey { font: font.clone(), rtl: run.rtl, lang: lang.to_owned() };
     let end_of = |i: usize, ends: &[u32]| ends.get(i).map_or(run.text.len(), |&e| e as usize);
-    for (u, &start) in run.units.iter().enumerate() {
-        let (start, end) = (start as usize, end_of(u + 1, run.units));
-        let first = run.graphemes.partition_point(|&g| (g as usize) < start);
-        let last = run.graphemes.partition_point(|&g| (g as usize) < end);
-        let graphemes = &run.graphemes[first..last];
-        // The word without its trailing white space.
-        let mut inked = graphemes.len();
-        while inked > 0 && run.text[graphemes[inked - 1] as usize..end_of(first + inked, run.graphemes)].chars().all(char::is_whitespace) {
-            inked -= 1;
+
+    struct UnitPlan {
+        start: usize,
+        end: usize,
+        word_end: usize,
+        first: usize,
+        last: usize,
+        inked: usize,
+        prefix_base: usize,
+    }
+
+    let mut plans: Vec<UnitPlan> = Vec::with_capacity(run.units.len());
+    let mut spans: Vec<u32> = Vec::with_capacity(run.units.len() * 3);
+    let mut prefix_ends: Vec<u32> = Vec::with_capacity(run.graphemes.len());
+    // Run-local map of every whitespace width needed by this run so clearing the shared
+    // `SPACE_CACHE` at `MAX_SPACE_CACHE_ENTRIES` can never drop widths mid-run.
+    let mut run_spaces: HashMap<&str, f32> = HashMap::new();
+    let mut uncached_spaces: Vec<(usize, usize, usize)> = Vec::new();
+    let mut seen_uncached: Vec<&str> = Vec::new();
+
+    // Track monotonic UTF-16 offset into `run.text` in O(run.text.len()).
+    let mut byte_cursor = 0usize;
+    let mut utf16_cursor = 0u32;
+    let utf16_at = |byte_pos: usize, byte_cursor: &mut usize, utf16_cursor: &mut u32| -> u32 {
+        if byte_pos > *byte_cursor {
+            *utf16_cursor += run.text[*byte_cursor..byte_pos].encode_utf16().count() as u32;
+            *byte_cursor = byte_pos;
         }
-        let word_end = end_of(first + inked, run.graphemes).min(end);
-        let word = &run.text[start..word_end];
-        let mut ends: Vec<u32> = Vec::with_capacity(graphemes.len());
-        let mut utf16 = 0u32;
-        for (i, _) in graphemes.iter().enumerate().take(inked) {
-            let to = end_of(first + i + 1, run.graphemes).min(word_end);
-            utf16 += run.text[end_of(first + i, run.graphemes).min(to).max(start)..to].encode_utf16().count() as u32;
-            ends.push(utf16);
+        *utf16_cursor
+    };
+
+    SPACE_CACHE.with_borrow_mut(|cache| {
+        cache.sync_generation(current_gen);
+        let bucket = cache.by_font.get(&font_key);
+        for (u, &start) in run.units.iter().enumerate() {
+            let (start, end) = (start as usize, end_of(u + 1, run.units));
+            let first = run.graphemes.partition_point(|&g| (g as usize) < start);
+            let last = run.graphemes.partition_point(|&g| (g as usize) < end);
+            let graphemes = &run.graphemes[first..last];
+            let mut inked = graphemes.len();
+            while inked > 0
+                && run.text[graphemes[inked - 1] as usize..end_of(first + inked, run.graphemes)]
+                    .chars()
+                    .all(char::is_whitespace)
+            {
+                inked -= 1;
+            }
+            let word_end = end_of(first + inked, run.graphemes).min(end);
+            let prefix_base = prefix_ends.len();
+            if word_end > start && inked > 0 {
+                let u16_start = utf16_at(start, &mut byte_cursor, &mut utf16_cursor);
+                let mut utf16 = 0u32;
+                for i in 0..inked {
+                    let from = end_of(first + i, run.graphemes).min(word_end).max(start);
+                    let to = end_of(first + i + 1, run.graphemes).min(word_end);
+                    utf16 += run.text[from..to].encode_utf16().count() as u32;
+                    prefix_ends.push(utf16);
+                }
+                let u16_end = utf16_at(word_end, &mut byte_cursor, &mut utf16_cursor);
+                spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
+            }
+            for i in inked..graphemes.len() {
+                let s_from = graphemes[i] as usize;
+                let s_to = end_of(first + i + 1, run.graphemes).min(end);
+                let space = &run.text[s_from..s_to];
+                if run_spaces.contains_key(space) {
+                    continue;
+                }
+                if let Some(&width) = bucket.and_then(|b| b.get(space)) {
+                    run_spaces.insert(space, width);
+                    continue;
+                }
+                if !seen_uncached.contains(&space) {
+                    let u16_start = utf16_at(s_from, &mut byte_cursor, &mut utf16_cursor);
+                    let u16_end = utf16_at(s_to, &mut byte_cursor, &mut utf16_cursor);
+                    let u16_len = u16_end.saturating_sub(u16_start);
+                    seen_uncached.push(space);
+                    let out_idx = prefix_ends.len();
+                    uncached_spaces.push((s_from, s_to, out_idx));
+                    spans.extend_from_slice(&[u16_start, u16_end, 1]);
+                    prefix_ends.push(u16_len);
+                }
+            }
+            plans.push(UnitPlan { start, end, word_end, first, last, inked, prefix_base });
         }
-        let widths = if word.is_empty() { Vec::new() } else { measure_prefixes(&font, word, run.rtl, lang, &ends) };
-        let unit = |text: &str| {
-            id_of(Unit {
-                text: text.to_owned(),
-                family: family.clone(),
-                weight,
-                italic: run.italic,
-                rtl: run.rtl,
-                lang: lang.to_owned(),
-                generation: current_gen,
-            })
-        };
-        // A word whose letters join or stack across graphemes is drawn whole, its image on its
-        // first glyph in visual order; any other draws grapheme by grapheme where the word's
-        // prefixes put each, so a selection or a colour can start inside it.
+    });
+
+    let measured = if prefix_ends.is_empty() {
+        Vec::new()
+    } else {
+        measure_run(&font, run.text, run.rtl, lang, &spans, &prefix_ends)
+    };
+
+    if !uncached_spaces.is_empty() {
+        for &(s_from, s_to, out_idx) in &uncached_spaces {
+            let width = measured.get(out_idx).copied().unwrap_or(0.0) as f32;
+            run_spaces.insert(&run.text[s_from..s_to], width);
+        }
+        SPACE_CACHE.with_borrow_mut(|cache| {
+            cache.sync_generation(current_gen);
+            for &(s_from, s_to, out_idx) in &uncached_spaces {
+                let width = measured.get(out_idx).copied().unwrap_or(0.0) as f32;
+                cache.insert(&font_key, &run.text[s_from..s_to], width);
+            }
+        });
+    }
+
+    let unit = |text: &str| {
+        id_of(Unit {
+            text: text.to_owned(),
+            family: family.clone(),
+            weight,
+            italic: run.italic,
+            rtl: run.rtl,
+            lang: lang.to_owned(),
+            generation: current_gen,
+        })
+    };
+
+    for plan in plans {
+        let graphemes = &run.graphemes[plan.first..plan.last];
+        let word = &run.text[plan.start..plan.word_end];
         let whole = word.chars().any(joins);
         let id = (whole && !word.is_empty()).then(|| unit(word));
-        let carrier = if run.rtl { inked.saturating_sub(1) } else { 0 };
+        let carrier = if run.rtl { plan.inked.saturating_sub(1) } else { 0 };
         let mut before = 0.0f32;
-        for i in 0..inked {
-            let width = widths.get(i).map_or(before, |&w| w as f32);
+        for i in 0..plan.inked {
+            let width = measured.get(plan.prefix_base + i).map_or(before, |&w| w as f32);
             let id = match id {
                 Some(id) if i == carrier => id,
                 Some(_) => BLANK,
-                None => unit(&run.text[graphemes[i] as usize..end_of(first + i + 1, run.graphemes).min(word_end)]),
+                None => unit(
+                    &run.text[graphemes[i] as usize
+                        ..end_of(plan.first + i + 1, run.graphemes).min(plan.word_end)],
+                ),
             };
             out.push(PlatformGlyph { id, advance: width - before, x_offset: 0.0 });
             before = width;
         }
-        for i in inked..graphemes.len() {
-            let space = &run.text[graphemes[i] as usize..end_of(first + i + 1, run.graphemes).min(end)];
-            let ends = [space.encode_utf16().count() as u32];
-            let width = measure_prefixes(&font, space, run.rtl, lang, &ends).first().copied().unwrap_or(0.0) as f32;
+        for i in plan.inked..graphemes.len() {
+            let space = &run.text
+                [graphemes[i] as usize..end_of(plan.first + i + 1, run.graphemes).min(plan.end)];
+            let width = run_spaces.get(space).copied().unwrap_or(0.0);
             out.push(PlatformGlyph { id: BLANK, advance: width, x_offset: 0.0 });
         }
     }
@@ -214,6 +366,90 @@ pub(crate) fn image(glyph: u32, size: f32, phase: f32) -> Option<Image> {
     let head = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let (w, h, left, top, color) = (head(0)?, head(1)?, head(2)?, head(3)?, head(4)? == 1);
     Some(Image { w: w as u32, h: h as u32, left, top, color, data: bytes[20..].to_vec() })
+}
+
+/// Batched rasterization of `(glyph, size, phase)` requests onto horizontal 2D canvas strips so
+/// contiguous misses sharing `(font, rtl, lang)` complete in a single `getImageData` readback.
+pub(crate) fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
+    let mut results: Vec<Option<Image>> = (0..reqs.len()).map(|_| None).collect();
+    if reqs.is_empty() {
+        return results;
+    }
+    let resolved: Vec<Option<(String, Unit, f64)>> = UNITS.with_borrow(|u| {
+        reqs.iter()
+            .map(|&(glyph, size, phase)| {
+                let idx = glyph.checked_sub(BLANK + 1)? as usize;
+                let unit = u.units.get(idx)?.clone();
+                let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
+                Some((font, unit, f64::from(phase)))
+            })
+            .collect()
+    });
+    let mut joined = String::new();
+    let mut text_ends: Vec<u32> = Vec::new();
+    let mut phases: Vec<f64> = Vec::new();
+    let mut indices: Vec<usize> = Vec::new();
+    let mut pos = 0usize;
+    while pos < resolved.len() {
+        let Some((font, first_unit, _)) = &resolved[pos] else {
+            pos += 1;
+            continue;
+        };
+        let rtl = first_unit.rtl;
+        let lang = first_unit.lang.as_str();
+        joined.clear();
+        text_ends.clear();
+        phases.clear();
+        indices.clear();
+        let mut utf16 = 0u32;
+        while pos < resolved.len() {
+            let Some((f, u, phase)) = &resolved[pos] else {
+                break;
+            };
+            if f != font || u.rtl != rtl || u.lang != lang {
+                break;
+            }
+            joined.push_str(&u.text);
+            utf16 += u.text.encode_utf16().count() as u32;
+            text_ends.push(utf16);
+            phases.push(*phase);
+            indices.push(pos);
+            pos += 1;
+        }
+        let packed = rasterize_batch_js(font, rtl, lang, &joined, &text_ends, &phases);
+        let mut off = 0usize;
+        for &slot in &indices {
+            let Some(hdr) = packed.get(off..off + 20) else {
+                break;
+            };
+            let i32_at = |i: usize| {
+                i32::from_le_bytes([hdr[i * 4], hdr[i * 4 + 1], hdr[i * 4 + 2], hdr[i * 4 + 3]])
+            };
+            let (w, h, left, top, color) =
+                (i32_at(0), i32_at(1), i32_at(2), i32_at(3), i32_at(4) == 1);
+            off += 20;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let (wu, hu) = (w as u32, h as u32);
+            let len = (wu as usize)
+                .saturating_mul(hu as usize)
+                .saturating_mul(if color { 4 } else { 1 });
+            let Some(payload) = packed.get(off..off + len) else {
+                break;
+            };
+            off += len;
+            results[slot] = Some(Image {
+                w: wu,
+                h: hu,
+                left,
+                top,
+                color,
+                data: payload.to_vec(),
+            });
+        }
+    }
+    results
 }
 
 pub(crate) struct Image {

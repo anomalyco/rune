@@ -5,16 +5,68 @@
 use super::*;
 use rune_text::QueuedFill;
 
+/// Byte size of one packed `FillPass` `vec4<f32>` projection uniform (`[0, 0, ATLAS_SIZE, h]`).
+pub(crate) const FILL_PROJECTION_BYTES: u64 = crate::layers::slab::PROJ_BYTES;
+
+/// Floor item capacity when shrinking `FillPass::instances` (`64` instances = `8 KiB`).
+pub(crate) const FILL_INSTANCE_FLOOR: usize = 64;
+
+/// Minimum byte floor when shrinking `FillPass::instances` (`64 × 128 B = 8 KiB`).
+pub(crate) const FILL_INSTANCE_MIN_BYTES: u64 =
+    (FILL_INSTANCE_FLOOR as u64) * std::mem::size_of::<Instance>() as u64;
+
+/// Number of power-of-two page-height slots packed into `FillPass::projections`
+/// (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`, i.e. `256/512/1024/2048` = `4`).
+#[inline]
+pub(crate) const fn fill_projection_slot_count() -> usize {
+    let ratio = ATLAS_SIZE / ATLAS_START_ROWS;
+    if ratio <= 1 { 1 } else { ratio.ilog2() as usize + 1 }
+}
+
+/// Aligned byte stride between consecutive packed `FillPass` projection uniform slots.
+#[inline]
+pub(crate) const fn fill_projection_stride(min_uniform_align: u32) -> u64 {
+    crate::layers::slab::align_projection_stride(min_uniform_align)
+}
+
+/// Byte offset of `slot` inside the packed `FillPass::projections` uniform buffer.
+#[inline]
+pub(crate) const fn fill_projection_offset(slot: usize, stride: u64) -> u64 {
+    (slot as u64) * stride
+}
+
+/// Total byte size of the packed `FillPass::projections` uniform buffer for `min_uniform_align`.
+#[inline]
+pub(crate) const fn fill_projection_buffer_size(min_uniform_align: u32) -> u64 {
+    fill_projection_offset(fill_projection_slot_count(), fill_projection_stride(min_uniform_align))
+}
+
+/// Cached `R8Unorm` render-attachment view for one glyph atlas page, paired with the exact
+/// `wgpu::Texture` handle so any resize or replacement invalidates cleanly.
+struct CachedFillView {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 /// The fill pass's pipeline and what it draws with: the outline store, stand-ins for the atlas
-/// and images (a page can't be read while it's drawn into), and one projection uniform + bind
-/// group per page height so encoding avoids `copy_buffer_to_buffer` blits.
+/// and images (a page can't be read while it's drawn into), and one packed projection uniform
+/// buffer + bind group per page height so encoding avoids `copy_buffer_to_buffer` blits.
 pub struct FillPass {
     pipeline: wgpu::RenderPipeline,
-    /// One 16-byte projection uniform per page height (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`).
-    projections: Vec<wgpu::Buffer>,
-    /// Bind group paired with each entry in `projections`.
+    /// Single packed uniform buffer holding one `16 B` projection per page height
+    /// (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`) at aligned stride.
+    projections: rune_staging::OwnedBuffer,
+    /// Aligned byte stride between consecutive slots in `projections`.
+    projection_stride: u64,
+    /// Number of packed projection slots (`256/512/1024/2048` -> `4`).
+    projection_slots: usize,
+    /// Bind group paired with each slot in `projections`.
     binds: Vec<wgpu::BindGroup>,
     instances: rune_staging::GrowBuffer,
+    /// Glyph fill instances staged on the current/latest frame (`0` when idle).
+    last_fill_instances: usize,
+    /// Cached per-page `R8Unorm` fill target views keyed by page index and texture identity.
+    page_views: Vec<Option<CachedFillView>>,
 }
 
 /// What a fill pass binds besides its own buffers.
@@ -51,53 +103,145 @@ impl FillPass {
     }
 
     pub fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, bindings: FillBindings<'_>) -> FillPass {
-        // One projection uniform + bind group per page height a page can have (`ATLAS_START_ROWS`
-        // doubling up to `ATLAS_SIZE`): selecting by height avoids `copy_buffer_to_buffer` blits.
-        let projections: Vec<wgpu::Buffer> = std::iter::successors(Some(ATLAS_START_ROWS), |h| (*h < ATLAS_SIZE).then_some(h * 2))
-            .map(|h| {
-                let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("atlas fill projection"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                    mapped_at_creation: true,
-                });
-                if let Ok(mut range) = buf.slice(..).get_mapped_range_mut() {
-                    let vals = [0.0f32, 0.0, ATLAS_SIZE as f32, h as f32];
-                    range.copy_from_slice(bytemuck::cast_slice(&vals));
-                }
-                buf.unmap();
-                buf
-            })
+        // Pack all page-height projections (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`) into
+        // one uniform buffer at `min_uniform_buffer_offset_alignment` stride: 1 GPU allocation
+        // instead of 4, while binding each height at its exact aligned offset with zero blits.
+        let heights: Vec<u32> = std::iter::successors(Some(ATLAS_START_ROWS), |h| (*h < ATLAS_SIZE).then_some(h * 2)).collect();
+        let min_uniform_align = device.limits().min_uniform_buffer_offset_alignment;
+        let projection_stride = fill_projection_stride(min_uniform_align);
+        let projection_slots = fill_projection_slot_count();
+        debug_assert_eq!(heights.len(), projection_slots);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atlas fill projections"),
+            size: fill_projection_buffer_size(min_uniform_align),
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        if let Ok(mut range) = buf.slice(..).get_mapped_range_mut() {
+            for (slot, &h) in heights.iter().enumerate() {
+                let off = fill_projection_offset(slot, projection_stride) as usize;
+                let vals = [0.0f32, 0.0, ATLAS_SIZE as f32, h as f32];
+                range.slice(off..off + FILL_PROJECTION_BYTES as usize).copy_from_slice(bytemuck::cast_slice(&vals));
+            }
+        }
+        buf.unmap();
+        let projections = rune_staging::OwnedBuffer::from(buf);
+        let binds = (0..projection_slots)
+            .map(|slot| Self::bind(device, &bindings, &projections, fill_projection_offset(slot, projection_stride)))
             .collect();
-        let binds = projections.iter().map(|p| Self::bind(device, &bindings, p)).collect();
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             std::mem::size_of::<Instance>(),
-            64,
+            FILL_INSTANCE_FLOOR,
             0,
         );
-        FillPass { pipeline, projections, binds, instances }
+        FillPass {
+            pipeline,
+            projections,
+            projection_stride,
+            projection_slots,
+            binds,
+            instances,
+            last_fill_instances: 0,
+            page_views: Vec::new(),
+        }
     }
 
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
         &self.pipeline
     }
 
-    fn bind(device: &wgpu::Device, b: &FillBindings<'_>, projection: &wgpu::Buffer) -> wgpu::BindGroup {
-        Renderer::bind_group(device, b.layout, b.globals, Some(b.outlines), b.stand_in, b.stand_in, b.image_sampler, Some(projection))
+    fn bind(device: &wgpu::Device, b: &FillBindings<'_>, projections: &wgpu::Buffer, offset: u64) -> wgpu::BindGroup {
+        crate::layers::slab::bind_group(
+            device,
+            b.layout,
+            b.globals,
+            Some(b.outlines),
+            b.stand_in,
+            b.stand_in,
+            b.image_sampler,
+            Some((projections, offset)),
+        )
     }
 
-    /// Binds a new outline texture.
+    /// Binds a new outline texture and drops any cached fill target views.
     pub fn rebind(&mut self, device: &wgpu::Device, bindings: FillBindings<'_>) {
-        self.binds = self.projections.iter().map(|p| Self::bind(device, &bindings, p)).collect();
+        self.binds = (0..self.projection_slots)
+            .map(|slot| Self::bind(device, &bindings, &self.projections, fill_projection_offset(slot, self.projection_stride)))
+            .collect();
+        self.page_views.clear();
+    }
+
+    /// Shrinks `FillPass::instances` back toward its `64`-instance (`8 KiB`) floor when oversized.
+    /// Callers must flush any staged [`PendingFills`] before calling.
+    pub fn shrink_if_oversized(&mut self, device: &wgpu::Device) -> bool {
+        let shrunk = self.instances.shrink_if_oversized(device, 0, FILL_INSTANCE_MIN_BYTES);
+        if shrunk {
+            self.last_fill_instances = 0;
+        }
+        shrunk
+    }
+
+    /// Marks the fill pass idle (`0` fill instances used on the current frame).
+    #[inline]
+    pub(crate) fn clear_last_fill_instances(&mut self) {
+        self.last_fill_instances = 0;
+    }
+
+    /// Ensures `page` has a cached `R8Unorm` render-attachment view matching `texture`.
+    /// Returns `true` if a new view was created (or replaced after texture resize), `false` on hit.
+    pub(crate) fn cache_page_view(&mut self, page: usize, texture: &wgpu::Texture) -> bool {
+        if self.page_views.len() <= page {
+            self.page_views.resize_with(page + 1, || None);
+        }
+        if let Some(cached) = &self.page_views[page]
+            && cached.texture == *texture
+        {
+            return false;
+        }
+        self.page_views[page] = Some(CachedFillView {
+            texture: texture.clone(),
+            view: texture.create_view(&Default::default()),
+        });
+        true
+    }
+
+    /// Returns the cached `R8Unorm` view for `page` when it matches `texture`'s exact handle.
+    #[inline]
+    pub(crate) fn cached_page_view(&self, page: usize, texture: &wgpu::Texture) -> Option<&wgpu::TextureView> {
+        self.page_views
+            .get(page)
+            .and_then(Option::as_ref)
+            .filter(|cached| cached.texture == *texture)
+            .map(|cached| &cached.view)
+    }
+
+    /// Drops any cached per-page fill views whose atlas texture was resized, replaced, or removed.
+    pub(crate) fn invalidate_stale_page_views(
+        &mut self,
+        page0: &wgpu::Texture,
+        overflow_pages: &[(rune_staging::OwnedTexture, wgpu::BindGroup)],
+    ) {
+        self.page_views.truncate(1 + overflow_pages.len());
+        if let Some(slot) = self.page_views.first_mut()
+            && slot.as_ref().is_some_and(|c| c.texture != *page0)
+        {
+            *slot = None;
+        }
+        for (i, (tex, _)) in overflow_pages.iter().enumerate() {
+            if let Some(slot) = self.page_views.get_mut(i + 1)
+                && slot.as_ref().is_some_and(|c| c.texture != **tex)
+            {
+                *slot = None;
+            }
+        }
     }
 
     /// Logical GPU bytes and counts split into `(projection_uniforms_bytes, count, instance_bytes, count)`.
     pub fn buffer_breakdown(&self) -> (u64, u32, u64, u32) {
-        let proj_bytes = self.projections.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()));
-        (proj_bytes, self.projections.len() as u32, self.instances.buffer().size(), 1)
+        (self.projections.size(), 1, self.instances.buffer().size(), 1)
     }
 
     /// Logical GPU bytes and allocation count of this fill pass's uniform and vertex buffers.
@@ -106,10 +250,32 @@ impl FillPass {
         (pb.saturating_add(ib), pc.saturating_add(ic))
     }
 
+    /// Logical GPU `(allocated_bytes, used_bytes, allocations)` of this fill pass's buffers.
+    /// Reports `0` used bytes when idle (`last_fill_instances == 0`), and counts only the
+    /// logical projection payload (`projection_slots × 16 B = 64 B`) rather than alignment padding
+    /// when active.
+    pub fn buffer_residency_usage(&self) -> (u64, u64, u32) {
+        let (pb, pc, ib, ic) = self.buffer_breakdown();
+        let alloc = pb.saturating_add(ib);
+        let used = if self.last_fill_instances == 0 {
+            0
+        } else {
+            let proj_used = (self.projection_slots as u64)
+                .saturating_mul(FILL_PROJECTION_BYTES)
+                .min(pb);
+            let inst_used = (self.last_fill_instances as u64)
+                .saturating_mul(std::mem::size_of::<Instance>() as u64)
+                .min(ib);
+            proj_used.saturating_add(inst_used).min(alloc)
+        };
+        (alloc, used, pc.saturating_add(ic))
+    }
+
     /// Writes the instances of `pages`' fills through `staging`, for [`FillPass::encode`]: the
     /// instance range each page draws.
     fn stage(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging, pages: &[(usize, Vec<QueuedFill>)]) -> Vec<(usize, std::ops::Range<u32>)> {
         let count: usize = pages.iter().map(|(_, f)| f.len()).sum();
+        self.last_fill_instances = count;
         self.instances.ensure(device, count);
         let instances: Vec<Instance> = pages.iter().flat_map(|(_, fills)| fills.iter().map(instance)).collect();
         staging.write_buffer(self.instances.buffer(), 0, bytemuck::cast_slice(&instances));
@@ -123,8 +289,8 @@ impl FillPass {
     }
 
     /// Records the fills `stage` wrote into `encoder`: one pass a page, each drawing into it.
-    fn encode(&self, encoder: &mut wgpu::CommandEncoder, pages: &[(&wgpu::Texture, std::ops::Range<u32>)]) {
-        for (texture, range) in pages {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, pages: &[(usize, &wgpu::Texture, std::ops::Range<u32>)]) {
+        for (page, texture, range) in pages {
             debug_assert!(
                 texture.height().is_power_of_two() && (ATLAS_START_ROWS..=ATLAS_SIZE).contains(&texture.height()),
                 "atlas page height {} outside expected power-of-two range {ATLAS_START_ROWS}..={ATLAS_SIZE}",
@@ -132,11 +298,18 @@ impl FillPass {
             );
             let slot = ((texture.height() / ATLAS_START_ROWS).max(1).ilog2() as usize)
                 .min(self.binds.len().saturating_sub(1));
-            let view = texture.create_view(&Default::default());
+            let fallback_view;
+            let view = match self.cached_page_view(*page, texture) {
+                Some(cached) => cached,
+                None => {
+                    fallback_view = texture.create_view(&Default::default());
+                    &fallback_view
+                }
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("atlas fill"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
@@ -189,6 +362,15 @@ fn instance(q: &QueuedFill) -> Instance {
 pub(crate) const GPU_ATLAS_COPY_ON_SHRINK: bool =
     !cfg!(target_vendor = "apple") && !cfg!(target_arch = "wasm32");
 
+/// Whether `backend` enables `COPY_SRC` on glyph atlas pages so texture growth
+/// (`256→512→1024→2048`) copies previously uploaded rows GPU-to-GPU instead of resending
+/// every sparse mask through staging / `writeTexture`. Enabled on native non-Apple backends
+/// and browser WebGPU; kept off on Apple Metal (`MTLStorageMode::Shared` zero-blit
+/// `replaceRegion`) and WebGL2 (`Backend::Gl`).
+pub(crate) const fn backend_atlas_copy_src(backend: wgpu::Backend) -> bool {
+    GPU_ATLAS_COPY_ON_SHRINK || matches!(backend, wgpu::Backend::BrowserWebGpu)
+}
+
 /// Whether Windfoil atlas pages should carry `COPY_SRC` for GPU-to-CPU readback diagnostics
 /// (`Renderer::fill_drift` / `atlas_tests`). Kept off in normal runs so Apple Silicon Metal can
 /// allocate the `R8Unorm` glyph atlas in `MTLStorageMode::Shared` for zero-blit uploads.
@@ -214,7 +396,7 @@ impl Renderer {
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub fn atlas_texture(device: &wgpu::Device, filled: bool, rows: u32) -> wgpu::Texture {
         let mut extra = if filled { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
-        if GPU_ATLAS_COPY_ON_SHRINK || (filled && atlas_copy_src()) {
+        if backend_atlas_copy_src(device.adapter_info().backend) || (filled && atlas_copy_src()) {
             extra |= wgpu::TextureUsages::COPY_SRC;
         }
         device.create_texture(&wgpu::TextureDescriptor {
@@ -231,13 +413,17 @@ impl Renderer {
 
     /// Records per-page live row counts after glyph uploads so `trim_unused` / `give_back`
     /// can shrink oversized non-Apple pages without disturbing externally populated pages.
-    pub(crate) fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
+    pub fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
         self.uploads.atlas_used_rows.clear();
         let used0 = if self.uploads.external_atlas_rows(0) > 0 { self.atlas.height() } else { atlas.page_rows(0) };
         self.uploads.atlas_used_rows.push(used0);
         for index in 0..self.atlas_pages.len() {
             let used = if self.uploads.external_atlas_rows(index + 1) > 0 { self.atlas_pages[index].0.height() } else { atlas.page_rows(index + 1) };
             self.uploads.atlas_used_rows.push(used);
+        }
+        if let variant::Uber::Windfoil { fill, .. } = &mut self.uber {
+            fill.clear_last_fill_instances();
+            fill.invalidate_stale_page_views(&self.atlas, &self.atlas_pages);
         }
     }
 
@@ -340,7 +526,7 @@ impl Renderer {
                 && self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
             {
                 self.submit_fills();
-                let shrunk = Self::atlas_texture(&device, filled, target0);
+                let shrunk = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target0));
                 let old = std::mem::replace(&mut self.atlas, shrunk);
                 if used0 > 0 {
                     staging.copy_texture_rows(&old, &self.atlas, used0);
@@ -356,7 +542,7 @@ impl Renderer {
                 && self.atlas_pages[index].0.usage().contains(wgpu::TextureUsages::COPY_SRC)
             {
                 self.submit_fills();
-                let texture = Self::atlas_texture(&device, filled, target);
+                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target));
                 let bind = Self::bind_group(
                     &device,
                     &self.bind_layout,
@@ -383,10 +569,13 @@ impl Renderer {
         }
         if page_replaced {
             self.layers.prune_stale_glyph_bindings();
+            if let variant::Uber::Windfoil { fill, .. } = &mut self.uber {
+                fill.invalidate_stale_page_views(&self.atlas, &self.atlas_pages);
+            }
         }
         if rebind_page0 || page_replaced {
             self.refresh_layer_bindings(&device);
-            self.layers.bump_atlas_content_gen();
+            self.layers.bump_atlas_structural_gen();
             if copied {
                 staging.submit();
             }
@@ -428,9 +617,12 @@ impl Renderer {
             self.uploads.atlas_external_rows.truncate(1);
             self.layers.truncate_glyph_versions(0);
             self.layers.prune_stale_glyph_bindings();
+            if let variant::Uber::Windfoil { fill, .. } = &mut self.uber {
+                fill.invalidate_stale_page_views(&self.atlas, &self.atlas_pages);
+            }
         }
         if shrink_page0 {
-            self.atlas = Self::atlas_texture(&device, filled, ATLAS_START_ROWS);
+            self.atlas = Self::atlas_texture(&device, filled, ATLAS_START_ROWS).into();
             self.uploads.atlas_external_rows.clear();
             self.rebind_all(&device);
             self.rebind_spare_targets_for_shrink(&device);
@@ -439,7 +631,7 @@ impl Renderer {
             self.uploads.atlas_external_rows.clear();
         }
         self.refresh_layer_bindings(&device);
-        self.layers.bump_atlas_content_gen();
+        self.layers.bump_atlas_structural_gen();
         self.uploads.atlas_used_rows.clear();
         self.uploads.atlas_used_rows.push(0);
         true
@@ -465,6 +657,16 @@ impl Renderer {
         // written over.
         self.submit_fills();
         let variant::Uber::Windfoil { fill, .. } = &mut self.uber else { return false };
+        for (page, _) in &fills {
+            let texture: Option<&wgpu::Texture> = if *page == 0 {
+                Some(&self.atlas)
+            } else {
+                self.atlas_pages.get(page - 1).map(|p| p.0.as_ref())
+            };
+            if let Some(texture) = texture {
+                fill.cache_page_view(*page, texture);
+            }
+        }
         let pages = fill.stage(device, staging, &fills);
         let pending = PendingFills {
             device: device.clone(),
@@ -485,10 +687,11 @@ impl Renderer {
     pub fn encode_fills(&self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pending) = self.fills.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let variant::Uber::Windfoil { fill, .. } = &self.uber else { return };
+        rune_staging::track_encoder(encoder);
         let _glyph_atlas = rune_present::timing::stage::StageGuard::enter(rune_present::timing::stage::FrameStage::GlyphAtlas);
-        let pages: Vec<(&wgpu::Texture, std::ops::Range<u32>)> = pending.pages.iter().filter_map(|(page, range)| {
-            let texture = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| &p.0) };
-            texture.map(|t| (t, range.clone()))
+        let pages: Vec<(usize, &wgpu::Texture, std::ops::Range<u32>)> = pending.pages.iter().filter_map(|(page, range)| {
+            let texture: Option<&wgpu::Texture> = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| p.0.as_ref()) };
+            texture.map(|t| (*page, t, range.clone()))
         }).collect();
         fill.encode(encoder, &pages);
     }
@@ -539,7 +742,7 @@ impl Renderer {
             "Renderer::fill_drift requires RUNE_FILL_DRIFT=1 (or #[cfg(test)]) so atlas pages include COPY_SRC",
         );
         self.submit_uploads();
-        let pages: Vec<&wgpu::Texture> = std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|(t, _)| t)).collect();
+        let pages: Vec<&wgpu::Texture> = std::iter::once(self.atlas.as_ref()).chain(self.atlas_pages.iter().map(|(t, _)| t.as_ref())).collect();
         let read = |texture: &wgpu::Texture| -> Vec<u8> {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("fill drift"), size: u64::from(ATLAS_SIZE * ATLAS_SIZE), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             let rows = texture.height();
@@ -574,3 +777,7 @@ impl Renderer {
         d
     }
 }
+
+#[cfg(test)]
+#[path = "fill_tests.rs"]
+mod fill_tests;

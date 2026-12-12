@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 
 use crate::color::Color;
-pub(crate) use crate::el::visuals::shape_builder::{PassiveShapeMode, ShapeBuilder};
+pub(crate) use crate::el::visuals::shape_builder::{PassiveShapeMode, ShapeBuilder, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub(crate) use crate::el::visuals::slot::{VisualBox, VisualColdSlot};
 use crate::shape::Shape;
 

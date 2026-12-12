@@ -16,6 +16,30 @@ pub(in crate::runtime) const CATCH_MOMENTUM_VEL: f32 = 120.0;
 /// Minimum distance past `[0.0, max]` (logical pt) that counts as actively overscrolled or
 /// rebounding when catching a viewport on touch-down.
 const CATCH_OVERSCROLL_EPS: f64 = 0.5;
+/// Default in-bounds momentum coast stop threshold (logical pt/s) for programmatic flings and
+/// synthesized trackpad momentum.
+pub(in crate::runtime) const DEFAULT_END_COAST_VEL: f32 = 1.0;
+/// Minimum in-bounds coast velocity (logical pt/s) below which touchscreen momentum scrolling
+/// stops, matching iOS `UIScrollView`'s ~10 pt/s cutoff and eliminating sub-pixel tail creep.
+/// Overscroll edge returns still settle flush to the edge (`< 0.1 pt` and `< 1.0 pt/s`).
+pub(in crate::runtime) const TOUCH_END_COAST_VEL: f32 = 10.0;
+
+/// Returns the in-bounds coast stop threshold (logical pt/s) for a coast initiated by touchscreen
+/// (`true`) or phased trackpad (`false`).
+#[inline]
+pub(in crate::runtime) const fn coast_stop_vel(touch_origin: bool) -> f32 {
+    if touch_origin { TOUCH_END_COAST_VEL } else { DEFAULT_END_COAST_VEL }
+}
+
+/// Whether in-bounds coast velocity `v` has reached the stop threshold for `touch_origin`.
+#[inline]
+pub(in crate::runtime) fn coast_vel_stopped(v: f32, touch_origin: bool) -> bool {
+    if touch_origin {
+        v.abs() < TOUCH_END_COAST_VEL
+    } else {
+        v.abs() <= DEFAULT_END_COAST_VEL
+    }
+}
 
 /// A scroll viewport that was actively coasting or rebounding when a finger landed on it,
 /// captured before `TouchEvent::Down` halts its motion.
@@ -77,7 +101,9 @@ pub(in crate::runtime) enum TouchScroll {
     /// The finger pans this viewport from `origin`, the offset it caught it at.
     Dragging { id: NodeId, origin: f64, horizontal: bool },
     /// The finger let go; the viewport settles on its own momentum or edge return.
-    Coasting { id: NodeId, horizontal: bool },
+    /// `touch_origin` is `true` for touchscreen lifts (`TOUCH_END_COAST_VEL = 10.0 pt/s`) and
+    /// `false` for synthesized phased trackpad coasts (`DEFAULT_END_COAST_VEL = 1.0 pt/s`).
+    Coasting { id: NodeId, horizontal: bool, touch_origin: bool },
 }
 
 impl TouchScroll {
@@ -116,7 +142,7 @@ impl TouchScroll {
             {
                 TouchHold::Active
             }
-            Some(Self::Coasting { id: tid, horizontal: th }) if tid == id && th == horizontal => {
+            Some(Self::Coasting { id: tid, horizontal: th, .. }) if tid == id && th == horizontal => {
                 TouchHold::Coasting
             }
             _ => TouchHold::None,
@@ -133,7 +159,7 @@ pub(in crate::runtime) enum TouchEvent {
     /// The finger started panning, mostly horizontally or not.
     Pan { horizontal: bool, across: Option<(NodeId, f64)>, vertical: Option<(NodeId, f64)> },
     /// The finger lifted from `id` with `velocity` along its axis.
-    Up { id: Option<NodeId>, velocity: f32 },
+    Up { id: Option<NodeId>, velocity: f32, touch_origin: bool },
     /// The finger moved `d` points from the offset it caught the viewport at.
     Move { id: NodeId, d: f32 },
     /// A frame for the viewport's panned axis: its overflow bounds and the frame's time.
@@ -153,13 +179,13 @@ pub(in crate::runtime) enum TouchEffect {
     /// Stop this viewport's horizontal momentum: a touch landed across it.
     StopAcross(NodeId),
     /// Give this viewport the lifted finger's velocity along its axis.
-    Fling { id: NodeId, horizontal: bool, velocity: f32 },
+    Fling { id: NodeId, horizontal: bool, velocity: f32, touch_origin: bool },
     /// Move this viewport `d` points from the offset the finger caught it at.
     Pan { id: NodeId, origin: f64, horizontal: bool, d: f32 },
     /// A frame while the finger holds this viewport: set its pane's bounds to `overflow`.
     Hold { id: NodeId, horizontal: bool, overflow: f64 },
     /// A frame while the viewport coasts: step its momentum and edge return by `dt`.
-    Coast { id: NodeId, horizontal: bool, overflow: f64, dt: f32 },
+    Coast { id: NodeId, horizontal: bool, overflow: f64, dt: f32, touch_origin: bool },
 }
 
 /// The pan's next state, and what to do to the viewports. A finger holds the viewport it
@@ -194,14 +220,14 @@ pub(in crate::runtime) fn step(state: &mut Option<TouchScroll>, event: TouchEven
             Effects::none()
         }
         (Some(t), TouchEvent::Pan { .. }) if t.horizontal() => {
-            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: true });
+            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: true, touch_origin: true });
             Effects::none()
         }
         (_, TouchEvent::Pan { .. }) => Effects::none(),
-        (Some(t), TouchEvent::Up { id, velocity }) => {
-            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: t.horizontal() });
+        (Some(t), TouchEvent::Up { id, velocity, touch_origin }) => {
+            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: t.horizontal(), touch_origin });
             if Some(t.id()) == id {
-                Effects::one(TouchEffect::Fling { id: t.id(), horizontal: t.horizontal(), velocity })
+                Effects::one(TouchEffect::Fling { id: t.id(), horizontal: t.horizontal(), velocity, touch_origin })
             } else {
                 Effects::none()
             }
@@ -210,8 +236,8 @@ pub(in crate::runtime) fn step(state: &mut Option<TouchScroll>, event: TouchEven
             Effects::one(TouchEffect::Pan { id, origin, horizontal, d })
         }
         (Some(t), TouchEvent::Tick { id, horizontal, overflow, dt }) if t.id() == id && t.horizontal() == horizontal => {
-            if t.coasting() {
-                Effects::one(TouchEffect::Coast { id, horizontal, overflow, dt })
+            if let TouchScroll::Coasting { touch_origin, .. } = t {
+                Effects::one(TouchEffect::Coast { id, horizontal, overflow, dt, touch_origin })
             } else {
                 Effects::one(TouchEffect::Hold { id, horizontal, overflow })
             }
@@ -337,7 +363,13 @@ impl RuntimeCore {
     /// The touch lifted from viewport `id` (None when it held none) with `velocity` along its
     /// axis. Whatever it held lets go, a viewport it caught without panning included.
     pub(in crate::runtime) fn touch_scroll_end(&mut self, id: Option<NodeId>, velocity: f32) {
-        self.step_touch(TouchEvent::Up { id, velocity });
+        self.step_touch(TouchEvent::Up { id, velocity, touch_origin: true });
+    }
+
+    /// Phased trackpad fingers lifted from viewport `id` with `velocity` along its axis, using the
+    /// default `1.0 pt/s` coast stop and snap-projection threshold instead of touchscreen `10.0 pt/s`.
+    pub(in crate::runtime) fn trackpad_scroll_end(&mut self, id: Option<NodeId>, velocity: f32) {
+        self.step_touch(TouchEvent::Up { id, velocity, touch_origin: false });
     }
 
     #[inline]
@@ -374,7 +406,7 @@ impl RuntimeCore {
                 TouchEffect::StopAcross(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. }) { st.x.motion = XMotion::Rest; }
                 }
-                TouchEffect::Fling { id, horizontal, velocity } => {
+                TouchEffect::Fling { id, horizontal, velocity, touch_origin } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let clamped = f64::from(velocity.clamp(-8000.0, 8000.0));
                     let Some(offset_vel) = self.scroll.scrolls.get(&id).map(|st| {
@@ -400,7 +432,7 @@ impl RuntimeCore {
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
-                    if self.start_snap_fling(id, horizontal, offset_vel) {
+                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin)) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
                     }
@@ -475,7 +507,7 @@ impl RuntimeCore {
                     }
                     active = Some(false);
                 }
-                TouchEffect::Coast { id, horizontal, overflow, dt } => {
+                TouchEffect::Coast { id, horizontal, overflow, dt, touch_origin } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
@@ -509,6 +541,9 @@ impl RuntimeCore {
                             } else {
                                 *offset = next;
                                 v *= decay;
+                                if *offset >= 0.0 && *offset <= max && coast_vel_stopped(v, touch_origin) {
+                                    v = 0.0;
+                                }
                             }
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };

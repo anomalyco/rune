@@ -1,0 +1,1 @@
+- Deferred fetching the full web Inter font faces (`Inter-{Regular,Medium,SemiBold}.ttf`) until shaped text actually uses the bundled cut-Inter fallback or explicitly requests `"Inter"`, avoiding 888,696 bytes (~868 KiB raw, ~429 KiB gzipped) of unused font downloads for web apps and islands using custom sans fonts (Fixes #6518).

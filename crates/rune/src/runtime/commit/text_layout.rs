@@ -231,8 +231,8 @@ pub(in crate::runtime) fn release_kept_layouts(
         let idx = oi;
         let o = &mut old[idx];
         oi += 1;
-        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
         if !o.has_text() { continue; }
+        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
         let laid = o.take_text_layout();
         let Some(was) = o.text_spec() else { continue };
         match laid {

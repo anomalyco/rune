@@ -7,6 +7,12 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplicePass {
+    PromoteHeldPaint,
+    PassiveFrame,
+}
+
 struct PreparedSplice {
     node_idx: usize,
     node_id: NodeId,
@@ -16,6 +22,7 @@ struct PreparedSplice {
     painted: bool,
     in_layer: bool,
     new_overlaps: bool,
+    shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     base_start: usize,
     base_end: usize,
     abs_start: usize,
@@ -27,10 +34,30 @@ struct PreparedSplice {
 
 impl PreparedSplice {
     #[inline]
-    fn unpainted(node_idx: usize, node_id: NodeId, node_epoch: u32, rev: u64, active: bool) -> Self {
+    fn unpainted(
+        node_idx: usize,
+        node_id: NodeId,
+        node_epoch: u32,
+        rev: u64,
+        active: bool,
+    ) -> Self {
         Self {
-            node_idx, node_id, node_epoch, rev, active, painted: false, in_layer: false, new_overlaps: false,
-            base_start: 0, base_end: 0, abs_start: 0, abs_end: 0, scratch_start: 0, scratch_end: 0, mark: 0,
+            node_idx,
+            node_id,
+            node_epoch,
+            rev,
+            active,
+            painted: false,
+            in_layer: false,
+            new_overlaps: false,
+            shape_flags: Default::default(),
+            base_start: 0,
+            base_end: 0,
+            abs_start: 0,
+            abs_end: 0,
+            scratch_start: 0,
+            scratch_end: 0,
+            mark: 0,
         }
     }
 }
@@ -45,15 +72,30 @@ impl RuntimeCore {
     /// `build()`. Validates all dirty nodes before mutating any state so a fallback to
     /// `self.build()` starts cleanly.
     pub(in crate::runtime::paint::content) fn try_splice_dirty_versioned_shapes(&mut self) -> bool {
+        self.splice_versioned_leaves(SplicePass::PromoteHeldPaint)
+    }
+
+    /// The splice is this frame's only paint pass. Leave concurrently published active
+    /// shapes to their revision-snapshot path and certify uploads against the previous frame.
+    pub(in crate::runtime) fn try_splice_passive_frame(&mut self) -> bool {
+        self.splice_versioned_leaves(SplicePass::PassiveFrame)
+    }
+
+    fn splice_versioned_leaves(&mut self, pass: SplicePass) -> bool {
         let retained_active = self.paint.has_active_retained_layers();
         let has_loops = self.paint.fast.had_painted_loop || self.paint.animated_icons_shown();
         if !self.quiet_splice_frame_preconditions() {
             return false;
         }
         let base_len = if retained_active {
-            let Some(bridge) = self.paint.present.as_deref() else { return false };
+            let Some(bridge) = self.paint.present.as_deref() else {
+                return false;
+            };
             if self.track_marks
-                && bridge.base_marks.as_ref().is_none_or(|m| m.len() != bridge.base_instances.len())
+                && bridge
+                    .base_marks
+                    .as_ref()
+                    .is_none_or(|m| m.len() != bridge.base_instances.len())
             {
                 return false;
             }
@@ -71,11 +113,15 @@ impl RuntimeCore {
         let inst_len = self.instances.len();
         let mut scratch = std::mem::take(&mut self.paint.fast.splice_scratch);
         scratch.clear();
-        let mut patches: Vec<PreparedSplice> = Vec::with_capacity(self.tree.versioned_shape_nodes.len());
+        let mut patches: Vec<PreparedSplice> =
+            Vec::with_capacity(self.tree.versioned_shape_nodes.len());
         let mut ok = true;
 
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { ok = false; break };
+            let Some(n) = self.tree.nodes.get(i) else {
+                ok = false;
+                break;
+            };
             let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
                 ok = false;
                 break;
@@ -83,7 +129,13 @@ impl RuntimeCore {
             if self.shape_painted_rev(n.id, n.epoch) == Some(sb.current_rev()) {
                 continue;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
+            if pass == SplicePass::PassiveFrame && sb.is_active() {
+                ok = false;
+                break;
+            }
+            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) =
+                self.paint.keep.leaf_splice_info(i)
+            else {
                 ok = false;
                 break;
             };
@@ -100,7 +152,11 @@ impl RuntimeCore {
                 || slot.in_open_cycle
                 || slot.in_retained_capture
                 || self.scene.presented(n.id).is_none()
-                || self.paint.inh_scratch.get(i).is_none_or(|inh| inh.in_cache() || inh.skip_paint() || inh.anchor_hidden())
+                || self
+                    .paint
+                    .inh_scratch
+                    .get(i)
+                    .is_none_or(|inh| inh.in_cache() || inh.skip_paint() || inh.anchor_hidden())
             {
                 ok = false;
                 break;
@@ -113,7 +169,13 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
-                patches.push(PreparedSplice::unpainted(i, n.id, n.epoch, sb.current_rev(), sb.is_active()));
+                patches.push(PreparedSplice::unpainted(
+                    i,
+                    n.id,
+                    n.epoch,
+                    sb.current_rev(),
+                    sb.is_active(),
+                ));
                 continue;
             }
             if !rec_keep {
@@ -122,13 +184,19 @@ impl RuntimeCore {
             }
             let base_start = rec_inst[0].saturating_add(slot.rel_inst[0]) as usize;
             let base_end = rec_inst[0].saturating_add(slot.rel_inst[1]) as usize;
-            if base_start > base_end || base_end > rec_inst[1] as usize || rec_inst[1] as usize > base_len {
+            if base_start > base_end
+                || base_end > rec_inst[1] as usize
+                || rec_inst[1] as usize > base_len
+            {
                 ok = false;
                 break;
             }
             let old_len = base_end - base_start;
             let (abs_start, abs_end) = if retained_active {
-                let Some(bridge) = self.paint.present.as_deref() else { ok = false; break };
+                let Some(bridge) = self.paint.present.as_deref() else {
+                    ok = false;
+                    break;
+                };
                 if old_len == 0 {
                     (0, 0)
                 } else {
@@ -148,7 +216,11 @@ impl RuntimeCore {
                 (base_start, base_end)
             };
             if (has_loops
-                && self.paint.keep.cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end))
+                && self
+                    .paint
+                    .keep
+                    .cycles
+                    .shape_conflicts_with_step_slots(i, abs_start, abs_end))
                 || self.scene.get(n.id, P_TRIM) != slot.emit.trim
             {
                 ok = false;
@@ -167,9 +239,9 @@ impl RuntimeCore {
                 break;
             }
             let scratch_start = scratch.len();
-            if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
-            }
+            let shape_flags = new_shape.as_deref().map_or_else(Default::default, |shape| {
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
+            });
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
                 .iter()
@@ -180,13 +252,20 @@ impl RuntimeCore {
             }
             let new_len = scratch_end - scratch_start;
             let base_insts = if retained_active {
-                self.paint.present.as_deref().map_or(self.instances.as_slice(), |b| b.base_instances.as_slice())
+                self.paint
+                    .present
+                    .as_deref()
+                    .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice())
             } else {
                 self.instances.as_slice()
             };
             let wrapped_in_layer = base_start > 0
-                && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == KIND_LAYER)
-                && base_insts.get(base_end).is_some_and(|q| q.params[1] == KIND_LAYER_END);
+                && base_insts
+                    .get(base_start - 1)
+                    .is_some_and(|q| q.params[1] == KIND_LAYER)
+                && base_insts
+                    .get(base_end)
+                    .is_some_and(|q| q.params[1] == KIND_LAYER_END);
             if new_len != old_len {
                 // Shifting splices sort patches in reverse preorder and shift `PaintKeep` records
                 // by preorder index without shifting `PaintKeep::dot_cycles`, so they require
@@ -209,7 +288,16 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
-                if old_len == 0 && (retained_active || !self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty() || !self.paint.layer_motion_blurs.is_empty() || !self.paint.layer_scroll_fade_blurs.is_empty() || !self.paint.layer_drop_shadows.is_empty() || !self.paint.backdrop_filters.is_empty()) {
+                if old_len == 0
+                    && (retained_active
+                        || !self.surfaces.is_empty()
+                        || !self.paint.element_shaders.is_empty()
+                        || !self.paint.layer_masks.is_empty()
+                        || !self.paint.layer_motion_blurs.is_empty()
+                        || !self.paint.layer_scroll_fade_blurs.is_empty()
+                        || !self.paint.layer_drop_shadows.is_empty()
+                        || !self.paint.backdrop_filters.is_empty())
+                {
                     ok = false;
                     break;
                 }
@@ -218,7 +306,10 @@ impl RuntimeCore {
                 break;
             }
             apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
-            if slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], self.paint.host_dot_cycles()) {
+            if slice_overlaps_host_dot_cycles(
+                &scratch[scratch_start..scratch_end],
+                self.paint.host_dot_cycles(),
+            ) {
                 ok = false;
                 break;
             }
@@ -231,6 +322,7 @@ impl RuntimeCore {
                 painted: true,
                 in_layer: slot.in_open_layer || wrapped_in_layer,
                 new_overlaps,
+                shape_flags,
                 base_start,
                 base_end,
                 abs_start,
@@ -279,9 +371,11 @@ impl RuntimeCore {
                         }
                     }
                 } else {
-                    self.instances.splice(p.abs_start..p.abs_end, new_slice.iter().copied());
+                    self.instances
+                        .splice(p.abs_start..p.abs_end, new_slice.iter().copied());
                     if self.track_marks {
-                        self.marks.splice(p.abs_start..p.abs_end, repeat_n(p.mark, new_len));
+                        self.marks
+                            .splice(p.abs_start..p.abs_end, repeat_n(p.mark, new_len));
                     }
                     #[cfg(feature = "media")]
                     for surface in &mut self.surfaces {
@@ -305,19 +399,30 @@ impl RuntimeCore {
                         }
                     }
                     for draw in &mut self.paint.layer_scroll_fade_blurs {
-                        if draw.layer_instance as usize >= p.abs_end { draw.layer_instance = shift_u32(draw.layer_instance, delta); }
+                        if draw.layer_instance as usize >= p.abs_end {
+                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+                        }
                         for ex in &mut draw.exempt_ranges {
-                            if ex.start as usize >= p.abs_end { ex.start = shift_u32(ex.start, delta); }
-                            if ex.end as usize >= p.abs_end { ex.end = shift_u32(ex.end, delta); }
+                            if ex.start as usize >= p.abs_end {
+                                ex.start = shift_u32(ex.start, delta);
+                            }
+                            if ex.end as usize >= p.abs_end {
+                                ex.end = shift_u32(ex.end, delta);
+                            }
                         }
                     }
                     for draw in &mut self.paint.layer_drop_shadows {
-                        if draw.layer_instance as usize >= p.abs_end { draw.layer_instance = shift_u32(draw.layer_instance, delta); }
+                        if draw.layer_instance as usize >= p.abs_end {
+                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+                        }
                     }
                     for draw in &mut self.paint.backdrop_filters {
-                        if draw.instance as usize >= p.abs_end { draw.instance = shift_u32(draw.instance, delta); }
+                        if draw.instance as usize >= p.abs_end {
+                            draw.instance = shift_u32(draw.instance, delta);
+                        }
                     }
-                    self.paint.shift_selection_rect_indices_signed(p.abs_end, delta);
+                    self.paint
+                        .shift_selection_rect_indices_signed(p.abs_end, delta);
                     if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
                         slot.rel_inst[1] = shift_u32(slot.rel_inst[1], delta);
                     }
@@ -333,14 +438,18 @@ impl RuntimeCore {
                 if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
                     slot.had_overlaps = p.new_overlaps;
                 }
-                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
+                self.paint
+                    .fast
+                    .record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 if self.track_marks && p.mark != 0 && new_len > 0 {
                     self.paint.has_compositor_markers = true;
                 }
-                self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev, p.shape_flags);
             } else {
-                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev);
+                self.paint
+                    .fast
+                    .record_painted_rev(p.node_id, p.node_epoch, p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
             if let Some(sb) = self
                 .tree
@@ -357,8 +466,12 @@ impl RuntimeCore {
         }
         if any_in_layer {
             for p in &patches {
-                if p.painted && p.in_layer && (p.abs_start < p.abs_end || p.scratch_start < p.scratch_end) {
-                    let (lo, hi) = self.outer_layer_bounds_for_node(p.node_idx, p.abs_start, p.abs_end);
+                if p.painted
+                    && p.in_layer
+                    && (p.abs_start < p.abs_end || p.scratch_start < p.scratch_end)
+                {
+                    let (lo, hi) =
+                        self.outer_layer_bounds_for_node(p.node_idx, p.abs_start, p.abs_end);
                     dirty_min = dirty_min.min(lo);
                     if !any_delta {
                         dirty_max_end = dirty_max_end.max(hi);
@@ -376,7 +489,19 @@ impl RuntimeCore {
         } else {
             self.paint.keep.cycles.begin(self.commit.commits);
         }
-        self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), any_delta, false, true);
+        self.finish_upload_prefix_splice(
+            (pre_paint, pre_len),
+            (dirty_min, dirty_max_end),
+            any_delta,
+            false,
+            pass == SplicePass::PromoteHeldPaint,
+        );
+        if pass == SplicePass::PassiveFrame {
+            let total = self.tree.nodes.len();
+            let misses = patches.len().min(total);
+            self.paint.keep.frame_hits = (total - misses).min(u32::MAX as usize) as u32;
+            self.paint.keep.frame_misses = misses.min(u32::MAX as usize) as u32;
+        }
         scratch.clear();
         self.paint.fast.splice_scratch = scratch;
         #[cfg(test)]

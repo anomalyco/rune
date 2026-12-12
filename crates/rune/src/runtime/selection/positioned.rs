@@ -82,13 +82,15 @@ impl PositionedTransform {
 
 impl RuntimeCore {
     /// Paints a glyph-less [`PositionedText`] leaf: zero glyph quads, only `El::text_highlight` /
-    /// `El::highlight_texts`, `Cx::mark_texts`, active selection highlights (merged per line
-    /// without `extend_run` column bridging), and collapsed `caret_browsing` carets.
+    /// `El::highlight_texts`, active link paints (`LinkPaint`), `Cx::mark_texts`, active selection
+    /// highlights (merged per line without `extend_run` column bridging), and collapsed
+    /// `caret_browsing` carets.
     pub(in crate::runtime) fn paint_positioned_text(
         &mut self,
         i: usize,
         b: &LeafBox,
         text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
     ) {
@@ -152,6 +154,47 @@ impl RuntimeCore {
                 if !super::visibility::rect_in_clip(pr, b.clip) { return; }
                 self.instances.push(rect_inst(pr, fill, radius, b.clip, b.fade));
             });
+        }
+
+        if let Some(lfx) = link_fx && !lfx.is_empty() && b.o > 0.0 {
+            let base_ul_h = (s * tk).max(1.0);
+            let radius = 4.0 * s * tk;
+            for &(a, end, p, bg_pad, _) in &lfx.0 {
+                let has_bg = p.bg.is_some_and(|c| c.a > 0.0) || p.ring.is_some_and(|(c, w)| c.a > 0.0 && w > 0.0);
+                let ul = p.underline.filter(|c| c.a > 0.0);
+                if !has_bg && ul.is_none() { continue; }
+                let pad = bg_pad.max(0.0) * s * tk;
+                let bg_fill = has_bg.then(|| premul(p.bg.unwrap_or(Color::TRANSPARENT), b.o, srgb));
+                let ring = p.ring.filter(|&(c, w)| c.a > 0.0 && w > 0.0).map(|(c, w)| (premul(c, b.o, srgb), w * s * tk));
+                let ul_fill = ul.map(|c| premul(c, b.o, srgb));
+                pt.for_each_range_box(a as usize, end as usize, |r| {
+                    let pr = tf.pixel_rect(r);
+                    if pr[2] <= 0.0 || pr[3] <= 0.0 { return; }
+                    if let Some(fill) = bg_fill {
+                        let bg_rect = if pad > 0.0 {
+                            [pr[0] - pad, pr[1], pr[2] + 2.0 * pad, pr[3]]
+                        } else {
+                            pr
+                        };
+                        if super::visibility::rect_in_clip(bg_rect, b.clip) {
+                            let mut inst = rect_inst(bg_rect, fill, radius, b.clip, b.fade);
+                            if let Some((rc, rw)) = ring {
+                                inst.border = rc;
+                                inst.params[0] = rw;
+                                inst.params[3] = b.o;
+                            }
+                            self.instances.push(inst);
+                        }
+                    }
+                    if let Some(fill) = ul_fill {
+                        let ul_h = base_ul_h.min(pr[3]);
+                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h, pr[2], ul_h];
+                        if super::visibility::rect_in_clip(ul_rect, b.clip) {
+                            self.instances.push(rect_inst(ul_rect, fill, 0.0, b.clip, b.fade));
+                        }
+                    }
+                });
+            }
         }
 
         if !spec.selectable || n.input.is_some() {

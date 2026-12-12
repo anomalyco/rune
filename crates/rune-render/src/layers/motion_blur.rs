@@ -351,6 +351,6 @@ pub struct MotionBlurPipelines {
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
-    uniforms: wgpu::Buffer,
+    uniforms: rune_staging::OwnedBuffer,
     pub bind_group: wgpu::BindGroup,
 }

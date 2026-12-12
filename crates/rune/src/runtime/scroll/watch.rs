@@ -85,6 +85,7 @@ impl RuntimeCore {
     /// extent moved, that is new, or whose handler/driver is; true when it called any.
     pub(in crate::runtime) fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
         let now = self.clock;
+        let mut expired_hold = false;
         let mut calls: Vec<PendingTell> = Vec::new();
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
@@ -129,6 +130,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(c) = chrome {
+                expired_hold |= c.poll_expired_pose_hold(now);
                 for effect in step_chrome(&mut st.chrome_watch, at, c, by_hand) {
                     let Effect::Tell { at, scrolled } = effect;
                     calls.push(PendingTell::Chrome(c.clone(), at, scrolled));
@@ -149,7 +151,7 @@ impl RuntimeCore {
                 }
             }
         }
-        !calls.is_empty()
+        !calls.is_empty() || expired_hold
     }
 }
 

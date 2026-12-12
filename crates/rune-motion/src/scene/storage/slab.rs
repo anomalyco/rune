@@ -24,17 +24,11 @@ const _: () = assert!(core::mem::size_of::<PresenceSlot>() == 8);
 pub(in crate::scene) struct PresenceSlab {
     entries: Vec<Presence>,
     free: Vec<u32>,
-    active_blurs: usize,
 }
 
 impl PresenceSlab {
     pub(in crate::scene) const fn new() -> Self {
-        Self { entries: Vec::new(), free: Vec::new(), active_blurs: 0 }
-    }
-
-    #[inline]
-    pub(in crate::scene) fn active_blurs(&self) -> usize {
-        self.active_blurs
+        Self { entries: Vec::new(), free: Vec::new() }
     }
 
     #[inline]
@@ -44,22 +38,11 @@ impl PresenceSlab {
 
     #[inline]
     pub(in crate::scene) fn set(&mut self, idx: u32, p: Presence) {
-        let was = self.entries[idx as usize].has_active_blur();
-        let now = p.has_active_blur();
-        if was && !now {
-            self.active_blurs = self.active_blurs.saturating_sub(1);
-        } else if !was && now {
-            self.active_blurs += 1;
-        }
         self.entries[idx as usize] = p;
     }
 
     pub(in crate::scene) fn alloc(&mut self, p: Presence) -> u32 {
-        if p.has_active_blur() {
-            self.active_blurs += 1;
-        }
         if let Some(idx) = self.free.pop() {
-            debug_assert!(!self.entries[idx as usize].has_active_blur());
             self.entries[idx as usize] = p;
             idx
         } else {
@@ -73,9 +56,6 @@ impl PresenceSlab {
     pub(in crate::scene) fn free(&mut self, idx: u32) {
         debug_assert!((idx as usize) < self.entries.len(), "PresenceSlab::free out-of-bounds idx {idx}");
         debug_assert!(!self.free.contains(&idx), "PresenceSlab::free double-free idx {idx}");
-        if self.entries[idx as usize].has_active_blur() {
-            self.active_blurs = self.active_blurs.saturating_sub(1);
-        }
         self.entries[idx as usize] = Presence::LANDED;
         self.free.push(idx);
     }
@@ -88,8 +68,6 @@ impl PresenceSlab {
     pub(in crate::scene) fn compact(&mut self, nodes: &mut [Node]) {
         let live = self.live_len();
         if live == 0 {
-            debug_assert_eq!(self.active_blurs, 0);
-            self.active_blurs = 0;
             if self.entries.capacity() > 0 {
                 self.entries = Vec::new();
             }
@@ -106,23 +84,16 @@ impl PresenceSlab {
             return;
         }
         let mut next = Vec::with_capacity(live);
-        let mut active_blurs = 0usize;
         for node in nodes.iter_mut() {
             if !node.is_alive() {
                 continue;
             }
             if let PresenceSlot::Active(old_idx) = node.presence {
-                let entry = self.entries[old_idx as usize];
-                if entry.has_active_blur() {
-                    active_blurs += 1;
-                }
                 let new_idx = next.len() as u32;
-                next.push(entry);
+                next.push(self.entries[old_idx as usize]);
                 node.presence = PresenceSlot::Active(new_idx);
             }
         }
-        debug_assert_eq!(self.active_blurs, active_blurs);
-        self.active_blurs = active_blurs;
         self.entries = next;
         self.free = Vec::new();
     }
@@ -154,11 +125,6 @@ impl Scene {
     #[inline]
     pub(in crate::scene) fn presence_exiting(&self, i: usize) -> bool {
         Self::presence_exiting_parts(&self.nodes, &self.presences, i)
-    }
-
-    #[inline]
-    pub(in crate::scene) fn presence_has_active_blur(&self, i: usize) -> bool {
-        matches!(self.nodes[i].presence, PresenceSlot::Active(idx) if self.presences.get(idx).has_active_blur())
     }
 
     #[inline]
@@ -224,7 +190,7 @@ impl Scene {
             return Some(PresenceSlot::LandedTransition);
         }
         // A settled entrance whose mount-time opacity (under a fading ancestor) and/or transient
-        // blur (under the blur cap or reduced-motion `FadeIn`) were suppressed still compacts back
+        // blur (under reduced-motion `FadeIn`) were suppressed still compacts back
         // to `LandedTransition` so settled nodes leak zero `PresenceSlab` entries.
         let mut suppressed = trans_fx;
         let mut changed = false;

@@ -478,7 +478,7 @@ impl DiffState {
         let f = Rc::try_unwrap(self.files).ok().filter(|v| !v.is_empty());
         let a = (self.sole_sides, self.ui, self.side_lines, self.hunks_ordered, self.monotonic, self.gaps, self.digits);
         let b = (self.rows, self.keys, self.file_rows, self.hunk_rows, self.annotations, self.by_line, self.edit);
-        (f, self.attached_texts, self.file_widths.into_inner(), a, b)
+        (f, self.attached_texts, self.file_widths.into_inner(), self.alt_layout.into_inner(), a, b)
     }
     pub fn attached_text(&self, file: usize) -> Option<&Arc<str>> {
         self.attached_texts.get(&file).map(|t| &t.0)

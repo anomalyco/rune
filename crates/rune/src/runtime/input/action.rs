@@ -4,10 +4,12 @@ mod dispatch;
 mod host_callbacks;
 mod queue;
 
-#[cfg(debug_assertions)]
 pub(in crate::runtime) use queue::action_path;
 pub(crate) use queue::merge;
-pub(in crate::runtime) use queue::{ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler, nodes_local_only, order_drag_ends};
+pub(in crate::runtime) use queue::{
+    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler, nodes_local_only,
+    order_drag_ends,
+};
 #[cfg(debug_assertions)]
 use queue::{handler_name, stall_path};
 
@@ -25,7 +27,11 @@ pub(in crate::runtime) enum PasteTarget {
 
 pub(in crate::runtime) enum Action {
     WindowFocus(bool),
-    Physical(crate::PhysicalInput, Option<physical_dispatch::Fallback>, Option<crate::Modifier>),
+    Physical(
+        crate::PhysicalInput,
+        Option<physical_dispatch::Fallback>,
+        Option<crate::Modifier>,
+    ),
     FocusControl(String),
     /// The pointer entered a `focus_highlight` row (`Some`) or left every such row.
     HoverFocus(Option<String>),
@@ -42,8 +48,13 @@ pub(in crate::runtime) enum Action {
     AtBottom(String, bool),
     ScrollSnap(String, Option<std::rc::Rc<str>>),
     GrowthSettled(String),
-    AnimComplete { path: Option<String>, token: u64, finished: bool },
+    AnimComplete {
+        path: Option<String>,
+        token: u64,
+        finished: bool,
+    },
     FarFromBottom(String, bool),
+    NearTop(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
     FullyVisibleRows(String, std::ops::Range<usize>),
     VisibleRowsDetail(String, crate::el::VisibleRows),
@@ -56,7 +67,7 @@ pub(in crate::runtime) enum Action {
     /// `El::on_intersection`: the element crossed a configured ratio threshold.
     Intersection(String, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
-    DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
+    DoublePress(String, bool, Option<PointerEvent>),                 // true for a touch double tap
     /// `El::on_middle_press`.
     MiddlePress(String, Option<PointerEvent>),
     /// `El::on_press_with`: pointer-only modifier-chord press (path, down-time modifiers, touch tap, press point).
@@ -73,7 +84,9 @@ pub(in crate::runtime) enum Action {
     SecondaryPress(String, PointerEvent),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
-    SecondaryRepost { inner: Box<SecondaryRepost> },
+    SecondaryRepost {
+        inner: Box<SecondaryRepost>,
+    },
     Drag(String, Drag, crate::PointerButton),
     /// A held press's drag hearing the pointer again (`Tx::drag_repeat_after`).
     DragRepeat(String, Drag, crate::PointerButton),
@@ -88,7 +101,11 @@ pub(in crate::runtime) enum Action {
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
     AppDrag(Box<app_drag::AppDragAction>),
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
-    Key { ev: KeyEvent, repeat: bool, stage: bool },
+    Key {
+        ev: KeyEvent,
+        repeat: bool,
+        stage: bool,
+    },
     KeyUp(KeyEvent),
     Keymap(keymap::KeymapAction),
     /// A wheel delta at window point (x, y) for the `on_wheel` handlers at the pointer,
@@ -111,9 +128,14 @@ pub(in crate::runtime) enum Action {
     EditCommands(crate::edit::KeyCommands),
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).
-    FinishIme { reset_ime: bool },
+    FinishIme {
+        reset_ime: bool,
+    },
     /// One edit from an active platform soft-keyboard session, dropped unless `target` is current.
-    KeyboardEdit { target: app_ime::KeyboardTarget, edit: app_ime::KeyboardEdit },
+    KeyboardEdit {
+        target: app_ime::KeyboardTarget,
+        edit: app_ime::KeyboardEdit,
+    },
     /// A platform soft-keyboard session closed; ends only `target`'s open composition.
     KeyboardClosed(app_ime::KeyboardTarget),
     Paste(crate::ClipboardContent, PasteTarget),
@@ -136,9 +158,15 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::request_user_presence` callback's id and outcome.
     UserPresence(u64, crate::UserPresenceResult),
     /// A `Tx::open_url_then` callback and what came of the open.
-    UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
+    UrlOpened(
+        crate::open_url::OpenedFn,
+        Result<(), crate::open_url::OpenUrlError>,
+    ),
     /// A `Tx::capture_frame*` callback's id and captured pixels.
-    FrameCaptured(u64, Result<crate::frame::capture::CapturedData, crate::CaptureError>),
+    FrameCaptured(
+        u64,
+        Result<crate::frame::capture::CapturedData, crate::CaptureError>,
+    ),
     /// A `Tx::after_presented` or `OverlayHandle::after_presented` callback's id and outcome.
     AfterPresented(u64, crate::PresentedOutcome),
     /// A programmatic window frame request settled or was superseded mid-flight.
@@ -154,6 +182,8 @@ pub(in crate::runtime) enum Action {
     /// An in-window text selection drag-and-drop commit (same-field or cross-field move/copy).
     TextDrag(Box<crate::runtime::selection::drag::TextDragDrop>),
     Blur,
+    /// External host blur (web canvas/field blur), clearing `tab_start` and optionally firing `on_focus_exit`.
+    HostBlur(Option<crate::FocusExit>),
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::a11y::actions::A11yAct),
 }
@@ -181,8 +211,14 @@ const _: () = assert!(std::mem::size_of::<Action>() <= 208);
 
 /// What an outside wheel dismissed before [`WheelRepost`] routes to what lies beneath.
 pub(in crate::runtime) enum WheelRepostTarget {
-    Modal { modal: String, outer: Option<String> },
-    Scrim { scrim: String, outer: Option<String> },
+    Modal {
+        modal: String,
+        outer: Option<String>,
+    },
+    Scrim {
+        scrim: String,
+        outer: Option<String>,
+    },
 }
 
 /// An outside wheel waiting for a dismissal to commit before routing to what lies under it.
@@ -203,7 +239,11 @@ fn invoke_drag(
     if d.phase == Phase::Move {
         one.commit = one.commit.instant();
     }
-    (d.data, d.data_xy, d.data_rect) = if d.phase == Phase::Down { (0.0, [0.0; 2], [0.0; 4]) } else { saved };
+    (d.data, d.data_xy, d.data_rect) = if d.phase == Phase::Down {
+        (0.0, [0.0; 2], [0.0; 4])
+    } else {
+        saved
+    };
     f(app.states(), d, one);
     (d.data, d.data_xy, d.data_rect)
 }
@@ -212,7 +252,9 @@ impl RuntimeCore {
     fn mark_wasm_own_pills(&self, content: &mut crate::ClipboardContent) {
         if cfg!(target_arch = "wasm32")
             && !self.edit.has_clipboard()
-            && content.html().is_some_and(|h| self.edit.has_pill_copy_matching(content.text(), h))
+            && content
+                .html()
+                .is_some_and(|h| self.edit.has_pill_copy_matching(content.text(), h))
         {
             content.mark_own_pills();
         }
@@ -228,20 +270,33 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> ActionResult {
         #[cfg(debug_assertions)]
-        let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
+        let (name, path, at) = (
+            handler_name(&action),
+            stall_path(&action).map(str::to_owned),
+            self.handler_location(&action),
+        );
         let stall = crate::tooling::perf_warn::Stall::start();
-        let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
+        let timed = self
+            .interaction_note(&action)
+            .map(|note| (note, crate::time::now()));
         #[cfg(debug_assertions)]
         let checks = self.frame.live_checks();
         let res = self.dispatch_action(app, action, press_activation, mods_snapshot, tx);
-        if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
+        if res.ran
+            && let Some((note, started)) = timed
+        {
+            self.interaction_ran(note, started);
+        }
         #[cfg(debug_assertions)]
         if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
             self.commit.watch.meter.handler(name, path.as_deref(), at);
         }
         #[cfg(debug_assertions)]
         stall.end(|| match path {
-            Some(path) => (crate::tooling::perf_warn::handler_site(name, &path), format!("`{name}` on {path:?}")),
+            Some(path) => (
+                crate::tooling::perf_warn::handler_site(name, &path),
+                format!("`{name}` on {path:?}"),
+            ),
             None => (name.to_owned(), format!("`{name}`")),
         });
         #[cfg(not(debug_assertions))]
@@ -275,13 +330,24 @@ impl RuntimeCore {
         mods_snapshot: Option<ModifiersSnapshot>,
         tx: &mut Tx,
     ) -> ActionResult {
-        // A caret key or a press reads the field's layout where it lands: a long paste's
-        // paragraphs still waiting there are shaped first. Typing at the caret needs none.
-        if !self.paint.text_rows.is_empty() && reads_text_layout(&action) { self.fill_text_near(); }
-        let saved_mods = mods_snapshot.map(|snap| (
-            std::mem::replace(&mut self.kbd.held_mods, snap.mods),
-            std::mem::replace(&mut self.kbd.key_modifier_state, snap.key_modifier_state),
-        ));
+        // A caret key or a press reads the field's layout where it lands: shape waiting
+        // paragraphs only on the action's target subtree or focused node. Typing at the caret
+        // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
+        if reads_text_layout(&action)
+            && (!self.paint.text_rows.is_empty()
+                || self
+                    .tree
+                    .fresh_input_indices()
+                    .is_none_or(|ix| !ix.inputs.is_empty()))
+        {
+            self.fill_text_near_for(&action);
+        }
+        let saved_mods = mods_snapshot.map(|snap| {
+            (
+                std::mem::replace(&mut self.kbd.held_mods, snap.mods),
+                std::mem::replace(&mut self.kbd.key_modifier_state, snap.key_modifier_state),
+            )
+        });
         let mut one = self.transaction(app);
         one.press_activation = press_activation;
         // Debug builds name the element too, for the stale-view warning.
@@ -294,6 +360,12 @@ impl RuntimeCore {
         let live_label = live_only_handler(&action);
         let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
+        let panic_el = self
+            .panic_recovery_enabled()
+            .then(|| action_path(&action).map(str::to_owned))
+            .flatten();
+        let _panic_loc =
+            panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
         let caught = if self.panic_recovery_enabled() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_action_inner(app, action, &mut one)
@@ -309,29 +381,56 @@ impl RuntimeCore {
             Ok(ran) => ran,
             Err(payload) => {
                 drop(one);
-                self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
-                return ActionResult { ran: true, shared: true, retained_only: false };
+                self.handle_caught_panic_in(
+                    app,
+                    panic_recovery::PanicPhase::Handler,
+                    panic_el.as_deref(),
+                    payload,
+                );
+                return ActionResult {
+                    ran: true,
+                    shared: true,
+                    retained_only: false,
+                };
             }
         };
         let live_only = std::mem::take(&mut one.live_only);
         let retained_only = one.take_cold(|cold| &mut cold.retained_only);
         let local_only = std::mem::take(&mut one.local_only) || element_local;
         if ran && retained_only {
-            let tokens = one.cold().map_or(&[][..], |c| c.retained_invalidations.as_slice());
-            let all_owned_here = !tokens.is_empty()
-                && tokens.iter().all(|t| self.commit.retained.owns_token(t));
+            let tokens = one
+                .cold()
+                .map_or(&[][..], |c| c.retained_invalidations.as_slice());
+            let all_owned_here =
+                !tokens.is_empty() && tokens.iter().all(|t| self.commit.retained.owns_token(t));
             merge(tx, one);
             if all_owned_here {
-                return ActionResult { ran: false, shared: !local_only, retained_only: true };
+                return ActionResult {
+                    ran: false,
+                    shared: !local_only,
+                    retained_only: true,
+                };
             }
-            return ActionResult { ran: true, shared: !local_only, retained_only: false };
+            return ActionResult {
+                ran: true,
+                shared: !local_only,
+                retained_only: false,
+            };
         }
         if is_physical {
             merge(tx, one);
             if ran && live_only {
-                return ActionResult { ran: self.skip_view("a key handler"), shared: false, retained_only: false };
+                return ActionResult {
+                    ran: self.skip_view("a key handler"),
+                    shared: false,
+                    retained_only: false,
+                };
             }
-            return ActionResult { ran, shared: ran && !local_only, retained_only: false };
+            return ActionResult {
+                ran,
+                shared: ran && !local_only,
+                retained_only: false,
+            };
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
@@ -341,26 +440,61 @@ impl RuntimeCore {
             one.color_motion = None;
         }
         merge(tx, one);
-        if ran && live_only && let Some(label) = live_label {
-            return ActionResult { ran: self.skip_view(label), shared: false, retained_only: false };
+        if ran
+            && live_only
+            && let Some(label) = live_label
+        {
+            return ActionResult {
+                ran: self.skip_view(label),
+                shared: false,
+                retained_only: false,
+            };
         }
-        ActionResult { ran, shared: ran && !local_only, retained_only: false }
+        ActionResult {
+            ran,
+            shared: ran && !local_only,
+            retained_only: false,
+        }
     }
 }
 
-/// Whether `action` reads a text's layout away from its caret: caret movement, a press or a
-/// drag. Text typed, deleted or composed at the caret doesn't.
-fn reads_text_layout(action: &Action) -> bool {
+fn key_reads_text_layout(ev: &KeyEvent) -> bool {
     use crate::Key;
+    match &ev.key {
+        Key::Text(_) | Key::Backspace | Key::Delete => ev.mods.cmd || ev.mods.ctrl || ev.mods.alt,
+        Key::Modifier { .. } => false,
+        _ => true,
+    }
+}
+
+/// Whether `action` reads a text's layout away from its caret: caret movement, a press, focus,
+/// field menu, handle drag, or text drag. Text typed, deleted or composed at the caret doesn't.
+fn reads_text_layout(action: &Action) -> bool {
     match action {
-        Action::Key { ev, .. } | Action::KeyboardEdit { edit: app_ime::KeyboardEdit::Key(ev), .. } => match &ev.key {
-            Key::Text(_) | Key::Backspace | Key::Delete => ev.mods.cmd || ev.mods.ctrl || ev.mods.alt,
-            Key::Modifier { .. } => false,
-            _ => true,
-        },
-        Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
-        Action::EditCommands(_) => true,
-        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) | Action::TextDrag(..) => true,
+        Action::Key { ev, .. }
+        | Action::KeyboardEdit {
+            edit: app_ime::KeyboardEdit::Key(ev),
+            ..
+        } => key_reads_text_layout(ev),
+        Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _)
+            if fb.has_commands() || fb.key().is_some_and(key_reads_text_layout) =>
+        {
+            true
+        }
+        Action::EditCommands(_)
+        | Action::Focus(..)
+        | Action::FieldMenu(..)
+        | Action::HandleDrag(..)
+        | Action::Press(..)
+        | Action::DoublePress(..)
+        | Action::MiddlePress(..)
+        | Action::ModifiedPress(..)
+        | Action::SecondaryPress(..)
+        | Action::LongPress(..)
+        | Action::LongPressDrag(..)
+        | Action::Drag(..)
+        | Action::DragStart(..)
+        | Action::TextDrag(..) => true,
         _ => false,
     }
 }

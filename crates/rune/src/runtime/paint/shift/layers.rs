@@ -238,41 +238,63 @@ pub(super) fn overlay_hits_differ(now: &[[f32; 4]], was: &[[f32; 4]], plan: &Shi
         || now.iter().zip(was).any(|(&r1, &r2)| !near_rect(r1, shift_hit(r2, plan), r2, pow2))
 }
 
-/// Debug check: verifies subtree-internal `InhCold::rounded` masks shifted bit-for-bit.
+/// Debug check: verifies subtree-internal `InhCold::rounded` masks shifted bit-for-bit while
+/// stationary ancestor rounded masks outside inner `clip_radius` / `clip_corners` scopes stayed put.
 #[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn visible_rounded_differ(
+    nodes: &[crate::runtime::types::Node],
+    r: usize,
     now_inh: &[Inh],
     now_cold: &[InhCold],
     prev_inh: &[Inh],
     prev_cold: &[InhCold],
+    prev_recs: &[PaintRec],
+    o: usize,
     shift_x: f32,
     shift_y: f32,
 ) -> bool {
     let get = |h: &Inh, table: &[InhCold]| {
         h.cold.checked_sub(1).and_then(|c| table.get(c as usize)).and_then(|c| c.rounded)
     };
-    now_inh.iter().zip(prev_inh).any(|(cur, was)| {
+    let mut round_end = 0usize;
+    for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
+        let nv = &nodes[r + d].vis;
+        if nv.clip_radius.is_some() || nv.clip_corners.is_some() {
+            round_end = round_end.max((prev_recs[d].end as usize).saturating_sub(o));
+        }
         let mut expected = get(was, prev_cold);
-        shift_rounded_mask(&mut expected, shift_x, shift_y);
-        match (get(cur, now_cold), expected) {
+        if d < round_end {
+            shift_rounded_mask(&mut expected, shift_x, shift_y);
+        }
+        let differs = match (get(cur, now_cold), expected) {
             (None, None) => false,
             (Some((cm, cr)), Some((em, er))) => {
                 cm.map(f32::to_bits) != em.map(f32::to_bits)
                     || cr.map(f32::to_bits) != er.map(f32::to_bits)
             }
             _ => true,
+        };
+        if differs {
+            return true;
         }
-    })
+    }
+    false
 }
 
 /// Debug check: verifies shifted descendants' `InhCold::group_rect`, `fade_origin`,
-/// `paint_fade_origin`, and offscreen `rounded` match what `copy_shifted` produces.
+/// `paint_fade_origin`, `snap_steady`, `snap_contain`, and offscreen `rounded` match
+/// what `copy_shifted` produces.
 #[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn shifted_inh_cold_differ(
     nodes: &[crate::runtime::types::Node],
     r: usize,
     (now_inh, now_cold): (&[Inh], &[InhCold]),
     (prev_inh, prev_cold): (&[Inh], &[InhCold]),
+    prev_recs: &[PaintRec],
+    o: usize,
+    s: f32,
     plan: &ShiftPlan,
     pow2: bool,
 ) -> bool {
@@ -281,9 +303,28 @@ pub(super) fn shifted_inh_cold_differ(
     }
     let check_group = (plan.flags & INNER_HOVER) != 0 || plan.group_rect_moved;
     let check_off_round = plan.mode == ShiftMode::Offscreen;
+    let has_self_contain = (plan.contain & super::contain::CONTAIN_SELF) != 0;
+    let scale_pow2 = super::is_pow2_scale(s);
+    let mut self_contain_end = 0usize;
     for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
+        if has_self_contain
+            && nodes[r + d].vis.cold.get().and_then(|vc| vc.paint_contain)
+                == Some(crate::el::PaintContain::SelfOrigin)
+        {
+            self_contain_end = self_contain_end.max((prev_recs[d].end as usize).saturating_sub(o));
+        }
         let cc = cold_of(cur, now_cold);
         let wc = cold_of(was, prev_cold);
+        let shift_contain_x = plan.ddx != 0.0 && (plan.contain_x_shifted || d < self_contain_end);
+        let exp_steady_x = if shift_contain_x { super::shift_offset(wc.snap_steady[0], plan.ddx, s, scale_pow2) } else { wc.snap_steady[0] };
+        let exp_contain_x = if shift_contain_x { super::shift_offset(wc.snap_contain[0], plan.ddx, s, scale_pow2) } else { wc.snap_contain[0] };
+        if cc.snap_steady[0].to_bits() != exp_steady_x.to_bits()
+            || cc.snap_steady[1].to_bits() != wc.snap_steady[1].to_bits()
+            || cc.snap_contain[0].to_bits() != exp_contain_x.to_bits()
+            || cc.snap_contain[1].to_bits() != wc.snap_contain[1].to_bits()
+        {
+            return true;
+        }
         let (exp_fo, exp_pfo) = if plan.fade_origin_changed {
             (plan.outer_fade_origin, plan.outer_paint_fade_origin)
         } else {

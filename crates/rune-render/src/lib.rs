@@ -83,6 +83,8 @@ mod wgsl_minify;
 pub mod windfoil_metallib;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod owned_residency_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod webgl_shader_tests;
 
 use draw::RunKind;
@@ -94,6 +96,7 @@ use pass::{ActivePass, Backdrop};
 
 pub use Renderer as RendererCore;
 pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
+pub use layers::blur_atlas::BlurCohortSlot;
 pub use blend::{blend_mode_state, blend_state};
 pub use damaged::KeptDraw;
 pub use damaged::MAX_RECTS;
@@ -190,6 +193,8 @@ pub use upload::worker::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use upload::worker::{ImageUploadThreadCounters, take_image_upload_thread_counters};
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub use upload::worker::upload_encoders_submitted;
 #[cfg(not(target_arch = "wasm32"))]
 pub use upload::worker::evict_image_uploader_by_key;
 pub use upload::worker::ImageUploadGuard;
@@ -205,9 +210,21 @@ pub fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool 
     backdrop_blur::plan_region(instance, viewport).is_some()
 }
 
-/// Rows the first glyph atlas page's texture starts with: a window that shows a few labels holds
-/// 512 KiB of it, not 4 MiB. It doubles as its shelves fill, up to `ATLAS_SIZE` (`prepare`).
+/// Minimum rows a glyph atlas page texture starts or shrinks to (512 KiB): secondary pages
+/// start here, `FillPass` pre-builds projections from here up to `ATLAS_SIZE`, and hidden empty
+/// atlas shrinks reclaim page 0 down to this floor.
 pub const ATLAS_START_ROWS: u32 = 256;
+
+/// Initial rows for glyph atlas page 0 on the GPU.
+///
+/// Desktop GPU targets pre-size page 0 to `1024` rows (`2048 × 1024` `R8Unorm` = `2.0 MiB`) so
+/// opening dense code/diff views with monospace, bold, and italic glyphs avoids `256 -> 512 -> 1024`
+/// page-0 reallocations and `rebind_all` storms. Mobile (`ios`, `android`) and `wasm32` keep
+/// `ATLAS_START_ROWS` (`256` rows = `512 KiB`) for tighter memory headroom.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub const ATLAS_PAGE0_START_ROWS: u32 = 1024;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so
 /// the process's exit code is 3.
@@ -318,23 +335,24 @@ macro_rules! def_renderer {
             $vis extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
             $vis bind_group: wgpu::BindGroup,
             $vis bind_layout: wgpu::BindGroupLayout,
-            $vis globals: wgpu::Buffer,
-            $vis atlas: wgpu::Texture,
+            $vis globals: rune_staging::OwnedBuffer,
+            $vis atlas: rune_staging::OwnedTexture,
             $vis uber: variant::Uber,
             $vis pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
             $vis pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
             $vis kinds: Vec<RunKind>,
             $vis lcd_frame: bool,
             $vis frame_wake: Option<Arc<rune_core::live::Wake>>,
-            $vis stand_in: wgpu::Texture,
+            $vis stand_in: rune_staging::OwnedTexture,
             $vis image_sampler: wgpu::Sampler,
-            $vis atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
-            $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
+            $vis atlas_pages: Vec<(rune_staging::OwnedTexture, wgpu::BindGroup)>,
+            $vis images: Vec<Option<(upload::ImageSlotTexture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,
+            $vis span_run_policy: draw::SpanRunPolicy,
             $vis ground: Option<draw::ground::GroundFill>,
             $vis layers: layers::Layers,
             $vis srgb_blend: bool,
@@ -351,10 +369,11 @@ macro_rules! def_renderer {
             $vis uploads: upload::Uploads,
             $vis fills: std::sync::Mutex<Option<fill::PendingFills>>,
             $vis device_key: DeviceKey,
+            $vis is_software_adapter: bool,
             $vis prefer_backdrop_blit: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
-            $vis clear_quad: std::sync::OnceLock<wgpu::Buffer>,
+            $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
             $vis damage: std::sync::Mutex<damaged::DamageState>,
             $vis pose: Option<Box<pose::PoseGpuState>>,
             $vis layer_encode_passes: std::sync::atomic::AtomicU64,
@@ -379,6 +398,20 @@ impl Renderer {
     #[inline]
     pub fn set_device_key(&mut self, key: DeviceKey) {
         self.device_key = key;
+    }
+
+    /// Whether this renderer runs on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP).
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_software_adapter(&self) -> bool {
+        self.is_software_adapter
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_software_adapter_for_test(&mut self, software: bool) {
+        self.is_software_adapter = software;
     }
 
     #[doc(hidden)]
@@ -490,6 +523,12 @@ impl Renderer {
     #[doc(hidden)]
     pub fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
         self.layers.pending_drop_shadows.clear(); self.layers.pending_drop_shadows.extend_from_slice(shadows);
+    }
+
+    #[doc(hidden)]
+    pub fn set_presence_blur_cohort(&mut self, cohort: &[layers::blur_atlas::BlurCohortSlot]) {
+        self.layers.blur_atlas.cohort.clear();
+        self.layers.blur_atlas.cohort.extend_from_slice(cohort);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {

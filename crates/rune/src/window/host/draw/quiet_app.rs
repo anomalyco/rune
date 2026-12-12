@@ -63,10 +63,24 @@ impl Host {
     /// Whether this host runs on X11 where `Expose` coalesces into `RedrawRequested`.
     #[inline]
     pub(in crate::window::host) fn is_x11_window(&self) -> bool {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        { !self.wayland }
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        { false }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        {
+            !self.wayland
+        }
+        #[cfg(not(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )))]
+        {
+            false
+        }
     }
 
     /// Host-side eligibility proof for arming `TimerFrame::QuietApp` on a resting, producer-only
@@ -85,7 +99,14 @@ impl Host {
         now: Instant,
     ) -> bool {
         if !allows_quiet_app_platform(self.is_x11_window())
-            || !(wake && producer_only && clean_before && untouched_before && poll_only && !urgent && no_hold && was_shown)
+            || !(wake
+                && producer_only
+                && clean_before
+                && untouched_before
+                && poll_only
+                && !urgent
+                && no_hold
+                && was_shown)
             || !self.idle
             || !self.life.shown()
             || !self.life.uncovered()
@@ -117,11 +138,16 @@ impl Host {
         #[cfg(target_os = "macos")]
         let native_ok = !macos_native_blocking(
             w.native.prime.presumes(),
-            w.native.materials.requires_sync() || w.native.native_views.requires_sync() || w.native.dot_cycles.requires_sync(),
+            w.native.materials.requires_sync()
+                || w.native.native_views.requires_sync()
+                || w.native.dot_cycles.requires_sync(),
         );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_ok = !w.native.materials.native();
-        #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "windows", feature = "windows-system-material")
+        )))]
         let native_ok = true;
         #[cfg(all(target_os = "windows", feature = "media"))]
         let video_ok = !w.native.video_layers.needs_frame();
@@ -150,12 +176,28 @@ impl Host {
                 && crate::window::is_wide_color_config(&w.config))
             && !rt.animating
             && !rt.has_immediate_wake_pending()
-            && w.presented.as_ref().is_some_and(|p| p.matches_surface(surface))
+            && w.presented
+                .as_ref()
+                .is_some_and(|p| p.matches_surface(surface))
             && resting_app_runtime_eligible(rt)
     }
 }
 
 impl WindowFrame<'_> {
+    /// A quiet result cannot satisfy a native repaint or reveal. X11 can coalesce an
+    /// expose into any requested redraw, including a timer wake.
+    pub(super) fn may_skip_native_present(&self, _win: &Win) -> bool {
+        #[cfg(target_os = "windows")]
+        if _win.native.slot.probing()
+            || _win.native.cloak.held()
+            || !self.host.life.uncovered()
+            || crate::platform::win32::repaint_owed(&_win.window)
+        {
+            return false;
+        }
+        !self.host.is_x11_window()
+    }
+
     /// Pre-step gate deciding whether this frame may run `Gate::QuietTimer` (build before acquire).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn quiet_gate_eligible(
@@ -170,8 +212,11 @@ impl WindowFrame<'_> {
         app_wake_pending: bool,
         urgent_admitted: bool,
     ) -> bool {
-        let Some(origin) = quiet_origin else { return false };
-        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else {
+        let Some(origin) = quiet_origin else {
+            return false;
+        };
+        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref())
+        else {
             return false;
         };
         let rt = self.host.app.rt();
@@ -192,15 +237,12 @@ impl WindowFrame<'_> {
             && !(self.host.wide_color_depth != rt.wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config))
             && !native_blocking;
-        if !base_ok {
+        if !base_ok || !self.may_skip_native_present(l) {
             return false;
         }
         match origin {
             QuietOrigin::Timer => true,
             QuietOrigin::App => {
-                if !allows_quiet_app_platform(self.host.is_x11_window()) {
-                    return false;
-                }
                 let surface = presented_surface(l, self.state.corners);
                 #[cfg(x11)]
                 let resize_ok = !l.has_pending_surface_resize();
@@ -218,7 +260,9 @@ impl WindowFrame<'_> {
                     && !urgent_admitted
                     && self.host.after_presented.is_empty()
                     && self.host.subtree_readbacks.is_empty()
-                    && l.presented.as_ref().is_some_and(|p| p.matches_surface(surface))
+                    && l.presented
+                        .as_ref()
+                        .is_some_and(|p| p.matches_surface(surface))
                     && resting_app_runtime_eligible(rt)
             }
         }
@@ -226,11 +270,12 @@ impl WindowFrame<'_> {
 
     /// Post-step unchanged check for `WindowFrame::is_unchanged`.
     pub(super) fn quiet_is_unchanged(&self, info: &StepInfo) -> bool {
-        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else {
+        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref())
+        else {
             return false;
         };
         let origin = self.state.quiet_origin.unwrap_or(QuietOrigin::Timer);
-        if origin == QuietOrigin::App && !allows_quiet_app_platform(self.host.is_x11_window()) {
+        if !self.may_skip_native_present(l) {
             return false;
         }
         let surface = presented_surface(l, self.state.corners);

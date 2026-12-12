@@ -210,3 +210,162 @@ fn steady_state_paint_keep_with_sticky_clips_and_hover_matches_fresh_paint() {
         assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "step={step}: hits must match");
     }
 }
+
+#[test]
+fn noop_live_wake_skips_full_build_while_real_live_mutation_repaints() {
+    struct LiveScene {
+        opacity: crate::Live<f32>,
+        label: crate::LiveText,
+    }
+
+    fn view(s: &LiveScene, _: &mut Cx<LiveScene>) -> El {
+        col()
+            .key("root")
+            .size(260.0, 120.0)
+            .fill(rgb(0.08, 0.09, 0.12))
+            .child(
+                el().key("badge")
+                    .size(48.0, 24.0)
+                    .fill(rgb(0.2, 0.5, 0.9))
+                    .live_opacity(&s.opacity),
+            )
+            .child(
+                text("steady")
+                    .key("lbl")
+                    .size(180.0, 24.0)
+                    .color(Color::WHITE)
+                    .live_text(&s.label),
+            )
+    }
+
+    let opacity = crate::Live::new(1.0f32);
+    let label = crate::LiveText::new("steady");
+    let mut rt = Runtime::new(
+        LiveScene { opacity: opacity.clone(), label: label.clone() },
+        view,
+        (260.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_live_visible(true);
+    assert!(!rt.frame(0.0));
+    let paints0 = rt.core().paint_count();
+    let skips0 = rt.core().idle_skip_counts().0;
+
+    // 1. No-op Live wake (same value + raw live_notifier pulse): latch_live sees zero mutations,
+    //    so frame_quiet stays true and try_skip_idle_build skips self.build() + keep_swap().
+    opacity.set(1.0);
+    label.set("steady");
+    rt.core().live_notifier()();
+    assert!(!rt.frame(DT));
+    assert_eq!(
+        rt.core().paint_count(),
+        paints0,
+        "no-op Live wake must skip full build()"
+    );
+    assert_eq!(
+        rt.core().idle_skip_counts().0,
+        skips0 + 1,
+        "no-op Live wake must increment idle_build_skips"
+    );
+
+    // 2. Real LiveText mutation must repaint immediately.
+    label.set("changed");
+    let _ = rt.frame(DT);
+    assert!(
+        rt.core().paint_count() > paints0,
+        "real LiveText mutation must run build() immediately"
+    );
+    let paints1 = rt.core().paint_count();
+
+    // 3. Real Live<f32> mutation must repaint immediately.
+    opacity.set(0.5);
+    let _ = rt.frame(DT);
+    assert!(
+        rt.core().paint_count() > paints1,
+        "real Live<f32> mutation must run build() immediately"
+    );
+}
+
+#[test]
+fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(260.0, 140.0)
+            .fill(rgb(0.08, 0.09, 0.12))
+            .child(el().key("plain").size(240.0, 32.0).fill(rgb(0.12, 0.13, 0.16)))
+            .child(
+                el().key("btn")
+                    .size(240.0, 32.0)
+                    .fill(rgb(0.16, 0.18, 0.22))
+                    .hover(rgb(0.85, 0.25, 0.25))
+                    .on_hover_change(|_: &mut (), _inside, tx| {
+                        tx.live_only();
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (260.0, 140.0), Env::new(true, 1.0));
+    rt.set_live_visible(true);
+    assert!(!rt.frame(0.0));
+
+    // 1. Enter hover button -> real hover spring + live_only handler must repaint immediately,
+    //    then settle naturally and arm idle_stamp.
+    let paints_before_hover = rt.core().paint_count();
+    rt.pointer_move(60.0, 48.0);
+    let _ = rt.frame(DT);
+    assert!(
+        rt.core().paint_count() > paints_before_hover,
+        "entering hover button must repaint immediately"
+    );
+    for _ in 0..120 {
+        if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
+            break;
+        }
+    }
+    assert!(
+        rt.core().paint.fast.idle_stamp.is_some(),
+        "settled post-hover frame must arm idle_stamp"
+    );
+
+    // 2. Settled post-hover Gate::QuietTimer (PassiveShapeMode::Hold) wakes (including a no-op
+    //    live wake) must skip self.build() and keep_swap() completely.
+    let paints_settled = rt.core().paint_count();
+    let skips_settled = rt.core().idle_skip_counts().0;
+    rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Hold;
+    assert!(!rt.frame(DT));
+    rt.core().live_notifier()();
+    assert!(!rt.frame(DT));
+    assert_eq!(
+        rt.core().paint_count(),
+        paints_settled,
+        "settled post-hover quiet wakes must skip self.build()"
+    );
+    assert_eq!(
+        rt.core().idle_skip_counts().0,
+        skips_settled + 2,
+        "settled post-hover quiet wakes must increment idle_build_skips"
+    );
+    rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+
+    // 3. Leaving the hover button MUST repaint immediately, then settle and skip quiet wakes again.
+    rt.pointer_move(60.0, 16.0);
+    let _ = rt.frame(DT);
+    assert!(
+        rt.core().paint_count() > paints_settled,
+        "leaving hover button must repaint immediately"
+    );
+    for _ in 0..120 {
+        if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
+            break;
+        }
+    }
+    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    let paints_left = rt.core().paint_count();
+    let skips_left = rt.core().idle_skip_counts().0;
+    rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Hold;
+    assert!(!rt.frame(DT));
+    assert_eq!(rt.core().paint_count(), paints_left);
+    assert_eq!(rt.core().idle_skip_counts().0, skips_left + 1);
+    rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+}

@@ -78,7 +78,7 @@ mod links_tests;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
-pub(crate) mod pacing;
+pub mod pacing;
 #[cfg(test)]
 mod pacing_tests;
 #[cfg(target_os = "ios")]

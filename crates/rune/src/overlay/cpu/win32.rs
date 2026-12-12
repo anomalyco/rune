@@ -89,7 +89,7 @@ impl OverlayCore {
             .with_skip_taskbar(true)
             .with_undecorated_shadow(false)
             .with_no_redirection_bitmap(flags.no_redirection_bitmap);
-        if let Some(p) = placement::position(event_loop, self.at, &self.options) {
+        if let Some(p) = placement::position(event_loop, self.at, &self.options, self.pointer_edge) {
             attrs = attrs.with_position(p);
         }
         let window = match crate::platform::win32::dark_mode::with_system_theme_query(|| event_loop.create_window(attrs)) {
@@ -424,6 +424,7 @@ impl OverlayCore {
         };
         if !matches!(frame::turn(gate, crate::time::now), frame::Turn::Draw) {
             self.open_popup(app);
+            self.open_file_dialog(app);
             return false;
         }
         self.backoff_step(crate::window::BackoffEvent::Lapsed);
@@ -511,6 +512,7 @@ impl OverlayCore {
         self.runtime_idle = self.idle;
         self.pace_cpu_after_present(submitted);
         self.open_popup(app);
+        self.open_file_dialog(app);
         false
     }
 }

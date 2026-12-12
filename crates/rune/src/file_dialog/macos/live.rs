@@ -1,0 +1,652 @@
+//! Live AppKit `NSOpenPanel` / `NSSavePanel` presentation and `rfd` bridge for macOS.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use block2::RcBlock;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSLayoutAttribute, NSMenuItem, NSModalResponse, NSModalResponseCancel,
+    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSavePanel, NSStackView, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+};
+use objc2_foundation::{
+    NSArray, NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL,
+};
+
+use super::{
+    OpenPanelConfig, PanelResponse, SaveFilterEntry, SavePanelConfig, outcome_from_panel_response,
+    save_outcome_from_panel_response, uses_native_open_panel, uses_native_save_panel,
+};
+use crate::file_dialog::filter::extension_only_filter;
+use crate::file_dialog::{
+    DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult, FileDialogKind,
+    FileDialogOptions, FileDialogResult, SaveFileChoice, SaveFileDialogResult,
+};
+
+static NEXT_PANEL_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Active AppKit panels registered on the main thread so dropping a [`MacPanelFuture`]
+    /// mid-dialog (for example when an overlay explicitly hides or closes) dismisses the panel
+    /// via `NSSavePanel::cancel(None)` without storing a `!Send` AppKit handle inside the future.
+    static ACTIVE_PANELS: RefCell<HashMap<u64, Retained<NSSavePanel>>> = RefCell::new(HashMap::new());
+}
+
+fn register_active_panel(id: u64, panel: Retained<NSSavePanel>) {
+    ACTIVE_PANELS.with(|panels| {
+        panels.borrow_mut().insert(id, panel);
+    });
+}
+
+fn take_active_panel(id: u64) -> Option<Retained<NSSavePanel>> {
+    ACTIVE_PANELS.with(|panels| panels.borrow_mut().remove(&id))
+}
+
+fn cancel_panel_on_main(id: u64) {
+    if let Some(panel) = take_active_panel(id) {
+        // SAFETY: `cancel:` is a standard `NSSavePanel` action on the main thread that dismisses
+        // an open standalone panel or sheet with `NSModalResponseCancel`.
+        unsafe { panel.cancel(None) };
+    }
+}
+
+#[derive(Default)]
+struct DialogSlot {
+    outcome: Option<DialogOutcome>,
+    waker: Option<Waker>,
+    cancelled: bool,
+}
+
+/// Future resolved when AppKit's `NSOpenPanel` or `NSSavePanel` completion handler runs.
+///
+/// Holds only the shared `Arc<Mutex<DialogSlot>>` and a monotonic panel token so it is
+/// `Send + Unpin` even though the AppKit panel itself lives strictly on the main thread.
+/// Dropping the future before completion cancels the active panel on the main thread.
+struct MacPanelFuture {
+    slot: Arc<Mutex<DialogSlot>>,
+    cancel_id: Option<u64>,
+}
+
+impl Future for MacPanelFuture {
+    type Output = DialogOutcome;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut slot = crate::sync::lock_unpoisoned(&this.slot);
+        if let Some(outcome) = slot.outcome.take() {
+            this.cancel_id = None;
+            Poll::Ready(outcome)
+        } else {
+            slot.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for MacPanelFuture {
+    fn drop(&mut self) {
+        let Some(id) = self.cancel_id.take() else {
+            return;
+        };
+        let still_pending = {
+            let mut guard = crate::sync::lock_unpoisoned(&self.slot);
+            guard.cancelled = true;
+            guard.outcome.is_none()
+        };
+        if !still_pending {
+            return;
+        }
+        if MainThreadMarker::new().is_some() {
+            cancel_panel_on_main(id);
+        } else {
+            crate::platform::main_queue::on_main(move || {
+                if MainThreadMarker::new().is_some() {
+                    cancel_panel_on_main(id);
+                }
+            });
+        }
+    }
+}
+
+fn complete_slot(slot: &Arc<Mutex<DialogSlot>>, outcome: DialogOutcome) {
+    let waker = {
+        let mut guard = crate::sync::lock_unpoisoned(slot);
+        if guard.outcome.is_some() {
+            return;
+        }
+        guard.outcome = Some(outcome);
+        guard.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+pub(super) struct SaveFilterState {
+    panel: Retained<NSSavePanel>,
+    filters: Vec<SaveFilterEntry>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RuneSavePanelFilterTarget"]
+    #[ivars = SaveFilterState]
+    pub(super) struct SaveFilterTarget;
+
+    impl SaveFilterTarget {
+        #[unsafe(method(runeSaveFilterChanged:))]
+        fn filter_changed(&self, sender: &NSPopUpButton) {
+            let idx = sender.indexOfSelectedItem();
+            if let Some(entry) = usize::try_from(idx)
+                .ok()
+                .and_then(|i| self.ivars().filters.get(i))
+            {
+                apply_save_filter(&self.ivars().panel, entry);
+            }
+        }
+    }
+);
+
+#[cfg(test)]
+impl SaveFilterTarget {
+    pub(super) fn invoke_filter_changed(&self, sender: &NSPopUpButton) {
+        // SAFETY: `runeSaveFilterChanged:` is registered on `SaveFilterTarget` above with a
+        // single `&NSPopUpButton` argument and `()` return value on the main thread.
+        unsafe {
+            let _: () = msg_send![self, runeSaveFilterChanged: sender];
+        }
+    }
+}
+
+/// Owns the format pop-up menu's ObjC target for the lifetime of an `NSSavePanel`, clearing
+/// `NSControl`'s weak target/action on drop so no dangling pointer can remain.
+pub(super) struct SavePanelAccessory {
+    pub(super) popup: Retained<NSPopUpButton>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) label: Retained<NSTextField>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) target: Retained<SaveFilterTarget>,
+}
+
+impl Drop for SavePanelAccessory {
+    fn drop(&mut self) {
+        // SAFETY: `SavePanelAccessory` is created and dropped on the main thread; clearing
+        // target and action detaches the weak reference before `self.target` is released.
+        unsafe {
+            self.popup.setTarget(None);
+            self.popup.setAction(None);
+        }
+    }
+}
+
+fn apply_save_filter(panel: &NSSavePanel, entry: &SaveFilterEntry) {
+    if let Some(exts) = &entry.allowed_file_types {
+        panel.setAllowsOtherFileTypes(false);
+        let ns_exts: Vec<Retained<NSString>> =
+            exts.iter().map(|ext| NSString::from_str(ext)).collect();
+        let array = NSArray::from_retained_slice(&ns_exts);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&array));
+    } else {
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(None);
+        panel.setAllowsOtherFileTypes(true);
+    }
+}
+
+fn apply_common_panel_fields(
+    panel: &NSSavePanel,
+    title: Option<&str>,
+    directory: Option<&Path>,
+    file_name: Option<&str>,
+    prompt: Option<&str>,
+    message: Option<&str>,
+) {
+    if let Some(title) = title {
+        panel.setTitle(Some(&NSString::from_str(title)));
+    }
+    if let Some(dir_str) = directory.and_then(|d| d.to_str()) {
+        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
+        panel.setDirectoryURL(Some(&url));
+    }
+    if let Some(file_name) = file_name {
+        panel.setNameFieldStringValue(&NSString::from_str(file_name));
+    }
+    if let Some(prompt) = prompt {
+        panel.setPrompt(Some(&NSString::from_str(prompt)));
+    }
+    if let Some(message) = message {
+        panel.setMessage(Some(&NSString::from_str(message)));
+    }
+}
+
+/// Applies [`OpenPanelConfig`] to a freshly created AppKit [`NSOpenPanel`].
+pub(super) fn configure_panel(panel: &NSOpenPanel, config: &OpenPanelConfig) {
+    panel.setCanChooseFiles(config.can_choose_files);
+    panel.setCanChooseDirectories(config.can_choose_directories);
+    if config.can_create_directories {
+        panel.setCanCreateDirectories(true);
+    }
+    panel.setAllowsMultipleSelection(config.allows_multiple_selection);
+    apply_common_panel_fields(
+        panel,
+        config.title.as_deref(),
+        config.directory.as_deref(),
+        config.file_name.as_deref(),
+        config.prompt.as_deref(),
+        config.message.as_deref(),
+    );
+    if let Some(exts) = &config.allowed_file_types {
+        let ns_exts: Vec<Retained<NSString>> =
+            exts.iter().map(|ext| NSString::from_str(ext)).collect();
+        let array = NSArray::from_retained_slice(&ns_exts);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&array));
+    }
+}
+
+/// Applies [`SavePanelConfig`] to a freshly created AppKit [`NSSavePanel`] and attaches the
+/// format pop-up menu accessory view when `config.filters` is non-empty.
+pub(super) fn configure_save_panel(
+    mtm: MainThreadMarker,
+    panel: &NSSavePanel,
+    config: &SavePanelConfig,
+) -> Option<SavePanelAccessory> {
+    panel.setCanCreateDirectories(true);
+    apply_common_panel_fields(
+        panel,
+        config.title.as_deref(),
+        config.directory.as_deref(),
+        config.file_name.as_deref(),
+        config.prompt.as_deref(),
+        config.message.as_deref(),
+    );
+    if let Some(name_field_label) = &config.name_field_label {
+        panel.setNameFieldLabel(Some(&NSString::from_str(name_field_label)));
+    }
+    let first = config.filters.first()?;
+
+    let label = NSTextField::labelWithString(&NSString::from_str(&config.filter_label), mtm);
+    label.sizeToFit();
+
+    let zero_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    let popup = NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), zero_rect, false);
+    let empty = NSString::from_str("");
+    // Insert items via `NSMenu::addItem` instead of `NSPopUpButton::addItemWithTitle` so
+    // duplicate filter labels are preserved and item indices stay aligned with `filters`.
+    if let Some(menu) = popup.menu() {
+        for entry in &config.filters {
+            let title = NSString::from_str(&entry.label);
+            // SAFETY: main-thread `NSMenuItem` allocation with `None` action selector.
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &title,
+                    None,
+                    &empty,
+                )
+            };
+            menu.addItem(&item);
+        }
+    } else {
+        for entry in &config.filters {
+            popup.addItemWithTitle(&NSString::from_str(&entry.label));
+        }
+    }
+    popup.selectItemAtIndex(0);
+    popup.sizeToFit();
+
+    apply_save_filter(panel, first);
+
+    let state = SaveFilterState {
+        panel: panel.retain(),
+        filters: config.filters.clone(),
+    };
+    // SAFETY: `NSObject` initialization follows `set_ivars` on the main thread.
+    let target: Retained<SaveFilterTarget> =
+        unsafe { msg_send![super(mtm.alloc().set_ivars(state)), init] };
+    // SAFETY: `popup` and `target` live on the main thread; `SaveFilterTarget` implements
+    // `runeSaveFilterChanged:` and `SavePanelAccessory::drop` clears target and action.
+    unsafe {
+        popup.setTarget(Some(&target));
+        popup.setAction(Some(sel!(runeSaveFilterChanged:)));
+    }
+
+    let label_view: &NSView = &label;
+    let popup_view: &NSView = &popup;
+    let views = NSArray::from_slice(&[label_view, popup_view]);
+    let stack = NSStackView::stackViewWithViews(&views, mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    stack.setAlignment(NSLayoutAttribute::CenterY);
+    stack.setSpacing(8.0);
+    stack.setEdgeInsets(NSEdgeInsets {
+        top: 8.0,
+        left: 16.0,
+        bottom: 8.0,
+        right: 16.0,
+    });
+    let size = stack.fittingSize();
+    stack.setFrameSize(size);
+    let stack_view: &NSView = &stack;
+    panel.setAccessoryView(Some(stack_view));
+
+    Some(SavePanelAccessory {
+        popup,
+        label,
+        target,
+    })
+}
+
+fn collect_paths(panel: &NSOpenPanel) -> Vec<PathBuf> {
+    let urls = panel.URLs();
+    let mut paths = Vec::with_capacity(urls.count());
+    for url in urls.iter() {
+        if let Some(path) = url.path() {
+            paths.push(PathBuf::from(path.to_string()));
+        }
+    }
+    paths
+}
+
+fn present_on_main(
+    mtm: MainThreadMarker,
+    config: OpenPanelConfig,
+    parent: Option<Retained<NSWindow>>,
+    slot: Arc<Mutex<DialogSlot>>,
+    cancel_id: u64,
+) {
+    if crate::sync::lock_unpoisoned(&slot).cancelled {
+        return;
+    }
+    autoreleasepool(|_| {
+        let _app = NSApplication::sharedApplication(mtm);
+        let panel = NSOpenPanel::openPanel(mtm);
+        configure_panel(&panel, &config);
+        register_active_panel(cancel_id, Retained::into_super(Retained::clone(&panel)));
+
+        let multiple = config.allows_multiple_selection;
+        let panel_cell = RefCell::new(Some(Retained::clone(&panel)));
+        let handler = RcBlock::new(move |response: NSModalResponse| {
+            let _ = take_active_panel(cancel_id);
+            let Some(panel) = panel_cell.borrow_mut().take() else {
+                return;
+            };
+            let modal = PanelResponse::from_raw(response, NSModalResponseOK, NSModalResponseCancel);
+            let paths = if modal == PanelResponse::Ok {
+                collect_paths(&panel)
+            } else {
+                Vec::new()
+            };
+            drop(panel);
+            complete_slot(&slot, outcome_from_panel_response(modal, multiple, paths));
+        });
+
+        if let Some(window) = parent {
+            panel.beginSheetModalForWindow_completionHandler(&window, &handler);
+        } else {
+            panel.beginWithCompletionHandler(&handler);
+        }
+    });
+}
+
+fn present_save_on_main(
+    mtm: MainThreadMarker,
+    config: SavePanelConfig,
+    parent: Option<Retained<NSWindow>>,
+    slot: Arc<Mutex<DialogSlot>>,
+    cancel_id: u64,
+) {
+    if crate::sync::lock_unpoisoned(&slot).cancelled {
+        return;
+    }
+    autoreleasepool(|_| {
+        let _app = NSApplication::sharedApplication(mtm);
+        let panel = NSSavePanel::savePanel(mtm);
+        let accessory = configure_save_panel(mtm, &panel, &config);
+        register_active_panel(cancel_id, Retained::clone(&panel));
+        let state_cell = RefCell::new(Some((Retained::clone(&panel), accessory, config.filters)));
+        let handler = RcBlock::new(move |response: NSModalResponse| {
+            let _ = take_active_panel(cancel_id);
+            let Some((panel, accessory, filters)) = state_cell.borrow_mut().take() else {
+                return;
+            };
+            let modal = PanelResponse::from_raw(response, NSModalResponseOK, NSModalResponseCancel);
+            let path = if modal == PanelResponse::Ok {
+                panel
+                    .URL()
+                    .and_then(|u| u.path())
+                    .map(|p| PathBuf::from(p.to_string()))
+            } else {
+                None
+            };
+            let selected = accessory
+                .as_ref()
+                .map_or(-1, |acc| acc.popup.indexOfSelectedItem());
+            drop(accessory);
+            drop(panel);
+            complete_slot(
+                &slot,
+                save_outcome_from_panel_response(modal, path, selected, &filters),
+            );
+        });
+
+        if let Some(window) = parent {
+            panel.beginSheetModalForWindow_completionHandler(&window, &handler);
+        } else {
+            panel.beginWithCompletionHandler(&handler);
+        }
+    });
+}
+
+fn start(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+    parent: Option<Retained<NSWindow>>,
+) -> MacPanelFuture {
+    let config = OpenPanelConfig::from_options(kind, multiple, &options);
+    let slot = Arc::new(Mutex::new(DialogSlot::default()));
+    let cancel_id = NEXT_PANEL_ID.fetch_add(1, Ordering::Relaxed);
+    if let Some(mtm) = MainThreadMarker::new() {
+        present_on_main(mtm, config, parent, Arc::clone(&slot), cancel_id);
+    } else {
+        drop(parent);
+        let slot_clone = Arc::clone(&slot);
+        crate::platform::main_queue::on_main(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                present_on_main(mtm, config, None, slot_clone, cancel_id);
+            } else {
+                complete_slot(
+                    &slot_clone,
+                    Err(FileDialogError(
+                        "macOS file dialogs require the main thread".into(),
+                    )),
+                );
+            }
+        });
+    }
+    MacPanelFuture {
+        slot,
+        cancel_id: Some(cancel_id),
+    }
+}
+
+fn start_save(
+    options: FileDialogOptions,
+    parent: Option<Retained<NSWindow>>,
+) -> MacPanelFuture {
+    let config = SavePanelConfig::from_options(&options);
+    let slot = Arc::new(Mutex::new(DialogSlot::default()));
+    let cancel_id = NEXT_PANEL_ID.fetch_add(1, Ordering::Relaxed);
+    if let Some(mtm) = MainThreadMarker::new() {
+        present_save_on_main(mtm, config, parent, Arc::clone(&slot), cancel_id);
+    } else {
+        drop(parent);
+        let slot_clone = Arc::clone(&slot);
+        crate::platform::main_queue::on_main(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                present_save_on_main(mtm, config, None, slot_clone, cancel_id);
+            } else {
+                complete_slot(
+                    &slot_clone,
+                    Err(FileDialogError(
+                        "macOS file dialogs require the main thread".into(),
+                    )),
+                );
+            }
+        });
+    }
+    MacPanelFuture {
+        slot,
+        cancel_id: Some(cancel_id),
+    }
+}
+
+fn rfd_dialog(options: FileDialogOptions) -> rfd::AsyncFileDialog {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(options.title);
+    if let Some(directory) = options.directory {
+        dialog = dialog.set_directory(directory);
+    }
+    if let Some(file_name) = options.file_name {
+        dialog = dialog.set_file_name(file_name);
+    }
+    for (name, extensions) in options.filters {
+        let exts = extension_only_filter(&extensions);
+        if !exts.is_empty() {
+            dialog = dialog.add_filter(name, &exts);
+        }
+    }
+    dialog
+}
+
+/// Calling this starts the dialog (a sheet when parented); awaiting reads it.
+fn rfd_show(
+    dialog: rfd::AsyncFileDialog,
+    kind: FileDialogKind,
+) -> impl Future<Output = FileDialogResult> {
+    let file: Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>> = match kind {
+        FileDialogKind::Open => Box::pin(dialog.pick_file()),
+        FileDialogKind::Save => Box::pin(dialog.save_file()),
+        FileDialogKind::Folder => Box::pin(dialog.pick_folder()),
+    };
+    async move { Ok(file.await.map(|file| file.path().to_path_buf())) }
+}
+
+/// Calling this starts the multi-file Open dialog (a sheet when parented); awaiting reads it.
+fn rfd_show_files(dialog: rfd::AsyncFileDialog) -> impl Future<Output = FileDialogFilesResult> {
+    let files = dialog.pick_files();
+    async move {
+        Ok(files
+            .await
+            .map(|list| list.into_iter().map(|file| file.path().to_path_buf()).collect()))
+    }
+}
+
+pub(in super::super) async fn show(
+    kind: FileDialogKind,
+    options: FileDialogOptions,
+) -> FileDialogResult {
+    if uses_native_open_panel(kind, &options) {
+        start(kind, false, options, None).await.map(DialogAnswer::into_single)
+    } else if uses_native_save_panel(kind, &options) {
+        start_save(options, None).await.map(DialogAnswer::into_single)
+    } else {
+        rfd_show(rfd_dialog(options), kind).await
+    }
+}
+
+pub(in super::super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesResult {
+    if uses_native_open_panel(FileDialogKind::Open, &options) {
+        start(FileDialogKind::Open, true, options, None).await.map(DialogAnswer::into_many)
+    } else {
+        rfd_show_files(rfd_dialog(options)).await
+    }
+}
+
+pub(in super::super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
+    if uses_native_save_panel(FileDialogKind::Save, &options) {
+        start_save(options, None)
+            .await
+            .map(DialogAnswer::into_save_choice)
+    } else {
+        rfd_show(rfd_dialog(options), FileDialogKind::Save)
+            .await
+            .map(|opt| opt.map(|path| SaveFileChoice { path, filter_index: None }))
+    }
+}
+
+pub(in super::super) fn show_outcome(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+    window: &winit::window::Window,
+) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
+    if uses_native_open_panel(kind, &options) {
+        let parent = crate::platform::macos::ns_window(window);
+        Box::pin(start(kind, multiple, options, parent))
+    } else if uses_native_save_panel(kind, &options) {
+        let parent = crate::platform::macos::ns_window(window);
+        Box::pin(start_save(options, parent))
+    } else if multiple && kind == FileDialogKind::Open {
+        let files = rfd_show_files(rfd_dialog(options).set_parent(window));
+        Box::pin(async move { files.await.map(DialogAnswer::Many) })
+    } else if kind == FileDialogKind::Save {
+        let file = rfd_show(rfd_dialog(options).set_parent(window), kind);
+        Box::pin(async move {
+            file.await.map(|opt| {
+                DialogAnswer::Saved(opt.map(|path| SaveFileChoice {
+                    path,
+                    filter_index: None,
+                }))
+            })
+        })
+    } else {
+        let file = rfd_show(rfd_dialog(options).set_parent(window), kind);
+        Box::pin(async move { file.await.map(DialogAnswer::Single) })
+    }
+}
+
+/// Presents a standalone macOS `NSOpenPanel` or `NSSavePanel` directly via
+/// `beginWithCompletionHandler:` with `parent: None` so floating overlays never attach a sheet
+/// to or reveal the app's main window.
+pub(in super::super) fn show_standalone_outcome(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
+    match kind {
+        FileDialogKind::Save => Box::pin(start_save(options, None)),
+        FileDialogKind::Open | FileDialogKind::Folder => {
+            Box::pin(start(kind, multiple, options, None))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn active_panel_count_for_test() -> usize {
+    ACTIVE_PANELS.with(|panels| panels.borrow().len())
+}
+
+#[cfg(test)]
+pub(super) fn drop_cancels_registered_panel_for_test(panel: Retained<NSSavePanel>) {
+    let slot = Arc::new(Mutex::new(DialogSlot::default()));
+    let cancel_id = NEXT_PANEL_ID.fetch_add(1, Ordering::Relaxed);
+    register_active_panel(cancel_id, panel);
+    assert!(ACTIVE_PANELS.with(|panels| panels.borrow().contains_key(&cancel_id)));
+    let future = MacPanelFuture {
+        slot: Arc::clone(&slot),
+        cancel_id: Some(cancel_id),
+    };
+    drop(future);
+    assert!(!ACTIVE_PANELS.with(|panels| panels.borrow().contains_key(&cancel_id)));
+    assert!(crate::sync::lock_unpoisoned(&slot).cancelled);
+}

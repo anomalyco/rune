@@ -43,7 +43,7 @@ impl RuntimeCore {
                             .handlers
                             .app_drop
                             .as_ref()
-                            .and_then(|d| d.on_drop.clone())
+                            .and_then(|d| d.drop_handler_for(&payload))
                     {
                         let point = self.pointer_event(ti, at.0, at.1);
                         log_event!(self, "app-drag-drop {}", self.tree.nodes[ti].path);

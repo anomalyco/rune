@@ -55,6 +55,19 @@ pub fn glyph_lcd_atlas() -> &'static str {
         .as_str()
 }
 
+/// Batched blur-atlas pass WGSL (`blur_atlas.wgsl`).
+pub fn blur_atlas() -> &'static str {
+    BLUR_ATLAS
+}
+
+/// Batched blur-atlas composite WGSL (`clip.wgsl` + `blur_atlas_composite.wgsl`).
+pub fn blur_atlas_composite() -> &'static str {
+    static BLUR_ATLAS_COMP: OnceLock<String> = OnceLock::new();
+    BLUR_ATLAS_COMP
+        .get_or_init(|| [CLIP, "\n", BLUR_ATLAS_COMPOSITE].concat())
+        .as_str()
+}
+
 /// Build-time digest covering Rune's built-in WGSL shaders so persisted Vulkan pipeline caches
 /// rotate automatically when any built-in shader changes.
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -70,6 +83,8 @@ pub fn vulkan_shader_fingerprint() -> String {
         GLYPH_COMPACT_LCD,
         GLYPH_LCD_ATLAS,
         LAYER_BLUR,
+        BLUR_ATLAS,
+        BLUR_ATLAS_COMPOSITE,
         BACKDROP_BLUR,
         BACKDROP_COMPOSITE,
         SURFACE_ALPHA,

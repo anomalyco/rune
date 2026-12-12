@@ -139,10 +139,21 @@ impl El {
         /// [`El::on_payload_hover`] accepting a pre-erased [`PayloadHoverHandler`] without an extra
         /// `Rc` allocation.
         [boxed(app_drop)] on_payload_hover_handler(handler: PayloadHoverHandler) => on_hover;
+    }
 
-        /// [`El::on_payload_drop`] accepting a pre-erased [`PayloadDropHandler`] without an extra `Rc`
-        /// allocation.
-        [boxed(app_drop)] on_payload_drop_handler(handler: PayloadDropHandler) => on_drop;
+    /// [`El::on_payload_drop`] accepting a pre-erased [`PayloadDropHandler`] without an extra `Rc`
+    /// allocation.
+    ///
+    /// Replaces any previously installed drop handler on this element while preserving any payload
+    /// type filter(s) already registered by [`El::on_payload_drop_as`].
+    #[inline]
+    pub fn on_payload_drop_handler(mut self, handler: PayloadDropHandler) -> Self {
+        self.handlers
+            .app_drop
+            .get_or_insert_default()
+            .drops
+            .set_untyped(handler.0);
+        self
     }
 
     /// Alias for [`El::on_drag_payload_handler`], matching [`El::draggable`].

@@ -11,17 +11,14 @@ use rune::{
 
 use super::palette::{AnsiPalette, AnsiResolved, DEFAULT_BOLD_WEIGHT, f32_hash_bits};
 use super::{AnsiLine, AnsiLog, find_in_line};
-use crate::code_editor::gutter_width_for_digits;
 use crate::search::Fold;
 use crate::syntax::hash_of;
-use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
+use crate::{FindHighlightColors, GUTTER_PAD_X, Kit, ScrollBar, ScrollBarStyle, gutter_width_for_digits};
 
 /// Default horizontal padding inside the log pane (in points).
 pub(super) const DEFAULT_PAD_X: f32 = 10.0;
 /// Default vertical padding inside the log pane (in points).
 pub(super) const DEFAULT_PAD_Y: f32 = 8.0;
-/// Horizontal padding inside the optional line-number gutter (in points).
-const GUTTER_PAD_X: f32 = 10.0;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]

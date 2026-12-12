@@ -93,14 +93,14 @@ impl MenubarShared {
         self.active_return_to.borrow().clone()
     }
 
-    pub(super) fn close_submenus(&self, s: &mut AnyState) {
+    pub(super) fn close_submenus(&self, s: &mut AnyState, tx: &mut Tx) {
         let closers = self.active_closers.borrow_mut().take();
         if let Some(closers) = closers {
-            close_submenus(&closers, s);
+            close_submenus(&closers, s, tx);
         }
     }
 
-    pub(super) fn close_innermost_submenu(&self, s: &mut AnyState) -> bool {
+    pub(super) fn close_innermost_submenu(&self, s: &mut AnyState, tx: &mut Tx) -> bool {
         let innermost = {
             let mut slot = self.active_closers.borrow_mut();
             let Some(closers) = slot.as_ref() else {
@@ -115,7 +115,7 @@ impl MenubarShared {
             *slot = next;
             last
         };
-        innermost(s, false);
+        innermost(s, false, tx);
         true
     }
 }

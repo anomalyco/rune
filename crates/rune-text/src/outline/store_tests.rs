@@ -186,8 +186,9 @@ fn outline_gauge_tracks_texel_capacity_across_grow_and_release() {
     assert_eq!(store.gauge.bytes(), 0);
     let built = Built { texels: vec![[1, 0, 0, 0]; 16], bbox: [0.0; 4], upem: 1000.0 };
     assert!(matches!(store.glyph(key(900), || Some(built)), Found::Outline(_)));
-    let expected = store.texels.capacity() * std::mem::size_of::<[u32; 4]>();
-    assert!(expected > 0);
+    let expected = store.cpu_heap_bytes();
+    assert!(store.cpu_texel_bytes() > 0);
+    assert!(store.cpu_table_bytes() > 0);
     assert_eq!(store.gauge.bytes(), expected);
     if procwatch::gauges_enabled() {
         assert!(OUTLINE_GAUGE.get() >= expected as i64);
@@ -221,7 +222,7 @@ fn bounded_chunk_growth_avoids_geometric_doubling_and_trim_unused_reclaims_spare
         "proportional bounded growth must cap spare capacity <= 25%: cap={} rows={rows}",
         store.texels.capacity(),
     );
-    assert_eq!(store.gauge.bytes(), store.texels.capacity() * std::mem::size_of::<[u32; 4]>());
+    assert_eq!(store.gauge.bytes(), store.cpu_heap_bytes());
 
     // Artificially over-reserved store shrinks down to active rows at rest.
     store.texels.reserve(64 * WIDTH as usize);
@@ -233,7 +234,7 @@ fn bounded_chunk_growth_avoids_geometric_doubling_and_trim_unused_reclaims_spare
         "trim_unused must reclaim excess spare capacity: before={bloated}, after={}",
         store.texels.capacity(),
     );
-    assert_eq!(store.gauge.bytes(), store.texels.capacity() * std::mem::size_of::<[u32; 4]>());
+    assert_eq!(store.gauge.bytes(), store.cpu_heap_bytes());
 }
 
 #[test]
@@ -327,7 +328,7 @@ fn gpu_backing_retains_only_pending_tail_and_drops_gauge_to_zero_after_drain() {
     assert!(!gpu.set_backing(OutlineBacking::Gpu));
     assert_eq!(gpu.backing(), OutlineBacking::Gpu);
     assert_eq!(gpu.cpu_texel_bytes(), 0, "GPU backing drops retained CPU texels to 0 B");
-    assert_eq!(gpu.gauge.bytes(), 0, "rune.text.outline gauge drops to 0 B steady-state");
+    assert_eq!(gpu.gauge.bytes(), gpu.cpu_table_bytes(), "rune.text.outline gauge retains only glyphs/hints tables");
     assert!(!gpu.has_full_cpu_texels());
     assert_eq!(gpu.gpu_uploaded_texels(), cpu.used_len());
     assert!(gpu.used_texels().is_empty());
@@ -342,7 +343,7 @@ fn gpu_backing_retains_only_pending_tail_and_drops_gauge_to_zero_after_drain() {
     assert_eq!(g2_cpu.record, g2_gpu.record);
     assert_eq!(h_cpu, h_gpu);
     assert!(gpu.cpu_texel_bytes() > 0 && gpu.cpu_texel_bytes() < WIDTH as usize * 16);
-    assert_eq!(gpu.gauge.bytes(), gpu.cpu_texel_bytes());
+    assert_eq!(gpu.gauge.bytes(), gpu.cpu_heap_bytes());
 
     let mut rects = Vec::new();
     gpu.drain_dirty_rects(|x, y, w, h, b| {
@@ -351,7 +352,7 @@ fn gpu_backing_retains_only_pending_tail_and_drops_gauge_to_zero_after_drain() {
     });
     assert_eq!(rects, vec![(5, 0, 7, 1, 7 * 16)]);
     assert_eq!(gpu.cpu_texel_bytes(), 0);
-    assert_eq!(gpu.gauge.bytes(), 0);
+    assert_eq!(gpu.gauge.bytes(), gpu.cpu_table_bytes());
     assert_eq!(&vram[..cpu.used_len()], cpu.used_texels());
 
     // Cached lookup for already-uploaded glyph hits without allocating CPU texels.
@@ -360,7 +361,7 @@ fn gpu_backing_retains_only_pending_tail_and_drops_gauge_to_zero_after_drain() {
     assert_eq!(calls, 0);
     assert_eq!(cached.record, g1_gpu.record);
     assert_eq!(gpu.cpu_texel_bytes(), 0);
-    assert_eq!(gpu.gauge.bytes(), 0);
+    assert_eq!(gpu.gauge.bytes(), gpu.cpu_table_bytes());
 }
 
 #[test]
@@ -428,7 +429,7 @@ fn gpu_backing_growth_copy_rows_and_delta_upload_match_cpu_reference_bit_for_bit
     });
     assert_eq!(rects.len(), 3, "partial row 1 + full rows 2..3 + partial row 4: {rects:?}");
     assert_eq!(gpu.cpu_texel_bytes(), 0);
-    assert_eq!(gpu.gauge.bytes(), 0);
+    assert_eq!(gpu.gauge.bytes(), gpu.cpu_table_bytes());
     assert_eq!(&vram[..cpu.used_len()], cpu.used_texels(), "GPU copy + delta matches full CPU shadow bit-for-bit");
 }
 
@@ -459,7 +460,7 @@ fn gpu_backing_invalidate_and_cpu_fallback_reset_cleanly_and_reextract() {
     assert_eq!(store.used_len(), 0);
     assert_eq!(store.gpu_uploaded_texels(), 0);
     assert_eq!(store.cpu_texel_bytes(), 0);
-    assert_eq!(store.gauge.bytes(), 0);
+    assert_eq!(store.gauge.bytes(), store.cpu_table_bytes());
     assert!(store.generation() > gen_before);
     assert_eq!(store.backing(), OutlineBacking::Gpu);
 
@@ -469,7 +470,7 @@ fn gpu_backing_invalidate_and_cpu_fallback_reset_cleanly_and_reextract() {
     assert!(store.has_cpu_record(rebuilt.record, 0));
     store.drain_dirty_rects(|_, _, _, _, _| {});
     assert_eq!(store.cpu_texel_bytes(), 0);
-    assert_eq!(store.gauge.bytes(), 0);
+    assert_eq!(store.gauge.bytes(), store.cpu_table_bytes());
 
     // CPU fallback (Gpu -> Cpu after drop) resets cleanly, returns true, and restores full Cpu mode.
     let gen_before_fallback = store.generation();
@@ -510,7 +511,7 @@ fn gpu_backing_reextracts_on_demand_for_copy_glyph_mask_and_mask_cache() {
     gpu_ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
     gpu_ts.atlas.outlines.set_backing(OutlineBacking::Gpu);
     assert_eq!(gpu_ts.atlas.outlines.cpu_texel_bytes(), 0);
-    assert_eq!(gpu_ts.atlas.outlines.gauge.bytes(), 0);
+    assert_eq!(gpu_ts.atlas.outlines.gauge.bytes(), gpu_ts.atlas.outlines.cpu_table_bytes());
 
     // 1. `TextSystem::copy_glyph_mask` (gradient text path) matches CPU ground truth byte-for-byte.
     let mut mask_cpu = Vec::new();
@@ -639,4 +640,32 @@ fn support_masks_only_queues_fills_without_drawing_outlines() {
         assert!(ts.draws_outlines(), "{mode:?} under Drawn must draw outlines");
         assert_eq!(ts.moving_emit(), Emit::Outline);
     }
+}
+
+#[test]
+fn outline_gauge_tracks_glyphs_and_hints_tables_and_glyph_with_reuses_scratch() {
+    let mut store = OutlineStore::default();
+    assert_eq!(store.gauge.bytes(), 0);
+    assert!(matches!(store.glyph(key(1), || None), Found::Empty));
+    assert_eq!(store.cpu_texel_bytes(), 0);
+    assert!(store.cpu_table_bytes() > 0, "empty glyph entry must be accounted in table bytes");
+    assert_eq!(store.gauge.bytes(), store.cpu_heap_bytes());
+
+    let mut scratch: Vec<[u32; 4]> = Vec::with_capacity(32);
+    let ptr = scratch.as_ptr();
+    for id in 2..10u32 {
+        let found = store.glyph_with(key(id), &mut scratch, |buf| {
+            buf.clear();
+            buf.extend_from_slice(&[[1, 0, 0, 0]; 8]);
+            Some(super::super::ExtractedMeta { bbox: [0.0; 4], upem: 1000.0 })
+        });
+        assert!(matches!(found, Found::Outline(_)));
+    }
+    assert_eq!(scratch.as_ptr(), ptr, "glyph_with must reuse caller texel scratch without realloc");
+    assert_ne!(store.hint([2.0; 11]), 0);
+    assert_eq!(store.gauge.bytes(), store.cpu_heap_bytes());
+
+    store.release();
+    assert_eq!(store.cpu_table_bytes(), 0);
+    assert_eq!(store.gauge.bytes(), 0);
 }

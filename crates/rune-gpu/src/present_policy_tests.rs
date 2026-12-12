@@ -1,9 +1,10 @@
 use super::{
-    INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, OUTLINE_GLIDE_ENV,
-    dx12_handover_swapchain_kind, forces_whole_frames, is_dx12_warp, is_intel_haswell_device_id,
-    is_legacy_intel_dx12, is_legacy_intel_dx12_driver, is_low_fill_rate_intel_igpu,
-    outline_gliding_for_adapter_with, parse_dx12_driver_version, parse_outline_glide_override,
-    warp_handover_prefers_hwnd, whole_frames_reason,
+    ARM_VENDOR_ID, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR,
+    OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID, dx12_handover_swapchain_kind, forces_whole_frames,
+    is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
+    is_low_fill_rate_intel_igpu, is_mobile_gpu, outline_gliding_for_adapter_with,
+    parse_dx12_driver_version, parse_outline_glide_override, warp_handover_prefers_hwnd,
+    whole_frames_reason,
 };
 
 fn adapter(
@@ -235,7 +236,17 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9BC5, "Intel(R) UHD Graphics 630", "31.0.101.2111"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 630", ""),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics P630", ""),
-        // Legacy Haswell / Broadwell / Skylake / Ice Lake non-Xe iGPUs.
+        // Gen12 Xe-LP Intel UHD 7xx, bare UHD, Iris Xe, and non-Arc Intel Graphics iGPUs.
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4680, "Intel(R) UHD Graphics 770", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 770", ""),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4C8A, "Intel(R) UHD Graphics 750", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4682, "Intel(R) UHD Graphics 730", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4693, "Intel(R) UHD Graphics 710", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics", ""),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x46A6, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) Graphics", ""),
+        // Legacy Haswell / Broadwell / Skylake / Ice Lake iGPUs.
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "20.19.15.5126"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "27.20.100.9664"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x8A52, "Intel(R) Iris(R) Plus Graphics", "31.0.101.2111"),
@@ -254,6 +265,13 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
         adapter(Backend::Gl, DeviceType::Other, 0, 0, "Apple Software Renderer", ""),
     ];
     for info in &low_fill_rate {
+        if info.vendor == INTEL_VENDOR_ID && info.device_type == DeviceType::IntegratedGpu {
+            assert!(
+                is_low_fill_rate_intel_igpu(info),
+                "expected Intel iGPU {} to classify as low-fill-rate",
+                info.name
+            );
+        }
         assert!(
             !outline_gliding_for_adapter_with(info, None),
             "expected outline_gliding=false for {} ({:?}, 0x{:04X}:0x{:04X})",
@@ -279,17 +297,13 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", "32.0.15.6636"),
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX", "32.0.11037.4004"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, 0x1002, 0x13C0, "AMD Radeon(TM) Graphics", "31.0.24002.92"),
-        // Modern Intel Gen12+ UHD 7xx (Rocket/Alder/Raptor Lake Xe-LP), Arc, and Iris Xe.
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4680, "Intel(R) UHD Graphics 770", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0, "Intel(R) UHD Graphics 770", ""),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4C8A, "Intel(R) UHD Graphics 750", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4682, "Intel(R) UHD Graphics 730", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x4693, "Intel(R) UHD Graphics 710", "32.0.101.6078"),
+        // Discrete Intel Arc and high-tier Intel Arc / Xe2 / Xe3 integrated GPUs.
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x7D55, "Intel(R) Arc(TM) Graphics", "32.0.101.6078"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "32.0.101.6078"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x46A6, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Graphics (Xe2)", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Xe2 Graphics", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0xB080, "Intel(R) Xe3 Graphics", "32.0.101.6078"),
     ];
     for info in &fast_gpus {
         assert!(
@@ -297,9 +311,10 @@ fn outline_gliding_disables_legacy_intel_igpus_and_software_adapters_while_prese
             "fast GPU {} must not classify as legacy Intel iGPU",
             info.name
         );
-        assert!(
+        assert_eq!(
             outline_gliding_for_adapter_with(info, None),
-            "expected outline_gliding=true for {} ({:?}, 0x{:04X}:0x{:04X})",
+            !cfg!(any(target_os = "android", target_os = "ios")),
+            "unexpected outline_gliding default for {} ({:?}, 0x{:04X}:0x{:04X})",
             info.name, info.device_type, info.vendor, info.device
         );
         assert!(
@@ -326,5 +341,48 @@ fn parse_outline_glide_override_handles_explicit_values_and_ignores_unknown() {
     }
     for ignored in [None, Some(""), Some("   "), Some("auto"), Some("2")] {
         assert_eq!(parse_outline_glide_override(ignored), None, "expected None for {ignored:?}");
+    }
+}
+
+#[test]
+fn outline_gliding_disables_mobile_gpus_by_default_and_honors_override() {
+    use wgpu::{Backend, DeviceType};
+
+    let mobile_gpus = [
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0x0701_0000, "Adreno (TM) 710", "512.744.0"),
+        adapter(Backend::Gl, DeviceType::IntegratedGpu, 0, 0, "Adreno (TM) 750", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Unknown Mobile GPU", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0x9202_0010, "Mali-G78", "r38p1"),
+        adapter(Backend::Gl, DeviceType::IntegratedGpu, 0, 0, "ARM Mali-G610 MC6", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0, "Immortalis-G715", "r44p0"),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, IMAGINATION_VENDOR_ID, 0, "PowerVR BXM-8-256", ""),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, 0x144D, 0, "Samsung Xclipse 940", ""),
+    ];
+    for info in &mobile_gpus {
+        assert!(is_mobile_gpu(info), "expected mobile GPU classification for {}", info.name);
+        assert!(
+            !outline_gliding_for_adapter_with(info, None),
+            "mobile GPU {} must default outline_gliding to false",
+            info.name
+        );
+        assert!(
+            outline_gliding_for_adapter_with(info, Some(true)),
+            "RUNE_OUTLINE_GLIDE=1 must force outline_gliding=true on {}",
+            info.name
+        );
+        assert!(
+            !outline_gliding_for_adapter_with(info, Some(false)),
+            "RUNE_OUTLINE_GLIDE=0 must keep outline_gliding=false on {}",
+            info.name
+        );
+    }
+
+    // Desktop adapters must not false-positive as mobile GPUs.
+    for desktop in [
+        adapter(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0x0000, "Apple M4", ""),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", ""),
+        adapter(Backend::Vulkan, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX", ""),
+    ] {
+        assert!(!is_mobile_gpu(&desktop), "desktop GPU {} must not classify as mobile", desktop.name);
     }
 }

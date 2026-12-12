@@ -125,6 +125,15 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn is_visible(&self) -> bool { self.shared.core.is_visible() }
 
+    /// Whether the window is currently minimized.
+    ///
+    /// Returns `Some(true)` when the window is shown and minimized, `Some(false)` when it is shown
+    /// and not minimized, and `None` before the window is created, while hidden or closed, or on
+    /// backends that cannot reliably report minimized state (Wayland, web, mobile, and headless).
+    /// Safe to call from any thread.
+    #[inline]
+    pub fn is_minimized(&self) -> Option<bool> { self.shared.core.is_minimized() }
+
     /// Why the window couldn't be created last time (no display, no GPU adapter or device),
     /// until a later creation succeeds. Needs `keep_running` or `windowless` to stay alive.
     #[inline]
@@ -243,5 +252,22 @@ impl<S: 'static> AppHandle<S> {
         #[cfg(target_arch = "wasm32")]
         let _ = spec;
         handle
+    }
+
+    /// Opts in to non-consuming desktop-wide pointer motion and mouse button observation while
+    /// this app is running.
+    ///
+    /// Returns [`DesktopPointerError::NotRunning`](crate::DesktopPointerError::NotRunning) if this
+    /// app has not started yet or has already closed. See
+    /// [`observe_desktop_pointer`](crate::observe_desktop_pointer) for coordinate, threading, and
+    /// platform details.
+    pub fn observe_desktop_pointer(
+        &self,
+        on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
+    ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
+        if !self.shared.core.is_running() {
+            return Err(crate::DesktopPointerError::NotRunning);
+        }
+        crate::desktop_pointer::observe_desktop_pointer(on_event)
     }
 }

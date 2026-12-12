@@ -12,7 +12,7 @@ use crate::present::{
 };
 use crate::runtime::scroll_mode::{self, Event as ModeEvent, ScrollMode};
 use crate::runtime::scroll_nudge::Nudge;
-use crate::runtime::scroll_touch::TouchScroll;
+use crate::runtime::scroll_touch::{TouchScroll, coast_vel_stopped};
 use crate::runtime::{AnimSource, RuntimeCore, SCROLL_DECAY, XMotion};
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -157,43 +157,46 @@ impl RuntimeCore {
     /// `verify_armed_virtual_window_live`, while post-lift `TouchScroll::Coasting` fails closed
     /// here (via `viewport_allows_pose_only_scroll` / `structural_virtual_list_for_viewport`) so
     /// virtual rows remount seamlessly across fling coasts.
-    pub(super) fn can_pose_only_touch_coast(&self, armed: &ArmedPoseLayer) -> bool {
-        let Some(TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() else {
-            return false;
+    pub(super) fn can_pose_only_touch_coast(
+        &self,
+        armed: &ArmedPoseLayer,
+    ) -> Result<(), PoseRejectReason> {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         };
         if id != armed.root_node {
-            return false;
+            return Err(PoseRejectReason::ScrollChainHandoff);
         }
         if self.reduced_motion || self.settled || self.time_scale <= 0.0 {
-            return false;
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         if self.motion.anim_sources() != AnimSource::SCROLL {
-            return false;
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         if self.motion.rewind().is_some()
             || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active()
             || self.autoscroll_cursor().is_some()
         {
-            return false;
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let Some(&vi) = self.tree.node_index.get(&id) else {
-            return false;
+            return Err(PoseRejectReason::GenerationMismatch);
         };
         if self.tree.nodes[vi].hidden() || self.subtree_exiting(vi) {
-            return false;
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
         if !self.viewport_allows_pose_only_scroll(id) {
-            return false;
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
         let Some(st) = self.scroll.scrolls.get(&id) else {
-            return false;
+            return Err(PoseRejectReason::NoArmedLayer);
         };
         if st.nudge.due().is_some() || st.slack.height() != 0.0 || st.held {
-            return false;
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
         if horizontal && st.x.flow != crate::el::Flow::Ltr {
-            return false;
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
         if !st.x.offset.is_finite()
             || !st.x.max.is_finite()
@@ -204,11 +207,11 @@ impl RuntimeCore {
             || st.offset < 0.0
             || st.offset > st.max
         {
-            return false;
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
         let v = if horizontal { st.x.coast() } else { st.coast() };
-        if !v.is_finite() || v.abs() <= 1.0 {
-            return false;
+        if !v.is_finite() || coast_vel_stopped(v, touch_origin) {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let other_axis_idle = if horizontal {
             matches!(st.mode, ScrollMode::Rest(_))
@@ -216,7 +219,7 @@ impl RuntimeCore {
             matches!(st.x.motion, XMotion::Rest)
         };
         if !other_axis_idle {
-            return false;
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         for (&other_id, other) in &self.scroll.scrolls {
             if other_id == id {
@@ -227,13 +230,17 @@ impl RuntimeCore {
                 || other.slack.height() != 0.0
                 || other.nudge.due().is_some()
             {
-                return false;
+                return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
             }
         }
-        armed.painted_coverage.covers_scroll_offset(
+        self.verify_armed_virtual_window_live(armed, Some((st.x.offset, st.offset)))?;
+        if !armed.painted_coverage.covers_scroll_offset(
             Vec2::new(st.x.offset as f32, st.offset as f32),
             armed.base_bounds.size(),
-        )
+        ) {
+            return Err(PoseRejectReason::OutsidePaintedCoverage);
+        }
+        Ok(())
     }
 
     /// Whether an active touch-scroll fling is currently coasting and animating.
@@ -262,6 +269,23 @@ impl RuntimeCore {
         binding_epoch: u64,
     ) -> Result<PosePlan, PoseRejectReason> {
         let touch_coasting = self.touch_coast_animating();
+        let wheel_easing = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| !b.has_pending_pose_wheel())
+            && self.any_wheel_ease_active();
+        if wheel_easing {
+            if touch_coasting {
+                return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+            }
+            return self.step_retained_pose_only_with_dt(
+                Some(dt_s),
+                target_size_px,
+                atlas_epoch,
+                binding_epoch,
+            );
+        }
         let already_ready = self
             .paint
             .present
@@ -305,12 +329,10 @@ impl RuntimeCore {
         else {
             return Ok(None);
         };
-        if !self.can_pose_only_touch_coast(&armed) {
-            return Ok(None);
-        }
-        let Some(TouchScroll::Coasting { id, horizontal }) = self.pointer.touch_scroll() else {
+        let Some(TouchScroll::Coasting { id, horizontal, touch_origin }) = self.pointer.touch_scroll() else {
             return Ok(None);
         };
+        self.can_pose_only_touch_coast(&armed)?;
         if !dt_s.is_finite() || dt_s < 0.0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
@@ -333,7 +355,7 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
-        if next_v.abs() <= 1.0 {
+        if coast_vel_stopped(next_v, touch_origin) {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let (next_x, next_y) = if horizontal {
@@ -426,35 +448,22 @@ impl RuntimeCore {
             }
             rollback
         };
+        let mut rollback = rollback;
         self.clock = next_clock;
-        if !self.route_wheel_to_retained_pose(id, new_offset, delta, moved) {
-            self.rollback_touch_coast_pose(
-                rollback,
-                PoseRejectReason::OutsidePaintedCoverage,
-                false,
-            );
-            return Err(PoseRejectReason::OutsidePaintedCoverage);
+        match self.route_wheel_to_retained_pose_checked(id, new_offset, delta, moved) {
+            Ok((prev_presenter_offset, sent_delta)) => {
+                rollback.prev_offset = prev_presenter_offset;
+                rollback.delta = sent_delta;
+                Ok(Some(CoastPoseStep {
+                    rollback,
+                    deferred_hand,
+                }))
+            }
+            Err(reason) => {
+                self.rollback_touch_coast_pose(rollback, reason, false);
+                Err(reason)
+            }
         }
-        Ok(Some(CoastPoseStep {
-            rollback,
-            deferred_hand,
-        }))
-    }
-
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    fn sync_scroll_hold_wake(&mut self) {
-        let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
-            .then(|| self.scroll.wheel_phased_hover_hold_due(self.now_clock()))
-            .flatten();
-        let earliest_hold_due = self
-            .scroll
-            .scrolls
-            .values()
-            .flat_map(|st| [st.nudge.due(), st.hand.due()])
-            .flatten()
-            .chain(phased_hold_due)
-            .min_by(f64::total_cmp);
-        self.wake_for_scroll_hold(earliest_hold_due);
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -472,7 +481,7 @@ impl RuntimeCore {
             st.x.motion = rb.x_motion;
             st.hand = rb.hand;
         }
-        self.sync_scroll_hold_wake();
+        self.sync_retained_scroll_hold_wake();
         if revert_bridge_delta {
             let now_s = self.present_clock_s();
             if let Some(bridge) = self.paint.present.as_deref_mut() {
@@ -485,7 +494,11 @@ impl RuntimeCore {
                         now_s,
                     );
                 }
-                let _ = bridge.invalidate_pose(reason, Some(rb.prev_offset), Vec2::ZERO);
+                if reason == PoseRejectReason::OutsidePaintedCoverage {
+                    bridge.request_same_gesture_rearm();
+                } else {
+                    bridge.clear_lazy_pose_arm();
+                }
             }
         }
     }

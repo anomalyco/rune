@@ -129,7 +129,7 @@ impl HighlightSession {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
                 if next_pending.is_none() {
-                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                    record_settled_floor(compact_floor, wasm.memory_bytes(), *byte_len);
                 }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 let settled_lines =
@@ -230,7 +230,7 @@ impl HighlightSession {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
                 if next_pending.is_none() {
-                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                    record_settled_floor(compact_floor, wasm.memory_bytes(), *byte_len);
                 }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 StepResult {

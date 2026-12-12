@@ -1,6 +1,10 @@
 //! Checking one dirty [`RetainedRegion`](crate::RetainedRegion) for an isolated splice: its
-//! container is still mounted under an unbroken parent chain, holds nothing a splice cannot
-//! carry (focus, IME, scrolling, virtual rows, text, nested regions), and overlaps no other plan.
+//! host container is still mounted under an unbroken parent chain, holds no host-level
+//! blockers (focus, IME, scrolling, growth, sticky positioning, virtual lists, text,
+//! portals, extra static children, or `on_path`), contains no nested regions or interior
+//! blockers (focus/IME, portals, anchored overlays, matched geometry, or virtual lists —
+//! interior scroll viewports, sticky headers, and growth stacks are spliceable), and
+//! overlaps no other plan.
 use super::eligibility::{node_subtree_spliceable, path_eq_or_under};
 use super::*;
 
@@ -55,6 +59,7 @@ impl Measurement<'_> {
             || container.hidden()
             || container.scroll.is_some()
             || container.growth.is_some()
+            || container.sticky.is_some()
             || container.virtual_list()
             || container.virtual_items()
             || container.has_portal_state()
@@ -107,6 +112,7 @@ impl Measurement<'_> {
             provided: entry.provided.clone(),
             builder: entry.builder.clone(),
             child: None,
+            window_size_read: cx::WindowSizeRead::NONE,
             #[cfg(debug_assertions)]
             snapshot: Vec::new(),
         })

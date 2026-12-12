@@ -8,7 +8,8 @@ use super::*;
 use crate::el::{col, el, positioned_text, text};
 use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{
-    GrowthSpec, Key, KeyEvent, Link, Live, Mods, PhysicalInput, PositionedText, ScrollSpec, TextHighlight, TextMark, oklch,
+    GrowthSpec, Key, KeyEvent, Link, LinkPaint, Live, Mods, PhysicalInput, PositionedText, ScrollSpec,
+    TextHighlight, TextMark, TextStyle, oklch,
 };
 
 fn push_line(s: &mut String, rects: &mut Vec<[f32; 4]>, line: &str, origin: [f32; 2], cell: [f32; 2], br: &str) {
@@ -465,4 +466,350 @@ fn links_armed_drag_slop_menus_and_selectable_opt_outs() {
     rt.frame(1.5);
     drag(&mut rt, (21.0, 27.0), (67.0, 27.0), 1.6);
     assert_eq!(rt.selected_text(), None);
+}
+
+const LINK_RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+const LINK_BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+const LINK_GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+const LINK_YELLOW: Color = Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 };
+fn is_red(r: u8, g: u8, b: u8, a: u8) -> bool { r > 200 && g < 40 && b < 40 && a > 200 }
+fn is_blue(r: u8, g: u8, b: u8, a: u8) -> bool { b > 200 && r < 40 && g < 40 && a > 200 }
+fn is_green(r: u8, g: u8, b: u8, a: u8) -> bool { g > 200 && r < 40 && b < 40 && a > 200 }
+fn is_yellow(r: u8, g: u8, b: u8, a: u8) -> bool { r > 200 && g > 200 && b < 40 && a > 200 }
+
+fn count_pixels<S: 'static>(rt: &mut Runtime<S>, key: &str, pred: impl Fn(u8, u8, u8, u8) -> bool) -> usize {
+    let pix = rt.capture_subtree_pixels(key).expect("capture_subtree_pixels");
+    pix.with_rgba(|_, _, bytes| bytes.chunks_exact(4).filter(|px| pred(px[0], px[1], px[2], px[3])).count())
+        .expect("captured RGBA")
+}
+
+#[test]
+fn positioned_text_link_paint_mouse_and_touch_press() {
+    let mut s = String::new();
+    let mut rects = Vec::new();
+    push_line(&mut s, &mut rects, "Hello link world", [20.0, 20.0], [8.0, 14.0], "\n");
+    push_line(&mut s, &mut rects, "wrap", [20.0, 44.0], [8.0, 14.0], "\n");
+    push_line(&mut s, &mut rects, "next", [20.0, 64.0], [8.0, 14.0], "");
+    let page = PositionedText::new(s, rects).view_box(240.0, 400.0);
+
+    struct Demo {
+        page: PositionedText,
+        selectable: bool,
+        clicked: Vec<String>,
+    }
+
+    fn view(d: &Demo, _: &mut Cx<Demo>) -> El {
+        col()
+            .key("scroller")
+            .size(240.0, 120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col().key("page").size(240.0, 400.0).child(
+                    positioned_text(&d.page)
+                        .key("pdf")
+                        .w_full()
+                        .h_full()
+                        .selectable(d.selectable)
+                        .link(Link::new(6..10, "fn-0").pressed(LinkPaint::new().bg(LINK_RED)))
+                        .link(
+                            Link::new(17..26, "multi")
+                                .hover(LinkPaint::new().bg(LINK_BLUE).underline(LINK_GREEN))
+                                .focused(LinkPaint::new().ring(LINK_YELLOW, 2.0)),
+                        )
+                        .on_link(|s: &mut Demo, id, _| s.clicked.push(id.to_owned())),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        Demo { page: page.clone(), selectable: true, clicked: Vec::new() },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(glyph_quad_count(&rt), 0, "positioned_text remains glyph-less");
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0);
+
+    // 1. Mouse hover over multi-line link ("wrap\nnext", x = 20..52, y = 44..58 and 64..78) paints bg + underline.
+    rt.pointer_move(36.0, 51.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(glyph_quad_count(&rt), 0);
+    assert!(count_pixels(&mut rt, "pdf", is_blue) > 200, "multi-line hover bg must paint");
+    assert!(count_pixels(&mut rt, "pdf", is_green) > 20, "multi-line hover underline must paint");
+    rt.pointer_move(2.0, 2.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_blue), 0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_green), 0);
+
+    // 2. Mouse press on "link" (bytes 6..10, x = 68..100, y = 20..34): red on press, clears on drag-out and release.
+    rt.pointer_move(84.0, 27.0);
+    rt.pointer_down(84.0, 27.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(glyph_quad_count(&rt), 0);
+    assert!(count_pixels(&mut rt, "pdf", is_red) > 200, "mouse press must paint red LinkPaint::bg");
+    rt.pointer_move(20.0, 27.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "dragging off link clears pressed paint");
+    rt.pointer_up(20.0, 27.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.clicked.is_empty());
+
+    rt.pointer_move(84.0, 27.0);
+    rt.pointer_down(84.0, 27.0);
+    rt.frame(1.0 / 60.0);
+    assert!(count_pixels(&mut rt, "pdf", is_red) > 200);
+    rt.pointer_up(84.0, 27.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "releasing mouse clears pressed paint");
+    assert_eq!(rt.state.clicked, ["fn-0"]);
+
+    // 3. Keyboard Tab focus paints LinkPaint::ring on Link 1.
+    rt.pointer_move(2.0, 2.0);
+    rt.frame(1.0 / 60.0);
+    for _ in 0..4 {
+        if rt.core().link_focus() == Some(1) { break; }
+        rt.key(plain_key(Key::Tab));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.core().link_focus(), Some(1), "Tab must reach Link 1");
+    assert!(count_pixels(&mut rt, "pdf", is_yellow) > 40, "focused ring must paint on positioned_text");
+    rt.pointer_move(2.0, 2.0);
+    rt.pointer_down(2.0, 2.0);
+    rt.pointer_up(2.0, 2.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_yellow), 0);
+
+    // 4. Touch press on "fn-0": paints red without hover, activates on lift, clears on release.
+    rt.state.clicked.clear();
+    let t0 = rt.core().clock;
+    rt.touch(1, TouchPhase::Started, 84.0, 27.0, t0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(glyph_quad_count(&rt), 0);
+    assert_eq!(rt.core().hovered_link(), None, "touch press must not set hovered_link");
+    assert!(count_pixels(&mut rt, "pdf", is_red) > 200, "touch press must paint red LinkPaint::bg");
+    rt.touch(1, TouchPhase::Ended, 84.0, 27.0, t0 + 0.04);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "touch release clears pressed paint");
+    assert_eq!(rt.state.clicked, ["fn-0"]);
+
+    // 5. Touch slide off link within TOUCH_SLOP (5 pt) clears pressed paint immediately without firing on_link.
+    rt.state.clicked.clear();
+    let t1 = rt.core().clock;
+    rt.touch(2, TouchPhase::Started, 98.0, 27.0, t1);
+    rt.frame(1.0 / 60.0);
+    assert!(count_pixels(&mut rt, "pdf", is_red) > 200);
+    rt.touch(2, TouchPhase::Moved, 103.0, 27.0, t1 + 0.02);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "sliding finger off link within slop clears pressed paint");
+    rt.touch(2, TouchPhase::Ended, 103.0, 27.0, t1 + 0.04);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.clicked.is_empty());
+
+    // 6. Touch cancel clears pressed paint immediately.
+    let t2 = rt.core().clock;
+    rt.touch(3, TouchPhase::Started, 84.0, 27.0, t2);
+    rt.frame(1.0 / 60.0);
+    assert!(count_pixels(&mut rt, "pdf", is_red) > 200);
+    rt.touch(3, TouchPhase::Cancelled, 84.0, 27.0, t2 + 0.02);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "touch cancel clears pressed paint");
+
+    // 7. Touch long-press clears pressed paint once hold fires into Mode::Menu.
+    let t3 = rt.core().clock;
+    rt.touch(4, TouchPhase::Started, 84.0, 27.0, t3);
+    rt.frame(1.0 / 60.0);
+    assert!(count_pixels(&mut rt, "pdf", is_red) > 200);
+    rt.frame(0.7);
+    assert!(rt.core().touch_in_menu(), "long-press on selectable positioned_text enters Mode::Menu");
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "long-press clears pressed paint");
+    rt.touch(4, TouchPhase::Ended, 84.0, 27.0, t3 + 0.75);
+    rt.frame(1.0 / 60.0);
+    rt.core_mut().host.popups = Default::default();
+    assert!(rt.state.clicked.is_empty());
+
+    // 8. Touch crossing TOUCH_SLOP into vertical pan clears pressed paint immediately.
+    let t4 = rt.core().clock;
+    rt.touch(5, TouchPhase::Started, 84.0, 27.0, t4);
+    rt.frame(1.0 / 60.0);
+    assert!(count_pixels(&mut rt, "pdf", is_red) > 200);
+    rt.touch(5, TouchPhase::Moved, 84.0, 13.0, t4 + 0.02);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "crossing TOUCH_SLOP into pan clears pressed paint");
+    rt.touch(5, TouchPhase::Ended, 84.0, 13.0, t4 + 0.04);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.clicked.is_empty());
+
+    // 9. Non-selectable positioned_text (.selectable(false)) still paints LinkPaint on touch press.
+    let mut non_sel = Runtime::new(
+        Demo { page, selectable: false, clicked: Vec::new() },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    non_sel.frame(0.0);
+    non_sel.touch(1, TouchPhase::Started, 84.0, 27.0, 0.0);
+    non_sel.frame(1.0 / 60.0);
+    assert!(count_pixels(&mut non_sel, "pdf", is_red) > 200, "selectable(false) positioned_text must paint LinkPaint");
+    non_sel.touch(1, TouchPhase::Ended, 84.0, 27.0, 0.04);
+    non_sel.frame(1.0 / 60.0);
+    assert_eq!(count_pixels(&mut non_sel, "pdf", is_red), 0);
+}
+
+#[test]
+fn positioned_text_thin_line_box_underline_clamps_to_box_height_at_2x() {
+    let (mut s, mut rects) = (String::new(), Vec::new());
+    push_line(&mut s, &mut rects, "link", [10.0, 20.0], [8.0, 0.5], "");
+    let page = PositionedText::new(s, rects).view_box(100.0, 60.0);
+    let mut rt = Runtime::new(
+        page,
+        |p: &PositionedText, _| {
+            col().size(100.0, 60.0).child(
+                positioned_text(p)
+                    .key("pdf")
+                    .w_full()
+                    .h_full()
+                    .link(Link::new(0..4, "thin").hover(LinkPaint::new().underline(LINK_GREEN))),
+            )
+        },
+        (100.0, 60.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_move(20.0, 20.25);
+    rt.frame(1.0 / 60.0);
+    let ul = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[1] > 0.5).expect("underline rect");
+    assert_eq!(ul.rect, [20.0, 40.0, 64.0, 1.0], "1-device-px line box underline must clamp to pr[3]");
+    let pix = rt.capture_subtree_pixels("pdf").expect("capture");
+    let (above, on_row, below) = pix
+        .with_rgba(|w, _, bytes| {
+            let row_green = |y: usize| {
+                (0..w as usize)
+                    .filter(|&x| {
+                        let o = (y * w as usize + x) * 4;
+                        is_green(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3])
+                    })
+                    .count()
+            };
+            (row_green(39), row_green(40), row_green(41))
+        })
+        .expect("captured RGBA");
+    assert_eq!(above, 0, "underline must not extend above pr[1]");
+    assert_eq!(on_row, 64, "underline must cover the 1-device-px line box row");
+    assert_eq!(below, 0, "underline must not extend below pr[1] + pr[3]");
+}
+
+#[test]
+fn regular_text_link_touch_pressed_without_hover_and_clears_on_leave_or_pan() {
+    #[derive(Default)]
+    struct State { clicks: Vec<String>, hovers: Vec<Option<String>> }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().key("scroller").size(280.0, 120.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().size(280.0, 400.0).padding(16.0).child(
+                text("Tap link here to test")
+                    .key("doc")
+                    .w(240.0)
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .link(
+                        Link::new(4..8, "doc-link")
+                            .hover(LinkPaint::new().bg(LINK_BLUE))
+                            .pressed(LinkPaint::new().bg(LINK_RED)),
+                    )
+                    .on_link(|s: &mut State, id, _| s.clicks.push(id.to_owned()))
+                    .on_link_hover(|s: &mut State, url, _, _| s.hovers.push(url.map(str::to_owned))),
+            ),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (280.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let doc_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("doc")).unwrap();
+    let [x0, y0, x1, y1] = rt.core().link_boxes_for(doc_i, 0, rt.core().drawn_box(doc_i))[0].1;
+    let (lx, ly) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+
+    assert_eq!(count_pixels(&mut rt, "doc", is_red), 0);
+    assert_eq!(count_pixels(&mut rt, "doc", is_blue), 0);
+
+    // 1. Touch press paints pressed bg (red), never hover bg (blue) or on_link_hover, and clears on lift.
+    let t0 = rt.core().clock;
+    rt.touch(1, TouchPhase::Started, lx, ly, t0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hovered_link(), None);
+    assert_eq!(rt.core().link_states(doc_i), (None, Some(0), None));
+    assert!(rt.state.hovers.is_empty(), "touch must not fire on_link_hover");
+    assert!(count_pixels(&mut rt, "doc", is_red) > 50, "touch press must paint pressed LinkPaint::bg");
+    assert_eq!(count_pixels(&mut rt, "doc", is_blue), 0, "touch press must not paint hover LinkPaint::bg");
+
+    rt.touch(1, TouchPhase::Moved, lx + 1.0, ly, t0 + 0.02);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (None, Some(0), None));
+    assert!(count_pixels(&mut rt, "doc", is_red) > 50);
+
+    rt.touch(1, TouchPhase::Ended, lx + 1.0, ly, t0 + 0.04);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (None, None, None));
+    assert_eq!(count_pixels(&mut rt, "doc", is_red), 0);
+    assert_eq!(count_pixels(&mut rt, "doc", is_blue), 0);
+    assert_eq!(rt.state.clicks, ["doc-link"]);
+    assert!(rt.state.hovers.is_empty());
+
+    // 2. Finger leaving the link while still within TOUCH_SLOP clears pressed paint immediately.
+    let t1 = rt.core().clock;
+    rt.touch(2, TouchPhase::Started, x1 - 1.5, ly, t1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (None, Some(0), None));
+    assert!(count_pixels(&mut rt, "doc", is_red) > 50);
+
+    rt.touch(2, TouchPhase::Moved, x1 + 4.0, ly, t1 + 0.02);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (None, None, None));
+    assert_eq!(count_pixels(&mut rt, "doc", is_red), 0, "leaving link within slop clears pressed paint");
+    assert_eq!(count_pixels(&mut rt, "doc", is_blue), 0);
+    rt.touch(2, TouchPhase::Ended, x1 + 4.0, ly, t1 + 0.04);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, ["doc-link"]);
+    assert!(rt.state.hovers.is_empty());
+
+    // 3. Desktop mouse hover + press behavior remains intact.
+    rt.pointer_move(lx, ly);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (Some(0), None, None));
+    assert!(count_pixels(&mut rt, "doc", is_blue) > 50, "mouse hover paints hover bg");
+    assert_eq!(count_pixels(&mut rt, "doc", is_red), 0);
+    assert_eq!(rt.state.hovers, [Some("doc-link".into())]);
+
+    rt.pointer_down(lx, ly);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (Some(0), Some(0), None));
+    assert!(count_pixels(&mut rt, "doc", is_red) > 50, "mouse press paints pressed bg");
+    assert_eq!(count_pixels(&mut rt, "doc", is_blue), 0);
+
+    rt.pointer_up(lx, ly);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (Some(0), None, None));
+    assert!(count_pixels(&mut rt, "doc", is_blue) > 50);
+    assert_eq!(count_pixels(&mut rt, "doc", is_red), 0);
+    assert_eq!(rt.state.clicks, ["doc-link", "doc-link"]);
+
+    rt.pointer_move(2.0, 2.0);
+    rt.frame(1.0 / 60.0);
+    rt.state.hovers.clear();
+
+    // 4. Touch crossing TOUCH_SLOP into vertical scroll pan clears pressed paint immediately.
+    let t2 = rt.core().clock;
+    rt.touch(3, TouchPhase::Started, lx, ly, t2);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (None, Some(0), None));
+    assert!(count_pixels(&mut rt, "doc", is_red) > 50);
+
+    rt.touch(3, TouchPhase::Moved, lx, ly - 14.0, t2 + 0.02);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().link_states(doc_i), (None, None, None));
+    assert_eq!(count_pixels(&mut rt, "doc", is_red), 0, "crossing TOUCH_SLOP into pan clears pressed paint");
+    assert_eq!(count_pixels(&mut rt, "doc", is_blue), 0);
+    rt.touch(3, TouchPhase::Ended, lx, ly - 14.0, t2 + 0.04);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, ["doc-link", "doc-link"]);
+    assert!(rt.state.hovers.is_empty(), "touch pan must not fire on_link_hover");
 }

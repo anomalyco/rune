@@ -1,0 +1,1 @@
+- Fix faint macOS Core Animation `DotCycle` spinners by sRGB-encoding linear `Color` RGB channels before building AppKit `NSColor` / `CGColor` layers, matching GPU fallback rendering across SDR, Display P3 wide-color, and `MacColorSpace::Unmanaged` windows.

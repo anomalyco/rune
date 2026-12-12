@@ -108,7 +108,10 @@ impl Member for DesktopOverlay {
         if self.overlay.drawing() {
             self.overlay.with_driver(&mut |rt, app| rt.open_popup_headless(app));
         } else {
-            self.overlay.with_driver(&mut |rt, app| rt.cancel_popups(app));
+            self.overlay.with_driver(&mut |rt, app| {
+                rt.cancel_popups(app);
+                rt.refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
+            });
         }
         Changes { front: ov.front, keys: ov.keys, release_keys: ov.release_keys }
     }

@@ -3,10 +3,12 @@
 //! Pure stage-observability machinery lives in `rune-present`; this module wires Rune's text
 //! profiling hook installation and `frame::profile::Phase -> FrameStage` emission.
 
-pub use rune_present::timing::fast_paths::{
-    FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
-    UploadRejectCounts,
-};
+pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
+pub use rune_present::timing::fast_paths::FrameFastPaths;
+pub use rune_present::timing::fast_paths::RemountBlockerCounts;
+pub use rune_present::timing::fast_paths::RemountFastPathSnapshot;
+pub use rune_present::timing::fast_paths::UploadFastPathSnapshot;
+pub use rune_present::timing::fast_paths::UploadRejectCounts;
 pub use rune_present::timing::gpu::{
     CompletedGpuTime, DamageFastPathSnapshot, DamageWholeReasons, FrameGpuStats, GpuMeta,
     damage_area_pct,

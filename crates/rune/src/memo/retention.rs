@@ -10,10 +10,18 @@ use super::{Built, MemoCache};
 pub(super) static MEMO_LIVE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.live");
 pub(super) static MEMO_COLD_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.cold");
 
-/// Per-`MemoCache` byte leases feeding `rune.runtime.memo.live` and `rune.runtime.memo.cold`.
+/// Per-`MemoCache` byte leases feeding `rune.runtime.memo.live` (entry bytes + table/scratch
+/// capacities + cached dynamic closure attribution) and `rune.runtime.memo.cold`.
 pub(super) struct MemoGauges {
     live: procwatch::Lease,
     cold: procwatch::Lease,
+    /// Separate lease on `MEMO_LIVE_GAUGE` for `MemoCache` map/scratch capacities so
+    /// `live_bytes()` continues tracking exact live entry bytes across live/cold transitions.
+    tables: procwatch::Lease,
+    /// Breakdown of dynamic handler closure excess already included in `live` / `cold`
+    /// (from `Built::closure_extra_bytes`, computed during sealing without double-leasing).
+    live_closures: usize,
+    cold_closures: usize,
 }
 
 impl Default for MemoGauges {
@@ -21,6 +29,9 @@ impl Default for MemoGauges {
         Self {
             live: procwatch::Lease::empty(&MEMO_LIVE_GAUGE),
             cold: procwatch::Lease::empty(&MEMO_COLD_GAUGE),
+            tables: procwatch::Lease::empty(&MEMO_LIVE_GAUGE),
+            live_closures: 0,
+            cold_closures: 0,
         }
     }
 }
@@ -33,16 +44,34 @@ impl MemoGauges {
     }
 
     #[inline]
-    pub(super) fn revive_cold(&mut self, bytes: u64) {
+    pub(super) fn set_tables(&mut self, tables: usize) {
+        self.tables.set(tables);
+    }
+
+    #[inline]
+    pub(super) fn set_closures(&mut self, live: usize, cold: usize) {
+        self.live_closures = live;
+        self.cold_closures = cold;
+    }
+
+    #[inline]
+    pub(super) fn revive_cold(&mut self, bytes: u64, extra: usize) {
         let cold = (self.cold.bytes() as u64).saturating_sub(bytes);
         let live = (self.live.bytes() as u64).saturating_add(bytes);
         self.set(live, cold);
+        if extra > 0 {
+            self.cold_closures = self.cold_closures.saturating_sub(extra);
+            self.live_closures = self.live_closures.saturating_add(extra);
+        }
     }
 
     #[inline]
     pub(super) fn clear(&mut self) {
         self.live.set(0);
         self.cold.set(0);
+        self.tables.set(0);
+        self.live_closures = 0;
+        self.cold_closures = 0;
     }
 
     #[cfg(test)]
@@ -52,19 +81,42 @@ impl MemoGauges {
     #[cfg(test)]
     #[inline]
     pub(super) fn cold_bytes(&self) -> usize { self.cold.bytes() }
-}
 
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn table_bytes(&self) -> usize { self.tables.bytes() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn live_closure_bytes(&self) -> usize { self.live_closures }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn cold_closure_bytes(&self) -> usize { self.cold_closures }
+}
 /// Number of consecutive unmounted commits an image-free, non-secure memo entry stays cached
-/// before age eviction drops it. Keeps back-and-forth tab switches warm even during high-rate
-/// streaming while shedding older tabs quickly during rapid switching.
+/// before age eviction drops it. Native desktop keeps 128 commits warm across multi-tab switching
+/// and streaming; `wasm32`, `ios`, and `android` keep a tighter 16-commit ceiling for mobile/Safari
+/// memory headroom.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_GRACE_COMMITS: u64 = 128;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const COLD_GRACE_COMMITS: u64 = 16;
 
 /// Maximum number of unmounted (cold) entries retained across all inactive tabs/subtrees.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_MAX_ENTRIES: usize = 2048;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 
-/// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
-/// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
-pub(crate) const COLD_MAX_BYTES: u64 = 3 << 20;
+/// Maximum approximate heap bytes retained by unmounted (cold) memo entries (including dynamic
+/// handler closure excess) across inactive tabs/subtrees before oldest-first LRU eviction drops
+/// them alongside `COLD_MAX_ENTRIES`. Paired with `ParkedSubtrees`'s `2 MiB` `MAX_PARKED_BYTES`
+/// so `rune.runtime.memo.cold` shares a strict `4 MiB` combined ceiling.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
 
 /// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
 /// `cold` to `live` when gauges are enabled and it was previously cold.
@@ -74,7 +126,7 @@ pub(super) fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
         e.cold_since = 0;
         super::cold_age::clear(e);
         if procwatch::gauges_enabled() {
-            gauges.revive_cold(entry_cold_bytes(e));
+            gauges.revive_cold(entry_cold_bytes(e), e.built.closure_extra_bytes);
         }
     }
 }
@@ -95,6 +147,8 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
             | super::reads::Read::FieldSelection(k, _) => k.capacity(),
             super::reads::Read::Selection(_)
             | super::reads::Read::WindowSize(_)
+            | super::reads::Read::WindowWidth(_)
+            | super::reads::Read::WindowHeight(_)
             | super::reads::Read::VisibleViewport(_)
             | super::reads::Read::UnoccludedViewportSize(_)
             | super::reads::Read::KeyboardResizesViewport(_)
@@ -112,6 +166,35 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
 }
 
 #[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline]
+fn map_cap_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+    m.capacity()
+        .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
+}
+
+#[inline]
+fn map_overhead_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+    let occupied = m
+        .len()
+        .saturating_mul(std::mem::size_of::<K>().saturating_add(1));
+    let slack = m
+        .capacity()
+        .saturating_sub(m.len())
+        .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1));
+    occupied.saturating_add(slack)
+}
+
+#[inline]
+fn set_cap_bytes<T, S>(s: &std::collections::HashSet<T, S>) -> usize {
+    s.capacity()
+        .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
+}
+
+#[inline]
 fn entry_cold_bytes(e: &super::Entry) -> u64 {
     let (id_bytes, key_bytes) = match &e.id {
         super::EntryKey::Named(id) => {
@@ -121,13 +204,13 @@ fn entry_cold_bytes(e: &super::Entry) -> u64 {
         super::EntryKey::Digest(_) => (0, e.key.as_deref().map_or(0, str::len)),
     };
     (e.built.own_bytes as u64)
+        .saturating_add(e.built.closure_extra_bytes as u64)
         .saturating_add(std::mem::size_of::<super::Entry>() as u64)
         .saturating_add(id_bytes as u64)
         .saturating_add(key_bytes as u64)
         .saturating_add((e.nested.capacity() as u64).saturating_mul(std::mem::size_of::<super::EntryKey>() as u64))
         .saturating_add(reads_heap_bytes(&e.reads))
 }
-
 fn own_has_secure(el: &El) -> bool {
     el.cold.get().is_some_and(|c| {
         c.a11y.secure || c.input.as_deref().is_some_and(|i| i.edit.is_secure())
@@ -147,10 +230,40 @@ fn built_has_secure(built: &Built) -> bool {
 }
 
 impl MemoCache {
+    /// O(1) capacity total for `MemoCache` map tables (`flattened`, `flattened_lists`,
+    /// `flattened_siblings`, `pure_counts`, and entry-map slack/key overhead) plus scratch
+    /// containers, leased on `MEMO_LIVE_GAUGE` when `procwatch::gauges_enabled()`.
+    fn table_and_scratch_bytes(&self) -> usize {
+        map_overhead_bytes(&self.entries)
+            .saturating_add(map_overhead_bytes(&self.digest_entries))
+            .saturating_add(map_cap_bytes(&self.flattened))
+            .saturating_add(map_cap_bytes(&self.flattened_lists))
+            .saturating_add(map_cap_bytes(&self.flattened_siblings))
+            .saturating_add(map_cap_bytes(&self.pure_counts))
+            .saturating_add(vec_cap_bytes(&self.pending_scratch))
+            .saturating_add(vec_cap_bytes(&self.reused_scratch))
+            .saturating_add(vec_cap_bytes(&self.skip_scratch))
+            .saturating_add(vec_cap_bytes(&self.split_scratch))
+            .saturating_add(vec_cap_bytes(&self.remount_spine))
+            .saturating_add(vec_cap_bytes(&self.remount_old_to_new))
+            .saturating_add(self.path_scratch.capacity())
+            .saturating_add(self.id_scratch.capacity())
+            .saturating_add(vec_cap_bytes(&self.nested_scratch))
+            .saturating_add(set_cap_bytes(&self.live_ids_scratch))
+            .saturating_add(vec_cap_bytes(&self.cold_evict_scratch))
+    }
+
+    #[inline]
+    pub(super) fn sync_tables_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauges.set_tables(self.table_and_scratch_bytes());
+        }
+    }
+
     /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries` or
     /// `self.digest_entries`, reusing `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
     pub(super) fn prune_flattened(&mut self) {
-        if self.flattened.is_empty() && self.flattened_siblings.is_empty() {
+        if self.flattened.is_empty() && self.flattened_siblings.is_empty() && self.parked.is_empty() {
             return;
         }
         self.live_ids_scratch.clear();
@@ -162,11 +275,30 @@ impl MemoCache {
         );
         self.flattened.retain(|id, _| self.live_ids_scratch.contains(id));
         self.flattened_siblings.retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
+        let live = &self.live_ids_scratch;
+        self.parked.retain_built_ids(|id| live.contains(&id));
         self.live_ids_scratch.clear();
+        self.sync_tables_gauge();
+    }
+
+    fn sync_closure_gauges(&mut self) {
+        let (mut live_c, mut cold_c) = (0usize, 0usize);
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            let extra = e.built.closure_extra_bytes;
+            if extra > 0 {
+                if e.cold_since != 0 {
+                    cold_c = cold_c.saturating_add(extra);
+                } else {
+                    live_c = live_c.saturating_add(extra);
+                }
+            }
+        }
+        self.gauges.set_closures(live_c, cold_c);
     }
 
     /// Recomputes both `rune.runtime.memo.live` and `rune.runtime.memo.cold` leases from
-    /// `self.entries` and `self.digest_entries` using `Built::own_bytes` + entry overhead.
+    /// `self.entries` and `self.digest_entries` using `Built::own_bytes` + closure excess +
+    /// entry overhead, plus `MemoCache` map/scratch capacities on `rune.runtime.memo.live`.
     pub(super) fn sync_gauges(&mut self) {
         if !procwatch::gauges_enabled() {
             return;
@@ -181,10 +313,12 @@ impl MemoCache {
             }
         }
         self.gauges.set(live, cold);
+        self.sync_closure_gauges();
+        self.gauges.set_tables(self.table_and_scratch_bytes());
     }
 
     /// Inserts a live entry into `self.entries` or `self.digest_entries` and updates
-    /// `rune.runtime.memo.{live,cold}`.
+    /// `rune.runtime.memo.{live,cold}` when gauges are enabled.
     pub(super) fn insert_entry(&mut self, key: super::EntryKey, entry: super::Entry) {
         if !procwatch::gauges_enabled() {
             match key {
@@ -194,21 +328,30 @@ impl MemoCache {
             return;
         }
         let added = entry_cold_bytes(&entry);
+        let added_extra = entry.built.closure_extra_bytes;
         let prev = match key {
             super::EntryKey::Named(id) => self.entries.insert(id, entry),
             super::EntryKey::Digest(dk) => self.digest_entries.insert(dk, entry),
         };
         let mut live = self.gauges.live.bytes() as u64;
         let mut cold = self.gauges.cold.bytes() as u64;
+        let mut live_c = self.gauges.live_closures;
+        let mut cold_c = self.gauges.cold_closures;
         if let Some(old) = prev {
             let pb = entry_cold_bytes(&old);
+            let old_extra = old.built.closure_extra_bytes;
             if old.cold_since != 0 {
                 cold = cold.saturating_sub(pb);
+                cold_c = cold_c.saturating_sub(old_extra);
             } else {
                 live = live.saturating_sub(pb);
+                live_c = live_c.saturating_sub(old_extra);
             }
         }
         self.gauges.set(live.saturating_add(added), cold);
+        self.gauges
+            .set_closures(live_c.saturating_add(added_extra), cold_c);
+        self.gauges.set_tables(self.table_and_scratch_bytes());
     }
 
     pub(super) fn remove_entry(&mut self, id: &super::EntryKey) -> Option<super::Entry> {
@@ -370,34 +513,66 @@ impl MemoCache {
                         id: e.id.clone(),
                     }),
             );
-            // Break same-(cold_since, pass) ties by shallower nesting depth then shorter id first
-            // so enclosing parent memos drop before their nested child memos ("parent" before
-            // "parent/child"), letting children's `Rc<Built>` refcounts reach zero once evicted too.
-            if cold_bytes <= max_cold_bytes {
-                let excess = cold_count - max_cold;
-                if excess < scratch.len() {
-                    scratch.select_nth_unstable_by_key(excess, |item| {
-                        (item.cold_since, item.pass, item.depth, item.sort_len)
-                    });
+            // Evict oldest cohorts first and enclosing parents before their own nested children
+            // under both entry-count and byte caps. Dropping each removed parent before cascading
+            // lets us reclaim only unpinned cold children (`Rc::strong_count(&built.0) == 1`), so
+            // sibling depth-0 row memos stay intact, shared `Digest` leaves still referenced by a
+            // surviving younger parent remain cached and accounted, and every evicted child drops
+            // to `strong_count == 0` with exact `cold_bytes` / `MEMO_COLD_GAUGE` accounting.
+            scratch.sort_unstable_by_key(|item| {
+                (item.cold_since, item.pass, item.depth, item.sort_len)
+            });
+            let mut cascade: Vec<super::EntryKey> = Vec::new();
+            for item in scratch.drain(..) {
+                if cold_count <= max_cold && cold_bytes <= max_cold_bytes {
+                    break;
                 }
-                for item in scratch.drain(..excess) {
-                    if let Some(removed) = self.remove_entry(&item.id)
-                        && procwatch::gauges_enabled()
-                    {
-                        cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
-                    }
+                // Skip nested entries still pinned by a surviving parent (`strong_count > 1`):
+                // once that parent evicts, its cascade reclaims them to `strong_count == 0`.
+                let still_pinned = item.depth > 0
+                    && match &item.id {
+                        super::EntryKey::Named(name) => self
+                            .entries
+                            .get(name)
+                            .is_some_and(|e| std::rc::Rc::strong_count(&e.built.0) > 1),
+                        super::EntryKey::Digest(dk) => self
+                            .digest_entries
+                            .get(dk)
+                            .is_some_and(|e| std::rc::Rc::strong_count(&e.built.0) > 1),
+                    };
+                if still_pinned {
+                    continue;
                 }
-            } else {
-                scratch.sort_unstable_by_key(|item| {
-                    (item.cold_since, item.pass, item.depth, item.sort_len)
-                });
-                for item in scratch.drain(..) {
+                let Some(removed) = self.remove_entry(&item.id) else {
+                    continue;
+                };
+                cold_count -= 1;
+                cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
+                cascade.extend(removed.nested.iter().cloned());
+                drop(removed);
+                while let Some(nid) = cascade.pop() {
                     if cold_count <= max_cold && cold_bytes <= max_cold_bytes {
+                        cascade.clear();
                         break;
                     }
-                    if let Some(removed) = self.remove_entry(&item.id) {
+                    let unpinned_cold = match &nid {
+                        super::EntryKey::Named(name) => self.entries.get(name).is_some_and(|e| {
+                            e.cold_since != 0 && std::rc::Rc::strong_count(&e.built.0) == 1
+                        }),
+                        super::EntryKey::Digest(dk) => {
+                            self.digest_entries.get(dk).is_some_and(|e| {
+                                e.cold_since != 0 && std::rc::Rc::strong_count(&e.built.0) == 1
+                            })
+                        }
+                    };
+                    if !unpinned_cold {
+                        continue;
+                    }
+                    if let Some(child) = self.remove_entry(&nid) {
                         cold_count -= 1;
-                        cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
+                        cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&child));
+                        cascade.extend(child.nested.iter().cloned());
+                        drop(child);
                     }
                 }
             }
@@ -409,6 +584,8 @@ impl MemoCache {
         }
         if procwatch::gauges_enabled() {
             self.gauges.set(live_bytes, cold_bytes);
+            self.sync_closure_gauges();
+            self.gauges.set_tables(self.table_and_scratch_bytes());
         }
     }
 
@@ -416,15 +593,25 @@ impl MemoCache {
     /// then shrinks table and scratch capacities to retained bounds, keeping younger in-grace cold
     /// memos warm for fast tab switches during sustained continuous drawing
     /// (`RestEffect::TrimUnused`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, now_s: f64) {
         self.expire_aged_cold(now_s, super::cold_age::COLD_MAX_AGE_SECS);
+        self.shrink_sparse();
+    }
+
+    /// Immediately flushes cold (unmounted) memo entries and parked subtrees and shrinks
+    /// table/scratch capacities to live bounds (`Tx::request_cold_trim`), keeping mounted live
+    /// entries intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn flush_cold_after_view_close(&mut self) {
+        self.flush_cold();
+        self.clear_parked();
         self.shrink_sparse();
     }
 
     /// Flushes all cold (unmounted) entries and shrinks table/scratch capacities to live bounds.
     pub(crate) fn rest(&mut self) {
         self.flush_cold();
+        self.clear_parked();
         self.shrink_sparse();
         super::reads::trim_dep_scratch_pool();
     }
@@ -467,6 +654,7 @@ impl MemoCache {
         if self.live_ids_scratch.capacity() > 64 { self.live_ids_scratch.shrink_to(64); }
         self.cold_evict_scratch.clear();
         shrink_vec(&mut self.cold_evict_scratch, 32);
+        self.sync_tables_gauge();
     }
 
     #[cfg(test)]
@@ -489,3 +677,7 @@ impl MemoCache {
             .sum()
     }
 }
+
+#[cfg(test)]
+#[path = "retention_cascade_tests.rs"]
+mod cascade_tests;

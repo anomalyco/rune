@@ -67,7 +67,7 @@ struct DropShadowBlurKey {
 }
 
 pub(super) struct CachedAlphaBlur {
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     pub(super) view: wgpu::TextureView,
     key: Option<DropShadowBlurKey>,
     /// Submission/drop guard: cache hit requires `encode_sync.is_confirmed()` (submitted via `before_submit`).
@@ -88,7 +88,7 @@ impl CachedAlphaBlur {
 }
 
 pub(super) struct WorkR8 {
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     pub(super) view: wgpu::TextureView,
     pub(super) bind: Option<(u64, wgpu::BindGroup)>,
 }
@@ -125,7 +125,7 @@ pub(super) struct AccumBatch {
 
 /// Scratch RGBA shadow-accumulation target used only when a layer has >4 distinct non-zero sigmas.
 pub(super) struct DropShadowAccum {
-    pub(super) texture: wgpu::Texture,
+    pub(super) texture: rune_staging::OwnedTexture,
     pub(super) view: wgpu::TextureView,
     pub(super) used: [f32; 2],
     pub(super) batches: Vec<AccumBatch>,
@@ -144,8 +144,8 @@ pub struct ActiveDropShadow {
 pub struct DropShadowState {
     pub pipelines: Option<DropShadowPipelines>,
     pub(super) cache: Vec<CachedAlphaBlur>,
-    spare_r8: Vec<(wgpu::Texture, wgpu::TextureView)>,
-    spare_accum: Vec<(wgpu::Texture, wgpu::TextureView)>,
+    spare_r8: Vec<(rune_staging::OwnedTexture, wgpu::TextureView)>,
+    spare_accum: Vec<(rune_staging::OwnedTexture, wgpu::TextureView)>,
     pub(super) work_r8: Option<WorkR8>,
     pub active: Vec<ActiveDropShadow>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -240,14 +240,14 @@ impl DropShadowState {
         }
     }
 
-    fn alloc_r8(&mut self, device: &wgpu::Device, want: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    fn alloc_r8(&mut self, device: &wgpu::Device, want: [u32; 2]) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
         if let Some(pos) = self.spare_r8.iter().position(|(t, _)| r8_fits(t, want)) {
             return self.spare_r8.swap_remove(pos);
         }
         make_r8_texture(device, "drop shadow alpha blur", want)
     }
 
-    fn park_r8(&mut self, tex: wgpu::Texture, view: wgpu::TextureView) {
+    fn park_r8(&mut self, tex: rune_staging::OwnedTexture, view: wgpu::TextureView) {
         if self.spare_r8.len() < MAX_SPARE_R8 { self.spare_r8.push((tex, view)); }
     }
 
@@ -256,14 +256,14 @@ impl DropShadowState {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         want: [u32; 2],
-    ) -> (wgpu::Texture, wgpu::TextureView) {
+    ) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
         if let Some(pos) = self.spare_accum.iter().position(|(t, _)| t.format() == format && r8_fits(t, want)) {
             return self.spare_accum.swap_remove(pos);
         }
         make_accum_texture(device, format, want)
     }
 
-    fn park_accum(&mut self, tex: wgpu::Texture, view: wgpu::TextureView) {
+    fn park_accum(&mut self, tex: rune_staging::OwnedTexture, view: wgpu::TextureView) {
         if self.spare_accum.len() < 8 { self.spare_accum.push((tex, view)); }
     }
 

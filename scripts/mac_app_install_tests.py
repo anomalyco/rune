@@ -1,14 +1,28 @@
 """Fake-bundle regressions: never launches a desktop application."""
+import contextlib
+import io
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from mac_app_bundle import Bundle
-from mac_app_install import launch, receipt_ready, parse_argv
+import mac_app_install
+from mac_app_install import (
+    build_plist,
+    launch,
+    parse_argv,
+    parse_document_type,
+    parse_import_type,
+    parse_type_declarations,
+    receipt_ready,
+    register_launch_services,
+)
 
 
 class InstallerRegression(unittest.TestCase):
@@ -214,6 +228,274 @@ with Bundle(live) as bundle:
             self.assertTrue(live.is_dir(), result.stderr)
             self.assertEqual((live / "version").read_text(), "old")
             self.assertEqual(stamp.read_text(), "old-revision\n")
+
+    def test_default_plist_omits_document_and_exported_types(self):
+        args = SimpleNamespace(
+            name="Demo",
+            id="com.example.demo",
+            exe="demo",
+            scheme=None,
+            mic=None,
+        )
+        plist = build_plist(args)
+        self.assertNotIn("CFBundleDocumentTypes", plist)
+        self.assertNotIn("UTExportedTypeDeclarations", plist)
+        self.assertNotIn("CFBundleURLTypes", plist)
+
+    def test_document_type_writes_document_and_exported_type_entries(self):
+        args = SimpleNamespace(
+            name="Notes",
+            id="com.example.notes",
+            exe="notes",
+            scheme=None,
+            mic=None,
+        )
+        document_types, import_types = parse_type_declarations(
+            [
+                "com.example.note:note",
+                "com.example.notebook:.nb,nbook,.nb:Editor",
+            ],
+            [],
+        )
+        plist = build_plist(args, document_types, import_types)
+        self.assertEqual(
+            plist["CFBundleDocumentTypes"],
+            [
+                {
+                    "CFBundleTypeName": "com.example.note",
+                    "CFBundleTypeRole": "Viewer",
+                    "LSHandlerRank": "Owner",
+                    "LSItemContentTypes": ["com.example.note"],
+                },
+                {
+                    "CFBundleTypeName": "com.example.notebook",
+                    "CFBundleTypeRole": "Editor",
+                    "LSHandlerRank": "Owner",
+                    "LSItemContentTypes": ["com.example.notebook"],
+                },
+            ],
+        )
+        self.assertEqual(
+            plist["UTExportedTypeDeclarations"],
+            [
+                {
+                    "UTTypeIdentifier": "com.example.note",
+                    "UTTypeDescription": "com.example.note",
+                    "UTTypeConformsTo": ["public.data", "public.content"],
+                    "UTTypeTagSpecification": {"public.filename-extension": ["note"]},
+                },
+                {
+                    "UTTypeIdentifier": "com.example.notebook",
+                    "UTTypeDescription": "com.example.notebook",
+                    "UTTypeConformsTo": ["public.data", "public.content"],
+                    "UTTypeTagSpecification": {"public.filename-extension": ["nb", "nbook"]},
+                },
+            ],
+        )
+
+    def test_import_type_writes_only_alternate_document_type_entries(self):
+        args = SimpleNamespace(
+            name="Notes",
+            id="com.example.notes",
+            exe="notes",
+            scheme=None,
+            mic=None,
+        )
+        document_types, import_types = parse_type_declarations(
+            [],
+            ["public.plain-text", "public.json:Editor"],
+        )
+        plist = build_plist(args, document_types, import_types)
+        self.assertNotIn("UTExportedTypeDeclarations", plist)
+        self.assertEqual(
+            plist["CFBundleDocumentTypes"],
+            [
+                {
+                    "CFBundleTypeName": "public.plain-text",
+                    "CFBundleTypeRole": "Viewer",
+                    "LSHandlerRank": "Alternate",
+                    "LSItemContentTypes": ["public.plain-text"],
+                },
+                {
+                    "CFBundleTypeName": "public.json",
+                    "CFBundleTypeRole": "Editor",
+                    "LSHandlerRank": "Alternate",
+                    "LSItemContentTypes": ["public.json"],
+                },
+            ],
+        )
+
+    def test_type_declaration_validation_rejects_malformed_and_duplicate_inputs(self):
+        for bad in (
+            "com.example.note",
+            "com.example.note:note:Editor:extra",
+            "note:com.example.note",
+            ":note",
+            "com.example.note:",
+            "com.example.note:.",
+            "com.example.note:note,",
+            "com.example.note:a/b",
+            "com.example.note:a.b",
+            "com.example.note:note:viewer",
+            "com.example.note:note:",
+        ):
+            with self.subTest(document_type=bad), self.assertRaises(ValueError):
+                parse_document_type(bad)
+
+        for bad in (
+            "plain",
+            "public.plain-text:txt:Editor",
+            "public.plain-text:",
+            "public.plain-text:editor",
+            "public..text",
+        ):
+            with self.subTest(import_type=bad), self.assertRaises(ValueError):
+                parse_import_type(bad)
+
+        with self.assertRaisesRegex(ValueError, "duplicate UTI"):
+            parse_type_declarations(["com.example.note:note", "com.example.Note:nt"], [])
+        with self.assertRaisesRegex(ValueError, "duplicate UTI"):
+            parse_type_declarations(["com.example.note:note"], ["com.example.note"])
+
+    def test_cli_bin_install_writes_document_and_import_types_to_info_plist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            binary = home / "notes"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            argv = [
+                "mac-app",
+                "--name", "Notes",
+                "--id", "com.example.notes",
+                "--exe", "notes",
+                "--bin", str(binary),
+                "--scheme", "notes",
+                "--document-type", "com.example.note:note:Editor",
+                "--import-type", "public.plain-text",
+                "--only-relaunch",
+            ]
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 patch.object(sys, "argv", argv), \
+                 patch.object(Path, "home", return_value=home), \
+                 patch.object(mac_app_install, "command", return_value=SimpleNamespace(returncode=0, stdout="")), \
+                 patch.object(mac_app_install, "running", return_value={}), \
+                 patch.object(mac_app_install, "register_launch_services") as reg:
+                mac_app_install.main()
+            reg.assert_called_once_with(home / "Applications/Notes.app")
+            with (home / "Applications/Notes.app/Contents/Info.plist").open("rb") as file:
+                plist = plistlib.load(file)
+            self.assertEqual(
+                plist["CFBundleURLTypes"],
+                [{"CFBundleURLName": "com.example.notes", "CFBundleURLSchemes": ["notes"]}],
+            )
+            self.assertEqual(
+                plist["CFBundleDocumentTypes"],
+                [
+                    {
+                        "CFBundleTypeName": "com.example.note",
+                        "CFBundleTypeRole": "Editor",
+                        "LSHandlerRank": "Owner",
+                        "LSItemContentTypes": ["com.example.note"],
+                    },
+                    {
+                        "CFBundleTypeName": "public.plain-text",
+                        "CFBundleTypeRole": "Viewer",
+                        "LSHandlerRank": "Alternate",
+                        "LSItemContentTypes": ["public.plain-text"],
+                    },
+                ],
+            )
+            self.assertEqual(
+                plist["UTExportedTypeDeclarations"],
+                [
+                    {
+                        "UTTypeIdentifier": "com.example.note",
+                        "UTTypeDescription": "com.example.note",
+                        "UTTypeConformsTo": ["public.data", "public.content"],
+                        "UTTypeTagSpecification": {"public.filename-extension": ["note"]},
+                    },
+                ],
+            )
+
+    def test_cli_rejects_type_flags_with_prebuilt_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.app"
+            binary = source / "Contents/MacOS/demo"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("bin")
+            for flag, value in (
+                ("--document-type", "com.example.note:note"),
+                ("--import-type", "public.plain-text"),
+            ):
+                with self.subTest(flag=flag):
+                    result = subprocess.run(
+                        [
+                            str(Path(__file__).with_name("mac-app")),
+                            "--name", "Demo",
+                            "--id", "com.example.demo",
+                            "--exe", "demo",
+                            "--bundle", str(source),
+                            flag, value,
+                        ],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("--bundle", result.stderr)
+
+    def test_register_launch_services_runs_when_lsregister_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_lsregister = Path(tmp) / "lsregister"
+            fake_lsregister.write_text("#!/bin/sh\nexit 0\n")
+            fake_lsregister.chmod(0o755)
+            live = Path(tmp) / "Notes.app"
+            with patch.object(mac_app_install, "LSREGISTER", str(fake_lsregister)), \
+                 patch.object(mac_app_install, "command") as run_cmd:
+                register_launch_services(live)
+            run_cmd.assert_called_once_with(str(fake_lsregister), "-f", str(live), check=False)
+
+            with patch.object(mac_app_install, "LSREGISTER", str(Path(tmp) / "missing")), \
+                 patch.object(mac_app_install, "command") as run_cmd:
+                register_launch_services(live)
+            run_cmd.assert_not_called()
+
+    def test_main_registers_launch_services_for_document_and_import_types(self):
+        for only_relaunch in (True, False):
+            for extra in (
+                ["--scheme", "notes"],
+                ["--document-type", "com.example.note:note"],
+                ["--import-type", "public.plain-text"],
+                [],
+            ):
+                with self.subTest(only_relaunch=only_relaunch, extra=extra), tempfile.TemporaryDirectory() as tmp:
+                    home = Path(tmp)
+                    binary = home / "notes"
+                    binary.write_text("#!/bin/sh\nexit 0\n")
+                    binary.chmod(0o755)
+                    argv = [
+                        "mac-app",
+                        "--name", "Notes",
+                        "--id", "com.example.notes",
+                        "--exe", "notes",
+                        "--bin", str(binary),
+                        *(["--only-relaunch"] if only_relaunch else []),
+                        *extra,
+                    ]
+                    with contextlib.redirect_stdout(io.StringIO()), \
+                         patch.object(sys, "argv", argv), \
+                         patch.object(Path, "home", return_value=home), \
+                         patch.object(mac_app_install, "command", return_value=SimpleNamespace(returncode=0, stdout="")), \
+                         patch.object(mac_app_install, "running", return_value={}), \
+                         patch.object(mac_app_install, "launch") as launch_mock, \
+                         patch.object(mac_app_install, "register_launch_services") as reg:
+                        mac_app_install.main()
+                    if extra:
+                        reg.assert_called_once_with(home / "Applications/Notes.app")
+                    else:
+                        reg.assert_not_called()
+                    if only_relaunch:
+                        launch_mock.assert_not_called()
+                    else:
+                        launch_mock.assert_called_once()
 
 
 if __name__ == "__main__":

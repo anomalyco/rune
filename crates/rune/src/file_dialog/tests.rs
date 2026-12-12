@@ -196,15 +196,15 @@ fn a_host_shows_the_dialog_once_and_answers_it_by_id() {
 }
 
 #[test]
-fn an_overlay_refuses_file_dialogs() {
+fn an_overlay_queues_and_resolves_file_dialogs() {
     let mut rt = Runtime::new(Import::default(), import, (200.0, 100.0), Env::new(true, 1.0));
     rt.host.native_overlay = true;
     rt.frame(0.0);
     press(&mut rt);
-    assert!(rt.file_dialog().is_none(), "overlays never leave a dialog pending");
-    assert!(rt.keys_queued(), "hidden_input delivers the refusal without waiting for a show");
+    assert!(rt.file_dialog().is_some(), "overlays leave a requested file dialog pending for their host");
+    rt.resolve_file_dialog(Some(PathBuf::from("/overlay/picked.txt"))).unwrap();
     rt.frame(2.0 / 60.0);
-    assert_eq!(rt.state.answers, [Err("overlays cannot open file dialogs".to_owned())]);
+    assert_eq!(rt.state.answers, [Ok(Some(PathBuf::from("/overlay/picked.txt")))]);
 }
 
 #[test]
@@ -362,9 +362,14 @@ fn concurrent_host_overlay_and_cancel_paths_work_for_open_files() {
     ov.host.native_overlay = true;
     ov.frame(0.0);
     press_multi(&mut ov);
-    assert!(ov.file_dialog().is_none());
+    assert!(ov.file_dialog().is_some());
+    assert!(ov.file_dialog_multiple());
+    ov.resolve_file_dialog_files(Some(vec![PathBuf::from("/overlay/a.csv"), PathBuf::from("/overlay/b.csv")])).unwrap();
     ov.frame(2.0 / 60.0);
-    assert_eq!(ov.state.answers, [Err("overlays cannot open file dialogs".to_owned())]);
+    assert_eq!(
+        ov.state.answers,
+        [Ok(Some(vec![PathBuf::from("/overlay/a.csv"), PathBuf::from("/overlay/b.csv")]))]
+    );
 }
 
 #[test]

@@ -31,6 +31,7 @@ fn layer_is_plain_cutout(l: &Layer, begin: &Instance) -> bool {
         && l.cache_ref.is_none()
         && !l.additive
         && l.blend_mode.is_normal()
+        && !begin.layer_isolated()
         && l.turn.is_none()
         && begin.fill[3].clamp(0.0, 1.0) == 1.0
         && begin.layer_fade_stops().is_none()

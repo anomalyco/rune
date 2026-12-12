@@ -34,6 +34,8 @@ pub(crate) enum Surface {
         height_px: u32,
         scale: f32,
         frame_scheduled: bool,
+        presented: bool,
+        first_frame_misses: u8,
     },
 }
 
@@ -141,6 +143,12 @@ impl State {
             && self.resumed
             && matches!(self.surface, Surface::Attached { width_px, height_px, .. } if width_px > 0 && height_px > 0)
     }
+
+    /// Whether the currently attached surface still owes its first presented frame.
+    #[inline]
+    pub(crate) fn needs_first_frame(&self) -> bool {
+        matches!(self.surface, Surface::Attached { presented: false, .. })
+    }
 }
 
 /// Input events delivered by `dev.rune.RuneView`, `dev.rune.RuneActivity`, Choreographer, and
@@ -165,8 +173,10 @@ pub(crate) enum Event {
     SurfaceDestroyed,
     /// Choreographer vsync callback fired.
     Frame,
-    /// Outcome of [`Effect::DrawFrame`], including post-frame editor configuration and re-tap.
+    /// Outcome of [`Effect::DrawFrame`], including whether a frame was actually presented and
+    /// post-frame editor configuration / re-tap state.
     FrameDone {
+        drew: bool,
         animating: bool,
         wake_after_secs: Option<f64>,
         editor: Option<EditorConfig>,
@@ -351,6 +361,7 @@ fn px_to_viewport(w: u32, h: u32, scale: f32) -> (f32, f32) { (w as f32 / scale,
 fn px_to_dp(px: i32, scale: f32) -> f32 { (px.max(0) as f32) / scale }
 
 mod back_gesture;
+mod first_paint;
 pub(crate) use back_gesture::{RawBackGesture, dispatch_back_escape_core, dispatch_back_gesture_core};
 #[cfg(test)]
 pub(crate) use back_gesture::dispatch_back_escape;
@@ -479,6 +490,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 height_px,
                 scale,
                 frame_scheduled: false,
+                presented: false,
+                first_frame_misses: 0,
             };
             effects.push(Effect::AttachSurface { viewport, scale });
             effects.push(Effect::SetDark(state.dark));
@@ -501,15 +514,19 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let next_scale = sanitize_scale(scale);
             let mut zero_size = false;
             let mut resized = None;
-            if let Surface::Attached { width_px: w, height_px: h, scale: s, frame_scheduled } = &mut state.surface {
+            if let Surface::Attached { width_px: w, height_px: h, scale: s, frame_scheduled, presented, first_frame_misses } = &mut state.surface {
+                let changed = *w != width_px || *h != height_px || s.to_bits() != next_scale.to_bits();
                 (*w, *h, *s) = (width_px, height_px, next_scale);
+                *first_frame_misses = 0;
                 if width_px == 0 || height_px == 0 {
                     if *frame_scheduled {
                         *frame_scheduled = false;
                         effects.push(Effect::CancelFrame);
                     }
+                    *presented = false;
                     zero_size = true;
                 } else {
+                    if changed { *presented = false; }
                     resized = Some((px_to_viewport(width_px, height_px, next_scale), next_scale));
                 }
             }
@@ -535,13 +552,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let was_resumed = state.resumed;
             state.started = true;
             state.resumed = true;
+            if let Surface::Attached { first_frame_misses, .. } = &mut state.surface {
+                *first_frame_misses = 0;
+            }
             if !was_started {
                 effects.push(Effect::SetVisible(true));
             }
             if !was_resumed {
                 effects.push(Effect::SetActive(true));
             }
-            if !was_resumed || state.pending_wake {
+            if !was_resumed || state.pending_wake || state.needs_first_frame() {
                 request_frame(state, &mut effects);
             }
         }
@@ -560,16 +580,17 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
             if can_draw {
                 effects.push(Effect::DrawFrame);
+            } else if state.needs_first_frame() {
+                state.pending_wake = true;
             }
         }
-        Event::FrameDone {
-            animating,
-            wake_after_secs,
-            editor,
-            ime_restart,
-            field_tap,
-        } => {
+        Event::FrameDone { drew, animating, wake_after_secs, editor, ime_restart, field_tap } => {
+            if drew && let Surface::Attached { presented, first_frame_misses, .. } = &mut state.surface {
+                *presented = true;
+                *first_frame_misses = 0;
+            }
             if !state.can_draw() {
+                if animating || (!drew && state.needs_first_frame()) { state.pending_wake = true; }
                 return effects;
             }
             match (state.ime_editor, editor) {
@@ -586,7 +607,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
                 _ => {}
             }
-            if animating || state.pending_wake {
+            if !drew && let Surface::Attached { presented: false, first_frame_misses, .. } = &mut state.surface {
+                state.pending_wake = false;
+                if let Some(secs) = first_paint::next_first_frame_retry(first_frame_misses) {
+                    effects.push(Effect::ScheduleWakeAfter(secs));
+                }
+            } else if animating || state.pending_wake {
                 request_frame(state, &mut effects);
             } else if let Some(secs) = wake_after_secs
                 && secs.is_finite()
@@ -777,6 +803,9 @@ mod config_change_tests;
 #[cfg(test)]
 #[path = "text_scale_tests.rs"]
 mod text_scale_tests;
+
+#[cfg(test)]
+mod first_paint_tests;
 
 #[cfg(test)]
 mod insets_tests;

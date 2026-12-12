@@ -10,10 +10,23 @@ pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine};
 
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
-/// Multi-line by default (see [`El::single_line`]). Plain Return in a paragraph submits (calling
-/// [`El::on_submit`], or pressing the [`El::default_button`] when none is set) while Shift+Return
-/// and Option+Return insert a line break; pass [`.return_inserts_newline(true)`](El::return_inserts_newline)
-/// for document-style editing where plain Return breaks paragraphs and primary+Return submits.
+/// Multi-line by default (see [`El::single_line`]), but multi-line layout does not imply newline
+/// insertion on Return. By default, plain Return in a paragraph submits (calling [`El::on_submit`],
+/// or pressing [`El::default_button`] when none is set) while Shift+Return and Option+Return
+/// insert `\n` (plain Return already continues nonempty list and code blocks).
+/// Editors should set [`.return_inserts_newline(true)`](El::return_inserts_newline) so plain
+/// Return inserts a newline and primary+Return (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere)
+/// submits:
+///
+/// ```no_run
+/// # use rune::{TextEdit, TextStyle, text_input};
+/// # struct App { body: TextEdit }
+/// # let s = App { body: TextEdit::default() };
+/// let _ = text_input(&s.body, TextStyle::new(14.0, 400.0))
+///     .min_h(160.0)
+///     .return_inserts_newline(true)
+///     .on_edit(|s: &mut App| &mut s.body);
+/// ```
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let model_flags = InputModelFlags::of(edit);
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
@@ -71,6 +84,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         line_widgets: Vec::new(),
         line_layouts: Vec::new(),
         no_wrap_ranges: Vec::new(),
+        span_styles: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,

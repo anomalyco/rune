@@ -20,9 +20,10 @@ pub struct MemorySample {
 impl MemorySample {
     /// Reads OS memory counters and counted live heap bytes synchronously.
     ///
-    /// Performs blocking I/O on Linux (`/proc/self/status`): invoke from a background worker
-    /// thread, never on the UI thread hot path. Uses [`procwatch::memory_usage`] so macOS skips
-    /// `PROC_PIDLISTFDS` FD enumeration/allocation and Windows/Linux skip CPU-time syscalls;
+    /// Performs blocking I/O on Linux and Android (`/proc/self/status`): invoke from a background
+    /// worker thread, never on the UI thread hot path. Uses [`procwatch::memory_usage`] so macOS
+    /// skips `PROC_PIDLISTFDS` FD enumeration/allocation and Windows/Linux/Android skip CPU-time
+    /// syscalls;
     /// consequently `usage.fds` and `usage.cpu_time` (and projected `MemoryPoint.fds` /
     /// `MemoryPoint.cpu_secs`) are always `None` for samples acquired via `read()`. Callers
     /// needing open FD counts or process CPU time should call [`procwatch::usage`] directly.

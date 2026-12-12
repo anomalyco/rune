@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::{RowHeights, RowLabels, RowSource, key_fn};
+use super::{RowHeights, RowKeyFn, RowLabels, RowSource, key_fn};
 use crate::El;
 use crate::states::StateRef;
 
@@ -159,7 +159,7 @@ impl RowSource {
     ) -> Self {
         Self::from_parts(
             count,
-            Box::new(key_fn(move |s, i| key(StateRef::new(s), i))),
+            RowKeyFn::Cow(Box::new(key_fn(move |s, i| key(StateRef::new(s), i)))),
             Box::new(move |s, i| build(StateRef::new(s), i)),
         )
     }

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
-use crate::input::pointer_observer::Observer;
+use crate::input::pointer_observer::{FollowMode, Observer};
 use crate::overlay::options::contains;
 use super::{HOOK_FRESH, HookTracker, resolve_pointer};
 
@@ -9,7 +9,7 @@ fn stale_cursor_after_hook_move_onto_hit_region_keeps_hook_point_and_does_not_re
     let wakes = Arc::new(AtomicUsize::new(0));
     let count = wakes.clone();
     let observer = Observer::new(Some(Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); })));
-    observer.configure([0, 0, 100, 100], vec![[0, 0, 200, 200]], false);
+    observer.configure([0, 0, 100, 100], vec![[0, 0, 200, 200]], FollowMode::None);
     let tracker = Mutex::new(HookTracker::default());
     let hit_region = [40.0, 40.0, 80.0, 80.0];
     let t0 = crate::time::now();
@@ -126,7 +126,7 @@ fn concurrent_hook_move_during_cursor_read_returns_newer_hook_point_and_preserve
 #[test]
 fn moving_canvas_under_stationary_pointer_wakes_with_fresh_hook_point() {
     let observer = Observer::new(None);
-    observer.configure([0, 0, 100, 100], vec![[0, 0, 200, 200]], false);
+    observer.configure([0, 0, 100, 100], vec![[0, 0, 200, 200]], FollowMode::None);
     let tracker = Mutex::new(HookTracker::default());
     let t0 = crate::time::now();
 
@@ -135,7 +135,7 @@ fn moving_canvas_under_stationary_pointer_wakes_with_fresh_hook_point() {
     assert_eq!(observer.take(), Some((50, 50)));
 
     // Moving the overlay changes its canvas and resets Observer's dedup state.
-    observer.configure([20, 20, 120, 120], vec![[0, 0, 200, 200]], false);
+    observer.configure([20, 20, 120, 120], vec![[0, 0, 200, 200]], FollowMode::None);
     let resolved = resolve_pointer(&tracker, || Some((10, 10)), t0 + Duration::from_millis(1)).unwrap();
     observer.observe(resolved);
     assert_eq!(observer.take(), Some((50, 50)));

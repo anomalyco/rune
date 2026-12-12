@@ -8,21 +8,36 @@ use super::*;
 #[cfg(any(
     test,
     target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
 ))]
 use std::time::Duration;
 
 #[cfg(any(
     test,
     target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
 ))]
 use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
 
 #[cfg(any(
     test,
     target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
 ))]
 mod machine {
     use super::{Duration, Instant, REFRESH_TTL, VSyncGrid, poll_pace};
@@ -60,7 +75,9 @@ mod machine {
         #[default]
         External,
         SelfImmediate,
-        SelfDeferred { fired_at: Instant },
+        SelfDeferred {
+            fired_at: Instant,
+        },
     }
 
     /// Decision returned by [`UnpacedPresent`] when settling a non-idle frame.
@@ -110,10 +127,18 @@ mod machine {
             self.pending_deadline
         }
 
-        #[cfg_attr(not(any(
-            target_os = "windows",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-        )), allow(dead_code))]
+        #[cfg_attr(
+            not(any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                ),
+            )),
+            allow(dead_code)
+        )]
         pub(crate) fn cached_grid(&self) -> Option<VSyncGrid> {
             self.grid
         }
@@ -158,7 +183,10 @@ mod machine {
             self.last_submitted = None;
             self.grid = None;
             self.grid_sampled_at = None;
-            if matches!(self.mode, UnpacedMode::Unpaced { .. } | UnpacedMode::Probing) {
+            if matches!(
+                self.mode,
+                UnpacedMode::Unpaced { .. } | UnpacedMode::Probing
+            ) {
                 self.mode = UnpacedMode::Unpaced { paced_frames: 0 };
             }
         }
@@ -192,32 +220,24 @@ mod machine {
             self.last_submitted = Some(submitted);
         }
 
-        /// For an unchanged quiet frame that remains active without presenting: if already in
-        /// `Unpaced` mode, arm one future deadline on the cached grid instead of tight-looping;
-        /// otherwise request an immediate redraw so authoritative pacing keeps control.
-        #[cfg_attr(not(any(
-            target_os = "windows",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-        )), allow(dead_code))]
-        pub(crate) fn on_keep_active_unchanged(
-            &mut self,
-            now: Instant,
-            fallback_grid: VSyncGrid,
-        ) -> SettlePaceAction {
-            match self.mode {
-                UnpacedMode::Unpaced { .. } => {
-                    let grid = self.grid.unwrap_or(fallback_grid);
-                    let deadline = poll_pace::next_tick(now, grid);
-                    self.pending_deadline = Some(deadline);
-                    self.scheduled_wake = FrameWakeKind::External;
-                    SettlePaceAction::DeferUntil(deadline)
-                }
-                UnpacedMode::Authoritative | UnpacedMode::Probing => {
-                    self.pending_deadline = None;
-                    self.scheduled_wake = FrameWakeKind::SelfImmediate;
-                    SettlePaceAction::ImmediateRedraw
-                }
-            }
+        /// No buffer was submitted to supply a compositor tick. Arm a cancellable
+        /// self-redraw deadline without changing the feedback mode or gating other wakes.
+        #[cfg_attr(
+            not(any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                ),
+            )),
+            allow(dead_code)
+        )]
+        pub(crate) fn on_keep_active_unchanged(&mut self, now: Instant, fallback_grid: VSyncGrid) {
+            let grid = self.grid.unwrap_or(fallback_grid);
+            self.pending_deadline = Some(poll_pace::next_tick(now, grid));
+            self.scheduled_wake = FrameWakeKind::External;
         }
 
         /// Updates feedback detection and chooses whether the next non-idle frame requests
@@ -253,7 +273,9 @@ mod machine {
             // overhead (e.g. ~3 ms on a feedbackless 60 Hz window) while staying well below a
             // real FIFO or compositor VSync wait.
             let wait_ceiling = period / 2;
-            let acquire_dur = sample.post_acquire.saturating_duration_since(sample.frame_start);
+            let acquire_dur = sample
+                .post_acquire
+                .saturating_duration_since(sample.frame_start);
             let wake = if sample.external_wake {
                 FrameWakeKind::External
             } else {
@@ -345,18 +367,33 @@ mod machine {
 
 #[cfg(any(
     target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
 ))]
 pub(crate) use machine::UnpacedPresent;
 #[cfg(any(
     target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
 ))]
 use machine::{PresentTiming, SettlePaceAction};
 
 #[cfg(any(
     target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
 ))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn sample_desktop_settle_grid(
@@ -388,10 +425,18 @@ fn sample_desktop_settle_grid(
 
 #[cfg(any(
     target_os = "windows",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
 ))]
 const fn present_mode_vsync_enabled(mode: wgpu::PresentMode) -> bool {
-    !matches!(mode, wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate)
+    !matches!(
+        mode,
+        wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+    )
 }
 
 impl WindowFrame<'_> {
@@ -400,14 +445,24 @@ impl WindowFrame<'_> {
     #[cfg_attr(
         not(any(
             target_os = "windows",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ),
         )),
         allow(unused_variables)
     )]
     pub(super) fn note_settle_pace_begin(&mut self, external_wake: bool) {
         #[cfg(any(
             target_os = "windows",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ),
         ))]
         {
             self.state.external_wake = external_wake;
@@ -434,7 +489,12 @@ impl WindowFrame<'_> {
     #[cfg_attr(
         not(any(
             target_os = "windows",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ),
         )),
         allow(unused_variables)
     )]
@@ -443,10 +503,8 @@ impl WindowFrame<'_> {
             return;
         };
         #[cfg(target_os = "macos")]
-        if !crate::platform::display_link::DisplayLink::start_slot(
-            &mut l.native.pacing,
-            &l.window,
-        ) {
+        if !crate::platform::display_link::DisplayLink::start_slot(&mut l.native.pacing, &l.window)
+        {
             l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
         }
         #[cfg(target_os = "windows")]
@@ -502,7 +560,12 @@ impl WindowFrame<'_> {
 
     #[cfg(any(
         target_os = "windows",
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ),
     ))]
     fn finish_desktop_unpaced_settle(&self, now: Instant, submitted: Instant) {
         let Some(l) = self.host.win.as_ref() else {
@@ -520,7 +583,9 @@ impl WindowFrame<'_> {
         } else {
             pace.cached_grid().unwrap_or(VSyncGrid {
                 timebase: frame_start,
-                interval: crate::window::surface::TIMER_FRAME,
+                interval: poll_pace::validated_refresh_interval(
+                    l.cached_display_hz().map(|hz| (hz * 1000.0).round() as u32),
+                ),
             })
         };
         let action = pace.on_present_non_idle(PresentTiming {
@@ -570,7 +635,12 @@ impl WindowFrame<'_> {
         }
         #[cfg(any(
             target_os = "windows",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ),
         ))]
         {
             if request_immediate_redraw || l.frame_cap_would_defer(now) {
@@ -583,11 +653,8 @@ impl WindowFrame<'_> {
                 timebase: now,
                 interval: crate::window::surface::TIMER_FRAME,
             };
-            let action = pace.on_keep_active_unchanged(now, fallback);
+            pace.on_keep_active_unchanged(now, fallback);
             l.native.settle_pace.set(pace);
-            if action == SettlePaceAction::ImmediateRedraw {
-                l.request_redraw();
-            }
         }
         #[cfg(not(any(
             target_os = "macos",

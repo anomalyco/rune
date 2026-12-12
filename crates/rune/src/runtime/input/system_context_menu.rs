@@ -132,6 +132,7 @@ impl RuntimeCore {
         if action_id.is_empty() || self.is_panicked() {
             return false;
         }
+        let _loc = self.panic_recovery_enabled().then(|| crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.invoke_system_context_menu_action_inner(app, path, action_id)
         }));
@@ -139,7 +140,7 @@ impl RuntimeCore {
             Ok(handled) => handled,
             Err(payload) => {
                 if self.panic_recovery_enabled() {
-                    self.handle_caught_panic(app, crate::PanicPhase::Handler, payload);
+                    self.handle_caught_panic_in(app, crate::PanicPhase::Handler, Some(path), payload);
                     false
                 } else {
                     std::panic::resume_unwind(payload);

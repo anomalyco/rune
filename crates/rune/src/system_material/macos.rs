@@ -13,15 +13,19 @@
 #![allow(unsafe_code)]
 
 mod live;
+mod mask;
 mod sync;
 mod views;
 
 use super::{
     cpu_material_update, material_sync_flag, materials_require_sync, slots_match_draws_by,
-    CpuMaterialUpdate, MaterialDraw, MaterialSlotState, Mode, PresentFlag, SystemMaterial,
+    CpuMaterialUpdate, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode, PresentFlag,
+    SystemMaterial,
 };
 use live::Transaction;
 pub(super) use live::{unwatch_live_end, watch_live_end};
+#[cfg(test)]
+pub(super) use mask::MaskCache;
 use rune_motion::NodeId;
 use objc2_core_foundation::CGPoint;
 use objc2::rc::Retained;
@@ -73,6 +77,10 @@ pub(super) struct Slot {
     /// Frame, corner radius and curve last set, and the alpha (`None` once hidden).
     shape: Option<([f64; 4], f64, bool)>,
     shown: Option<f64>,
+    /// Last applied `(material, blendingMode, state)` on `NSVisualEffectView` (`None` for glass).
+    pub(super) ve_config: Option<(isize, isize, isize)>,
+    /// Last applied fade mask key on `NSVisualEffectView` (`None` for glass or unmasked).
+    pub(super) fade: Option<FadeMaskKey>,
 }
 
 
@@ -93,8 +101,9 @@ pub(crate) struct Materials {
     flag: Rc<Cell<PresentFlag>>,
     live_end: Option<Retained<AnyObject>>,
     slots: Vec<Slot>,
+    masks: mask::MaskCache,
     /// Consecutive frames where every shown native material kept the exact same geometry, corner
-    /// radius/curve, alpha, and owner.
+    /// radius/curve, alpha, visual-effect config, fade mask, and owner.
     static_frames: u8,
 }
 
@@ -114,6 +123,7 @@ impl Materials {
             flag: Rc::default(),
             live_end: None,
             slots: Vec::new(),
+            masks: mask::MaskCache::new(),
             static_frames: 0,
         }
     }
@@ -136,7 +146,14 @@ impl Materials {
             self.slots.len(),
             |i| {
                 let s = &self.slots[i];
-                MaterialSlotState { material: s.material, owner: s.owner, shape: s.shape, shown: s.shown }
+                MaterialSlotState {
+                    material: s.material,
+                    owner: s.owner,
+                    shape: s.shape,
+                    shown: s.shown,
+                    ve_config: s.ve_config,
+                    fade: s.fade,
+                }
             },
             draws,
             scale,
@@ -201,6 +218,26 @@ impl Materials {
             self.live_end = watch_live_end(&win, &metal, self.flag.clone());
         }
         if let Some(on) = self.update_flag(|f| f.live(on)) { crate::platform::macos::present_with_transaction(surface, on); }
+    }
+
+    /// A synchronous non-live-resize frame (such as macOS zoom / un-zoom frame animation or
+    /// cross-display scale change) presents inside AppKit's current Core Animation transaction;
+    /// clearing it right after restores async presentation unless live resize, materials, native
+    /// views, dot cycles, a window move, or launch still need transactions.
+    ///
+    /// Clearing (`on == false`) updates `PresentFlag::sync_resize` unconditionally even when
+    /// `surface` disappeared mid-draw (such as failed surface recovery), preventing a permanently
+    /// latched transaction flag.
+    pub(crate) fn set_sync_resize(&mut self, surface: Option<&wgpu::Surface<'_>>, on: bool) {
+        let Some(write) = self.update_flag(|f| f.apply_sync_resize(surface.is_some(), on)) else {
+            return;
+        };
+        if let Some(surface) = surface {
+            crate::platform::macos::present_with_transaction(surface, write);
+        } else if let Some(metal) = self.metal.as_deref() {
+            // SAFETY: a live CAMetalLayer on the main thread.
+            unsafe { let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(write)]; }
+        }
     }
 
     /// Reconciles native material views for a CPU-rendered (`CALayer`) window without touching
@@ -485,6 +522,11 @@ impl Materials {
     #[cfg(test)]
     pub(super) fn slot_is_glass(&self, index: usize) -> Option<bool> {
         self.slots.get(index).map(|s| s.glass)
+    }
+
+    #[cfg(test)]
+    pub(super) fn matches_for_test(&self, draws: &[MaterialDraw], scale: f32) -> bool {
+        self.matches(draws, scale)
     }
 }
 

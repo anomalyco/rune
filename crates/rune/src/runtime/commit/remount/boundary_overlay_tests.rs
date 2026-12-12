@@ -455,6 +455,7 @@ fn portaled_row_open_scroll_and_close_fails_closed_then_recovers_bounded_remount
 
     rt_cand.stats.bounded_remounts = 0;
     rt_cand.stats.remount_blocked_cross_boundary = 0;
+    rt_cand.stats.remount_cross_boundary_reasons = Default::default();
     let remounts_before = rt_cand.stats.remounts;
     for step in 0..16 {
         rt_cand.wheel(210.0, 180.0, -35.0);
@@ -548,6 +549,7 @@ fn portaled_row_open_scroll_and_close_fails_closed_then_recovers_bounded_remount
 
     rt_cand.stats.bounded_remounts = 0;
     rt_cand.stats.remount_blocked_cross_boundary = 0;
+    rt_cand.stats.remount_cross_boundary_reasons = Default::default();
     for step in 0..10 {
         rt_cand.wheel(210.0, 180.0, -90.0);
         rt_ref.wheel(210.0, 180.0, -90.0);
@@ -736,6 +738,7 @@ fn ineligible_overlay_targets_and_active_portals_fail_closed_with_exact_parity()
 
         rt_cand.stats.bounded_remounts = 0;
         rt_cand.stats.remount_blocked_cross_boundary = 0;
+        rt_cand.stats.remount_cross_boundary_reasons = Default::default();
         rt_cand.stats.remount_blocked_interior_hazard = 0;
         let remounts0 = rt_cand.stats.remounts;
 

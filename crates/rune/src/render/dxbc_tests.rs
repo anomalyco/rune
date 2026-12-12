@@ -263,6 +263,50 @@ fn pass_dxbc_is_fresh() {
         assert!(fast_fs == super::RECT_FAST[1], "rect_fast.fs.dxbc: {STALE}");
     }
 
+    let start = logged_here().len();
+    super::with_dxbc_enabled(false, || renderer.make_blur_atlas(&gpu.device));
+    let logged = logged_here();
+    let (ba_vs, ba_fs) = (
+        fxc(&stage(&logged[start..], "vs_blur_atlas"), "vs_blur_atlas", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_blur_atlas"), "fs_blur_atlas", "ps_5_1"),
+    );
+    assert!(!ba_vs.is_empty() && !ba_fs.is_empty(), "FXC produced empty bytecode for blur_atlas");
+    if super::BLUR_ATLAS[0].is_empty() && super::BLUR_ATLAS[1].is_empty() {
+        assert!(!super::BLUR_ATLAS_FRESH, "absent blur_atlas DXBC must not be marked fresh");
+        assert!(
+            super::blur_atlas(&gpu.device, crate::render::uber_wgsl::blur_atlas(), |_| ()).is_none(),
+            "absent blur_atlas DXBC must fall back cleanly",
+        );
+    } else {
+        assert!(super::BLUR_ATLAS_FRESH, "blur_atlas: {STALE}");
+        assert_eq!(wgsl_hash(crate::render::uber_wgsl::blur_atlas()), super::BLUR_ATLAS_DXBC_WGSL_BLAKE3, "blur_atlas WGSL: {STALE}");
+        assert_eq!(crate::render::blur_atlas_abi_hash(), super::BLUR_ATLAS_DXBC_ABI_FNV64, "blur_atlas ABI: {STALE}");
+        assert_eq!(blake3::hash(&ba_vs).to_hex().as_str(), super::BLUR_ATLAS_DXBC_VS_BLAKE3, "blur_atlas.vs.dxbc hash: {STALE}");
+        assert_eq!(blake3::hash(&ba_fs).to_hex().as_str(), super::BLUR_ATLAS_DXBC_FS_BLAKE3, "blur_atlas.fs.dxbc hash: {STALE}");
+        assert!(ba_vs == super::BLUR_ATLAS[0], "blur_atlas.vs.dxbc: {STALE}");
+        assert!(ba_fs == super::BLUR_ATLAS[1], "blur_atlas.fs.dxbc: {STALE}");
+    }
+    let (bac_vs, bac_fs) = (
+        fxc(&stage(&logged[start..], "vs_blur_atlas_composite"), "vs_blur_atlas_composite", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_blur_atlas_composite"), "fs_blur_atlas_composite", "ps_5_1"),
+    );
+    assert!(!bac_vs.is_empty() && !bac_fs.is_empty(), "FXC produced empty bytecode for blur_atlas_composite");
+    if super::BLUR_ATLAS_COMPOSITE[0].is_empty() && super::BLUR_ATLAS_COMPOSITE[1].is_empty() {
+        assert!(!super::BLUR_ATLAS_COMPOSITE_FRESH, "absent blur_atlas_composite DXBC must not be marked fresh");
+        assert!(
+            super::blur_atlas_composite(&gpu.device, crate::render::uber_wgsl::blur_atlas_composite(), |_| ()).is_none(),
+            "absent blur_atlas_composite DXBC must fall back cleanly",
+        );
+    } else {
+        assert!(super::BLUR_ATLAS_COMPOSITE_FRESH, "blur_atlas_composite: {STALE}");
+        assert_eq!(wgsl_hash(crate::render::uber_wgsl::blur_atlas_composite()), super::BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3, "blur_atlas_composite WGSL: {STALE}");
+        assert_eq!(windfoil_abi, super::BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64, "blur_atlas_composite ABI: {STALE}");
+        assert_eq!(blake3::hash(&bac_vs).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3, "blur_atlas_composite.vs.dxbc hash: {STALE}");
+        assert_eq!(blake3::hash(&bac_fs).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3, "blur_atlas_composite.fs.dxbc hash: {STALE}");
+        assert!(bac_vs == super::BLUR_ATLAS_COMPOSITE[0], "blur_atlas_composite.vs.dxbc: {STALE}");
+        assert!(bac_fs == super::BLUR_ATLAS_COMPOSITE[1], "blur_atlas_composite.fs.dxbc: {STALE}");
+    }
+
     if gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
         let start = logged_here().len();
         super::with_dxbc_enabled(false, || renderer.make_compact_glyph_lcd(&gpu.device));

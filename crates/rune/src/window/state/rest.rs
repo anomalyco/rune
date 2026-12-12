@@ -78,6 +78,7 @@ pub(crate) enum RestEffect {
 
 impl Rest {
     /// When the loop must wake to give back.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn deadline(self) -> Option<Instant> {
         match self {
             Rest::Drawing { due, .. } => Some(due),
@@ -164,6 +165,7 @@ pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
 /// Whether the operating system currently reports low memory or memory pressure (macOS
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, Linux `/proc/pressure/memory` & `/proc/meminfo` /
 /// cgroup v2 limits, and Windows `LowMemoryResourceNotification`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn low_memory() -> bool {
     crate::platform::memory_pressure::low_memory()
 }
@@ -175,6 +177,7 @@ pub(crate) fn low_memory() -> bool {
 /// until the next submit or poll, and polling on macOS is a non-blocking shared-event read
 /// with no DX12 post-poll penalty. Elsewhere, poll only when recyclable oversized staging
 /// chunks are in flight (avoiding the 4–9 ms Intel Iris Xe DX12 post-poll cost).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight: bool) -> bool {
     is_macos || oversized_in_flight
 }
@@ -184,6 +187,7 @@ pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight
 /// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` immediately on Intel DX12 (where
 /// `EncoderPoll::Periodic` leaves drops unpolled between periodic ticks) without adding polls
 /// on Vulkan, non-Intel DX12, or empty rests / no-op trims.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn should_poll_after_resource_drop(
     backend: wgpu::Backend,
     vendor: u32,
@@ -194,6 +198,7 @@ pub(crate) const fn should_poll_after_resource_drop(
         && dropped_resources
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use super::heap_trim::{
     maybe_trim_heap, maybe_trim_heap_post_compile, set_trim_c_heap as set_c_heap_trim_enabled,
     set_trim_enabled as set_heap_trim_enabled,

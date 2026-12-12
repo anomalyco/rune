@@ -6,6 +6,43 @@
 //! resets, gate gaps, or window switches, and omit unavailable GPU upload counters on CPU-only
 //! frames without copying payloads into [`super::encoded::FrameEncoded`] or [`super::encoded::FrameCacheCounts`].
 
+/// First cross-boundary dependency that prevented a bounded remount, by category.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CrossBoundaryCounts {
+    pub layout_read: u64,
+    pub scrollport_state: u64,
+    pub exterior_hazard: u64,
+    pub interior_hazard: u64,
+    pub ancestor_hazard: u64,
+    pub overlay_portal: u64,
+    pub shadow_check: u64,
+}
+
+impl CrossBoundaryCounts {
+    const fn is_monotonic_from(&self, prev: &Self) -> bool {
+        self.layout_read >= prev.layout_read
+            && self.scrollport_state >= prev.scrollport_state
+            && self.exterior_hazard >= prev.exterior_hazard
+            && self.interior_hazard >= prev.interior_hazard
+            && self.ancestor_hazard >= prev.ancestor_hazard
+            && self.overlay_portal >= prev.overlay_portal
+            && self.shadow_check >= prev.shadow_check
+    }
+
+    /// The caller has checked that all counters are monotonic.
+    const fn delta_from(&self, baseline: &Self) -> Self {
+        Self {
+            layout_read: self.layout_read - baseline.layout_read,
+            scrollport_state: self.scrollport_state - baseline.scrollport_state,
+            exterior_hazard: self.exterior_hazard - baseline.exterior_hazard,
+            interior_hazard: self.interior_hazard - baseline.interior_hazard,
+            ancestor_hazard: self.ancestor_hazard - baseline.ancestor_hazard,
+            overlay_portal: self.overlay_portal - baseline.overlay_portal,
+            shadow_check: self.shadow_check - baseline.shadow_check,
+        }
+    }
+}
+
 /// Cumulative per-reason blocker counts for `CommitKind::Remount` commits that fell back from
 /// `LayoutBoundary` to a full-root layout solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -22,6 +59,8 @@ pub struct RemountBlockerCounts {
     pub interior_hazard: u64,
     /// Remounts blocked by layout reads, exterior anchors/`span_y_of`, nested scrolls, active selection/IME/focus, or crossing motion.
     pub cross_boundary: u64,
+    /// Breakdown of `cross_boundary`; excluded from the blocker total to avoid counting twice.
+    pub cross_boundary_reasons: CrossBoundaryCounts,
     /// Remounts whose speculative subtree solve was rejected before publish and retried at root.
     pub post_check: u64,
 }
@@ -48,6 +87,9 @@ impl RemountBlockerCounts {
             && self.boundary_style >= prev.boundary_style
             && self.interior_hazard >= prev.interior_hazard
             && self.cross_boundary >= prev.cross_boundary
+            && self
+                .cross_boundary_reasons
+                .is_monotonic_from(&prev.cross_boundary_reasons)
             && self.post_check >= prev.post_check
     }
 
@@ -65,6 +107,9 @@ impl RemountBlockerCounts {
             boundary_style: self.boundary_style - baseline.boundary_style,
             interior_hazard: self.interior_hazard - baseline.interior_hazard,
             cross_boundary: self.cross_boundary - baseline.cross_boundary,
+            cross_boundary_reasons: self
+                .cross_boundary_reasons
+                .delta_from(&baseline.cross_boundary_reasons),
             post_check: self.post_check - baseline.post_check,
         })
     }
@@ -373,10 +418,7 @@ impl FrameFastPaths {
 
     /// Attaches cumulative GPU partial-damage vs whole-frame fallback totals for this window.
     #[inline]
-    pub const fn with_damage(
-        mut self,
-        damage: Option<super::gpu::DamageFastPathSnapshot>,
-    ) -> Self {
+    pub const fn with_damage(mut self, damage: Option<super::gpu::DamageFastPathSnapshot>) -> Self {
         self.damage = damage;
         self
     }
@@ -414,3 +456,7 @@ impl FrameFastPaths {
         self.damage.as_ref()
     }
 }
+
+#[cfg(test)]
+#[path = "fast_paths_tests.rs"]
+mod tests;

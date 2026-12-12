@@ -704,3 +704,158 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
     rt_sa.frame(DT);
     assert_eq!(rt_sa.core_mut().loop_step(DT), Err("motion: a scroll"), "above viewport itself must refuse");
 }
+
+#[test]
+fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
+    const DT: f64 = 1.0 / 60.0;
+
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let sidebar = col().key("sidebar").size(100.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().w_full()
+                .child(el().key("hdr-sticky").size(80.0, 24.0).fill(rgb(0.4, 0.2, 0.3)).sticky_top(0.0))
+                .child(el().size(80.0, 500.0).fill(rgb(0.15, 0.15, 0.2))),
+        );
+        // Viewport A exercises hits + INNER_CLIP + INNER_ROUND + INNER_HOVER (group_rects).
+        let vp_a = col().key("vp-a").size(240.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().w_full().pt(80.0).gap(10.0)
+                .child(
+                    el().key("card-1")
+                        .size(200.0, 30.0)
+                        .fill(rgb(0.2, 0.3, 0.45))
+                        .on_press(|_: &mut u32| {}),
+                )
+                .child(
+                    el().key("card-2")
+                        .size(200.0, 30.0)
+                        .clip_rounded(8.0)
+                        .hover_fill(rgb(0.35, 0.3, 0.5))
+                        .fill(rgb(0.25, 0.22, 0.35))
+                        .child(el().size(60.0, 14.0).fill(rgb(0.85, 0.7, 0.2))),
+                )
+                .child(el().key("card-3").size(200.0, 30.0).fill(rgb(0.2, 0.35, 0.3)))
+                .child(el().key("spacer-a").size(10.0, 260.0))
+                .child(el().key("off-a1").size(200.0, 40.0).fill(rgb(0.4, 0.2, 0.2)))
+                .child(el().key("off-a2").size(200.0, 120.0).fill(rgb(0.2, 0.2, 0.4))),
+        );
+        // Viewport B is a distinct viewport with different flags (plain rects only: no clip/hover/hits).
+        let vp_b = col().key("vp-b").size(180.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().w_full().pt(80.0).gap(10.0)
+                .child(el().key("plain-1").size(140.0, 30.0).fill(rgb(0.2, 0.4, 0.3)))
+                .child(el().key("spacer-b").size(10.0, 280.0))
+                .child(el().key("off-b1").size(140.0, 160.0).fill(rgb(0.3, 0.2, 0.4))),
+        );
+        row()
+            .size(620.0, 360.0)
+            .child(
+                el().key("tick-box")
+                    .size(40.0 + (*tick as f32), 20.0)
+                    .fill(rgb(0.3, 0.3, 0.3)),
+            )
+            .child(sidebar)
+            .child(vp_a)
+            .child(vp_b)
+    }
+
+    // Non-power-of-two scale (1.5x) exercises PaintedScrollBase + base_clip_ids + base_cold_ids.
+    let mut rt = Runtime::new(0u32, view, (620.0, 360.0), Env::new(true, 1.5));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to("vp-a", 0.0, 40.0));
+    rt.frame(DT);
+
+    let (paints1, scrolls_ptr1, scrolls_cap1, caps1) = {
+        let cyc = &rt.core().paint.keep.cycles;
+        assert_eq!(cyc.scrolls.len(), 1, "active non-pow2 scroll must record a ScrollSlot");
+        assert!(cyc.scroll_pool.is_empty());
+        assert!(cyc.retained_bytes() > 0);
+        let c = cyc.scrolls[0].pool_caps();
+        assert!(c.0 > 0, "PaintedScrollBase::drawn capacity must be > 0");
+        assert!(c.1 > 0, "PaintedScrollBase::inh capacity must be > 0");
+        assert!(c.2 > 0, "PaintedScrollBase::hits capacity must be > 0");
+        assert!(c.3 > 0, "PaintedScrollBase::group_rects capacity must be > 0");
+        assert!(c.4 > 0, "base_clip_ids capacity must be > 0");
+        assert!(c.5 > 0, "base_cold_ids capacity must be > 0");
+        assert_ne!(c.6, 0, "PaintedScrollBase::drawn pointer must be non-null");
+        (rt.core().paint_count(), cyc.scrolls.as_ptr().addr(), cyc.scrolls.capacity(), c)
+    };
+
+    // Two consecutive forced full build() frames on vp-a reuse outer + inner Vec capacities in place.
+    let mut bytes_after_build2 = 0usize;
+    for pass in 1..=2u32 {
+        rt.update(|t, _| *t += 1);
+        rt.frame(DT);
+        let cyc = &rt.core().paint.keep.cycles;
+        assert_eq!(rt.core().paint_count(), paints1 + u64::from(pass));
+        assert_eq!(cyc.scrolls.len(), 1, "pass {pass}: active scroll must keep 1 ScrollSlot");
+        assert!(cyc.scroll_pool.is_empty(), "pass {pass}: recycled slot must be popped back into scrolls");
+        assert_eq!(cyc.scrolls.as_ptr().addr(), scrolls_ptr1, "pass {pass}: outer scrolls Vec must reuse allocation");
+        assert!(cyc.scrolls.capacity() >= scrolls_cap1 && cyc.scrolls.capacity() == scrolls_cap1);
+        assert_eq!(
+            cyc.scrolls[0].pool_caps(),
+            caps1,
+            "pass {pass}: inner ScrollSlot & PaintedScrollBase Vec capacities/pointers must reuse in place"
+        );
+        if pass == 1 {
+            bytes_after_build2 = cyc.retained_bytes();
+        } else {
+            assert_eq!(cyc.retained_bytes(), bytes_after_build2, "sticky_frame capacity must stabilize after first reuse");
+        }
+    }
+
+    // Settle vp-a so its cleared slot parks in scroll_pool, then scroll vp-b (different viewport & flags).
+    for _ in 0..180 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    rt.update(|t, _| *t += 1);
+    rt.frame(DT);
+    assert!(rt.core().paint.keep.cycles.scrolls.is_empty());
+    assert_eq!(rt.core().paint.keep.cycles.scroll_pool.len(), 1);
+
+    rt.update(|_, tx| tx.scroll_to("vp-b", 0.0, 40.0));
+    rt.frame(DT);
+    {
+        let cyc = &rt.core().paint.keep.cycles;
+        assert_eq!(cyc.scrolls.len(), 1, "scrolling vp-b must record a ScrollSlot");
+        assert!(cyc.scroll_pool.is_empty(), "vp-b must recycle vp-a's parked ScrollSlot");
+        let cb = cyc.scrolls[0].pool_caps();
+        assert!(cb.0 >= caps1.0, "drawn capacity must carry over across viewports ({} >= {})", cb.0, caps1.0);
+        assert!(cb.1 >= caps1.1, "inh capacity must carry over across viewports");
+        assert!(cb.2 >= caps1.2, "hits capacity must be preserved even when vp-b has 0 hits");
+        assert!(cb.3 >= caps1.3, "group_rects capacity must be preserved even when vp-b has no hover");
+        assert!(cb.4 >= caps1.4, "base_clip_ids capacity must be preserved even when vp-b has no inner clips");
+        assert!(cb.5 >= caps1.5, "base_cold_ids capacity must be preserved even when vp-b has no cold flags");
+        assert_eq!(cb.6, caps1.6, "vp-b must reuse vp-a's PaintedScrollBase::drawn heap allocation");
+    }
+
+    // Settle vp-b, park slot in scroll_pool, verify retained_bytes, then release on rest().
+    for _ in 0..180 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    rt.update(|t, _| *t += 1);
+    rt.frame(DT);
+    let pooled_bytes = {
+        let cyc = &rt.core().paint.keep.cycles;
+        assert!(cyc.scrolls.is_empty(), "settled scroll must record 0 active ScrollSlots");
+        assert_eq!(cyc.scroll_pool.len(), 1, "cleared ScrollSlot must stay parked in scroll_pool until rest");
+        let b = cyc.retained_bytes();
+        assert!(b > std::mem::size_of::<scroll::ScrollSlot>(), "retained_bytes must include pooled inner Vecs");
+        b
+    };
+
+    rt.core_mut().rest();
+    let cyc = &rt.core().paint.keep.cycles;
+    assert!(cyc.scroll_pool.is_empty(), "rest() must clear scroll_pool");
+    assert_eq!(cyc.scroll_pool.capacity(), 0, "rest() must release scroll_pool backing allocation");
+    assert!(
+        cyc.retained_bytes() < pooled_bytes,
+        "retained_bytes must drop after rest() releases pooled ScrollSlot buffers"
+    );
+    assert_eq!(
+        cyc.retained_bytes(),
+        cyc.scrolls.capacity() * std::mem::size_of::<scroll::ScrollSlot>()
+    );
+}

@@ -16,6 +16,25 @@ enum AreaScrollBar {
 /// A multi-line field (`Textarea`): 80 points tall at least, 13/1.35 type, 8 points of padding
 /// (or the kit's own type and padding, `Kit::metrics.text_area`).
 /// Wrap in [`crate::Field`] with `.width(None)` for a visible label and wrapped help text.
+///
+/// Multi-line layout does not imply newline insertion on Return: by default plain Return submits
+/// (chat-composer semantics). Document and code editors should set
+/// [`.return_inserts_newline(true)`](Self::return_inserts_newline):
+///
+/// ```
+/// # use rune::TextEdit;
+/// # use rune_kit_core::{Kit, TextArea};
+/// # struct App { body: TextEdit }
+/// # let s = App { body: TextEdit::default() };
+/// # let k = Kit::neutral(true);
+/// # let _ =
+/// TextArea::new(&s.body)
+///     .rows(6)
+///     .return_inserts_newline(true)
+///     .on_edit(|s: &mut App| &mut s.body)
+///     .build(&k)
+/// # ;
+/// ```
 pub struct TextArea {
     edit: TextEdit,
     label: Option<String>,

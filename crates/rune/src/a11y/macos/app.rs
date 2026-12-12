@@ -83,6 +83,12 @@ pub(super) fn on_workspace_display_options_changed() {
     global_registry().workspace_changed(workspace_at_active());
 }
 
+/// Whether app-level `AXManualAccessibility` / `AXEnhancedUserInterface` is already active
+/// without initializing the registry or hooking `NSApplication`.
+pub(super) fn app_ax_active() -> bool {
+    REGISTRY.get().is_some_and(|registry| registry.is_active())
+}
+
 /// Probes `NSWorkspace.sharedWorkspace` for an active system assistive client
 /// (VoiceOver or Switch Control, macOS 10.13+).
 pub(super) fn workspace_at_active() -> bool {

@@ -1,0 +1,483 @@
+//! Sparse per-commit node capability flags ([`FlagSummary`]) and top-down `IN_SECURE` propagation.
+
+use super::*;
+
+pub(super) const F_DISSOLVE: u32 = 1 << 0;
+pub(super) const F_CACHE: u32 = 1 << 1;
+pub(super) const F_PIXEL_ASPECT: u32 = 1 << 2;
+pub(super) const F_DRAWN_LAYOUT: u32 = 1 << 3;
+pub(super) const F_MOUNT: u32 = 1 << 4;
+pub(super) const F_KEY_UP: u32 = 1 << 5;
+pub(super) const F_LINK_HOVER: u32 = 1 << 6;
+pub(super) const F_POINTER_LOCK: u32 = 1 << 7;
+pub(super) const F_STICKY: u32 = 1 << 8;
+pub(super) const F_RAISE: u32 = 1 << 9;
+pub(super) const F_LOOP: u32 = 1 << 10;
+pub(super) const F_PAINT_ORDER: u32 = 1 << 11;
+pub(super) const F_ABOVE: u32 = 1 << 12;
+pub(super) const F_LINK_HELP: u32 = 1 << 13;
+pub(super) const F_ICON_HELP: u32 = 1 << 14;
+pub(super) const F_TEXT_HELP: u32 = 1 << 15;
+pub(super) const F_HOVER_ALONE: u32 = 1 << 16;
+pub(super) const F_HOVER_SHARE: u32 = 1 << 17;
+pub(super) const F_HOVER_CHANGE: u32 = 1 << 18;
+pub(super) const F_GROUP_MOTION: u32 = 1 << 19;
+pub(super) const F_HOVER_OR_PRESS: u32 = 1 << 20;
+pub(super) const F_LIVE_PIXELS: u32 = 1 << 21;
+pub(super) const F_DISABLED: u32 = 1 << 22;
+pub(super) const F_EXPLICIT_CURSOR: u32 = 1 << 23;
+pub(super) const F_HOVER_SCALE: u32 = 1 << 24;
+pub(super) const F_GROUP_SCALE: u32 = 1 << 25;
+pub(super) const F_POINTER_MOVE: u32 = 1 << 26;
+pub(super) const F_NON_PREORDER: u32 = 1 << 27;
+pub(super) const F_RETAINED_LAYER: u32 = 1 << 28;
+pub(super) const F_BACKDROP_BOUNDARY: u32 = 1 << 29;
+pub(super) const F_HOVER_GROUP: u32 = 1 << 30;
+pub(super) const F_SECURE: u32 = 1 << 31;
+
+/// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
+/// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
+#[derive(Default)]
+pub(in crate::runtime) struct FlagSummary {
+    /// Sorted `(node_idx, bits)` entries for nodes in `0..present_len` with any non-zero flag bit.
+    pub(in crate::runtime::commit) flag_nodes: Vec<(usize, u32)>,
+    /// Bitwise OR of every `bits` entry in `flag_nodes`.
+    pub(in crate::runtime::commit) flag_bits: u32,
+    /// Sorted `(node_idx, packed_stops)` for nodes specifying explicit `ScrollFade::stops`.
+    pub(in crate::runtime::commit) fade_stops: Vec<(usize, [f32; 2])>,
+    pub(in crate::runtime::commit) versioned_shape_nodes: Vec<usize>,
+    /// Sorted indices in `0..present_len` with `focus.return_to.is_some()`.
+    pub(in crate::runtime) return_to: Vec<usize>,
+    pub(in crate::runtime::commit) key_layers: Vec<usize>,
+    pub(in crate::runtime::commit) above_overlays: Vec<usize>,
+    pub(in crate::runtime::commit) span_y_nodes: Vec<usize>,
+    pub(in crate::runtime) inputs: Vec<usize>,
+    pub(in crate::runtime::commit) default_buttons: Vec<usize>,
+    pub(in crate::runtime::commit) escape_nodes: Vec<usize>,
+    pub(in crate::runtime::commit) key_up_nodes: Vec<usize>,
+    pub(in crate::runtime::commit) any_press_nodes: Vec<usize>,
+    pub(in crate::runtime::commit) modal_nodes: Vec<usize>,
+    pub(in crate::runtime::commit) portal_roots: Vec<usize>,
+}
+
+impl FlagSummary {
+    #[inline]
+    pub(in crate::runtime::commit) fn has_sticky(&self) -> bool {
+        (self.flag_bits & F_STICKY) != 0
+    }
+
+    pub(in crate::runtime::commit) fn clear(&mut self) {
+        self.flag_nodes.clear();
+        self.flag_bits = 0;
+        self.fade_stops.clear();
+        self.versioned_shape_nodes.clear();
+        self.return_to.clear();
+        self.key_layers.clear();
+        self.above_overlays.clear();
+        self.span_y_nodes.clear();
+        self.inputs.clear();
+        self.default_buttons.clear();
+        self.escape_nodes.clear();
+        self.key_up_nodes.clear();
+        self.any_press_nodes.clear();
+        self.modal_nodes.clear();
+        self.portal_roots.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime::commit) fn record_node(&mut self, node_idx: usize, n: &Node) {
+        let bits = classify_node_flags(
+            node_idx,
+            n,
+            &mut self.key_layers,
+            &mut self.above_overlays,
+            &mut self.span_y_nodes,
+            &mut self.inputs,
+            &mut self.default_buttons,
+            &mut self.escape_nodes,
+            &mut self.key_up_nodes,
+            &mut self.any_press_nodes,
+            &mut self.modal_nodes,
+            &mut self.portal_roots,
+            &mut self.versioned_shape_nodes,
+            |i| self.return_to.push(i),
+            |packed| self.fade_stops.push((node_idx, packed)),
+        );
+        if bits != 0 {
+            self.flag_nodes.push((node_idx, bits));
+            self.flag_bits |= bits;
+        }
+    }
+
+    /// Carries every sparse flag and input-routing entry in `old_start..old_end` from `prev` into
+    /// `self`, shifted to `new_start`, re-evaluating `F_NON_PREORDER` at the span root `new_start`.
+    #[inline]
+    pub(in crate::runtime::commit) fn carry_range(
+        &mut self,
+        prev: &Self,
+        old_start: usize,
+        old_end: usize,
+        new_start: usize,
+        root_non_preorder: bool,
+    ) {
+        let lo = prev.flag_nodes.partition_point(|&(i, _)| i < old_start);
+        let mut rest = &prev.flag_nodes[lo..];
+        if let Some(&(oi, old_bits)) = rest.first()
+            && oi == old_start
+        {
+            let mut b = old_bits & !F_NON_PREORDER;
+            if root_non_preorder {
+                b |= F_NON_PREORDER;
+            }
+            if b != 0 {
+                self.flag_nodes.push((new_start, b));
+                self.flag_bits |= b;
+            }
+            rest = &rest[1..];
+        } else if root_non_preorder {
+            self.flag_nodes.push((new_start, F_NON_PREORDER));
+            self.flag_bits |= F_NON_PREORDER;
+        }
+        for &(oi, b) in rest {
+            if oi >= old_end {
+                break;
+            }
+            self.flag_nodes.push((new_start + (oi - old_start), b));
+            self.flag_bits |= b;
+        }
+        if !prev.fade_stops.is_empty() {
+            let lo = prev.fade_stops.partition_point(|&(i, _)| i < old_start);
+            for &(oi, stops) in &prev.fade_stops[lo..] {
+                if oi >= old_end {
+                    break;
+                }
+                self.fade_stops.push((new_start + (oi - old_start), stops));
+            }
+        }
+        for (src, dst) in [
+            (&prev.versioned_shape_nodes, &mut self.versioned_shape_nodes),
+            (&prev.return_to, &mut self.return_to),
+            (&prev.key_layers, &mut self.key_layers),
+            (&prev.above_overlays, &mut self.above_overlays),
+            (&prev.span_y_nodes, &mut self.span_y_nodes),
+            (&prev.inputs, &mut self.inputs),
+            (&prev.default_buttons, &mut self.default_buttons),
+            (&prev.escape_nodes, &mut self.escape_nodes),
+            (&prev.key_up_nodes, &mut self.key_up_nodes),
+            (&prev.any_press_nodes, &mut self.any_press_nodes),
+            (&prev.modal_nodes, &mut self.modal_nodes),
+            (&prev.portal_roots, &mut self.portal_roots),
+        ] {
+            if src.is_empty() {
+                continue;
+            }
+            let lo = src.partition_point(|&i| i < old_start);
+            for &oi in &src[lo..] {
+                if oi >= old_end {
+                    break;
+                }
+                dst.push(new_start + (oi - old_start));
+            }
+        }
+    }
+
+    pub(in crate::runtime::commit) fn rest(&mut self) {
+        use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.flag_nodes, 16);
+        shrink_vec(&mut self.fade_stops, 16);
+        for v in [
+            &mut self.versioned_shape_nodes,
+            &mut self.return_to,
+            &mut self.key_layers,
+            &mut self.above_overlays,
+            &mut self.span_y_nodes,
+            &mut self.inputs,
+            &mut self.default_buttons,
+            &mut self.escape_nodes,
+            &mut self.key_up_nodes,
+            &mut self.any_press_nodes,
+            &mut self.modal_nodes,
+            &mut self.portal_roots,
+        ] {
+            shrink_vec(v, 16);
+        }
+    }
+
+    pub(in crate::runtime::commit) fn rest_clear(&mut self) {
+        use crate::runtime::rest::shrink_clear;
+        self.flag_bits = 0;
+        shrink_clear(&mut self.flag_nodes, 16);
+        shrink_clear(&mut self.fade_stops, 16);
+        for v in [
+            &mut self.versioned_shape_nodes,
+            &mut self.return_to,
+            &mut self.key_layers,
+            &mut self.above_overlays,
+            &mut self.span_y_nodes,
+            &mut self.inputs,
+            &mut self.default_buttons,
+            &mut self.escape_nodes,
+            &mut self.key_up_nodes,
+            &mut self.any_press_nodes,
+            &mut self.modal_nodes,
+            &mut self.portal_roots,
+        ] {
+            shrink_clear(v, 16);
+        }
+    }
+
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.flag_nodes.capacity() * size_of::<(usize, u32)>()
+            + self.fade_stops.capacity() * size_of::<(usize, [f32; 2])>()
+            + [
+                &self.versioned_shape_nodes,
+                &self.return_to,
+                &self.key_layers,
+                &self.above_overlays,
+                &self.span_y_nodes,
+                &self.inputs,
+                &self.default_buttons,
+                &self.escape_nodes,
+                &self.key_up_nodes,
+                &self.any_press_nodes,
+                &self.modal_nodes,
+                &self.portal_roots,
+            ]
+            .into_iter()
+            .map(|v| v.capacity() * size_of::<usize>())
+            .sum::<usize>()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn classify_node_flags(
+    node_idx: usize,
+    n: &Node,
+    key_layers: &mut Vec<usize>,
+    above_overlays: &mut Vec<usize>,
+    span_y_nodes: &mut Vec<usize>,
+    inputs: &mut Vec<usize>,
+    default_buttons: &mut Vec<usize>,
+    escape_nodes: &mut Vec<usize>,
+    key_up_nodes: &mut Vec<usize>,
+    any_press_nodes: &mut Vec<usize>,
+    modal_nodes: &mut Vec<usize>,
+    portal_roots: &mut Vec<usize>,
+    versioned_shape_nodes: &mut Vec<usize>,
+    mut on_return_to: impl FnMut(usize),
+    mut on_fade_stops: impl FnMut([f32; 2]),
+) -> u32 {
+    let mut bits = 0u32;
+    if n.parent().is_some_and(|p| p >= node_idx) {
+        bits |= F_NON_PREORDER;
+    }
+    if n.in_secure() || n.is_secure() {
+        bits |= F_SECURE;
+    }
+    if n.vis_flags.blend() == crate::render::Blend::PlusLighter {
+        bits |= F_DISSOLVE;
+    }
+    if n.vis_flags.cache() {
+        bits |= F_CACHE;
+    }
+    let mut press_hand = false;
+    let mut has_on_press = false;
+    if let Some(h) = n.handlers.get() {
+        if h.on_drawn_layout.is_some()
+            || h.on_visible.is_some()
+            || h.on_intersection.is_some()
+            || h.drawn_rect.is_some()
+            || h.reveal_caret.is_some()
+        {
+            bits |= F_DRAWN_LAYOUT;
+        }
+        if h.on_mount.is_some() {
+            bits |= F_MOUNT;
+        }
+        if h.key_layer_up.is_some() {
+            bits |= F_KEY_UP;
+        }
+        if h.key_layer.is_some() || h.key_layer_up.is_some() {
+            key_layers.push(node_idx);
+        }
+        if h.on_escape.is_some() {
+            escape_nodes.push(node_idx);
+        }
+        if h.on_any_press.is_some() {
+            any_press_nodes.push(node_idx);
+        }
+        if h.modal.is_some() {
+            modal_nodes.push(node_idx);
+        }
+        if h.on_pointer_move.is_some() {
+            bits |= F_POINTER_MOVE;
+        }
+        has_on_press = h.on_press.is_some();
+        if h.pointer_lock.is_some() {
+            bits |= F_POINTER_LOCK;
+        }
+        if h.on_hover_change.is_some() {
+            bits |= F_HOVER_CHANGE;
+        }
+        press_hand = h.press_scale.is_some() || h.press_offset.is_some();
+        if h.cursor.is_some() && RuntimeCore::is_handlerless_explicit_cursor(n) {
+            bits |= F_EXPLICIT_CURSOR;
+        }
+    }
+    if let Some(c) = n.cold.get() {
+        if c.a11y.disabled {
+            bits |= F_DISABLED;
+        }
+        if let Some(f) = c.focus.get() {
+            if f.key_up.is_some() {
+                bits |= F_KEY_UP;
+                key_up_nodes.push(node_idx);
+            }
+            if f.default && has_on_press {
+                default_buttons.push(node_idx);
+            }
+            if f.return_to.is_some() {
+                on_return_to(node_idx);
+            }
+        }
+        if let Some(r) = c.rare.get() {
+            if r.input.is_some() {
+                inputs.push(node_idx);
+            }
+            if r.pixel_aspect.is_some() {
+                bits |= F_PIXEL_ASPECT;
+            }
+            if r.sticky.as_deref().is_some_and(crate::el::Sticky::has_edge) {
+                bits |= F_STICKY;
+            }
+            if let Some(a) = r.above.as_ref() {
+                bits |= F_ABOVE;
+                if !a.backdrop {
+                    above_overlays.push(node_idx);
+                } else if r.above_boundary.is_some() || a.fit {
+                    bits |= F_BACKDROP_BOUNDARY;
+                }
+            }
+            if r.span_y_of.is_some() {
+                span_y_nodes.push(node_idx);
+            }
+            if r.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
+                portal_roots.push(node_idx);
+            }
+            if r.looping.is_some() {
+                bits |= F_LOOP;
+            }
+            if r.retained_layer.is_some() {
+                bits |= F_RETAINED_LAYER;
+            }
+            if let Some(packed) = r.scroll_edges.fade_style.packed_stops() {
+                on_fade_stops(packed);
+            }
+        }
+    }
+    let (mut vc_group_motion, mut vc_hover_paint, mut vc_press_paint, mut vc_scale) =
+        (false, false, false, false);
+    if let Some(vc) = n.vis.cold.get() {
+        if vc.hover_alone {
+            bits |= F_HOVER_ALONE;
+        }
+        if vc.hover_share.is_some() {
+            bits |= F_HOVER_SHARE;
+        }
+        vc_group_motion = vc.group_motion.is_some();
+        if vc_group_motion {
+            bits |= F_GROUP_MOTION;
+        }
+        let (hs, gs) = (vc.hover_scale.is_some(), vc.group_scale.is_some());
+        if hs {
+            bits |= F_HOVER_SCALE;
+        }
+        if gs {
+            bits |= F_GROUP_SCALE;
+        }
+        vc_scale = hs || gs;
+        vc_hover_paint = vc.hover_fill.is_some()
+            || vc.hover_border.is_some()
+            || vc.hover_radius.is_some()
+            || vc.hover_brightness.is_some();
+        vc_press_paint = vc.press_color.is_some()
+            || vc.press_fill.is_some()
+            || vc.press_border.is_some()
+            || vc.press_brightness.is_some();
+        if vc.pixels.is_some() || vc.shader.as_ref().is_some_and(|s| s.has_textures()) {
+            bits |= F_LIVE_PIXELS;
+        }
+        if vc
+            .shape_builder
+            .as_ref()
+            .is_some_and(|sb| sb.is_versioned())
+        {
+            versioned_shape_nodes.push(node_idx);
+        }
+    }
+    let hover_group = n.vis_flags.hover_group();
+    if hover_group {
+        bits |= F_HOVER_GROUP;
+    }
+    if n.vis.hover().a > 0.0
+        || vc_hover_paint
+        || hover_group
+        || n.vis.press().a > 0.0
+        || vc_press_paint
+        || press_hand
+        || vc_group_motion
+        || vc_scale
+    {
+        bits |= F_HOVER_OR_PRESS;
+    }
+    if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
+        if tc.on_link_hover.is_some() {
+            bits |= F_LINK_HOVER;
+        }
+        if tc.links.iter().any(|l| l.help.is_some()) {
+            bits |= F_LINK_HELP;
+        }
+        if tc
+            .pills
+            .iter()
+            .any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))
+        {
+            bits |= F_ICON_HELP;
+        }
+        if !tc.helps.is_empty() {
+            bits |= F_TEXT_HELP;
+        }
+        if tc.pills.iter().any(crate::text::PillChip::has_image) {
+            bits |= F_LIVE_PIXELS;
+        }
+    }
+    if n.vis_flags.raise() {
+        bits |= F_RAISE;
+    }
+    if n.vis.paint_order != 0 {
+        bits |= F_PAINT_ORDER;
+    }
+    bits
+}
+
+pub(super) fn propagate_secure_flags(nodes: &mut [Node], preorder: bool) {
+    if preorder {
+        for i in 0..nodes.len() {
+            if nodes[i].in_secure() {
+                continue;
+            }
+            let secure =
+                nodes[i].is_secure() || nodes[i].parent().is_some_and(|p| nodes[p].in_secure());
+            if secure {
+                nodes[i].flags.set(types::NodeFlags::IN_SECURE, true);
+            }
+        }
+    } else {
+        for i in 0..nodes.len() {
+            if !nodes[i].in_secure() && types::TreeState::node_is_secure_in(nodes, i) {
+                nodes[i].flags.set(types::NodeFlags::IN_SECURE, true);
+            }
+        }
+    }
+}

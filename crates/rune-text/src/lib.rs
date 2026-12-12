@@ -4,7 +4,7 @@
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of
-//! (text, spans, style, scale, width), kept for two commits unused and then while a budget of
+//! (text, spans, style, scale, width), kept for the current commit and then while a budget of
 //! stale layouts lasts (`STALE_BYTES`), least recently used out first; a width not cached re-breaks
 //! a cached layout of the same text and style rather than shaping it again; glyph keys include
 //! the run's variation coordinates, so one variable font serves every weight.
@@ -51,6 +51,8 @@ pub use atlas::AtlasCpuResidency;
 pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
+#[doc(hidden)]
+pub use atlas::path_emit::PathGlyph;
 #[doc(hidden)]
 pub use atlas::MAX_OVERFLOW_PAGES;
 #[doc(hidden)]
@@ -292,6 +294,7 @@ pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
 pub use layout::span::LineHeightMode;
+pub use layout::span::LineWidgetHeight;
 #[doc(hidden)]
 pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;
@@ -340,9 +343,13 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
+#[doc(hidden)]
+pub use measure::MeasuredLineMetrics;
 pub use measure::MiddleFit;
 pub use measure::MiddleTruncate;
 pub use measure::TextInk;
+#[doc(hidden)]
+pub use measure::active_measurer;
 pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
@@ -358,8 +365,16 @@ pub use measure::lend;
 #[doc(hidden)]
 pub use measure::line_starts;
 pub use measure::measure;
+#[doc(hidden)]
+pub use measure::measure_byte_x_with;
+#[doc(hidden)]
+pub use measure::measure_byte_x_with_measurer;
 pub use measure::measure_inline;
 pub use measure::measure_inline_with;
+#[doc(hidden)]
+pub use measure::measure_line_metrics;
+#[doc(hidden)]
+pub use measure::measure_line_metrics_with;
 #[doc(hidden)]
 pub use measure::measure_lines;
 #[doc(hidden)]
@@ -437,8 +452,6 @@ use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, Icon
 use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
-use fonts::default_fonts;
 use fonts::default_fonts::DEFAULT_FONTS;
 use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -474,8 +487,8 @@ pub struct TextSystem {
     layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
-    /// glyphs a new width re-breaks instead of shaping the text again.
-    shapes: FxHashMap<u64, u64>,
+    /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
+    shapes: layout::cache::ShapeIndex,
     /// Shapings whose text was edited this commit (see [`Self::supersede`]).
     superseded: FxHashSet<u64>,
     elisions: Cache<CachedElision>,
@@ -512,6 +525,12 @@ pub struct TextSystem {
     language_epoch: u64,
     /// How many of the faces a web app adds after its first frame it registered (`full_faces`).
     faces_taken: usize,
+    /// Whether this text system has the bundled cut-Inter fallback faces registered (cleared once
+    /// full or app-supplied `"Inter"` faces replace them via `full_faces`).
+    has_embedded_inter: bool,
+    /// Optional per-instance embedded-Inter demand latch for parallel native unit tests.
+    #[cfg(test)]
+    local_embedded_inter: Option<std::sync::Arc<fonts::full_faces::EmbeddedInterDemand>>,
     /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     platform_font_gen: u32,

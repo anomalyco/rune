@@ -102,6 +102,7 @@ pub use rune_present::ScrollCommitCorrection;
 pub use rune_present::ScrollCommitMode;
 pub use rune_present::ScrollConfig;
 pub use rune_present::ScrollReport;
+pub use rune_present::ScrollThresholdBounds;
 pub use rune_present::SnapPolicy;
 pub use rune_present::SnapshotReason;
 pub use rune_present::StructuralOp;

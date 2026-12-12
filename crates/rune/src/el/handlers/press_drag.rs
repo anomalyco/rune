@@ -232,8 +232,11 @@ impl El {
     /// while keeping focus; this element's `on_drag` hears `Down` at the original press point,
     /// `Move` with travel from there, then `Up` (or a cancelled `Up` on cancel), and this
     /// element's own `on_press` does not run. Descendants that drag for themselves (`on_drag`,
-    /// `drag_out`), and under a mouse text inputs and selectable text, keep their press. The
-    /// innermost live, non-inert, non-modal-occluded claiming ancestor for the axis wins.
+    /// `drag_out`), and under a mouse text inputs and selectable text, keep their press — except
+    /// an `on_drag` descendant that declares its own axis with `claims_drag_axis` (or
+    /// [`El::touch_drag_axis`] on touch), which hands off to an orthogonal claiming ancestor with
+    /// one cancelled `Phase::Up` when travel leads along the ancestor's axis. The innermost live,
+    /// non-inert, non-modal-occluded claiming ancestor for the axis wins.
     ///
     /// On touchscreens, the decision happens when the finger leaves the 8-point touch slop: along
     /// the axis this element claims unless an inner scroll viewport pans along that same axis

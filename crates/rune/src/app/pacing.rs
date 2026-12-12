@@ -23,8 +23,8 @@ impl<S: 'static> App<S> {
     /// tails wake on their timer at `reveal_fps` while any concurrent unsteered animation (such as
     /// timeline growth or scroll following a stream) paces at `ambient_fps`.
     ///
-    /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows (`ControlFlow::WaitUntil`
-    /// redraw pacing); web, overlays, mobile, and headless runs ignore it.
+    /// Enforced on macOS (`DisplayLink`), Windows, Linux/BSD, and web (`ControlFlow::WaitUntil`
+    /// redraw pacing); overlays, mobile, and headless runs ignore it.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, text};
@@ -49,7 +49,7 @@ impl<S: 'static> App<S> {
     /// window immediately so this cap applies on the next frame; regaining focus or sending live
     /// input over the unfocused window (such as scrolling) wakes immediately. Composes
     /// monotonically with `ambient_fps`, macOS Low Power Mode, and thermal pressure (lowest rate
-    /// wins). Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; web, overlays,
+    /// wins). Enforced on macOS (`DisplayLink`), Windows, Linux/BSD, and web windows; overlays,
     /// mobile, and headless runs ignore it.
     ///
     /// ```no_run

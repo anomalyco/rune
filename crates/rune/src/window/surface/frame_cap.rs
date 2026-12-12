@@ -81,12 +81,17 @@ impl super::Win {
     }
 
     pub(in crate::window) fn frame_cap_deadline(&self, now: Instant) -> Option<Instant> {
+        #[cfg(target_os = "windows")]
+        let cpu = self.cpu_pace_deadline();
+        #[cfg(not(target_os = "windows"))]
+        let cpu = None;
         self.native
             .frame_cap
             .get()
             .deadline(now)
             .into_iter()
             .chain(self.native.settle_pace.get().deadline())
+            .chain(cpu)
             .min()
     }
 
@@ -201,7 +206,11 @@ impl super::Win {
         let mut pace = self.native.settle_pace.get();
         let pace_due = !self.backing_off(now) && pace.take_due(now);
         self.native.settle_pace.set(pace);
-        if !cap_due && !pace_due {
+        #[cfg(target_os = "windows")]
+        let cpu_due = self.take_cpu_pace_due(now);
+        #[cfg(not(target_os = "windows"))]
+        let cpu_due = false;
+        if !cap_due && !pace_due && !cpu_due {
             return;
         }
         self.refresh_stalled_timer_frame(now);

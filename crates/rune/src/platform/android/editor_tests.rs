@@ -34,6 +34,7 @@ fn sync_host<S: 'static>(rt: &mut Runtime<S>, host: &mut State) -> Vec<Effect> {
     machine::step(
         host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: snap.config,
@@ -712,6 +713,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
     let e1: Vec<_> = machine::step(
         &mut host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: plain_snap.config,
@@ -734,6 +736,7 @@ fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
         machine::step(
             &mut host,
             Event::FrameDone {
+                drew: true,
                 animating: false,
                 wake_after_secs: None,
                 editor: otp_snap.config,

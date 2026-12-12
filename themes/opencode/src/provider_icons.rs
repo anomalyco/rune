@@ -7,17 +7,17 @@
 
 mod catalog;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use rune::Icon;
-use serde_json::Value;
 
 use crate::IconPackError;
 use crate::pack::{
-    MAX_ALIAS_DEPTH, MAX_DYNAMIC_ICONS, MAX_LEAKED_BYTES, alias_leak_bytes, check_pack_size, icon_leak_bytes,
-    parse_body, parse_view, validate_name,
+    JsonScanner, MAX_ALIAS_DEPTH, MAX_DYNAMIC_ICONS, MAX_LEAKED_BYTES, alias_leak_bytes, check_pack_size,
+    icon_leak_bytes, validate_name,
 };
 
 /// The providers that have a mark of their own embedded inline, in [`named`].
@@ -35,6 +35,11 @@ impl DynamicProviderIcons {
     fn new() -> Self {
         Self { icons: HashMap::new(), leaked_bytes: 0 }
     }
+}
+
+enum ProviderEntry<'a> {
+    Def { view: f32, body: Cow<'a, str> },
+    Alias(Cow<'a, str>),
 }
 
 static HAS_DYNAMIC: AtomicBool = AtomicBool::new(false);
@@ -71,53 +76,61 @@ pub fn has_registered_pack() -> bool {
 /// inline or already registered are skipped idempotently. Returns the count of newly registered
 /// provider icons.
 pub fn register_provider_icons_json(json: &str) -> Result<usize, IconPackError> {
-    check_pack_size("provider", json)?;
-    let root: Value =
-        serde_json::from_str(json).map_err(|e| IconPackError::new(format!("invalid provider icon pack JSON: {e}")))?;
+    let entries = parse_provider_pack(json)?;
     let lock = DYNAMIC.get_or_init(|| RwLock::new(DynamicProviderIcons::new()));
     let mut guard = lock.write().map_err(|_| IconPackError::new("provider icon registry lock poisoned"))?;
-    let added = register_into(&mut guard, &root)?;
+    let added = apply_provider_pack(&mut guard, entries)?;
     if added > 0 {
         HAS_DYNAMIC.store(true, Ordering::Release);
     }
     Ok(added)
 }
 
-fn register_into(state: &mut DynamicProviderIcons, root: &Value) -> Result<usize, IconPackError> {
-    let Some(entries) = root.as_object() else {
+#[cfg(test)]
+fn register_into(state: &mut DynamicProviderIcons, json: &str) -> Result<usize, IconPackError> {
+    let entries = parse_provider_pack(json)?;
+    apply_provider_pack(state, entries)
+}
+
+fn parse_provider_pack<'a>(json: &'a str) -> Result<HashMap<Cow<'a, str>, ProviderEntry<'a>>, IconPackError> {
+    check_pack_size("provider", json)?;
+    let mut scanner = JsonScanner::new("provider", json);
+    if scanner.peek() != Some(b'{') {
         return Err(IconPackError::new("provider icon pack JSON root must be an object"));
-    };
-
-    let mut defs: Vec<(&str, f32, &str)> = Vec::new();
-    let mut def_ids: HashSet<&str> = HashSet::new();
-    let mut alias_order: Vec<(&str, &str)> = Vec::new();
-    let mut alias_map: HashMap<&str, &str> = HashMap::new();
-
-    for (id, value) in entries {
-        validate_name("provider icon id", id)?;
-        match value {
-            Value::Object(obj) => {
-                let view = parse_view(id, obj.get("view"))?;
-                let body = parse_body(id, obj.get("body"))?;
-                def_ids.insert(id.as_str());
-                defs.push((id.as_str(), view, body));
-            }
-            Value::String(target) => {
-                validate_name("provider icon alias target", target)?;
-                alias_map.insert(id.as_str(), target.as_str());
-                alias_order.push((id.as_str(), target.as_str()));
-            }
-            _ => {
-                return Err(IconPackError::new(format!("provider icon {id:?} must be an object or alias string")));
-            }
-        }
     }
+    let mut entries: HashMap<Cow<'a, str>, ProviderEntry<'a>> = HashMap::new();
+    scanner.parse_object(|s, id| {
+        validate_name("provider icon id", &id)?;
+        match s.peek() {
+            Some(b'{') => {
+                let (view, body) = s.parse_icon_spec(&id)?;
+                entries.insert(id, ProviderEntry::Def { view, body });
+                Ok(())
+            }
+            Some(b'"') => {
+                let target = s.parse_string()?;
+                validate_name("provider icon alias target", &target)?;
+                entries.insert(id, ProviderEntry::Alias(target));
+                Ok(())
+            }
+            _ => Err(IconPackError::new(format!("provider icon {id:?} must be an object or alias string"))),
+        }
+    })?;
+    scanner.finish()?;
+    Ok(entries)
+}
 
+fn apply_provider_pack(
+    state: &mut DynamicProviderIcons,
+    entries: HashMap<Cow<'_, str>, ProviderEntry<'_>>,
+) -> Result<usize, IconPackError> {
     // Resolve all alias chains (including co-defined chains like `a -> b -> synthetic`) and reject cycles.
-    let mut resolved_aliases: Vec<(&str, &str)> = Vec::with_capacity(alias_order.len());
-    for &(id, first_target) in &alias_order {
-        let root_target = resolve_alias_root(id, first_target, &def_ids, &alias_map, &state.icons)?;
-        resolved_aliases.push((id, root_target));
+    let mut resolved_aliases: Vec<(&str, &str)> = Vec::new();
+    for (id, entry) in &entries {
+        if let ProviderEntry::Alias(first_target) = entry {
+            let root_target = resolve_alias_root(id, first_target, &entries, &state.icons)?;
+            resolved_aliases.push((id.as_ref(), root_target));
+        }
     }
 
     // Enforce cumulative icon count and leaked-byte caps atomically before any Box::leak or insert.
@@ -125,12 +138,15 @@ fn register_into(state: &mut DynamicProviderIcons, root: &Value) -> Result<usize
     let mut new_aliases: Vec<(&str, &str)> = Vec::new();
     let mut planned_leaked = 0usize;
 
-    for (id, view, body) in defs {
-        if catalog::inline_named(id).is_some() || state.icons.contains_key(id) {
-            continue;
+    for (id, entry) in &entries {
+        if let ProviderEntry::Def { view, body } = entry {
+            let id = id.as_ref();
+            if catalog::inline_named(id).is_some() || state.icons.contains_key(id) {
+                continue;
+            }
+            planned_leaked = planned_leaked.saturating_add(icon_leak_bytes(id.len(), body.len()));
+            new_defs.push((id, *view, body.as_ref()));
         }
-        planned_leaked = planned_leaked.saturating_add(icon_leak_bytes(id.len(), body.len()));
-        new_defs.push((id, view, body));
     }
     for (id, root_target) in resolved_aliases {
         if catalog::inline_named(id).is_some() || state.icons.contains_key(id) {
@@ -180,8 +196,7 @@ fn register_into(state: &mut DynamicProviderIcons, root: &Value) -> Result<usize
 fn resolve_alias_root<'a>(
     id: &'a str,
     first_target: &'a str,
-    def_ids: &HashSet<&'a str>,
-    alias_map: &HashMap<&'a str, &'a str>,
+    entries: &'a HashMap<Cow<'a, str>, ProviderEntry<'a>>,
     registered: &HashMap<&'static str, &'static Icon>,
 ) -> Result<&'a str, IconPackError> {
     let mut cur = first_target;
@@ -191,13 +206,21 @@ fn resolve_alias_root<'a>(
         if !seen.insert(cur) {
             return Err(IconPackError::new(format!("provider icon {id:?} has a cyclic alias involving {cur:?}")));
         }
-        if def_ids.contains(cur) || catalog::inline_named(cur).is_some() || registered.contains_key(cur) {
-            return Ok(cur);
+        match entries.get(cur) {
+            Some(ProviderEntry::Def { .. }) => return Ok(cur),
+            Some(ProviderEntry::Alias(next)) => {
+                if catalog::inline_named(cur).is_some() || registered.contains_key(cur) {
+                    return Ok(cur);
+                }
+                cur = next.as_ref();
+            }
+            None => {
+                if catalog::inline_named(cur).is_some() || registered.contains_key(cur) {
+                    return Ok(cur);
+                }
+                return Err(IconPackError::new(format!("provider icon {id:?} aliases unknown target {cur:?}")));
+            }
         }
-        let Some(&next) = alias_map.get(cur) else {
-            return Err(IconPackError::new(format!("provider icon {id:?} aliases unknown target {cur:?}")));
-        };
-        cur = next;
     }
     Err(IconPackError::new(format!("provider icon {id:?} exceeds maximum alias chain depth ({MAX_ALIAS_DEPTH})")))
 }
@@ -210,12 +233,12 @@ pub fn export_extra_json() -> String {
     let mut map = serde_json::Map::new();
     for &(icon, alias) in catalog::EXTRA_ICONS {
         let value = match alias {
-            Some(target) => Value::String(target.to_owned()),
+            Some(target) => serde_json::Value::String(target.to_owned()),
             None => serde_json::json!({ "view": icon.view, "body": icon.body }),
         };
         map.insert(icon.name.to_owned(), value);
     }
-    serde_json::to_string(&Value::Object(map)).expect("provider icon pack JSON")
+    serde_json::to_string(&serde_json::Value::Object(map)).expect("provider icon pack JSON")
 }
 
 #[cfg(test)]

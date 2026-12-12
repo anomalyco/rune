@@ -59,6 +59,7 @@ pub use process::SamplingLease;
 pub use procwatch::Usage;
 pub use procwatch::alloc::ThreadTraffic;
 pub use rune::CompletedGpuTime;
+pub use rune::CrossBoundaryCounts;
 pub use rune::DamageFastPathSnapshot;
 pub use rune::DamageWholeReasons;
 pub use rune::FrameFastPaths;

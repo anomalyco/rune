@@ -1,0 +1,135 @@
+//! Read admission, shadow detection, and root-solve parity when entering rows change a projection.
+
+use super::*;
+use crate::runtime::commit::remount::boundary_parity_tests::{DT, assert_bit_exact_parity};
+use crate::{Cx, El, Env, GrowthSpec, ScrollSpec, col, el};
+
+const VIEWPORT: (f32, f32) = (400.0, 300.0);
+
+fn view(_: &(), cx: &mut Cx<()>) -> El {
+    let width = cx.layout_with("rows", |rect| rect[2]).unwrap_or_default();
+    let list = col()
+        .key("rows")
+        .self_start()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            300,
+            28.0,
+            |_: &(), i| format!("row-{i}").into(),
+            |_: &(), i| el().size(80.0 + i as f32, 28.0),
+        );
+    col()
+        .size(VIEWPORT.0, VIEWPORT.1)
+        .child(el().key("indicator").size(width, 32.0))
+        .child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+}
+
+fn make() -> Runtime<()> {
+    Runtime::new((), view, VIEWPORT, Env::new(true, 1.0))
+}
+
+#[test]
+fn changed_width_falls_back_and_updates_the_subscriber() {
+    let (mut candidate, mut reference) = (make(), make());
+    reference.set_remount_layout_boundary(false);
+    candidate.frame(0.0);
+    reference.frame(0.0);
+    while candidate.frame(DT) | reference.frame(DT) {}
+
+    let width = |rt: &Runtime<()>, key: &str| {
+        let nodes = &rt.core().tree.nodes;
+        nodes[key_index::scan_first(nodes, key).unwrap()].local.w
+    };
+    let initial = width(&candidate, "rows");
+    let before = candidate.stats.remount_cross_boundary_reasons.layout_read;
+    for _ in 0..16 {
+        for rt in [&mut candidate, &mut reference] {
+            rt.wheel(190.0, 150.0, -110.0);
+            rt.frame(DT);
+        }
+        assert_bit_exact_parity(&candidate, &reference, VIEWPORT, 1.0, "changing list width");
+        assert_eq!(
+            width(&candidate, "indicator").to_bits(),
+            width(&candidate, "rows").to_bits()
+        );
+    }
+    assert!(width(&candidate, "rows") > initial);
+    if candidate.core().commit.layout.supports_subtree_layout() {
+        assert!(candidate.stats.remount_cross_boundary_reasons.layout_read > before);
+    }
+}
+
+#[test]
+fn projected_read_requires_a_recorded_rect_and_the_same_resolved_list() {
+    let mut rt = make();
+    rt.frame(0.0);
+    let mut nodes = rt.core().tree.nodes.clone();
+    let vp = key_index::scan_first(&nodes, "vp").unwrap();
+    let list = key_index::scan_first(&nodes, "rows").unwrap();
+    let mut seen = layout_read::LayoutRects::default();
+    let mut reads = Vec::new();
+    layout_read::note_read(&mut reads, "rows", Some(layout_read::Same::new(|r| r[2])));
+    seen.insert("rows".into(), None);
+    assert_eq!(
+        validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap_err(),
+        LAYOUT_READ
+    );
+
+    for key in [
+        "vp".to_owned(),
+        "row-0".to_owned(),
+        layout_read::window_key("rows"),
+        layout_read::anchor_key("rows"),
+        layout_read::SELECTION.to_owned(),
+    ] {
+        let mut guarded = Vec::new();
+        layout_read::note_read(&mut guarded, &key, Some(layout_read::Same::new(|r| r[2])));
+        seen.insert(key, Some([0.0; 4]));
+        assert_eq!(
+            validate_layout_reads(&nodes, &guarded, &seen, vp, nodes.len(), &[list]).unwrap_err(),
+            LAYOUT_READ
+        );
+    }
+
+    let width = nodes[list].local.w;
+    // The view observes width alone. Its previously seen height need not match.
+    seen.insert("rows".into(), Some([0.0, 0.0, width, 1.0]));
+    let proof = validate_layout_reads(&nodes, &reads, &seen, vp, nodes.len(), &[list]).unwrap();
+    assert_eq!(
+        proof.check_list_projections(&nodes, &[list], &reads, &seen),
+        Ok(())
+    );
+    // A second projection shares the selector but still observes a changed height.
+    let mut both_reads = reads.clone();
+    layout_read::note_read(
+        &mut both_reads,
+        "rows",
+        Some(layout_read::Same::new(|r| r[3])),
+    );
+    let both = validate_layout_reads(&nodes, &both_reads, &seen, vp, nodes.len(), &[list]).unwrap();
+    assert_eq!(
+        both.check_list_projections(&nodes, &[list], &both_reads, &seen),
+        Err(LAYOUT_READ)
+    );
+    nodes[list].local.w += 1.0;
+    assert_eq!(
+        proof.check_list_projections(&nodes, &[list], &reads, &seen),
+        Err(LAYOUT_READ)
+    );
+    nodes[list].local.w = width;
+    nodes[vp].key = nodes[list].key.clone();
+    assert_eq!(
+        proof.check_list_projections(&nodes, &[list], &reads, &seen),
+        Err(SHADOW_CHECK)
+    );
+}

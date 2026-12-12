@@ -532,12 +532,9 @@ pub(super) fn metal_language_version(lang: (u8, u8)) -> MTLLanguageVersion {
 /// Initial MSL version for this OS and `device`. Metal 3+ GPUs use the full OS-matching
 /// standard; legacy Metal 2 GPUs cap at MSL 3.1 (`crate::msl_version::select_msl_version`).
 pub(super) fn msl_version(device: &ProtocolObject<dyn MTLDevice>) -> ((u8, u8), MTLLanguageVersion) {
-    let mut buf = [0u8; 32];
-    let mut len = buf.len();
-    // SAFETY: sysctlbyname writes at most `len` bytes into `buf` and the length it wrote into `len`.
-    let ok = unsafe { libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
-    let version = if ok { String::from_utf8_lossy(&buf[..len.saturating_sub(1)]).into_owned() } else { String::new() };
-    let major = crate::msl_version::parse_os_major(&version);
+    let major = procwatch::os_version()
+        .and_then(procwatch::OsVersion::major)
+        .unwrap_or(0);
     #[cfg(not(target_os = "macos"))]
     let major = crate::msl_version::normalize_ios_major(major);
     let lang = crate::msl_version::select_msl_version(major, device.supportsFamily(MTLGPUFamily::Metal3));

@@ -1,0 +1,1 @@
+- Fix `Choreography`, `PhaseAnimator`, and reduced-motion `Keyframes` first-use animations leaving `Scene::presented` out of sync with `AnimationStore`, defer delayed first-use choreography cues until their scheduled time, and preserve explicitly seeded store tracks across `Scene::shrink_to_live` so subsequent cues spring smoothly.

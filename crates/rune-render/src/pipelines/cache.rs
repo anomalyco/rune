@@ -17,6 +17,7 @@
 //! and drops all cached GPU handles outside any lock so removed D3D12/Vulkan/Metal devices are
 //! never pinned.
 
+use rune_core::time::Instant;
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
@@ -31,12 +32,11 @@ use std::{
 
 pub mod disk;
 mod element_shaders;
+mod gauge;
 pub mod types;
 pub use types::*;
 
-pub use disk::{
-    borrow_pipeline_cache, flush_pipeline_cache_async, note_pipeline_compiled, wgpu_pipeline_cache,
-};
+pub use disk::{borrow_pipeline_cache, flush_pipeline_cache_async, wgpu_pipeline_cache};
 
 use super::super::{dxbc, element_shader::MAX_SHADER_PIPELINES, layer_blur};
 
@@ -47,7 +47,9 @@ pub struct BoundedLru<K, V, const CAP: usize> {
 }
 
 impl<K, V, const CAP: usize> Default for BoundedLru<K, V, CAP> {
-    fn default() -> Self { Self { entries: VecDeque::new() } }
+    fn default() -> Self {
+        Self { entries: VecDeque::new() }
+    }
 }
 
 impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
@@ -74,11 +76,7 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
             }
             return Some(old);
         }
-        let evicted = if self.entries.len() >= CAP {
-            self.entries.pop_front().map(|(_, v)| v)
-        } else {
-            None
-        };
+        let evicted = if self.entries.len() >= CAP { self.entries.pop_front().map(|(_, v)| v) } else { None };
         self.entries.push_back((key, value));
         evicted
     }
@@ -89,10 +87,14 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 /// Bounded FIFO key-value list with zero heap allocation until first insert.
@@ -101,7 +103,9 @@ pub struct BoundedList<K, V> {
 }
 
 impl<K, V> Default for BoundedList<K, V> {
-    fn default() -> Self { Self { entries: VecDeque::new() } }
+    fn default() -> Self {
+        Self { entries: VecDeque::new() }
+    }
 }
 
 impl<K: PartialEq, V: Clone> BoundedList<K, V> {
@@ -123,14 +127,95 @@ impl<K: PartialEq, V: Clone> BoundedList<K, V> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
-#[derive(Default)]
+/// Active retention after the last compilation before purging cached `ShaderModule`s and DX12 blobs.
+pub(crate) const SHADER_CACHE_ACTIVE_RETENTION: std::time::Duration = std::time::Duration::from_secs(5);
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum ShaderCachePurge {
+    #[default]
+    Clean,
+    Compiled {
+        at: Instant,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ShaderEvent {
+    Compiled(Instant),
+    ActiveTrim(Instant),
+    Release,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShaderEffect {
+    Keep,
+    // Another window may have drained the shared cache before this renderer trimmed.
+    DropLocal,
+    Purge,
+}
+
+impl ShaderCachePurge {
+    fn step(&mut self, event: ShaderEvent) -> ShaderEffect {
+        match event {
+            ShaderEvent::Compiled(at) => {
+                *self = Self::Compiled { at };
+                return ShaderEffect::Keep;
+            }
+            ShaderEvent::ActiveTrim(now) => {
+                let Self::Compiled { at } = *self else { return ShaderEffect::DropLocal };
+                if now.saturating_duration_since(at) < SHADER_CACHE_ACTIVE_RETENTION {
+                    return ShaderEffect::Keep;
+                }
+            }
+            ShaderEvent::Release => {}
+        }
+        *self = Self::Clean;
+        ShaderEffect::Purge
+    }
+}
+
+/// DX12 writes shader blobs *during* create_render_pipeline, before the caller
+/// can publish its pipeline. Share the build gate until the cooldown is reset.
+#[inline]
+pub(crate) fn create_render_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::RenderPipelineDescriptor<'_>,
+) -> wgpu::RenderPipeline {
+    #[cfg(target_os = "windows")]
+    if let Some(cache) = for_device(device) {
+        let _build = cache.shader_builds.read().unwrap_or_else(|e| e.into_inner());
+        let pipeline = device.create_render_pipeline(desc);
+        cache.write(Store::note_compiled);
+        return pipeline;
+    }
+    device.create_render_pipeline(desc)
+}
+
+/// Includes pipelines compiled outside the built-in families, e.g. layer effects.
+pub fn note_pipeline_compiled(device: &wgpu::Device) {
+    disk::note_pipeline_compiled(device);
+    if let Some(cache) = for_device(device) {
+        cache.write(Store::note_compiled);
+    }
+}
+
+impl Store {
+    fn note_compiled(&mut self) {
+        self.shader_purge.step(ShaderEvent::Compiled(rune_core::time::now()));
+    }
+}
+
 struct Store {
+    shader_purge: ShaderCachePurge,
     ubers: BoundedList<UberKey, CachedUber>,
     uber_pipelines: BoundedList<UberPipelineKey, wgpu::RenderPipeline>,
     fill_pipelines: BoundedList<UberKey, wgpu::RenderPipeline>,
@@ -164,6 +249,7 @@ struct Store {
     element_shader_watchers: Vec<(ElementShaderPipelineKey, Vec<std::sync::Weak<rune_core::live::Wake>>)>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     disk_cache: Option<super::vulkan_cache::DeviceDiskCache>,
+    gauge: procwatch::Lease,
 }
 
 /// Declares the per-device pipeline cache's typed `get_*`/`put_*` accessors and keeps
@@ -192,7 +278,10 @@ macro_rules! cached_pipelines {
                 }
                 $(#[$list_meta])*
                 pub fn $put(&self, $($arg: $ty),*, value: $value) {
-                    let displaced = self.write(|s| s.$field.insert(($($arg),*), value));
+                    let displaced = self.write(|s| {
+                        s.note_compiled();
+                        s.$field.insert(($($arg),*), value)
+                    });
                     drop(displaced);
                 }
             )*
@@ -203,7 +292,10 @@ macro_rules! cached_pipelines {
                 }
                 $(#[$one_meta])*
                 pub fn $sput(&self, value: $svalue) {
-                    let displaced = self.write(|s| s.$single.replace(value));
+                    let displaced = self.write(|s| {
+                        s.note_compiled();
+                        s.$single.replace(value)
+                    });
                     drop(displaced);
                 }
             )*
@@ -279,6 +371,8 @@ pub struct DevicePipelineCache {
     owners: AtomicUsize,
     evicted: AtomicBool,
     store: Mutex<Store>,
+    #[cfg(target_os = "windows")]
+    shader_builds: std::sync::RwLock<()>,
     pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
@@ -321,8 +415,12 @@ impl DevicePipelineCache {
                 pinned_coordinator.mark_shutdown();
             }
             Self {
-                id, owners: AtomicUsize::new(1), evicted: AtomicBool::new(id.is_none()),
-                store: Mutex::new(Store::default()),
+                id,
+                owners: AtomicUsize::new(1),
+                evicted: AtomicBool::new(id.is_none()),
+                store: Mutex::new(Self::new_store(id.is_some())),
+                #[cfg(target_os = "windows")]
+                shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator,
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 save_coordinator: std::sync::OnceLock::new(),
@@ -330,27 +428,37 @@ impl DevicePipelineCache {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self { id, owners: Cell::new(1), evicted: Cell::new(id.is_none()), store: RefCell::new(Store::default()) }
+            Self { id, owners: Cell::new(1), evicted: Cell::new(id.is_none()), store: RefCell::new(Self::new_store(id.is_some())) }
         }
     }
 
     pub fn is_evicted(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        { self.evicted.load(Ordering::Acquire) }
+        {
+            self.evicted.load(Ordering::Acquire)
+        }
         #[cfg(target_arch = "wasm32")]
-        { self.evicted.get() }
+        {
+            self.evicted.get()
+        }
     }
 
     fn add_owner(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        { self.owners.fetch_add(1, Ordering::AcqRel); }
+        {
+            self.owners.fetch_add(1, Ordering::AcqRel);
+        }
         #[cfg(target_arch = "wasm32")]
-        { self.owners.set(self.owners.get() + 1); }
+        {
+            self.owners.set(self.owners.get() + 1);
+        }
     }
 
     fn release_owner(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        { self.owners.fetch_sub(1, Ordering::AcqRel) == 1 }
+        {
+            self.owners.fetch_sub(1, Ordering::AcqRel) == 1
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let prev = self.owners.get();
@@ -370,25 +478,29 @@ impl DevicePipelineCache {
         #[cfg(not(target_arch = "wasm32"))]
         self.pinned_coordinator.mark_shutdown();
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        if let Some(coord) = self.save_coordinator.get() { coord.mark_shutdown(); }
+        if let Some(coord) = self.save_coordinator.get() {
+            coord.mark_shutdown();
+        }
         #[cfg(target_arch = "wasm32")]
         self.evicted.set(true);
 
         if let Some(id) = self.id {
             let self_ptr = std::ptr::from_ref(self);
             with_registry(|reg| {
-                reg.retain(|(k, weak)| {
-                    weak.strong_count() > 0 && !(*k == id && std::ptr::eq(weak.as_ptr(), self_ptr))
-                });
+                reg.retain(|(k, weak)| weak.strong_count() > 0 && !(*k == id && std::ptr::eq(weak.as_ptr(), self_ptr)));
             });
         }
         // Swap out the store under the lock, then drop GPU handles AFTER releasing the lock so
         // wgpu drop paths can never invert locks with `store` or `REGISTRY`.
         let dropped = {
             #[cfg(not(target_arch = "wasm32"))]
-            { std::mem::take(&mut *self.store.lock().unwrap_or_else(|e| e.into_inner())) }
+            {
+                std::mem::take(&mut *self.store.lock().unwrap_or_else(|e| e.into_inner()))
+            }
             #[cfg(target_arch = "wasm32")]
-            { std::mem::take(&mut *self.store.borrow_mut()) }
+            {
+                std::mem::take(&mut *self.store.borrow_mut())
+            }
         };
         drop(dropped);
     }
@@ -415,6 +527,7 @@ impl DevicePipelineCache {
     ) -> crate::variant::coord::PublishOutcome<Vec<Option<wgpu::RenderPipeline>>> {
         let mut value = Some(value);
         match self.write(|s| {
+            s.note_compiled();
             s.pinned.insert((format, precompiled), value.take().expect("value taken once"))
         }) {
             Some(displaced) => crate::variant::coord::PublishOutcome::Published(displaced),
@@ -429,6 +542,7 @@ impl DevicePipelineCache {
     pub fn set_uber_shader(&self, key: UberKey, shader: dxbc::Shaders) {
         let mut shader = Some(shader);
         let displaced = self.write(|s| {
+            s.note_compiled();
             let (_, u) = s.ubers.entries.iter_mut().find(|(k, _)| *k == key)?;
             u.shader.replace(shader.take()?)
         });
@@ -438,40 +552,98 @@ impl DevicePipelineCache {
     /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
     pub fn drop_shader_modules(&self) {
+        self.purge_shader_modules(ShaderEvent::Release);
+    }
+
+    pub(crate) fn trim_shader_modules(&self, now: Instant, apply: impl FnOnce(ShaderEffect)) {
+        // Try once, never wait on a worker. Hold the gate across both the cooldown
+        // decision and the HAL clear, but release the Store lock before dropping handles.
+        #[cfg(target_os = "windows")]
+        let Ok(_exclusive) = self.shader_builds.try_write() else { return };
+        apply(self.purge_shader_modules(ShaderEvent::ActiveTrim(now)));
+    }
+
+    fn purge_shader_modules(&self, event: ShaderEvent) -> ShaderEffect {
         let mut dropped_shaders = Vec::new();
         let mut dropped_modules = Vec::new();
-        self.write(|s| {
-            for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { dropped_shaders.push(sh); } }
-            for (_, sh) in s.lcd_shaders.entries.drain(..) { dropped_shaders.push(sh); }
-            for (_, sh) in s.lcd_atlas_shaders.entries.drain(..) { dropped_shaders.push(sh); }
-            for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { dropped_shaders.push(sh); } }
-            for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } }
+        // Check the cooldown and detach modules in the same critical section. A worker
+        // publishing a new shader after this point starts a fresh cooldown.
+        let purged = self.write(|s| {
+            let effect = s.shader_purge.step(event);
+            if effect != ShaderEffect::Purge {
+                return effect;
+            }
+            for (_, u) in &mut s.ubers.entries {
+                if let Some(sh) = u.shader.take() {
+                    dropped_shaders.push(sh);
+                }
+            }
+            for (_, sh) in s.lcd_shaders.entries.drain(..) {
+                dropped_shaders.push(sh);
+            }
+            for (_, sh) in s.lcd_atlas_shaders.entries.drain(..) {
+                dropped_shaders.push(sh);
+            }
+            for (_, b) in &mut s.backdrop_composite_base.entries {
+                if let Some(sh) = b.composite.take() {
+                    dropped_shaders.push(sh);
+                }
+            }
+            for (_, b) in &mut s.surface_alpha_base.entries {
+                if let Some(sh) = b.shaders.take() {
+                    dropped_shaders.push(sh);
+                }
+            }
             for (_, b) in &mut s.compact_glyph_base.entries {
-                if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); }
+                if let Some(sh) = b.shaders.take() {
+                    dropped_shaders.push(sh);
+                }
                 b.shaders_precompiled = false;
-                if let Some(sh) = b.lcd_shaders.take() { dropped_shaders.push(sh); }
+                if let Some(sh) = b.lcd_shaders.take() {
+                    dropped_shaders.push(sh);
+                }
                 b.lcd_shaders_precompiled = false;
             }
-            if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
-            if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
-            if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            if let Some(b) = &mut s.backdrop_blit_base
+                && let Some(m) = b.module.take()
+            {
+                dropped_modules.push(m);
+            }
+            if let Some(b) = &mut s.damage_blit_base
+                && let Some(m) = b.module.take()
+            {
+                dropped_modules.push(m);
+            }
+            if let Some(b) = &mut s.damage_clear_base
+                && let Some(m) = b.module.take()
+            {
+                dropped_modules.push(m);
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(m) = s.csd_corners_shader.take() { dropped_modules.push(m); }
+            if let Some(m) = s.csd_corners_shader.take() {
+                dropped_modules.push(m);
+            }
+            effect
         });
         drop((dropped_shaders, dropped_modules));
+        purged.unwrap_or(ShaderEffect::Keep)
     }
 
     fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {
-        if self.is_evicted() { return None; }
+        if self.is_evicted() {
+            return None;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_arch = "wasm32")]
         let guard = self.store.borrow();
-        if self.is_evicted() { return None; }
+        if self.is_evicted() {
+            return None;
+        }
         Some(f(&guard))
     }
 
-    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+    fn write_unsynced<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
         if self.is_evicted() { return None; }
         #[cfg(not(target_arch = "wasm32"))]
         let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -481,22 +653,24 @@ impl DevicePipelineCache {
         Some(f(&mut guard))
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn total_entries(&self) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
-        { self.store.lock().unwrap_or_else(|e| e.into_inner()).total_entries() }
-        #[cfg(target_arch = "wasm32")]
-        { self.store.borrow().total_entries() }
+    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        let has_device = self.id.is_some();
+        self.write_unsynced(|s| { let out = f(s); s.sync_wgpu_cpu_gauge(has_device); out })
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn uber_pipeline_count(&self) -> usize {
+    fn inspect_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
         #[cfg(not(target_arch = "wasm32"))]
-        { self.store.lock().unwrap_or_else(|e| e.into_inner()).uber_pipelines.len() }
+        { f(&self.store.lock().unwrap_or_else(|e| e.into_inner())) }
         #[cfg(target_arch = "wasm32")]
-        { self.store.borrow().uber_pipelines.len() }
+        { f(&self.store.borrow()) }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn total_entries(&self) -> usize { self.inspect_store(Store::total_entries) }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn uber_pipeline_count(&self) -> usize { self.inspect_store(|s| s.uber_pipelines.len()) }
 }
 
 /// RAII owner held on [`super::super::Gpu`] (declared ahead of `Gpu::device`) so dropping the
@@ -552,22 +726,32 @@ impl DevicePipelineGuard {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn downgrade(&self) -> WeakCache { CacheHandle::downgrade(&self.cache) }
+    pub fn downgrade(&self) -> WeakCache {
+        CacheHandle::downgrade(&self.cache)
+    }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn id(&self) -> Option<DeviceId> { self.cache.id }
+    pub fn id(&self) -> Option<DeviceId> {
+        self.cache.id
+    }
 
-    pub fn evict(&self) { self.cache.evict(); }
+    pub fn evict(&self) {
+        self.cache.evict();
+    }
 }
 
 impl Drop for DevicePipelineGuard {
     fn drop(&mut self) {
         if self.cache.release_owner() {
             self.cache.evict();
+            #[cfg(target_arch = "wasm32")]
+            crate::upload::on_wasm_device_teardown(with_registry(|r| r.iter().any(|(_, w)| w.upgrade().is_some_and(|c| !c.is_evicted()))));
             #[cfg(not(target_arch = "wasm32"))]
             self.cache.pinned_coordinator.shutdown_and_join();
             #[cfg(any(target_os = "android", target_os = "linux"))]
-            if let Some(coord) = self.cache.save_coordinator.get() { coord.shutdown_and_join(); }
+            if let Some(coord) = self.cache.save_coordinator.get() {
+                coord.shutdown_and_join();
+            }
         }
     }
 }
@@ -576,9 +760,7 @@ impl Drop for DevicePipelineGuard {
 #[cfg(target_arch = "wasm32")]
 pub fn evict_by_id(id: Option<DeviceId>) {
     let Some(id) = id else { return };
-    let found = with_registry(|reg| {
-        reg.iter().rev().find(|(k, _)| *k == id).and_then(|(_, weak)| weak.upgrade())
-    });
+    let found = with_registry(|reg| reg.iter().rev().find(|(k, _)| *k == id).and_then(|(_, weak)| weak.upgrade()));
     if let Some(cache) = found {
         cache.evict();
     }
@@ -604,7 +786,9 @@ pub fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn is_registered(device: &wgpu::Device) -> bool {
     let Some(id) = DeviceId::of(device) else { return false };
-    with_registry(|reg| {
-        reg.iter().any(|(k, weak)| *k == id && weak.upgrade().is_some_and(|c| !c.is_evicted()))
-    })
+    with_registry(|reg| reg.iter().any(|(k, weak)| *k == id && weak.upgrade().is_some_and(|c| !c.is_evicted())))
 }
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;

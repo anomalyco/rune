@@ -31,6 +31,8 @@ mod gutter;
 mod highlight;
 mod source;
 #[cfg(test)]
+mod parity_and_layout_tests;
+#[cfg(test)]
 mod source_tests;
 mod surface;
 #[cfg(test)]

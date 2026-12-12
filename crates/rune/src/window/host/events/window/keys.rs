@@ -85,6 +85,9 @@ impl Host {
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         self.set_desktop_frame_cap_focused(focused);
+        if let Some((_, renderer)) = &mut self.gpu {
+            renderer.core.on_window_focus(focused);
+        }
         self.observability.report_focus(focused);
         #[cfg(target_os = "windows")]
         if !focused { self.cancel_direct_manipulation(); }
@@ -123,6 +126,8 @@ impl Host {
             if crate::platform::wayland::serial::wire::has_listeners() {
                 crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
             }
+        } else {
+            l.native.native_views.on_host_focus_change(focused);
         }
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
@@ -135,6 +140,16 @@ impl Host {
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
+            self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
+                | winit::keyboard::ModifiersState::NUM_LOCK
+                | winit::keyboard::ModifiersState::SCROLL_LOCK;
+            self.control_click = false;
+            let next_ext = rt
+                .key_modifier_state()
+                .with_alt_graph(false)
+                .with_hyper(false)
+                .with_xkb_meta(false);
+            rt.set_key_modifier_state(next_ext);
             // `window_focus` wrote the composition into its field: the input method drops its copy.
             crate::platform::ime::cancel(&l.window);
             crate::platform::ime::sync_cursor_area(&l.window, None);

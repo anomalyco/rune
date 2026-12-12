@@ -264,7 +264,7 @@ impl HighlightSession {
             return false;
         };
         if !should_compact(
-            wasm.mem.capacity(),
+            wasm.memory_bytes(),
             *byte_len,
             *line_count,
             *compact_floor,
@@ -276,7 +276,8 @@ impl HighlightSession {
     }
 
     /// Freezes a settled ([`SessionPhase::Ready`]) live session into a compact flat token table,
-    /// releasing its `Box<Wasm>` linear-memory arena while keeping [`revision`](Self::revision)
+    /// releasing its `Box<Wasm>` linear-memory arena (and on browser `wasm32`, immediately
+    /// dropping its isolated `WebAssembly.Instance`) while keeping [`revision`](Self::revision)
     /// and all line queries bit-exact. Subsequent edits transparently re-hydrate the live lexer.
     /// Returns `true` when the session transitioned from live to compact.
     pub fn freeze_if_ready(&mut self) -> bool {
@@ -292,13 +293,14 @@ impl HighlightSession {
         ) {
             return false;
         }
-        let live_bytes = size_of::<Wasm>() + wasm.mem.capacity();
+        let wasm_bytes = wasm.memory_bytes();
+        let live_bytes = size_of::<Wasm>() + wasm_bytes;
         let Some(doc) = CompactDoc::from_live(wasm, *line_count, *byte_len) else {
-            mark_freeze_blocked(compact_floor, wasm.mem.capacity(), *byte_len, self.revision);
+            mark_freeze_blocked(compact_floor, wasm_bytes, *byte_len, self.revision);
             return false;
         };
         if doc.memory_bytes() >= live_bytes {
-            mark_freeze_blocked(compact_floor, wasm.mem.capacity(), *byte_len, self.revision);
+            mark_freeze_blocked(compact_floor, wasm_bytes, *byte_len, self.revision);
             return false;
         }
         self.engine = Engine::Compact(doc);
@@ -315,7 +317,7 @@ impl HighlightSession {
     /// Call [`step`](Self::step) or [`flush`](Self::flush) afterward to re-tokenize lines.
     pub fn compact(&mut self) -> bool {
         let before_cap = match &self.engine {
-            Engine::Live { wasm, .. } => wasm.mem.capacity(),
+            Engine::Live { wasm, .. } => wasm.memory_bytes(),
             Engine::Plain(_) | Engine::Auto(_) | Engine::Compact(_) | Engine::Evicted | Engine::Faulted => {
                 return false;
             }
@@ -323,7 +325,7 @@ impl HighlightSession {
         let current = self.text();
         let fresh = init_engine(self.lang, &current);
         let shrunk = match &fresh {
-            Engine::Live { wasm, .. } => wasm.mem.capacity() < before_cap,
+            Engine::Live { wasm, .. } => wasm.memory_bytes() < before_cap,
             _ => true,
         };
         if shrunk {
@@ -454,7 +456,7 @@ impl HighlightSession {
         match &self.engine {
             Engine::Plain(doc) => doc.memory_bytes(),
             Engine::Auto(doc) => doc.memory_bytes(),
-            Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.mem.capacity(),
+            Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.memory_bytes(),
             Engine::Compact(doc) => doc.memory_bytes(),
             Engine::Evicted | Engine::Faulted => 0,
         }
@@ -473,16 +475,6 @@ impl HighlightSession {
             Engine::Evicted | Engine::Faulted => false,
         }
     }
-}
-
-fn mem_slice(mem: &[u8], start: usize, len: usize) -> Option<&[u8]> {
-    let end = start.checked_add(len)?;
-    mem.get(start..end)
-}
-
-fn mem_slice_mut(mem: &mut [u8], start: usize, len: usize) -> Option<&mut [u8]> {
-    let end = start.checked_add(len)?;
-    mem.get_mut(start..end)
 }
 
 /// Records the live linear-memory capacity once tokenization settles to `Ready`, so token-dense
@@ -571,8 +563,7 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
         let len = src.len() as i32;
         let ptr = wasm.live_stage(len) as u32 as usize;
         if !src.is_empty() {
-            let dst = mem_slice_mut(&mut wasm.mem, ptr, src.len()).unwrap_or_else(|| crate::rt::trap());
-            dst.copy_from_slice(src.as_bytes());
+            wasm.write_staged(ptr, src.as_bytes());
         }
         wasm.live_init_doc(ptr as i32, len, lang.0 as i32);
         let line_count = wasm.live_line_count() as u32 as usize;
@@ -583,7 +574,7 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
         Ok((line_count, pending)) => {
             let compact_floor = if pending.is_none() {
                 CompactFloor::Settled {
-                    cap: wasm.mem.capacity(),
+                    cap: wasm.memory_bytes(),
                     bytes: src.len(),
                     freeze: FreezeState::Eligible,
                 }

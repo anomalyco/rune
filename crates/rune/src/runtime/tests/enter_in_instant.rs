@@ -339,5 +339,13 @@ fn settle_keep_scroll_lands_enter_in_instant_and_preserves_scrolled_up_virtual_a
     assert!((thought.scale - 1.0).abs() < 1e-4, "settle_keep_scroll must land enter_in_instant scale immediately");
     let y_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
     assert!((y_after - y_before).abs() <= 0.5, "held row stayed within <= 0.5 px: {y_before} -> {y_after}");
-    assert!(!rt.animating, "zero post-switch animation frames (sources={:#x})", rt.motion.anim_sources);
+    assert_eq!(
+        rt.motion.anim_sources & !crate::runtime::AnimSource::VIRTUAL_FILL,
+        0,
+        "zero post-switch motion/transition animation frames (sources={:#x})",
+        rt.motion.anim_sources,
+    );
+    while rt.frame(1.0 / 120.0) {}
+    let y_settled = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
+    assert!((y_settled - y_before).abs() <= 0.5, "held row stayed within <= 0.5 px after fill: {y_before} -> {y_settled}");
 }

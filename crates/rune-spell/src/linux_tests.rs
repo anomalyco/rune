@@ -330,6 +330,10 @@ fn manifest_gates_spellbook_behind_hunspell_feature() {
         spell_manifest.contains("spellbook = { version = \"0.4\", optional = true }"),
         "rune-spell spellbook target dependency must be optional"
     );
+    assert!(
+        spell_manifest.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
+        "rune-spell must scope spellbook exclusively to Linux so browser wasm32 offloads it to lazy spell.wasm"
+    );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");

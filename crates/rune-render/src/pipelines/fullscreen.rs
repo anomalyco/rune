@@ -4,14 +4,8 @@
 //! atlas fill differ only in the pieces [`FullscreenPipeline`] exposes.
 
 enum FullscreenShaders<'a> {
-    Raw {
-        vertex: &'a wgpu::ShaderModule,
-        fragment: &'a wgpu::ShaderModule,
-    },
-    Tracked {
-        vertex: &'a crate::dxbc::TrackedShader,
-        fragment: &'a crate::dxbc::TrackedShader,
-    },
+    Raw { vertex: &'a wgpu::ShaderModule, fragment: &'a wgpu::ShaderModule },
+    Tracked { vertex: &'a crate::dxbc::TrackedShader, fragment: &'a crate::dxbc::TrackedShader },
 }
 
 /// One fullscreen pass's inputs. [`FullscreenPipeline::new`] takes the common shape
@@ -47,12 +41,7 @@ impl<'a> FullscreenPipeline<'a> {
         shader: &'a crate::dxbc::TrackedShader,
         format: wgpu::TextureFormat,
     ) -> Self {
-        Self::with_shaders(
-            label,
-            layout,
-            FullscreenShaders::Tracked { vertex: shader, fragment: shader },
-            format,
-        )
+        Self::with_shaders(label, layout, FullscreenShaders::Tracked { vertex: shader, fragment: shader }, format)
     }
 
     pub(crate) fn shaders(
@@ -95,7 +84,11 @@ impl<'a> FullscreenPipeline<'a> {
     }
 
     /// Draw the uber shader's instanced vertices instead of a clip-space triangle.
-    pub fn uber(mut self, buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>], primitive: wgpu::PrimitiveState) -> Self {
+    pub fn uber(
+        mut self,
+        buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+        primitive: wgpu::PrimitiveState,
+    ) -> Self {
         self.vertex_buffers = buffers;
         self.primitive = primitive;
         self
@@ -115,14 +108,12 @@ impl<'a> FullscreenPipeline<'a> {
 /// Builds the render pipeline described by `pass`.
 pub fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipeline<'_>) -> wgpu::RenderPipeline {
     let pipeline_cache = super::cache::borrow_pipeline_cache(device);
-    let targets = [Some(wgpu::ColorTargetState {
-        format: pass.format,
-        blend: pass.blend,
-        write_mask: wgpu::ColorWrites::ALL,
-    })];
+    let targets =
+        [Some(wgpu::ColorTargetState { format: pass.format, blend: pass.blend, write_mask: wgpu::ColorWrites::ALL })];
     let pipeline = match pass.shaders {
-        FullscreenShaders::Raw { vertex, fragment } => {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        FullscreenShaders::Raw { vertex, fragment } => crate::pipelines::cache::create_render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
                 label: Some(pass.label),
                 layout: Some(pass.layout),
                 vertex: wgpu::VertexState {
@@ -145,8 +136,8 @@ pub fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipeline<'_>) 
                 }),
                 multiview_mask: None,
                 cache: pipeline_cache.as_deref(),
-            })
-        }
+            },
+        ),
         FullscreenShaders::Tracked { vertex, fragment } => crate::dxbc::create_render_pipeline_pair(
             device,
             vertex,

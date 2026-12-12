@@ -273,7 +273,7 @@ pub(super) fn wire_menu_mnemonics(
             let target = &targets[first_idx];
             match (&target.action, s) {
                 (MnemonicAction::Select { calls, closers, keep_cues }, Some(state)) => {
-                    close_submenus(closers, state);
+                    close_submenus(closers, state, tx);
                     if !*keep_cues {
                         tx.set_keyboard_cues(false);
                     }
@@ -282,10 +282,10 @@ pub(super) fn wire_menu_mnemonics(
                     }
                 }
                 (MnemonicAction::Submenu { toggle, sub_menu_key, already_open }, Some(state)) => {
-                    if !*already_open {
-                        toggle(state, true);
-                    }
                     tx.focus_when_shown(sub_menu_key.clone(), true);
+                    if !*already_open {
+                        toggle(state, true, tx);
+                    }
                 }
                 _ => {
                     tx.focus(target.row_key.clone(), true);
@@ -368,7 +368,7 @@ pub(super) fn handle_menubar_activation_key(
             return true;
         }
         if shared.live_open.replace(None).is_some() {
-            shared.close_submenus(s);
+            shared.close_submenus(s, tx);
             set(s, None, tx);
             tx.set_keyboard_cues(false);
             tx.restore_menu_return_focus();
@@ -396,7 +396,7 @@ pub(super) fn handle_menubar_activation_key(
         }
         tx.set_keyboard_cues(true);
         if shared.live_open.replace(Some(target.slot_idx)) != Some(target.slot_idx) {
-            shared.close_submenus(s);
+            shared.close_submenus(s, tx);
             set(s, Some(&target.key), tx);
         }
         focus_slot_menu(tx, target, true, false);

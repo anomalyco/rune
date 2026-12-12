@@ -302,31 +302,22 @@ impl PerfTheme {
 pub(crate) mod typo {
     use super::TextStyle;
 
-    pub const SECTION_TITLE: TextStyle = TextStyle::new(11.5, 500.0).lh(15.0).tracking(-0.015);
-    pub const PACE_NUM: TextStyle = TextStyle::new(14.5, 500.0)
-        .lh(18.0)
-        .tracking(-0.025)
-        .features("'tnum' 1");
-    pub const PACE_TAPE: TextStyle = TextStyle::new(13.0, 500.0)
+    // Tier 1 — Section headers (`12.0 pt / lh 16.0`), baseline-locked across Frame / Stages / Memory.
+    pub const HEADER_LABEL: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0).tracking(-0.015);
+    pub const HEADER_VALUE: TextStyle = TextStyle::new(12.0, 500.0)
         .lh(16.0)
-        .tracking(-0.025)
-        .features("'tnum' 1");
-    pub const KPI_TAPE_V: TextStyle = TextStyle::new(12.5, 500.0)
-        .lh(14.0)
-        .tracking(-0.03)
-        .features("'tnum' 1");
-    pub const CHIP: TextStyle = TextStyle::new(9.5, 500.0).lh(12.0).tracking(0.04);
-    pub const ROW_LABEL_NARROW: TextStyle = TextStyle::new(10.5, 400.0).lh(13.0).tracking(-0.015);
-    pub const ROW_LABEL_NARROW_MED: TextStyle =
-        TextStyle::new(10.5, 500.0).lh(13.0).tracking(-0.015);
-    pub const ROW_VALUE: TextStyle = TextStyle::new(11.0, 500.0)
-        .lh(14.0)
         .tracking(-0.02)
         .features("'tnum' 1");
-    pub const ROW_VALUE_NARROW: TextStyle = TextStyle::new(10.5, 500.0)
-        .lh(13.0)
-        .tracking(-0.02)
+    pub const HEADER_NOTE: TextStyle = TextStyle::new(12.0, 400.0)
+        .lh(16.0)
+        .tracking(-0.015)
         .features("'tnum' 1");
+    pub const HEADER_NOTE_MED: TextStyle = TextStyle::new(12.0, 500.0)
+        .lh(16.0)
+        .tracking(-0.015)
+        .features("'tnum' 1");
+
+    // Tier 2 — Footers & `BottomTape` (`11.0 pt / lh 14.0`).
     pub const META: TextStyle = TextStyle::new(11.0, 400.0)
         .lh(14.0)
         .tracking(-0.015)
@@ -334,6 +325,15 @@ pub(crate) mod typo {
     pub const META_MED: TextStyle = TextStyle::new(11.0, 500.0)
         .lh(14.0)
         .tracking(-0.015)
+        .features("'tnum' 1");
+
+    // Tier 3 — Body metric rows (`10.5 pt / lh 13.0`).
+    pub const ROW_LABEL_NARROW: TextStyle = TextStyle::new(10.5, 400.0).lh(13.0).tracking(-0.015);
+    pub const ROW_LABEL_NARROW_MED: TextStyle =
+        TextStyle::new(10.5, 500.0).lh(13.0).tracking(-0.015);
+    pub const ROW_VALUE_NARROW: TextStyle = TextStyle::new(10.5, 500.0)
+        .lh(13.0)
+        .tracking(-0.02)
         .features("'tnum' 1");
     pub const MICRO: TextStyle = TextStyle::new(10.5, 400.0)
         .lh(13.0)
@@ -343,6 +343,13 @@ pub(crate) mod typo {
         .lh(13.0)
         .tracking(-0.01)
         .features("'tnum' 1");
+
+    // Tier 4 — Chips, axes, and vertical tape micro-metrics.
+    pub const KPI_TAPE_V: TextStyle = TextStyle::new(12.5, 500.0)
+        .lh(14.0)
+        .tracking(-0.03)
+        .features("'tnum' 1");
+    pub const CHIP: TextStyle = TextStyle::new(9.5, 500.0).lh(12.0).tracking(0.04);
     pub const AXIS: TextStyle = TextStyle::new(9.5, 400.0)
         .lh(11.0)
         .tracking(-0.01)

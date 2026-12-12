@@ -108,6 +108,7 @@ impl RuntimeCore {
         let (mut one, stall) = self.begin_update(app);
         let layer_scope = self.active_layer_scope();
         let handled = if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_keymap_action(app, id, &mut one, layer_scope)
             })) {

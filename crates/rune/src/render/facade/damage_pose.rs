@@ -49,14 +49,13 @@ impl Renderer {
             blit: ScrollBlit, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32),
             format: wgpu::TextureFormat, copy_dst: bool
         ) -> bool;
-        #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+        #[cfg_attr(not(test), allow(dead_code))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_cycle(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64,
             instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32),
             format: wgpu::TextureFormat, copy_dst: bool
         ) -> Result<(), &'static str>;
-        #[cfg(not(target_arch = "wasm32"))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_loop(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64,
@@ -125,6 +124,10 @@ impl Renderer {
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
             instances: &[Instance], viewport: (u32, u32)
         );
+        #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+        core_mut pub(crate) fn set_retain_cpu_for_handover(&mut self, retain: bool);
+        #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+        core pub(crate) fn retain_cpu_for_handover(&self) -> bool;
         #[cfg(feature = "media")]
         core_mut pub(crate) fn build_surfaces(
             &mut self, device: &wgpu::Device, draws: &[crate::native_surface::SurfaceDraw],
@@ -230,6 +233,8 @@ impl Renderer {
         #[doc(hidden)]
         core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
         #[doc(hidden)]
+        core pub fn make_blur_atlas(&self, device: &wgpu::Device);
+        #[doc(hidden)]
         core pub fn make_compact_glyph(&self, device: &wgpu::Device);
         #[cfg(target_os = "windows")]
         #[doc(hidden)]
@@ -289,9 +294,17 @@ impl Renderer {
             input: pose::PoseArmInput<'_>
         ) -> Option<pose::ArmedPoseDraw>;
         #[cfg(not(target_arch = "wasm32"))]
+        #[allow(dead_code)]
         core_mut pub(crate) fn poll_gpu_timer(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool
         ) -> rune_render::CompletedTimestamps;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn poll_gpu_timer_with_mode(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool,
+            mode: rune_render::gpu_timer::TimerPollMode
+        ) -> rune_render::CompletedTimestamps;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn gpu_timer_has_idle_slot(&self) -> bool;
         #[cfg(not(target_arch = "wasm32"))]
         core pub(crate) fn has_gpu_timer(&self) -> bool;
         #[cfg(not(target_arch = "wasm32"))]
@@ -436,6 +449,15 @@ impl Renderer {
         rune_render::RendererCore::target_bytes(t)
     }
 
+    /// Scoped RAII guard forcing CPU atlas, image, and outline retention (and `Support::MasksOnly`)
+    /// across every `prepare*`, `upload_images`, and `attach_text` call until dropped.
+    #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+    pub(crate) fn retain_cpu_for_handover_guard(&mut self) -> RetainCpuGuard<'_> {
+        let prev = self.retain_cpu_for_handover();
+        self.set_retain_cpu_for_handover(true);
+        RetainCpuGuard { renderer: self, prev }
+    }
+
     #[cfg(test)]
     pub(crate) fn write_rows(
         staging: &rune_staging::Staging,
@@ -444,5 +466,34 @@ impl Renderer {
         rows: (u32, u32),
     ) {
         rune_render::RendererCore::write_rows(staging, texture, data, rows);
+    }
+}
+
+/// Restores `Renderer::retain_cpu_for_handover` on scope exit (including panic unwind).
+#[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+pub(crate) struct RetainCpuGuard<'a> {
+    renderer: &'a mut Renderer,
+    prev: bool,
+}
+
+impl Drop for RetainCpuGuard<'_> {
+    fn drop(&mut self) {
+        self.renderer.set_retain_cpu_for_handover(self.prev);
+    }
+}
+
+impl std::ops::Deref for RetainCpuGuard<'_> {
+    type Target = Renderer;
+
+    #[inline]
+    fn deref(&self) -> &Renderer {
+        self.renderer
+    }
+}
+
+impl std::ops::DerefMut for RetainCpuGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Renderer {
+        self.renderer
     }
 }

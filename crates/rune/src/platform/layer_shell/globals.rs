@@ -439,12 +439,16 @@ impl SharedGlobals {
         inner.state.blur_capability_gen != last_capability_gen || inner.queue.prepare_read().is_none()
     }
 
-    pub(crate) fn create_blur_region(&self) -> Option<WlRegion> {
+    pub(crate) fn create_region(&self) -> Option<WlRegion> {
         if self.is_dead() {
             return None;
         }
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(self.compositor.create_region(&inner.queue.handle(), ()))
+    }
+
+    pub(crate) fn create_blur_region(&self) -> Option<WlRegion> {
+        self.create_region()
     }
 
     pub(crate) fn ext_get_background_effect(&self, surface: &WlSurface) -> Option<ExtBackgroundEffectSurfaceV1> {
@@ -509,6 +513,7 @@ fn forget_dead_proxies(conn: &Connection, inner: &mut GlobalsInner) {
     for (_, output) in inner.state.outputs.drain() {
         std::mem::forget(output);
     }
+    std::mem::forget(inner.state.subcompositor.take());
     std::mem::forget(inner.state.shell.take());
     std::mem::forget(inner.globals.take());
     crate::platform::wayland::forget_foreign_connection(conn);
@@ -576,6 +581,9 @@ impl Drop for SharedGlobals {
         }
         for (_, output) in inner.state.outputs.drain() {
             release_output(&self.conn, output);
+        }
+        if let Some((_, sub)) = inner.state.subcompositor.take() {
+            sub.destroy();
         }
         if let Some((_, shell)) = inner.state.shell.take() {
             destroy_shell(&self.conn, shell);

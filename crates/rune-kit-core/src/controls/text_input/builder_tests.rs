@@ -446,7 +446,7 @@ fn kit_fields_without_field_menu_suppresses_context_menu_and_keeps_focus() {
         ti: TextEdit,
         ta: TextEdit,
         tf: TextEdit,
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         ce: TextEdit,
         normal: TextEdit,
     }
@@ -474,7 +474,7 @@ fn kit_fields_without_field_menu_suppresses_context_menu_and_keeps_focus() {
                     .key("ta"),
             )
             .child(TextField::new("TF", &s.tf).without_field_menu().on_edit(|s: &mut S| &mut s.tf).build(&k).key("tf"));
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         let root = root.child(
             crate::CodeEditor::new(&s.ce)
                 .label("CE")
@@ -492,7 +492,7 @@ fn kit_fields_without_field_menu_suppresses_context_menu_and_keeps_focus() {
             ti: TextEdit::new("one"),
             ta: TextEdit::new("two"),
             tf: TextEdit::new("three"),
-            #[cfg(feature = "studio")]
+            #[cfg(feature = "code-editor")]
             ce: TextEdit::new("four"),
             normal: TextEdit::new("five"),
         },
@@ -506,7 +506,7 @@ fn kit_fields_without_field_menu_suppresses_context_menu_and_keeps_focus() {
         "ti",
         "ta",
         "tf",
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         "ce",
     ];
     for &key in keys {
@@ -520,7 +520,7 @@ fn kit_fields_without_field_menu_suppresses_context_menu_and_keeps_focus() {
             "ti" => rt.state.ti.focused,
             "ta" => rt.state.ta.focused,
             "tf" => rt.state.tf.focused,
-            #[cfg(feature = "studio")]
+            #[cfg(feature = "code-editor")]
             "ce" => rt.state.ce.focused,
             _ => unreachable!(),
         };
@@ -559,12 +559,12 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
         ti: TextEdit,
         ta: TextEdit,
         tf: TextEdit,
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         ce: TextEdit,
         dis_ti: TextEdit,
         dis_ta: TextEdit,
         dis_tf: TextEdit,
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         dis_ce: TextEdit,
         inert_ti: TextEdit,
         claim: bool,
@@ -619,7 +619,7 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
                     .build(&k)
                     .key("tf"),
             );
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         let root = root.child(
             crate::CodeEditor::new(&s.ce)
                 .width(Some(240.0))
@@ -671,7 +671,7 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
                     .build(&k)
                     .key("dis_tf"),
             );
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         let root = root.child(
             crate::CodeEditor::new(&s.dis_ce)
                 .width(Some(240.0))
@@ -706,12 +706,12 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
             ti: seed(),
             ta: seed(),
             tf: seed(),
-            #[cfg(feature = "studio")]
+            #[cfg(feature = "code-editor")]
             ce: seed(),
             dis_ti: seed(),
             dis_ta: seed(),
             dis_tf: seed(),
-            #[cfg(feature = "studio")]
+            #[cfg(feature = "code-editor")]
             dis_ce: seed(),
             inert_ti: seed(),
             claim: true,
@@ -734,7 +734,7 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
         ("ti", "/ti/value/input"),
         ("ta", "/ta/input"),
         ("tf", "/tf/wrapper/input"),
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         ("ce", "/ce/body/scroll-x/code-pane/input"),
     ];
     for &(tag, suffix) in active_targets {
@@ -750,7 +750,7 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
     assert_eq!(rt.state.ti.range(), (6, 11));
     assert_eq!(rt.state.ta.range(), (6, 11));
     assert_eq!(rt.state.tf.range(), (6, 11));
-    #[cfg(feature = "studio")]
+    #[cfg(feature = "code-editor")]
     assert_eq!(rt.state.ce.range(), (6, 11));
 
     // 2. Disabled and inert fields never fire on_input_press.
@@ -759,7 +759,7 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
         "/dis_ti/value/input",
         "/dis_ta/input",
         "/dis_tf/wrapper/input",
-        #[cfg(feature = "studio")]
+        #[cfg(feature = "code-editor")]
         "/dis_ce/body/scroll-x/code-pane/input",
         "/inert_ti/value/input",
     ];

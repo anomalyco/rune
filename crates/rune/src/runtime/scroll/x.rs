@@ -478,7 +478,7 @@ impl RuntimeCore {
         let (glides, curve_cfg, scale, now, track_hand) = (
             notch && self.wheel_glides(),
             self.scroll.wheel_curve(),
-            f64::from(self.env.scale * self.zoom()),
+            f64::from(self.env.scale),
             self.now_clock(),
             self.tracks_hand_scroll_hover(),
         );
@@ -518,25 +518,33 @@ impl RuntimeCore {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.scroll_cancels_press(id);
             }
+            if self.paint.has_active_retained_layers() {
+                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
+            }
             return;
         }
         let delta = st.x.toward(f64::from(dx));
         st.x.offset = (st.x.offset + delta).clamp(0.0, st.x.max);
-        st.x.motion = XMotion::Rest;
-        st.moved();
         let moved = st.x.offset != before;
+        let interrupted_motion = !matches!(st.x.motion, XMotion::Rest);
+        if moved || interrupted_motion {
+            st.x.motion = XMotion::Rest;
+        }
         if moved {
+            st.moved();
             st.note_source(if momentum {
                 crate::ScrollSource::Momentum
             } else {
                 crate::ScrollSource::Direct
             });
+            if track_hand {
+                self.note_hand_scroll_step(id, now);
+            }
         }
-        if moved && track_hand {
-            self.note_hand_scroll_step(id, now);
+        if moved || interrupted_motion {
+            self.note_wheel_direct_snap(id, true, before, delta, phased);
         }
-        self.note_wheel_direct_snap(id, true, before, delta, phased);
-        if notch {
+        if moved && notch {
             self.paint.pixel_snap.snap_rigid_x(id);
         }
         self.wheel_input_begins();

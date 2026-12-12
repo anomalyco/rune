@@ -120,9 +120,9 @@ fn platform_monitor_id(_monitor: Option<&winit::monitor::MonitorHandle>) -> Opti
     None
 }
 
-pub(in crate::window) use super::retries::{SURFACE_TRIES, SurfaceRetries, SurfaceStep};
 #[cfg(test)]
 pub(in crate::window) use super::retries::SURFACE_BACKOFF;
+pub(in crate::window) use super::retries::{SURFACE_TRIES, SurfaceRetries, SurfaceStep};
 
 /// The open window. Fields drop in order: what's native to the OS, then the surface before its
 /// window. On Windows, `Drop` tears down `a11y`, swap-chain waits/tracking, video layers, `alpha`,
@@ -131,7 +131,13 @@ pub(in crate::window) use super::retries::SURFACE_BACKOFF;
 pub(in crate::window) struct Win {
     /// The OS accessibility adapter, which goes before the window it answers for.
     pub(in crate::window) a11y: Option<crate::a11y::Adapter>,
-    #[cfg_attr(not(any(target_os = "macos", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            all(unix, not(target_os = "ios"), not(target_os = "android"))
+        )),
+        allow(dead_code)
+    )]
     pub(in crate::window) native: Native,
     pub(in crate::window) first_frame: FirstFrame,
     /// The surface it draws into. None only while `Host::reattach` replaces it: the old surface
@@ -191,6 +197,15 @@ impl Drop for Win {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+impl Drop for Win {
+    fn drop(&mut self) {
+        // Detach and tear down hosted X11 child windows or Wayland subsurfaces strictly before
+        // `window` (and its parent `wl_surface` or X11 host window) drops.
+        self.native.native_views.detach_all();
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl Drop for Win {
     fn drop(&mut self) {
@@ -246,7 +261,11 @@ impl Win {
 
     /// Clears this window's cached monitor refresh rate so the next `display_hz` query re-samples
     /// the OS (called on move, resize, scale-factor change, and `WM_DISPLAYCHANGE`).
-    pub(in crate::window) fn invalidate_display_hz(&self) {
+    pub(in crate::window) fn invalidate_display_hz(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.reset_cpu_pacing() {
+            self.request_redraw();
+        }
         let mut entry = self.display_hz.get();
         let _ = entry.step(DisplayHzEvent::Invalidate);
         self.display_hz.set(entry);
@@ -285,7 +304,11 @@ impl Win {
     /// Current swap-chain configuration generation (`0` when no GPU surface is attached).
     #[inline]
     pub(in crate::window) fn swap_generation(&self) -> u64 {
-        if self.surface.is_some() { self.swap_generation } else { 0 }
+        if self.surface.is_some() {
+            self.swap_generation
+        } else {
+            0
+        }
     }
 
     /// Advances `swap_generation` after a GPU surface is attached or reconfigured.
@@ -306,14 +329,36 @@ impl Win {
 
     /// Asks for a frame: now, or at the turn's end while the window paints (`Redraw`).
     #[cfg_attr(feature = "frame-profile", track_caller)]
-    pub(in crate::window) fn request_redraw(&self) { self.redraw_step(RedrawEvent::Ask(crate::time::now())); }
+    pub(in crate::window) fn request_redraw(&self) {
+        self.redraw_step(RedrawEvent::Ask(crate::time::now()));
+    }
 
     /// Advances `Redraw`, enforcing opt-in desktop `FrameCap` pacing on Windows and Linux.
     pub(in crate::window) fn advance_redraw(&self, event: RedrawEvent) -> (Redraw, RedrawEffect) {
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        { self.advance_redraw_capped(event) }
-        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-        { self.redraw.get().step(event) }
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
+        {
+            self.advance_redraw_capped(event)
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        )))]
+        {
+            self.redraw.get().step(event)
+        }
     }
 
     #[cfg_attr(feature = "frame-profile", track_caller)]
@@ -321,8 +366,12 @@ impl Win {
         let (next, effect) = self.advance_redraw(event);
         self.redraw.set(next);
         #[cfg(feature = "frame-profile")]
-        if matches!(event, RedrawEvent::Ask(_)) || effect != RedrawEffect::None { crate::frame::live_log::asked(std::panic::Location::caller()); }
-        if effect == RedrawEffect::Request { self.window.request_redraw(); }
+        if matches!(event, RedrawEvent::Ask(_)) || effect != RedrawEffect::None {
+            crate::frame::live_log::asked(std::panic::Location::caller());
+        }
+        if effect == RedrawEffect::Request {
+            self.window.request_redraw();
+        }
     }
 
     /// Matches the drawable to the window's size; false when it already did or when the reported
@@ -336,30 +385,48 @@ impl Win {
         meter: &mut crate::frame::surface_stats::SurfaceMeter,
     ) -> bool {
         let max_dim = super::max_surface_dim(gpu);
-        let (width, height) = super::drawable_size(Some((self.config.width, self.config.height)), (size.width, size.height), max_dim);
+        let (width, height) = super::drawable_size(
+            Some((self.config.width, self.config.height)),
+            (size.width, size.height),
+            max_dim,
+        );
         #[cfg(x11)]
         if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
             self.native.x11_pending_resize.clear();
         }
-        if (self.config.width, self.config.height) == (width, height) { return false; }
+        if (self.config.width, self.config.height) == (width, height) {
+            return false;
+        }
         self.config.width = width;
         self.config.height = height;
         self.damage.reset();
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
         {
             self.arm_frame_cap_urgent();
             self.on_settle_pace_display_changed();
         }
         // No surface: `Host::reattach` is between the old one and the new, and takes this size
         // from the window itself; or the CPU renderer draws it, whose buffer follows this size.
-        let (Some(surface), Some(gpu)) = (&self.surface, gpu) else { return true };
+        let (Some(surface), Some(gpu)) = (&self.surface, gpu) else {
+            return true;
+        };
         let configured = super::configure(surface, gpu, &self.config);
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; only a failed configure drops the swap chain.
         #[cfg(target_os = "windows")]
         self.native.slot.reconfigured(configured.is_ok());
         #[cfg(target_os = "macos")]
-        if configured.is_ok() { self.note_surface_configured(); }
+        if configured.is_ok() {
+            self.note_surface_configured();
+        }
         if let Err(error) = configured {
             let msg = format!("a window's surface refused its new size: {error}");
             eprintln!("rune: {msg}");
@@ -378,16 +445,23 @@ impl Win {
             );
             self.bump_swap_generation();
             meter.configured();
-            if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
+            if let Some(alpha) = &mut self.alpha {
+                alpha.resize(&gpu.device, (width, height));
+            }
             #[cfg(target_os = "macos")]
-            if let Some(shadow) = &self.native.shadow { shadow.redraw(); }
+            if let Some(shadow) = &self.native.shadow {
+                shadow.redraw();
+            }
         }
         true
     }
 
     pub(in crate::window) fn focus(&self) {
         #[cfg(target_os = "macos")]
-        if let Some(panel) = &self.native.panel { panel.request_keys(); return; }
+        if let Some(panel) = &self.native.panel {
+            panel.request_keys();
+            return;
+        }
         self.window.focus_window();
     }
 
@@ -401,7 +475,8 @@ impl Win {
         #[cfg(target_os = "macos")]
         self.native.attention.apply(attention);
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        self.window.request_user_attention(user_attention_for_flash(attention));
+        self.window
+            .request_user_attention(user_attention_for_flash(attention));
     }
 
     /// Whether this window is backed by an adopted macOS `NSPanel`.
@@ -421,26 +496,39 @@ impl Win {
     /// Whether the native window is currently maximized. Adopted macOS panels never maximize,
     /// avoiding winit's borderless `is_zoomed` style-mask mutation on the hidden source `NSWindow`.
     pub(in crate::window) fn is_maximized(&self) -> bool {
-        if self.is_panel() { return false; }
+        if self.is_panel() {
+            return false;
+        }
         #[cfg(target_os = "macos")]
-        { crate::window::chrome::mac::is_maximized(&self.window) }
+        {
+            crate::window::chrome::mac::is_maximized(&self.window)
+        }
         #[cfg(not(target_os = "macos"))]
-        { self.window.is_maximized() }
+        {
+            self.window.is_maximized()
+        }
     }
 
     /// Reconciles the macOS full-screen watch against the live window's winit and AppKit flags.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn sync_full_screen(&self) {
-        if self.is_panel() { return; }
+        if self.is_panel() {
+            return;
+        }
         let winit_full_screen = self.window.fullscreen().is_some();
-        let style_mask_full_screen = crate::window::chrome::mac::style_mask_full_screen(&self.window);
-        self.native.full_screen.sync(winit_full_screen, style_mask_full_screen);
+        let style_mask_full_screen =
+            crate::window::chrome::mac::style_mask_full_screen(&self.window);
+        self.native
+            .full_screen
+            .sync(winit_full_screen, style_mask_full_screen);
     }
 
     /// Current macOS full-screen transition phase. Adopted panels always stay `Windowed`.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn full_screen_state(&self) -> crate::window::chrome::full_screen::State {
-        if self.is_panel() { return crate::window::chrome::full_screen::State::Windowed; }
+        if self.is_panel() {
+            return crate::window::chrome::full_screen::State::Windowed;
+        }
         self.native.full_screen.state()
     }
 
@@ -449,9 +537,16 @@ impl Win {
     /// at AppKit's `WillEnter` / `WillExit` notifications instead of waiting for winit's `DidExit`.
     pub(in crate::window) fn is_full_screen(&self) -> bool {
         #[cfg(target_os = "macos")]
-        { crate::window::chrome::full_screen::window_is_full_screen(self.native.full_screen.state(), self.is_panel()) }
+        {
+            crate::window::chrome::full_screen::window_is_full_screen(
+                self.native.full_screen.state(),
+                self.is_panel(),
+            )
+        }
         #[cfg(not(target_os = "macos"))]
-        { !self.is_panel() && self.window.fullscreen().is_some() }
+        {
+            !self.is_panel() && self.window.fullscreen().is_some()
+        }
     }
 
     /// Carries out a titlebar action (`Drag` or `DoubleClick`) on the window's live native
@@ -462,7 +557,9 @@ impl Win {
         match crate::window::chrome::titlebar_target(action, self.is_panel()) {
             crate::window::chrome::TitlebarTarget::DragPanel => {
                 #[cfg(target_os = "macos")]
-                if let Some(panel) = &self.native.panel { panel.drag_window(); }
+                if let Some(panel) = &self.native.panel {
+                    panel.drag_window();
+                }
             }
             crate::window::chrome::TitlebarTarget::DragWindow => {
                 self.window.drag_window().ok();
@@ -487,38 +584,53 @@ impl Win {
 
     /// Maximizes or restores this window. Adopted macOS panels ignore it.
     pub(in crate::window) fn toggle_maximized(&self) {
-        if self.is_panel() { return; }
+        if self.is_panel() {
+            return;
+        }
         crate::window::chrome::toggle_maximized(&self.window);
     }
 
     /// Triggers macOS standard window zoom (`performZoom:` / `zoom:`), or toggles maximized state
     /// on other desktop platforms. Adopted macOS panels ignore it.
     pub(in crate::window) fn zoom(&self) -> bool {
-        if self.is_panel() { return false; }
+        if self.is_panel() {
+            return false;
+        }
         #[cfg(target_os = "macos")]
-        { crate::window::chrome::mac::zoom(&self.window) }
+        {
+            crate::window::chrome::mac::zoom(&self.window)
+        }
         #[cfg(not(target_os = "macos"))]
-        { crate::window::chrome::toggle_maximized(&self.window); true }
+        {
+            crate::window::chrome::toggle_maximized(&self.window);
+            true
+        }
     }
 
     /// Restores a maximized window before applying an explicit outer frame on non-macOS/non-Win32
     /// desktop platforms.
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     pub(in crate::window) fn unmaximize(&self) {
-        if self.is_maximized() { self.window.set_maximized(false); }
+        if self.is_maximized() {
+            self.window.set_maximized(false);
+        }
     }
 
     /// Sets this window's full-screen state (`true` to enter, `false` to exit). Adopted macOS
     /// panels ignore it.
     pub(in crate::window) fn set_full_screen(&self, full_screen: bool) {
-        if self.is_panel() { return; }
+        if self.is_panel() {
+            return;
+        }
         #[cfg(target_os = "windows")]
         let changing = full_screen != self.is_full_screen();
         #[cfg(target_os = "windows")]
         if changing {
             // Cloak with DWM transitions disabled until the resized frame lands so DWM never
             // composes the classic frame, a transition ghost, or a stale-size swap chain.
-            self.native.cloak.hold_transition(&self.window, crate::time::now() + READY_FALLBACK);
+            self.native
+                .cloak
+                .hold_transition(&self.window, crate::time::now() + READY_FALLBACK);
         }
         crate::window::chrome::set_full_screen(&self.window, full_screen);
         #[cfg(target_os = "windows")]
@@ -531,13 +643,18 @@ impl Win {
     pub(in crate::window) fn toggle_full_screen(&self) {
         #[cfg(target_os = "macos")]
         {
-            if let Some(target) = crate::window::chrome::full_screen::toggle_target(self.native.full_screen.state(), self.is_panel()) {
+            if let Some(target) = crate::window::chrome::full_screen::toggle_target(
+                self.native.full_screen.state(),
+                self.is_panel(),
+            ) {
                 self.set_full_screen(target);
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            if self.is_panel() { return; }
+            if self.is_panel() {
+                return;
+            }
             self.set_full_screen(!self.is_full_screen());
         }
     }
@@ -545,7 +662,9 @@ impl Win {
     /// Starts an interactive OS/compositor window resize from `edge`, returning whether the
     /// platform accepted the resize request. Ignored on macOS and on adopted panels.
     pub(in crate::window) fn drag_resize_window(&self, edge: crate::ResizeEdge) -> bool {
-        if self.is_panel() { return false; }
+        if self.is_panel() {
+            return false;
+        }
         #[cfg(not(target_os = "macos"))]
         {
             self.window.drag_resize_window(edge.into()).is_ok()

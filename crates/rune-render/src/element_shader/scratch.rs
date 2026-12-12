@@ -52,7 +52,7 @@ impl Cache {
     /// Allocates an offscreen input texture and uniform buffer matching `size` (the owning layer
     /// target's bucket size).
     pub fn scratch(&self, device: &wgpu::Device, size: wgpu::Extent3d) -> Scratch {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("element shader input"),
             size,
             mip_level_count: 1,
@@ -63,14 +63,14 @@ impl Cache {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("element shader uniforms"),
             size: size_of::<UniformBlock>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let base_bind_group = self.create_bind_group(
             device,
             &view,
@@ -136,9 +136,9 @@ impl Cache {
 /// Per-target input texture, uniform buffer, and auxiliary image bindings for an active element
 /// shader pass.
 pub struct Scratch {
-    pub texture: wgpu::Texture,
+    pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
-    pub uniforms: wgpu::Buffer,
+    pub uniforms: rune_staging::OwnedBuffer,
     pub base_bind_group: wgpu::BindGroup,
     pub tex_bind_group: Option<wgpu::BindGroup>,
     pub pipeline_hash: Option<u64>,
@@ -211,7 +211,7 @@ impl Scratch {
         &mut self,
         device: &wgpu::Device,
         cache: &Cache,
-        images: &[Option<(wgpu::Texture, wgpu::BindGroup)>],
+        images: &[Option<(crate::upload::ImageSlotTexture, wgpu::BindGroup)>],
         page_bindings: &crate::layers::bindings::PageBindings,
     ) -> bool {
         let image_versions = page_bindings.image_versions();
@@ -276,7 +276,7 @@ impl Scratch {
         pipeline_hash: u64,
         layer_rect: [f32; 4],
         srgb_blend: bool,
-        images: &[Option<(wgpu::Texture, wgpu::BindGroup)>],
+        images: &[Option<(crate::upload::ImageSlotTexture, wgpu::BindGroup)>],
         page_bindings: &crate::layers::bindings::PageBindings,
     ) {
         self.pipeline_hash = Some(pipeline_hash);
@@ -300,7 +300,7 @@ impl Scratch {
         cache: &Cache,
         staging: Option<&rune_staging::Staging>,
         pending_shaders: &[ElementShaderDraw],
-        images: &[Option<(wgpu::Texture, wgpu::BindGroup)>],
+        images: &[Option<(crate::upload::ImageSlotTexture, wgpu::BindGroup)>],
         page_bindings: &crate::layers::bindings::PageBindings,
     ) {
         if !self.active()

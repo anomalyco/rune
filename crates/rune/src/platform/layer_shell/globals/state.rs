@@ -11,6 +11,9 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
     self, ExtBackgroundEffectManagerV1,
@@ -93,6 +96,7 @@ pub(super) struct GlobalsState {
     /// `wl_surface.leave`, so hot-plugged `wl_output` globals are bound automatically.
     pub(super) bind_all_outputs: bool,
     pub(super) shell: Option<(u32, ZwlrLayerShellV1)>,
+    pub(super) subcompositor: Option<(u32, WlSubcompositor)>,
     pub(super) cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
     pub(super) pointer_gestures: Option<(u32, ZwpPointerGesturesV1)>,
     pub(super) fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
@@ -149,6 +153,9 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                 }
                 if let Some(shell) = take_bound(&mut state.shell, name) {
                     destroy_shell(conn, shell);
+                }
+                if let Some(sub) = take_bound(&mut state.subcompositor, name) {
+                    sub.destroy();
                 }
                 if let Some(shapes) = take_bound(&mut state.cursor_shapes, name) {
                     shapes.destroy();
@@ -209,6 +216,18 @@ impl Dispatch<WlCompositor, ()> for GlobalsState {
 
 impl Dispatch<WlRegion, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WlRegion, _: <WlRegion as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSurface, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSurface, _: <WlSurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSubcompositor, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSubcompositor, _: <WlSubcompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSubsurface, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSubsurface, _: <WlSubsurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwlrLayerShellV1, ()> for GlobalsState {

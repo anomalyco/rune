@@ -344,3 +344,35 @@ fn compact_sync_basis_prevents_redundant_repacks_and_resyncs_on_lcd_transitions(
     assert_eq!(plan.sync_basis(), CompactSyncBasis::Unset);
     assert!(!plan.matches_sync_basis(true, false));
 }
+
+#[test]
+fn planner_packs_three_page_lcd_runs_and_copy_src_enables_webgpu_only() {
+    let mut scene = Vec::new();
+    for page in 0..3u32 {
+        for i in 0..MIN_COMPACT_GLYPH_RUN {
+            scene.push(lcd_atlas_glyph(i as f32 * 8.0, page as f32 * 20.0, page, [0.9, 0.92, 0.95, 1.0]));
+        }
+    }
+    let mut plan = CompactGlyphPlan::default();
+    plan.pack_with_lcd(&scene, true);
+    assert_eq!(plan.runs.len(), 3, "three LCD atlas pages must pack into three compact runs");
+    for (p, run) in plan.runs.iter().enumerate() {
+        assert_eq!(run.page, p as u32);
+        assert!(run.is_lcd);
+        assert_eq!(run.len(), MIN_COMPACT_GLYPH_RUN as u32);
+    }
+    assert!(
+        crate::fill::backend_atlas_copy_src(wgpu::Backend::BrowserWebGpu),
+        "WebGPU must enable COPY_SRC for GPU-to-GPU glyph atlas page growth",
+    );
+    #[cfg(target_arch = "wasm32")]
+    assert!(
+        !crate::fill::backend_atlas_copy_src(wgpu::Backend::Gl),
+        "WebGL2 must keep COPY_SRC disabled",
+    );
+    #[cfg(target_vendor = "apple")]
+    assert!(
+        !crate::fill::backend_atlas_copy_src(wgpu::Backend::Metal),
+        "Apple Metal must keep COPY_SRC disabled for MTLStorageMode::Shared",
+    );
+}

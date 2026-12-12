@@ -97,3 +97,11 @@ fn dx12_shader_cache_fallback_respects_attached_host_lease_refusal() {
     ));
     assert!(!worker::should_fallback_clear_dx12_shader_cache(true, true));
 }
+
+#[test]
+fn web_async_default_covers_isolation_backdrop_and_layer_blur() {
+    assert!(super::WEB_ASYNC_DEFAULT.contains(PrewarmEffects::ISOLATION));
+    assert!(super::WEB_ASYNC_DEFAULT.contains(PrewarmEffects::BACKDROP_BLUR));
+    assert!(super::WEB_ASYNC_DEFAULT.contains(PrewarmEffects::LAYER_BLUR));
+    assert!(!super::WEB_ASYNC_DEFAULT.contains(PrewarmEffects::PLUS_LIGHTER));
+}

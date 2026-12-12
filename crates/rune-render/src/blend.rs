@@ -91,6 +91,22 @@ pub fn blend_mode_state(mode: BlendMode) -> wgpu::BlendState {
             };
             wgpu::BlendState { color: c, alpha: c }
         }
+        BlendMode::SrcIn => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::DstAlpha,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
+        }
+        BlendMode::DstIn => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::SrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
+        }
     }
 }
 

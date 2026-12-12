@@ -344,6 +344,7 @@ impl El {
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
             && inp.no_wrap_ranges.is_empty()
+            && inp.span_styles.is_empty()
         {
             // A plain field lays out and draws exactly as before rich editing existed.
             t.spans.clear();
@@ -357,6 +358,10 @@ impl El {
             t.cold.line_layouts.clear();
             if !t.cold.no_wrap_ranges.is_empty() {
                 t.cold.no_wrap_ranges.clear();
+                t.clear_shape();
+            }
+            if t.cold.get().is_some_and(|c| !c.span_styles.is_empty()) {
+                t.cold.span_styles.clear();
                 t.clear_shape();
             }
             t.cold.blocks.clear();
@@ -375,7 +380,8 @@ impl El {
                 || !inp.decoration_overlines.is_empty()
                 || !inp.decoration_lines.is_empty()
                 || !inp.line_fills.is_empty()
-                || !inp.no_wrap_ranges.is_empty());
+                || !inp.no_wrap_ranges.is_empty()
+                || !inp.span_styles.is_empty());
         let needs_widget_map = !inp.line_widgets.is_empty()
             && !inp.edit.is_secure()
             && !inp.single_line
@@ -387,6 +393,7 @@ impl El {
         let mut text_decorations = Vec::new();
         let mut line_fills = Vec::new();
         let mut no_wrap_ranges = Vec::new();
+        let mut span_styles = Vec::new();
         if has_mapped_ranges && let Some(map) = dmap.as_deref() {
             for d in &inp.decorations {
                 inp.edit.for_each_display_range_in(
@@ -465,6 +472,17 @@ impl El {
                     no_wrap_ranges.push((ds, de));
                 });
             }
+            span_styles.reserve(inp.span_styles.len());
+            for s in &inp.span_styles {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    s.start() as usize,
+                    s.end() as usize,
+                    |ds, de| {
+                        span_styles.push(s.with_range(ds, de));
+                    },
+                );
+            }
         }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);
         base_spans.extend(t.cold.pills.iter().filter(|p| p.bare.is_none()).filter_map(|p| {
@@ -510,6 +528,10 @@ impl El {
         t.cold.line_layouts = line_layouts;
         if t.cold.no_wrap_ranges != no_wrap_ranges {
             t.cold.no_wrap_ranges = no_wrap_ranges;
+            t.clear_shape();
+        }
+        if t.cold.span_styles != span_styles {
+            t.cold.span_styles = span_styles;
             t.clear_shape();
         }
         t.cold.blocks = blocks;

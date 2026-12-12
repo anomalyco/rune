@@ -495,9 +495,64 @@ pub(crate) fn decode_bytes_with_limits(
     Some(BlockMipChain::from_blocks(blocks, limits))
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static FS_OPS_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+static KTX2_BODY_DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns and resets the count of image filesystem operations executed on the calling thread.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn take_fs_ops_on_current_thread() -> u64 {
+    FS_OPS_ON_THREAD.with(|c| c.replace(0))
+}
+
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[inline]
+pub(crate) fn note_fs_op_on_current_thread() {
+    FS_OPS_ON_THREAD.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// Process-wide count of KTX2 file body reads/decompressions started after header validation.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn ktx2_body_decodes() -> u64 {
+    KTX2_BODY_DECODES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static KTX2_BODY_DECODES_BY_PATH: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, u64>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn ktx2_body_decodes_for_path(path: &std::path::Path) -> u64 {
+    let map = KTX2_BODY_DECODES_BY_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|m| m.get(path)).copied().unwrap_or(0)
+}
+
+/// Minimal KTX2 mip-chain dimensions cached by [`crate::ImageCache`] after reading the 80-byte
+/// header so subsequent `file_scaled*` widths picking the same start level share one `Image` (#6505).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ktx2FileHeader {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) level_count: usize,
+}
+
+/// Pre-body deduplication decision returned by the cache callback right after parsing the 80-byte
+/// KTX2 header and selecting `start_level`, before any level-index/DFD/body I/O or decompression.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) enum Ktx2PreBodyDecision {
+    DecodeBody,
+    Follow(Arc<crate::State>),
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) enum FileOrKtx2 {
-    Ktx2(Decoded),
+    Ktx2 { decoded: Decoded },
+    Followed(Arc<crate::State>),
     Bytes(Vec<u8>),
 }
 
@@ -512,10 +567,31 @@ pub(crate) fn read_file_or_ktx2(
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<FileOrKtx2, DecodeFailure>> {
+    read_file_or_ktx2_with_hook(
+        path,
+        max_file_bytes,
+        max_px,
+        limits,
+        alive,
+        &|_, _| Ktx2PreBodyDecision::DecodeBody,
+    )
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn read_file_or_ktx2_with_hook(
+    path: &std::path::Path,
+    max_file_bytes: u64,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+    on_header: &dyn Fn(Ktx2FileHeader, usize) -> Ktx2PreBodyDecision,
+) -> Option<Result<FileOrKtx2, DecodeFailure>> {
     use std::io::{Read, Seek, SeekFrom};
     if !alive() {
         return None;
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    note_fs_op_on_current_thread();
     let io_err = |e: std::io::Error| {
         let msg = format!("{}: {e}", path.display());
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -596,6 +672,22 @@ pub(crate) fn read_file_or_ktx2(
         Ok(v) => v,
         Err(e) => return Some(Err(DecodeFailure::from(e))),
     };
+    let header = Ktx2FileHeader {
+        width: hdr.width,
+        height: hdr.height,
+        level_count: hdr.level_count,
+    };
+    if let Ktx2PreBodyDecision::Follow(canonical) = on_header(header, first_level) {
+        drop(file);
+        return Some(Ok(FileOrKtx2::Followed(canonical)));
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    KTX2_BODY_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        let mut map = KTX2_BODY_DECODES_BY_PATH.lock().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(std::collections::HashMap::new).entry(path.to_path_buf()).or_insert(0) += 1;
+    }
     let mut idx_buf = vec![0u8; hdr.level_count * LEVEL_INDEX_ENTRY_BYTES];
     if let Err(e) = file.read_exact(&mut idx_buf) {
         return Some(Err(io_err(e)));
@@ -674,7 +766,11 @@ pub(crate) fn read_file_or_ktx2(
         srgb: dfd.srgb,
         premultiplied: dfd.premultiplied,
     };
-    Some(BlockMipChain::from_blocks(blocks, limits).map(FileOrKtx2::Ktx2).map_err(DecodeFailure::from))
+    Some(
+        BlockMipChain::from_blocks(blocks, limits)
+            .map(|decoded| FileOrKtx2::Ktx2 { decoded })
+            .map_err(DecodeFailure::from),
+    )
 }
 
 /// Software-decodes a block-compressed mip level (`ASTC` LDR or `BC7`) into tightly packed

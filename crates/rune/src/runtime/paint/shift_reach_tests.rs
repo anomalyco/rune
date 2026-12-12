@@ -41,7 +41,8 @@ fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
         old_outer_clip: [0.0, 0.0, 400.0, 600.0], old_outer_paint_clip: [0.0, 0.0, 400.0, 600.0],
         outer_clip: [0.0, 0.0, 400.0, 600.0], outer_paint_clip: [0.0, 0.0, 400.0, 600.0], clip_changed: false, outer_group_rect: [0.0; 4],
         group_rect_moved: false, outer_fade_origin: crate::render::NO_CLIP, outer_paint_fade_origin: crate::render::NO_CLIP, fade_origin_changed: false,
-        inh_base: 0, inh_full: 0, flags,
+        inh_base: 0, inh_full: 0, flags, contain: 0, contain_x_shifted: false,
+        outer_snap_steady_x: 0.0, outer_snap_contain_x: 0.0, snap_layer: 0,
     };
     let shifted = |q: Instance, flags: u16| { let mut q = q; layers::shift_instance_at_depth(&mut q, &plan(flags), &mut 0); q };
     let wrapped = Instance { border: [12.0, 34.0, 50.0, 60.0], params: [0.0, KIND_IMAGE, 1.0, 3.0], ..quad(KIND_IMAGE, 0.0, 1.0) };

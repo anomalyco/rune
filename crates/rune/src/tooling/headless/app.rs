@@ -43,6 +43,10 @@ pub(super) trait HeadlessApp {
     fn release_compositor_gpu(&mut self) {}
     fn drop_compositor(&mut self) {}
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text_idle_owed(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text_idle_turn(&mut self) -> bool { false }
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
@@ -297,6 +301,10 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text_idle_owed(&self) -> bool { self.rt.text_idle_owed() }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text_idle_turn(&mut self) -> bool { self.rt.text_idle_turn() }
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
         self.rt.with_runtime_mut(|rt| crate::motion_gate::Sampler::new(rt, hz))
     }

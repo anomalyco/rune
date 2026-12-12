@@ -224,6 +224,7 @@ impl LayerSurface {
             regions: std::cell::RefCell::new(None),
             seat,
             options: options.clone(),
+            pointer_edge: crate::PointerEdgePolicy::Clamp,
             layer_config: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             output_area: None,
             pointer_anchor: None,

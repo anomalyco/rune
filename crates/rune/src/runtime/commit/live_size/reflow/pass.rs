@@ -189,6 +189,20 @@ impl RuntimeCore {
             width: AvailableSpace::Definite(sub_bl.w),
             height: AvailableSpace::Definite(sub_bl.h),
         };
+        let has_auto_widgets = if use_indices {
+            scratch.has_auto_line_widgets
+        } else {
+            all_nodes[subroot..sub_end]
+                .iter()
+                .any(|n| n.text_spec().is_some_and(inline::has_auto_line_widgets))
+        };
+        if has_auto_widgets {
+            self.tree.nodes = all_nodes;
+            self.commit.layout = taffy;
+            scratch.clear();
+            self.frame.live_size_scratch = scratch;
+            return None;
+        }
         let has_trailing = if use_indices {
             scratch.has_trailing
         } else {

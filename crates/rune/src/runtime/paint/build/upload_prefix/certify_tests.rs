@@ -343,3 +343,445 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     assert!(same(&rt.instances[..proof.prefix_len], &prev[..proof.prefix_len]));
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn dot_cycle_30hz_substeps_certify_prefix_and_interior_spans_skip_body_on_ticks_and_growth() {
+    use crate::{Cycle, DotCycle, DotCycleDot};
+
+    const STOPS: &[(f32, f32)] = &[
+        (0.0, 1.0),
+        (0.25, 0.7),
+        (0.5, 0.2),
+        (0.75, 0.5),
+        (1.0, 1.0),
+    ];
+    fn spinner_dots() -> &'static [DotCycleDot] {
+        static DOTS: std::sync::OnceLock<Vec<DotCycleDot>> = std::sync::OnceLock::new();
+        DOTS.get_or_init(|| {
+            (0..25usize)
+                .map(|idx| DotCycleDot {
+                    x: (idx % 5) as f32 * 3.0,
+                    y: (idx / 5) as f32 * 3.0,
+                    size: 2.0,
+                    radius: 0.4,
+                    still: 0.4,
+                    cycle: Some(Cycle {
+                        period: 1.8,
+                        phase: idx as f32 / 25.0,
+                        stops: STOPS,
+                        still: 0.4,
+                        fps: 30.0,
+                    }),
+                })
+                .collect()
+        })
+    }
+
+    struct AppScene {
+        fps: f32,
+        tail: LiveText,
+    }
+    fn app_view(s: &AppScene, _: &mut Cx<AppScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let mut prefix_tabs = row().key("prefix_tabs").h(18.0).gap(1.0);
+        for i in 0..38usize {
+            prefix_tabs = prefix_tabs.child(
+                row()
+                    .key(format!("t-{i}"))
+                    .size(4.0, 14.0)
+                    .fill(rgb(0.18, 0.20, 0.26))
+                    .child(el().key(format!("tb-{i}")).size(2.0, 2.0).fill(rgb(0.4, 0.6, 0.8))),
+            );
+        }
+        let spin_tab = el()
+            .key("spin_tab")
+            .size(16.0, 16.0)
+            .pixel_snap(false)
+            .dot_cycle(DotCycle {
+                view: 16.0,
+                color: Color::WHITE,
+                fps: s.fps,
+                dots: spinner_dots(),
+                essential: false,
+            });
+        let tab_strip = row()
+            .key("tab_strip")
+            .w_full()
+            .h(20.0)
+            .child(prefix_tabs)
+            .child(spin_tab);
+
+        let mut body = col().key("body").w_full().gap(1.0);
+        for i in 0..120usize {
+            body = body.child(
+                row()
+                    .key(format!("b-{i}"))
+                    .w_full()
+                    .h(2.0)
+                    .fill(rgb(0.12, 0.14, 0.18))
+                    .child(el().key(format!("bi-{i}")).size(2.0, 2.0).fill(rgb(0.25, 0.55, 0.75))),
+            );
+        }
+
+        let tail_box = col().key("tail_box").w_full().child(
+            text("t0")
+                .key("tail_txt")
+                .size(300.0, 16.0)
+                .font(font)
+                .color(Color::WHITE)
+                .live_text(&s.tail),
+        );
+
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(tab_strip)
+            .child(body)
+            .child(tail_box)
+    }
+
+    let mut rt = Runtime::new(
+        AppScene {
+            fps: 30.0,
+            tail: LiveText::new("t0"),
+        },
+        app_view,
+        (320.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+
+    // 1. Sub-step frame at 165 Hz (same 30 Hz quantum): DotCycle stays clean so prefix covers
+    //    both `tab_strip` (past the spinner) AND the entire 240-instance `body`!
+    rt.state.tail.set("t1");
+    rt.frame(1.0 / 165.0);
+    let prev1 = rt.core().paint.keep.instances.clone();
+    let p_substep = rt.upload_prefix_proof().expect("sub-step proof");
+    assert!(
+        p_substep.prefix_len >= 4 * BLOCK,
+        "30 Hz sub-step must certify past DotCycle into body, got prefix_len={}",
+        p_substep.prefix_len
+    );
+    assert!(same(
+        &rt.instances[..p_substep.prefix_len],
+        &prev1[..p_substep.prefix_len]
+    ));
+
+    // 2. Crossing a 30 Hz tick with a dirty tail (`new_len == base_len`): prefix stops before the
+    //    spinner, suffix is 0 (tail dirty), and interior clean span skips the entire `body`!
+    rt.state.tail.set("t2");
+    rt.frame(1.0 / 30.0);
+    let prev2 = rt.core().paint.keep.instances.clone();
+    let p_tick = rt.upload_prefix_proof().expect("tick interior span proof");
+    assert!(
+        p_tick.prefix_len < 120,
+        "ticking spinner must bound prefix_len, got {}",
+        p_tick.prefix_len
+    );
+    assert_eq!(p_tick.suffix_len, 0);
+    assert!(
+        p_tick.span_count >= 1,
+        "ticking spinner + dirty tail must emit interior clean span"
+    );
+    assert!(
+        p_tick.total_clean_instances() >= 4 * BLOCK,
+        "prefix + interior spans must skip body, got {}",
+        p_tick.total_clean_instances()
+    );
+    for &sp in p_tick.clean_spans() {
+        assert!(same(
+            &rt.instances[sp.start as usize..sp.end as usize],
+            &prev2[sp.start as usize..sp.end as usize]
+        ));
+    }
+
+    // 3. Crossing another 30 Hz tick while tail GROWS (`new_len != base_len`): suffix must stay 0,
+    //    yet interior clean span STILL skips the unchanged `body`!
+    rt.state
+        .tail
+        .set("t3 streaming delta adds many glyph instances");
+    rt.frame(1.0 / 30.0);
+    let prev3 = rt.core().paint.keep.instances.clone();
+    assert_ne!(rt.instances.len(), prev3.len());
+    let p_grow = rt.upload_prefix_proof().expect("length-changed interior proof");
+    assert_eq!(p_grow.suffix_len, 0);
+    assert!(
+        p_grow.span_count >= 1,
+        "length-changing tail must still emit interior clean span"
+    );
+    assert!(p_grow.total_clean_instances() >= 4 * BLOCK);
+    for &sp in p_grow.clean_spans() {
+        assert!(same(
+            &rt.instances[sp.start as usize..sp.end as usize],
+            &prev3[sp.start as usize..sp.end as usize]
+        ));
+    }
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+
+    // 4. `Cycle::DISPLAY_RATE` spinner never falsely certifies on 165 Hz sub-steps, while its
+    //    interior clean span still skips the clean `body`.
+    let mut disp = Runtime::new(
+        AppScene {
+            fps: Cycle::DISPLAY_RATE,
+            tail: LiveText::new("d0"),
+        },
+        app_view,
+        (320.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    disp.set_paint_keep_strict(true);
+    disp.set_paint_keep_copies(true);
+    disp.frame(0.0);
+    disp.state.tail.set("d1");
+    disp.frame(1.0 / 165.0);
+    let prev_d = disp.core().paint.keep.instances.clone();
+    let p_disp = disp.upload_prefix_proof().expect("DISPLAY_RATE interior proof");
+    assert!(
+        p_disp.prefix_len < 120,
+        "DISPLAY_RATE spinner must stop prefix_len before spinner, got {}",
+        p_disp.prefix_len
+    );
+    assert!(p_disp.span_count >= 1);
+    assert!(p_disp.total_clean_instances() >= 4 * BLOCK);
+    for &sp in p_disp.clean_spans() {
+        assert!(same(
+            &disp.instances[sp.start as usize..sp.end as usize],
+            &prev_d[sp.start as usize..sp.end as usize]
+        ));
+    }
+    assert_eq!(disp.paint_keep_mismatches(), 0);
+}
+#[test]
+fn prefix_spine_descends_balanced_self_layer_and_rejects_non_pointwise_layer() {
+    struct SpineLayerScene {
+        tail: LiveText,
+        rotated: bool,
+    }
+
+    fn view(s: &SpineLayerScene, _: &mut Cx<SpineLayerScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        // `scroll` keeps the panel container itself non-keepable (`static_ok == false`), while
+        // `layer_opacity(0.92)` makes it a balanced in-place `SELF_LAYER` with 40 clean children.
+        let mut panel = col()
+            .key("panel")
+            .size(300.0, 260.0)
+            .fill(rgb(0.10, 0.12, 0.16))
+            .scroll(crate::ScrollSpec::default())
+            .layer_opacity(0.92);
+        if s.rotated {
+            panel = panel.rotate(0.25);
+        }
+        for i in 0..40usize {
+            panel = panel.child(
+                row()
+                    .key(format!("p-{i}"))
+                    .w_full()
+                    .h(4.0)
+                    .fill(rgb(0.16, 0.18, 0.25))
+                    .child(el().key(format!("pd-{i}")).size(3.0, 3.0).fill(rgb(0.4, 0.7, 0.9))),
+            );
+        }
+        let tail = text("seed")
+            .key("tail")
+            .size(160.0, 18.0)
+            .font(font)
+            .color(Color::WHITE)
+            .live_text(&s.tail);
+        col()
+            .key("root")
+            .size(320.0, 320.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(panel)
+            .child(tail)
+    }
+
+    let mut rt = Runtime::new(
+        SpineLayerScene {
+            tail: LiveText::new("a1"),
+            rotated: false,
+        },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let prev = rt.instances.clone();
+    rt.state.tail.set("a2");
+    rt.frame(1.0 / 60.0);
+
+    let proof = rt
+        .upload_prefix_proof()
+        .expect("balanced SELF_LAYER spine must emit UploadPrefixProof");
+    assert!(
+        proof.prefix_len >= 80,
+        "prefix_len must descend through closed balanced SELF_LAYER panel (got {})",
+        proof.prefix_len
+    );
+    assert!(proof.prefix_has_layers);
+    assert!(same(&rt.instances[..proof.prefix_len], &prev[..proof.prefix_len]));
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+
+    // Rotated (non-in-place) SELF_LAYER fails closed on spine descent.
+    let mut rot = Runtime::new(
+        SpineLayerScene {
+            tail: LiveText::new("b1"),
+            rotated: true,
+        },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rot.set_paint_keep_strict(true);
+    rot.set_paint_keep_copies(true);
+    rot.frame(0.0);
+    rot.state.tail.set("b2");
+    rot.frame(1.0 / 60.0);
+    let rot_proof = rot.upload_prefix_proof().expect("proof record present");
+    assert!(
+        rot_proof.prefix_len < 16,
+        "rotated SELF_LAYER must fail closed on spine descent (got prefix_len={})",
+        rot_proof.prefix_len
+    );
+}
+
+#[test]
+fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner() {
+    use crate::present::{RetainedLayerId, RetainedLayerSpec};
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.25), (0.5, 1.0), (1.0, 0.25)];
+
+    struct RetainedPrefixScene {
+        tail: LiveText,
+    }
+
+    fn block(prefix: &str, count: usize) -> El {
+        let mut c = col().key(prefix).w_full();
+        for i in 0..count {
+            c = c.child(
+                el().key(format!("{prefix}-{i}"))
+                    .size(16.0, 2.0)
+                    .fill(rgb(0.15 + (i % 4) as f32 * 0.05, 0.24, 0.44)),
+            );
+        }
+        c
+    }
+
+    fn view(s: &RetainedPrefixScene, _: &mut Cx<RetainedPrefixScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let spinner = el()
+            .key("early-spin")
+            .size(10.0, 10.0)
+            .fill(Color::WHITE)
+            .a11y_hidden()
+            .cycle(crate::Cycle {
+                period: 1.0,
+                phase: 0.0,
+                stops: STOPS,
+                still: 0.5,
+                fps: crate::Cycle::DISPLAY_RATE,
+            });
+        let retained_body = col()
+            .key("ret-layer")
+            .size(200.0, 170.0)
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9201)))
+            .child(block("ret-item", 80));
+        let tail = text("v0")
+            .key("tail")
+            .size(160.0, 16.0)
+            .font(font)
+            .color(Color::WHITE)
+            .live_text(&s.tail);
+        col()
+            .key("root")
+            .size(320.0, 420.0)
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(spinner)
+            .child(block("lead-clean", 40))
+            .child(retained_body)
+            .child(block("trail-clean", 40))
+            .child(tail)
+    }
+
+    let mut rt = Runtime::new(
+        RetainedPrefixScene {
+            tail: LiveText::new("v0"),
+        },
+        view,
+        (320.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    assert!(rt.core().has_active_retained_layers());
+    let prev1 = rt.instances.clone();
+
+    // 1. Same-length full build with early spinner ticking: force full build (clearing idle_stamp)
+    //    so `compute_retained_certified_upload_prefix` actually executes and certifies retained
+    //    layer + trailing suffix + leading interior block (no 0% collapse).
+    let build0 = rt.core().tree.build_gen;
+    let scans0 = rt.core().paint.fast.upload_prefix.cert_scans.get();
+    rt.core_mut().paint.fast.idle_stamp = None;
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.core().tree.build_gen > build0,
+        "test must run full build() rather than quiet loop skip"
+    );
+    let p1 = rt
+        .upload_prefix_proof()
+        .expect("retained frame past early spinner must emit UploadPrefixProof");
+    assert!(
+        rt.core().paint.fast.upload_prefix.cert_scans.get() > scans0,
+        "retained UploadPrefix certification must execute on full build"
+    );
+    assert_ne!(p1.base_stream_gen, 0, "must not collapse to base=(0,0,0)");
+    assert!(p1.prefix_len < 16, "early spinner stops prefix_len (got {})", p1.prefix_len);
+    assert!(
+        p1.suffix_len >= 120,
+        "retained layer (80) + trailing block (40) must certify as suffix_len (got {})",
+        p1.suffix_len
+    );
+    assert!(
+        p1.span_count >= 1,
+        "clean 40-instance block between spinner and z_slot must certify as interior clean_span"
+    );
+    assert!(p1.total_clean_instances() >= 160);
+    let suf1 = rt.instances.len() - p1.suffix_len;
+    assert!(same(&rt.instances[suf1..], &prev1[suf1..]));
+    for &sp in p1.clean_spans() {
+        assert!(same(
+            &rt.instances[sp.start as usize..sp.end as usize],
+            &prev1[sp.start as usize..sp.end as usize]
+        ));
+    }
+
+    // 2. Changed-length frame (tail text grows): suffix_len must stay 0 while interior clean_spans
+    //    still certifies both the 40-instance base block and the 80-instance unchanged retained layer.
+    let prev2 = rt.instances.clone();
+    rt.state.tail.set("v2-longer-streaming-tail");
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.instances.len(), prev2.len());
+    let p2 = rt
+        .upload_prefix_proof()
+        .expect("changed-length retained frame must emit UploadPrefixProof");
+    assert_ne!(p2.base_stream_gen, 0);
+    assert_eq!(p2.suffix_len, 0);
+    assert!(
+        p2.span_count >= 2,
+        "expected clean_spans for base block + retained layer, got {}",
+        p2.span_count
+    );
+    assert!(p2.total_clean_instances() >= 120);
+    for &sp in p2.clean_spans() {
+        assert!(same(
+            &rt.instances[sp.start as usize..sp.end as usize],
+            &prev2[sp.start as usize..sp.end as usize]
+        ));
+    }
+}

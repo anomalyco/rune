@@ -29,6 +29,7 @@ fn has(effects: &[Effect], target: Effect) -> bool {
 
 fn frame_done(animating: bool, editor: Option<EditorConfig>) -> Event {
     Event::FrameDone {
+        drew: true,
         animating,
         wake_after_secs: None,
         editor,

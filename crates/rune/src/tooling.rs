@@ -285,13 +285,15 @@ pub(crate) fn runtime_for_configured<S: 'static>(
         }
         crate::marks::mark("app.setup");
         let ((), setup, scene_windows) = crate::with_scene_setup_windows(|| {
-            crate::text::lend(&mut rt.text, || {
-                #[cfg(feature = "hot")]
-                if crate::hot::enabled() {
-                    crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
-                    return;
-                }
-                f(&mut rt.state, waker);
+            rt.in_turn_scope(|rt| {
+                crate::text::lend(&mut rt.text, || {
+                    #[cfg(feature = "hot")]
+                    if crate::hot::enabled() {
+                        crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
+                        return;
+                    }
+                    f(&mut rt.state, waker);
+                })
             })
         });
         rt.core_mut().frame.merge_scene_setup(setup);

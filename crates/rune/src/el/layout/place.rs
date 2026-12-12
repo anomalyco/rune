@@ -2,6 +2,15 @@
 
 use super::*;
 
+#[inline]
+fn finite_inset(v: f32) -> f32 {
+    if v.is_finite() {
+        if v == 0.0 { 0.0 } else { v }
+    } else {
+        0.0
+    }
+}
+
 macro_rules! taffy_enum {
     ($(
         $(#[$emeta:meta])*
@@ -378,6 +387,23 @@ impl El {
         /// Out of flow, positioned at `left, top` inside the parent's padding box.
         [style(set_absolute_inset)] absolute / set_absolute(left: f32, top: f32) =>
             Rect { left: length(left), top: length(top), right: auto(), bottom: auto() };
+        /// Out of flow, positioned at fractions `left, top` of the parent's padding box (`0.5` is
+        /// `50%`, negative values overhang outside the edge; non-finite values clamp to `0.0`).
+        ///
+        /// ```
+        /// # use rune::{col, el};
+        /// # let _ =
+        /// col().w_full().h(40.0).child(
+        ///     el().absolute_frac(0.375, 0.0).size(2.0, 40.0),
+        /// )
+        /// # ;
+        /// ```
+        [style(set_absolute_inset)] absolute_frac / set_absolute_frac(left: f32, top: f32) => Rect {
+            left: percent(finite_inset(left)),
+            top: percent(finite_inset(top)),
+            right: auto(),
+            bottom: auto(),
+        };
         /// Out of flow, pinned to the given edges of the parent's padding box (`None` leaves an
         /// edge free); pinning both opposite edges stretches the element between them.
         [fn(e)] pin / set_pin(left: Option<f32>, top: Option<f32>, right: Option<f32>, bottom: Option<f32>) => {
@@ -388,6 +414,66 @@ impl El {
                 right: edge(right),
                 bottom: edge(bottom),
             });
+        };
+        /// Out of flow, pinned to the given edges of the parent's padding box as fractions of its
+        /// width (`left`, `right`) and height (`top`, `bottom`); `None` leaves an edge free, and
+        /// pinning both opposite edges stretches the element between them. Negative finite values
+        /// overhang outside the edge; non-finite values clamp to `0.0`.
+        ///
+        /// ```
+        /// # use rune::{col, el};
+        /// # let _ =
+        /// col().w_full().h(40.0).child(
+        ///     el().pin_frac(Some(0.25), Some(0.0), Some(0.25), Some(0.0)),
+        /// )
+        /// # ;
+        /// ```
+        [fn(e)] pin_frac / set_pin_frac(left: Option<f32>, top: Option<f32>, right: Option<f32>, bottom: Option<f32>) => {
+            let edge = |v: Option<f32>| -> LengthPercentageAuto {
+                v.map_or(auto(), |f| percent(finite_inset(f)))
+            };
+            e.style.set_absolute_inset(Rect {
+                left: edge(left),
+                top: edge(top),
+                right: edge(right),
+                bottom: edge(bottom),
+            });
+        };
+        /// Out of flow, sets the `left` inset to fraction `f` of the parent's padding-box width
+        /// (`0.375` is `37.5%`), preserving the other three edges so fixed and fractional insets
+        /// compose (for example `.pin(None, Some(8.0), None, Some(8.0)).left_frac(0.375)`).
+        /// Negative finite values overhang outside the edge; non-finite values clamp to `0.0`.
+        [fn(e)] left_frac / set_left_frac(f: f32) => {
+            let mut inset = e.style.inset();
+            inset.left = percent(finite_inset(f));
+            e.style.set_absolute_inset(inset);
+        };
+        /// Out of flow, sets the `top` inset to fraction `f` of the parent's padding-box height
+        /// (`0.25` is `25%`), preserving the other three edges so fixed and fractional insets
+        /// compose. Negative finite values overhang outside the edge; non-finite values clamp to
+        /// `0.0`.
+        [fn(e)] top_frac / set_top_frac(f: f32) => {
+            let mut inset = e.style.inset();
+            inset.top = percent(finite_inset(f));
+            e.style.set_absolute_inset(inset);
+        };
+        /// Out of flow, sets the `right` inset to fraction `f` of the parent's padding-box width
+        /// (`0.25` is `25%`), preserving the other three edges so fixed and fractional insets
+        /// compose. Negative finite values overhang outside the edge; non-finite values clamp to
+        /// `0.0`.
+        [fn(e)] right_frac / set_right_frac(f: f32) => {
+            let mut inset = e.style.inset();
+            inset.right = percent(finite_inset(f));
+            e.style.set_absolute_inset(inset);
+        };
+        /// Out of flow, sets the `bottom` inset to fraction `f` of the parent's padding-box height
+        /// (`0.25` is `25%`), preserving the other three edges so fixed and fractional insets
+        /// compose. Negative finite values overhang outside the edge; non-finite values clamp to
+        /// `0.0`.
+        [fn(e)] bottom_frac / set_bottom_frac(f: f32) => {
+            let mut inset = e.style.inset();
+            inset.bottom = percent(finite_inset(f));
+            e.style.set_absolute_inset(inset);
         };
     }
 

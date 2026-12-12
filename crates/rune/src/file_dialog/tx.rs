@@ -5,13 +5,13 @@ use super::*;
 
 impl Tx {
     /// Show an Open dialog once this handler's frame is done. `on_answer` runs, as an action on
-    /// a later frame, with the chosen file, `Ok(None)` when the user cancels (or the window
-    /// hides or closes), or an error when no dialog could show: a second dialog asked for while
-    /// one is open, a window that stays hidden, an overlay, the web, or a build without the
-    /// `native-file-dialog` feature. Asked for in the same turn that shows a hidden window, it
-    /// shows with the window. The window keeps drawing and handling events while the dialog is
-    /// up: it's a sheet on macOS, owned by the window on Windows, and the desktop portal's
-    /// chooser on Linux.
+    /// a later frame, with the chosen file, `Ok(None)` when the user cancels (or the window or
+    /// overlay hides or closes), or an error when no dialog could show: a second dialog asked for
+    /// while one is open, a window or overlay that stays hidden, or a build without the
+    /// `native-file-dialog` feature. Asked for in the same turn that shows a hidden window or
+    /// overlay, it shows with it. From a regular window it presents as a sheet on macOS, owned by
+    /// the window on Windows, and parented to the focused window on Linux; from a desktop overlay
+    /// it opens standalone without attaching to or revealing the main window.
     ///
     /// ```
     /// # use std::path::PathBuf;

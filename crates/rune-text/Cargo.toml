@@ -75,6 +75,10 @@ fontique = { version = "0.12", default-features = false, features = ["std", "sys
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
 # links it unconditionally below for fetched WOFF2 web fonts.
 brotli-decompressor = { workspace = true, optional = true }
+# FreeType auto-hinter shaping tables stay enabled on native, mobile, and WASI targets;
+# browser `wasm32` drops `autohint_shaping` and falls back to the TrueType interpreter or unhinted
+# outlines (`outline.rs`).
+skrifa = { workspace = true, features = ["autohint_shaping"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).

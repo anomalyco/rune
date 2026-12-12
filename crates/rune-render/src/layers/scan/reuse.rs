@@ -22,6 +22,19 @@ impl Layers {
         if self.atlas_content_gen == 0 {
             self.atlas_content_gen = 1;
         }
+        self.blur_atlas.invalidate_render_reuse();
+    }
+
+    /// Bumps both `atlas_structural_gen` and `atlas_content_gen` when a glyph/outline atlas
+    /// undergoes a structural mutation (page grow/shrink/reset/rebind/eviction) that invalidates
+    /// existing UVs or bind groups.
+    #[inline]
+    pub fn bump_atlas_structural_gen(&mut self) {
+        self.atlas_structural_gen = self.atlas_structural_gen.wrapping_add(1);
+        if self.atlas_structural_gen == 0 {
+            self.atlas_structural_gen = 1;
+        }
+        self.bump_atlas_content_gen();
     }
 
     #[inline]
@@ -36,7 +49,32 @@ impl Layers {
                 t.invalidate_render_reuse();
             }
         }
+        for p in &mut self.blur_atlas.pages {
+            if p.rendered_image_mask != 0 {
+                p.invalidate_render_reuse();
+            }
+        }
         self.scroll_fade_blur.invalidate_image_reuse();
+    }
+
+    /// Advances only `image_structural_gen` when a structural image-atlas page mutation
+    /// (drop, unbind, resize/recreate, compaction, relocation, or ring rotation) already updates
+    /// per-page `image_content_gen` separately.
+    #[inline]
+    pub fn bump_image_structural_gen_only(&mut self) {
+        self.image_structural_gen = self.image_structural_gen.wrapping_add(1);
+        if self.image_structural_gen == 0 {
+            self.image_structural_gen = 1;
+        }
+    }
+
+    /// Bumps both `image_structural_gen` and `image_content_gen` when the image atlas undergoes a
+    /// structural mutation (page drop, unbind, resize/recreate, compaction, relocation, clear, or
+    /// prune) that invalidates existing UVs or bind groups.
+    #[inline]
+    pub fn bump_image_structural_gen(&mut self) {
+        self.bump_image_structural_gen_only();
+        self.bump_image_content_gen();
     }
 
     #[inline]
@@ -44,6 +82,7 @@ impl Layers {
         for t in self.targets.iter_mut().flatten() {
             t.invalidate_render_reuse();
         }
+        self.blur_atlas.invalidate_render_reuse();
         self.scroll_fade_blur.invalidate_render_reuse();
         self.drop_shadow.invalidate_render_reuse();
     }
@@ -117,7 +156,8 @@ impl Renderer {
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { .. }
                 | Disposition::Tiled { .. }
-                | Disposition::ScrollFadeBlur { .. } => return None,
+                | Disposition::ScrollFadeBlur { .. }
+                | Disposition::BlurAtlas { .. } => return None,
             };
             if !disp_rect.iter().all(|v| v.is_finite()) {
                 return None;
@@ -316,6 +356,53 @@ impl Renderer {
                     layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
                 }
                 _ => {}
+            }
+        }
+        let active_pages = self.layers.blur_atlas.active_pages;
+        for page_idx in 0..active_pages {
+            let slot_idx = self.layers.blur_atlas.pages[page_idx].capture.slab_slot.index();
+            let proj_ok = self.layers.slabs.projection_is_submitted(slot_idx, ctx);
+            let page = &mut self.layers.blur_atlas.pages[page_idx];
+            let valid = page.capture_valid
+                && page.rendered_fade_stops == fade_stops
+                && page.composite_binding == bindings;
+            let confirmed = valid
+                && proj_ok
+                && page.encode_sync.is_confirmed()
+                && !unsubmitted_flush
+                && !ctx.device_lost
+                && page.encoded_lost_gen == ctx.lost_gen
+                && page.encoded_error_gen == ctx.error_gen;
+            if confirmed {
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
+                page.skip_blur = true;
+            } else if valid {
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Full;
+                page.skip_blur = false;
+                page.encoded_lost_gen = ctx.lost_gen;
+                page.encoded_error_gen = ctx.error_gen;
+                page.encode_sync.invalidate();
+                self.layers.slabs.reupload_projection_if_unconfirmed(
+                    slot_idx,
+                    ctx,
+                    &mut self.layers.descriptor_commit,
+                );
+            } else {
+                page.invalidate_render_reuse();
+                self.layers.slabs.reupload_projection_if_unconfirmed(
+                    slot_idx,
+                    ctx,
+                    &mut self.layers.descriptor_commit,
+                );
+            }
+            for ts in self.layers.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
+                if self.layers.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
+                    self.layers.slabs.reupload_projection_if_unconfirmed(
+                        ts.slab_slot.index(),
+                        ctx,
+                        &mut self.layers.descriptor_commit,
+                    );
+                }
             }
         }
         self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);

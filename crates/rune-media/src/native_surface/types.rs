@@ -6,11 +6,11 @@ use super::android;
 use super::linux;
 #[cfg(target_os = "macos")]
 use super::macos;
+use super::release;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::web;
 #[cfg(target_os = "windows")]
 use super::windows;
-use super::release;
 pub use rune_image::{ColorInfo, Matrix, Transfer};
 use std::sync::Arc;
 
@@ -58,6 +58,116 @@ impl Format {
     }
 }
 
+/// Owned incremental dirty-rectangle metadata (`[x, y, width, height]` in coded buffer pixels)
+/// relative to an earlier `predecessor_frame_id` for [`ByteFrame`] sub-rectangle uploads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ByteFrameDelta {
+    pub dirty_rects: Option<Arc<[[u32; 4]]>>,
+    pub predecessor_frame_id: Option<u64>,
+}
+
+impl ByteFrameDelta {
+    /// Creates incremental delta metadata relative to `predecessor_frame_id`.
+    #[inline]
+    pub fn new(predecessor_frame_id: u64, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        Self {
+            dirty_rects: Some(dirty_rects.into()),
+            predecessor_frame_id: Some(predecessor_frame_id),
+        }
+    }
+
+    #[inline]
+    pub fn with_dirty_rects(self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        self.with_optional_dirty_rects(Some(dirty_rects.into()))
+    }
+
+    #[inline]
+    pub fn with_optional_dirty_rects(mut self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> Self {
+        self.dirty_rects = dirty_rects;
+        self
+    }
+
+    #[inline]
+    pub fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
+        self.predecessor_frame_id = Some(predecessor_frame_id);
+        self
+    }
+
+    #[inline]
+    pub fn with_optional_predecessor_frame_id(mut self, predecessor_frame_id: Option<u64>) -> Self {
+        self.predecessor_frame_id = predecessor_frame_id;
+        self
+    }
+
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        self.dirty_rects.is_none() && self.predecessor_frame_id.is_none()
+    }
+}
+
+/// Owned [`ByteFrame`] paired with incremental [`ByteFrameDelta`] metadata, keeping `ByteFrame`'s
+/// 5-field exhaustive literal layout untouched without any global pointer registry.
+pub struct DirtyByteFrame {
+    pub frame: ByteFrame,
+    pub delta: ByteFrameDelta,
+}
+
+impl DirtyByteFrame {
+    #[inline]
+    pub fn new(frame: ByteFrame, delta: ByteFrameDelta) -> Self {
+        Self { frame, delta }
+    }
+
+    #[inline]
+    pub fn with_dirty_rects(mut self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> Self {
+        self.delta = self.delta.with_dirty_rects(dirty_rects);
+        self
+    }
+
+    #[inline]
+    pub fn with_optional_dirty_rects(mut self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> Self {
+        self.delta = self.delta.with_optional_dirty_rects(dirty_rects);
+        self
+    }
+
+    #[inline]
+    pub fn with_predecessor_frame_id(mut self, predecessor_frame_id: u64) -> Self {
+        self.delta.predecessor_frame_id = Some(predecessor_frame_id);
+        self
+    }
+
+    #[inline]
+    pub fn with_optional_predecessor_frame_id(mut self, predecessor_frame_id: Option<u64>) -> Self {
+        self.delta.predecessor_frame_id = predecessor_frame_id;
+        self
+    }
+
+    #[inline]
+    pub fn dirty_rects(&self) -> Option<&Arc<[[u32; 4]]>> {
+        self.delta.dirty_rects.as_ref()
+    }
+
+    #[inline]
+    pub const fn predecessor_frame_id(&self) -> Option<u64> {
+        self.delta.predecessor_frame_id
+    }
+
+    #[inline]
+    pub fn into_parts(self) -> (ByteFrame, ByteFrameDelta) {
+        (self.frame, self.delta)
+    }
+}
+
+impl From<ByteFrame> for DirtyByteFrame {
+    #[inline]
+    fn from(frame: ByteFrame) -> Self {
+        Self {
+            frame,
+            delta: ByteFrameDelta::default(),
+        }
+    }
+}
+
 /// Immutable packed planes. Biplanar 4:2:0 (NV12/P010) plane 0 is Y, plane 1 is interleaved CbCr.
 pub struct ByteFrame {
     pub width: u32,
@@ -65,6 +175,71 @@ pub struct ByteFrame {
     pub format: Format,
     pub color: ColorInfo,
     pub planes: [Vec<u8>; 2],
+}
+
+impl ByteFrame {
+    /// Creates a packed CPU frame.
+    #[inline]
+    pub const fn new(
+        width: u32,
+        height: u32,
+        format: Format,
+        color: ColorInfo,
+        planes: [Vec<u8>; 2],
+    ) -> Self {
+        Self {
+            width,
+            height,
+            format,
+            color,
+            planes,
+        }
+    }
+
+    /// Pairs this frame with owned [`ByteFrameDelta`] metadata for incremental sub-rectangle upload.
+    #[inline]
+    pub fn with_delta(self, delta: ByteFrameDelta) -> DirtyByteFrame {
+        DirtyByteFrame { frame: self, delta }
+    }
+
+    /// Pairs this frame with changed buffer-space sub-rectangles (`[x, y, width, height]`).
+    #[inline]
+    pub fn with_dirty_rects(self, dirty_rects: impl Into<Arc<[[u32; 4]]>>) -> DirtyByteFrame {
+        self.with_optional_dirty_rects(Some(dirty_rects.into()))
+    }
+
+    /// Pairs this frame with optional changed buffer-space sub-rectangles (`[x, y, width, height]`).
+    #[inline]
+    pub fn with_optional_dirty_rects(self, dirty_rects: Option<Arc<[[u32; 4]]>>) -> DirtyByteFrame {
+        DirtyByteFrame {
+            frame: self,
+            delta: ByteFrameDelta {
+                dirty_rects,
+                predecessor_frame_id: None,
+            },
+        }
+    }
+
+    /// Pairs this frame with the `predecessor_frame_id` its dirty rectangles update.
+    #[inline]
+    pub fn with_predecessor_frame_id(self, predecessor_frame_id: u64) -> DirtyByteFrame {
+        self.with_optional_predecessor_frame_id(Some(predecessor_frame_id))
+    }
+
+    /// Pairs this frame with an optional `predecessor_frame_id` for incremental sub-uploads.
+    #[inline]
+    pub fn with_optional_predecessor_frame_id(
+        self,
+        predecessor_frame_id: Option<u64>,
+    ) -> DirtyByteFrame {
+        DirtyByteFrame {
+            frame: self,
+            delta: ByteFrameDelta {
+                dirty_rects: None,
+                predecessor_frame_id,
+            },
+        }
+    }
 }
 
 /// A browser `<video>` element whose current decoded frame is copied into a pooled `Rgba8Unorm`

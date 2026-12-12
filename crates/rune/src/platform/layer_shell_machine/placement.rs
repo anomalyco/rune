@@ -93,12 +93,52 @@ pub(crate) fn compute(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
+#[inline]
+fn place_unbounded_axis(p: f32, d: f32, dim: f32, policy: crate::PointerEdgePolicy) -> f32 {
+    let primary = p + d;
+    match policy {
+        crate::PointerEdgePolicy::Clamp => primary.max(0.0),
+        crate::PointerEdgePolicy::Flip => {
+            if primary >= 0.0 {
+                primary
+            } else {
+                let flipped = p - d - dim;
+                if flipped >= 0.0 { flipped } else { primary.max(0.0) }
+            }
+        }
+        crate::PointerEdgePolicy::AllowOverflow => primary,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn compute_with(
     at: Placement,
     placement: Option<OverlayPlacement>,
     layer: WaylandLayerConfig,
     output_area: Option<(f32, f32)>,
     pointer_anchor: Option<(f32, f32)>,
+) -> LayerGeometry {
+    compute_with_policy(
+        at,
+        placement,
+        layer,
+        output_area,
+        pointer_anchor,
+        crate::PointerEdgePolicy::Clamp,
+    )
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) fn compute_with_policy(
+    at: Placement,
+    placement: Option<OverlayPlacement>,
+    layer: WaylandLayerConfig,
+    output_area: Option<(f32, f32)>,
+    pointer_anchor: Option<(f32, f32)>,
+    policy: crate::PointerEdgePolicy,
 ) -> LayerGeometry {
     let exclusive_zone = layer.exclusive_zone.resolve(placement);
     match placement {
@@ -120,18 +160,21 @@ pub(crate) fn compute_with(
                 origin: Some((left as f32, top as f32)),
             }
         }
-        Some(OverlayPlacement::AtPointer { offset }) => {
+        Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
             let w = if at.size.0.is_finite() { at.size.0.max(1.0) } else { 1.0 };
             let h = if at.size.1.is_finite() { at.size.1.max(1.0) } else { 1.0 };
             let size = (w.ceil() as u32, h.ceil() as u32);
             match pointer_anchor {
                 Some((px, py)) if px.is_finite() && py.is_finite() => {
                     let (lx, ly) = match output_area {
-                        Some(area) => crate::overlay::options::clamp_at_pointer((w, h), offset, Some((px, py)), area),
+                        Some(area) => crate::overlay::options::place_at_pointer((w, h), offset, Some((px, py)), area, policy),
                         None => {
                             let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
                             let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
-                            ((px + dx).max(0.0), (py + dy).max(0.0))
+                            (
+                                place_unbounded_axis(px, dx, w, policy),
+                                place_unbounded_axis(py, dy, h, policy),
+                            )
                         }
                     };
                     let left = round_margin(lx);

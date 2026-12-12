@@ -1,18 +1,18 @@
 //! Deterministic multi-runtime isolation, per-runtime rest, and drop-cleanup tests (#4058).
 
-#[cfg(feature = "studio")]
+#[cfg(any(feature = "chart", feature = "code-editor"))]
 use std::cell::RefCell;
-#[cfg(feature = "studio")]
+#[cfg(any(feature = "chart", feature = "code-editor"))]
 use std::rc::{Rc, Weak};
 
 use rune::{Cursor, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el};
 
 use crate::budget::Budget;
-#[cfg(feature = "studio")]
+#[cfg(feature = "chart")]
 use crate::chart::{PlotWidths, plot_widths_slot};
-#[cfg(feature = "studio")]
+#[cfg(feature = "code-editor")]
 use crate::code_editor::{GutterCaches, gutter_caches_slot};
-#[cfg(feature = "studio")]
+#[cfg(feature = "code-editor")]
 use crate::{CodeLayoutHandle, CodeView, LineNumberGutter};
 use crate::{Dialog, FindBar, Kit, root};
 
@@ -141,7 +141,7 @@ fn dialog_active_drag_cursor_is_isolated_across_runtimes_with_same_key() {
     assert_eq!(rt_b.cursor(), Cursor::Grab, "dragging same-keyed dialog in rt_a must not leak cursor into rt_b");
 }
 
-#[cfg(feature = "studio")]
+#[cfg(feature = "chart")]
 #[test]
 fn plot_widths_isolate_rest_and_drop_per_runtime() {
     struct PlotApp {
@@ -228,7 +228,7 @@ fn shared_budget_preserves_both_live_windows_and_evicts_dropped_window() {
     .unwrap();
 }
 
-#[cfg(feature = "studio")]
+#[cfg(feature = "code-editor")]
 #[test]
 fn code_editor_gutter_caches_isolate_rest_and_drop_per_runtime() {
     struct GutterApp {
@@ -315,7 +315,7 @@ fn code_editor_gutter_caches_isolate_rest_and_drop_per_runtime() {
     .unwrap();
 }
 
-#[cfg(feature = "studio")]
+#[cfg(feature = "code-editor")]
 #[test]
 fn code_view_on_layout_wrap_widths_isolate_across_runtimes() {
     struct ViewApp {

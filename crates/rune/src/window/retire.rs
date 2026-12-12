@@ -229,6 +229,7 @@ impl Retire<Weak<Gpu>> {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         let released_damage = renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         let after = (!all).then(|| renderer.gpu_resource_usage_for(wid));
         let dropped_resources = before
@@ -289,6 +290,41 @@ impl Retire<Weak<Gpu>> {
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
+        let after = renderer.gpu_resource_usage_for(wid);
+        let dropped_resources = before
+            .as_ref()
+            .is_some_and(|b| gpu_resources_dropped(b, &after));
+        if !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                dropped_resources,
+            )
+        {
+            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        }
+        republish_residency(renderer, rt, detail, Some(after))
+    }
+
+    /// Post-close spare layer trim (`Tx::request_cold_trim`): trims `Layers::spare` down to the
+    /// warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets discrete or `<= 2` on iGPUs),
+    /// polls once non-blockingly on Intel DX12 if GPU targets dropped, and republishes residency.
+    pub(crate) fn trim_spare_to_warm(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+        detail: ResidencyDetail,
+    ) -> Option<LayerSurfacePools> {
+        let wid = rt.residency_window_id();
+        let watch_resource_drop = !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                true,
+            );
+        let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
+        renderer.trim_spare_to_warm();
         let after = renderer.gpu_resource_usage_for(wid);
         let dropped_resources = before
             .as_ref()

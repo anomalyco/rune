@@ -239,6 +239,7 @@ impl TestHost {
         let effects: Vec<_> = machine::step(
             &mut self.machine,
             Event::FrameDone {
+                drew: true,
                 animating: false,
                 wake_after_secs: None,
                 editor: ed.config,

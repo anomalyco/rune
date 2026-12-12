@@ -200,6 +200,53 @@ impl std::fmt::Debug for Grid {
     }
 }
 
+impl GridRow {
+    fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.line.retained_bytes(seen))
+            .saturating_add(self.cells.capacity().saturating_mul(std::mem::size_of::<GridCell>()))
+            .saturating_add(self.fills.capacity().saturating_mul(std::mem::size_of::<GridFill>()));
+        for cell in &self.cells {
+            bytes = bytes.saturating_add(cell.spec.retained_bytes(seen));
+        }
+        if let Some(shape) = &self.over {
+            bytes = bytes.saturating_add(shape.retained_bytes());
+        }
+        if let Ok(drawn) = self.drawn.try_borrow()
+            && let Some(d) = drawn.as_ref()
+        {
+            bytes = bytes
+                .saturating_add(d.instances.capacity().saturating_mul(std::mem::size_of::<crate::render::Instance>()))
+                .saturating_add(d.pages.capacity().saturating_mul(std::mem::size_of::<(u16, u32)>()));
+        }
+        if let Ok(laid) = self.laid.try_borrow()
+            && let Some(l) = laid.as_ref()
+        {
+            bytes = bytes.saturating_add(l.cells.capacity().saturating_mul(std::mem::size_of::<Rc<Layout<Ink>>>()));
+        }
+        bytes
+    }
+}
+
+impl Grid {
+    /// Approximate heap bytes owned by this [`Grid`] and its distinct [`GridRow`] entries
+    /// (excluding the enclosing `Rc` header).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let mut seen = crate::runtime::HashSet::default();
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.rows.capacity().saturating_mul(std::mem::size_of::<Rc<GridRow>>()));
+        for row in &self.rows {
+            if seen.insert(Rc::as_ptr(row).addr()) {
+                bytes = bytes
+                    .saturating_add(rc_hdr)
+                    .saturating_add(row.retained_bytes(&mut seen));
+            }
+        }
+        bytes
+    }
+}
+
 /// A terminal's screen: `rows` top to bottom, each `cell_h` points tall and `cols` columns of`
 /// `cell_w` points wide from the element's left edge. Size the element like any box; rows past its
 /// height are clipped by it as any content is. Accessibility reads it as a terminal with a

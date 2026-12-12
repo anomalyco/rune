@@ -297,6 +297,24 @@ impl RuntimeCore {
     /// spring glide (`tok::motion::GLIDE`, zero overshoot / double-bounce) directly onto the
     /// chosen snap target. Returns `true` when snapping handled the fling.
     pub(in crate::runtime) fn start_snap_fling(&mut self, id: NodeId, h: bool, offset_vel: f32) -> bool {
+        self.start_snap_fling_with_stop(
+            id,
+            h,
+            offset_vel,
+            crate::runtime::scroll_touch::DEFAULT_END_COAST_VEL,
+        )
+    }
+
+    /// Like [`Self::start_snap_fling`], projecting natural coast distance to `stop_vel` so
+    /// touchscreen flings (`TOUCH_END_COAST_VEL`) and programmatic/trackpad flings
+    /// (`DEFAULT_END_COAST_VEL`) match their respective coast stop thresholds.
+    pub(in crate::runtime) fn start_snap_fling_with_stop(
+        &mut self,
+        id: NodeId,
+        h: bool,
+        offset_vel: f32,
+        stop_vel: f32,
+    ) -> bool {
         let Some(&i) = self.tree.node_index.get(&id) else { return false };
         if !self.snap_axis_active(i, h) { return false; }
         let v = if offset_vel.is_finite() { offset_vel } else { 0.0 };
@@ -305,7 +323,7 @@ impl RuntimeCore {
             (cur, max, st.snap.target(h), self.cross_axis_state(i, h, st))
         }) else { return false };
         if cur < -1e-4 || cur > max + 1e-4 { return false; }
-        let intended = (cur + fling_distance(v)).clamp(0.0, max);
+        let intended = (cur + fling_distance_to(v, stop_vel)).clamp(0.0, max);
         let strategy = if v.abs() >= MIN_DIRECTIONAL_FLING {
             SnapStrategy::EndAndDirection { start: cur, intended, dir: f64::from(v.signum()) }
         } else {

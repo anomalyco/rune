@@ -582,8 +582,8 @@ fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
 }
 
 #[test]
-fn stage_times_72b_saturation_and_roundtrip_parity() {
-    assert_eq!(std::mem::size_of::<StageTimes>(), 72);
+fn stage_times_84b_saturation_and_roundtrip_parity() {
+    assert_eq!(std::mem::size_of::<StageTimes>(), 84);
 
     let mut st = StageTimes::default();
     st.add_stage(FrameStage::View, Duration::from_nanos(123_456));
@@ -629,4 +629,147 @@ fn stage_times_72b_saturation_and_roundtrip_parity() {
         mon.input_to_frame_p95(),
         Some(Duration::from_nanos(u64::from(u32::MAX - 1)))
     );
+}
+
+#[test]
+fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_count() {
+    assert_eq!(EXPORT_STAGE_COUNT, 21);
+    assert_eq!(STAGE_NAMES[17], "input");
+    assert_eq!(STAGE_NAMES[18], "motion");
+    assert_eq!(STAGE_NAMES[19], "a11y");
+    assert_eq!(STAGE_NAMES[20], "other");
+    assert_eq!(default_stage_group(FrameStage::Input), StageGroup::Host);
+    assert_eq!(default_stage_group(FrameStage::Motion), StageGroup::Host);
+    assert_eq!(default_stage_group(FrameStage::A11y), StageGroup::Host);
+
+    let mut reducer = crate::stages::AttemptReducer::default();
+    let base = rune::time::now();
+    // Redraw (0..5000 us)
+    //   Runtime (100..4900 us)
+    //     Input (200..1500 us)
+    //       Text (400..1000 us) -> 600 us exclusive Text; 700 us exclusive Input
+    //     Motion (2000..4500 us)
+    //       Text (2100..2600 us) -> 500 us exclusive Text
+    //       Paint (3000..4000 us) -> 1000 us exclusive Paint; 1000 us exclusive Motion
+    let events = [
+        (0, FrameStage::Redraw, StageBoundary::Begin),
+        (100, FrameStage::Runtime, StageBoundary::Begin),
+        (200, FrameStage::Input, StageBoundary::Begin),
+        (400, FrameStage::Text, StageBoundary::Begin),
+        (1_000, FrameStage::Text, StageBoundary::End),
+        (1_500, FrameStage::Input, StageBoundary::End),
+        (2_000, FrameStage::Motion, StageBoundary::Begin),
+        (2_100, FrameStage::Text, StageBoundary::Begin),
+        (2_600, FrameStage::Text, StageBoundary::End),
+        (3_000, FrameStage::Paint, StageBoundary::Begin),
+        (4_000, FrameStage::Paint, StageBoundary::End),
+        (4_500, FrameStage::Motion, StageBoundary::End),
+        (4_900, FrameStage::Runtime, StageBoundary::End),
+        (5_000, FrameStage::Redraw, StageBoundary::End),
+    ];
+    for (us, stage, boundary) in events {
+        reducer.on_stage_parts(t(base, us), stage, boundary, Some(7));
+    }
+    let (stages, _) = reducer.take_for_encoded(7);
+    let stages = stages.expect("balanced nested Input/Motion/Text attempt");
+    assert_eq!(stages.get(FrameStage::Redraw), Duration::from_micros(200));
+    assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
+    assert_eq!(stages.get(FrameStage::Input), Duration::from_micros(700));
+    assert_eq!(stages.get(FrameStage::Motion), Duration::from_micros(1_000));
+    assert_eq!(stages.get(FrameStage::Text), Duration::from_micros(1_100));
+    assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_000));
+    assert_eq!(stages.group(StageGroup::Host), Duration::from_micros(2_900));
+    assert_eq!(stages.total_exclusive_nanos(), 5_000_000);
+
+    // FrameStage::A11y records under StageGroup::Host and reports pretty label "A11y".
+    let mut a11y_reducer = crate::stages::AttemptReducer::default();
+    a11y_reducer.on_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 100), FrameStage::A11y, StageBoundary::Begin, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 850), FrameStage::A11y, StageBoundary::End, Some(8));
+    a11y_reducer.on_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(8));
+    let (a11y_stages, _) = a11y_reducer.take_for_encoded(8);
+    let a11y_stages = a11y_stages.expect("balanced A11y attempt");
+    assert_eq!(a11y_stages.get(FrameStage::A11y), Duration::from_micros(750));
+    assert_eq!(a11y_stages.get(FrameStage::Redraw), Duration::from_micros(250));
+    assert_eq!(a11y_stages.group(StageGroup::Host), Duration::from_micros(1_000));
+    assert_eq!(a11y_stages.largest_non_pacing_stage(), Some(FrameStage::A11y));
+}
+
+#[test]
+fn post_frame_a11y_stage_records_in_monitor_snapshots_and_export_ring() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    // Frame 1: Redraw + Layout closes and emits Encoded(1), THEN Host::a11y_turn emits
+    // FrameStage::A11y with seq = Some(1) (matching frame_reports.last_seq()).
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Layout, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 1_100), FrameStage::Layout, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_200), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(
+        t(base, 1_250),
+        1,
+        FrameOutcome::Drawn,
+        Some(4.0),
+        Some(2.0),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 1_300), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 4_800), FrameStage::A11y, StageBoundary::End, Some(1));
+
+    let latest1 = mon.latest_frame().expect("frame 1 recorded");
+    let snap1 = mon.snapshot(t(base, 5_000));
+    let st1 = latest1.stages.expect("frame 1 has StageTimes");
+    assert_eq!(st1.get(FrameStage::A11y), Duration::from_micros(3_500));
+    assert_eq!(st1.get(FrameStage::Layout), Duration::from_micros(1_000));
+    assert_eq!(
+        snap1.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(3_500)
+    );
+    assert_eq!(snap1.dominant_breach_stage(), Some(FrameStage::A11y));
+
+    // Frame 2: post-frame A11y emitted with seq = None also attaches to the latest drawn frame.
+    mon.observe_stage_parts(t(base, 10_000), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(base, 10_500), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(
+        t(base, 10_550),
+        2,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 10_600), FrameStage::A11y, StageBoundary::Begin, None);
+    mon.observe_stage_parts(t(base, 12_100), FrameStage::A11y, StageBoundary::End, None);
+
+    let latest2 = mon.latest_frame().expect("frame 2 recorded");
+    let snap2 = mon.snapshot(t(base, 13_000));
+    assert_eq!(
+        latest2.stages.expect("frame 2 stages").get(FrameStage::A11y),
+        Duration::from_micros(1_500)
+    );
+    assert_eq!(
+        snap2.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(2_500)
+    );
+
+    let export = mon.capture_export_at(
+        t(base, 13_000),
+        crate::ExportMeta::default(),
+        None,
+        "active",
+    );
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).expect("a11y index");
+    assert_eq!(export.frames.len(), 2);
+    assert_eq!(export.frames[0].stage_us(a11y_idx), 3_500);
+    assert_eq!(export.frames[1].stage_us(a11y_idx), 1_500);
 }

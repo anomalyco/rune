@@ -7,6 +7,8 @@ use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -25,6 +27,42 @@ use super::state::release_output;
 use super::{OutsidePixelSource, OutputGlobal, SharedGlobals};
 
 impl SharedGlobals {
+    /// Returns the shared `wl_subcompositor` (v1), lazily binding it at most once while
+    /// advertised.
+    pub(crate) fn subcompositor(&self) -> Option<WlSubcompositor> {
+        self.bind_singleton("wl_subcompositor", 1, |s| &mut s.subcompositor)
+    }
+
+    /// Creates a new `wl_surface` on the shared `wl_compositor` (only when `wl_subcompositor` is
+    /// advertised on this display), for use as a hosted Wayland `NativeView` subsurface.
+    pub(crate) fn create_native_view_surface(&self) -> Option<WlSurface> {
+        if self.is_dead() {
+            return None;
+        }
+        // Verify `wl_subcompositor` is available before allocating a surface so compositors
+        // without subsurfaces fail cleanly without leaking a `wl_surface`.
+        let _sub = self.subcompositor()?;
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(self.compositor.create_surface(&inner.queue.handle(), ()))
+    }
+
+    /// Attaches `surface` as a synchronized `wl_subsurface` child of `parent` using the shared
+    /// `wl_subcompositor`.
+    pub(crate) fn attach_subsurface(
+        &self,
+        surface: &WlSurface,
+        parent: &WlSurface,
+    ) -> Option<WlSubsurface> {
+        if self.is_dead() {
+            return None;
+        }
+        let subcompositor = self.subcompositor()?;
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sub = subcompositor.get_subsurface(surface, parent, &inner.queue.handle(), ());
+        sub.set_sync();
+        Some(sub)
+    }
+
     /// Returns the shared `wp_cursor_shape_manager_v1`, binding it at most once while advertised.
     pub(in crate::platform::layer_shell) fn cursor_shape_manager(&self) -> Option<WpCursorShapeManagerV1> {
         self.bind_singleton("wp_cursor_shape_manager_v1", 1, |s| &mut s.cursor_shapes)
@@ -392,6 +430,9 @@ impl SharedGlobals {
     pub(in crate::platform::layer_shell) fn optional_object_data(&self) -> Vec<(&'static str, std::sync::Weak<dyn wayland_backend::client::ObjectData>)> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
+        if let Some((_, p)) = &inner.state.subcompositor && let Some(d) = p.object_data() {
+            out.push(("wl_subcompositor", Arc::downgrade(d)));
+        }
         if let Some((_, p)) = &inner.state.cursor_shapes && let Some(d) = p.object_data() {
             out.push(("cursor_shape_manager", Arc::downgrade(d)));
         }

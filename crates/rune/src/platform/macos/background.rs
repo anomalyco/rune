@@ -2,6 +2,26 @@
 //! so newly exposed bands during zoom or live resize match the painted surface instead of flashing
 //! AppKit's default light `windowBackgroundColor`.
 
+/// Sanitizes a single color channel, optionally sRGB-encoding linear-light input and clamping to
+/// SDR `[0.0, 1.0]`. Non-finite channels sanitize to `0.0`, and `-0.0` normalizes to `+0.0` for
+/// stable equality and bit comparison.
+#[inline]
+fn sanitize_channel(raw: f32, encode: bool, clamp_sdr: bool) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let encoded = if encode {
+        crate::color::extended_srgb_encode(raw)
+    } else {
+        raw
+    };
+    if !encoded.is_finite() {
+        return 0.0;
+    }
+    let clamped = if clamp_sdr { encoded.clamp(0.0, 1.0) } else { encoded };
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
 /// Converts a runtime clear color (`RuntimeCore::clear_color()`) into encoded `[r, g, b, 1.0]`
 /// channels for `NSWindow::setBackgroundColor:` (`NSColor::colorWithSRGBRed_green_blue_alpha` for
 /// managed sRGB / extended sRGB, or `NSColor::colorWithDeviceRed_green_blue_alpha` for unmanaged
@@ -18,22 +38,36 @@
 /// - Non-finite channels sanitize to `0.0`, and `-0.0` normalizes to `+0.0` for stable bit
 ///   comparison.
 pub(crate) fn clear_color_to_srgb(clear: [f32; 4], srgb_blend: bool, wide_color: bool) -> [f32; 4] {
-    let channel = |raw: f32| -> f32 {
-        if !raw.is_finite() {
-            return 0.0;
-        }
-        let encoded = if srgb_blend {
-            raw
-        } else {
-            crate::color::extended_srgb_encode(raw)
-        };
-        if !encoded.is_finite() {
-            return 0.0;
-        }
-        let clamped = if wide_color { encoded } else { encoded.clamp(0.0, 1.0) };
-        if clamped == 0.0 { 0.0 } else { clamped }
-    };
-    [channel(clear[0]), channel(clear[1]), channel(clear[2]), 1.0]
+    let encode = !srgb_blend;
+    let clamp_sdr = !wide_color;
+    [
+        sanitize_channel(clear[0], encode, clamp_sdr),
+        sanitize_channel(clear[1], encode, clamp_sdr),
+        sanitize_channel(clear[2], encode, clamp_sdr),
+        1.0,
+    ]
+}
+
+/// Converts a linear-light [`crate::Color`] into encoded straight-alpha `[r, g, b, a]` channels
+/// for AppKit / Core Animation (`NSColor::colorWithSRGBRed_green_blue_alpha` for managed sRGB /
+/// extended sRGB, or `NSColor::colorWithDeviceRed_green_blue_alpha` for unmanaged SDR).
+///
+/// - Encodes RGB channels with [`crate::color::extended_srgb_encode`], matching GPU fallback
+///   [`crate::Color::premul_srgb`].
+/// - Non-wide-color surfaces clamp RGB to `[0.0, 1.0]`, matching an 8-bit SDR swap chain;
+///   wide-color surfaces preserve finite extended-sRGB values outside `[0.0, 1.0]` (such as
+///   Display P3).
+/// - Straight alpha stays unencoded and clamped to `[0.0, 1.0]`.
+/// - Non-finite (`NaN` / `±INFINITY`) channels sanitize to `0.0`, and `-0.0` normalizes to
+///   `+0.0` so resolved values compare cleanly without `NaN != NaN` churn.
+pub(crate) fn linear_color_to_srgb(color: crate::Color, wide_color: bool) -> [f32; 4] {
+    let clamp_sdr = !wide_color;
+    [
+        sanitize_channel(color.r, true, clamp_sdr),
+        sanitize_channel(color.g, true, clamp_sdr),
+        sanitize_channel(color.b, true, clamp_sdr),
+        sanitize_channel(color.a, false, true),
+    ]
 }
 
 /// Target `NSColor` color space for `NSWindow::setBackgroundColor:`.
@@ -147,11 +181,80 @@ impl WindowBackgroundSync {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod native {
-    use objc2_app_kit::{NSColor, NSWindow};
-    use objc2_core_foundation::CGFloat;
+    use std::ptr::NonNull;
+
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSColor, NSColorSpace, NSWindow};
+    use objc2_core_foundation::{CFRetained, CGFloat};
+    use objc2_core_graphics::{
+        CGColor, CGColorSpace, kCGColorSpaceExtendedSRGB, kCGColorSpaceSRGB,
+    };
 
     use super::{BackgroundColorSpace, WindowBackground};
+
+    #[inline]
+    fn has_extended_rgb(rgba: [f32; 4]) -> bool {
+        rgba[..3].iter().any(|&c| !(0.0..=1.0).contains(&c))
+    }
+
+    /// Constructs an AppKit `NSColor` from encoded straight-alpha `[r, g, b, a]` channels in
+    /// `space`:
+    /// - `BackgroundColorSpace::Srgb` with out-of-`[0, 1]` RGB explicitly uses
+    ///   `NSColorSpace::extendedSRGBColorSpace()` so Display P3 / wide-color channels stay
+    ///   unclamped across macOS SDKs (including macOS 27, where
+    ///   `colorWithSRGBRed:green:blue:alpha:` returns `sRGBColorSpace` and clamps on `.CGColor`).
+    /// - `BackgroundColorSpace::Srgb` within `[0, 1]` uses `colorWithSRGBRed:green:blue:alpha:`.
+    /// - `BackgroundColorSpace::DeviceRgb` uses `colorWithDeviceRed:green:blue:alpha:`.
+    pub(super) fn ns_color(rgba: [f32; 4], space: BackgroundColorSpace) -> Retained<NSColor> {
+        let comps: [CGFloat; 4] = rgba.map(|c| f64::from(c) as CGFloat);
+        match space {
+            BackgroundColorSpace::Srgb if has_extended_rgb(rgba) => {
+                let cs = NSColorSpace::extendedSRGBColorSpace();
+                // SAFETY: `comps` is a live 4-element `CGFloat` array matching
+                // `extendedSRGBColorSpace` (3 color components + alpha = 4).
+                unsafe {
+                    NSColor::colorWithColorSpace_components_count(
+                        &cs,
+                        NonNull::from(&comps).cast::<CGFloat>(),
+                        4,
+                    )
+                }
+            }
+            BackgroundColorSpace::Srgb => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(comps[0], comps[1], comps[2], comps[3])
+            }
+            BackgroundColorSpace::DeviceRgb => {
+                NSColor::colorWithDeviceRed_green_blue_alpha(comps[0], comps[1], comps[2], comps[3])
+            }
+        }
+    }
+
+    /// Constructs a CoreGraphics `CGColor` directly from encoded straight-alpha `[r, g, b, a]`
+    /// channels in `space`, bypassing `-[NSColor CGColor]` so `DeviceRgb` stays
+    /// `kCGColorSpaceDeviceRGB` and extended-sRGB Display P3 channels stay unclamped in
+    /// `kCGColorSpaceExtendedSRGB` across macOS SDKs.
+    pub(crate) fn cg_color(
+        rgba: [f32; 4],
+        space: BackgroundColorSpace,
+    ) -> Option<CFRetained<CGColor>> {
+        let cs = match space {
+            BackgroundColorSpace::DeviceRgb => CGColorSpace::new_device_rgb(),
+            BackgroundColorSpace::Srgb if has_extended_rgb(rgba) => {
+                // SAFETY: `kCGColorSpaceExtendedSRGB` is an immutable CoreGraphics static constant.
+                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB }))
+            }
+            BackgroundColorSpace::Srgb => {
+                // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static constant.
+                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            }
+        }?;
+        let comps: [CGFloat; 4] = rgba.map(|c| f64::from(c) as CGFloat);
+        // SAFETY: `comps` is a live 4-element `CGFloat` array matching the 3-channel RGB + alpha
+        // layout of `cs`; `CGColorCreate` copies the components synchronously.
+        unsafe { CGColor::new(Some(&cs), comps.as_ptr()) }
+    }
 
     /// Small seam over `NSWindow` so macOS unit tests verify `NSWindow::setBackgroundColor:`
     /// and the `isOpaque` guard without opening a visible window.
@@ -180,13 +283,7 @@ mod native {
         if !target.is_opaque() {
             return false;
         }
-        let [r, g, b, a] = bg.rgba.map(|c| f64::from(c) as CGFloat);
-        let color = match bg.space {
-            BackgroundColorSpace::Srgb => NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a),
-            BackgroundColorSpace::DeviceRgb => {
-                NSColor::colorWithDeviceRed_green_blue_alpha(r, g, b, a)
-            }
-        };
+        let color = ns_color(bg.rgba, bg.space);
         target.set_background_color(&color);
         true
     }
@@ -205,7 +302,7 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::apply_window_background;
+pub(crate) use native::{apply_window_background, cg_color};
 
 #[cfg(test)]
 #[path = "background_tests.rs"]

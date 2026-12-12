@@ -3,11 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use super::cull::{CullScratch, Runs, UnitBlock};
 #[cfg(not(target_arch = "wasm32"))]
 use super::cull::{LoopUnitsState, PresentBaseline};
-use super::cull::{CullScratch, Runs, UnitBlock};
 use super::hazards::{BlurHazard, LayerHazard, RetainedHazards};
-use super::retained::{ClearQuadCache, Retained, RetainedDamagePolicy, RetainedEvent, RetainedState};
+use super::retained::{
+    ClearQuadCache, Retained, RetainedDamagePolicy, RetainedEvent, RetainedState,
+};
 use super::{DamageState, Instance, MAX_RECTS, Renderer, Slots, lock};
 
 /// Rust-heap breakdown gauge tracking partial-damage CPU scratch (`CullScratch`, `HazardScratch`,
@@ -16,10 +18,15 @@ pub static DAMAGE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.
 
 #[inline]
 pub(super) fn runs_heap_bytes(runs: &Runs) -> usize {
-    let outer = runs.capacity().saturating_mul(std::mem::size_of::<Vec<std::ops::Range<u32>>>());
+    let outer = runs
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Vec<std::ops::Range<u32>>>());
     let inner: usize = runs
         .iter()
-        .map(|r| r.capacity().saturating_mul(std::mem::size_of::<std::ops::Range<u32>>()))
+        .map(|r| {
+            r.capacity()
+                .saturating_mul(std::mem::size_of::<std::ops::Range<u32>>())
+        })
         .sum();
     outer.saturating_add(inner)
 }
@@ -164,7 +171,10 @@ impl DamageState {
         let cycle_cull = self.cycle.as_ref().and_then(|(_, res)| res.as_ref().ok());
         let cycle_runs_ptr = cycle_cull.map(|cull| std::sync::Arc::as_ptr(&cull.1));
         let cycle_bytes = cycle_cull.map_or(0, |cull| {
-            let rects = cull.0.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>());
+            let rects = cull
+                .0
+                .capacity()
+                .saturating_mul(std::mem::size_of::<[u32; 4]>());
             let runs = if Some(std::sync::Arc::as_ptr(&cull.1)) == scratch_runs_ptr {
                 0
             } else {
@@ -181,10 +191,11 @@ impl DamageState {
             }
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let loop_units_bytes = self
-            .loop_units
-            .heap_bytes()
-            .saturating_add(self.filtered_patched.capacity().saturating_mul(std::mem::size_of::<u32>()));
+        let loop_units_bytes = self.loop_units.heap_bytes().saturating_add(
+            self.filtered_patched
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>()),
+        );
         #[cfg(target_arch = "wasm32")]
         let loop_units_bytes = 0;
         self.scratch
@@ -243,8 +254,13 @@ impl DamageState {
         self.armed.shrink_to_fit();
         self.scratch.clear_and_shrink();
         self.hazard_scratch.clear_and_shrink();
-        (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) =
-            (false, false, Slots::Off, false, Default::default());
+        (
+            self.layers_reached,
+            self.loop_armed,
+            self.slots,
+            self.use_copy,
+            self.last_restore,
+        ) = (false, false, Slots::Off, false, Default::default());
         self.copy_ring.reset();
         self.copy_ring_target = super::CopyRingTarget::NonPreserving;
         self.last_copy_plan = Default::default();
@@ -253,8 +269,17 @@ impl DamageState {
         self.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            (self.loop_units, self.pixel, self.looped, self.present_baseline) =
-                (LoopUnitsState::Unsynced, None, false, PresentBaseline::Stale);
+            (
+                self.loop_units,
+                self.pixel,
+                self.looped,
+                self.present_baseline,
+            ) = (
+                LoopUnitsState::Unsynced,
+                None,
+                false,
+                PresentBaseline::Stale,
+            );
             self.filtered_patched.clear();
             self.filtered_patched.shrink_to_fit();
         }
@@ -305,14 +330,110 @@ impl Renderer {
         dropped
     }
 
-    /// Drops `RetainedState::Current`/`Behind` during periodic active soft trim (`trim_unused`)
-    /// once `ACTIVE_TRIM_RELEASE_FRAMES` drawn frames have elapsed without a `KeptDraw::Partial`
-    /// draw, returning `true` if an allocated texture was released. Keeps blit/clear pipelines warm.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn trim_damage_active(&mut self) -> bool {
+    /// Records native window focus transitions on retained partial damage (`false` arms the
+    /// `2 s` sustained-unfocus release timer; `true` clears it and resumes normal priming).
+    pub fn set_window_focused(&mut self, focused: bool) -> bool {
+        self.set_window_focused_at(focused, rune_core::time::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_window_focused`].
+    pub fn set_window_focused_at(&mut self, focused: bool, now: rune_core::time::Instant) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let policy = d.policy;
-        let (_, retired) = d.retained.step_with_policy(RetainedEvent::ActiveTrim, policy);
+        let (_, retired) = d
+            .retained
+            .step_with_clock(RetainedEvent::WindowFocus { focused }, policy, || now);
+        let dropped = retired.is_some();
+        if dropped {
+            d.copy_ring.reset();
+            d.sync_gauge();
+        }
+        drop(retired);
+        dropped
+    }
+
+    /// Whether the window has been unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`),
+    /// avoiding `time::now()` while the window is focused.
+    #[inline]
+    pub fn is_damage_sustained_unfocused(&self) -> bool {
+        lock(&self.damage)
+            .retained
+            .unfocused_since()
+            .is_some_and(|since| {
+                rune_core::time::now().saturating_duration_since(since)
+                    >= super::retained::UNFOCUSED_RETAINED_RELEASE_AFTER
+            })
+    }
+
+    /// Whether the window has been unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`).
+    #[inline]
+    pub fn is_damage_sustained_unfocused_at(&self, now: rune_core::time::Instant) -> bool {
+        lock(&self.damage).retained.is_sustained_unfocused(now)
+    }
+
+    /// Records native window focus changes on the renderer and immediately reclaims retained
+    /// damage and spare layers if the window has already been unfocused for `>= 2 s`.
+    pub fn on_window_focus(&mut self, focused: bool) -> bool {
+        let now = rune_core::time::now();
+        let dropped = self.set_window_focused_at(focused, now);
+        if !focused && (dropped || self.is_damage_sustained_unfocused_at(now)) {
+            return self.trim_unfocused_resources(now) || dropped;
+        }
+        dropped
+    }
+
+    /// Fast per-frame production check: once an unfocused window crosses the `2 s` threshold and
+    /// still holds `retained_damage` or spare layers, releases both immediately (zero `time::now`
+    /// cost while focused).
+    #[inline]
+    pub(crate) fn maybe_trim_unfocused_resources(&mut self) -> bool {
+        let now = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            let Some(since) = d.retained.unfocused_since() else {
+                return false;
+            };
+            if d.retained.as_allocated().is_none() && self.layers.spare.is_empty() {
+                return false;
+            }
+            let now = rune_core::time::now();
+            if now.saturating_duration_since(since)
+                < super::retained::UNFOCUSED_RETAINED_RELEASE_AFTER
+            {
+                return false;
+            }
+            now
+        };
+        self.trim_unfocused_resources(now)
+    }
+
+    /// Releases retained partial damage and all spare layer targets once the window has been
+    /// unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`) or active damage expires.
+    pub fn trim_unfocused_resources(&mut self, now: rune_core::time::Instant) -> bool {
+        let sustained = self.is_damage_sustained_unfocused_at(now);
+        let dropped_damage = self.trim_damage_active_at(now);
+        let had_spares = !self.layers.spare.is_empty();
+        if sustained || dropped_damage {
+            self.layers.trim_spare(0);
+            self.trim_layer_slabs();
+            self.sync_layers_and_staging_gauges();
+        }
+        dropped_damage || (sustained && had_spares)
+    }
+
+    /// Releases stale damage and resets the copy ring after `16` non-partial draws,
+    /// `4 s` behind or current without a partial draw, or `2 s` of window unfocus.
+    /// Blit/clear pipelines stay warm.
+    pub fn trim_damage_active(&mut self) -> bool {
+        self.trim_damage_active_at(rune_core::time::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::trim_damage_active`].
+    pub fn trim_damage_active_at(&mut self, now: rune_core::time::Instant) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let policy = d.policy;
+        let (_, retired) = d
+            .retained
+            .step_with_clock(RetainedEvent::ActiveTrim, policy, || now);
         let dropped = retired.is_some();
         let retired_scroll = if dropped {
             d.copy_ring.reset();
@@ -376,7 +497,11 @@ impl Renderer {
             Some(b) => (crate::residency::texture_logical_bytes(&b.texture), 2u32),
             None => (0, 1u32),
         };
-        Some((base.saturating_add(scroll), count, d.retained.as_current().is_some()))
+        Some((
+            base.saturating_add(scroll),
+            count,
+            d.retained.as_current().is_some(),
+        ))
     }
 
     /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).

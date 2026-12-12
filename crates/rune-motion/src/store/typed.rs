@@ -5,7 +5,9 @@ impl AnimationStore {
     /// Sets a value immediately: direct manipulation, no animation, cancels anything running.
     /// The first `set` or `animate` of a property creates its track.
     pub fn set<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, value: T) -> TrackId {
-        self.set_changed(node, prop, value).0
+        let id = self.set_changed(node, prop, value).0;
+        self.set_scene_owned(id, false);
+        id
     }
 
     /// [`set`](Self::set), and whether it changed anything: setting a track already at rest on
@@ -19,7 +21,7 @@ impl AnimationStore {
                 return (self.id_of(t as usize), false);
             }
         }
-        let t = self.ensure(node, prop.id, prop.class, v);
+        let (t, _) = self.ensure(node, prop.id, prop.class, v);
         self.set_raw(t, v);
         (self.id_of(t as usize), true)
     }
@@ -77,7 +79,9 @@ impl AnimationStore {
         target: T,
         anim: impl Into<Anim>,
     ) -> TrackId {
-        self.animate_changed(node, prop, target, anim.into()).0
+        let id = self.animate_changed(node, prop, target, anim.into()).0;
+        self.set_scene_owned(id, false);
+        id
     }
 
     /// [`animate`](Self::animate), and whether it changed anything (an unchanged target doesn't).
@@ -104,9 +108,15 @@ impl AnimationStore {
     ) -> TrackId {
         let v = lanes(&target);
         let vel = lanes(&velocity);
-        let t = self.ensure(node, prop.id, prop.class, &v[..T::LANES]) as usize;
-        self.animate_raw(t, &v[..T::LANES], anim.into(), Some(&vel[..T::LANES]));
-        self.id_of(t)
+        let (t, created) = self.ensure(node, prop.id, prop.class, &v[..T::LANES]);
+        let t = t as usize;
+        let changed = self.animate_raw(t, &v[..T::LANES], anim.into(), Some(&vel[..T::LANES]));
+        if created && !changed {
+            self.mark_set_touched(t);
+        }
+        let id = self.id_of(t);
+        self.set_scene_owned(id, false);
+        id
     }
 
     /// Hands a released gesture to physics, from its current value and the given velocity.
@@ -330,7 +340,7 @@ impl AnimationStore {
 
     /// Is this exact track (not a reused slot) alive?
     pub fn contains(&self, id: TrackId) -> bool {
-        self.t_meta.get(id.index as usize).is_some_and(|m| m.alive && m.generation == id.generation)
+        self.t_meta.get(id.index as usize).is_some_and(|m| m.is_alive() && m.generation == id.generation)
     }
 
     /// True once the track is at rest (or gone).

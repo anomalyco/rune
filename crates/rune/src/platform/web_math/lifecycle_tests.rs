@@ -168,7 +168,7 @@ fn shared_island_runtime_runs_on_quit_with_scoped_quitting_and_clears_after() {
     assert!(!crate::quitting());
     assert_eq!(crate::quit_reason(), None);
 
-    let state = primary.state.state.borrow();
+    let state = primary.state.borrow();
     assert_eq!(state.flushes, 1);
     assert_eq!(state.saw_quitting, vec![(true, Some(QuitReason::User))]);
     drop(state);
@@ -178,5 +178,5 @@ fn shared_island_runtime_runs_on_quit_with_scoped_quitting_and_clears_after() {
     let sibling_spec = crate::WebIsland::new("side", |_, _| el());
     let mut sibling = primary.spawn_sibling(&sibling_spec, (200.0, 100.0), Env::default(), Arc::new(|| {}));
     assert!(!sibling.run_on_quit());
-    assert_eq!(primary.state.state.borrow().flushes, 1);
+    assert_eq!(primary.state.borrow().flushes, 1);
 }

@@ -54,7 +54,9 @@ fn video_containers_follow_the_extension() {
 }
 
 #[test]
-fn default_8bit_sdr_ffmpeg_argv_is_bit_for_bit_unchanged() {
+fn default_8bit_sdr_ffmpeg_argv_stamps_bt709_frame_and_container_tags() {
+    let bt709_vf = "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
+
     let mp4 = ffmpeg_args(Path::new("out.mp4"), (1920, 1080), 60.0, false).unwrap();
     assert_eq!(
         mp4,
@@ -62,7 +64,7 @@ fn default_8bit_sdr_ffmpeg_argv_is_bit_for_bit_unchanged() {
             "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1920x1080", "-r", "60", "-i", "-",
             "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-vf", bt709_vf,
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-movflags", "+faststart", "out.mp4",
         ]
@@ -76,7 +78,7 @@ fn default_8bit_sdr_ffmpeg_argv_is_bit_for_bit_unchanged() {
             "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1920x1080", "-r", "60", "-i", "-",
             "-c:v", "libx264", "-preset", "slow", "-crf", "22",
             "-g", "1", "-keyint_min", "1", "-sc_threshold", "0", "-map_metadata", "-1",
-            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-vf", bt709_vf,
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-movflags", "+faststart", "out.mp4",
         ]
@@ -89,7 +91,8 @@ fn default_8bit_sdr_ffmpeg_argv_is_bit_for_bit_unchanged() {
             "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1920x1080", "-r", "24", "-i", "-",
             "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
-            "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-vendor", "apl0",
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-vendor", "apl0",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "out.mov",
         ]
@@ -103,7 +106,7 @@ fn default_8bit_sdr_ffmpeg_argv_is_bit_for_bit_unchanged() {
             "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "640x480", "-r", "30", "-i", "-",
             "-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "1",
             "-deadline", "good", "-cpu-used", "4",
-            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-vf", bt709_vf,
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-g", "1", "out.webm",
         ]
@@ -164,7 +167,10 @@ fn high_depth_hevc_prores_vp9_and_hdr_metadata_argv() {
     assert_eq!(arg_value(&hevc_10, "-profile:v"), "main10");
     assert_eq!(arg_value(&hevc_10, "-crf"), "14");
     assert_eq!(arg_value(&hevc_10, "-tag:v"), "hvc1");
-    assert!(arg_value(&hevc_10, "-vf").contains("format=yuv420p10le"));
+    assert_eq!(
+        arg_value(&hevc_10, "-vf"),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    );
     assert_eq!(arg_value(&hevc_10, "-movflags"), "+faststart");
 
     // 8-bit SDR --codec hevc uses rgba input and yuv420p output without main10 profile.
@@ -180,10 +186,13 @@ fn high_depth_hevc_prores_vp9_and_hdr_metadata_argv() {
     assert_eq!(arg_value(&hevc_8, "-b:v"), "12M");
     assert!(!hevc_8.iter().any(|s| s == "-crf"));
     assert!(!hevc_8.iter().any(|s| s == "-profile:v"));
-    assert!(arg_value(&hevc_8, "-vf").contains("format=yuv420p"));
+    assert_eq!(
+        arg_value(&hevc_8, "-vf"),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    );
     assert_eq!(arg_value(&hevc_8, "-tag:v"), "hvc1");
 
-    // BT.2020 PQ HDR .mp4 defaults to HEVC Main 10 with ST 2084 / BT.2020 metadata.
+    // BT.2020 PQ HDR .mp4 defaults to HEVC Main 10 with ST 2084 / BT.2020 frame + output tags.
     let pq_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
     let hdr_pq = ffmpeg_args_with(
         Path::new("hdr10.mp4"),
@@ -200,10 +209,32 @@ fn high_depth_hevc_prores_vp9_and_hdr_metadata_argv() {
     assert_eq!(arg_value(&hdr_pq, "-color_trc"), "smpte2084");
     assert_eq!(arg_value(&hdr_pq, "-colorspace"), "bt2020nc");
     assert_eq!(arg_value(&hdr_pq, "-color_range"), "tv");
-    assert!(arg_value(&hdr_pq, "-vf").contains("out_color_matrix=bt2020:out_range=tv,format=yuv420p10le"));
+    assert_eq!(
+        arg_value(&hdr_pq, "-vf"),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+    );
+
+    // BT.2020 HLG HDR .mp4 defaults to HEVC Main 10 with ARIB STD-B67 / BT.2020 frame + output tags.
+    let hlg_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
+    let hdr_hlg_mp4 = ffmpeg_args_with(
+        Path::new("hlg.mp4"),
+        (1920, 1080),
+        60.0,
+        &VideoConfig { high_depth: true, color: hlg_color, ..VideoConfig::default() },
+    )
+    .unwrap();
+    assert_eq!(arg_value(&hdr_hlg_mp4, "-c:v"), "libx265");
+    assert_eq!(arg_value(&hdr_hlg_mp4, "-profile:v"), "main10");
+    assert_eq!(arg_value(&hdr_hlg_mp4, "-color_primaries"), "bt2020");
+    assert_eq!(arg_value(&hdr_hlg_mp4, "-color_trc"), "arib-std-b67");
+    assert_eq!(arg_value(&hdr_hlg_mp4, "-colorspace"), "bt2020nc");
+    assert_eq!(arg_value(&hdr_hlg_mp4, "-color_range"), "tv");
+    assert_eq!(
+        arg_value(&hdr_hlg_mp4, "-vf"),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+    );
 
     // BT.2020 HLG HDR .mov tags ARIB STD-B67 + BT.2020 NCL + TV range.
-    let hlg_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
     let hdr_hlg = ffmpeg_args_with(
         Path::new("hlg.mov"),
         (1920, 1080),
@@ -218,9 +249,12 @@ fn high_depth_hevc_prores_vp9_and_hdr_metadata_argv() {
     assert_eq!(arg_value(&hdr_hlg, "-color_trc"), "arib-std-b67");
     assert_eq!(arg_value(&hdr_hlg, "-colorspace"), "bt2020nc");
     assert_eq!(arg_value(&hdr_hlg, "-color_range"), "tv");
-    assert!(arg_value(&hdr_hlg, "-vf").contains("out_color_matrix=bt2020:out_range=tv"));
+    assert_eq!(
+        arg_value(&hdr_hlg, "-vf"),
+        "scale=out_color_matrix=bt2020:out_range=tv,setparams=range=tv:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+    );
 
-    // High-depth .webm uses VP9 Profile 2 + yuv420p10le.
+    // High-depth .webm uses VP9 Profile 2 + yuv420p10le (SDR and HDR PQ).
     let webm_10 = ffmpeg_args_with(
         Path::new("clip.webm"),
         (1280, 720),
@@ -232,7 +266,45 @@ fn high_depth_hevc_prores_vp9_and_hdr_metadata_argv() {
     assert_eq!(arg_value(&webm_10, "-c:v"), "libvpx-vp9");
     assert_eq!(arg_value(&webm_10, "-profile:v"), "2");
     assert_eq!(arg_value(&webm_10, "-crf"), "24");
-    assert!(arg_value(&webm_10, "-vf").contains("format=yuv420p10le"));
+    assert_eq!(
+        arg_value(&webm_10, "-vf"),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    );
+
+    let webm_hdr_pq = ffmpeg_args_with(
+        Path::new("hdr.webm"),
+        (1280, 720),
+        30.0,
+        &VideoConfig { high_depth: true, color: pq_color, ..VideoConfig::default() },
+    )
+    .unwrap();
+    assert_eq!(arg_value(&webm_hdr_pq, "-c:v"), "libvpx-vp9");
+    assert_eq!(arg_value(&webm_hdr_pq, "-profile:v"), "2");
+    assert_eq!(arg_value(&webm_hdr_pq, "-color_primaries"), "bt2020");
+    assert_eq!(arg_value(&webm_hdr_pq, "-color_trc"), "smpte2084");
+    assert_eq!(arg_value(&webm_hdr_pq, "-colorspace"), "bt2020nc");
+    assert_eq!(arg_value(&webm_hdr_pq, "-color_range"), "tv");
+    assert_eq!(
+        arg_value(&webm_hdr_pq, "-vf"),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+    );
+
+    // Display P3 SDR stamps smpte432 primaries in both setparams and output flags.
+    let p3_color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::DisplayP3 };
+    let p3_mp4 = ffmpeg_args_with(
+        Path::new("p3.mp4"),
+        (1280, 720),
+        30.0,
+        &VideoConfig { color: p3_color, ..VideoConfig::default() },
+    )
+    .unwrap();
+    assert_eq!(arg_value(&p3_mp4, "-color_primaries"), "smpte432");
+    assert_eq!(arg_value(&p3_mp4, "-color_trc"), "bt709");
+    assert_eq!(arg_value(&p3_mp4, "-colorspace"), "bt709");
+    assert_eq!(
+        arg_value(&p3_mp4, "-vf"),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=smpte432:color_trc=bt709:colorspace=bt709"
+    );
 }
 
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
@@ -387,22 +459,52 @@ fn rgba16float_gradient_preserves_full_10bit_depth_and_hdr_pq_hlg_encoding() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_png_chunks(bytes: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "missing PNG signature");
+    let mut chunks = Vec::new();
+    let mut pos = 8;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let kind = [bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]];
+        let data_start = pos + 8;
+        let data_end = data_start + len;
+        assert!(data_end + 4 <= bytes.len(), "truncated PNG chunk {:?}", std::str::from_utf8(&kind));
+        chunks.push((kind, bytes[data_start..data_end].to_vec()));
+        pos = data_end + 4;
+        if kind == *b"IEND" {
+            break;
+        }
+    }
+    chunks
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn write_png_rgba16le_writes_lossless_16bit_png() {
+fn write_png_rgba16le_writes_lossless_16bit_png_with_srgb_and_hdr_cicp_chunks() {
+    let sdr = ColorInfo::default();
+    let pq = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
+    let hlg = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
+    assert_eq!(hdr_png_cicp(sdr), None);
+    assert_eq!(hdr_png_cicp(pq), Some([9, 16, 0, 1]));
+    assert_eq!(hdr_png_cicp(hlg), Some([9, 18, 0, 1]));
+
     let dir = std::env::temp_dir().join(format!("rune-png16-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("frame_0000.png");
     let samples: [u16; 8] = [0, 12_345, 54_321, 65_535, 1_024, 32_768, 65_000, 32_767];
     let mut le = Vec::with_capacity(16);
     for s in samples {
         le.extend_from_slice(&s.to_le_bytes());
     }
-    write_png_rgba16le(&path, 2, 1, &le, false).unwrap();
 
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
+    // SDR 16-bit PNG writes lossless samples + sRGB chunk and omits cICP.
+    let sdr_path = dir.join("frame_sdr.png");
+    write_png_rgba16le(&sdr_path, 2, 1, &le, sdr).unwrap();
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&sdr_path).unwrap()));
     let mut reader = decoder.read_info().unwrap();
     assert_eq!(reader.info().color_type, png::ColorType::Rgba);
     assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+    assert_eq!(reader.info().srgb, Some(png::SrgbRenderingIntent::Perceptual));
+    assert_eq!(reader.info().coding_independent_code_points, None);
     let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut buf).unwrap();
     let decoded: Vec<u16> = buf[..info.buffer_size()]
@@ -412,6 +514,159 @@ fn write_png_rgba16le_writes_lossless_16bit_png() {
         .map(|b| u16::from_be_bytes(*b))
         .collect();
     assert_eq!(decoded, samples);
+
+    // HDR PQ and HLG 16-bit PNGs omit sRGB and emit PNG3 cICP before IDAT.
+    for (name, color, expected_cicp) in [
+        ("frame_pq.png", pq, [9u8, 16, 0, 1]),
+        ("frame_hlg.png", hlg, [9u8, 18, 0, 1]),
+    ] {
+        let path = dir.join(name);
+        write_png_rgba16le(&path, 2, 1, &le, color).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let chunks = parse_png_chunks(&raw);
+        let cicp_pos = chunks.iter().position(|(k, _)| k == b"cICP").expect("missing cICP chunk");
+        let idat_pos = chunks.iter().position(|(k, _)| k == b"IDAT").expect("missing IDAT chunk");
+        assert!(cicp_pos < idat_pos, "{name}: cICP must precede IDAT");
+        assert_eq!(chunks[cicp_pos].1, expected_cicp);
+        assert!(!chunks.iter().any(|(k, _)| k == b"sRGB"), "{name}: HDR PNG must not emit sRGB");
+
+        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
+        let reader = decoder.read_info().unwrap();
+        assert_eq!(reader.info().srgb, None);
+        assert_eq!(
+            reader.info().coding_independent_code_points,
+            Some(png::CodingIndependentCodePoints {
+                color_primaries: expected_cicp[0],
+                transfer_function: expected_cicp[1],
+                matrix_coefficients: expected_cicp[2],
+                is_video_full_range_image: expected_cicp[3] != 0,
+            })
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ffmpeg_output_preserves_color_tags_for_sdr_and_hdr() {
+    use std::process::{Command, Stdio};
+
+    let Ok(encoders_out) = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-encoders"])
+        .output()
+    else {
+        return;
+    };
+    if !encoders_out.status.success() {
+        return;
+    }
+    if !Command::new("ffprobe")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+    let encoders = String::from_utf8_lossy(&encoders_out.stdout);
+    let dir = std::env::temp_dir().join(format!("rune-ffmpeg-color-tags-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let encode_and_probe = |file: &str, config: &VideoConfig, bpp: usize| -> Vec<String> {
+        let path = dir.join(file);
+        let args = ffmpeg_args_with(&path, (64, 64), 30.0, config).unwrap();
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ffmpeg should spawn");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let frame = vec![0u8; 64 * 64 * bpp];
+            stdin.write_all(&frame).unwrap();
+            stdin.write_all(&frame).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "ffmpeg failed for {file}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=color_range,color_space,color_transfer,color_primaries",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&path)
+            .output()
+            .expect("ffprobe should run");
+        assert!(
+            probe.status.success(),
+            "ffprobe failed for {file}: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        String::from_utf8_lossy(&probe.stdout)
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+
+    if encoders.contains("libx264") {
+        let lines = encode_and_probe("sdr_h264.mp4", &VideoConfig::default(), 4);
+        for want in ["color_range=tv", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"] {
+            assert!(lines.iter().any(|l| l == want), "expected {want} in {lines:?}");
+        }
+    }
+    let has_hevc_10 = encoders.contains("libx265")
+        && Command::new("ffmpeg")
+            .args(["-hide_banner", "-h", "encoder=libx265"])
+            .output()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("yuv420p10le"));
+    if has_hevc_10 {
+        let pq = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
+        let pq_lines = encode_and_probe(
+            "hdr_pq.mp4",
+            &VideoConfig { high_depth: true, color: pq, ..VideoConfig::default() },
+            8,
+        );
+        for want in ["color_range=tv", "color_space=bt2020nc", "color_transfer=smpte2084", "color_primaries=bt2020"] {
+            assert!(pq_lines.iter().any(|l| l == want), "expected {want} in {pq_lines:?}");
+        }
+
+        let hlg = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
+        let hlg_lines = encode_and_probe(
+            "hdr_hlg.mp4",
+            &VideoConfig { high_depth: true, color: hlg, ..VideoConfig::default() },
+            8,
+        );
+        for want in ["color_range=tv", "color_space=bt2020nc", "color_transfer=arib-std-b67", "color_primaries=bt2020"] {
+            assert!(hlg_lines.iter().any(|l| l == want), "expected {want} in {hlg_lines:?}");
+        }
+    }
+    if encoders.contains("prores_ks") {
+        let lines = encode_and_probe("sdr_prores.mov", &VideoConfig::default(), 4);
+        for want in ["color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"] {
+            assert!(lines.iter().any(|l| l == want), "expected {want} in {lines:?}");
+        }
+    }
+    if encoders.contains("libvpx-vp9") {
+        let lines = encode_and_probe("sdr_vp9.webm", &VideoConfig::default(), 4);
+        for want in ["color_range=tv", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"] {
+            assert!(lines.iter().any(|l| l == want), "expected {want} in {lines:?}");
+        }
+    }
+
     std::fs::remove_dir_all(&dir).ok();
 }
 

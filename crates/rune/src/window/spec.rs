@@ -465,6 +465,9 @@ impl<S: 'static> WindowSpec<S> {
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,
         /// like [`App::recover_panics`].
         recover_panics(enabled: bool);
+        /// Opts into capturing `file:line:col` locations into [`crate::PanicReport::location`],
+        /// like [`App::capture_panic_location`].
+        capture_panic_location(enabled: bool);
         /// Opts this window into panic recovery with a custom fallback view, like
         /// [`App::recover_panics_with`].
         recover_panics_with(fallback: impl Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El + 'static);
@@ -570,12 +573,12 @@ impl<S: 'static> WindowSpec<S> {
         /// .unfocused_fps(30.0);
         /// ```
         unfocused_fps(fps: f32);
-        /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
-        /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
-        /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for
-        /// auxiliary or rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
         /// frame-callback-paced surfaces with vsync enabled, `.frame_latency(1)` pairs with
-        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on mobile and the web.
+        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on Android and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely

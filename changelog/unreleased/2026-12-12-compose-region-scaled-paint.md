@@ -1,0 +1,1 @@
+- Add `Runtime::paint_rect_at_scale`, `Frame::paint_rect_at_scale`, `Frame::draw_ui_rect_at_scale`, `PaintFrame::paint_rect_at_scale`, and `PaintFrame::draw_ui_rect_at_scale` to repaint a cropped window-point region at high scale while checking capture limits against the cropped target, preserving ancestor clips and siblings, and culling off-region geometry.

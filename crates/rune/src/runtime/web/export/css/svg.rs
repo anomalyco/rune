@@ -226,7 +226,8 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     for op in &shape.ops {
         match op {
             Op::Fill { points: pts, color: c, anti_alias: aa } => push_fill(&mut body, &mut fill, &mut fill_buf, *c, *aa, pts),
-            Op::Tris { points: pts, colors } => {
+            Op::Tris(tris) => {
+                let (pts, colors) = (&tris.points, &tris.colors);
                 if colors.is_empty() {
                     continue;
                 }
@@ -265,18 +266,22 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 push_stroke(&mut body, &[*a, *b], false, *width, *cap, None, *c);
             }
             Op::Hidden => {}
-            Op::StrokeStyled { points: pts, closed, width, style, color: c } => {
+            Op::StrokeStyled(styled) => {
                 flush(&mut body, &mut fill, &mut fill_buf);
-                push_stroke(&mut body, pts, *closed, *width, style.cap(), Some(style), *c);
+                push_stroke(&mut body, &styled.points, styled.closed, styled.width, styled.style.cap(), Some(&styled.style), styled.color);
             }
-            Op::Rect { rect, radii, color: c } => {
+            Op::Rect { rect, radius, color: c } => {
                 flush(&mut body, &mut fill, &mut fill_buf);
-                write_svg_rect(&mut body, *rect, *radii, SvgPaint::Color(*c));
+                write_svg_rect(&mut body, *rect, [*radius; 4], SvgPaint::Color(*c));
+            }
+            Op::RectCorners(rc) => {
+                flush(&mut body, &mut fill, &mut fill_buf);
+                write_svg_rect(&mut body, rc.rect, rc.radii, SvgPaint::Color(rc.color));
             }
             Op::FillGradient { points: pts, gradient: g } => {
                 flush(&mut body, &mut fill, &mut fill_buf);
                 if pts.len() >= 3 && !g.is_empty() {
-                    let paint = add_grad(g, pts_bounds(pts));
+                    let paint = add_grad(g.as_ref(), pts_bounds(pts));
                     path_buf.clear();
                     push_contour(&mut path_buf, pts);
                     push_path(&mut body, paint, &path_buf, false, true);
@@ -284,8 +289,8 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
             }
             Op::FillCompoundGradient { .. } | Op::FillAreaGradient { .. } => {
                 let (contours, rule, g) = match op {
-                    Op::FillCompoundGradient { contours, rule, gradient } => (contours.as_slice(), *rule, gradient),
-                    Op::FillAreaGradient { area, gradient } => (area.contours(), area.rule(), gradient),
+                    Op::FillCompoundGradient { contours, rule, gradient } => (contours.as_slice(), *rule, gradient.as_ref()),
+                    Op::FillAreaGradient { area, gradient } => (area.contours(), area.rule(), gradient.as_ref()),
                     _ => unreachable!(),
                 };
                 flush(&mut body, &mut fill, &mut fill_buf);
@@ -304,7 +309,7 @@ pub(in super::super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
             Op::RectGradient { rect: [rx, ry, rw, rh], radii, gradient: g } => {
                 flush(&mut body, &mut fill, &mut fill_buf);
                 if !g.is_empty() {
-                    let paint = add_grad(g, [*rx, *ry, *rx + *rw, *ry + *rh]);
+                    let paint = add_grad(g.as_ref(), [*rx, *ry, *rx + *rw, *ry + *rh]);
                     write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, paint);
                 }
             }

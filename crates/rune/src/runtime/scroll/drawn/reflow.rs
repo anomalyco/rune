@@ -64,7 +64,7 @@ pub(super) fn match_pinned_reflow(
         // (`tracks_row_dy`: overflowing with `drawn > 0`, zero slack, and this stack driving max).
         let use_dy = transient && tracks_row_dy;
         let (drawn, exact) = if use_dy { (ctx.drawn - row_dy, ctx.exact - row_dy) } else { (ctx.drawn, ctx.exact) };
-        let r = pinned_reflow_absorbed(prev_e, cur_e, ctx.prev_drawn, drawn, ctx.prev_exact, exact, ctx.scale);
+        let r = pinned_reflow_absorbed(prev_e, cur_e, ctx.prev_drawn, drawn, ctx.prev_exact, exact, ctx.scale, transient);
         (!matches!(r, PinnedReflow::None) || row_decisive(prev_e, cur_e, ctx.prev_exact, exact, ctx.scale))
             .then_some((r, if use_dy { row_dy } else { 0.0 }))
     };
@@ -121,6 +121,7 @@ pub(super) fn match_pinned_reflow(
 /// growth inside the last row (fixed top, moving bottom) is absorbed alongside reflow above it,
 /// while mixed rigid translations (e.g. an earlier row shrinking while tail padding grows) absorb
 /// the exact shared layout translation regardless of the net scroll delta's sign or magnitude.
+#[allow(clippy::too_many_arguments)]
 fn pinned_reflow_absorbed(
     prev_tail: TailEdges,
     cur_tail: TailEdges,
@@ -129,6 +130,7 @@ fn pinned_reflow_absorbed(
     prev_exact: f64,
     exact: f64,
     scale: f64,
+    transient: bool,
 ) -> PinnedReflow {
     let (d_top, d_bottom) = (cur_tail.top - prev_tail.top, cur_tail.bottom - prev_tail.bottom);
     let (dd, de) = (drawn - prev_drawn, exact - prev_exact);
@@ -141,7 +143,11 @@ fn pinned_reflow_absorbed(
         PinnedReflow::Pure { exact: d_bottom, quant: dd - d_bottom }
     } else if (d_top - d_bottom).abs() * scale <= edge_tol_px {
         if de.abs() * scale <= edge_tol_px && d_top.abs() * scale <= edge_tol_px {
-            PinnedReflow::None
+            if transient && drawn_tracks_exact && dd.abs() * scale > 1e-9 {
+                PinnedReflow::Pure { exact: 0.0, quant: dd }
+            } else {
+                PinnedReflow::None
+            }
         } else if prev_exact > 0.0 && exact > 0.0 {
             // Both edges translated rigidly while strictly overflowing at the bottom edge:
             // bottom-pinning absorbs the entire shared layout shift `d_top`, leaving only
@@ -217,16 +223,33 @@ pub(super) fn apply_reflow(r: PinnedReflow, drawn_eff: f64, exact_eff: f64, s64:
     }
 }
 
+/// Pairs `(rigid_px, rigid_err, exact_px, shift_int)` on the same integer wrap branch so
+/// `rigid_px + rigid_err` preserves the exact unquantized `(phase_px + quant_px)` residual
+/// without ±1/64 px double-quantization wobble and `exact_px + shift_int` equals the unwrapped
+/// absorbed device-pixel reflow.
+#[inline]
+pub(in crate::runtime) fn pair_phase_quad(
+    phase_px: f64,
+    quant_px: f64,
+    shift_int: i64,
+) -> (f32, f64, f64, i64) {
+    let (exact, center_carry) = center_with_carry(phase_px);
+    let quant = if quant_px.is_finite() { quant_px } else { 0.0 };
+    let sum = exact + quant;
+    let (rigid, wrap_int) = quantize_phase_64(sum);
+    let err = (sum - wrap_int as f64) - f64::from(rigid);
+    let rigid_err = if !err.is_finite() || err.abs() < 1e-11 { 0.0 } else { err };
+    let paired_exact = exact - wrap_int as f64;
+    let total_int = shift_int.saturating_add(center_carry).saturating_add(wrap_int);
+    (rigid, rigid_err, if paired_exact == 0.0 { 0.0 } else { paired_exact }, total_int)
+}
+
 /// Pairs `(rigid_px, exact_px, shift_int)` on the same integer wrap branch so
 /// `exact_px + shift_int` equals the unwrapped absorbed device-pixel reflow.
 #[inline]
 pub(in crate::runtime) fn pair_phase_triple(phase_px: f64, quant_px: f64, shift_int: i64) -> (f32, f64, i64) {
-    let (exact, center_carry) = center_with_carry(phase_px);
-    let quant = if quant_px.is_finite() { quant_px } else { 0.0 };
-    let (rigid, wrap_int) = quantize_phase_64(exact + quant);
-    let paired_exact = exact - wrap_int as f64;
-    let total_int = shift_int.saturating_add(center_carry).saturating_add(wrap_int);
-    (rigid, if paired_exact == 0.0 { 0.0 } else { paired_exact }, total_int)
+    let (r, _, e, k) = pair_phase_quad(phase_px, quant_px, shift_int);
+    (r, e, k)
 }
 
 /// Pairs a 1/64-px rigid-scroll phase in `[-0.5, 0.5)` with its exact unquantized layout-reflow

@@ -38,6 +38,13 @@ pub(in crate::window) fn quit_hosts(
     exit
 }
 
+/// Whether windows should vanish before quit hooks run: always on orderly quits and normal fast
+/// exits, and skipped when `fast_exit_hide_after_last(true)` keeps pixels on screen through
+/// `fast_exit`'s final flush for a seamless update handoff.
+pub(in crate::window) const fn hide_before_quit_hooks(fast_exit: bool, hide_after_last: bool) -> bool {
+    !(fast_exit && hide_after_last)
+}
+
 /// Runs every registered `App::on_display_close` hook once on the UI thread, in registration
 /// order, draining them so later exit steps never invoke them again.
 pub(super) fn run_display_close(hooks: &mut Vec<crate::app::OnDisplayClose>) {
@@ -67,12 +74,14 @@ pub(in crate::window) fn cleanup_hosts(
         // one that closed this turn) runs `App::on_quit`, then windows still open close as their
         // close button would. A quit already asked to exit and skips their close hooks; a startup
         // failure ends without running quit hooks.
-        quit_hosts(hosts, false, true, false, crate::QuitReason::User, &mut send);
+        let hide = hide_before_quit_hooks(fast_exit, crate::quit::fast_exit_hides_after_last());
+        quit_hosts(hosts, false, hide, false, crate::QuitReason::User, &mut send);
         for host in hosts.iter_mut().flatten() { host.terminate(); }
     }
     if no_main && !exiting {
         for host in hosts.iter_mut().flatten() { host.release_window_hook(); }
         display_queue::stop_all();
+        crate::desktop_pointer::shutdown();
         run_display_close(on_display_close);
     }
     // The last window closing ends a fast-exiting app: its host isn't dropped first, which
@@ -136,7 +145,8 @@ pub(in crate::window) fn exiting_hosts(
     if !error_exit {
         // Every quit ends here, so the windows still open run `App::on_quit` first, unless the
         // quit's hooks already ran (a Windows logoff, the last window closing).
-        let _ = quit_hosts(hosts, false, true, flags.loop_exiting, crate::QuitReason::Unknown, &mut send);
+        let hide = hide_before_quit_hooks(flags.fast_exit, crate::quit::fast_exit_hides_after_last());
+        let _ = quit_hosts(hosts, false, hide, flags.loop_exiting, crate::QuitReason::Unknown, &mut send);
         // Rune didn't ask to exit, so the OS is ending the app: macOS Quit, Cmd-Q, the Dock's
         // Quit, logout. Windows close as their close button would, before the clipboard stops.
         if !flags.loop_exiting {
@@ -146,6 +156,7 @@ pub(in crate::window) fn exiting_hosts(
     for host in hosts.iter_mut().flatten() { host.cancel_menus(); }
     for host in hosts.iter_mut().flatten() { host.release_window_hook(); }
     display_queue::stop_all();
+    crate::desktop_pointer::shutdown();
     run_display_close(on_display_close);
     if !error_exit && flags.fast_exit {
         return ExitStep::FastExit;

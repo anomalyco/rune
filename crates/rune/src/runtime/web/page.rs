@@ -57,7 +57,7 @@ impl RuntimeCore {
         let moved = top != page.top;
         page.top = top;
         self.host.page = Some(page);
-        if view_changed && self.commit.window_size_read() {
+        if view_changed && self.commit.window_size_read().height {
             self.commit.relayout = true;
         }
         moved

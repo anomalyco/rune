@@ -440,7 +440,9 @@ fn pinned_default_look_baseline() {
 /// #2362 and #2364. Also asserts each `::kit(&k)` returns those exact literal defaults.
 #[test]
 fn overlay_default_metrics_match_explicit_kit_defaults() {
-    use rune_kit::{DialogMetrics, MenuMetrics, PopoverMetrics, PopupRowMetrics, SelectMetrics};
+    use rune_kit::{
+        DialogMetrics, MenuCheckPlacement, MenuMetrics, PopoverMetrics, PopupRowMetrics, SelectMetrics,
+    };
 
     const LITERAL_DIALOG: DialogMetrics = DialogMetrics {
         radius: 6.0,
@@ -470,6 +472,9 @@ fn overlay_default_metrics_match_explicit_kit_defaults() {
         border_width: 0.0,
         border_color: None,
         fill: None,
+        check_placement: MenuCheckPlacement::Trailing,
+        check_color: None,
+        selected_fill: None,
     };
 
     const OVERLAY_STORIES: &[&str] = &[

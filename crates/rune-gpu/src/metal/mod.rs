@@ -110,6 +110,8 @@ mod shader;
 #[cfg(test)]
 mod shader_tests;
 #[cfg(all(test, target_os = "macos"))]
+mod shared_compressed_tests;
+#[cfg(all(test, target_os = "macos"))]
 mod shared_lazy_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod shared_row_copy_tests;
@@ -274,6 +276,200 @@ pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
     device.as_custom::<MetalDevice>().is_some_and(|d| d.shared.shared_textures())
 }
 
+/// Process-wide count of `MTLBlitCommandEncoder` instances created on Rune's native Metal backend.
+pub fn blit_encoders_created() -> u64 {
+    submit::blit_encoders_created()
+}
+
+/// Per-device count of `MTLBlitCommandEncoder` instances created on `device` when it belongs to
+/// Rune's native Metal backend (0 otherwise).
+pub fn device_blit_encoders_created(device: &wgpu::Device) -> u64 {
+    device
+        .as_custom::<MetalDevice>()
+        .map_or(0, |d| d.shared.blit_encoders())
+}
+
+/// Process-wide count of blocking GPU waits inside `Shared::wait_texture_idle`.
+pub fn shared_texture_waits() -> u64 {
+    submit::shared_texture_waits()
+}
+
+/// Non-blocking reap of completed command buffers on `device` without running user callbacks.
+pub fn reap_shared_device(device: &wgpu::Device) {
+    if let Some(d) = device.as_custom::<MetalDevice>() {
+        d.shared.reap();
+    }
+}
+
+/// Eagerly zero-initializes mip 0 of a newly created `Shared` texture while `uses == 0` so
+/// future disjoint `replaceRegion` writes never observe uninitialized lazy-init state.
+pub fn init_shared_texture_zero(texture: &wgpu::Texture) {
+    let Some(tex) = texture.as_custom::<resource::MetalTexture>() else { return };
+    let Some(shared) = &tex.shared else { return };
+    if !tex.raw.is_valid() || !tex.raw.is_shared() {
+        return;
+    }
+    if let Some(lazy) = &tex.raw.lazy_init && lazy.has_uninit() {
+        if tex.raw.uses.as_ref().is_some_and(|u| u.active() != 0) {
+            return;
+        }
+        let range = crate::lazy_init::SubresourceRange::single(0, 0);
+        lazy.step_with(crate::lazy_init::Event::Read(range), |effects| {
+            for effect in effects {
+                if let crate::lazy_init::Effect::ClearSubresource(sub) = effect {
+                    encode::zero_shared_subresource(shared, &tex.raw, sub);
+                }
+            }
+        });
+    }
+}
+
+/// Copies `[x..x+width, y..y+height)` from a GPU-read-only `Shared` texture `src` into an idle
+/// `Shared` texture `dst` in unified memory with zero GPU waits and zero blits.
+pub fn copy_shared_texture_rect(
+    src: &wgpu::Texture,
+    dst: &wgpu::Texture,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(src_tex) = src.as_custom::<resource::MetalTexture>() else { return false };
+    let Some(dst_tex) = dst.as_custom::<resource::MetalTexture>() else { return false };
+    if !is_shared_texture_idle(dst) {
+        return false;
+    }
+    clear::copy_shared_texture_rect(&src_tex.raw, &dst_tex.raw, x, y, width, height)
+}
+
+/// Captures a non-blocking per-submission completion fence for `texture`.
+pub fn shared_texture_fence(texture: &wgpu::Texture) -> crate::SharedTextureFence {
+    let Some(tex) = texture.as_custom::<resource::MetalTexture>() else {
+        return crate::SharedTextureFence::Idle;
+    };
+    if !tex.raw.is_shared() {
+        return crate::SharedTextureFence::Idle;
+    }
+    tex.raw
+        .uses
+        .as_ref()
+        .map_or(crate::SharedTextureFence::Idle, |u| u.capture_fence())
+}
+
+/// Non-blocking check advancing `fence` and returning `true` once all GPU submissions covered
+/// by `fence` have signaled completion, even while newer frames keep sampling `texture`.
+pub fn is_shared_texture_fence_complete(
+    texture: &wgpu::Texture,
+    fence: &mut crate::SharedTextureFence,
+) -> bool {
+    if matches!(*fence, crate::SharedTextureFence::Idle) {
+        return true;
+    }
+    let Some(tex) = texture.as_custom::<resource::MetalTexture>() else {
+        *fence = crate::SharedTextureFence::Idle;
+        return true;
+    };
+    if !tex.raw.is_shared() {
+        *fence = crate::SharedTextureFence::Idle;
+        return true;
+    }
+    let Some(uses) = tex.raw.uses.as_ref() else {
+        *fence = crate::SharedTextureFence::Idle;
+        return true;
+    };
+    let signaled = tex
+        .shared
+        .as_ref()
+        .map_or(u64::MAX, |s| objc2_metal::MTLSharedEvent::signaledValue(&*s.event));
+    uses.is_fence_complete(signaled, fence)
+}
+
+/// Returns `true` unless `texture` is a native Metal `Shared` texture currently referenced by
+/// an open encoder, finished command buffer, queued upload, or in-flight GPU submission.
+/// Reaps already-completed command buffers without running callbacks; never blocks on the GPU.
+pub fn is_shared_texture_idle(texture: &wgpu::Texture) -> bool {
+    let Some(tex) = texture.as_custom::<resource::MetalTexture>() else {
+        return true;
+    };
+    if !tex.raw.is_shared() {
+        return true;
+    }
+    let Some(uses) = tex.raw.uses.as_ref() else {
+        return true;
+    };
+    if uses.active() == 0 {
+        return true;
+    }
+    if let Some(shared) = &tex.shared {
+        shared.reap();
+    }
+    uses.active() == 0
+}
+
+/// Writes `data` into a disjoint, never-yet-sampled region of an Apple Silicon `Shared` texture
+/// directly via `replaceRegion`, without waiting on whole-texture in-flight GPU work or opening an
+/// `MTLBlitCommandEncoder` (#6505).
+///
+/// Caller guarantees no currently in-flight or recorded GPU command buffer samples any texel or
+/// block inside `[origin .. origin + size)` at `mip_level`. Returns `false` if `texture` is not
+/// a native Metal `Shared` texture, validation fails, or uninitialized lazy-clear state cannot be
+/// cleared safely without racing in-flight GPU work.
+pub fn write_shared_texture_disjoint(
+    texture: &wgpu::Texture,
+    mip_level: u32,
+    origin: wgpu::Origin3d,
+    data: &[u8],
+    layout: wgpu::TexelCopyBufferLayout,
+    size: wgpu::Extent3d,
+) -> bool {
+    let Some(tex) = texture.as_custom::<resource::MetalTexture>() else {
+        return false;
+    };
+    let Some(shared) = &tex.shared else {
+        return false;
+    };
+    if !tex.raw.is_valid() || !tex.raw.is_shared() {
+        return false;
+    }
+    let place = write_check::Place {
+        target: write_check::Target::of(&tex.raw),
+        usage: texture.usage(),
+        mip: mip_level,
+        aspect: wgpu::TextureAspect::All,
+        origin,
+    };
+    let span = match write_check::check_write(place, size, layout, data.len()) {
+        Ok(Some(span)) => span,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    if let Some(lazy) = &tex.raw.lazy_init
+        && lazy.has_uninit()
+    {
+        // Only zero uninitialized subresources when no command buffer references the texture yet.
+        if tex.raw.uses.as_ref().is_some_and(|u| u.active() != 0) {
+            return false;
+        }
+        let range = encode::copy_range(&tex.raw, mip_level, origin, size);
+        let event = if encode::is_full_mip(&tex.raw, mip_level, origin, size) {
+            crate::lazy_init::Event::WriteFull(range)
+        } else {
+            crate::lazy_init::Event::WritePartial(range)
+        };
+        lazy.step_with(event, |effects| {
+            for effect in effects {
+                if let crate::lazy_init::Effect::ClearSubresource(sub) = effect {
+                    encode::zero_shared_subresource(shared, &tex.raw, sub);
+                }
+            }
+            encode::replace_texture(&tex.raw, mip_level, origin, data, span, size);
+        });
+        return true;
+    }
+    encode::replace_texture(&tex.raw, mip_level, origin, data, span, size);
+    true
+}
+
 pub fn instance() -> wgpu::Instance {
     rune_staging::set_direct(write_in_place);
     rune_staging::set_direct_texture_rect(write_texture_rect_in_place);
@@ -310,9 +506,8 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
 fn copy_texture_rows_in_place(src: &wgpu::Texture, dst: &wgpu::Texture, rows: u32) -> bool {
     let Some(src_tex) = src.as_custom::<resource::MetalTexture>() else { return false };
     let Some(dst_tex) = dst.as_custom::<resource::MetalTexture>() else { return false };
-    let (Some(src_shared), Some(dst_shared)) = (&src_tex.shared, &dst_tex.shared) else { return false };
     if !src_tex.raw.is_shared() || !dst_tex.raw.is_shared() { return false }
-    if !src_tex.raw.wait_idle(src_shared) || !dst_tex.raw.wait_idle(dst_shared) { return false }
+    if !is_shared_texture_idle(src) || !is_shared_texture_idle(dst) { return false }
     clear::copy_shared_texture_rows(&src_tex.raw, &dst_tex.raw, rows)
 }
 

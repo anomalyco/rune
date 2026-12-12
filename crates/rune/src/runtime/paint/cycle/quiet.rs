@@ -1,0 +1,237 @@
+//! In-place loop, animated-icon, pulsing-caret, and fixed-arity versioned-shape co-splicing for
+//! quiet ordinary frames (`try_skip_idle_build`).
+//!
+//! When an ordinary frame arrives (e.g. a clamped scroll wheel event, a no-op poll timer, or a
+//! live passive `El::shape_with_rev` bump) on a window whose only active time-varying elements
+//! are `loop_step`-compatible loops, animated SVG icons, a pulsing caret, and/or fixed-arity
+//! versioned shapes, patching only those recorded slots in place avoids a full
+//! `RuntimeCore::build` walk and full instance-buffer re-scan while staying bit-identical to an
+//! ordinary build.
+
+use super::*;
+
+const CARET_BLINK_EPS: f64 = 1e-9;
+
+impl RuntimeCore {
+    /// Whether `self.scene.changed()` and `self.paint.keep.moved` contain no nodes outside the
+    /// currently recorded `CyclePaint::slides` subtrees (always true when both are empty).
+    #[inline]
+    pub(in crate::runtime) fn quiet_scene_and_moved_clean(&self) -> bool {
+        let slides = &self.paint.keep.cycles.slides;
+        if slides.is_empty() {
+            return self.scene.changed().is_empty() && self.paint.keep.moved.is_empty();
+        }
+        let nodes = &self.tree.nodes;
+        let only_slides = |id: NodeId| slides.iter().any(|sl| sl.owns_subtree_id(nodes, id));
+        self.scene.changed().iter().all(|p| only_slides(p.node))
+            && self.paint.keep.moved.iter().copied().all(only_slides)
+    }
+
+    /// Whether the last completed paint pass recorded only `loop_step`-patchable loops, animated
+    /// SVG icons, and/or a pulsing caret slot, with zero mixed deadlines, zero retained-layer
+    /// conflicts, no hard-blink caret toggle due at `self.clock`, and every active slot intact and
+    /// ready for in-place patching.
+    pub(in crate::runtime) fn quiet_loop_slots_eligible(&self) -> bool {
+        if self.paint.is_snapshot()
+            || self.loop_check_on()
+            || !self.live_visible()
+            || self.time_scale <= 0.0
+            || self.paint.has_busy_retained_layers()
+            || self
+                .edit
+                .caret_blink
+                .due()
+                .is_some_and(|(_, due)| self.clock + CARET_BLINK_EPS >= due)
+        {
+            return false;
+        }
+        let keep = &self.paint.keep.cycles;
+        if keep.mixed
+            || keep.retained_conflict
+            || keep.generation != self.commit.commits
+            || !keep.track_slots.is_empty()
+            || !keep.scrolls.is_empty()
+        {
+            return false;
+        }
+        let has_caret_pulse_slot = keep.caret_pulse.is_some();
+        let has_caret_pulse = self.edit.caret_blink.is_pulsing();
+        if has_caret_pulse
+            && (!has_caret_pulse_slot
+                || !self.caret_blink_eligible()
+                || self.host.system_caret_blink.is_none())
+        {
+            return false;
+        }
+        let loops = keep.slots.len()
+            + keep.rotations.len()
+            + keep
+                .slides
+                .iter()
+                .map(super::super::slide::Slide::loop_count)
+                .sum::<usize>();
+        let drawn_loops = keep.drawn_loops.len();
+        let has_icons = !keep.icons.is_empty();
+        let has_dot_cycles = keep.dot_cycle_count > 0;
+        let has_running_loops = loops > 0 || has_dot_cycles;
+        let has_caret = has_caret_pulse && has_caret_pulse_slot;
+        if !has_running_loops && !has_icons && !has_caret {
+            return false;
+        }
+        if drawn_loops != loops || keep.dot_cycles.len() != keep.dot_cycle_count {
+            return false;
+        }
+        if self.reduced_motion && (has_icons || has_caret || !has_running_loops) {
+            return false;
+        }
+        if (self.paint.animated_icons()
+            || self.paint.animated_icons_shown()
+            || self.paint.icon_anim_wake().is_some())
+            && !has_icons
+        {
+            return false;
+        }
+        if (self.motion.loops_active() || self.paint.fast.had_painted_loop) && !has_running_loops {
+            return false;
+        }
+        if !self.slots_hold() || (has_icons && !self.icon_slots_ready()) {
+            return false;
+        }
+        if let Some(rewind) = self.motion.rewind() {
+            if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
+                return false;
+            }
+            if keep.slides.iter().any(|sl| !sl.can_update_drawn()) {
+                return false;
+            }
+            if !rewind.is_paused() && keep.has_inexact_rewind_cycle {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Patches recorded `loop_step`-compatible loops, animated SVG icons, optional pulsing caret
+    /// slot, and optional fixed-arity `El::shape_with_rev` leaves in place at `(self.clock,
+    /// self.t)` (already stepped by `step_motion`), keeping `CyclePaint`, `UploadPrefixTracker`,
+    /// `loop_wake` (including any future hard-blink caret wake), `anim_sources`, and `Rewind`
+    /// synchronized.
+    ///
+    /// Returns `Some(animating)` on success, or `None` to fall back cleanly to full `self.build()`.
+    pub(in crate::runtime) fn try_patch_quiet_loops(
+        &mut self,
+        has_dirty_shapes: bool,
+    ) -> Option<bool> {
+        if !self.quiet_loop_slots_eligible() {
+            return None;
+        }
+        if has_dirty_shapes && self.motion.rewind().is_some() {
+            return None;
+        }
+        let wall = self.clock;
+        let t = self.t;
+        let has_icons = !self.paint.keep.cycles.icons.is_empty();
+        let has_caret_pulse = self.edit.caret_blink.is_pulsing();
+        let rewind_active = self.motion.rewind().is_some_and(|r| !r.is_paused());
+        // Validate every fallible pose and splice plan before mutating `self.instances` or any
+        // runtime state.
+        self.paint
+            .slide_poses(
+                &self.tree.nodes,
+                &self.motion,
+                &self.scene,
+                &self.instances,
+                t,
+                self.reduced_motion,
+                rewind_active,
+                t,
+            )
+            .ok()?;
+        let turns = self.rotation_turns(wall, t).ok()?;
+        let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse).ok()?;
+        let shape_plan = if has_dirty_shapes {
+            Some(self.plan_loop_shape_splices().ok()?)
+        } else {
+            None
+        };
+
+        let pre = (self.paint_count(), self.instances.len());
+        if let Some(after) = self.text.mask_cache_frame(false) {
+            self.schedule_wakes([after]);
+        }
+        let mut patched = Vec::new();
+        self.sample_cycle_slots(&mut patched);
+        self.apply_rotations(&turns, &mut patched);
+        self.paint.apply_slides(
+            &self.tree.nodes,
+            &self.scene,
+            &mut self.instances,
+            &mut patched,
+            true,
+        );
+        let icon_wake = if has_icons {
+            self.sample_icon_slots(&mut patched)
+        } else {
+            None
+        };
+        if let Some(cp) = caret_plan {
+            self.apply_caret_pulse(cp, wall, &mut patched);
+        }
+        let spliced_shape = shape_plan.is_some();
+        if let Some(sp) = shape_plan {
+            self.apply_loop_shape_splices(sp);
+        }
+        for range in &self.paint.keep.cycles.spliced_shape_ranges {
+            patched.extend(range.start..range.end);
+        }
+        if spliced_shape {
+            // Advance `cycles.paint` so `Renderer::arm_cycle`'s `(paint, size)` cull cache never
+            // reuses pre-splice geometry when a spliced shape moves into a cycle's dirty region.
+            self.paint.keep.cycles.bump_paint();
+        }
+        self.paint.icon_anim_wake = icon_wake;
+        self.rearm_loop_wake(icon_wake);
+        if rewind_active {
+            let empty_opacity = fast::OpacityPlan {
+                track_updates: Vec::new(),
+                live_updates: Vec::new(),
+                any_live_active: false,
+                touched_live_lane: false,
+            };
+            self.record_loop_rewind(&empty_opacity);
+        }
+        patched.sort_unstable();
+        patched.dedup();
+        if self.paint.keep.moved.len() > 1 {
+            self.paint.keep.moved.sort_unstable_by_key(|id| id.0);
+            self.paint.keep.moved.dedup();
+        }
+        if !patched.is_empty() {
+            self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+        }
+        if self.paint.has_active_retained_layers() && !patched.is_empty() {
+            self.sync_loop_step_upload_prefix(&patched, None);
+        } else {
+            self.sync_quiet_idle_upload_prefix(&patched, pre);
+        }
+        self.paint.record_idle_skip_hits(self.tree.nodes.len());
+        let mut sources = 0u16;
+        if self.motion.loops_active() {
+            sources |= AnimSource::LOOP;
+        }
+        if self.paint.animated_icons() {
+            sources |= AnimSource::ICON_ANIM;
+        }
+        if self.edit.caret_blink.is_pulsing() {
+            sources |= AnimSource::CARET_PULSE;
+        }
+        self.motion.set_anim_sources(sources);
+        let animating = sources != 0;
+        self.animating = animating;
+        Some(animating)
+    }
+}
+
+#[cfg(test)]
+#[path = "../cycle_quiet_tests.rs"]
+mod quiet_tests;

@@ -7,17 +7,19 @@
 //! let crash_log = dirs.logs().join("crash.log");
 //! ```
 //!
-//! | Folder | macOS, iOS | Windows | elsewhere (XDG) |
-//! | --- | --- | --- | --- |
-//! | config | `~/Library/Application Support/<id>` | `%APPDATA%\<id>` | `$XDG_CONFIG_HOME/<id>` (`~/.config`) |
-//! | data | `~/Library/Application Support/<id>` | `%APPDATA%\<id>` | `$XDG_DATA_HOME/<id>` (`~/.local/share`) |
-//! | cache | `~/Library/Caches/<id>` | `%LOCALAPPDATA%\<id>\Cache` | `$XDG_CACHE_HOME/<id>` (`~/.cache`) |
-//! | state | `~/Library/Application Support/<id>` | `%LOCALAPPDATA%\<id>` | `$XDG_STATE_HOME/<id>` (`~/.local/state`) |
-//! | logs | `~/Library/Logs/<id>` | `%LOCALAPPDATA%\<id>\Logs` | `$XDG_STATE_HOME/<id>/logs` |
+//! | Folder | macOS, iOS | Windows | Android | elsewhere (XDG) |
+//! | --- | --- | --- | --- | --- |
+//! | config | `~/Library/Application Support/<id>` | `%APPDATA%\<id>` | `<filesDir>/config/<id>` | `$XDG_CONFIG_HOME/<id>` (`~/.config`) |
+//! | data | `~/Library/Application Support/<id>` | `%APPDATA%\<id>` | `<filesDir>/data/<id>` | `$XDG_DATA_HOME/<id>` (`~/.local/share`) |
+//! | cache | `~/Library/Caches/<id>` | `%LOCALAPPDATA%\<id>\Cache` | `<cacheDir>/<id>` | `$XDG_CACHE_HOME/<id>` (`~/.cache`) |
+//! | state | `~/Library/Application Support/<id>` | `%LOCALAPPDATA%\<id>` | `<filesDir>/state/<id>` | `$XDG_STATE_HOME/<id>` (`~/.local/state`) |
+//! | logs | `~/Library/Logs/<id>` | `%LOCALAPPDATA%\<id>\Logs` | `<filesDir>/logs/<id>` | `$XDG_STATE_HOME/<id>/logs` |
 //!
 //! Home is `HOME`, or `USERPROFILE` on Windows. Windows falls back to `<home>\AppData\Roaming`
 //! and `<home>\AppData\Local` when `APPDATA` or `LOCALAPPDATA` is unset, and a relative XDG
-//! variable is ignored, as the XDG spec says.
+//! variable is ignored, as the XDG spec says. On Android, `<filesDir>` and `<cacheDir>` come
+//! from `Context.getFilesDir()` and `Context.getCacheDir()` (captured automatically by `RuneView`
+//! before the app entry runs, or registered by a custom `LayerHost` via `rune::android`).
 //!
 //! [`ROOT_ENV`] (`RUNE_DIRS_ROOT`) moves every folder an app writes under one root,
 //! `<root>/{config,data,cache,state,logs}/<id>` and `<root>/downloads`, so a test or an isolated
@@ -29,10 +31,149 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::RwLock,
 };
 
 /// Puts every folder of every app under this one, for tests and isolated runs.
 pub const ROOT_ENV: &str = "RUNE_DIRS_ROOT";
+
+struct AndroidDirs {
+    files: Option<PathBuf>,
+    cache: Option<PathBuf>,
+}
+
+static ANDROID_DIRS: RwLock<AndroidDirs> = RwLock::new(AndroidDirs {
+    files: None,
+    cache: None,
+});
+
+#[cfg(test)]
+pub(crate) static ANDROID_DIRS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Validates a raw directory path for Android storage: non-empty, free of embedded NUL bytes,
+/// and absolute. Returns the validated `PathBuf`, or `None` if rejected.
+#[doc(hidden)]
+pub fn validate_android_dir(path: impl Into<PathBuf>) -> Option<PathBuf> {
+    let path = path.into();
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
+/// Snapshot of the validated Android internal files directory (`Context.getFilesDir()`), or
+/// `None` before capture or registration.
+#[doc(hidden)]
+pub fn android_files_dir() -> Option<PathBuf> {
+    ANDROID_DIRS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .files
+        .clone()
+}
+
+/// Snapshot of the validated Android internal cache directory (`Context.getCacheDir()`), or
+/// `None` before capture or registration.
+#[doc(hidden)]
+pub fn android_cache_dir() -> Option<PathBuf> {
+    ANDROID_DIRS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .cache
+        .clone()
+}
+
+/// Stores a validated Android internal files directory (`Context.getFilesDir()`), returning
+/// `true` if accepted or `false` if invalid (without modifying any prior value).
+#[doc(hidden)]
+pub fn set_android_files_dir(path: impl Into<PathBuf>) -> bool {
+    let Some(valid) = validate_android_dir(path) else {
+        return false;
+    };
+    let prev = {
+        let mut guard = ANDROID_DIRS.write().unwrap_or_else(|e| e.into_inner());
+        guard.files.replace(valid)
+    };
+    drop(prev);
+    true
+}
+
+/// Stores a validated Android internal cache directory (`Context.getCacheDir()`), returning
+/// `true` if accepted or `false` if invalid (without modifying any prior value).
+#[doc(hidden)]
+pub fn set_android_cache_dir(path: impl Into<PathBuf>) -> bool {
+    let Some(valid) = validate_android_dir(path) else {
+        return false;
+    };
+    let prev = {
+        let mut guard = ANDROID_DIRS.write().unwrap_or_else(|e| e.into_inner());
+        guard.cache.replace(valid)
+    };
+    drop(prev);
+    true
+}
+
+/// Atomically validates and stores both Android internal directories (`Context.getFilesDir()`
+/// and `Context.getCacheDir()`), returning `true` if both are valid or `false` without modifying
+/// either slot if either is invalid.
+#[doc(hidden)]
+pub fn set_android_dirs(files_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> bool {
+    let (Some(files), Some(cache)) = (
+        validate_android_dir(files_dir),
+        validate_android_dir(cache_dir),
+    ) else {
+        return false;
+    };
+    let prev = {
+        let mut guard = ANDROID_DIRS.write().unwrap_or_else(|e| e.into_inner());
+        (guard.files.replace(files), guard.cache.replace(cache))
+    };
+    drop(prev);
+    true
+}
+
+/// Stores validated Android `filesDir` and `cacheDir` paths only into slots that are currently
+/// `None`. Returns the newly stored `cacheDir` when this call populated the cache slot, so
+/// callers can forward it to the Vulkan pipeline cache.
+#[doc(hidden)]
+pub fn set_android_dirs_if_unset(
+    files_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let valid_files = files_dir.and_then(validate_android_dir);
+    let valid_cache = cache_dir.and_then(validate_android_dir);
+    if valid_files.is_none() && valid_cache.is_none() {
+        return None;
+    }
+    let mut guard = ANDROID_DIRS.write().unwrap_or_else(|e| e.into_inner());
+    if guard.files.is_none() {
+        guard.files = valid_files;
+    }
+    if guard.cache.is_none() {
+        if let Some(cache) = valid_cache {
+            guard.cache = Some(cache.clone());
+            return Some(cache);
+        }
+    }
+    None
+}
+
+/// Clears the process-wide Android directory store back to unset (for tests).
+#[doc(hidden)]
+pub fn clear_android_dirs() {
+    let prev = {
+        let mut guard = ANDROID_DIRS.write().unwrap_or_else(|e| e.into_inner());
+        (guard.files.take(), guard.cache.take())
+    };
+    drop(prev);
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_dirs_snapshot() -> (Option<PathBuf>, Option<PathBuf>) {
+    let guard = ANDROID_DIRS.read().unwrap_or_else(|e| e.into_inner());
+    (guard.files.clone(), guard.cache.clone())
+}
 
 /// An app's folders. Resolve them once at startup with [`AppDirs::new`] (or
 /// [`AppDirs::from_env`] with an injected lookup) and pass the value to the code that writes.
@@ -49,7 +190,8 @@ pub struct AppDirs {
 
 impl AppDirs {
     /// The folders of the app with this id (a reverse-DNS name is conventional), from the
-    /// process environment. `None` on the web, or when no home folder can be found.
+    /// process environment. `None` on the web, or when no home folder (or Android app directories)
+    /// can be found.
     pub fn new(app_id: &str) -> Option<AppDirs> {
         Self::from_env(app_id, |k| std::env::var_os(k))
     }
@@ -128,10 +270,13 @@ pub(crate) fn config_base(var: &impl Fn(&str) -> Option<OsString>) -> Option<Pat
     let config = Bases::resolve(var).map(|b| b.config.base);
     // A caller asking only for preferences doesn't need a cache directory. A Windows process
     // can have its roaming folder without a local folder or a user profile to derive one from,
-    // and an XDG process can have `XDG_CONFIG_HOME` without `HOME` or the other XDG folders.
+    // an Android host can register `filesDir` without `cacheDir`, and an XDG process can have
+    // `XDG_CONFIG_HOME` without `HOME` or the other XDG folders.
     #[cfg(target_os = "windows")]
     let config = config.or_else(|| var("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from));
-    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(target_os = "macos", target_os = "ios", target_os = "windows"))))]
+    #[cfg(target_os = "android")]
+    let config = config.or_else(|| android_files_dir().map(|f| f.join("config")));
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android"))))]
     let config = config.or_else(|| xdg_config_home(var));
     config
 }
@@ -139,7 +284,7 @@ pub(crate) fn config_base(var: &impl Fn(&str) -> Option<OsString>) -> Option<Pat
 /// An absolute `XDG_CONFIG_HOME` from `var`, ignoring empty or relative values as the XDG spec
 /// requires.
 #[cfg_attr(
-    any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos", target_os = "ios", target_os = "windows"),
+    any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android"),
     allow(dead_code)
 )]
 pub(crate) fn xdg_config_home(var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -155,7 +300,10 @@ struct Place {
 
 impl Place {
     fn at(base: PathBuf) -> Place { Place { base, tail: None } }
-    #[cfg_attr(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos", target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(
+        any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
     fn nested(base: PathBuf, tail: &'static str) -> Place { Place { base, tail: Some(tail) } }
     fn path(&self, id: &str) -> PathBuf {
         let dir = self.base.join(id);
@@ -205,6 +353,26 @@ impl Bases {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    fn android(
+        files: Option<PathBuf>,
+        cache: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> Option<Bases> {
+        let files = files?;
+        let cache = cache?;
+        Some(Bases {
+            config: Place::at(files.join("config")),
+            data: Place::at(files.join("data")),
+            cache: Place::at(cache),
+            state: Place::at(files.join("state")),
+            logs: Place::at(files.join("logs")),
+            downloads: None,
+            home,
+            rooted: false,
+        })
+    }
+
     // Takes `&dyn Fn` so every caller's lookup closure shares one body of `resolve` and
     // `platform` instead of instantiating both per closure type.
     fn resolve(var: &dyn Fn(&str) -> Option<OsString>) -> Option<Bases> {
@@ -252,7 +420,13 @@ impl Bases {
         })
     }
 
-    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(target_os = "macos", target_os = "ios", target_os = "windows"))))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), target_os = "android"))]
+    fn platform(_set: &dyn Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
+        let (files, cache) = android_dirs_snapshot();
+        Bases::android(files, cache, home)
+    }
+
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android"))))]
     fn platform(set: &dyn Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
         let xdg = |k: &str, fallback: &[&str]| {
             set(k).filter(|p| p.is_absolute()).or_else(|| home.as_ref().map(|h| fallback.iter().fold(h.clone(), |p, part| p.join(part))))
@@ -270,3 +444,7 @@ impl Bases {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "dirs_tests.rs"]
+mod tests;

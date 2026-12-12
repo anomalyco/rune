@@ -70,6 +70,8 @@ mod damaged_suite {
         use rune_render::damaged::*;
         #[path = "blur_cache_tests.rs"]
         mod blur_cache_tests;
+        #[path = "layer_hazards_tests.rs"]
+        mod layer_hazards_tests;
         #[path = "pixels_tests.rs"]
         mod pixels_tests;
         #[path = "hazards_tests.rs"]
@@ -365,6 +367,8 @@ mod upload_suite {
     mod occlude_skip_tests;
     mod occlude_tests;
     mod pixels_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod prefix_atlas_tests;
     mod prefix_tests;
     mod span_scan_tests;
     mod tests;

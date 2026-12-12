@@ -91,6 +91,54 @@ fn clear_color_to_srgb_sanitizes_non_finite_negative_zero_and_clamps_sdr_only() 
 }
 
 #[test]
+fn linear_color_to_srgb_encodes_rgb_preserves_straight_alpha_wide_gamut_and_sanitizes() {
+    // Mid-grey `#808080` is ~0.21586 in linear light and must encode back to ~128/255 (~0.502),
+    // while straight alpha stays unencoded.
+    let mid = Color::srgb(0x808080).alpha(0.64);
+    assert!((mid.r - 0.21586).abs() < 1e-4, "Color::srgb stores linear RGB: {mid:?}");
+    let expected_mid = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 0.64];
+    assert_srgb_close(linear_color_to_srgb(mid, false), expected_mid);
+    assert_srgb_close(linear_color_to_srgb(mid, true), expected_mid);
+
+    // Alpha clamps to [0, 1] without sRGB transfer encoding.
+    assert_srgb_close(
+        linear_color_to_srgb(Color::srgb(0x808080).alpha(1.5), false),
+        [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0],
+    );
+    assert_srgb_close(
+        linear_color_to_srgb(Color::srgb(0x808080).alpha(-0.25), false),
+        [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 0.0],
+    );
+
+    // Display P3 red has out-of-sRGB-gamut linear channels (r > 1, g < 0, b < 0): SDR clamps to
+    // [0, 1], while wide color preserves extended-sRGB values matching `Color::premul_srgb`.
+    let p3_red = Color::p3(1.0, 0.0, 0.0);
+    assert!(p3_red.r > 1.0 && p3_red.g < 0.0 && p3_red.b < 0.0);
+    assert_eq!(linear_color_to_srgb(p3_red, false), [1.0, 0.0, 0.0, 1.0]);
+    let p3_wide = linear_color_to_srgb(p3_red, true);
+    assert!(p3_wide[0] > 1.0, "wide color preserves >1.0 red: {p3_wide:?}");
+    assert!(p3_wide[1] < 0.0, "wide color preserves <0.0 green: {p3_wide:?}");
+    assert!(p3_wide[2] < 0.0, "wide color preserves <0.0 blue: {p3_wide:?}");
+    assert_srgb_close(p3_wide, p3_red.premul_srgb(1.0));
+
+    // Non-finite channels sanitize to 0.0 and -0.0 normalizes to +0.0.
+    let non_finite = Color {
+        r: f32::NAN,
+        g: f32::INFINITY,
+        b: f32::NEG_INFINITY,
+        a: f32::NAN,
+    };
+    assert_eq!(linear_color_to_srgb(non_finite, false), [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(linear_color_to_srgb(non_finite, true), [0.0, 0.0, 0.0, 0.0]);
+
+    let neg_zero = Color { r: -0.0, g: -0.0, b: -0.0, a: -0.0 };
+    assert_eq!(
+        linear_color_to_srgb(neg_zero, true).map(f32::to_bits),
+        [0.0f32, 0.0, 0.0, 0.0].map(f32::to_bits),
+    );
+}
+
+#[test]
 fn sync_deduplicates_steady_state_frames_and_tracks_theme_switches() {
     let mut sync = WindowBackgroundSync::default();
     let dark = crate::color::hex("#121212").unwrap();

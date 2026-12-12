@@ -97,9 +97,14 @@ impl Renderer<'_> {
         self.emoji.is_none()
             && (self.code_link.is_none() || flags & HAS_INLINE_CODE == 0)
             && (self.link_targets.is_none() || links.is_empty())
+            && (self.s.link_icon.is_none()
+                || self.link_favicon.is_none()
+                || self.link_keys.link_favicon.is_some()
+                || flags & HAS_INLINE_CODE == 0
+                || links.is_empty())
     }
 
-    fn hash_link_url(&self, url: &str, h: &mut PairHasher) {
+    fn hash_link_url(&self, url: &str, allow_icon: bool, h: &mut PairHasher) {
         let pill_matched = if self.link_keys.link_pill.is_none()
             && let Some((pill, _)) = &self.link_pill
         {
@@ -134,7 +139,8 @@ impl Renderer<'_> {
             if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
         }
         if self.link_keys.link_help.is_none() && let Some((help, _)) = &self.link_help { help(url).hash(h); }
-        if !pill_matched
+        if allow_icon
+            && !pill_matched
             && self.link_keys.link_favicon.is_none()
             && self.s.link_icon.is_some()
             && let Some(host) = link_icon::link_host(url)
@@ -152,7 +158,7 @@ impl Renderer<'_> {
         if links.is_empty() { return; }
         self.hash_link_keys(h);
         if self.has_unkeyed_link_url_callbacks() {
-            for url in links { self.hash_link_url(url, h); }
+            for url in links { self.hash_link_url(url, true, h); }
         }
     }
 
@@ -179,18 +185,24 @@ impl Renderer<'_> {
 
     pub(in crate::markdown) fn hash_inline_direct(&self, inl: &Inline, h: &mut PairHasher) -> bool {
         if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { return false; }
-        let resolved = self.resolve_links(inl);
+        let (resolved, code_ranges) = self.resolve_links_with_code(inl);
         let has_links = !resolved.links.is_empty();
         if !self.can_memo_links(has_links) { return false; }
         (1u8, &*resolved).hash(h);
         self.hash_emoji(inl, h);
         if has_links {
             self.hash_link_keys(h);
-            let code_ranges = self.code_link_ranges(&resolved);
             let per_url = self.has_unkeyed_link_url_callbacks();
+            let code_spans = if per_url {
+                link_icon::CodeSpans::from_inline(&resolved)
+            } else {
+                link_icon::CodeSpans::empty()
+            };
             for (a, b, url) in &resolved.links {
                 self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
-                if per_url { self.hash_link_url(url, h); }
+                if per_url {
+                    self.hash_link_url(url, !code_spans.contains(*a, *b), h);
+                }
             }
         }
         true
@@ -314,6 +326,15 @@ impl Renderer<'_> {
         seed(&mut h);
         if !content(&mut h) { return None; }
         hash_flow(self.flow.get(), &mut h);
+        // Frame and wrap callbacks observe the fence's document-wide ordinal (`src_at`), so a
+        // settled block or list item whose earlier siblings gain or lose a fence must not reuse a
+        // cached element stamped with the previous ordinal.
+        if !srcs.is_empty()
+            && (self.code_frame.as_ref().is_some_and(|w| w.frame.is_some() || w.wrap.is_some())
+                || self.diagram_frame.is_some())
+        {
+            src_at.hash(&mut h);
+        }
         for s in srcs {
             let lang_gen = super::super::renderers::lang_generation(s.lang.as_deref());
             (&s.lang, s.len, s.coloured, s.open, lang_gen).hash(&mut h);
@@ -408,6 +429,51 @@ impl Renderer<'_> {
         }
     }
 
+    /// Computes an `O(1)` table-level column-width cache key from `pb.digest` when the table is
+    /// fully settled and no per-URL or custom-inline callbacks require row-level inspection.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::markdown) fn table_widths_fast_key(
+        &self,
+        pb: &PreBlock,
+        n: usize,
+        sampled: bool,
+        row_len: usize,
+        head_font: TextStyle,
+        body_font: TextStyle,
+        inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str),
+        epoch: u64,
+        cap: f32,
+        head_pad: [f32; 2],
+    ) -> Option<(u64, u64)> {
+        let links = pb.links();
+        if !self.can_use_pre(pb.flags, links) {
+            return None;
+        }
+        if !links.is_empty()
+            && (self.link_look.is_some()
+                || (self.link_pill.is_some() && self.link_keys.link_pill.is_none()))
+        {
+            return None;
+        }
+        let mut h = PairHasher::new();
+        (1u8, pb.digest, n, sampled, row_len, head_font, body_font).hash(&mut h);
+        (
+            inline_code_key,
+            epoch,
+            self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+            cap.to_bits(),
+            self.s.table_pad.map(f32::to_bits),
+            head_pad.map(f32::to_bits),
+            self.s.table_flush_left,
+        )
+            .hash(&mut h);
+        if self.inline_text.is_some() {
+            let flow = self.flow.get();
+            (self.base_hash(), self.s.table_head_text, self.s.text, flow.lists, flow.quoted).hash(&mut h);
+        }
+        Some(h.finish128())
+    }
+
     pub(in crate::markdown) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
         fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), epoch: u64,
@@ -433,7 +499,7 @@ impl Renderer<'_> {
             }
             None => {
                 for inl in cells.iter().take(n) {
-                    let resolved = self.resolve_links(inl);
+                    let (resolved, _) = self.resolve_links_with_code(inl);
                     resolved.hash(&mut h);
                     self.hash_emoji(inl, &mut h);
                     for (_, _, url) in &resolved.links { self.hash_link_look_width(url, &mut h); }

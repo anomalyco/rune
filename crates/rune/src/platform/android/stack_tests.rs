@@ -808,7 +808,7 @@ fn lifecycle_reaches_on_focus_el_window_focus_and_on_visibility_once_per_transit
     drive_lifecycle(
         &mut machine,
         &mut stack,
-        Event::FrameDone { animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
+        Event::FrameDone { drew: true, animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
     );
     assert_eq!(*log.lock().unwrap(), ["app:focus(true)", "el:focus(true)"]);
     log.lock().unwrap().clear();
@@ -823,7 +823,7 @@ fn lifecycle_reaches_on_focus_el_window_focus_and_on_visibility_once_per_transit
     drive_lifecycle(
         &mut machine,
         &mut stack,
-        Event::FrameDone { animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
+        Event::FrameDone { drew: true, animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
     );
     assert_eq!(
         *log.lock().unwrap(),

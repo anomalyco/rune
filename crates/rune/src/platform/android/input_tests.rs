@@ -275,6 +275,7 @@ fn end_to_end_input_connection_flow_and_ime_sync_on_host() {
     let effects: Vec<_> = machine::step(
         &mut host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: snap.config,
@@ -378,6 +379,7 @@ fn end_to_end_input_connection_flow_and_ime_sync_on_host() {
     let effects: Vec<_> = machine::step(
         &mut host,
         Event::FrameDone {
+            drew: true,
             animating: false,
             wake_after_secs: None,
             editor: snap.config,

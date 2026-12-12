@@ -54,6 +54,9 @@ pub(crate) struct MotionState {
     /// unmounts at once. On for every window an app opens (`tooling::runtime_for`); a bare
     /// `Runtime` keeps every commit's motion.
     pub(in crate::runtime) motion_needs_cause: bool,
+    /// Cached from `TreeState::has_secure_nodes` in `apply_node_flags` so `record_rewind` skips
+    /// per-node security checks when the tree contains zero secure nodes.
+    pub(super) has_secure_nodes: bool,
     pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
     /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
     pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
@@ -75,7 +78,7 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) grows: HashMap<NodeId, GrowTrack>,
     pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
     /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
-    pub(super) fold_headers: HashMap<NodeId, String>,
+    pub(in crate::runtime) fold_headers: HashMap<NodeId, String>,
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
     /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
     pub(super) ride_dy: HashMap<NodeId, f32>,
@@ -116,7 +119,8 @@ impl MotionState {
     pub(in crate::runtime) fn new() -> Self {
         static NEXT_REWIND_WRITER_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
-        let rewind_writer_id = NEXT_REWIND_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rewind_writer_id =
+            NEXT_REWIND_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             flying: Vec::new(),
             flights: Vec::new(),
@@ -128,6 +132,7 @@ impl MotionState {
             has_active_growth: false,
             time_scaled: false,
             motion_needs_cause: false,
+            has_secure_nodes: false,
             loops: HashMap::default(),
             retreating_shadows: HashMap::default(),
             loop_wake: None,
@@ -163,7 +168,8 @@ impl MotionState {
         shrink_vec(&mut self.flying, 16);
         shrink_vec(&mut self.flights, 16);
         shrink_map(&mut self.loops, 16);
-        self.retreating_shadows.retain(|id, _| node_index.contains_key(id));
+        self.retreating_shadows
+            .retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.retreating_shadows, 16);
         self.launches.rest();
         self.flight_clips.rest();
@@ -209,16 +215,28 @@ impl MotionState {
         self.rewind_writer_id
     }
 
+    #[inline]
+    pub(in crate::runtime) fn set_has_secure_nodes(&mut self, on: bool) {
+        self.has_secure_nodes = on;
+    }
+
     /// Retained per-window heap bytes of motion tracks, flights, growth stacks, reveals, and
     /// handover buffers (measured by `.capacity()`). Deliberately excludes `rewind` because a
     /// `Rewind` tape (`Arc<Mutex<Tape>>`) can be shared across windows.
     pub(crate) fn retained_bytes(&self) -> usize {
-        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
-        #[inline(always)] fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+        #[inline(always)]
+        fn vb<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(size_of::<T>())
+        }
+        #[inline(always)]
+        fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
             m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
         }
         #[cfg(debug_assertions)]
-        let dbg = self.matched_warned.capacity().saturating_mul(size_of::<Rc<str>>() + 1);
+        let dbg = self
+            .matched_warned
+            .capacity()
+            .saturating_mul(size_of::<Rc<str>>() + 1);
         #[cfg(not(debug_assertions))]
         let dbg = 0;
         let mut bytes = vb(&self.flying)
@@ -455,7 +473,10 @@ impl MotionState {
     #[inline]
     pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
         if let Some(next) = &rewind
-            && self.rewind.as_ref().is_none_or(|prev| !prev.same_tape(next))
+            && self
+                .rewind
+                .as_ref()
+                .is_none_or(|prev| !prev.same_tape(next))
         {
             next.mark_needs_resync();
         }
@@ -506,7 +527,8 @@ impl MotionState {
             self.loops.retain(|id, _| scene.contains(*id));
         }
         if !self.retreating_shadows.is_empty() {
-            self.retreating_shadows.retain(|id, _| scene.contains(*id) && node_index.contains_key(id));
+            self.retreating_shadows
+                .retain(|id, _| scene.contains(*id) && node_index.contains_key(id));
         }
         self.cap_reveals(node_index, reveals_limit);
         // A growth stack whose container left the window (a closed tab) goes, and its rows'

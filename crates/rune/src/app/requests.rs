@@ -1,6 +1,6 @@
 use super::*;
 use std::num::NonZeroU64;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod shared;
@@ -131,6 +131,8 @@ pub(crate) struct SharedCore {
     pub(super) wake: Mutex<Option<crate::runtime::Waker>>,
     /// Published by the window host for `AppHandle::is_visible` / `window_error`.
     pub(crate) visible: AtomicBool,
+    /// Weak link to the hosted native window state for `AppHandle::is_minimized`.
+    native_window: Mutex<Option<Weak<crate::window::handle::NativeWindow>>>,
     /// `AppHandle::quit` was called, or the web app is ending.
     pub(crate) quitting: AtomicBool,
     /// The owning host permanently finished or was rejected before starting; further work drops.
@@ -164,12 +166,19 @@ impl SharedCore {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Whether this app is currently connected to a live host and has not closed.
+    #[inline]
+    pub(crate) fn is_running(&self) -> bool {
+        !self.is_closed() && crate::sync::lock_unpoisoned(&self.wake).is_some()
+    }
+
     /// Closes this core's queues and waker once its host finishes, dropping pending and later
     /// requests without clearing `window_error`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn close_host(&self) {
         self.closed.store(true, Ordering::Release);
         self.visible.store(false, Ordering::Release);
+        let dropped_native = crate::sync::lock_unpoisoned(&self.native_window).take();
         let dropped_wake = crate::sync::lock_unpoisoned(&self.wake).take();
         let dropped_requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.requests));
         let dropped_args = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.open_args));
@@ -180,7 +189,7 @@ impl SharedCore {
         self.close_overlays();
         #[cfg(target_arch = "wasm32")]
         drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
-        drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
+        drop((dropped_native, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
     }
 
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.
@@ -317,6 +326,28 @@ impl SharedCore {
 
     pub(crate) fn set_visible(&self, visible: bool) {
         self.visible.store(visible, Ordering::Release);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_native_window(&self, native: Option<Weak<crate::window::handle::NativeWindow>>) {
+        *crate::sync::lock_unpoisoned(&self.native_window) = native;
+    }
+
+    pub(crate) fn is_minimized(&self) -> Option<bool> {
+        if self.is_closed() {
+            return None;
+        }
+        let native = crate::sync::lock_unpoisoned(&self.native_window)
+            .as_ref()
+            .and_then(Weak::upgrade)?;
+        native.query_minimized()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_window_mutex(
+        &self,
+    ) -> &Mutex<Option<Weak<crate::window::handle::NativeWindow>>> {
+        &self.native_window
     }
 
     pub(crate) fn window_error(&self) -> Option<String> {

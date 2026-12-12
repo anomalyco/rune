@@ -4,6 +4,7 @@ use super::*;
 
 pub mod affine;
 pub mod bindings;
+pub mod blur_atlas;
 pub mod cutout;
 pub mod descriptor;
 pub mod encode;
@@ -50,6 +51,8 @@ pub struct Layers {
     pub blur: Option<layer_blur::Pipeline>,
     /// Shared blur intermediate textures reused sequentially across all blurred layers in a frame.
     pub blur_pool: layer_blur::ScratchPool,
+    /// Shared per-frame blur atlas batching concurrent presence-transition blurs (`Transition::blur`).
+    pub blur_atlas: blur_atlas::BlurAtlasState,
     pub element_shaders: Option<element_shader::Cache>,
     pub sync_element_shaders: bool,
     pub pending_shaders: Vec<element_shader::ElementShaderDraw>, pub pending_masks: Vec<mask::LayerMaskDraw>,
@@ -68,12 +71,22 @@ pub struct Layers {
     /// Monotonic counters bumped when glyph/outline or image atlas texels mutate, invalidating
     /// implicit frame-to-frame reuse of unchanged isolated layer targets.
     pub atlas_content_gen: u64,
+    /// Monotonic counter bumped only on structural glyph/outline atlas changes (page growth,
+    /// shrink, reset, rebind, or eviction) that invalidate existing UVs or bind groups; append-only
+    /// glyph/outline uploads advance `atlas_content_gen` without bumping this counter.
+    pub atlas_structural_gen: u64,
     pub image_content_gen: u64,
+    /// Monotonic counter bumped only on structural image atlas changes (page drop, unbind,
+    /// resize/recreate, compaction, relocation, ring rotation, or prune) that invalidate existing
+    /// UVs or bind groups; append-only shelf rect writes and in-place slot pixel updates advance
+    /// `image_content_gen` without bumping this counter.
+    pub image_structural_gen: u64,
     /// Per-encoder layer encode tracker confirming only targets encoded into the
     /// exact `CommandEncoder` passed to `Renderer::before_submit`.
     pub encode_tracker: encode::EncodeTracker,
     pub cache_budget: u64,
     pub budget_sync: BudgetSync,
+    pub spare_policy: SparePolicy,
     pub frame_stamp: u64,
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
@@ -90,6 +103,10 @@ pub struct Layers {
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     pub plan_guard: Option<PlanGuard>,
     pub descriptor_commit: DescriptorCommit,
+    /// Per-renderer `rune.render.layers_cpu` heap-breakdown lease (auto-released on `Drop`).
+    pub(crate) layers_cpu_gauge: procwatch::Lease,
+    /// Per-renderer `rune.render.staging_cpu` heap-breakdown lease (`Mutex` allows `&self` resync).
+    pub(crate) staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(any(test, feature = "test-hooks"))]
     pub peak: u64,
@@ -108,9 +125,16 @@ pub struct Layers {
 }
 
 impl Layers {
+    pub fn with_spare_policy(spare_policy: SparePolicy) -> Self {
+        Self {
+            spare_policy,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub fn has_targets(&self) -> bool {
-        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets() || self.drop_shadow.has_targets()
+        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets() || self.drop_shadow.has_targets() || self.blur_atlas.has_targets()
     }
 
     #[inline]
@@ -127,6 +151,7 @@ impl Layers {
         if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
         if let Some(sfb) = &mut self.scroll_fade_blur.pipelines { sfb.drop_shader_modules(); }
         if let Some(ds) = &mut self.drop_shadow.pipelines { ds.drop_shader_modules(); }
+        if let Some(ba) = &mut self.blur_atlas.pipelines { ba.drop_shader_modules(); }
     }
 
     #[inline]
@@ -161,7 +186,7 @@ impl Layers {
     pub fn in_place(&self) -> bool {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
             Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
-            Some(Disposition::ScrollFadeBlur { .. }) => false,
+            Some(Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. }) => false,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
                 l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none() && l.drop_shadow.is_none()
             }
@@ -181,28 +206,31 @@ impl Layers {
             .then_some(self.top_scopes.as_slice())
     }
 
-    /// Whether any live `Disposition::Render` layer this frame carries a non-zero Gaussian blur.
+    /// Whether any live `Disposition::Render` layer or batched `BlurAtlas` page this frame carries
+    /// a non-zero Gaussian blur.
     #[inline]
     pub fn has_active_render_blur(&self) -> bool {
-        self.plan.iter().enumerate().any(|(i, l)| {
-            l.blur > 0.0
-                && matches!(self.planner.dispositions.get(i), Some(Disposition::Render { .. }))
-                && self.targets.get(i).is_some_and(Option::is_some)
-        })
+        self.blur_atlas.has_active_scratch_blur()
+            || self.plan.iter().enumerate().any(|(i, l)| {
+                l.blur > 0.0
+                    && matches!(self.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+                    && self.targets.get(i).is_some_and(Option::is_some)
+            })
     }
 
-    /// Clears cached `ScratchPool` bind groups on every live, retained, and spare target so
-    /// released pool textures are never pinned in VRAM.
+    /// Clears cached `ScratchPool` bind groups on every live, retained, and spare target and on
+    /// every blur-atlas page so released pool textures are never pinned in VRAM.
     pub fn clear_blur_pool_bindings(&mut self) {
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
             if let Some(blur) = t.blur.as_mut() {
                 blur.clear_pool_bindings();
             }
         }
+        self.blur_atlas.clear_pool_bindings();
     }
 
     /// Clears any cached `ScratchPool` bind groups whose generation no longer matches
-    /// `self.blur_pool` across live, retained, and spare targets.
+    /// `self.blur_pool` across live, retained, and spare targets and blur-atlas pages.
     pub fn clear_stale_blur_pool_bindings(&mut self) {
         let pool = &self.blur_pool;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
@@ -210,25 +238,27 @@ impl Layers {
                 blur.clear_stale_pool_bindings(pool);
             }
         }
+        self.blur_atlas.clear_stale_pool_bindings(pool);
     }
 
     /// Drops shared blur scratch textures and clears every target's cached blur pool bind groups
-    /// across live slots, `retained`, and `spare`.
+    /// across live slots, `retained`, `spare`, and `blur_atlas`.
     pub fn release_blur_pool(&mut self) {
         self.blur_pool.release();
         self.clear_blur_pool_bindings();
     }
 
-    /// Test-only: whether any live, retained, or spare target currently holds a `ScratchPool`
-    /// bind group.
+    /// Test-only: whether any live, retained, or spare target (or blur-atlas page) currently holds
+    /// a `ScratchPool` bind group.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_blur_pool_bindings(&self) -> bool {
-        self.targets
-            .iter()
-            .flatten()
-            .chain(&self.retained)
-            .chain(&self.spare)
-            .any(|t| t.blur.as_ref().is_some_and(layer_blur::Scratch::has_pool_bindings))
+        self.blur_atlas.has_pool_bindings()
+            || self.targets
+                .iter()
+                .flatten()
+                .chain(&self.retained)
+                .chain(&self.spare)
+                .any(|t| t.blur.as_ref().is_some_and(layer_blur::Scratch::has_pool_bindings))
     }
 
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
@@ -237,7 +267,8 @@ impl Layers {
     pub fn watch_peak(&mut self) {
         let bytes: u64 = self.targets.iter().flatten().chain(&self.retained).chain(&self.spare).chain(self.tiled.all_targets())
             .map(Renderer::target_bytes).sum::<u64>()
-            .saturating_add(self.blur_pool.bytes());
+            .saturating_add(self.blur_pool.bytes())
+            .saturating_add(self.blur_atlas.bytes());
         self.peak = self.peak.max(bytes);
     }
 
@@ -273,6 +304,7 @@ impl Default for Layers {
             additive: None,
             blur: None,
             blur_pool: layer_blur::ScratchPool::default(),
+            blur_atlas: blur_atlas::BlurAtlasState::default(),
             element_shaders: None,
             sync_element_shaders: false,
             pending_shaders: Vec::new(),
@@ -287,10 +319,13 @@ impl Default for Layers {
             allocations: 0,
             bindings: 0,
             atlas_content_gen: 1,
+            atlas_structural_gen: 1,
             image_content_gen: 1,
+            image_structural_gen: 1,
             encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
+            spare_policy: SparePolicy::STANDARD,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             explicit_formats: Vec::new(),
@@ -299,6 +334,8 @@ impl Default for Layers {
             top_scopes: Vec::new(),
             plan_guard: None,
             descriptor_commit: DescriptorCommit::default(),
+            layers_cpu_gauge: procwatch::Lease::empty(&rest::LAYERS_CPU_GAUGE),
+            staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&rest::STAGING_CPU_GAUGE)),
             #[cfg(any(test, feature = "test-hooks"))]
             peak: 0,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -328,9 +365,9 @@ pub struct Target {
     pub identity: u64,
     pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
-    pub composite_globals: Option<(wgpu::Buffer, [u32; 8])>,
+    pub composite_globals: Option<(rune_staging::OwnedBuffer, [u32; 8])>,
     pub composite_globals_state: CompositeGlobalsState,
-    pub texture: wgpu::Texture,
+    pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     pub slab_slot: slab::SlabSlot,
     pub slab_gen: u64,
@@ -418,12 +455,12 @@ impl Renderer {
     /// A target of `size`, backed by a slot in the shared projection and quad buffer slabs.
     fn make_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Target {
         let (width, height) = (size[0], size[1]);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("isolated group"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: self.layer_format(), usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         let slab_slot = self.layers.slabs.alloc_slot(device);
         let slab_gen = self.layers.slabs.generation();
@@ -451,7 +488,11 @@ impl Renderer {
             return false;
         }
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        let scopes_blend = self.layers.plan[index + 1..]
+            .iter()
+            .take_while(|c| c.begin < l.end)
+            .any(|c| c.parent == Some(index) && c.planned != Planned::Hidden && !c.blend_mode.is_normal());
+        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -478,12 +519,45 @@ impl Renderer {
         if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
         if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
         if let Some(ds) = &mut self.layers.drop_shadow.pipelines { ds.ensure_for_format(device, format); }
+        self.ensure_blur_atlas_format_checked(device, format);
         self.ensure_blend_modes_for_format(device, format);
+    }
+
+    /// Total Gaussian blur render passes encoded by the current frame's prepared layers
+    /// (individual `Disposition::Render` layer blurs plus batched `BlurAtlas` H/V passes).
+    pub fn blur_passes(&self) -> usize {
+        let mut passes = self.layers.blur_atlas.blur_passes();
+        for (index, t) in self.layers.targets.iter().enumerate() {
+            let Some(t) = t else { continue };
+            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. }))
+                && !t.skip_render
+                && let Some(blur) = t.blur.as_ref()
+            {
+                passes += blur.passes();
+            }
+        }
+        passes
     }
 
     fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
         while let Some(index) = layer {
             if self.layers.targets[index].is_some() { return Some(index); }
+            layer = self.layers.plan[index].parent;
+        }
+        None
+    }
+
+    /// Nearest materialized offscreen parent composite key `(parent_identity, slab_slot)`,
+    /// matching either an enclosing `Target` or an enclosing `BlurAtlas` tile hosting non-plain
+    /// child layers.
+    pub(crate) fn layer_parent_key(&self, mut layer: Option<usize>) -> Option<(u64, u32)> {
+        while let Some(index) = layer {
+            if let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) {
+                return Some((t.identity, t.slab_slot.index()));
+            }
+            if let Some(slot) = self.layers.blur_atlas.tile_slab_slot_for(index) {
+                return Some((blur_atlas::ATLAS_PARENT_ID, slot));
+            }
             layer = self.layers.plan[index].parent;
         }
         None

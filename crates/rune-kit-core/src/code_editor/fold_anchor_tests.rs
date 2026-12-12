@@ -257,20 +257,23 @@ fn layout_snapshot_anchors_survive_wraps_line_height_folds_and_clamping() {
     assert!(l6.visual_row_count >= 2, "expected wrapped CJK line 6, got {l6:?}");
 
     // Round-trip a line-10 anchor across unwrapped -> wrapped -> unwrapped.
-    let a10 = unwrapped.anchor_at_scroll_y(PAD_Y + 10.0 * lh + 4.0);
+    let l10_y = unwrapped.visible_line_for_source(10).unwrap().y;
+    let sy10 = PAD_Y + l10_y + 4.0;
+    let a10 = unwrapped.anchor_at_scroll_y(sy10);
     assert_eq!(a10.line, 10);
     assert!((a10.pixel_offset - (-4.0)).abs() < 0.01);
     let sy_wrapped = wrapped.scroll_y_for_anchor(a10);
-    assert!(sy_wrapped > PAD_Y + 10.0 * lh + 4.0);
+    assert!(sy_wrapped > sy10);
     let read_wrapped = wrapped.anchor_at_scroll_y(sy_wrapped);
     assert_eq!(read_wrapped.line, 10);
     assert_eq!(read_wrapped.col, 0);
     assert!((read_wrapped.pixel_offset - (-4.0)).abs() < 0.01);
     let sy_unwrapped_back = unwrapped.scroll_y_for_anchor(read_wrapped);
-    assert!((sy_unwrapped_back - (PAD_Y + 10.0 * lh + 4.0)).abs() < 0.01);
+    assert!((sy_unwrapped_back - sy10).abs() < 0.01);
 
     // Sub-row anchor inside wrapped line 2 points to a non-zero col on line 2.
-    let sub_y = PAD_Y + (l2.first_visual_row + 1) as f32 * lh + 2.0;
+    let sub_row1 = wrapped.visual_rows()[l2.first_visual_row + 1];
+    let sub_y = PAD_Y + sub_row1.y + 2.0;
     let sub_anchor = wrapped.anchor_at_scroll_y(sub_y);
     assert_eq!(sub_anchor.line, 2);
     assert!(sub_anchor.col > 0);
@@ -284,7 +287,8 @@ fn layout_snapshot_anchors_survive_wraps_line_height_folds_and_clamping() {
         &[],
         CodeLayoutOptions { style: tall_style, ..base_opts },
     );
-    let deep = tall.anchor_at_scroll_y(PAD_Y + 8.0 * 30.0 + 25.0);
+    let tall_l8_y = tall.visible_line_for_source(8).unwrap().y;
+    let deep = tall.anchor_at_scroll_y(PAD_Y + tall_l8_y + 25.0);
     assert_eq!(deep.line, 8);
     assert!((deep.pixel_offset - (-25.0)).abs() < 0.01);
     let tiny_style = TextStyle::new(10.0, 400.0).lh(12.0);
@@ -305,20 +309,23 @@ fn layout_snapshot_anchors_survive_wraps_line_height_folds_and_clamping() {
     assert!(
         (fold_below.scroll_y_for_anchor(a10) - unwrapped.scroll_y_for_anchor(a10)).abs() < 0.01
     );
+    let hidden_h = unwrapped.visible_line_for_source(6).unwrap().y
+        - unwrapped.visible_line_for_source(2).unwrap().y;
     let fold_above = CodeLayoutSnapshot::build(&src, &[FoldRange::collapsed(1, 5)], base_opts);
     assert!(
-        (fold_above.scroll_y_for_anchor(a10) - (unwrapped.scroll_y_for_anchor(a10) - 4.0 * lh))
+        (fold_above.scroll_y_for_anchor(a10) - (unwrapped.scroll_y_for_anchor(a10) - hidden_h))
             .abs()
             < 0.01
     );
 
     // Anchor inside a collapsed fold snaps to the fold header, and restores on expand.
-    let inside = unwrapped.anchor_at_scroll_y(PAD_Y + 4.0 * lh + 3.0);
+    let l4_y = unwrapped.visible_line_for_source(4).unwrap().y;
+    let inside = unwrapped.anchor_at_scroll_y(PAD_Y + l4_y + 3.0);
     assert_eq!(inside.line, 4);
     let sy_collapsed = fold_above.scroll_y_for_anchor(inside);
     assert_eq!(fold_above.anchor_at_scroll_y(sy_collapsed).line, 1);
     let sy_reexpanded = unwrapped.scroll_y_for_anchor(inside);
-    assert!((sy_reexpanded - (PAD_Y + 4.0 * lh + 3.0)).abs() < 0.01);
+    assert!((sy_reexpanded - (PAD_Y + l4_y + 3.0)).abs() < 0.01);
 
     // Out-of-range and non-finite inputs clamp cleanly.
     assert_eq!(unwrapped.anchor_at_scroll_y(-50.0).line, 0);
@@ -327,8 +334,9 @@ fn layout_snapshot_anchors_survive_wraps_line_height_folds_and_clamping() {
     assert_eq!(unwrapped.anchor_at_scroll_y(99_999.0).line, 15);
     assert_eq!(unwrapped.visual_row_for_byte(usize::MAX).unwrap().source_line, 15);
     assert_eq!(unwrapped.visual_row_for_line_col(0, 99_999).unwrap().source_line, 0);
+    let l3_y = unwrapped.visible_line_for_source(3).unwrap().y;
     let nan_anchor = SourceAnchor::new(3, 0, 0, f32::NAN);
-    assert!((unwrapped.scroll_y_for_anchor(nan_anchor) - (PAD_Y + 3.0 * lh)).abs() < 0.01);
+    assert!((unwrapped.scroll_y_for_anchor(nan_anchor) - (PAD_Y + l3_y)).abs() < 0.01);
 }
 
 #[test]

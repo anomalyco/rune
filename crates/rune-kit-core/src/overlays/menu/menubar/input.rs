@@ -12,7 +12,7 @@ type SecondaryPressFn = Rc<dyn Fn(&mut AnyState, PointerPress, &mut Tx)>;
 type AnyPressFn = Rc<dyn Fn(&mut AnyState, PointerButton, PointerEvent, &mut Tx)>;
 type PickStackFn = Rc<dyn Fn(&mut AnyState, Vec<Picked>, &mut Tx)>;
 
-/// State-type-erased handler binder for [`Menubar::on_open_change_tx`](super::Menubar::on_open_change_tx), matching [`super::super::SubToggle`]
+/// State-type-erased handler binder for [`Menubar::on_open_change_tx`](super::Menubar::on_open_change_tx), matching [`super::super::wiring::SubToggle`]
 /// so [`Menubar`](super::Menubar) stays non-generic over app state.
 #[derive(Clone)]
 pub(super) struct ChangeBind {
@@ -73,7 +73,7 @@ fn dismiss_scrim(
     explicit_focus_return: bool,
 ) {
     shared.live_open.set(None);
-    shared.close_submenus(s);
+    shared.close_submenus(s, tx);
     set(s, None, tx);
     tx.set_keyboard_cues(false);
     tx.clear_menu_return_focus();
@@ -91,7 +91,7 @@ fn dismiss_escape(
 ) {
     // Close the innermost open controlled submenu first; otherwise close the menu and return
     // focus to its configured focus-return target (or menubar trigger) with a keyboard ring.
-    if !shared.close_innermost_submenu(s) {
+    if !shared.close_innermost_submenu(s, tx) {
         shared.live_open.set(None);
         set(s, None, tx);
         tx.return_focus(return_to.to_owned(), true);
@@ -121,7 +121,7 @@ pub(super) fn wire_trigger(
             if !ring { tx.set_keyboard_cues(false); tx.clear_menu_return_focus(); }
             if is_open {
                 if press_shared.live_open.replace(None).is_some() {
-                    press_shared.close_submenus(s);
+                    press_shared.close_submenus(s, tx);
                     press_set(s, None, tx);
                     let target = press_shared.active_return_to().unwrap_or_else(|| return_to.clone());
                     tx.return_focus(target, ring);
@@ -129,7 +129,7 @@ pub(super) fn wire_trigger(
                     tx.live_only();
                 }
             } else if press_shared.live_open.replace(Some(idx)) != Some(idx) {
-                press_shared.close_submenus(s);
+                press_shared.close_submenus(s, tx);
                 press_set(s, Some(&press_info.key), tx);
                 focus_slot_menu(tx, &press_info, ring, false);
             } else {
@@ -150,7 +150,7 @@ pub(super) fn wire_trigger(
         Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
             if inside && hover_shared.live_open.get().is_some() && hover_shared.live_open.get() != Some(idx) {
                 hover_shared.live_open.set(Some(idx));
-                hover_shared.close_submenus(s);
+                hover_shared.close_submenus(s, tx);
                 hover_set(s, Some(&hover_info.key), tx);
                 focus_slot_menu(tx, &hover_info, false, false);
             } else {
@@ -175,7 +175,7 @@ pub(super) fn wire_trigger(
                 _ => return false,
             };
             key_shared.live_open.set(Some(idx));
-            key_shared.close_submenus(s);
+            key_shared.close_submenus(s, tx);
             key_set(s, Some(&key_info.key), tx);
             focus_slot_menu(tx, &key_info, true, open_last);
             true
@@ -202,13 +202,13 @@ pub(super) fn wire_compact_trigger(
                 tx.clear_menu_return_focus();
             }
             if press_shared.live_open.replace(None).is_some() {
-                press_shared.close_submenus(s);
+                press_shared.close_submenus(s, tx);
                 press_set(s, None, tx);
                 let target = press_shared.active_return_to().unwrap_or_else(|| return_to.clone());
                 tx.return_focus(target, ring);
             } else {
                 press_shared.live_open.set(Some(press_info.slot_idx));
-                press_shared.close_submenus(s);
+                press_shared.close_submenus(s, tx);
                 press_set(s, Some(&press_info.key), tx);
                 focus_slot_menu(tx, &press_info, ring, false);
             }
@@ -231,7 +231,7 @@ pub(super) fn wire_compact_trigger(
                 _ => return false,
             };
             key_shared.live_open.set(Some(key_info.slot_idx));
-            key_shared.close_submenus(s);
+            key_shared.close_submenus(s, tx);
             key_set(s, Some(&key_info.key), tx);
             focus_slot_menu(tx, &key_info, true, open_last);
             true
@@ -291,13 +291,13 @@ pub(super) fn build_scrim(
                     match hit {
                         Some(slot) if slot.anchor_key == active => {
                             shared.live_open.set(None);
-                            shared.close_submenus(s);
+                            shared.close_submenus(s, tx);
                             set(s, None, tx);
                             tx.return_focus(ret.clone(), false);
                         }
                         Some(slot) => {
                             shared.live_open.set(Some(slot.slot_idx));
-                            shared.close_submenus(s);
+                            shared.close_submenus(s, tx);
                             set(s, Some(&slot.key), tx);
                             focus_slot_menu(tx, slot, false, false);
                         }
@@ -367,7 +367,7 @@ pub(super) fn wire_popup_layer(
                 if let Some(next) = step_enabled(key_slots.len(), enabled_pos, ev.key == forward) {
                     let target = &key_slots[next];
                     key_shared.live_open.set(Some(target.slot_idx));
-                    key_shared.close_submenus(s);
+                    key_shared.close_submenus(s, tx);
                     key_set(s, Some(&target.key), tx);
                     focus_slot_menu(tx, target, true, false);
                 }
@@ -407,7 +407,7 @@ pub(super) fn wire_popup_layer(
                         });
                         if !hit_popup && !hit_trigger {
                             shared.live_open.set(None);
-                            shared.close_submenus(s);
+                            shared.close_submenus(s, tx);
                             set(s, None, tx);
                             tx.set_keyboard_cues(false);
                             tx.clear_menu_return_focus();

@@ -11,7 +11,10 @@ use super::types::{CompositingMode, sanitize_scale};
 mod clip;
 mod shifts;
 
-pub use clip::{intersect_instance_clip, normalize_outer_clip, normalize_outer_clip_checked};
+pub use clip::{
+    clip_faded_instance_to_outer_rect, intersect_instance_clip, normalize_outer_clip,
+    normalize_outer_clip_checked,
+};
 pub use shifts::{CompositeShift, CompositeShifts};
 
 /// Computes the exact device-pixel translation `(dx_px, dy_px)` for `sample` relative to its
@@ -71,50 +74,102 @@ pub fn sample_outer_clip_px(
     }
 }
 
-/// Appends `src` translated by `(dx_px, dy_px)` and clipped to `outer_clip_px`, hoisting the
-/// zero-translation branch outside the per-instance loop (`Instance::translate(±0.0, ±0.0)` is a
-/// bit-exact no-op).
-fn push_transformed_instances(
-    src: &[Instance],
-    dx_px: f32,
-    dy_px: f32,
-    outer_clip_px: [f32; 4],
-    out: &mut Vec<Instance>,
-) {
-    out.reserve(src.len());
-    if dx_px == 0.0 && dy_px == 0.0 {
-        for &raw in src {
-            let mut inst = raw;
-            if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
-                inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
-            }
-            out.push(inst);
-        }
+#[inline]
+fn sample_bounds_px(sample: &LayerSample, s: f32) -> [f32; 4] {
+    if !sample.has_active_motion {
+        [
+            (sample.screen_bounds.x * s).round(),
+            (sample.screen_bounds.y * s).round(),
+            (sample.screen_bounds.w * s).round(),
+            (sample.screen_bounds.h * s).round(),
+        ]
     } else {
-        for &raw in src {
-            let mut inst = raw;
-            if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
-                inst.translate(dx_px, dy_px);
-                inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
-            }
-            out.push(inst);
-        }
+        [
+            sample.screen_bounds.x * s,
+            sample.screen_bounds.y * s,
+            sample.screen_bounds.w * s,
+            sample.screen_bounds.h * s,
+        ]
     }
 }
 
-/// Bulk-appends `count` per-instance marks from `src_marks`, zero-padding any missing tail entries.
-fn push_layer_marks(src_marks: Option<&[u32]>, count: usize, marks: &mut Vec<u32>) {
-    marks.reserve(count);
-    let copied = match src_marks {
-        Some(m) => {
-            let n = m.len().min(count);
-            marks.extend_from_slice(&m[..n]);
-            n
+/// Appends `src` translated by `(dx_px, dy_px)` and clipped to `outer_clip_px` at top-level
+/// (`inner_depth == 0`).
+///
+/// When `scoped_outer_clip_bounds` is `Some(bounds_px)` (`CompositingMode::Direct`), wraps ONLY
+/// contiguous runs of top-level items (individual straddling primitives or balanced inner
+/// `Kind::Layer`..`Kind::LayerEnd` scopes) whose rounded clip or active soft fade straddles
+/// `outer_clip_px` in a scoped `Kind::Layer`..`Kind::LayerEnd` clipped to `outer_clip_px`.
+/// Non-straddling items stay unwrapped outside any `Kind::Layer` so `ScrollBlit` and partial damage
+/// do not abort whole frames on unrelated viewport content. When `scoped_outer_clip_bounds` is
+/// `None` (`CompositingMode::IsolatedGroup`), the caller already supplies the enclosing
+/// `outer_clip_px` layer and emits no extra wrapper.
+#[allow(clippy::too_many_arguments)]
+fn push_transformed_instances(
+    src: &[Instance],
+    src_marks: Option<&[u32]>,
+    dx_px: f32,
+    dy_px: f32,
+    outer_clip_px: [f32; 4],
+    scoped_outer_clip_bounds: Option<[f32; 4]>,
+    out: &mut Vec<Instance>,
+    mut out_marks: Option<&mut Vec<u32>>,
+) {
+    out.reserve(src.len());
+    if let Some(m) = out_marks.as_deref_mut() {
+        m.reserve(src.len());
+    }
+    let translate = dx_px != 0.0 || dy_px != 0.0;
+    let mut inner_depth = 0u32;
+    let mut clip_run_open = false;
+    let mut clip_run_mark = 0u32;
+    for (idx, &raw) in src.iter().enumerate() {
+        let mut inst = raw;
+        let kind = inst.kind();
+        let mark = src_marks.and_then(|s| s.get(idx).copied()).unwrap_or(0);
+        if translate && !matches!(kind, Some(Kind::LayerEnd)) {
+            inst.translate(dx_px, dy_px);
         }
-        None => 0,
-    };
-    if copied < count {
-        marks.resize(marks.len() + (count - copied), 0);
+        if inner_depth == 0 {
+            let straddles = clip_faded_instance_to_outer_rect(&mut inst, outer_clip_px).is_some();
+            if let Some(bounds_px) = scoped_outer_clip_bounds {
+                if straddles {
+                    if !clip_run_open {
+                        out.push(Instance::begin_layer(
+                            bounds_px,
+                            outer_clip_px,
+                            LayerSpec::default(),
+                        ));
+                        if let Some(m) = out_marks.as_deref_mut() {
+                            m.push(mark);
+                        }
+                        clip_run_open = true;
+                        clip_run_mark = mark;
+                    }
+                } else if clip_run_open {
+                    out.push(Instance::end_layer());
+                    if let Some(m) = out_marks.as_deref_mut() {
+                        m.push(clip_run_mark);
+                    }
+                    clip_run_open = false;
+                }
+            }
+        }
+        match kind {
+            Some(Kind::Layer) => inner_depth = inner_depth.saturating_add(1),
+            Some(Kind::LayerEnd) => inner_depth = inner_depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(inst);
+        if let Some(m) = out_marks.as_deref_mut() {
+            m.push(mark);
+        }
+    }
+    if clip_run_open {
+        out.push(Instance::end_layer());
+        if let Some(m) = out_marks.as_deref_mut() {
+            m.push(clip_run_mark);
+        }
     }
 }
 
@@ -123,14 +178,17 @@ fn push_layer_marks(src_marks: Option<&[u32]>, count: usize, marks: &mut Vec<u32
 /// Sub-unit group opacity (`CompositingMode::IsolatedGroup`) ALWAYS wraps the unmodified full-alpha
 /// children in `Instance::begin_layer` .. `Instance::end_layer` so overlapping children rasterize
 /// into an isolated offscreen target and composite once at `group_opacity` instead of naively
-/// multiplying child alphas.
+/// multiplying child alphas. When `CompositingMode::Direct` has top-level rounded clips or active
+/// soft fades straddling `outer_clip_px`, wraps only contiguous straddling runs in scoped
+/// `Kind::Layer`..`Kind::LayerEnd` pairs clipped to `outer_clip_px` (`IsolatedGroup` already
+/// supplies that outer `outer_clip_px` layer and emits no extra wrapper).
 pub fn append_sampled_layer_instances(
     sample: &LayerSample,
     content: &RetainedLayerContent,
     viewport: PresentRect,
     dpi_scale: f32,
     out: &mut Vec<Instance>,
-    out_marks: Option<&mut Vec<u32>>,
+    mut out_marks: Option<&mut Vec<u32>>,
 ) -> usize {
     if !sample.is_visible() || content.instances.is_empty() {
         return 0;
@@ -142,33 +200,26 @@ pub fn append_sampled_layer_instances(
     let (dx_px, dy_px) = sample_translation_px(sample, content, s);
     let start = out.len();
     let src_marks = content.marks.as_deref().map(Vec::as_slice);
+    let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
+    let bounds_px = sample_bounds_px(sample, s);
 
     match sample.compositing {
         CompositingMode::Direct => {
-            push_transformed_instances(&content.instances, dx_px, dy_px, outer_clip_px, out);
-            if let Some(marks) = out_marks {
-                push_layer_marks(src_marks, content.instances.len(), marks);
-            }
+            push_transformed_instances(
+                &content.instances,
+                src_marks,
+                dx_px,
+                dy_px,
+                outer_clip_px,
+                Some(bounds_px),
+                out,
+                out_marks.as_deref_mut(),
+            );
         }
         CompositingMode::IsolatedGroup { group_opacity } => {
             if group_opacity <= 0.0 {
                 return 0;
             }
-            let bounds_px = if !sample.has_active_motion {
-                [
-                    (sample.screen_bounds.x * s).round(),
-                    (sample.screen_bounds.y * s).round(),
-                    (sample.screen_bounds.w * s).round(),
-                    (sample.screen_bounds.h * s).round(),
-                ]
-            } else {
-                [
-                    sample.screen_bounds.x * s,
-                    sample.screen_bounds.y * s,
-                    sample.screen_bounds.w * s,
-                    sample.screen_bounds.h * s,
-                ]
-            };
             let begin = Instance::begin_layer(
                 bounds_px,
                 outer_clip_px,
@@ -180,16 +231,26 @@ pub fn append_sampled_layer_instances(
                     clip_curve: ClipCurve::Circular,
                 },
             );
-            let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
             out.reserve(content.instances.len() + 2);
             out.push(begin);
-            // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
-            push_transformed_instances(&content.instances, dx_px, dy_px, outer_clip_px, out);
-            out.push(Instance::end_layer());
-            if let Some(marks) = out_marks {
+            if let Some(marks) = out_marks.as_deref_mut() {
                 marks.reserve(content.instances.len() + 2);
                 marks.push(root_mark);
-                push_layer_marks(src_marks, content.instances.len(), marks);
+            }
+            // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
+            // The enclosing `IsolatedGroup` layer already enforces `outer_clip_px`.
+            push_transformed_instances(
+                &content.instances,
+                src_marks,
+                dx_px,
+                dy_px,
+                outer_clip_px,
+                None,
+                out,
+                out_marks.as_deref_mut(),
+            );
+            out.push(Instance::end_layer());
+            if let Some(marks) = out_marks {
                 marks.push(root_mark);
             }
         }

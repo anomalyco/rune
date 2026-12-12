@@ -335,14 +335,42 @@ impl DecodedFrame {
     }
 }
 
+/// Returns the 4-byte PNG Third Edition `cICP` payload
+/// (`[colour_primaries, transfer_function, matrix_coefficients, video_full_range_flag]`, ITU-T H.273)
+/// for HDR 16-bit PNGs, or `None` for SDR (which emits an `sRGB` chunk).
+///
+/// - BT.2020 PQ (`SMPTE ST 2084`): `[9, 16, 0, 1]`
+/// - BT.2020 HLG (`ARIB STD-B67`): `[9, 18, 0, 1]`
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[inline]
+pub(crate) const fn hdr_png_cicp(color: crate::image::ColorInfo) -> Option<[u8; 4]> {
+    let transfer = match color.transfer {
+        crate::image::Transfer::Pq => 16,
+        crate::image::Transfer::Hlg => 18,
+        crate::image::Transfer::Srgb
+        | crate::image::Transfer::Bt709
+        | crate::image::Transfer::Linear => return None,
+    };
+    let primaries = match color.gamut {
+        crate::image::ColorGamut::Bt2020 => 9,
+        crate::image::ColorGamut::DisplayP3 => 12,
+        _ => 1,
+    };
+    // Matrix coefficients = 0 (Identity / RGB), full_range = 1 (0..=65535).
+    Some([primaries, transfer, 0, 1])
+}
+
 /// Writes tightly packed `rgba64le` (little-endian 16-bit straight RGBA) as a 16-bit RGBA PNG
 /// (converting each 16-bit sample to big-endian as required by the PNG specification).
+///
+/// Tags SDR outputs with an `sRGB` chunk and HDR outputs (PQ / HLG) with a PNG Third Edition
+/// `cICP` chunk (ISO/IEC 23091-2) before `IDAT`.
 pub(crate) fn write_png_rgba16le(
     path: &Path,
     width: u32,
     height: u32,
     rgba64le: &[u8],
-    is_hdr: bool,
+    color: crate::image::ColorInfo,
 ) -> std::io::Result<()> {
     #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
     {
@@ -358,16 +386,20 @@ pub(crate) fn write_png_rgba16le(
         let mut enc = png::Encoder::new(file, width, height);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Sixteen);
-        if !is_hdr {
+        let cicp = hdr_png_cicp(color);
+        if cicp.is_none() {
             enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         }
         let mut w = enc.write_header().map_err(std::io::Error::other)?;
+        if let Some(cicp) = cicp {
+            w.write_chunk(png::chunk::cICP, &cicp).map_err(std::io::Error::other)?;
+        }
         w.write_image_data(&be).map_err(std::io::Error::other)?;
         Ok(())
     }
     #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
     {
-        let _ = (path, width, height, rgba64le, is_hdr);
+        let _ = (path, width, height, rgba64le, color);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "write_png_rgba16le is unsupported on wasm32 without the `png` feature",

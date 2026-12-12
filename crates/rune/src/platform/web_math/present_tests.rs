@@ -1,12 +1,11 @@
 use super::*;
 use crate::frame::clock::FrameClock;
-use crate::frame::host_step::{
-    self, Acquire, FrameHost, Gate, Outcome, RenderPrep, StepInfo,
+use crate::frame::host_step::{self, Acquire, FrameHost, Gate, Outcome, RenderPrep, StepInfo};
+use crate::platform::web_math::{WebDrawKind, should_record_presented, web_frame_gate};
+use crate::present::{
+    FrameId, PopulatedRange, PosePlan, PoseRejectReason, RetainedLayerId, RetainedLayerSpec,
+    ScrollConfig,
 };
-use crate::platform::web_math::{
-    WebDrawKind, should_record_presented, web_frame_gate,
-};
-use crate::present::{FrameId, PopulatedRange, PosePlan, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::Missed;
@@ -54,7 +53,10 @@ fn decide_web_frame_path_admits_pose_only_only_on_clean_gpu_frames() {
     };
     assert_eq!(decide_web_frame_path(base), WebFrameDecision::PoseOnly);
     assert_eq!(
-        decide_web_frame_path(WebPoseGate { touch: WebFrameTouch::Untouched, ..base }),
+        decide_web_frame_path(WebPoseGate {
+            touch: WebFrameTouch::Untouched,
+            ..base
+        }),
         WebFrameDecision::PoseOnly,
     );
 
@@ -74,14 +76,62 @@ fn decide_web_frame_path_admits_pose_only_only_on_clean_gpu_frames() {
     }
 
     // Any unrelated touch, runtime rejection, shader check, compositor, reblend, or in-canvas work forces Full.
-    assert_eq!(decide_web_frame_path(WebPoseGate { touch: WebFrameTouch::Full, ..base }), WebFrameDecision::Full);
-    assert_eq!(decide_web_frame_path(WebPoseGate { has_active_retained: false, ..base }), WebFrameDecision::Full);
-    assert_eq!(decide_web_frame_path(WebPoseGate { runtime_allows_pose: false, ..base }), WebFrameDecision::Full);
-    assert_eq!(decide_web_frame_path(WebPoseGate { checking_gpu: true, ..base }), WebFrameDecision::Full);
-    assert_eq!(decide_web_frame_path(WebPoseGate { compositor_draws_own: true, ..base }), WebFrameDecision::Full);
-    assert_eq!(decide_web_frame_path(WebPoseGate { compositor_animating: true, ..base }), WebFrameDecision::Full);
-    assert_eq!(decide_web_frame_path(WebPoseGate { srgb_matches: false, ..base }), WebFrameDecision::Full);
-    assert_eq!(decide_web_frame_path(WebPoseGate { in_canvas_dirty: true, ..base }), WebFrameDecision::Full);
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            touch: WebFrameTouch::Full,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            has_active_retained: false,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            runtime_allows_pose: false,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            checking_gpu: true,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            compositor_draws_own: true,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            compositor_animating: true,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            srgb_matches: false,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
+    assert_eq!(
+        decide_web_frame_path(WebPoseGate {
+            in_canvas_dirty: true,
+            ..base
+        }),
+        WebFrameDecision::Full
+    );
 }
 
 #[test]
@@ -98,28 +148,75 @@ fn can_attempt_web_pose_arm_rejects_unsafe_host_states() {
         has_layer_masks: false,
         has_materials: false,
         has_pending_captures: false,
+        has_pending_input_or_stale: false,
     };
     assert!(can_attempt_web_pose_arm(clean));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { is_loop_frame: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { has_active_retained: false, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { has_dirty_images: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { compositor_draws_own: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { checking_gpu: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { surface_size: (0, 600), ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { surface_size: (800, 0), ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { has_surfaces: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { has_element_shaders: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { has_layer_masks: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { has_materials: true, ..clean }));
-    assert!(!can_attempt_web_pose_arm(WebPoseArmGate { has_pending_captures: true, ..clean }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_pending_input_or_stale: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        is_loop_frame: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_active_retained: false,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_dirty_images: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        compositor_draws_own: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        checking_gpu: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        surface_size: (0, 600),
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        surface_size: (800, 0),
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_surfaces: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_element_shaders: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_layer_masks: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_materials: true,
+        ..clean
+    }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        has_pending_captures: true,
+        ..clean
+    }));
 }
 
 #[test]
 fn should_record_presented_with_pose_clears_cache_on_pose_or_busy_retained() {
     assert!(should_record_presented(true, false, false, false));
-    assert!(should_record_presented_with_pose(true, false, false, false, false, false));
-    assert!(!should_record_presented_with_pose(true, false, false, false, true, false));
-    assert!(!should_record_presented_with_pose(true, false, false, false, false, true));
+    assert!(should_record_presented_with_pose(
+        true, false, false, false, false, false
+    ));
+    assert!(!should_record_presented_with_pose(
+        true, false, false, false, true, false
+    ));
+    assert!(!should_record_presented_with_pose(
+        true, false, false, false, false, true
+    ));
 }
 
 #[derive(Default)]
@@ -137,7 +234,12 @@ fn retained_view(s: &RetainedMockState, _: &mut Cx<RetainedMockState>) -> El {
         let row = el()
             .key(format!("row-{i}"))
             .size(320.0, 28.0)
-            .fill(crate::Color { r: 0.15, g: 0.2 + (i % 5) as f32 * 0.05, b: 0.35, a: 1.0 });
+            .fill(crate::Color {
+                r: 0.15,
+                g: 0.2 + (i % 5) as f32 * 0.05,
+                b: 0.35,
+                a: 1.0,
+            });
         if pressable {
             row.on_press(|st: &mut RetainedMockState| st.taps.set(st.taps.get() + 1))
         } else {
@@ -156,11 +258,12 @@ fn retained_view(s: &RetainedMockState, _: &mut Cx<RetainedMockState>) -> El {
                 .web_image("https://example.com/a.png"),
         );
     }
-    el().w_full().h_full().child(
-        host.retained_layer(RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
-            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 1120.0 - 240.0), 0.0),
+    el().w_full().h_full().child(host.retained_layer(
+        RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 1120.0 - 240.0),
+            0.0,
         )),
-    )
+    ))
 }
 
 /// Browser-free host exercising `WebFrameHost`'s `InlinePresenter` + `PoseOnly` lifecycle
@@ -205,12 +308,7 @@ impl MockWebPoseHost {
 
     fn with_state(state: RetainedMockState) -> Self {
         let start = crate::time::now();
-        let mut rt = Runtime::new(
-            state,
-            retained_view,
-            (320.0, 240.0),
-            Env::default(),
-        );
+        let mut rt = Runtime::new(state, retained_view, (320.0, 240.0), Env::default());
         rt.set_system_reduced_motion(false);
         rt.wall_start = Some(start);
         rt.set_srgb_blend(true);
@@ -257,7 +355,10 @@ impl MockWebPoseHost {
 
     fn wheel(&mut self, dy: f32) {
         let input = crate::input::host_events::web_mouse_wheel_input_with_cancel(
-            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, f64::from(dy))),
+            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
+                0.0,
+                f64::from(dy),
+            )),
             crate::GesturePhase::Moved,
             false,
             1.0,
@@ -265,8 +366,12 @@ impl MockWebPoseHost {
             false,
             crate::runtime::LINE_POINTS,
         );
-        let (redraw, _) = crate::input::host_events::web_wheel(self.rt.core_mut(), input, false, false);
-        assert!(redraw, "wheel over scrollable retained layer must request redraw");
+        let (redraw, _) =
+            crate::input::host_events::web_wheel(self.rt.core_mut(), input, false, false);
+        assert!(
+            redraw,
+            "wheel over scrollable retained layer must request redraw"
+        );
         self.frame_touch.mark_scroll();
     }
 
@@ -286,7 +391,10 @@ impl MockWebPoseHost {
     }
 
     fn scroll_offset_y(&self) -> f64 {
-        self.rt.scroll_offset_f64("scroll-host").expect("scroll-host").1
+        self.rt
+            .scroll_offset_f64("scroll-host")
+            .expect("scroll-host")
+            .1
     }
 
     fn now(&self) -> Instant {
@@ -314,7 +422,9 @@ impl MockWebPoseHost {
         if let Some(bridge) = self.rt.core_mut().paint.present.as_deref_mut() {
             bridge.notify_device_lost();
         }
-        self.rt.core_mut().set_renderer_kind(crate::RendererKind::Cpu);
+        self.rt
+            .core_mut()
+            .set_renderer_kind(crate::RendererKind::Cpu);
     }
 
     fn simulate_gpu_restore(&mut self) {
@@ -323,7 +433,9 @@ impl MockWebPoseHost {
         self.armed_gpu = false;
         self.last_presented = None;
         self.frame_touch.mark_full();
-        self.rt.core_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        self.rt
+            .core_mut()
+            .set_renderer_kind(crate::RendererKind::Gpu);
         self.rt.core_mut().invalidate();
     }
 }
@@ -394,7 +506,9 @@ impl FrameHost for MockWebPoseHost {
         if self.decision == WebFrameDecision::PoseOnly {
             self.sync_meta();
             if self.draw == WebDrawKind::Gpu && self.armed_gpu {
-                let gap = now.saturating_duration_since(self.clock.last()).as_secs_f64();
+                let gap = now
+                    .saturating_duration_since(self.clock.last())
+                    .as_secs_f64();
                 let dt_s = crate::frame::clock::split(gap, true).total();
                 match self
                     .rt
@@ -425,7 +539,13 @@ impl FrameHost for MockWebPoseHost {
         }
         let (core, mut app) = self.rt.split_mut();
         let (animating, dt) = self.clock.advance_core(core, &mut app, now, false);
-        StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
+        StepInfo {
+            runtime_animating: animating,
+            animating,
+            dt,
+            update_ms: 0.0,
+            presents_at: None,
+        }
     }
 
     fn on_missed(&mut self, _missed: Missed, _stepped: bool) {
@@ -445,7 +565,11 @@ impl FrameHost for MockWebPoseHost {
         }
     }
 
-    fn prepare_render(&mut self, _drawable: u32, _info: &mut StepInfo) -> RenderPrep<(Option<FrameId>, bool)> {
+    fn prepare_render(
+        &mut self,
+        _drawable: u32,
+        _info: &mut StepInfo,
+    ) -> RenderPrep<(Option<FrameId>, bool)> {
         if self.draw == WebDrawKind::Cpu {
             return RenderPrep::Ready((None, false));
         }
@@ -456,7 +580,10 @@ impl FrameHost for MockWebPoseHost {
             }
             self.retired_frames += 1;
             if let Some(bridge) = self.rt.core_mut().paint.present.as_deref_mut() {
-                bridge.note_pose_submit_failed(plan.encoded_frame_id, PoseRejectReason::AtlasOrBindingChanged);
+                bridge.note_pose_submit_failed(
+                    plan.encoded_frame_id,
+                    PoseRejectReason::AtlasOrBindingChanged,
+                );
             }
             self.rt.core_mut().reconcile_retired_pose_frame();
         }
@@ -481,7 +608,11 @@ impl FrameHost for MockWebPoseHost {
         false
     }
 
-    fn submit_and_present(&mut self, prepared: (Option<FrameId>, bool), _info: &StepInfo) -> Instant {
+    fn submit_and_present(
+        &mut self,
+        prepared: (Option<FrameId>, bool),
+        _info: &StepInfo,
+    ) -> Instant {
         let (fid, pose_only) = prepared;
         if self.draw == WebDrawKind::Cpu {
             self.cpu_draws += 1;
@@ -539,7 +670,12 @@ impl FrameHost for MockWebPoseHost {
                 pose_only,
                 rt.has_busy_retained_layers(),
             ) {
-                crate::window::Presented::record_core(&mut self.last_presented, rt, &self.config, false);
+                crate::window::Presented::record_core(
+                    &mut self.last_presented,
+                    rt,
+                    &self.config,
+                    false,
+                );
             } else {
                 self.last_presented = None;
             }
@@ -567,7 +703,10 @@ fn mock_web_pose_host_arms_on_wheel_runs_zero_rebuild_pose_only_and_recovers_fro
     // 2. First wheel requests lazy arm and arms GPU pose on that commit frame.
     host.wheel(-24.0);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert!(host.armed_gpu, "first wheel commit must lazily arm GPU pose");
+    assert!(
+        host.armed_gpu,
+        "first wheel commit must lazily arm GPU pose"
+    );
 
     // 3. Subsequent wheel frames run PoseOnly with 0 view rebuilds!
     let views_before = host.rt.state.views.get();
@@ -575,9 +714,19 @@ fn mock_web_pose_host_arms_on_wheel_runs_zero_rebuild_pose_only_and_recovers_fro
         host.wheel(-16.0);
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
     }
-    assert_eq!(host.pose_draws, 5, "all 5 subsequent wheel frames must hit PoseOnly");
-    assert_eq!(host.rt.state.views.get(), views_before, "PoseOnly must trigger 0 view rebuilds");
-    assert!(host.last_presented.is_none(), "PoseOnly must never leave stale last_presented");
+    assert_eq!(
+        host.pose_draws, 5,
+        "all 5 subsequent wheel frames must hit PoseOnly"
+    );
+    assert_eq!(
+        host.rt.state.views.get(),
+        views_before,
+        "PoseOnly must trigger 0 view rebuilds"
+    );
+    assert!(
+        host.last_presented.is_none(),
+        "PoseOnly must never leave stale last_presented"
+    );
 
     // 4. Mid-submit GPU loss retires the pending pose frame cleanly without sticking in PosePending.
     host.wheel(-16.0);
@@ -593,7 +742,10 @@ fn mock_web_pose_host_arms_on_wheel_runs_zero_rebuild_pose_only_and_recovers_fro
     host.wheel(-12.0);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
     assert_eq!(host.cpu_draws, 2);
-    assert_eq!(host.pose_draws, 5, "CPU fallback must never run GPU PoseOnly");
+    assert_eq!(
+        host.pose_draws, 5,
+        "CPU fallback must never run GPU PoseOnly"
+    );
 
     // 6. GPU recovery + reconfigure re-establishes authoritative snapshot and re-arms on wheel.
     host.simulate_gpu_restore();
@@ -625,7 +777,10 @@ fn focused_window_without_active_caret_and_sustained_scroll_over_hand_hold_keep_
     // First wheel arms GPU pose and schedules `scroll_hold_wake` at `now + HAND_HOLD (0.1 s)`.
     host.wheel(-24.0);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert!(host.armed_gpu, "focused window must arm GPU pose on first wheel");
+    assert!(
+        host.armed_gpu,
+        "focused window must arm GPU pose on first wheel"
+    );
 
     // Sustained wheel burst across >120 ms (> HAND_HOLD = 100 ms) must keep hitting PoseOnly
     // without spurious `UnrelatedDirtyOrCommit` rejections while still sliding `scroll_hold_wake`.
@@ -635,8 +790,15 @@ fn focused_window_without_active_caret_and_sustained_scroll_over_hand_hold_keep_
         host.wheel(-16.0);
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
     }
-    assert_eq!(host.pose_draws, 8, "focused window sustained burst >100 ms must stay on PoseOnly");
-    assert_eq!(host.rt.state.views.get(), views_before, "0 view rebuilds during sustained PoseOnly");
+    assert_eq!(
+        host.pose_draws, 8,
+        "focused window sustained burst >100 ms must stay on PoseOnly"
+    );
+    assert_eq!(
+        host.rt.state.views.get(),
+        views_before,
+        "0 view rebuilds during sustained PoseOnly"
+    );
     assert!(
         host.rt.core().wake_deadline().is_some(),
         "trailing hover-resolve scroll_hold_wake must stay armed after PoseOnly burst"
@@ -663,7 +825,10 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
     assert_eq!(host.frame_touch, WebFrameTouch::Full);
     assert!(host.rt.core().touch_pan_active_for(1));
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert!(host.armed_gpu, "first touch-pan commit must lazily arm GPU pose");
+    assert!(
+        host.armed_gpu,
+        "first touch-pan commit must lazily arm GPU pose"
+    );
     assert_eq!(host.pose_draws, 0);
 
     // 3. Subsequent active pan moves mark ScrollOnly and hit zero-rebuild PoseOnly!
@@ -675,14 +840,21 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
         assert_eq!(host.frame_touch, WebFrameTouch::ScrollOnly);
         assert_eq!(host_step::run(&mut host), Outcome::Presented);
     }
-    assert_eq!(host.pose_draws, 5, "all 5 active touch-pan moves must hit PoseOnly");
+    assert_eq!(
+        host.pose_draws, 5,
+        "all 5 active touch-pan moves must hit PoseOnly"
+    );
     assert_eq!(
         host.rt.state.views.get(),
         views_before_pan,
         "touch-pan PoseOnly must trigger 0 view rebuilds"
     );
     assert!((host.scroll_offset_y() - 120.0).abs() < 1e-3);
-    assert_eq!(host.rt.state.taps.get(), 0, "touch pan must cancel row press");
+    assert_eq!(
+        host.rt.state.taps.get(),
+        0,
+        "touch pan must cancel row press"
+    );
 
     // 4. TouchPhase::Ended with upward fling velocity stays Full, then re-arms GPU pose on the
     // post-lift frame so subsequent Untouched coast frames hit PoseOnly with 0 view rebuilds!
@@ -690,7 +862,10 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
     assert_eq!(host.frame_touch, WebFrameTouch::Full);
     host.advance_ms(16);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert!(host.armed_gpu, "post-lift Full frame must re-arm GPU pose for touch coast");
+    assert!(
+        host.armed_gpu,
+        "post-lift Full frame must re-arm GPU pose for touch coast"
+    );
     assert!(host.rt.core().touch_coast_animating());
 
     let views_before_coast = host.rt.state.views.get();
@@ -706,7 +881,10 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
         );
         prev_y = next_y;
     }
-    assert_eq!(host.pose_draws, 9, "5 pan + 4 coast frames must hit PoseOnly");
+    assert_eq!(
+        host.pose_draws, 9,
+        "5 pan + 4 coast frames must hit PoseOnly"
+    );
     assert_eq!(
         host.rt.state.views.get(),
         views_before_coast,
@@ -809,6 +987,9 @@ fn retained_layer_containing_web_image_is_excluded_and_never_arms_pose_only() {
     );
     host.wheel(-24.0);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert!(!host.armed_gpu, "El::web_image scrollport must never arm GPU pose");
+    assert!(
+        !host.armed_gpu,
+        "El::web_image scrollport must never arm GPU pose"
+    );
     assert_eq!(host.pose_draws, 0);
 }

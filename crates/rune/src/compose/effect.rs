@@ -201,6 +201,7 @@ impl PaintFrame<'_> {
     /// into [`Self::ui`] via [`Renderer::prepare`].
     #[inline]
     pub fn prepare_ui(&mut self) {
+        self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         let (clock_before, outlines_before) = (
@@ -221,6 +222,7 @@ impl PaintFrame<'_> {
     /// [`Renderer::prepare_lists`].
     #[inline]
     pub fn prepare_ui_lists(&mut self, lists: &[&[Instance]]) -> Vec<std::ops::Range<u32>> {
+        self.core.frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.core.fade_stops());
         let (clock_before, outlines_before) = (
@@ -260,6 +262,12 @@ impl PaintFrame<'_> {
         self.core.paint_at_scale(scale)
     }
 
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) into an isolated,
+    /// origin-translated [`ScaledPaint`] at `scale`.
+    pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
+        self.core.paint_rect_at_scale(rect, scale)
+    }
+
     /// Repaints the mounted element subtree named `key` into an isolated [`ScaledPaint`].
     pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
         self.core.paint_subtree_at_scale(key, scale)
@@ -280,6 +288,23 @@ impl PaintFrame<'_> {
         Ok(size)
     }
 
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) at `scale` and
+    /// encodes it directly into `view`.
+    pub fn draw_ui_rect_at_scale(
+        &mut self,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        rect: [f32; 4],
+        scale: f32,
+    ) -> Result<(u32, u32), String> {
+        let scaled = self.core.paint_rect_at_scale(rect, scale)?;
+        let size = scaled.size;
+        let range = scaled.instance_range();
+        self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
+        Ok(size)
+    }
+
     /// Draws `range` of a [`ScaledPaint`] into an app-owned `view`.
     pub fn draw_scaled_range_with(
         &mut self,
@@ -290,6 +315,7 @@ impl PaintFrame<'_> {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        self.core.frame.clear_default_ui_prepared();
         let paint = self.core.paint_buffers_mut();
         #[cfg(feature = "media")]
         let had_live_surfaces = !paint.surfaces.is_empty();

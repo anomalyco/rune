@@ -22,10 +22,24 @@ pub(in crate::runtime) const RIGID_EPS: f32 = 1.0 / 256.0;
 enum RigidPhase {
     Rest,
     Moving {
-        /// Correction active when motion began, fading linearly to 0 over `RIGID_RELEASE_PX`.
+        /// Correction active when motion began (or when `to_corr` last changed).
         from_corr: f32,
-        /// Cumulative travel (device px) since leaving `Rest` (clamped at `RIGID_RELEASE_PX`).
+        /// Target correction blended toward over `release_px` (`0.0` for standard release,
+        /// `from_corr` when holding the starting grid phase, or `round(target_raw) - target_raw`
+        /// when target-locked to a known resting end).
+        to_corr: f32,
+        /// Cumulative travel (device px) since leaving `Rest` or retargeting `to_corr`
+        /// (clamped at `release_px`).
         travel: f32,
+        /// Travel span (device px) over which `from_corr -> to_corr` completes (`RIGID_RELEASE_PX`
+        /// for normal travel, or `|target_raw - prev_raw|.min(RIGID_RELEASE_PX)` when target-locked
+        /// so late retargets with small remaining travel converge cleanly before landing).
+        release_px: f32,
+        /// Whether this moving phase ran under `hold_corr` (growth / pinned tail / `give_way`
+        /// tracking) so its final settling delta without a new motion/direct-scroll driver lands
+        /// directly at `Rest` (matching phase) or enters `Settling` from `tr.corr` (off-phase)
+        /// instead of starting a new direct-scroll glide.
+        held: bool,
     },
     Settling {
         /// Correction drawn when motion stopped.
@@ -86,29 +100,76 @@ impl Glides {
         reflow_only: [bool; 2],
         wake_direct: bool,
     ) -> ([f32; 2], [bool; 2]) {
+        self.rigid_glide_with(id, raw, moving_hint, reflow_only, [false, false], wake_direct)
+    }
+
+    /// Like [`Self::rigid_glide`], with `hold_corr[a]` keeping the resting pixel-grid phase
+    /// `from_corr` locked across growth-driven motion (pinned tails / anchored folds) instead of
+    /// releasing `from_corr -> 0` and drifting back over `RIGID_SETTLE`. Moving rows still glide
+    /// continuously sub-pixel, while stationary tail rows stay locked on their exact resting pixels.
+    pub(in crate::runtime) fn rigid_glide_with(
+        &mut self,
+        id: NodeId,
+        raw: [f32; 2],
+        moving_hint: [bool; 2],
+        reflow_only: [bool; 2],
+        hold_corr: [bool; 2],
+        wake_direct: bool,
+    ) -> ([f32; 2], [bool; 2]) {
+        self.rigid_glide_targeted(id, raw, moving_hint, reflow_only, hold_corr, [None; 2], wake_direct)
+    }
+
+    /// Like [`Self::rigid_glide_with`], accepting an optional resting target quantized rigid
+    /// position `target_raw[a]` when `hold_corr[a]` is true.
+    ///
+    /// When `target_raw[a]` is `Some(traw)`, blends `from_corr -> round(traw) - traw` over
+    /// `RIGID_RELEASE_PX` during early motion: if the resting phase matches `from_corr` the
+    /// correction stays identically constant (`0.00 px` drift on every frame), and if it differs
+    /// (fractional fold height or `give_way` descent) the track lands already aligned on the
+    /// resting pixel grid with zero post-settle `RIGID_SETTLE` drift.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn rigid_glide_targeted(
+        &mut self,
+        id: NodeId,
+        raw: [f32; 2],
+        moving_hint: [bool; 2],
+        reflow_only: [bool; 2],
+        hold_corr: [bool; 2],
+        target_raw: [Option<f32>; 2],
+        wake_direct: bool,
+    ) -> ([f32; 2], [bool; 2]) {
+        self.rigid_glide_scroll(id, raw, moving_hint, [false; 2], reflow_only, hold_corr, target_raw, wake_direct)
+    }
+
+    /// Like [`Self::rigid_glide_targeted`], also accepting `direct_hint[a]` for untracked direct
+    /// user scrolling (e.g. non-notched wheel or trackpad deltas where `moving_hint[a]` stays
+    /// `false` so `snap_rigid` still snaps discrete notches and `wake_direct` still wakes
+    /// settling, while a direct user scroll interrupting a held growth axis keeps gliding even
+    /// when it lands on the same pixel grid phase).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn rigid_glide_scroll(
+        &mut self,
+        id: NodeId,
+        raw: [f32; 2],
+        moving_hint: [bool; 2],
+        direct_hint: [bool; 2],
+        reflow_only: [bool; 2],
+        hold_corr: [bool; 2],
+        target_raw: [Option<f32>; 2],
+        wake_direct: bool,
+    ) -> ([f32; 2], [bool; 2]) {
         let (t, frame) = (self.t, self.frame);
         let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
+        let target_corr: [Option<f32>; 2] = core::array::from_fn(|a| {
+            target_raw[a].filter(|v| v.is_finite()).map(|v| {
+                let tc = round(v) - v;
+                if tc.abs() < RIGID_EPS { 0.0 } else { tc }
+            })
+        });
         if self.settled || self.reduced_motion || self.cpu_integer_rigid {
             // Always record the previous painted `rigid` even at rest so starting motion across
             // a half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) never jumps 1 px.
-            self.rigid_tracks
-                .entry(id)
-                .and_modify(|tr| {
-                    tr.last_raw = raw;
-                    tr.corr = rest_corr;
-                    tr.phase = [RigidPhase::Rest; 2];
-                    tr.seen = frame;
-                    tr.snapped = [false; 2];
-                    tr.snapped_y_frame = None;
-                })
-                .or_insert(RigidTrack {
-                    last_raw: raw,
-                    corr: rest_corr,
-                    phase: [RigidPhase::Rest; 2],
-                    seen: frame,
-                    snapped: [false; 2],
-                    snapped_y_frame: None,
-                });
+            self.rest_rigid(id, raw);
             return ([0.0; 2], [false; 2]);
         }
         let Some(tr) = self.rigid_tracks.get_mut(&id) else {
@@ -121,7 +182,15 @@ impl Glides {
                     // Brand-new owner with no prior painted rest frame: start on the nearest
                     // integer grid and release smoothly over the first `RIGID_RELEASE_PX`.
                     let from_corr = if rest_corr[a].abs() < RIGID_EPS { 0.0 } else { rest_corr[a] };
-                    phase[a] = RigidPhase::Moving { from_corr, travel: 0.0 };
+                    let to_corr = if hold_corr[a] { target_corr[a].unwrap_or(from_corr) } else { 0.0 };
+                    let release_px = if hold_corr[a] {
+                        target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - raw[a]).abs() * 0.5).min(RIGID_RELEASE_PX))
+                    } else {
+                        RIGID_RELEASE_PX
+                    };
+                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px, held: hold_corr[a] };
                     corr[a] = from_corr;
                     out_corr[a] = from_corr;
                     gliding[a] = true;
@@ -144,15 +213,38 @@ impl Glides {
                     // Seed `from_corr = round(prev_rigid) - rigid_now` so motion crossing a
                     // half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) continues from
                     // 10.0 px with zero jump and releases smoothly over the first 1 px.
-                    let (from_corr, travel) = if delta < RIGID_RELEASE_PX {
-                        let fc = round(prev_raw) - raw[a];
-                        (if fc.abs() < RIGID_EPS { 0.0 } else { fc }, 0.0)
+                    let target_span = if hold_corr[a] {
+                        target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
                     } else {
-                        (0.0, RIGID_RELEASE_PX)
+                        RIGID_RELEASE_PX
                     };
-                    tr.phase[a] = RigidPhase::Moving { from_corr, travel };
-                    tr.corr[a] = from_corr;
-                    out_corr[a] = from_corr;
+                    let (from_corr, to_corr, travel, release_px) = if hold_corr[a] {
+                        let fc = if rc.abs() < RIGID_EPS { 0.0 } else { rc };
+                        let tc = target_corr[a].unwrap_or(fc);
+                        let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(target_span) };
+                        (fc, tc, trv, target_span)
+                    } else if delta < RIGID_RELEASE_PX {
+                        let fc = round(prev_raw) - raw[a];
+                        (if fc.abs() < RIGID_EPS { 0.0 } else { fc }, 0.0, 0.0, RIGID_RELEASE_PX)
+                    } else {
+                        (0.0, 0.0, RIGID_RELEASE_PX, RIGID_RELEASE_PX)
+                    };
+                    let arrived = hold_corr[a]
+                        && target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .is_some_and(|traw| (traw - raw[a]).abs() < RIGID_EPS);
+                    let u = if arrived || release_px <= RIGID_EPS {
+                        1.0
+                    } else {
+                        (travel / release_px).clamp(0.0, 1.0)
+                    };
+                    let c = from_corr + (to_corr - from_corr) * u;
+                    let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
+                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] };
+                    tr.corr[a] = c;
+                    out_corr[a] = c;
                     gliding[a] = true;
                 } else {
                     tr.phase[a] = RigidPhase::Rest;
@@ -168,19 +260,52 @@ impl Glides {
                 tr.corr[a] = rc;
                 continue;
             }
-            if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a]) {
-                let (from_corr, travel) = match tr.phase[a] {
+            let held_stopping = !moving_hint[a]
+                && !hold_corr[a]
+                && !direct_hint[a]
+                && matches!(tr.phase[a], RigidPhase::Moving { held: true, .. });
+            if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a] && !held_stopping) {
+                let target_span = if hold_corr[a] {
+                    target_raw[a]
+                        .filter(|v| v.is_finite())
+                        .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
+                } else {
+                    RIGID_RELEASE_PX
+                };
+                let (from_corr, to_corr, travel, release_px) = match tr.phase[a] {
                     RigidPhase::Rest | RigidPhase::Settling { .. } => {
-                        (tr.corr[a], delta.min(RIGID_RELEASE_PX))
+                        let fc = tr.corr[a];
+                        let tc = if hold_corr[a] { target_corr[a].unwrap_or(fc) } else { 0.0 };
+                        let trv = if (tc - fc).abs() < RIGID_EPS {
+                            0.0
+                        } else {
+                            delta.min(target_span)
+                        };
+                        (fc, tc, trv, target_span)
                     }
-                    RigidPhase::Moving { from_corr, travel } => {
-                        (from_corr, (travel + delta).min(RIGID_RELEASE_PX))
+                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, .. } => {
+                        let next_to = if hold_corr[a] { target_corr[a].unwrap_or(to_corr) } else { 0.0 };
+                        if (next_to - to_corr).abs() >= RIGID_EPS {
+                            (tr.corr[a], next_to, delta.min(target_span), target_span)
+                        } else if (to_corr - from_corr).abs() < RIGID_EPS {
+                            (from_corr, to_corr, 0.0, release_px)
+                        } else {
+                            (from_corr, to_corr, (travel + delta).min(release_px), release_px)
+                        }
                     }
                 };
-                let u = (travel / RIGID_RELEASE_PX).clamp(0.0, 1.0);
-                let c = from_corr * (1.0 - u);
+                let arrived = hold_corr[a]
+                    && target_raw[a]
+                        .filter(|v| v.is_finite())
+                        .is_some_and(|traw| (traw - raw[a]).abs() < RIGID_EPS);
+                let u = if arrived || release_px <= RIGID_EPS {
+                    1.0
+                } else {
+                    (travel / release_px).clamp(0.0, 1.0)
+                };
+                let c = from_corr + (to_corr - from_corr) * u;
                 let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                tr.phase[a] = RigidPhase::Moving { from_corr, travel };
+                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] };
                 tr.corr[a] = c;
                 out_corr[a] = c;
                 gliding[a] = true;
@@ -290,6 +415,33 @@ impl Glides {
         self.snap_rigid_y(id);
     }
 
+    /// Records `raw` at `RigidPhase::Rest` on both axes with zero settling/easing wakeups so
+    /// rigid translations snap to whole physical pixels (`round(raw)`) while keeping `last_raw`
+    /// synced for clean transitions back to continuous glides.
+    #[inline]
+    pub(in crate::runtime) fn rest_rigid(&mut self, id: NodeId, raw: [f32; 2]) {
+        let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
+        let frame = self.frame;
+        self.rigid_tracks
+            .entry(id)
+            .and_modify(|tr| {
+                tr.last_raw = raw;
+                tr.corr = rest_corr;
+                tr.phase = [RigidPhase::Rest; 2];
+                tr.seen = frame;
+                tr.snapped = [false; 2];
+                tr.snapped_y_frame = None;
+            })
+            .or_insert(RigidTrack {
+                last_raw: raw,
+                corr: rest_corr,
+                phase: [RigidPhase::Rest; 2],
+                seen: frame,
+                snapped: [false; 2],
+                snapped_y_frame: None,
+            });
+    }
+
     /// Keeps `id`'s recorded raw rigid position synced across `loop_step` fast-path scroll ticks
     /// that bypass `RuntimeCore::build`.
     #[inline]
@@ -355,7 +507,7 @@ impl Glides {
         self.rigid_tracks.entry(id).or_insert(RigidTrack {
             last_raw: raw,
             corr: [0.0; 2],
-            phase: [RigidPhase::Moving { from_corr: 0.0, travel: RIGID_RELEASE_PX }; 2],
+            phase: [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX, held: false }; 2],
             seen: self.frame,
             snapped: [false; 2],
             snapped_y_frame: None,

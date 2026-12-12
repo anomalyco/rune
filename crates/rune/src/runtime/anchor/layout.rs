@@ -6,6 +6,39 @@ use super::{
     in_subtree, inherited_zoom, length, sticky, types, zoomed_gap, zoomed_rect,
 };
 use crate::el::{Flow, Pin};
+use crate::runtime::memo_reuse::ReusedSpan;
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline(always)]
+fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool {
+    taffy.boxes_clean_since_apply()
+}
+
+#[cfg(feature = "baseline-taffy")]
+#[inline(always)]
+fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool {
+    false
+}
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline(always)]
+fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool {
+    taffy.is_box_written(slot)
+}
+
+#[cfg(feature = "baseline-taffy")]
+#[inline(always)]
+fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool {
+    true
+}
+
+#[inline]
+fn rect_bits_eq(a: MRect, b: MRect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+}
 
 /// Where an anchored overlay of `size` goes next to `t` (x0, y0, x1, y1) inside `bounds`
 /// (x0, y0, x1, y1), flipped to the opposite side and alignment when it doesn't fit, then kept
@@ -224,10 +257,24 @@ impl Measurement<'_> {
     /// Places every node from `taffy`'s layout: ids, local and window rects, insets, and
     /// anchored overlays beside their anchors.
     pub(in crate::runtime) fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
+        self.place_with_reused(taffy, nodes, &[]);
+    }
+
+    /// Places every node from `taffy`'s layout, skipping `taffy.box_layout` and
+    /// `tables.set_node_inset` on unchanged `same_path` [`ReusedSpan`] interiors whose root
+    /// geometry/inset is bit-identical and whose interior Taffy slots were not written this solve.
+    pub(in crate::runtime) fn place_with_reused(
+        &mut self,
+        taffy: &LayoutEngine,
+        nodes: &mut [Node],
+        reused: &[ReusedSpan],
+    ) {
         self.node_index.rebuild(nodes.len());
         let mut deferred = Vec::new();
         let mut span_y = Vec::new();
-        for i in 0..nodes.len() {
+        let mut span_idx = 0usize;
+        let mut i = 0usize;
+        while i < nodes.len() {
             let id = if nodes[i].id != NodeId(0) {
                 debug_assert_eq!(self.path_ids.get(nodes[i].path.as_str()).copied(), Some(nodes[i].id));
                 nodes[i].id
@@ -290,6 +337,99 @@ impl Measurement<'_> {
             if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
                 span_y.push(i);
             }
+
+            while span_idx < reused.len() && reused[span_idx].new_start < i {
+                span_idx += 1;
+            }
+            if let Some(span) = reused.get(span_idx)
+                && span.new_start == i
+                && span.same_path
+                && span.len > 1
+                && span.old_start + span.len <= self.nodes.len()
+                && span.new_start + span.len <= nodes.len()
+                && deferred.is_empty()
+                && span_y.is_empty()
+                && boxes_clean_since_apply(taffy)
+                && nodes[i].above.is_none()
+                && nodes[i].flow() != Flow::Rtl
+                && nodes[i].local.w > 0.0
+                && nodes[i].local.h > 0.0
+                && !nodes[i]
+                    .text_spec()
+                    .is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
+                && {
+                    let r_old = &self.nodes[span.old_start];
+                    nodes[i].id == r_old.id
+                        && nodes[i].taffy == r_old.taffy
+                        && rect_bits_eq(nodes[i].local, r_old.local)
+                        && nodes[i].target.map(f32::to_bits) == r_old.target.map(f32::to_bits)
+                        && nodes[i].same_inset_bits(r_old)
+                }
+            {
+                let span_root = i;
+                let mut k = 1usize;
+                while k < span.len {
+                    let ni = span_root + k;
+                    let oi = span.old_start + k;
+                    let old = &self.nodes[oi];
+                    let n = &nodes[ni];
+                    // Stop before any slot Taffy wrote since the last committed `apply` or any
+                    // text node with detached inline/trailing/line-widget children (whose
+                    // geometry is overwritten after `place()` by `place_inline_children`).
+                    let can_copy = n.id != NodeId(0)
+                        && n.id == old.id
+                        && n.taffy == old.taffy
+                        && !is_box_written(taffy, n.taffy)
+                        && n.flow() != Flow::Rtl
+                        && n.parent().is_some_and(|p| p >= span_root && p < ni)
+                        && !n
+                            .text_spec()
+                            .is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
+                        && n.cold
+                            .get()
+                            .and_then(|c| c.rare.get())
+                            .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none());
+                    if !can_copy {
+                        break;
+                    }
+                    let id = n.id;
+                    debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
+                    nodes[ni].local = old.local;
+                    nodes[ni].target = old.target;
+                    nodes[ni].copy_inset_from(old);
+                    self.node_index.insert(id, ni);
+                    #[cfg(debug_assertions)]
+                    {
+                        let expected = taffy.box_layout(nodes[ni].taffy);
+                        debug_assert!(
+                            rect_bits_eq(
+                                nodes[ni].local,
+                                MRect::new(expected.x, expected.y, expected.w, expected.h)
+                            ),
+                            "reused span interior local mismatch at node {ni}"
+                        );
+                        let p = nodes[ni].parent().unwrap();
+                        let ex = nodes[p].target[0] + expected.x;
+                        let ey = nodes[p].target[1] + expected.y;
+                        let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
+                        debug_assert_eq!(
+                            nodes[ni].target.map(f32::to_bits),
+                            expected_target.map(f32::to_bits),
+                            "reused span interior target mismatch at node {ni}"
+                        );
+                        debug_assert_eq!(
+                            self.tables.node_inset(&nodes[ni]).map(f32::to_bits),
+                            expected.inset.map(f32::to_bits),
+                            "reused span interior inset mismatch at node {ni}"
+                        );
+                    }
+                    k += 1;
+                }
+                i = span_root + k;
+                span_idx += 1;
+                continue;
+            }
+            i += 1;
         }
         if !deferred.is_empty() {
             self.place_deferred(nodes, &mut deferred);
@@ -438,5 +578,138 @@ impl Measurement<'_> {
             changed = true;
         }
         changed
+    }
+
+    /// Whether anchored overlay `i`'s current `local` / `target` / `resolved_anchor` match what
+    /// `place` would compute from `nodes`, and (when `a.fit` is set) `fit_anchored` would not
+    /// clamp `i` further. Used by `LayoutBoundary` remounts to prove an exterior overlay is
+    /// invariant without re-running full-root `place` / `fit_anchored`.
+    pub(in crate::runtime) fn above_placement_and_fit_unchanged(
+        &self,
+        nodes: &[Node],
+        i: usize,
+        a: &Anchor,
+        j: Option<usize>,
+        b: Option<usize>,
+    ) -> bool {
+        let n = &nodes[i];
+        let Some(j) = j else {
+            return n.local.x.to_bits() == 0.0_f32.to_bits()
+                && n.local.y.to_bits() == 0.0_f32.to_bits()
+                && n.target.map(f32::to_bits) == [0.0_f32.to_bits(); 4]
+                && n.cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .is_none_or(|r| r.resolved_anchor.is_none());
+        };
+        let inset_win = self.anchor_window_bounds(false);
+        let win = if a.backdrop {
+            [0.0, 0.0, self.viewport.0, self.viewport.1]
+        } else {
+            inset_win
+        };
+        let target = sticky::anchored_target(
+            nodes,
+            self.tables,
+            self.scrolls,
+            self.virtuals,
+            j,
+            self.viewport,
+            inset_win,
+        );
+        let bounds = anchor_bounds(
+            nodes,
+            self.tables,
+            self.scrolls,
+            self.virtuals,
+            b,
+            self.viewport,
+            win,
+        );
+        let (w, h) = (n.local.w, n.local.h);
+        let (ax, ay, mut side, mut align) = anchor_position(a, target, (w, h), bounds);
+        let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
+        if (k - 1.0).abs() > 1e-5 {
+            let zt = zoomed_rect(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                j,
+                target,
+                self.viewport,
+                inset_win,
+            );
+            let zb = anchor_bounds_zoomed(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                b,
+                self.viewport,
+                win,
+            );
+            let za = zoomed_gap(a, k);
+            (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
+        }
+        let (px, py) = n
+            .parent()
+            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+        let lx = ax - px;
+        let ly = ay - py;
+        let resolved_ok = n.local.x.to_bits() == lx.to_bits()
+            && n.local.y.to_bits() == ly.to_bits()
+            && n.target[0].to_bits() == ax.to_bits()
+            && n.target[1].to_bits() == ay.to_bits()
+            && n.target[2].to_bits() == (ax + w).to_bits()
+            && n.target[3].to_bits() == (ay + h).to_bits()
+            && n.cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.resolved_anchor)
+                == Some((side, align));
+        if !resolved_ok {
+            return false;
+        }
+        if a.fit {
+            let fit_target = if k == 1.0 {
+                target
+            } else {
+                zoomed_rect(
+                    nodes,
+                    self.tables,
+                    self.scrolls,
+                    self.virtuals,
+                    j,
+                    target,
+                    self.viewport,
+                    inset_win,
+                )
+            };
+            let fit_bounds = anchor_bounds_zoomed(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                b,
+                self.viewport,
+                win,
+            );
+            let zoomed;
+            let fa = if k == 1.0 {
+                a
+            } else {
+                zoomed = zoomed_gap(a, k);
+                &zoomed
+            };
+            let vertical = matches!(fa.side, Side::Top | Side::Bottom);
+            let (main_len, cross_len) = if vertical { (h, w) } else { (w, h) };
+            if fit_bound(fa, fit_target, main_len * k, fit_bounds).is_some()
+                || cross_fit_bound(fa, cross_len * k, fit_bounds).is_some()
+            {
+                return false;
+            }
+        }
+        true
     }
 }

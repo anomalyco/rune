@@ -297,6 +297,13 @@ pub(super) fn dispatch_with_target(
                                 }
                                 guard.host.stack.set_viewport(size, applied_scale);
                                 let _ = guard.host.stack.pump();
+                                // SAFETY: `host.native_window` stays live until `release_native_window`,
+                                // which always calls `perf_hint.clear_native_window()` first.
+                                unsafe {
+                                    guard.host.perf_hint.set_native_window(
+                                        guard.host.native_window.cast::<c_void>(),
+                                    );
+                                }
                                 guard.committed = true;
                             }
                             Err(err) => {
@@ -318,6 +325,7 @@ pub(super) fn dispatch_with_target(
                     }
                 }
                 Effect::ResizeSurface { viewport, scale } => {
+                    host.perf_hint.on_workload_spike(crate::time::now(), host.present_worker_tid());
                     if let Some(surface) = &mut host.surface {
                         if let Some((size, applied_scale)) = surface.resize(viewport, scale) {
                             host.stack.set_viewport(size, applied_scale);
@@ -352,11 +360,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
                 Effect::Touch { id, phase, x, y, time_secs, telemetry } => {
-                    if phase == crate::TouchPhase::Started {
-                        let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
-                        host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
-                    }
-                    host.stack.touch_with_telemetry(id, phase, x, y, time_secs, telemetry);
+                    host.dispatch_touch_with_perf(id, phase, x, y, time_secs, telemetry);
                 }
                 Effect::PointerHover { x, y, telemetry } => {
                     host.stack.pointer_hover(x, y, telemetry);
@@ -366,8 +370,7 @@ pub(super) fn dispatch_with_target(
                 }
                 Effect::PointerButton { x, y, button, pressed, telemetry } => {
                     if pressed {
-                        let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
-                        host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
+                        host.perf_hint.on_gesture_wake(crate::time::now(), host.present_worker_tid());
                     }
                     host.stack.mouse_button(x, y, button, pressed, telemetry);
                 }
@@ -378,8 +381,7 @@ pub(super) fn dispatch_with_target(
                     host.stack.pointer_leave();
                 }
                 Effect::Wheel(wheel) => {
-                    let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
-                    host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
+                    host.perf_hint.on_gesture_wake(crate::time::now(), host.present_worker_tid());
                     host.stack.wheel(wheel);
                 }
                 Effect::DispatchBack => {
@@ -392,6 +394,9 @@ pub(super) fn dispatch_with_target(
                 }
                 Effect::DispatchBackGesture(gesture) => {
                     let consumed = host.stack.handle_back_gesture(gesture) == BackOutcome::Consumed;
+                    if consumed && matches!(gesture, crate::BackGestureEvent::Started { .. }) {
+                        host.perf_hint.on_gesture_start(crate::time::now(), host.present_worker_tid());
+                    }
                     if gesture.is_commit() {
                         consumed_back = consumed;
                     }
@@ -444,6 +449,7 @@ pub(super) fn dispatch_with_target(
                     // SurfaceView.setSecure(true) are applied on the UI thread.
                     if host.stack.pump() {
                         pre_draw_changed = true;
+                        host.perf_hint.on_gesture_start(crate::time::now(), host.present_worker_tid());
                     }
                     // Fail closed: never draw a secure page while capture exclusion is not yet
                     // confirmed applied to RuneView (including when the bridge is missing,
@@ -460,20 +466,26 @@ pub(super) fn dispatch_with_target(
                         continue;
                     }
                     let frame_started = crate::time::now();
-                    let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
+                    let present_tid = host.present_worker_tid();
                     host.perf_hint.on_frame_start(frame_started, present_tid);
+                    let wants_gpu_timing = host.perf_hint.supports_work_duration_v2();
                     let frame_result = if let Some(surface) = host.surface.as_mut() {
+                        surface.set_wants_gpu_timing(wants_gpu_timing);
                         let res = host.stack.draw_top(surface, frame_target);
-                        if let Some((ref outcome, ..)) = res {
+                        if let Some((ref outcome, ..)) = res
+                            && outcome.drew
+                        {
                             let draw_wall_ns = frame_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                            let (wait_present_ns, submit_ns) = surface.take_frame_timing_nanos();
+                            let timing = surface.take_frame_timing_nanos();
                             host.perf_hint.on_frame_complete(
                                 crate::time::now(),
-                                outcome.drew,
+                                true,
                                 surface.present_worker_tid(),
                                 draw_wall_ns,
-                                wait_present_ns,
-                                submit_ns,
+                                timing.wait_present_ns,
+                                timing.submit_ns,
+                                timing.armed_gpu_seq,
+                                timing.completed_gpu(),
                             );
                         }
                         res
@@ -482,10 +494,12 @@ pub(super) fn dispatch_with_target(
                     };
                     if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
                         if !pending_haptics.is_empty() {
+                            let play_haptics = outcome.drew
+                                || host.surface.as_ref().is_some_and(AndroidSurface::last_frame_skipped_unchanged);
                             let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(v) = guard.as_ref() {
                                 // SAFETY: `env` is the UI thread's `JNIEnv*` and `v` is locked.
-                                unsafe { haptics::flush_jni(env, v.obj, v.perform_haptic, v.api_level, outcome.drew, pending_haptics) };
+                                unsafe { haptics::flush_jni(env, v.obj, v.perform_haptic, v.api_level, play_haptics, pending_haptics) };
                             }
                         }
                         let mut needs_redraw = outcome.animating;
@@ -510,6 +524,7 @@ pub(super) fn dispatch_with_target(
                         let follow = machine::step(
                             &mut host.state,
                             Event::FrameDone {
+                                drew: outcome.drew,
                                 animating: needs_redraw,
                                 wake_after_secs: wake,
                                 editor: editor.config,
@@ -564,8 +579,23 @@ pub(super) fn dispatch_with_target(
                                 apply_view_schedule(env, &host.bridge, next);
                             }
                         }
-                    } else if super::inspect::pump_host(env, host) || pre_draw_changed {
-                        host.state.pending_wake = true;
+                    } else {
+                        let inspect_woke = super::inspect::pump_host(env, host);
+                        let ime_editor = host.state.ime_editor;
+                        let follow = machine::step(
+                            &mut host.state,
+                            Event::FrameDone {
+                                drew: false,
+                                animating: pre_draw_changed || inspect_woke,
+                                wake_after_secs: None,
+                                editor: ime_editor,
+                                ime_restart: false,
+                                field_tap: false,
+                            },
+                        );
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
                     }
                 }
                 Effect::DetachHost => {

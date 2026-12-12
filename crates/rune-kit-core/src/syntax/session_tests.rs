@@ -127,7 +127,6 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
     for pair in super::paths::non_code_extensions().windows(2) {
         assert!(pair[0] < pair[1], "NON_CODE_EXTENSIONS out of order: {:?} >= {:?}", pair[0], pair[1]);
     }
-    #[cfg(feature = "studio")]
     {
         use crate::diff::{DiffState, FileDiff, LineRef, Side};
         let blood_diff = DiffState::new(vec![FileDiff::from_texts(

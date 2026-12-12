@@ -13,9 +13,13 @@ mod boundary;
 #[cfg(test)]
 mod boundary_fallback_tests;
 #[cfg(test)]
+mod boundary_multi_tests;
+#[cfg(test)]
 mod boundary_overlay_tests;
 #[cfg(test)]
 mod boundary_parity_tests;
+#[cfg(test)]
+mod boundary_scoping_tests;
 pub(super) mod eligibility;
 mod emit;
 #[cfg(test)]
@@ -160,7 +164,7 @@ impl Measurement<'_> {
             }
             let shown = std::mem::take(&mut v.shown);
             let budget = if pinned {
-                if v.has_deferred_pinned_fill() {
+                if v.has_deferred_overscan_fill() {
                     crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
                 } else {
                     crate::el::virtual_list::SelectBudget::None
@@ -486,3 +490,7 @@ impl<S: 'static> Runtime<S> {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "settle_unpinned_tests.rs"]
+mod settle_unpinned_tests;

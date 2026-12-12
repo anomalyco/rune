@@ -83,11 +83,13 @@ pub(super) fn emit_fast_paths_with_damage_if_observed(
 impl WindowFrame<'_> {
     pub(super) fn settle_window_frame(&mut self, submitted: Instant, info: &StepInfo) {
         if self.host.poll_gpu_loss() {
+            gpu_telemetry::on_gpu_submit_aborted(self.host);
             return;
         }
         let now = self.state.now.unwrap_or(submitted);
         if self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
             self.state.frame_scope.end();
+            gpu_telemetry::on_gpu_submit_aborted(self.host);
             #[cfg(target_os = "windows")]
             self.host
                 .on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
@@ -341,6 +343,7 @@ impl WindowFrame<'_> {
         }
         let window_moving = self.host.window_motion_moving();
         let trace_frames = self.host.has_trace_frames();
+        let record_moving = Presented::records_active_ticks(self.host.is_x11_window());
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
@@ -358,15 +361,26 @@ impl WindowFrame<'_> {
             surface.swap,
             self.state.pose_plan.is_none(),
         );
-        self.host.idle = Presented::settle_surface(
+        #[cfg(feature = "media")]
+        let surfaces_advanced = Presented::surface_revisions_advanced(
+            self.host.app.rt(),
+            &self.state.pre_prepare_surface_revs,
+        );
+        #[cfg(not(feature = "media"))]
+        let surfaces_advanced = false;
+        self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
             surface,
-            info.animating || window_moving || self.host.app.rt().retained_present_animating(),
+            info.animating
+                || window_moving
+                || self.host.app.rt().retained_present_animating()
+                || surfaces_advanced,
             next_tick,
-            rests,
+            rests && !surfaces_advanced,
             self.host.app.compositor_draws_own(),
+            record_moving,
         );
         if !self.state.hidden {
             let _ = rest::step(
@@ -397,6 +411,9 @@ impl WindowFrame<'_> {
         } else {
             l.coast_pacing();
             self.host.meter.set_pacing(l.pacing_state(false));
+            if let Some((_, renderer)) = self.host.gpu.as_mut() {
+                renderer.core.trim_unused_surfaces();
+            }
         }
         self.state
             .profile
@@ -408,6 +425,7 @@ impl WindowFrame<'_> {
             let frame_time = self.state.target.unwrap_or(now);
             self.host.latch_post_frame_requests(frame_time);
         }
+        self.host.apply_post_frame_cold_trim();
     }
 }
 

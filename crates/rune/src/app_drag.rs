@@ -407,34 +407,170 @@ pub(crate) struct AppDragSourceSpec {
     pub on_end: Option<PayloadDragEndFn>,
 }
 
+/// Registered drop handler(s) for an in-app drop target.
+///
+/// The single-type variant (`TypedOne`) stores the `TypeId` and handler inline inside
+/// `Box<AppDropSpec>` with zero `Vec` allocation; chaining a second distinct type promotes to
+/// `TypedMany`.
+#[derive(Clone, Default)]
+pub(crate) enum PayloadDropSlot {
+    #[default]
+    None,
+    /// Untyped drop handler from [`El::on_payload_drop`] or [`El::on_payload_drop_handler`].
+    Untyped(PayloadDropFn),
+    /// Single typed drop handler from [`El::on_payload_drop_as`] (zero `Vec` allocation).
+    TypedOne(TypeId, PayloadDropFn),
+    /// Multiple typed drop handlers from chained [`El::on_payload_drop_as`] calls (distinct
+    /// `TypeId`s in registration order; last handler for a given `TypeId` wins).
+    TypedMany(Vec<(TypeId, PayloadDropFn)>),
+}
+
+impl PayloadDropSlot {
+    #[inline]
+    pub(crate) fn has_drop(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Untyped(_) | Self::TypedOne(_, _) => true,
+            Self::TypedMany(entries) => !entries.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches_type(&self, type_id: TypeId) -> bool {
+        match self {
+            Self::None | Self::Untyped(_) => true,
+            Self::TypedOne(ty, _) => *ty == type_id,
+            Self::TypedMany(entries) => entries.iter().any(|(ty, _)| *ty == type_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn handler_for(&self, type_id: TypeId) -> Option<PayloadDropFn> {
+        match self {
+            Self::None => None,
+            Self::Untyped(f) => Some(f.clone()),
+            Self::TypedOne(ty, f) => (*ty == type_id).then(|| f.clone()),
+            Self::TypedMany(entries) => {
+                entries.iter().find_map(|(ty, f)| (*ty == type_id).then(|| f.clone()))
+            }
+        }
+    }
+
+    pub(crate) fn set_untyped(&mut self, f: PayloadDropFn) {
+        match self {
+            Self::None | Self::Untyped(_) => {
+                *self = Self::Untyped(f);
+            }
+            Self::TypedOne(_, slot) => {
+                *slot = f;
+            }
+            Self::TypedMany(entries) => {
+                for (_, slot) in entries.iter_mut() {
+                    *slot = f.clone();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn insert_typed(&mut self, ty: TypeId, f: PayloadDropFn) {
+        match std::mem::take(self) {
+            Self::None | Self::Untyped(_) => {
+                *self = Self::TypedOne(ty, f);
+            }
+            Self::TypedOne(existing_ty, existing_f) => {
+                if existing_ty == ty {
+                    *self = Self::TypedOne(ty, f);
+                } else {
+                    *self = Self::TypedMany(vec![(existing_ty, existing_f), (ty, f)]);
+                }
+            }
+            Self::TypedMany(mut entries) => {
+                if let Some((_, slot)) = entries.iter_mut().find(|(existing_ty, _)| *existing_ty == ty) {
+                    *slot = f;
+                } else {
+                    entries.push((ty, f));
+                }
+                *self = Self::TypedMany(entries);
+            }
+        }
+    }
+
+    pub(crate) fn same_by_ptr(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (Self::Untyped(a), Self::Untyped(b)) => Rc::ptr_eq(a, b),
+            (Self::TypedOne(ta, a), Self::TypedOne(tb, b)) => ta == tb && Rc::ptr_eq(a, b),
+            (Self::TypedMany(a), Self::TypedMany(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((ta, fa), (tb, fb))| ta == tb && Rc::ptr_eq(fa, fb))
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) | (Self::Untyped(_), Self::Untyped(_)) => true,
+            (Self::TypedOne(ta, _), Self::TypedOne(tb, _)) => ta == tb,
+            (Self::TypedMany(a), Self::TypedMany(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|((ta, _), (tb, _))| ta == tb)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extra_heap_bytes(&self) -> usize {
+        match self {
+            Self::TypedMany(entries) => {
+                entries.capacity().saturating_mul(std::mem::size_of::<(TypeId, PayloadDropFn)>())
+            }
+            Self::None | Self::Untyped(_) | Self::TypedOne(_, _) => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn untyped(&self) -> Option<&PayloadDropFn> {
+        match self {
+            Self::Untyped(f) => Some(f),
+            _ => None,
+        }
+    }
+}
+
 /// Target configuration stored behind `Option<Box<AppDropSpec>>` on `Handlers`.
 #[derive(Clone, Default)]
 pub(crate) struct AppDropSpec {
-    pub required_type: Option<TypeId>,
     pub accepts: Option<AcceptsPayloadFn>,
     pub on_hover: Option<PayloadHoverFn>,
-    pub on_drop: Option<PayloadDropFn>,
+    pub drops: PayloadDropSlot,
 }
 
 impl AppDropSpec {
     #[inline]
     pub(crate) fn accepts_for_hover(&self, states: StatesRef<'_>, payload: &DragPayload) -> bool {
-        (self.on_drop.is_some() || self.on_hover.is_some()) && self.matches(states, payload)
+        (self.drops.has_drop() || self.on_hover.is_some()) && self.matches(states, payload)
     }
 
     #[inline]
     pub(crate) fn accepts_for_drop(&self, states: StatesRef<'_>, payload: &DragPayload) -> bool {
-        self.on_drop.is_some() && self.matches(states, payload)
+        self.drops.has_drop() && self.matches(states, payload)
+    }
+
+    #[inline]
+    pub(crate) fn drop_handler_for(&self, payload: &DragPayload) -> Option<PayloadDropFn> {
+        self.drops.handler_for(payload.type_id())
+    }
+
+    #[inline]
+    pub(crate) fn extra_heap_bytes(&self) -> usize {
+        self.drops.extra_heap_bytes()
     }
 
     #[inline]
     fn matches(&self, states: StatesRef<'_>, payload: &DragPayload) -> bool {
-        if let Some(ty) = self.required_type
-            && payload.type_id() != ty
-        {
-            return false;
-        }
-        self.accepts.as_ref().is_none_or(|f| f(states, payload))
+        self.drops.matches_type(payload.type_id())
+            && self.accepts.as_ref().is_none_or(|f| f(states, payload))
     }
 }
 

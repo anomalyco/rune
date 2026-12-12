@@ -220,3 +220,97 @@ fn parallel_bgr_windfoil_rgb_fill_masks_matches_sync_and_swaps_rgb() {
     }
     assert!(saw_asymmetric, "expected asymmetric LCD subpixel coverage");
 }
+
+#[test]
+fn cpu_fill_and_flush_never_fabricate_zero_masks_for_dropped_outline_records() {
+    use crate::text::{OutlineBacking, SubpixelOrder, note_dual_source};
+
+    // 1. Alpha/RGB Windfoil fills targeting outline records below texel_base stay Pending for GPU
+    //    FillPass instead of being stepped to Uploaded with all-zero bytes.
+    let mut text = TextSystem::default();
+    let _c1 = text.set_respect_user_font_smoothing(false);
+    text.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut text.atlas);
+
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "General Worktree";
+    let layout = text.layout_rich(sample, &[], style, 1.25, None);
+    let mut quads = Vec::new();
+    text.begin_frame();
+    text.glyphs_for_layout(&layout, 1.25, [0.0, 0.0], true, &mut quads);
+    assert!(fill_with(&mut text.atlas, &|_| Spawn(1)).masks > 0);
+
+    // Verify has_cpu_record bounds both record and hint strictly by logical `used_len()`
+    // (rejecting zero-filled row padding in `Cpu` backing).
+    let used = text.atlas.outlines.used_len() as u32;
+    assert!(used > 1);
+    assert!(text.atlas.outlines.has_cpu_record(1, 0));
+    assert!(!text.atlas.outlines.has_cpu_record(used, 0), "padding past used_len must be rejected");
+    assert!(!text.atlas.outlines.has_cpu_record(1, used.saturating_sub(2)), "hint extending past used_len must be rejected");
+
+    // Drop CPU outline texels (texel_base = used) as if GPU upload drained them.
+    text.atlas.outlines.set_backing(OutlineBacking::Gpu);
+    text.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!text.atlas.outlines.has_full_cpu_texels());
+
+    // Queue new subpx bins referencing those already-dropped outline records.
+    quads.clear();
+    text.begin_frame();
+    for x in [0.25f32, 0.5, 0.75] {
+        text.glyphs_for_layout(&layout, 1.25, [x, 0.0], true, &mut quads);
+    }
+    assert!(text.atlas.has_pending_fills());
+
+    assert!(
+        text.atlas.take_cpu_fills().is_empty(),
+        "take_cpu_fills must skip fills whose outline records were dropped from CPU texels",
+    );
+    assert!(text.atlas.has_pending_fills(), "skipped fills must stay Pending");
+    assert_eq!(fill_with(&mut text.atlas, &|_| Spawn(1)).masks, 0);
+    assert!(text.atlas.has_pending_fills(), "fill_masks must leave dropped records Pending");
+
+    let gpu_fills = text.atlas.take_fills();
+    assert!(!gpu_fills.is_empty(), "GPU FillPass must still receive deferred Pending fills");
+    assert!(!text.atlas.has_pending_fills());
+
+    // 2. BGR CPU-only fills whose outline records were dropped must never flush zeros or panic.
+    note_dual_source(true);
+    let mut bgr = TextSystem::default();
+    let _c2 = bgr.set_respect_user_font_smoothing(false);
+    attach_text(&mut bgr.atlas);
+    bgr.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    assert!(bgr.set_subpixel_order(SubpixelOrder::Bgr));
+    let bgr_layout = bgr.layout_rich(sample, &[], style, 1.25, None);
+    let mut bgr_quads = Vec::new();
+    bgr.begin_frame();
+    bgr.glyphs_for_layout(&bgr_layout, 1.25, [0.0, 0.0], true, &mut bgr_quads);
+    assert!(fill_with(&mut bgr.atlas, &|_| Spawn(1)).masks > 0);
+
+    bgr.atlas.outlines.set_backing(OutlineBacking::Gpu);
+    bgr.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!bgr.atlas.outlines.has_full_cpu_texels());
+
+    bgr_quads.clear();
+    bgr.begin_frame();
+    for x in [0.25f32, 0.5, 0.75] {
+        bgr.glyphs_for_layout(&bgr_layout, 1.25, [x, 0.0], true, &mut bgr_quads);
+    }
+    assert!(bgr.atlas.has_pending_fills());
+    let clock_before = bgr.atlas.clock();
+    assert!(
+        !bgr.atlas.flush_cpu_only_fills(),
+        "flush_cpu_only_fills must not write all-zero BGR masks when CPU outlines are absent",
+    );
+    assert!(
+        !bgr.atlas.has_pending_fills(),
+        "unbacked CPU-only BGR fills must be evicted instead of blocking compaction forever",
+    );
+    assert!(
+        bgr.atlas.clock() > clock_before,
+        "evicting unbacked BGR fills must bump atlas clock so the next frame re-extracts them",
+    );
+    assert!(
+        bgr.atlas.take_fills().is_empty(),
+        "GPU FillPass must not receive CPU-only BGR fills",
+    );
+}

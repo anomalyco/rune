@@ -176,7 +176,13 @@ fn per_window_runtime_snapshots_isolate_producers_and_preserve_runecap_v1() {
     rt_a.stats.remount_blocked_scrollport = 3;
     rt_a.stats.remount_blocked_boundary_style = 4;
     rt_a.stats.remount_blocked_interior_hazard = 5;
-    rt_a.stats.remount_blocked_cross_boundary = 6;
+    let reasons = crate::CrossBoundaryCounts {
+        layout_read: 4,
+        shadow_check: 2,
+        ..Default::default()
+    };
+    rt_a.stats.remount_cross_boundary_reasons = reasons;
+    rt_a.stats.remount_blocked_cross_boundary = reasons.layout_read + reasons.shadow_check;
     rt_a.stats.remount_blocked_post_check = 7;
     // Last-commit layout visit fields must not affect cumulative remount snapshots.
     rt_a.stats.layout_solver_visits = 99_999;
@@ -194,6 +200,12 @@ fn per_window_runtime_snapshots_isolate_producers_and_preserve_runecap_v1() {
         "independent window runtimes must carry distinct producer identities"
     );
     assert_eq!(snap_a.bounded, 11);
+    assert_eq!(snap_a.blockers.cross_boundary_reasons, reasons);
+    assert_eq!(snap_a.blockers.cross_boundary, 6);
+    assert_eq!(
+        snap_b.blockers.cross_boundary_reasons,
+        crate::CrossBoundaryCounts::default()
+    );
     assert_eq!(snap_a.blocked_total(), 28);
     assert_eq!(snap_a.classified_total(), 39);
     assert_eq!(snap_b.bounded, 3);

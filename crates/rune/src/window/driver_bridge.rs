@@ -68,6 +68,10 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| popup.cancel_core(rt, app));
     }
 
+    fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
+        self.driver(|rt, app| file_dialog.cancel_core(rt, app));
+    }
+
     fn has_pointer_map(&mut self) -> bool {
         self.driver(|_, app| app.has_pointer_map())
     }

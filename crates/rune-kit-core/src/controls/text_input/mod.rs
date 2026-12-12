@@ -455,7 +455,7 @@ pub use field::TextField;
 pub use input::TextInput;
 
 use rune_headless::EditActs;
-#[cfg(feature = "studio")]
+#[cfg(feature = "code-editor")]
 pub(crate) use rune_headless::name_field;
 
 #[cfg(test)]

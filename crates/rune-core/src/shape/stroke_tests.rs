@@ -368,14 +368,14 @@ fn shape_styled_builders_overlaps_rotate_and_trim() {
 
     // Rotation preserves style and transforms points.
     let rot = svg.rotated(std::f32::consts::FRAC_PI_2, [0.0, 0.0]);
-    assert!(matches!(rot.ops.as_slice(), [Op::StrokeStyled { style: s, .. }] if **s == style));
+    assert!(matches!(rot.ops.as_slice(), [Op::StrokeStyled(s)] if s.style == style));
 
     // Trimming from 25% (= 10 units of 40) advances dash_offset by 10 mod 10 = 0 -> stays 1.0.
     // Trimming from 10% (= 4 units of 40) advances dash_offset from 1.0 -> 5.0.
     let trimmed = svg.trimmed(0.1, 0.9);
     match trimmed.ops.as_slice() {
-        [Op::StrokeStyled { style: s, closed: false, .. }] => {
-            assert!((s.dash_offset() - 5.0).abs() < 1e-3, "got offset {}", s.dash_offset());
+        [Op::StrokeStyled(s)] if !s.closed => {
+            assert!((s.style.dash_offset() - 5.0).abs() < 1e-3, "got offset {}", s.style.dash_offset());
         }
         other => panic!("unexpected trimmed ops: {other:?}"),
     }

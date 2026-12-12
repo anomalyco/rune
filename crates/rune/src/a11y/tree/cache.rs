@@ -30,6 +30,7 @@ const F_CARET_BROWSE: u16 = 1 << 3;
 const F_VIRTUAL_LIST: u16 = 1 << 4;
 const F_VIRTUAL_ROW: u16 = 1 << 5;
 const F_HAD_TAIL_CHILD: u16 = 1 << 6;
+const F_SUBTREE_GONE: u16 = 1 << 7;
 
 /// Deterministic walk counters for unit tests verifying clean-subtree skipping.
 #[cfg(test)]
@@ -37,6 +38,8 @@ const F_HAD_TAIL_CHILD: u16 = 1 << 6;
 pub(crate) struct A11yWalkStats {
     /// Nodes whose `spoken_text` / `label` own-content hash was recomputed.
     pub(crate) content_hashed: usize,
+    /// Nodes whose geometry hash (`node_geom_hash`) was evaluated during Step 1.
+    pub(crate) geom_hashed: usize,
     /// Nodes evaluated via `a11y_visit_node` (not skipped inside a clean subtree).
     pub(crate) nodes_visited: usize,
     /// Nodes skipped inside reused clean subtrees.
@@ -169,6 +172,22 @@ impl WalkCache {
                 .flatten()
                 .map(String::capacity)
                 .sum::<usize>()
+    }
+
+    #[inline]
+    pub(super) fn is_oversized(&self) -> bool {
+        let n_thresh = self.prev.nodes.len().saturating_mul(4).max(256);
+        let s_thresh = self.prev.slots.len().saturating_mul(4).max(256);
+        self.prev.nodes.capacity() > n_thresh
+            || self.prev.slots.capacity() > s_thresh
+            || self.next.nodes.capacity() > n_thresh
+            || self.next.slots.capacity() > s_thresh
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn nodes_capacity(&self) -> usize {
+        self.prev.nodes.capacity()
     }
 
     pub(super) fn rest(&mut self) {

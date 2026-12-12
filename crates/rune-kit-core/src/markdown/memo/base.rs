@@ -46,7 +46,7 @@ pub(in crate::markdown) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -
 fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
         cfg, src: _, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
-        current_block_key: _, current_top_block: _, doc_id: _, code_frame: _, trailing_last_line: _, flow: _,
+        current_block_key: _, current_top_block: _, doc_id: _, fence_doc: _, code_frame: _, trailing_last_line: _, flow: _,
         settled_greedy_tail: _,
     } = r;
     let Markdown {

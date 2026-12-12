@@ -61,21 +61,35 @@ fn handle_clone_identity_equality_hash_and_support() {
     assert!(dbg.contains("NativeView"));
     assert_eq!(
         NativeView::is_supported(),
-        cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"))
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows",
+            target_arch = "wasm32",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))
     );
     assert!(!a.in_window());
     assert!(!a.has_subviews());
+    assert!(!a.is_occupied());
+    a.set_occupied(true);
+    assert!(a.is_occupied());
+    assert!(a.has_subviews());
+    a.set_occupied(false);
+    assert!(!a.is_occupied());
+    assert!(!a.has_subviews());
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
 #[test]
 fn unsupported_platform_stub_returns_unavailable_window_handle() {
-    use winit::raw_window_handle::{HandleError, HasWindowHandle};
+    use winit::raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
     let slot = NativeView::new();
     assert!(!slot.is_backed());
     assert!(!slot.in_window());
     assert!(!slot.has_subviews());
     assert!(matches!(slot.window_handle(), Err(HandleError::Unavailable)));
+    assert!(matches!(slot.display_handle(), Err(HandleError::Unavailable)));
 }
 
 #[test]

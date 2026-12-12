@@ -4,7 +4,7 @@
 //! Rune makes is tracked here (weakly), so `displays()` asks the first one still open. With no
 //! window open (a tray-only app, a headless run) it gives the displays last read.
 use std::cell::RefCell;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
@@ -28,11 +28,61 @@ thread_local! {
     static LAST: RefCell<Vec<Display>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Synchronized primary-display origin (physical px) and scale snapshot published whenever
+/// displays are read, allowing off-thread pointer hooks to convert physical coordinates with
+/// zero syscalls and zero torn reads across `origin_px` and `scale`.
+#[cfg_attr(
+    not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PrimaryDisplayMetrics {
+    pub(crate) origin_px: (i32, i32),
+    pub(crate) scale: f64,
+}
+
+impl PrimaryDisplayMetrics {
+    const DEFAULT: Self = Self { origin_px: (0, 0), scale: 1.0 };
+}
+
+static PRIMARY_METRICS: Mutex<PrimaryDisplayMetrics> = Mutex::new(PrimaryDisplayMetrics::DEFAULT);
+
+pub(crate) fn primary_metrics_from(displays: &[Display]) -> Option<PrimaryDisplayMetrics> {
+    let primary = displays.iter().find(|d| d.primary).or_else(|| displays.first())?;
+    let scale = if primary.scale.is_finite() && primary.scale > 0.0 {
+        primary.scale
+    } else {
+        1.0
+    };
+    Some(PrimaryDisplayMetrics { origin_px: primary.position, scale })
+}
+
+fn publish_primary_metrics(displays: &[Display]) {
+    let Some(metrics) = primary_metrics_from(displays) else {
+        return;
+    };
+    *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = metrics;
+}
+
+fn reset_primary_metrics() {
+    *crate::sync::lock_unpoisoned(&PRIMARY_METRICS) = PrimaryDisplayMetrics::DEFAULT;
+}
+
+/// Reads the latest synchronized primary-display `(origin_px, scale)` snapshot without syscalls.
+#[cfg_attr(
+    not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+    allow(dead_code)
+)]
+pub(crate) fn primary_display_metrics() -> PrimaryDisplayMetrics {
+    *crate::sync::lock_unpoisoned(&PRIMARY_METRICS)
+}
+
 /// Forgets the previous run's windows and displays, at the start of a run.
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
 pub(crate) fn reset() {
     WINDOWS.with(|windows| windows.borrow_mut().clear());
     LAST.with(|last| last.borrow_mut().clear());
+    reset_primary_metrics();
 }
 
 /// Lets `displays()` read monitors from `window` while it is open.
@@ -46,6 +96,7 @@ pub(crate) fn track(window: &Arc<Window>) {
 
 /// Keeps `displays` as the displays last read (the headless run's virtual desktop).
 pub(crate) fn remember(displays: &[Display]) {
+    publish_primary_metrics(displays);
     // Reuses `LAST`'s buffer (as `Vec::clone_from` does) instead of allocating a fresh one on
     // every display change.
     LAST.with(|last| {
@@ -77,6 +128,11 @@ impl DisplaysGuard {
 impl Drop for DisplaysGuard {
     fn drop(&mut self) {
         let prev = std::mem::take(&mut self.prev);
+        if prev.is_empty() {
+            reset_primary_metrics();
+        } else {
+            publish_primary_metrics(&prev);
+        }
         LAST.with(|last| *last.borrow_mut() = prev);
     }
 }

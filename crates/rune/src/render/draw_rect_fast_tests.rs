@@ -10,7 +10,8 @@
 
 use super::draw::{
     LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MIN_OPAQUE_RECT_RUN, RunKind, RunPipeline,
-    coalesced_pipeline_runs, emit_span_draws, is_fast_rect, is_opaque_flat_rect, pipeline_runs,
+    SpanRunPolicy, coalesced_pipeline_runs, emit_span_draws, is_fast_rect, is_opaque_flat_rect,
+    pipeline_runs,
 };
 use super::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP};
 
@@ -59,7 +60,7 @@ fn collect_draws(
     force_split: bool,
 ) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
     let mut draws = Vec::new();
-    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, |run, slot| {
+    let split = emit_span_draws(kinds, span.clone(), pinned, lcd_pass, force_split, SpanRunPolicy::Standard, |run, slot| {
         draws.push((run, slot));
     });
     if span.is_empty() {

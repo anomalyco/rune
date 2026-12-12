@@ -153,6 +153,11 @@ impl<T: 'static> Overlay<T> {
         fn advance_at(now: Instant);
         fn wake_due(now: Instant);
         fn hide();
+        fn hide_for_suspend();
+        fn take_shell_close() -> bool;
+        fn file_dialog_due() -> bool;
+        fn open_file_dialog() -> bool;
+        fn refuse_hidden_file_dialog() -> bool;
         fn ready(showing: bool);
         fn fail(reason: String);
         fn set_availability_notify(a: Availability) -> bool;
@@ -208,7 +213,6 @@ impl<T: 'static> Overlay<T> {
         fn native_moved(pointer: &crate::platform::macos::PointerState, x: f32, y: f32);
         #[cfg(target_os = "macos")]
         fn turn_position(pointer: &crate::platform::macos::PointerState) -> Option<(f32, f32)>;
-        #[cfg(target_os = "macos")]
         fn observe_pointer(x: f32, y: f32);
     }
 
@@ -216,7 +220,6 @@ impl<T: 'static> Overlay<T> {
         fn accent_changed(accent: crate::SystemAccent);
         fn scroll_bars_changed(bars: crate::platform::scroll_bars::SystemScrollBars);
         fn theme_changed(dark: bool);
-        #[cfg(target_os = "macos")]
         fn origin_moved(origin: (f32, f32));
         fn take_window_requests();
         fn settle_before_reveal();
@@ -224,6 +227,21 @@ impl<T: 'static> Overlay<T> {
 
     pub(in crate::overlay) fn wake_deadline(&self) -> Option<Instant> {
         self.core.wake_deadline(self.rt.core())
+    }
+
+    pub(in crate::overlay) fn has_active_file_dialog(&self) -> bool {
+        self.core.has_active_file_dialog(self.rt.core())
+    }
+
+    pub(in crate::overlay) fn open_file_dialog_with<F>(&mut self, show: F) -> bool
+    where
+        F: FnOnce(
+            crate::FileDialogKind,
+            bool,
+            crate::FileDialogOptions,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::file_dialog::DialogOutcome>>>,
+    {
+        with_app!(self, |core, app| core.open_file_dialog_with(&mut app, show))
     }
 
     pub(in crate::overlay) fn draw(&mut self) -> bool {

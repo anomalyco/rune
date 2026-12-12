@@ -317,6 +317,6 @@ fn gradient_heap_promotion_and_trait_parity_across_stop_counts() {
 fn gradient_size_invariants() {
     assert_eq!(std::mem::size_of::<super::Stops>(), 48);
     assert_eq!(std::mem::size_of::<Gradient>(), 72);
-    assert_eq!(std::mem::size_of::<Op>(), 112);
+    assert_eq!(std::mem::size_of::<Op>(), 48);
     assert_eq!(std::mem::size_of::<Shape>(), 40);
 }

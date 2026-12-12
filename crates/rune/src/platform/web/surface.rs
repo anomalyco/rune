@@ -14,6 +14,7 @@ const SKIRT: f32 = 256.0;
 pub(super) const CPU_MAX_DIM: u32 = 8192;
 
 /// The frame a resize owes, drawn in a microtask (`web_math::step_resize_redraw`).
+#[derive(Clone)]
 pub(super) struct ResizeRedraw {
     proxy: EventLoopProxy<Wake>,
     event: Wake,

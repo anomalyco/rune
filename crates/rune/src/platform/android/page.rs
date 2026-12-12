@@ -80,6 +80,7 @@ pub(super) trait AndroidPage {
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
     fn run_on_close(&mut self, env: StackEnv, wake: &Waker);
+    fn run_on_quit(&mut self, env: StackEnv, wake: &Waker);
     fn save_state(&mut self) -> crate::app::saved_state::SaveOutcome;
     fn apply_saved_state(&mut self, bytes: &[u8]) -> bool;
     fn deliver_initial_saved_state(&mut self) -> bool;
@@ -126,6 +127,8 @@ pub(super) trait AndroidPage {
     fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn cursor(&self) -> crate::el::Cursor;
+    #[cfg(any(target_os = "android", test))]
+    fn touch_gesture_active(&self) -> bool;
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(target_os = "android")]
@@ -222,6 +225,10 @@ pub(super) trait AndroidPage {
     fn has_focus(&self) -> bool;
     #[cfg(test)]
     fn runtime_core(&self) -> Option<&RuntimeCore>;
+    #[cfg(test)]
+    fn prewarm_effects(&self) -> (crate::PrewarmEffects, bool);
+    #[cfg(test)]
+    fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
 }
 
 impl<S: 'static> AndroidPage for TypedPage<S> {
@@ -346,6 +353,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         }
     }
 
+    fn run_on_quit(&mut self, env: StackEnv, wake: &Waker) { self.run_on_quit_inner(env, wake); }
+
     fn save_state(&mut self) -> crate::app::saved_state::SaveOutcome { self.save_state_inner() }
     fn apply_saved_state(&mut self, bytes: &[u8]) -> bool { self.apply_saved_state_inner(bytes) }
     fn deliver_initial_saved_state(&mut self) -> bool { self.deliver_initial_saved_state_inner() }
@@ -445,6 +454,11 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     fn cursor(&self) -> crate::el::Cursor {
         self.rt.as_ref().map_or(crate::el::Cursor::Default, |rt| rt.core().cursor())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn touch_gesture_active(&self) -> bool {
+        self.rt.as_ref().is_some_and(|rt| rt.core().touch_gesture_active())
     }
 
     #[cfg(target_os = "android")]
@@ -764,5 +778,15 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     #[cfg(test)]
     fn runtime_core(&self) -> Option<&RuntimeCore> {
         self.rt.as_ref().map(HostRuntime::core)
+    }
+
+    #[cfg(test)]
+    fn prewarm_effects(&self) -> (crate::PrewarmEffects, bool) {
+        (self.prewarm_effects, self.prewarm_effects_explicit)
+    }
+
+    #[cfg(test)]
+    fn prewarm_shaders(&self) -> &[crate::ShaderSpec] {
+        &self.prewarm_shaders
     }
 }

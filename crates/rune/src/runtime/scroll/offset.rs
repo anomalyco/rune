@@ -271,7 +271,21 @@ impl RuntimeCore {
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
         for pass in 0..3 {
             let need = if pass == 0 {
-                self.virtual_window_changed()
+                let deferred_any = self
+                    .commit
+                    .virtuals
+                    .values()
+                    .any(crate::el::virtual_list::VirtualList::has_deferred_overscan_fill);
+                if deferred_any {
+                    self.virtual_viewport_uncovered()
+                        || self
+                            .commit
+                            .virtuals
+                            .iter()
+                            .any(|(path, v)| !v.has_deferred_overscan_fill() && self.wants_window(path, v))
+                } else {
+                    self.virtual_window_changed()
+                }
             } else {
                 self.virtual_viewport_uncovered()
             };
@@ -543,7 +557,14 @@ impl ScrollState {
     }
 
     /// A hand or an app put the offset where it is.
-    pub(in crate::runtime) fn moved(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+    pub(in crate::runtime) fn moved(&mut self) { self.user_direct = true; let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+
+    /// A `keep_on_screen` / `scroll_anchor` / `give_way` follow adjusted the offset.
+    pub(in crate::runtime) fn keep_moved(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+
+    /// Observer-independent active direct/user scroll or vertical coast on this or the last step.
+    #[inline]
+    pub(in crate::runtime) fn user_hand_moving(&self) -> bool { self.user_direct || self.user_scrolling }
 
     /// Records what caused the viewport's offset to move this frame, keeping the highest-priority
     /// source.
@@ -552,7 +573,7 @@ impl ScrollState {
     }
 
     /// The viewport was concealed: nothing moved it, whatever a hand did before.
-    pub(in crate::runtime) fn still(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Still); }
+    pub(in crate::runtime) fn still(&mut self) { self.user_direct = false; self.user_scrolling = false; let _ = mode::step(&mut self.mode, mode::Event::Still); }
 
     /// Follow the bottom from here (a pinned viewport keeps how its end last stepped).
     pub(in crate::runtime) fn pin(&mut self) {

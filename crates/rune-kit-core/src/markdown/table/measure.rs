@@ -5,6 +5,66 @@ use super::*;
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
 const ROW_WIDTHS_BYTES: usize = 256 << 10;
+/// Settled/non-streaming tables taller than this sample column widths on initial mount instead of
+/// shaping every body row upfront.
+const SAMPLE_ROW_THRESHOLD: usize = 32;
+/// Leading body rows always measured when sampling a large table.
+const SAMPLE_HEAD_ROWS: usize = 24;
+/// Widest byte-length body rows retained per column beyond [`SAMPLE_HEAD_ROWS`].
+const SAMPLE_TOP_WIDE_PER_COL: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    static LAST_SAMPLED_BODY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_TAIL_SCANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn last_sampled_body_rows() -> usize {
+    LAST_SAMPLED_BODY_ROWS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn last_tail_scanned() -> bool {
+    LAST_TAIL_SCANNED.with(std::cell::Cell::get)
+}
+
+/// Picks deduplicated, ascending body row indices for large settled tables: the first
+/// [`SAMPLE_HEAD_ROWS`] rows plus up to [`SAMPLE_TOP_WIDE_PER_COL`] widest byte-length rows per
+/// column from the tail.
+pub(super) fn sampled_body_indices(rows: &[Vec<Inline>], n: usize) -> Vec<usize> {
+    let head_end = SAMPLE_HEAD_ROWS.min(rows.len());
+    let mut indices: Vec<usize> = (0..head_end).collect();
+    if head_end >= rows.len() || n == 0 {
+        return indices;
+    }
+    let mut top: Vec<(usize, usize)> = Vec::with_capacity(SAMPLE_TOP_WIDE_PER_COL);
+    for col in 0..n {
+        top.clear();
+        for (i, cells) in rows.iter().enumerate().skip(head_end) {
+            let len = cells.get(col).map_or(0, |inl| inl.text.len());
+            if len == 0 {
+                continue;
+            }
+            if top.len() < SAMPLE_TOP_WIDE_PER_COL {
+                top.push((len, i));
+                if top.len() == SAMPLE_TOP_WIDE_PER_COL {
+                    top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                }
+            } else if let Some(&last) = top.last()
+                && len > last.0
+            {
+                top.pop();
+                let pos = top.partition_point(|&(l, r)| l > len || (l == len && r < i));
+                top.insert(pos, (len, i));
+            }
+        }
+        indices.extend(top.iter().map(|&(_, i)| i));
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
 
 /// Per column: the content's width on one line and its longest word (capped, then whole),
 /// padding included.
@@ -34,7 +94,9 @@ pub(in crate::markdown) fn widest_first_widths(natural: &[f32], fit: &[f32], ava
         let share = rem_avail / rem_count as f32;
         let (mut min_excess, mut max_excess) = (0.0f32, 0.0f32);
         for j in 0..n {
-            if frozen[j] { continue; }
+            if frozen[j] {
+                continue;
+            }
             let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
             if share < lo {
                 min_excess += lo - share;
@@ -45,7 +107,9 @@ pub(in crate::markdown) fn widest_first_widths(natural: &[f32], fit: &[f32], ava
         let net = min_excess - max_excess;
         let mut changed = false;
         for j in 0..n {
-            if frozen[j] { continue; }
+            if frozen[j] {
+                continue;
+            }
             let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
             let freeze = if net > 0.0 {
                 (share < lo).then_some(lo)
@@ -78,7 +142,13 @@ pub(in crate::markdown) fn widest_first_widths(natural: &[f32], fit: &[f32], ava
 /// proportion to their widest content when it all fits (`full`, a `width: 100%` table) or at
 /// it (an auto-width one); between their narrowest and widest, by `shrink`, when only the
 /// narrowest fits; and at their narrowest otherwise, overflowing.
-pub(in crate::markdown) fn auto_layout(natural: &[f32], fit: &[f32], avail: f32, full: bool, shrink: TableShrink) -> Vec<f32> {
+pub(in crate::markdown) fn auto_layout(
+    natural: &[f32],
+    fit: &[f32],
+    avail: f32,
+    full: bool,
+    shrink: TableShrink,
+) -> Vec<f32> {
     let (widest, narrowest): (f32, f32) = (natural.iter().sum(), fit.iter().sum());
     if widest <= avail {
         let k = if full && widest > 0.0 { avail / widest } else { 1.0 };
@@ -129,12 +199,15 @@ fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
 }
 
 impl Renderer<'_> {
-    /// Column widths from the header and every finished row, cached by content and font. A last
+    /// Column widths from the header and finished rows, cached by content and font. A last
     /// row without a newline is still arriving only while the text streams; otherwise the
-    /// document is whole and it counts too.
+    /// document is whole and it counts too. Settled non-streaming tables taller than
+    /// [`SAMPLE_ROW_THRESHOLD`] sample the leading rows plus the widest byte-length tail rows per
+    /// column so initial mount avoids shaping every row upfront.
     pub(super) fn columns(
         &self,
         t: &Table,
+        pre_block: Option<&super::memo::PreBlock>,
         pre: Option<&super::memo::PreTable>,
         head_maps: &[SpanMap],
         row_maps: &[Vec<SpanMap>],
@@ -143,10 +216,12 @@ impl Renderer<'_> {
         let (head, body) = (self.head_font(), self.body_font());
         let settled = if t.open && self.streaming { t.rows.len().saturating_sub(1) } else { t.rows.len() };
         let rows = &t.rows[..settled];
+        let sampled = !self.streaming && rows.len() > SAMPLE_ROW_THRESHOLD;
         let cap = self.s.table_min_column;
+        let head_pad = self.head_pad();
         let can_cache = self.can_memo_inline_text();
         let caches = table_caches_slot();
-        let (key, head_rkey, body_rkeys) = if can_cache {
+        let (epoch, inline_code_key, fast_key) = if can_cache {
             let epoch = rune::text::font_epoch();
             let inline_code_key = (
                 self.s.inline_code_scale.to_bits(),
@@ -157,6 +232,50 @@ impl Renderer<'_> {
                 self.s.body.family,
                 self.s.code_block.features,
             );
+            // Check the O(1) pre-digest width cache BEFORE scanning tail rows so repeat lookups
+            // avoid O(rows * cols) byte-length scans and per-row hashing.
+            let fast_key = (settled == t.rows.len())
+                .then_some(pre_block)
+                .flatten()
+                .filter(|pb| pb.table().is_some_and(|pt| pt.rows.len() == rows.len()))
+                .and_then(|pb| {
+                    self.table_widths_fast_key(
+                        pb,
+                        n,
+                        sampled,
+                        rows.len(),
+                        head,
+                        body,
+                        inline_code_key,
+                        epoch,
+                        cap,
+                        head_pad,
+                    )
+                });
+            if let Some(fk) = fast_key
+                && let Some(hit) = caches
+                    .borrow_mut()
+                    .widths
+                    .get(&fk)
+                    .cloned()
+                    .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n)
+            {
+                #[cfg(test)]
+                {
+                    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(0));
+                    LAST_TAIL_SCANNED.with(|c| c.set(false));
+                }
+                return hit;
+            }
+            (epoch, inline_code_key, fast_key)
+        } else {
+            (0, (0, 0, 0, 0, false, self.s.body.family, ""), None)
+        };
+        #[cfg(test)]
+        LAST_TAIL_SCANNED.with(|c| c.set(sampled));
+        let sample_indices: Option<Vec<usize>> = sampled.then(|| sampled_body_indices(rows, n));
+        let measured_body_len = sample_indices.as_ref().map_or(rows.len(), Vec::len);
+        let (key, head_rkey, body_rkeys) = if can_cache {
             let head_rkey = self.table_row_width_key(
                 &t.head,
                 pre.map(|p| &p.head),
@@ -165,55 +284,67 @@ impl Renderer<'_> {
                 inline_code_key,
                 epoch,
             );
-            let body_rkeys: Vec<(u64, u64)> = rows
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    self.table_row_width_key(
-                        c,
-                        pre.and_then(|p| p.rows.get(i)),
-                        (n, false, self.s.text),
-                        body,
-                        inline_code_key,
-                        epoch,
-                    )
-                })
-                .collect();
-            let mut kh = super::memo::PairHasher::new();
-            (
-                n,
-                head_rkey,
-                &body_rkeys,
-                cap.to_bits(),
-                self.s.table_pad.map(f32::to_bits),
-                self.head_pad().map(f32::to_bits),
-                self.s.table_flush_left,
-            )
-                .hash(&mut kh);
-            let key = kh.finish128();
-            let hit = caches
-                .borrow_mut()
-                .widths
-                .get(&key)
-                .cloned()
-                .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
-            if let Some(hit) = hit {
-                return hit;
-            }
+            let row_key = |i: usize| {
+                self.table_row_width_key(
+                    &rows[i],
+                    pre.and_then(|p| p.rows.get(i)),
+                    (n, false, self.s.text),
+                    body,
+                    inline_code_key,
+                    epoch,
+                )
+            };
+            let body_rkeys: Vec<(u64, u64)> = match &sample_indices {
+                Some(indices) => indices.iter().map(|&i| row_key(i)).collect(),
+                None => (0..rows.len()).map(row_key).collect(),
+            };
+            let key = if let Some(fk) = fast_key {
+                fk
+            } else {
+                let mut kh = super::memo::PairHasher::new();
+                (
+                    0u8,
+                    n,
+                    sampled,
+                    rows.len(),
+                    sample_indices.as_deref(),
+                    head_rkey,
+                    &body_rkeys,
+                    cap.to_bits(),
+                    self.s.table_pad.map(f32::to_bits),
+                    head_pad.map(f32::to_bits),
+                    self.s.table_flush_left,
+                )
+                    .hash(&mut kh);
+                let key = kh.finish128();
+                let hit = caches
+                    .borrow_mut()
+                    .widths
+                    .get(&key)
+                    .cloned()
+                    .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
+                if let Some(hit) = hit {
+                    #[cfg(test)]
+                    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(0));
+                    return hit;
+                }
+                key
+            };
             (key, head_rkey, body_rkeys)
         } else {
-            ((0, 0), (0, 0), vec![(0, 0); rows.len()])
+            ((0, 0), (0, 0), vec![(0, 0); measured_body_len])
         };
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
-        let measure_row = |cells: &[Inline], maps: &[SpanMap], rkey: (u64, u64), font: TextStyle, kind: InlineBlockKind, color: Color| -> Rc<RowWidths> {
+        let measure_row = |cells: &[Inline],
+                           maps: &[SpanMap],
+                           rkey: (u64, u64),
+                           font: TextStyle,
+                           kind: InlineBlockKind,
+                           color: Color|
+         -> Rc<RowWidths> {
             let hit = if can_cache {
-                caches
-                    .borrow_mut()
-                    .row_widths
-                    .get(&rkey)
-                    .cloned()
-                    .filter(|h| h.natural.len() == n && h.fit.len() == n)
+                caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
             } else {
                 None
             };
@@ -225,10 +356,11 @@ impl Renderer<'_> {
                 if inl.text.is_empty() && self.inline_text.is_none() {
                     continue;
                 }
-                let resolved = self.resolve_links(inl);
+                let (resolved, code_ranges) = self.resolve_links_with_code(inl);
                 let shortcuts = self.shortcut_hits(&resolved);
                 let link_pills = self.resolve_link_pills(&resolved);
-                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
+                let (mut spans, span_styles) =
+                    self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
                 let images = maps.get(j).map_or(&[][..], |m| &*m.1);
                 let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
                 if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
@@ -244,17 +376,38 @@ impl Renderer<'_> {
                 } else if span_styles.is_empty() {
                     rune::text::content_widths(&inl.text, &spans, font)
                 } else {
-                    rune::text::content_widths_styled(&inl.text, &spans, &span_styles, font, rune::text::RichLayoutOptions::default())
+                    rune::text::content_widths_styled(
+                        &inl.text,
+                        &spans,
+                        &span_styles,
+                        font,
+                        rune::text::RichLayoutOptions::default(),
+                    )
                 };
                 let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
                 let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
-                let (min, max) = self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
+                let (min, max) =
+                    self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
                 let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
-                let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
-                let open_end = resolved.spans.iter().any(|c| { let (a, b) = (c.0 as usize, c.1 as usize); c.2 == Style::Code && b >= resolved.text.len() && !in_link(a, b) && !shortcuts.iter().any(|h| h.code_range == (a..b)) });
+                let in_outer_or_code_link = |a: usize, b: usize| {
+                    code_ranges.binary_search(&(a, b)).is_ok() || {
+                        let idx = resolved.links.partition_point(|l| l.0 <= a);
+                        idx > 0 && {
+                            let l = &resolved.links[idx - 1];
+                            b <= l.1 && (l.0 < a || b < l.1)
+                        }
+                    }
+                };
+                let open_end = resolved.spans.iter().any(|c| {
+                    let (a, b) = (c.0 as usize, c.1 as usize);
+                    c.2 == Style::Code
+                        && b >= resolved.text.len()
+                        && !in_outer_or_code_link(a, b)
+                        && !shortcuts.iter().any(|h| h.code_range == (a..b))
+                });
                 let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
                 natural[j] = max + pad + 0.01;
                 fit[j] = min + pad + 0.01;
@@ -284,19 +437,19 @@ impl Renderer<'_> {
             let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
             (natural, min, fit)
         }
-        let (head_natural, head_min, head_fit) = fold_rows(
-            n,
-            cap,
-            std::iter::once((head_rkey, t.head.as_slice(), head_maps)),
-            |rkey, cells, maps| measure_row(cells, maps, rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text),
-        );
+        let (head_natural, head_min, head_fit) =
+            fold_rows(n, cap, std::iter::once((head_rkey, t.head.as_slice(), head_maps)), |rkey, cells, maps| {
+                measure_row(cells, maps, rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text)
+            });
+        #[cfg(test)]
+        LAST_SAMPLED_BODY_ROWS.with(|c| c.set(measured_body_len));
         let (body_natural, body_min, body_fit) = fold_rows(
             n,
             cap,
-            body_rkeys
-                .into_iter()
-                .enumerate()
-                .map(|(i, rkey)| (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice))),
+            body_rkeys.into_iter().enumerate().map(|(pos, rkey)| {
+                let i = sample_indices.as_ref().map_or(pos, |indices| indices[pos]);
+                (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice))
+            }),
             |rkey, cells, maps| measure_row(cells, maps, rkey, body, InlineBlockKind::TableCell, self.s.text),
         );
         let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
@@ -309,10 +462,71 @@ impl Renderer<'_> {
                 })
                 .collect()
         };
-        let cols = Rc::new(Columns { natural: padded(&head_natural, &body_natural), min: padded(&head_min, &body_min), fit: padded(&head_fit, &body_fit) });
+        let cols = Rc::new(Columns {
+            natural: padded(&head_natural, &body_natural),
+            min: padded(&head_min, &body_min),
+            fit: padded(&head_fit, &body_fit),
+        });
         if can_cache {
             caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         }
         cols
+    }
+}
+pub(super) struct Geometry {
+    pub(super) cols: Rc<Columns>,
+    pub(super) total: f32,
+    pub(super) center: bool,
+    pub(super) ring: Option<Color>,
+    pub(super) fill: Option<Color>,
+    pub(super) inset: f32,
+    pub(super) fixed: Option<(Vec<f32>, bool)>,
+    pub(super) dir: Option<rune::Direction>,
+}
+
+impl Geometry {
+    pub(super) fn widths(&self) -> Option<&[f32]> {
+        self.fixed.as_ref().map(|(w, _)| w.as_slice())
+    }
+}
+
+impl Renderer<'_> {
+    pub(super) fn table_geometry(&self, data: Rows<'_>, top_level: bool) -> Geometry {
+        let Rows { t, pre_block, pre, head_maps, row_maps } = data;
+        let s = self.s;
+        // Only a top-level table under a prose measure centres and breaks out; one in a quote or
+        // list stays flush at its indent, inside the measure that caps its container.
+        let center = top_level && s.prose_center && s.prose_width.is_some();
+        let n = t.align.len().max(t.head.len()).max(1);
+        let cols = self.columns(t, pre_block, pre, head_maps, row_maps, n);
+        let total: f32 = cols.natural.iter().sum();
+        // Without an outline the corners stay square, so the rules run the full width, and no
+        // border inset moves the cells off the text around the table. Either way columns too
+        // wide to fit stop at the frame.
+        let (ring, fill, inset) = match (s.table_frame, s.table_outline) {
+            (Some(f), _) => (Some(f.ring), Some(f.fill), f.pad.max(0.5)),
+            (None, Some(outline)) => (Some(outline), None, 0.5),
+            (None, None) => (None, None, 0.0),
+        };
+        // Sized exactly in the known text width, the rows scroll inside a frame that stays put,
+        // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
+        // inside it scrolls.
+        let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
+            let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
+            let text = (col_w - self.flow.get().inset).max(0.0);
+            // Centred in a wider column, a table that fits the prose measure keeps that measure so
+            // it lines up with the text above and below; one wider than it widens toward the
+            // column and breaks out evenly on both sides before it has to scroll.
+            let target = match s.prose_width.filter(|_| center) {
+                Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
+                None => text,
+            };
+            let avail = (target - 2.0 * inset).max(0.0);
+            let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
+            let over = widths.iter().sum::<f32>() > avail + 0.5;
+            (widths, over)
+        });
+
+        Geometry { cols, total, center, ring, fill, inset, fixed, dir: bidi::table_dir(t) }
     }
 }

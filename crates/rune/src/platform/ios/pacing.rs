@@ -4,7 +4,7 @@
 #![cfg_attr(target_os = "ios", allow(unsafe_code))]
 
 #[allow(unused_imports)]
-pub(crate) use rune_present::pacing::ios::*;
+pub use rune_present::pacing::ios::*;
 
 #[cfg(target_os = "ios")]
 #[link(name = "QuartzCore", kind = "framework")]

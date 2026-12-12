@@ -18,6 +18,7 @@ const FLAG_HAS_CAPTURED: u32 = 1 << 12;
 const FLAG_HAS_HOVER_CAPTURED: u32 = 1 << 13;
 const FLAG_HAS_TINT: u32 = 1 << 14;
 const FLAG_HAS_FOCUS: u32 = 1 << 15;
+const FLAG_PRESS_VISUAL: u32 = 1 << 16;
 /// Always set so `flags: NonZeroU32` provides a zero niche for `Option<InteractionStamp>`.
 const FLAG_PRESENT: u32 = 1 << 31;
 
@@ -121,6 +122,9 @@ impl crate::runtime::RuntimeCore {
         }
         if self.pointer.press_inside() {
             bits |= FLAG_PRESS_INSIDE;
+        }
+        if self.pointer.press_visual_active() {
+            bits |= FLAG_PRESS_VISUAL;
         }
         if self.pointer.secondary_held() {
             bits |= FLAG_SECONDARY_HELD;

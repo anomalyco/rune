@@ -437,6 +437,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let note_fills = markdown_line_fills(&s.notes.text, code_bg, quote_bar);
     let notes_field = text_input(&s.notes, type_::BODY).key("markdown-field").w_full().min_h(116.0).padding(space::S2)
         .radius(radius::MD).fill(t.card).border(1.0, t.card_border).color(t.text)
+        .return_inserts_newline(true)
         .line_fills(note_fills)
         .on_edit(|s: &mut State| &mut s.notes);
 

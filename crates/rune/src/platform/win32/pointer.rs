@@ -5,8 +5,8 @@
 
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
-use windows_sys::Win32::{Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM}, UI::WindowsAndMessaging::*};
-use crate::input::pointer_observer::Observer;
+use windows_sys::Win32::{Foundation::{ERROR_ACCESS_DENIED, GetLastError, LPARAM, LRESULT, POINT, RECT, WPARAM}, UI::WindowsAndMessaging::*};
+use crate::input::pointer_observer::{FollowMode, Observer};
 use crate::time::Instant;
 
 /// How long a `WH_MOUSE_LL` sample can override a pre-move `GetCursorPos` value before
@@ -94,35 +94,176 @@ fn resolve_pointer(tracker: &Mutex<HookTracker>, read_cursor: impl FnOnce() -> O
     crate::sync::lock_unpoisoned(tracker).finish_resolve(snap_gen, cursor, now)
 }
 
+/// Raw physical-pixel desktop pointer sample emitted by the shared `WH_MOUSE_LL` hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawPointerSample {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) kind: crate::desktop_pointer::DesktopPointerKind,
+}
+
+/// Failure starting the shared `WH_MOUSE_LL` hook for desktop pointer observation.
+pub(crate) enum HookStartError {
+    PermissionDenied,
+    Backend(String),
+}
+
+type DesktopSink = Arc<dyn Fn(RawPointerSample) + Send + Sync>;
+type DesktopSinks = Arc<Mutex<Vec<DesktopSink>>>;
 type Observers = Arc<Mutex<Vec<Arc<Observer>>>>;
 type Tracker = Arc<Mutex<HookTracker>>;
+
+struct HookContext {
+    observers: Observers,
+    tracker: Tracker,
+    desktop_sinks: DesktopSinks,
+}
+
 #[derive(Default)]
 struct Service {
     observers: Observers,
+    desktop_sinks: DesktopSinks,
     tracker: Tracker,
     running: Arc<AtomicBool>,
+    last_error: u32,
     thread: Option<(u32, std::thread::JoinHandle<()>)>,
 }
-fn service() -> &'static Mutex<Service> { static SERVICE: OnceLock<Mutex<Service>> = OnceLock::new(); SERVICE.get_or_init(Mutex::default) }
-thread_local! { static HOOK_CONTEXT: std::cell::RefCell<Option<(Observers, Tracker)>> = const { std::cell::RefCell::new(None) }; }
+
+impl Service {
+    fn is_idle(&self) -> bool {
+        crate::sync::lock_unpoisoned(&self.observers).is_empty()
+            && crate::sync::lock_unpoisoned(&self.desktop_sinks).is_empty()
+    }
+
+    fn ensure_thread(&mut self) {
+        if !self.running.load(Ordering::Acquire)
+            && let Some((_, finished)) = self.thread.take()
+        {
+            finished.join().ok();
+        }
+        if self.thread.is_some() {
+            return;
+        }
+        // Each hook thread gets its own flag and tracker: one still exiting after the last
+        // watch dropped would otherwise clear the next thread's `running` and samples.
+        self.running = Arc::default();
+        self.tracker = Tracker::default();
+        self.last_error = 0;
+        let observers = self.observers.clone();
+        let desktop_sinks = self.desktop_sinks.clone();
+        let tracker = self.tracker.clone();
+        let running = self.running.clone();
+        let (ready, started) = std::sync::mpsc::sync_channel::<(u32, u32)>(1);
+        // SAFETY: initializes this thread's message queue, installs a `WH_MOUSE_LL` hook with
+        // this module's handle, pumps messages into a valid local `MSG`, and unhooks before exit.
+        let thread = std::thread::spawn(move || unsafe {
+            HOOK_CONTEXT.with(|s| {
+                *s.borrow_mut() = Some(HookContext {
+                    observers,
+                    tracker: tracker.clone(),
+                    desktop_sinks,
+                });
+            });
+            let mut message = std::mem::zeroed();
+            PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            let id = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            let hook = SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(hook),
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+                0,
+            );
+            let err = if hook.is_null() { GetLastError() } else { 0 };
+            running.store(!hook.is_null(), Ordering::Release);
+            ready.send((id, err)).ok();
+            if !hook.is_null() {
+                while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                UnhookWindowsHookEx(hook);
+            }
+            running.store(false, Ordering::Release);
+            crate::sync::lock_unpoisoned(&tracker).reset();
+            HOOK_CONTEXT.with(|s| s.borrow_mut().take());
+        });
+        let (id, err) = started.recv().unwrap_or((0, 0));
+        self.last_error = err;
+        self.thread = Some((id, thread));
+    }
+}
+
+fn stop_thread(thread: Option<(u32, std::thread::JoinHandle<()>)>) {
+    if let Some((id, thread)) = thread {
+        // SAFETY: `id` is the non-zero Win32 thread ID of the still-unjoined hook thread whose
+        // message queue was created before `id` was sent.
+        if id != 0 {
+            unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0); }
+        }
+        thread.join().ok();
+    }
+}
+
+fn service() -> &'static Mutex<Service> {
+    static SERVICE: OnceLock<Mutex<Service>> = OnceLock::new();
+    SERVICE.get_or_init(Mutex::default)
+}
+
+thread_local! {
+    static HOOK_CONTEXT: std::cell::RefCell<Option<HookContext>> = const { std::cell::RefCell::new(None) };
+}
 
 unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
-    if code >= 0 && kind as u32 == WM_MOUSEMOVE {
+    let message = kind as u32;
+    if code >= 0 && crate::desktop_pointer::is_win32_pointer_message(message) {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid `MSLLHOOKSTRUCT` pointer in `data`.
-            let point = unsafe { (*(data as *const MSLLHOOKSTRUCT)).pt };
-            let cursor_before = super::pointer_position();
-            let observers = HOOK_CONTEXT.with(|s| {
-                let borrow = s.borrow();
-                let (observers, tracker) = borrow.as_ref()?;
-                crate::sync::lock_unpoisoned(tracker).record((point.x, point.y), cursor_before, crate::time::now());
-                Some(crate::sync::lock_unpoisoned(observers).clone())
-            }).unwrap_or_default();
-            for observer in observers {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    observer.observe((point.x, point.y));
-                }))
-                .ok();
+            let ms = std::ptr::with_exposed_provenance::<MSLLHOOKSTRUCT>(data as usize);
+            // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid
+            // `MSLLHOOKSTRUCT` pointer in `data`; raw place reads avoid holding a Rust reference
+            // across `CallNextHookEx`.
+            let point = unsafe { (&raw const (*ms).pt).read() };
+            let mouse_data = unsafe { (&raw const (*ms).mouseData).read() };
+            let Some(dp_kind) = crate::desktop_pointer::win32_message_kind(message, mouse_data)
+            else {
+                return;
+            };
+            let (observers, tracker, desktop_sinks) = HOOK_CONTEXT
+                .with(|s| {
+                    let borrow = s.borrow();
+                    let ctx = borrow.as_ref()?;
+                    let observers = if message == WM_MOUSEMOVE {
+                        crate::sync::lock_unpoisoned(&ctx.observers).clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let desktop_sinks = crate::sync::lock_unpoisoned(&ctx.desktop_sinks).clone();
+                    Some((observers, Some(ctx.tracker.clone()), desktop_sinks))
+                })
+                .unwrap_or_default();
+            if message == WM_MOUSEMOVE && !observers.is_empty() {
+                let cursor_before = super::pointer_position();
+                if let Some(tracker) = tracker {
+                    crate::sync::lock_unpoisoned(&tracker).record(
+                        (point.x, point.y),
+                        cursor_before,
+                        crate::time::now(),
+                    );
+                }
+                for observer in observers {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        observer.observe((point.x, point.y));
+                    }))
+                    .ok();
+                }
+            }
+            if !desktop_sinks.is_empty() {
+                let sample = RawPointerSample { x: point.x, y: point.y, kind: dp_kind };
+                for sink in desktop_sinks {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sink(sample);
+                    }))
+                    .ok();
+                }
             }
         }))
         .ok();
@@ -137,36 +278,7 @@ impl MouseWatch {
         let observer = Arc::new(Observer::new(wake));
         let mut s = crate::sync::lock_unpoisoned(service());
         crate::sync::lock_unpoisoned(&s.observers).push(observer.clone());
-        if s.thread.is_none() {
-            // Each hook thread gets its own flag and tracker: one still exiting after the last
-            // watch dropped would otherwise clear the next thread's `running` and samples.
-            s.running = Arc::default();
-            s.tracker = Tracker::default();
-            let (observers, tracker, running) = (s.observers.clone(), s.tracker.clone(), s.running.clone());
-            let (ready, started) = std::sync::mpsc::sync_channel(1);
-            // SAFETY: initializes this thread's message queue, installs a `WH_MOUSE_LL` hook with
-            // this module's handle, pumps messages into a valid local `MSG`, and unhooks before exit.
-            let thread = std::thread::spawn(move || unsafe {
-                HOOK_CONTEXT.with(|s| *s.borrow_mut() = Some((observers, tracker.clone())));
-                let mut message = std::mem::zeroed();
-                PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                let id = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(hook), windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()), 0);
-                running.store(!hook.is_null(), Ordering::Release);
-                ready.send(id).ok();
-                if !hook.is_null() {
-                    while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
-                        TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                    }
-                    UnhookWindowsHookEx(hook);
-                }
-                running.store(false, Ordering::Release);
-                crate::sync::lock_unpoisoned(&tracker).reset();
-                HOOK_CONTEXT.with(|s| s.borrow_mut().take());
-            });
-            s.thread = Some((started.recv().unwrap_or(0), thread));
-        }
+        s.ensure_thread();
         Self { observer, tracker: s.tracker.clone(), running: s.running.clone() }
     }
 
@@ -177,8 +289,18 @@ impl MouseWatch {
         resolve_pointer(&self.tracker, super::pointer_position, crate::time::now())
     }
 
+    /// Configures continuous pointer observation without querying window or monitor rects
+    /// (used by click-through `OverlayInput::None` + `FollowMode::Continuous` overlays).
+    pub fn geometry_continuous(&self) {
+        let canvas = [0, 0, 0, 0];
+        if !self.observer.needs_geometry(canvas, FollowMode::Continuous) {
+            return;
+        }
+        self.observer.configure(canvas, Vec::new(), FollowMode::Continuous);
+    }
+
     /// Main-thread snapshot. The hook reads no HWND, application state, or renderer locks.
-    pub fn geometry(&self, hwnd: windows_sys::Win32::Foundation::HWND, follow: bool) {
+    pub fn geometry(&self, hwnd: windows_sys::Win32::Foundation::HWND, follow: FollowMode) {
         use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors};
         // SAFETY: `RECT` is a plain Win32 C struct for which all-zeros is a valid initial value.
         let mut rect: RECT = unsafe { std::mem::zeroed() };
@@ -196,7 +318,7 @@ impl MouseWatch {
             1
         }
         // SAFETY: `EnumDisplayMonitors` synchronously invokes `monitor` on this thread while `displays` is exclusively borrowed and alive.
-        if follow { unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(monitor), (&mut displays as *mut Vec<[i32; 4]>) as LPARAM); } }
+        if follow.needs_displays() { unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(monitor), (&mut displays as *mut Vec<[i32; 4]>) as LPARAM); } }
         self.observer.configure(canvas, displays, follow);
     }
 }
@@ -204,17 +326,59 @@ impl Drop for MouseWatch {
     fn drop(&mut self) {
         let thread = {
             let mut s = crate::sync::lock_unpoisoned(service());
-            let mut observers = crate::sync::lock_unpoisoned(&s.observers);
-            observers.retain(|o| !Arc::ptr_eq(o, &self.observer));
-            let empty = observers.is_empty();
-            drop(observers);
-            if empty { s.thread.take() } else { None }
+            crate::sync::lock_unpoisoned(&s.observers).retain(|o| !Arc::ptr_eq(o, &self.observer));
+            if s.is_idle() { s.thread.take() } else { None }
         };
-        if let Some((id, thread)) = thread {
-            // SAFETY: `id` is the non-zero Win32 thread ID of the still-unjoined hook thread whose message queue was created before `id` was sent.
-            if id != 0 { unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0); } }
-            thread.join().ok();
+        stop_thread(thread);
+    }
+}
+
+/// Non-consuming desktop pointer stream sharing Rune's single `WH_MOUSE_LL` hook thread.
+pub(crate) struct DesktopMouseWatch {
+    sink: DesktopSink,
+}
+
+impl DesktopMouseWatch {
+    pub(crate) fn new(
+        on_sample: impl Fn(RawPointerSample) + Send + Sync + 'static,
+    ) -> Result<Self, HookStartError> {
+        let sink: DesktopSink = Arc::new(on_sample);
+        let (ok, err_code, cleanup_thread) = {
+            let mut s = crate::sync::lock_unpoisoned(service());
+            crate::sync::lock_unpoisoned(&s.desktop_sinks).push(sink.clone());
+            s.ensure_thread();
+            if s.running.load(Ordering::Acquire) {
+                (true, 0, None)
+            } else {
+                let err = s.last_error;
+                crate::sync::lock_unpoisoned(&s.desktop_sinks)
+                    .retain(|entry| !Arc::ptr_eq(entry, &sink));
+                let cleanup = if s.is_idle() { s.thread.take() } else { None };
+                (false, err, cleanup)
+            }
+        };
+        stop_thread(cleanup_thread);
+        if ok {
+            Ok(Self { sink })
+        } else if err_code == ERROR_ACCESS_DENIED {
+            Err(HookStartError::PermissionDenied)
+        } else {
+            Err(HookStartError::Backend(format!(
+                "SetWindowsHookExW(WH_MOUSE_LL) failed (Win32 error {err_code})"
+            )))
         }
+    }
+}
+
+impl Drop for DesktopMouseWatch {
+    fn drop(&mut self) {
+        let thread = {
+            let mut s = crate::sync::lock_unpoisoned(service());
+            crate::sync::lock_unpoisoned(&s.desktop_sinks)
+                .retain(|entry| !Arc::ptr_eq(entry, &self.sink));
+            if s.is_idle() { s.thread.take() } else { None }
+        };
+        stop_thread(thread);
     }
 }
 

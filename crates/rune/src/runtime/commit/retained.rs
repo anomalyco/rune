@@ -10,10 +10,13 @@ use super::*;
 mod eligibility;
 mod expand;
 mod plan;
+mod solve;
 use eligibility::{
-    UntouchedScan, arr_close, el_splice_blocker, has_definite_size,
-    is_independent_subtree_container, mark_plans_dirty_to_root, move_slice_preserving_inputs,
-    node_has_external_layout_dep, rect_close, repair_child_keys,
+    arr_close, el_splice_blocker, move_slice_preserving_inputs, node_has_external_layout_dep,
+    node_subtree_spliceable, rect_close, repair_child_keys,
+};
+use solve::{
+    UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
 };
 
 /// Maximum direct children of spine ancestors whose rects are checked individually after a splice.
@@ -41,6 +44,7 @@ pub(super) struct SplicePlan {
     provided: Option<Rc<cx::provided::ScopeNode>>,
     builder: RetainedBuilderFn,
     child: Option<El>,
+    window_size_read: cx::WindowSizeRead,
     #[cfg(debug_assertions)]
     snapshot: Vec<String>,
 }
@@ -82,6 +86,7 @@ impl Measurement<'_> {
             }
         }
 
+        let capture_loc = self.panic.enabled() && self.panic.capture_location();
         let emptied = self.panic.enabled().then(|| self.memo.emptied());
         let memo_guard = crate::memo::enter_retained(
             std::mem::take(self.memo),
@@ -100,6 +105,7 @@ impl Measurement<'_> {
             self.layout_seen.clone(),
         );
         let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
+        let base_a11y_active = self.a11y_active;
         let base_zoom = self.zoom;
         let base_reduced_motion = self.reduced_motion;
         let base_time_scale = self.time_scale;
@@ -109,8 +115,8 @@ impl Measurement<'_> {
         let template_cx = self.fresh_cx();
         let state = self.app.states_ref();
         let mut fallback: Option<RetainedFallbackReason> = None;
+        let mut extra_a11y_read = false;
         let mut extra_caret_read = false;
-        let mut extra_window_size_read = false;
         let mut extra_edr_read = false;
         let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
@@ -121,10 +127,13 @@ impl Measurement<'_> {
 
         self.key_diagnostics.begin_commit();
         let key_diagnostics = &mut *self.key_diagnostics;
+        let active_plan_idx = std::cell::Cell::new(None::<usize>);
         let mut run_builders = || {
             crate::text::lend(&mut *text, || {
-                for plan in &mut plans {
+                for (plan_idx, plan) in plans.iter_mut().enumerate() {
+                    active_plan_idx.set(Some(plan_idx));
                     let mut sub_cx = template_cx.clone();
+                    sub_cx.a11y_active = base_a11y_active;
                     sub_cx.zoom = base_zoom;
                     sub_cx.reduced_motion = base_reduced_motion;
                     sub_cx.time_scale = base_time_scale;
@@ -132,13 +141,14 @@ impl Measurement<'_> {
                     sub_cx.titlebar = base_titlebar;
                     sub_cx.provided = plan.provided.clone();
 
-                    let (mut child, child_cx) = crate::memo::in_retained_region(plan.id, || {
-                        crate::runtime::with_provided(plan.provided.as_ref(), || {
-                            input::focus::access_keys::with_keyboard_cues(cues, || {
-                                (plan.builder)(state, sub_cx)
+                    let ((mut child, child_cx), region_replayed) =
+                        crate::memo::in_retained_region_window_reads(plan.id, || {
+                            crate::runtime::with_provided(plan.provided.as_ref(), || {
+                                input::focus::access_keys::with_keyboard_cues(cues, || {
+                                    (plan.builder)(state, sub_cx)
+                                })
                             })
-                        })
-                    });
+                        });
                     #[cfg(test)]
                     built_order.push(plan.id);
                     repair_child_keys(&mut child, &plan.path, key_diagnostics);
@@ -148,7 +158,6 @@ impl Measurement<'_> {
                         || child_cx.defaults != base_defaults
                         || child_cx.titlebar != base_titlebar
                         || child_cx.caption_color.is_some()
-                        || child_cx.a11y_read.get()
                         || child_cx.wm_state_read.get()
                         || child_cx.primary_pointer_read.get()
                         || child_cx.app_drag_read.get() != 0
@@ -160,8 +169,9 @@ impl Measurement<'_> {
                         fallback = Some(reason);
                         break;
                     }
+                    extra_a11y_read |= child_cx.a11y_read.get();
                     extra_caret_read |= child_cx.caret_read.get();
-                    extra_window_size_read |= child_cx.window_size_read.get();
+                    plan.window_size_read = child_cx.window_size_read.get().merge(region_replayed);
                     extra_edr_read |= child_cx.edr_headroom_read.get();
                     for hash in child_cx.shader_status_reads.into_inner() {
                         cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
@@ -192,11 +202,13 @@ impl Measurement<'_> {
         };
 
         if let Some(emptied) = emptied {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
             if let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_builders))
             {
                 drop((memo_guard, view_time));
-                self.note_remount_panic(emptied, payload);
+                let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path.as_str().to_owned());
+                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
                 self.retained
                     .note_fallback(RetainedFallbackReason::BuilderPanicked);
                 return SpliceOutcome::Fallback;
@@ -212,7 +224,6 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
         self.caret_read |= extra_caret_read || replayed.caret;
-        self.window_size_read |= extra_window_size_read || replayed.window_size;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
         for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
@@ -233,6 +244,9 @@ impl Measurement<'_> {
         if !self.virtuals.is_empty() {
             self.anchor_virtuals();
         }
+        // Clear stale culled virtual row paths from prior commits before splicing (matching
+        // `measure.rs`, `relayout/measure.rs`, and `remount.rs`).
+        self.virtual_culled.clear();
         // Builders ran in deterministic ingress order above; now sort plans by tree pre-order for
         // linear emission into the dense `Vec<Node>` buffer.
         plans.sort_unstable_by_key(|p| p.old_idx);
@@ -278,6 +292,7 @@ impl Measurement<'_> {
         let mut spine_nodes: Vec<(usize, usize)> = Vec::new();
         let mut spine_siblings: Vec<(usize, usize)> = Vec::new();
         let mut too_many_siblings = false;
+        let mut post_flatten_blocker: Option<RetainedFallbackReason> = None;
 
         let mut plan_cursor = 0usize;
         let mut old_idx = 0usize;
@@ -322,13 +337,14 @@ impl Measurement<'_> {
                 path_buf.push_str(&nodes[new_container_idx].path);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
-                    old_present_len: 0,
+                    old_present_len: self.memo.present_len,
                     old_node_index: self.node_index,
                     old_cursor: 0,
                     committing: self.committing,
                     committed: &empty_committed,
                     committed_lists: &empty_committed,
                     committed_siblings: None,
+                    parked: None,
                     retained: None,
                     pending,
                     reused,
@@ -380,14 +396,33 @@ impl Measurement<'_> {
                 debug_assert_eq!(synced_slot, container_taffy);
                 plan.dirty = dirty;
                 plan.new_subtree_end = nodes.len();
-                if can_subtree {
-                    for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
-                        if node_has_external_layout_dep(n)
-                            || n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some())
-                        {
-                            can_subtree = false;
-                            break;
-                        }
+                // Re-check newly flattened descendants because `bind_path` callbacks run during
+                // flatten and can inject children (such as virtual lists, inputs, or portals)
+                // that were not visible to `el_splice_blocker`.
+                for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
+                    if !node_subtree_spliceable(n)
+                        || n.text().is_some_and(|t| t.redacted)
+                        || self.retained.path_to_id.contains_key(n.path.as_str())
+                    {
+                        post_flatten_blocker.get_or_insert_with(|| {
+                            if n.input.is_some() || n.ime_cursor() {
+                                RetainedFallbackReason::FocusOrIme
+                            } else if self.retained.path_to_id.contains_key(n.path.as_str()) {
+                                RetainedFallbackReason::NestedRetained
+                            } else {
+                                RetainedFallbackReason::UnsupportedSubtree
+                            }
+                        });
+                        break;
+                    }
+                    if can_subtree
+                        && (node_has_external_layout_dep(n)
+                            || n.text_spec().is_some_and(|t| {
+                                t.cold.trailing_last_line.is_some()
+                                    || inline::has_auto_line_widgets(t)
+                            }))
+                    {
+                        can_subtree = false;
                     }
                 }
                 old_idx = plan.subtree_end;
@@ -438,6 +473,23 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
 
         taffy.finish_flatten();
+        if let Some(reason) = post_flatten_blocker {
+            mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, true);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            self.node_index.rebuild(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.node_index.insert(n.id, i);
+            }
+            nodes.clear();
+            *self.spare_nodes = nodes;
+            pending.clear();
+            reused.clear();
+            self.memo.pending_scratch = pending;
+            self.memo.reused_scratch = reused;
+            *self.layout = taffy;
+            self.retained.note_fallback(reason);
+            return SpliceOutcome::Fallback;
+        }
         let root_id = nodes[0].taffy;
         let can_subtree = can_subtree
             && !scan.has_external_dep
@@ -524,11 +576,20 @@ impl Measurement<'_> {
             return SpliceOutcome::Fallback;
         }
 
+        if let Some(read) = &mut self.a11y_view
+            && (read.is_some() || extra_a11y_read)
+        {
+            **read = Some(base_a11y_active);
+        }
         #[cfg(test)]
         {
             self.retained.last_splice_order = built_order;
         }
         let retained_rebuilt = plans.len() as u64;
+        let retained_window_reads: Vec<(u64, cx::WindowSizeRead)> = plans
+            .iter()
+            .map(|p| (p.id, p.window_size_read))
+            .collect();
         #[cfg(debug_assertions)]
         let retained_snapshots: Vec<(u64, Vec<String>)> = plans
             .into_iter()
@@ -546,7 +607,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
-            window_size_read: Some(self.window_size_read),
+            window_size_read: None,
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
@@ -561,11 +622,14 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt,
+            retained_window_reads,
             #[cfg(debug_assertions)]
             retained_snapshots,
         })
     }
 }
 
+#[cfg(test)]
+mod scroll_splice_tests;
 #[cfg(test)]
 mod subtree_layout_tests;

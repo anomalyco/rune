@@ -221,6 +221,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .key("doc-editor")
         .label("Document body")
         .placeholder("Type here to mark the document edited…", t.text_secondary)
+        .return_inserts_newline(true)
         .color(t.text)
         .w_full()
         .grow(1.0)

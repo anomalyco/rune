@@ -155,6 +155,78 @@ pub(super) fn pose(
     Ok(target_snap)
 }
 
+pub(super) struct MarqueeDrawn<'a> {
+    pub(super) drawn: &'a mut [[f32; 4]],
+    pub(super) inh_scratch: &'a [Inh],
+    pub(super) seen: &'a paint_state::BitVec,
+}
+
+/// Applies a validated marquee pose in place into `instances`, invalidates `PaintKeep` recs on
+/// shift, and keeps `drawn` synchronized for `Rewind` and inspection tools.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply(
+    nodes_range: std::ops::Range<usize>,
+    inst_range: std::ops::Range<usize>,
+    s: f32,
+    (target_snap, ow_x, scene_offset_current): (f32, f32, bool),
+    applied_snap: &mut f32,
+    scene_x: &mut f32,
+    nodes: &[Node],
+    scene: &Scene,
+    instances: &mut [Instance],
+    recs: &mut [PaintRec],
+    drawn_ctx: Option<MarqueeDrawn<'_>>,
+    patched: &mut Vec<u32>,
+) {
+    if scene_offset_current {
+        *scene_x = ow_x;
+    }
+    let step_dx = target_snap - *applied_snap;
+    if step_dx != 0.0 {
+        for at in inst_range {
+            instances[at].translate_geometry(step_dx, 0.0);
+            patched.push(at as u32);
+        }
+        *applied_snap = target_snap;
+        // Prevent the next ordinary frame's `PaintKeep` from copying instances that `loop_step`
+        // shifted in place if the marquee wraps back to the painted pose.
+        if let Some(recs) = recs.get_mut(nodes_range.clone()) {
+            for rec in recs {
+                rec.keep = false;
+            }
+        }
+    }
+    if let Some(MarqueeDrawn { drawn, inh_scratch, seen }) = drawn_ctx {
+        for j in nodes_range {
+            if nodes[j].hidden() || !seen.get(j).copied().unwrap_or(false) {
+                continue;
+            }
+            let (Some(ex_x64), Some(ex)) =
+                (scene.exact_x_f64(nodes[j].id), scene.exact_rect(nodes[j].id))
+            else {
+                continue;
+            };
+            let base_x64 = ex_x64 - f64::from(*scene_x);
+            let parent_dx = nodes[j].parent().map_or(0.0, |p| inh_scratch[p].dx);
+            let [dx0, dw] = slide_drawn_x(
+                base_x64,
+                ex.w,
+                ow_x,
+                parent_dx,
+                1.0,
+                0.0,
+                0.0,
+                true,
+                false,
+                nodes[j].local.w,
+                s,
+            );
+            drawn[j][0] = dx0;
+            drawn[j][2] = dw;
+        }
+    }
+}
+
 /// Verifies once per paint that every emitted instance of marquee `sl` shares the stationary
 /// viewport clip/fade, has a translatable non-layer kind, contains no outline glyphs
 /// (`radii[3] > 0.0`), stays within `MAX_MARQUEE_PX`, and matches the recorded drawn glyph count.
@@ -251,7 +323,7 @@ impl paint_state::PaintState {
             glyphs: glyph_start..glyph_start,
             checked: None,
             has_rewind_target,
-            kind: SlideKind::Marquee { painted_snap, applied_snap: painted_snap, fade_exact, fade_text },
+            kind: SlideKind::Marquee { painted_snap, applied_snap: painted_snap, scene_x: ow.x, fade_exact, fade_text },
         });
     }
 
@@ -324,7 +396,7 @@ impl paint_state::PaintState {
                     || t.cold.get().is_some_and(|tc| {
                         !tc.helps.is_empty() || !tc.links.is_empty() || !tc.line_layouts.is_empty()
                             || tc.live.is_some() || tc.advance_in.is_some() || !tc.highlights.is_empty()
-                            || !tc.pills.is_empty() || !tc.inline_boxes.is_empty() || tc.text_gradient.is_some()
+                            || !tc.pills.is_empty() || !tc.inline_boxes.is_empty() || tc.text_gradient.is_some() || tc.text_path.is_some()
                             || !tc.strikes.is_empty() || !tc.double_strikes.is_empty()
                             || !tc.double_underlines.is_empty() || !tc.overlines.is_empty()
                             || !tc.text_decorations.is_empty()

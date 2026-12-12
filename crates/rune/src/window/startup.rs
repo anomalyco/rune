@@ -303,6 +303,14 @@ impl Windows {
             let ticket_proxy = proxy.clone();
             let app_woken = WakeGate::new();
             let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            let inspect_active = self.inspect.is_some() || self.args.inspect_socket.is_some();
+            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            let inspect_active = false;
+            overlay.set_virtual_file_dialogs(crate::file_dialog::Presenter::virtual_dialogs_for(
+                crate::tooling::dev_tooling_enabled(),
+                inspect_active,
+            ));
             overlay.set_app_wake_gate(app_woken);
             #[cfg(target_os = "windows")]
             overlay.set_slot_wake_ticketed(Arc::new(move |ticket| {
@@ -311,6 +319,9 @@ impl Windows {
             overlay.connect(wake,
                 Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
                 Arc::new(|| {}), self.gpu.clone());
+            if self.hosts.iter().flatten().any(|host| host.has_active_file_dialog()) {
+                overlay.sync_file_dialog_suspension(event_loop, true);
+            }
             if overlay.prepare_session_lock_app_wake() {
                 self.session_lock.poll(event_loop);
             }

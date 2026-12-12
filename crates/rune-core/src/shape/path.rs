@@ -1,6 +1,14 @@
-//! Flattened 2D [`Path`] builder for [`Shape`](super::Shape).
+//! Flattened 2D [`Path`] builder and arc-length sampler for [`Shape`](super::Shape) and
+//! curved text.
 
 use super::{dist, gradient, segments, svg_path};
+
+/// Maximum angular step (radians) when flattening circular arcs in [`Path::arc`].
+const MAX_ARC_STEP: f64 = std::f64::consts::PI / 36.0;
+/// Maximum flattened segments produced by one [`Path::arc`] call.
+const MAX_ARC_SEGMENTS: usize = 4096;
+/// Chord-error tolerance (in path units) when flattening circular arcs in [`Path::arc`].
+const ARC_CHORD_TOLERANCE: f64 = 0.25;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Subpath {
@@ -8,7 +16,78 @@ pub(crate) struct Subpath {
     pub(crate) closed: bool,
 }
 
-/// A path built from lines and Bézier curves, flattened to polylines for [`Shape`](super::Shape).
+/// A point and unit forward tangent sampled along a [`Path`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathSample {
+    /// Position on the path in path coordinates.
+    pub point: [f32; 2],
+    /// Unit forward tangent vector along the path (`[dx, dy]`).
+    pub tangent: [f32; 2],
+    /// Clockwise angle of [`Self::tangent`] in radians (`+x = 0`, `+y = π/2`).
+    pub angle: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SampledSegment {
+    a: [f32; 2],
+    b: [f32; 2],
+    tangent: [f32; 2],
+    angle: f32,
+    start_len: f64,
+    end_len: f64,
+    len: f64,
+}
+
+/// Precomputed cumulative-length segment table for O(log N) arc-length sampling along a
+/// transformed [`Path`].
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct PathSampler {
+    segments: Vec<SampledSegment>,
+    total_len: f64,
+}
+
+impl PathSampler {
+    /// Total arc length across all finite positive-length segments.
+    #[inline]
+    pub fn length(&self) -> f32 {
+        let len = self.total_len as f32;
+        if len.is_finite() && len > 0.0 { len } else { 0.0 }
+    }
+
+    /// Samples the point, unit tangent, and clockwise tangent angle at arc-length `distance`.
+    /// Returns `None` when `distance` is non-finite, outside `0.0..=self.length()`, or the path
+    /// has zero length.
+    pub fn sample_at(&self, distance: f32) -> Option<PathSample> {
+        let total = self.length();
+        if !distance.is_finite()
+            || distance < 0.0
+            || self.segments.is_empty()
+            || total <= 0.0
+            || distance > total
+        {
+            return None;
+        }
+        let d = f64::from(distance);
+        let idx = self
+            .segments
+            .partition_point(|s| s.end_len < d)
+            .min(self.segments.len() - 1);
+        let seg = &self.segments[idx];
+        let t = ((d - seg.start_len) / seg.len).clamp(0.0, 1.0) as f32;
+        Some(PathSample {
+            point: [
+                seg.a[0] + (seg.b[0] - seg.a[0]) * t,
+                seg.a[1] + (seg.b[1] - seg.a[1]) * t,
+            ],
+            tangent: seg.tangent,
+            angle: seg.angle,
+        })
+    }
+}
+
+/// A path built from lines, arcs, and Bézier curves, flattened to polylines for
+/// [`Shape`](super::Shape) and text-on-a-path layout.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Path {
     pub(crate) subpaths: Vec<Subpath>,
@@ -16,6 +95,66 @@ pub struct Path {
 
 impl Path {
     pub fn new() -> Path { Path::default() }
+
+    /// Builds a circular arc around `center` with `radius`, sweeping from `start_angle` to
+    /// `end_angle` in radians (`+x = 0`, increasing clockwise toward `+y`).
+    ///
+    /// Sweeps clockwise when `end_angle > start_angle` and counter-clockwise when
+    /// `end_angle < start_angle`. Returns an empty `Path` when any input is non-finite,
+    /// `radius <= 0.0`, or `start_angle == end_angle`.
+    ///
+    /// ```
+    /// use std::f32::consts::FRAC_PI_2;
+    /// use rune_core::shape::Path;
+    ///
+    /// let arc = Path::arc([100.0, 100.0], 50.0, -FRAC_PI_2, 0.0);
+    /// assert!((arc.length() - 50.0 * FRAC_PI_2).abs() < 0.25);
+    /// ```
+    pub fn arc(center: [f32; 2], radius: f32, start_angle: f32, end_angle: f32) -> Path {
+        if !center[0].is_finite()
+            || !center[1].is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !start_angle.is_finite()
+            || !end_angle.is_finite()
+        {
+            return Path::new();
+        }
+        let sweep = f64::from(end_angle) - f64::from(start_angle);
+        if !sweep.is_finite() || sweep == 0.0 {
+            return Path::new();
+        }
+        let r = f64::from(radius);
+        let chord_step = if r > ARC_CHORD_TOLERANCE {
+            2.0 * (1.0 - (ARC_CHORD_TOLERANCE / r).min(1.0)).acos()
+        } else {
+            MAX_ARC_STEP
+        };
+        let max_step = chord_step.min(MAX_ARC_STEP).max(1e-3);
+        let n = ((sweep.abs() / max_step).ceil() as usize).clamp(1, MAX_ARC_SEGMENTS);
+        let cx = f64::from(center[0]);
+        let cy = f64::from(center[1]);
+        let a0 = f64::from(start_angle);
+        let a1 = f64::from(end_angle);
+        let mut points = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let theta = if i == n {
+                a1
+            } else {
+                a0 + sweep * (i as f64 / n as f64)
+            };
+            let (sin, cos) = theta.sin_cos();
+            let x = (cx + r * cos) as f32;
+            let y = (cy + r * sin) as f32;
+            if !x.is_finite() || !y.is_finite() {
+                return Path::new();
+            }
+            points.push([x, y]);
+        }
+        Path {
+            subpaths: vec![Subpath { points, closed: false }],
+        }
+    }
 
     /// Parses an SVG 2 path data (`d`) string into a flattened `Path`.
     ///
@@ -34,6 +173,12 @@ impl Path {
     /// assert!(!shape.is_empty());
     /// ```
     pub fn from_svg(d: &str) -> Path { svg_path::parse_into_path(d) }
+
+    /// Whether this path contains no subpaths.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.subpaths.is_empty()
+    }
 
     fn last(&self) -> [f32; 2] {
         self.subpaths.last().and_then(|s| s.points.last().copied()).unwrap_or([0.0, 0.0])
@@ -137,4 +282,188 @@ impl Path {
             .collect();
         Path { subpaths }
     }
+
+    /// Axis-aligned bounding box `[min_x, min_y, width, height]` of all finite vertices in this
+    /// path, or `None` when the path has no finite vertices.
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) =
+            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for sub in &self.subpaths {
+            for &p in &sub.points {
+                if p[0].is_finite() && p[1].is_finite() {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                }
+            }
+        }
+        (min_x <= max_x && min_y <= max_y).then_some([min_x, min_y, max_x - min_x, max_y - min_y])
+    }
+
+    /// Total arc length across all finite segments of every subpath (including closing edges of
+    /// closed subpaths). Returns `0.0` for empty or degenerate paths.
+    pub fn length(&self) -> f32 {
+        let mut total = 0.0f64;
+        self.for_each_segment([0.0, 0.0], [1.0, 1.0], |_, _, len| {
+            total += len;
+        });
+        let len = total as f32;
+        if len.is_finite() && len > 0.0 { len } else { 0.0 }
+    }
+
+    /// Samples the position, unit forward tangent, and clockwise tangent angle at arc-length
+    /// `distance` along this path.
+    ///
+    /// Returns `None` when `distance` is non-finite, outside `0.0..=self.length()`, or the path
+    /// has zero length.
+    pub fn sample_at(&self, distance: f32) -> Option<PathSample> {
+        if !distance.is_finite() || distance < 0.0 {
+            return None;
+        }
+        let d = f64::from(distance);
+        let mut acc = 0.0f64;
+        let mut hit = None;
+        let mut last: Option<([f32; 2], [f32; 2], f64)> = None;
+        self.for_each_segment([0.0, 0.0], [1.0, 1.0], |a, b, len| {
+            let end = acc + len;
+            if hit.is_none() && d <= end {
+                let t = ((d - acc) / len).clamp(0.0, 1.0) as f32;
+                hit = Some(sample_segment(a, b, len, t));
+            }
+            last = Some((a, b, len));
+            acc = end;
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        let (a, b, len) = last?;
+        let total = acc as f32;
+        (total.is_finite() && total > 0.0 && distance <= total)
+            .then(|| sample_segment(a, b, len, 1.0))
+    }
+
+    /// Builds a [`PathSampler`] over this path mapped by `p -> origin + p * scale`.
+    #[doc(hidden)]
+    pub fn transformed_sampler(&self, origin: [f32; 2], scale: [f32; 2]) -> PathSampler {
+        if !origin[0].is_finite()
+            || !origin[1].is_finite()
+            || !scale[0].is_finite()
+            || !scale[1].is_finite()
+            || (scale[0] == 0.0 && scale[1] == 0.0)
+        {
+            return PathSampler::default();
+        }
+        let cap: usize = self
+            .subpaths
+            .iter()
+            .map(|s| s.points.len().saturating_sub(1) + usize::from(s.closed && s.points.len() >= 2))
+            .sum();
+        let mut segments = Vec::with_capacity(cap);
+        let mut total_len = 0.0f64;
+        self.for_each_segment(origin, scale, |a, b, len| {
+            let start_len = total_len;
+            total_len += len;
+            let dx = f64::from(b[0]) - f64::from(a[0]);
+            let dy = f64::from(b[1]) - f64::from(a[1]);
+            segments.push(SampledSegment {
+                a,
+                b,
+                tangent: [(dx / len) as f32, (dy / len) as f32],
+                angle: dy.atan2(dx) as f32,
+                start_len,
+                end_len: total_len,
+                len,
+            });
+        });
+        PathSampler { segments, total_len }
+    }
+
+    /// Stable 64-bit hash of every subpath's closed flag and vertex bits.
+    #[doc(hidden)]
+    pub fn hash_bits(&self) -> u64 {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(K);
+        let mut h = mix(0, self.subpaths.len() as u64);
+        for sub in &self.subpaths {
+            h = mix(h, u64::from(sub.closed));
+            h = mix(h, sub.points.len() as u64);
+            for &p in &sub.points {
+                let bits = u64::from(p[0].to_bits()) | (u64::from(p[1].to_bits()) << 32);
+                h = mix(h, bits);
+            }
+        }
+        h
+    }
+
+    /// Exact bitwise equality across subpaths, closed flags, and vertex coordinates.
+    #[doc(hidden)]
+    pub fn eq_bits(&self, other: &Self) -> bool {
+        self.subpaths.len() == other.subpaths.len()
+            && self.subpaths.iter().zip(&other.subpaths).all(|(a, b)| {
+                a.closed == b.closed
+                    && a.points.len() == b.points.len()
+                    && a.points.iter().zip(&b.points).all(|(p, q)| {
+                        p[0].to_bits() == q[0].to_bits() && p[1].to_bits() == q[1].to_bits()
+                    })
+            })
+    }
+
+    /// Retained heap bytes owned by this path's subpath and vertex buffers.
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        let mut bytes = self.subpaths.capacity().saturating_mul(std::mem::size_of::<Subpath>());
+        for sub in &self.subpaths {
+            bytes = bytes.saturating_add(sub.points.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()));
+        }
+        bytes
+    }
+
+    fn for_each_segment(
+        &self,
+        origin: [f32; 2],
+        scale: [f32; 2],
+        mut visit: impl FnMut([f32; 2], [f32; 2], f64),
+    ) {
+        let xf = |p: [f32; 2]| [origin[0] + p[0] * scale[0], origin[1] + p[1] * scale[1]];
+        let mut emit = |raw_a: [f32; 2], raw_b: [f32; 2]| {
+            let a = xf(raw_a);
+            let b = xf(raw_b);
+            if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+                return;
+            }
+            let dx = f64::from(b[0]) - f64::from(a[0]);
+            let dy = f64::from(b[1]) - f64::from(a[1]);
+            let len = dx.hypot(dy);
+            if len.is_finite() && len > 0.0 {
+                visit(a, b, len);
+            }
+        };
+        for sub in &self.subpaths {
+            if sub.points.len() < 2 {
+                continue;
+            }
+            for w in sub.points.windows(2) {
+                emit(w[0], w[1]);
+            }
+            if sub.closed {
+                emit(sub.points[sub.points.len() - 1], sub.points[0]);
+            }
+        }
+    }
 }
+
+#[inline]
+fn sample_segment(a: [f32; 2], b: [f32; 2], len: f64, t: f32) -> PathSample {
+    let dx = f64::from(b[0]) - f64::from(a[0]);
+    let dy = f64::from(b[1]) - f64::from(a[1]);
+    PathSample {
+        point: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+        tangent: [(dx / len) as f32, (dy / len) as f32],
+        angle: dy.atan2(dx) as f32,
+    }
+}
+
+#[cfg(test)]
+#[path = "path_tests.rs"]
+mod tests;

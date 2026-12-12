@@ -13,14 +13,14 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 /// Any descendant whose recorded range contains that folded primitive now points at an instance
 /// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
 /// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
-pub(in crate::runtime::paint::keep) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8) {
+pub(in crate::runtime::paint::keep) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
     let hi = k.hi.max(owner + 1);
     for rec in &mut k.recs[owner + 1..hi] {
         if rec.capture_slot != owner_slot { continue; }
         for v in rec.inst.iter_mut() { if *v as usize > start { *v -= 1; } }
-        if rec.inst[0] as usize <= start && start < rec.inst[1] as usize { rec.keep = false; }
+        if rec.inst[0] < rec.inst[1] && (rec.inst[1] as usize) > start { rec.keep = false; }
     }
-    RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot);
+    RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(test)]
     { k.unmarked += 1; }
     #[cfg(test)]
@@ -85,6 +85,7 @@ impl RuntimeCore {
         delta: isize,
         new_insts: &[Instance],
         spliced_rev: u64,
+        shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     ) {
         let new_own = own_key_with(self, self.tree.has_dissolve, self.active_modal().is_some(), self.tree.has_versioned_shapes(), self.paint.passive_shape_mode, Some(spliced_rev), i);
         let k = &mut self.paint.keep;
@@ -116,6 +117,22 @@ impl RuntimeCore {
                     k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
                     cur = self.tree.nodes[p].parent();
                 }
+            }
+        }
+        if shape_flags.unquantized_tri && i < k.shift.len() {
+            k.shift[i].flags &= !shift::SHIFT_VIS;
+            let mut cur = self.tree.nodes[i].parent();
+            while let Some(p) = cur {
+                k.shift[p].flags &= !shift::SHIFT_VIS;
+                cur = self.tree.nodes[p].parent();
+            }
+        }
+        if shape_flags.unshiftable && i < k.shift.len() && (k.shift[i].flags & shift::HAS_UNBOXED_SHAPE) == 0 {
+            k.shift[i].flags |= shift::HAS_UNBOXED_SHAPE;
+            let mut cur = self.tree.nodes[i].parent();
+            while let Some(p) = cur {
+                k.shift[p].flags |= shift::HAS_UNBOXED_SHAPE;
+                cur = self.tree.nodes[p].parent();
             }
         }
     }

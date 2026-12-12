@@ -191,6 +191,8 @@ pub(crate) struct Decoded {
     pub intrinsic: Option<[f32; 2]>,
     /// Colour gamut of the stored pixels (`Srgb`, `DisplayP3`, or `Bt2020`).
     pub gamut: ColorGamut,
+    /// Verified true only when every decoded pixel across all mips has `alpha == 255`.
+    pub opaque: bool,
 }
 
 impl Decoded {
@@ -201,6 +203,7 @@ impl Decoded {
             motion: None,
             intrinsic: None,
             gamut,
+            opaque: false,
         }
     }
 

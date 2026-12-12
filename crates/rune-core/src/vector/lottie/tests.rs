@@ -65,6 +65,7 @@ const MOVING_BOX_JSON: &str = r#"{
 fn first_rect_x(shape: &crate::shape::Shape) -> Option<f32> {
     shape.ops.iter().find_map(|op| match op {
         Op::Rect { rect, .. } | Op::RectGradient { rect, .. } => Some(rect[0]),
+        Op::RectCorners(rc) => Some(rc.rect[0]),
         Op::Fill { points, .. } | Op::FillGradient { points, .. } => {
             points.iter().map(|p| p[0]).reduce(f32::min)
         }
@@ -79,6 +80,7 @@ fn first_rect_x(shape: &crate::shape::Shape) -> Option<f32> {
 fn max_x(shape: &crate::shape::Shape) -> Option<f32> {
     shape.ops.iter().filter_map(|op| match op {
         Op::Rect { rect, .. } | Op::RectGradient { rect, .. } => Some(rect[0] + rect[2]),
+        Op::RectCorners(rc) => Some(rc.rect[0] + rc.rect[2]),
         Op::Fill { points, .. } | Op::FillGradient { points, .. } => {
             points.iter().map(|p| p[0]).reduce(f32::max)
         }
@@ -86,9 +88,8 @@ fn max_x(shape: &crate::shape::Shape) -> Option<f32> {
             .iter()
             .flat_map(|c| c.iter().map(|p| p[0]))
             .reduce(f32::max),
-        Op::Stroke { points, .. } | Op::StrokeStyled { points, .. } => {
-            points.iter().map(|p| p[0]).reduce(f32::max)
-        }
+        Op::Stroke { points, .. } => points.iter().map(|p| p[0]).reduce(f32::max),
+        Op::StrokeStyled(s) => s.points.iter().map(|p| p[0]).reduce(f32::max),
         _ => None,
     }).reduce(f32::max)
 }
@@ -214,7 +215,7 @@ fn lowers_gradients_strokes_dashes_trim_paths_polystar_and_parent_chains() {
         "gradient fill emitted"
     );
     assert!(
-        shape0.ops.iter().any(|op| matches!(op, Op::StrokeStyled { .. })),
+        shape0.ops.iter().any(|op| matches!(op, Op::StrokeStyled(..))),
         "dashed/square styled stroke emitted"
     );
     assert_ne!(shape0, shape1, "animated trim path should change geometry between t=0 and t=1");
@@ -725,11 +726,13 @@ fn solid_layer_with_non_ascii_hex_color_falls_back_without_panicking() {
         let shape = anim.sample_shape(0.0);
         assert!(!shape.is_empty(), "solid layer with sc={sc:?} should emit geometry");
         assert!(
-            shape.ops.iter().any(|op| matches!(
-                op,
-                Op::Rect { color, .. } | Op::Fill { color, .. } | Op::FillCompound { color, .. }
-                    if *color == crate::color::Color::BLACK
-            )),
+            shape.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::Rect { color, .. } | Op::Fill { color, .. } | Op::FillCompound { color, .. }
+                        if *color == crate::color::Color::BLACK
+                ) || matches!(op, Op::RectCorners(rc) if rc.color == crate::color::Color::BLACK)
+            }),
             "solid layer with invalid non-ASCII sc={sc:?} should fall back to Color::BLACK"
         );
     }

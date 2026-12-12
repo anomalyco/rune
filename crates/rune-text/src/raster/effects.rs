@@ -41,9 +41,7 @@ pub enum GlyphEffect {
 impl GlyphEffect {
     pub(crate) fn key_bits(self) -> (u8, u32) {
         match self {
-            GlyphEffect::Stroke { width_px } => {
-                (STROKE_KEY, u32::from(quantize_px(width_px)) << 16)
-            }
+            GlyphEffect::Stroke { width_px } => (STROKE_KEY, u32::from(quantize_px(width_px)) << 16),
             GlyphEffect::Shadow { stroke_px, blur_px } => {
                 let s = u32::from(quantize_px(stroke_px));
                 let b = u32::from(quantize_px(blur_px));
@@ -57,11 +55,7 @@ impl GlyphEffect {
 /// hits the same atlas cache entry.
 #[inline]
 fn quantize_px(px: f32) -> u16 {
-    if !px.is_finite() || px <= 0.0 {
-        0
-    } else {
-        (px * 16.0).round().clamp(1.0, 65535.0) as u16
-    }
+    if !px.is_finite() || px <= 0.0 { 0 } else { (px * 16.0).round().clamp(1.0, 65535.0) as u16 }
 }
 
 struct SkiaPen {
@@ -73,7 +67,9 @@ struct SkiaPen {
 }
 
 impl SkiaPen {
-    fn map(&self, x: f32, y: f32) -> (f32, f32) { (x + y * self.lean + self.phase_x, -y + self.shift_y) }
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        (x + y * self.lean + self.phase_x, -y + self.shift_y)
+    }
 }
 
 impl OutlinePen for SkiaPen {
@@ -319,7 +315,8 @@ fn bitmap_or_color_alpha(
         .or_else(|| crate::raster::color_glyph::platform_rgba(color_faces, font_data, font, glyph, ppem))
     {
         let (w, h) = (at.width, at.height);
-        if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4 {
+        if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4
+        {
             let alpha: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
             if alpha.iter().any(|&v| v != 0) {
                 return Some((alpha, w, h, at.left, at.top));
@@ -328,7 +325,13 @@ fn bitmap_or_color_alpha(
     }
     let (alpha, at) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem)?;
     let (w, h) = (at.width, at.height);
-    if w == 0 || h == 0 || w > MAX_EFFECT_DIM || h > MAX_EFFECT_DIM || alpha.len() != (w as usize) * (h as usize) || !alpha.iter().any(|&v| v != 0) {
+    if w == 0
+        || h == 0
+        || w > MAX_EFFECT_DIM
+        || h > MAX_EFFECT_DIM
+        || alpha.len() != (w as usize) * (h as usize)
+        || !alpha.iter().any(|&v| v != 0)
+    {
         return None;
     }
     Some((alpha, w, h, at.left, at.top))
@@ -373,7 +376,7 @@ impl TextSystem {
         );
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(u16::from(a.page), a.texels());
+                self.atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
                 return Placed::Atlas(a, [subpx, subpy]);
             }
@@ -382,10 +385,7 @@ impl TextSystem {
         let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
             return Placed::Other;
         };
-        let (phase_x, shift_y) = (
-            subpx as f32 / coretext_match::PHASES,
-            subpy as f32 / GLIDE_PHASES as f32,
-        );
+        let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
         let raster = match effect {
             GlyphEffect::Stroke { width_px } => {
                 let extra = if face.bold { synthetic_bold::stroke(font_size) } else { 0.0 };
@@ -407,7 +407,9 @@ impl TextSystem {
                             rasterize_path(&p)
                         }
                     })
-                    .or_else(|| bitmap_or_color_alpha(&mut self.color_faces, font, &font_ref, coords, glyph, font_size));
+                    .or_else(|| {
+                        bitmap_or_color_alpha(&mut self.color_faces, font, &font_ref, coords, glyph, font_size)
+                    });
                 base.and_then(|(data, w, h, left, top)| {
                     let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
                     if sigma > 0.05 {
@@ -486,7 +488,7 @@ impl TextSystem {
         );
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(u16::from(a.page), a.texels());
+                self.atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
@@ -495,11 +497,8 @@ impl TextSystem {
             self.atlas.map.insert(key, Residency::Blank);
             return Placed::Other;
         };
-        let alpha = if image.color {
-            image.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect()
-        } else {
-            image.data
-        };
+        let alpha =
+            if image.color { image.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect() } else { image.data };
         let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
         let mask = if sigma > 0.05 {
             blur_alpha(&alpha, image.w, image.h, sigma)
@@ -550,11 +549,7 @@ mod blur_parity_tests {
             let drow = &mut tmp[y * bwu..(y + 1) * bwu];
             for (bx, dst) in drow.iter_mut().enumerate() {
                 let sx = bx as isize - r as isize;
-                let mut acc = if sx >= 0 && (sx as usize) < wu {
-                    srow[sx as usize] as f32 * kernel[0]
-                } else {
-                    0.0
-                };
+                let mut acc = if sx >= 0 && (sx as usize) < wu { srow[sx as usize] as f32 * kernel[0] } else { 0.0 };
                 let lo = (sx - r as isize).max(0) as usize;
                 let hi = (sx + r as isize + 1).min(wu as isize).max(0) as usize;
                 for (x, &v) in srow[lo..hi].iter().enumerate() {
@@ -593,9 +588,7 @@ mod blur_parity_tests {
     #[test]
     fn blur_alpha_hoisted_accum_matches_reference_bit_for_bit() {
         for (w, h, sigma) in [(5u32, 3u32, 0.25f32), (7, 11, 1.75), (9, 4, 6.5)] {
-            let src: Vec<u8> = (0..(w * h) as usize)
-                .map(|i| ((i * 73 + 19) % 256) as u8)
-                .collect();
+            let src: Vec<u8> = (0..(w * h) as usize).map(|i| ((i * 73 + 19) % 256) as u8).collect();
             let got = blur_alpha(&src, w, h, sigma).expect("valid blur");
             let expected = blur_alpha_ref(&src, w, h, sigma);
             assert_eq!(got, expected);

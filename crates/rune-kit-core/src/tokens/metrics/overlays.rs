@@ -123,19 +123,36 @@ impl PopoverMetrics {
     }
 }
 
+/// Where [`MenuItem::checked`](crate::MenuItem::checked) draws its check mark in a
+/// [`Menu`](crate::Menu).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MenuCheckPlacement {
+    /// Trailing edge of the row, before any submenu chevron (the built-in default).
+    #[default]
+    Trailing,
+    /// Leading column before the item's icon and label (matching Windows and Linux desktop
+    /// menus). Whenever any item in a menu is checkable, every row reserves the leading column
+    /// so labels align cleanly.
+    Leading,
+}
+
 /// Theme-wide defaults for a [`Menu`](crate::Menu)'s row padding, space above and below each
-/// separator, and standard-appearance inner border width. Per-menu builders
-/// ([`Menu::padding`](crate::Menu::padding),
+/// separator, standard-appearance inner border width, check-mark column placement and ink, and
+/// selected row fill. Per-menu builders ([`Menu::padding`](crate::Menu::padding),
 /// [`Menu::separator_spacing`](crate::Menu::separator_spacing),
-/// [`Menu::inner_border`](crate::Menu::inner_border)) override these for one menu and its
+/// [`Menu::inner_border`](crate::Menu::inner_border),
+/// [`Menu::check_placement`](crate::Menu::check_placement),
+/// [`Menu::check_color`](crate::Menu::check_color),
+/// [`Menu::selected_fill`](crate::Menu::selected_fill)) override these for one menu and its
 /// open submenus.
 ///
 /// ```
-/// # use rune_kit_core::{Kit, MenuMetrics};
+/// # use rune_kit_core::{Kit, MenuCheckPlacement, MenuMetrics};
 /// let mut k = Kit::neutral(true);
 /// k.metrics.menu = Some(MenuMetrics {
 ///     padding: 4.0,
 ///     standard_inner_border: 0.0,
+///     check_placement: MenuCheckPlacement::Leading,
 ///     ..MenuMetrics::kit(&k)
 /// });
 /// ```
@@ -163,11 +180,21 @@ pub struct MenuMetrics {
     /// Optional override for the menu surface fill colour (`None` keeps `k.c.layer_01` for
     /// compact menus and `k.c.surface_raised` for standard menus).
     pub fill: Option<Color>,
+    /// Where [`MenuItem::checked`](crate::MenuItem::checked) draws its check mark
+    /// ([`MenuCheckPlacement::Trailing`] by default).
+    pub check_placement: MenuCheckPlacement,
+    /// Optional override for the check mark ink colour (`None` keeps `k.c.icon_base` for compact
+    /// menus and `k.c.std_icon` for standard menus).
+    pub check_color: Option<Color>,
+    /// Optional override for the persistent fill colour of a
+    /// [`MenuItem::selected`](crate::MenuItem::selected) row (`None` keeps `k.c.pressed`).
+    pub selected_fill: Option<Color>,
 }
 
 impl MenuMetrics {
     /// The built-in menu spacing: 2 pt padding and separator margins for compact, 4 pt for
-    /// standard, a 1 pt standard inner border, and no compact border or colour overrides.
+    /// standard, a 1 pt standard inner border, trailing check placement, and no compact border or
+    /// colour overrides.
     pub fn kit(_k: &Kit) -> MenuMetrics {
         MenuMetrics {
             padding: 2.0,
@@ -180,6 +207,9 @@ impl MenuMetrics {
             border_width: 0.0,
             border_color: None,
             fill: None,
+            check_placement: MenuCheckPlacement::Trailing,
+            check_color: None,
+            selected_fill: None,
         }
     }
 }
@@ -289,6 +319,9 @@ impl Kit {
             border_width: non_neg(m.border_width),
             border_color: m.border_color,
             fill: m.fill,
+            check_placement: m.check_placement,
+            check_color: m.check_color,
+            selected_fill: m.selected_fill,
         }
     }
     pub(crate) fn popup_backdrop(&self) -> PopupBackdrop {

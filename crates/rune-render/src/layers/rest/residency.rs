@@ -100,6 +100,7 @@ impl Renderer {
                 blur_out.add_evictable(pool_bytes, 0, pool_allocs);
             }
         }
+        active_count = active_count.saturating_add(self.layers.blur_atlas.collect_residency(tally));
         let sfb = &self.layers.scroll_fade_blur;
         active_count = active_count.saturating_add(
             tally.attribute(C::ScrollFadeBlur, |l| sfb.collect_residency(l, blur_out)),
@@ -158,6 +159,7 @@ impl Renderer {
         for t in &self.layers.spare {
             add_target(K::LayerTargetsSpare, t);
         }
+        self.layers.blur_atlas.collect_gpu_resources(out);
         let pool_bytes = self.layers.blur_pool.bytes();
         if pool_bytes > 0 {
             out.kind_mut(K::LayerBlurScratch)

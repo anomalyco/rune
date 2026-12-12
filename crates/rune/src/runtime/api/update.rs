@@ -42,6 +42,7 @@ impl<S: 'static> Runtime<S> {
 
     fn enter_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>) {
         if self.core().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core().panic_location_capture_enabled());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 scope.enter(&mut self.state, key);
             }));
@@ -56,6 +57,7 @@ impl<S: 'static> Runtime<S> {
 
     fn leave_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>) {
         if self.core().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core().panic_location_capture_enabled());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 scope.leave(&mut self.state, key);
             }));
@@ -70,7 +72,7 @@ impl<S: 'static> Runtime<S> {
 
     /// Runs `f` with `self.split_mut()` inside [`Self::in_turn_scope`].
     #[inline(always)]
-    pub(in crate::runtime) fn with_scoped_driver<R>(
+    pub(crate) fn with_scoped_driver<R>(
         &mut self,
         f: impl FnOnce(&mut RuntimeCore, &mut AppRefMut<'_, S>) -> R,
     ) -> R {
@@ -143,6 +145,7 @@ impl<S: 'static> Runtime<S> {
         let out = self.with_scoped_driver(|core, app| {
             let (mut one, stall) = core.begin_update(app);
             if core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
                     Ok(changed) => core.finish_update(app, stall, one, changed, ordered),
                     Err(payload) => {

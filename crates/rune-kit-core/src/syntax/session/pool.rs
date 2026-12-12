@@ -4,7 +4,11 @@ use rune_highlights::SessionConfig;
 impl<K: Eq> SyntaxSessionPool<K> {
     /// Default maximum number of active sessions kept simultaneously.
     pub const DEFAULT_MAX_SESSIONS: usize = 8;
-    /// Default total heap ceiling across pooled sessions (16 MiB).
+    /// Default total heap ceiling across pooled sessions (16 MiB native, 3 MiB browser `wasm32`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub const DEFAULT_MAX_BYTES: usize = 3 << 20;
+    /// Default total heap ceiling across pooled sessions (16 MiB native, 3 MiB browser `wasm32`).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub const DEFAULT_MAX_BYTES: usize = 16 << 20;
 
     /// Creates a pool bounded to at least 1 session (`max_sessions.max(1)`) and `max_bytes`.
@@ -100,6 +104,12 @@ impl<K: Eq> SyntaxSessionPool<K> {
             session.set_config(config);
             session.reset_with_lang(lang, src);
         } else {
+            // On browser `wasm32`, freeze settled older sessions before opening a new one so their
+            // live `WebAssembly.Instance`s drop immediately and stay within the 3 MiB budget.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            for (_, existing) in &mut self.entries {
+                let _ = existing.freeze_if_ready();
+            }
             let session = SyntaxSession::with_config(lang, src, config);
             self.evict_lru_with(Some(session.memory_bytes()), false, |_, _| {});
             self.entries.push((key, session));
@@ -269,6 +279,8 @@ impl<K: Eq> SyntaxSessionPool<K> {
                     session.compact_if_bloated();
                 }
             } else {
+                // Keep the active MRU session warm during soft trim so the next keystroke in an
+                // editable buffer never pays a synchronous full re-lex.
                 session.shrink_scratch();
                 session.compact_if_bloated();
             }

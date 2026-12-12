@@ -85,6 +85,9 @@ mod cpu;
 #[path = "overlay/draw/mod.rs"]
 mod draw;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "overlay/file_dialog.rs"]
+mod file_dialog;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/frame.rs"]
 mod frame;
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,6 +208,7 @@ pub(crate) struct Placement {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait PendingOverlay: AnyHost {
     fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
+    fn set_virtual_file_dialogs(&mut self, enabled: bool);
     #[cfg(target_os = "windows")]
     fn set_slot_wake_ticketed(&mut self, wake: SlotWake);
     fn connect(
@@ -362,6 +366,7 @@ pub(in crate::overlay) struct OverlayCore {
     presence: Presence,
     animate_reveal: bool, // `OverlaySpec::animate_reveal`
     options: OverlayOptions,
+    pub(in crate::overlay) pointer_edge: crate::PointerEdgePolicy,
     canvas_size: (f32, f32),
     name: &'static str,
     at: Placement,
@@ -384,6 +389,13 @@ pub(in crate::overlay) struct OverlayCore {
     frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::overlay) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     popup: crate::popup_menu::Presenter,
+    pub(in crate::overlay) file_dialog: crate::file_dialog::Presenter,
+    /// `OverlaySpec::suspend_during_file_dialog` or the last `set_suspend_during_file_dialog`.
+    pub(in crate::overlay) suspend_during_file_dialog: bool,
+    /// Whether this overlay is currently temporarily hidden while a file dialog is open.
+    pub(in crate::overlay) dialog_suspend: file_dialog::DialogSuspend,
+    /// Last reconciled app-wide file-dialog activity state from the event loop.
+    pub(in crate::overlay) dialogs_active: bool,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
     #[cfg(target_os = "macos")]
@@ -449,6 +461,15 @@ pub(in crate::overlay) struct OverlayCore {
     meter: crate::frame::surface_stats::SurfaceMeter,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     refollow_away: Option<winit::monitor::MonitorHandle>,
+    /// Originally resolved monitor pinned while shown under `follow_pointer == false` so
+    /// `AllowOverflow` extending >50% onto an adjacent monitor cannot cause
+    /// `window.current_monitor()` to drift onto that monitor.
+    #[cfg(not(target_os = "macos"))]
+    pinned_monitor: Option<winit::monitor::MonitorHandle>,
+    /// Most recent physical desktop pointer sample observed during continuous pointer tracking,
+    /// reused by live `ContentSizing::Fit*` resizes to re-clamp without waiting for another move.
+    #[cfg_attr(not(any(target_os = "windows", x11, test)), allow(dead_code))]
+    last_pointer: Option<(i32, i32)>,
     /// Whether placement requests or a user window drag owns this overlay's position.
     position_owner: input::PositionOwner,
     /// Interleaving ownership between native OS pointer events and `OverlayHandle::send_pointer`.
@@ -626,6 +647,10 @@ mod reveal_tests;
 #[cfg(test)]
 #[path = "overlay/wake_tests.rs"]
 mod wake_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "overlay/follow_pointer_tests.rs"]
+mod follow_pointer_tests;
 
 /// A Windows overlay's alpha (255 opaque) at `now`, fading out linearly over `length` until `end`.
 #[cfg(any(target_os = "windows", test))]

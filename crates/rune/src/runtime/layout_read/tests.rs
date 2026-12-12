@@ -83,3 +83,563 @@ fn a_window_move_with_no_screen_handler_asks_for_no_frame() {
     assert!(!rt.set_window_origin((50.0, 50.0)));
     assert_eq!(rt.state.local.len(), 1);
 }
+
+#[test]
+fn resident_tab_switch_settles_in_one_measure_pass_without_pass2_discard() {
+    use std::cell::Cell;
+
+    use crate::{Align, Cx, El, Side, memo, row};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tab {
+        A,
+        B,
+        Empty,
+    }
+
+    struct TabState {
+        tab: Tab,
+        runs: Cell<usize>,
+        memo_builds: Cell<usize>,
+        seen_a: Cell<Option<[f32; 4]>>,
+        seen_wide_a: Cell<Option<bool>>,
+        seen_anchor_a: Cell<Option<(Side, Align)>>,
+    }
+
+    fn tab_view(s: &TabState, cx: &mut Cx<TabState>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        match s.tab {
+            Tab::A => {
+                s.seen_a.set(cx.layout("header-actions-a"));
+                s.seen_wide_a
+                    .set(cx.layout_with("header-title-a", |r| r[2] >= 200.0));
+                s.seen_anchor_a.set(cx.anchor_placement("menu-a"));
+                let memo_builds = &s.memo_builds;
+                let header = memo("tab-a-header", 1u8, || {
+                    memo_builds.set(memo_builds.get() + 1);
+                    let _ = crate::memo::layout("header-actions-a");
+                    row()
+                        .w_full()
+                        .h(40.0)
+                        .child(el().key("header-title-a").grow(1.0).h_full())
+                        .child(el().key("header-actions-a").w(120.0).h_full())
+                });
+                col()
+                    .size(600.0, 300.0)
+                    .child(header)
+                    .child(el().key("trigger-a").absolute(40.0, 60.0).size(80.0, 24.0))
+                    .child(
+                        col()
+                            .key("menu-a")
+                            .size(100.0, 60.0)
+                            .anchored("trigger-a", Side::Bottom, Align::Start, 4.0),
+                    )
+            }
+            Tab::B => {
+                let _ = cx.layout("header-actions-b");
+                col()
+                    .size(600.0, 300.0)
+                    .child(el().key("header-actions-b").w(90.0).h(40.0))
+            }
+            Tab::Empty => col().size(600.0, 300.0).child(el().key("plain").size(100.0, 40.0)),
+        }
+    }
+
+    let mut rt = Runtime::new(
+        TabState {
+            tab: Tab::A,
+            runs: Cell::new(0),
+            memo_builds: Cell::new(0),
+            seen_a: Cell::new(None),
+            seen_wide_a: Cell::new(None),
+            seen_anchor_a: Cell::new(None),
+        },
+        tab_view,
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+
+    // Initial Tab A commit runs Pass 1 + Pass 2 to discover layout rects & anchor placement.
+    rt.frame(0.0);
+    assert!(rt.state.runs.get() >= 2);
+    assert_eq!(rt.state.seen_a.get(), Some([480.0, 0.0, 120.0, 40.0]));
+    assert_eq!(rt.state.seen_wide_a.get(), Some(true));
+    assert_eq!(rt.state.seen_anchor_a.get(), Some((Side::Bottom, Align::Start)));
+
+    // Switch Tab A -> Tab B: Tab A's reads become cold rather than being purged.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = Tab::B;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 2);
+    assert_eq!(rt.core().commit.layout_seen.cold_placement_count(), 1);
+
+    // Switch Tab B -> Tab A: cold LayoutSeen preserves Tab A's rects & anchor placement through
+    // refresh_layout_seen, so Pass 1 settles directly with 1 view run and a warm memo hit.
+    let runs_before = rt.state.runs.get();
+    let memo_before = rt.state.memo_builds.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = Tab::A;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.runs.get() - runs_before,
+        1,
+        "resident tab return must settle in 1 measure pass"
+    );
+    assert_eq!(
+        rt.state.memo_builds.get(),
+        memo_before,
+        "warm memo reading retained layout key must hit on Pass 1"
+    );
+    assert_eq!(rt.state.seen_a.get(), Some([480.0, 0.0, 120.0, 40.0]));
+    assert_eq!(rt.state.seen_wide_a.get(), Some(true));
+    assert_eq!(rt.state.seen_anchor_a.get(), Some((Side::Bottom, Align::Start)));
+
+    // Switch Tab A -> Tab Empty (zero layout reads): cold keys must NOT be wiped.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = Tab::Empty;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().commit.layout_seen.is_empty());
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 3);
+    assert_eq!(rt.core().commit.layout_seen.cold_placement_count(), 1);
+
+    // Switch Tab Empty -> Tab A: still settles in 1 measure pass.
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = Tab::A;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.runs.get() - runs_before,
+        1,
+        "returning from a tab with zero layout reads must settle in 1 pass"
+    );
+    assert_eq!(rt.state.seen_a.get(), Some([480.0, 0.0, 120.0, 40.0]));
+}
+
+#[test]
+fn resident_tab_return_with_moved_rect_or_viewport_change_triggers_pass2() {
+    use std::cell::Cell;
+
+    use crate::{Cx, El, row};
+
+    struct TabState {
+        on_a: bool,
+        actions_w: f32,
+        show_actions: bool,
+        runs: Cell<usize>,
+        seen_a: Cell<Option<[f32; 4]>>,
+    }
+
+    fn tab_view(s: &TabState, cx: &mut Cx<TabState>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        if s.on_a {
+            s.seen_a.set(cx.layout("actions-a"));
+            let mut bar = row().w_full().h(40.0).child(el().key("spacer").grow(1.0).h_full());
+            if s.show_actions {
+                bar = bar.child(el().key("actions-a").w(s.actions_w).h_full());
+            }
+            col().w_full().h_full().child(bar)
+        } else {
+            let _ = cx.layout("actions-b");
+            col().w_full().h_full().child(el().key("actions-b").w(80.0).h(40.0))
+        }
+    }
+
+    let mut rt = Runtime::new(
+        TabState {
+            on_a: true,
+            actions_w: 120.0,
+            show_actions: true,
+            runs: Cell::new(0),
+            seen_a: Cell::new(None),
+        },
+        tab_view,
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.seen_a.get(), Some([480.0, 0.0, 120.0, 40.0]));
+
+    // Switch to Tab B, then mutate Tab A's width before returning: Pass 1 sees stale 120.0,
+    // settle_layout_reads detects the real move to 200.0 and runs Pass 2.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = false;
+    });
+    rt.frame(1.0 / 60.0);
+
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = true;
+        s.actions_w = 200.0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.runs.get() - runs_before,
+        2,
+        "moved rect on resident tab return must trigger Pass 2"
+    );
+    assert_eq!(rt.state.seen_a.get(), Some([400.0, 0.0, 200.0, 40.0]));
+
+    // Switch to Tab B, hide `actions-a`, then return: Some -> None must trigger Pass 2.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = false;
+    });
+    rt.frame(1.0 / 60.0);
+
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = true;
+        s.show_actions = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.runs.get() - runs_before,
+        2,
+        "disappearing element on resident tab return must trigger Pass 2"
+    );
+    assert_eq!(rt.state.seen_a.get(), None);
+
+    // Restore `actions-a`, switch to Tab B, resize viewport, then return to Tab A:
+    // viewport change invalidates cold coordinates and triggers Pass 2 at the new width.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.show_actions = true;
+        s.actions_w = 100.0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen_a.get(), Some([500.0, 0.0, 100.0, 40.0]));
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+
+    rt.set_viewport((480.0, 300.0), 1.0);
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.runs.get() - runs_before,
+        2,
+        "viewport resize must invalidate cold LayoutSeen and trigger Pass 2"
+    );
+    assert_eq!(rt.state.seen_a.get(), Some([380.0, 0.0, 100.0, 40.0]));
+}
+
+#[test]
+fn cold_layout_seen_caps_lru_and_rest_or_clear_memo_flushes_cold() {
+    use std::rc::Rc;
+
+    use super::{
+        COLD_LAYOUT_PLACEMENTS_CAP, COLD_LAYOUT_RECTS_CAP, LayoutRead, LayoutSeen, anchor_key,
+        seen_placement, seen_rect,
+    };
+    use crate::{Align, Side};
+
+    let mut seen = LayoutSeen::default();
+    let rect = Some([0.0, 0.0, 50.0, 20.0]);
+    let total_rects = COLD_LAYOUT_RECTS_CAP + 12;
+    for i in 0..total_rects {
+        let key = format!("rect-{i:04}");
+        seen.rects.insert(key.clone(), rect);
+        seen.reads = vec![LayoutRead {
+            key,
+            same: None,
+            at: None,
+        }];
+        seen.finish_settle((800.0, 600.0), 1.0);
+    }
+    // Final commit holds 1 live entry (`rect-{total_rects-1}`) and at most COLD_LAYOUT_RECTS_CAP cold entries.
+    assert_eq!(seen.cold_rect_count(), COLD_LAYOUT_RECTS_CAP);
+    assert_eq!(
+        seen_rect(&seen.rects, "rect-0000"),
+        None,
+        "oldest cold rect must be LRU-evicted"
+    );
+    assert_eq!(
+        seen_rect(&seen.rects, &format!("rect-{:04}", total_rects - 2)),
+        rect,
+        "newest cold rect must be retained"
+    );
+
+    // Same cap verification for anchor placements.
+    let total_places = COLD_LAYOUT_PLACEMENTS_CAP + 8;
+    for i in 0..total_places {
+        let key = format!("place-{i:04}");
+        Rc::make_mut(&mut seen.rects.placements)
+            .insert(key.clone(), Some((Side::Bottom, Align::Start)));
+        seen.reads = vec![LayoutRead {
+            key: anchor_key(&key),
+            same: None,
+            at: None,
+        }];
+        seen.finish_settle((800.0, 600.0), 1.0);
+    }
+    assert_eq!(seen.cold_placement_count(), COLD_LAYOUT_PLACEMENTS_CAP);
+    assert_eq!(
+        seen_placement(&seen.rects, "place-0000"),
+        None,
+        "oldest cold placement must be LRU-evicted"
+    );
+    assert_eq!(
+        seen_placement(&seen.rects, &format!("place-{:04}", total_places - 2)),
+        Some((Side::Bottom, Align::Start)),
+        "newest cold placement must be retained"
+    );
+
+    let bytes_with_cold = seen.estimated_bytes();
+    assert!(bytes_with_cold > 0);
+    seen.flush_cold();
+    assert_eq!(seen.cold_rect_count(), 0);
+    assert_eq!(seen.cold_placement_count(), 0);
+    // Live key from the final settle must survive flush_cold.
+    assert_eq!(
+        seen_placement(&seen.rects, &format!("place-{:04}", total_places - 1)),
+        Some((Side::Bottom, Align::Start))
+    );
+    seen.shrink_tables();
+    assert!(
+        seen.estimated_bytes() < bytes_with_cold,
+        "estimated_bytes must drop after flushing and shrinking cold tables"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
+    use std::cell::Cell;
+
+    use crate::memo::MemoCache;
+    use crate::{Cx, El};
+
+    struct TabState {
+        on_a: bool,
+        runs: Cell<usize>,
+    }
+
+    fn tab_view(s: &TabState, cx: &mut Cx<TabState>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        if s.on_a {
+            let _ = cx.layout("panel-a");
+            col()
+                .size(400.0, 200.0)
+                .child(el().key("panel-a").size(120.0, 40.0))
+        } else {
+            let _ = cx.layout("panel-b");
+            col()
+                .size(400.0, 200.0)
+                .child(el().key("panel-b").size(90.0, 40.0))
+        }
+    }
+
+    let mut rt = Runtime::new(
+        TabState {
+            on_a: true,
+            runs: Cell::new(0),
+        },
+        tab_view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+    let stamped_s = rt.core().now_clock();
+
+    // Subsequent commits never extend an already-stamped cold entry's timestamp.
+    rt.core_mut()
+        .commit
+        .layout_seen
+        .stamp_pending_cold(stamped_s + 10.0);
+
+    // Just below COLD_MAX_AGE_SECS: stays warm.
+    rt.core_mut()
+        .commit
+        .trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS - 0.001);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+
+    // At COLD_MAX_AGE_SECS: cold entry expires while live `panel-b` stays intact.
+    rt.core_mut()
+        .commit
+        .trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
+    assert_eq!(
+        super::seen_rect(&rt.core().commit.layout_seen.rects, "panel-b"),
+        Some([0.0, 0.0, 90.0, 40.0])
+    );
+
+    // Switching back to Tab A after expiry runs Pass 1 + Pass 2 again.
+    let runs_before = rt.state.runs.get();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.runs.get() - runs_before, 2);
+
+    // Verify `CommitState::rest()` flushes cold entries while keeping live `panel-a`.
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+    rt.core_mut().commit.rest();
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
+    assert_eq!(
+        super::seen_rect(&rt.core().commit.layout_seen.rects, "panel-a"),
+        Some([0.0, 0.0, 120.0, 40.0])
+    );
+
+    // Verify `CommitState::clear_memo()` flushes cold entries too.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+    rt.core_mut().commit.clear_memo();
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
+}
+#[test]
+fn resize_only_relayout_flushes_cold_layout_seen_before_pass2_conditional_read() {
+    use std::cell::RefCell;
+
+    use crate::{Cx, El};
+
+    struct ResizeState {
+        on_a: bool,
+        observed_conditional: RefCell<Vec<Option<[f32; 4]>>>,
+    }
+
+    fn view(s: &ResizeState, cx: &mut Cx<ResizeState>) -> El {
+        if s.on_a {
+            let _ = cx.layout("shared-panel");
+            col()
+                .w_full()
+                .h_full()
+                .child(el().key("shared-panel").w(300.0).h(40.0))
+        } else {
+            let live_b = cx.layout("live-b");
+            if live_b.is_some_and(|r| r[2] < 500.0) {
+                s.observed_conditional
+                    .borrow_mut()
+                    .push(cx.layout("shared-panel"));
+            }
+            col()
+                .w_full()
+                .h_full()
+                .child(el().key("live-b").w_full().h(40.0))
+        }
+    }
+
+    let mut rt = Runtime::new(
+        ResizeState {
+            on_a: true,
+            observed_conditional: RefCell::new(Vec::new()),
+        },
+        view,
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Switch to Tab B at 600 px: `live-b` is 600 px (>= 500), so `shared-panel` becomes cold.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.on_a = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+    assert!(rt.state.observed_conditional.borrow().is_empty());
+
+    // Resize-only (NO state update): `Relayout` moves `live-b` to 400 px and enters Pass 2
+    // `measure()`. Cold `shared-panel` must already be flushed so the newly-conditional read
+    // never observes stale pre-resize `(600, 300)` coordinates.
+    rt.set_viewport((400.0, 300.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    let observed = rt.state.observed_conditional.borrow();
+    assert!(
+        !observed.is_empty(),
+        "resize-only relayout must run conditional read at 400 px"
+    );
+    assert!(
+        observed.iter().all(Option::is_none),
+        "conditional read after resize-only relayout must never see pre-resize cold rect: {observed:?}"
+    );
+}
+
+#[test]
+fn layout_seed_exports_live_entries_only_excluding_cold_tabs() {
+    use crate::{Cx, El};
+
+    #[derive(Clone, Copy)]
+    enum Tab {
+        A,
+        B,
+        Empty,
+    }
+
+    fn view(tab: &Tab, cx: &mut Cx<Tab>) -> El {
+        match *tab {
+            Tab::A => {
+                let _ = cx.layout("tab-a-header");
+                col()
+                    .size(400.0, 200.0)
+                    .child(el().key("tab-a-header").size(120.0, 32.0))
+            }
+            Tab::B => {
+                let _ = cx.layout("tab-b-header");
+                col()
+                    .size(400.0, 200.0)
+                    .child(el().key("tab-b-header").size(90.0, 32.0))
+            }
+            Tab::Empty => col().size(400.0, 200.0),
+        }
+    }
+
+    let mut rt = Runtime::new(Tab::A, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let seed_a = rt.core().layout_seed().expect("Tab A has live layout read");
+    assert_eq!(
+        seed_a.rects.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["tab-a-header"]
+    );
+
+    // Switch Tab A -> Tab B: Tab A is retained cold, so `layout_seed()` must export only Tab B.
+    rt.update(|t, tx| {
+        tx.instant();
+        *t = Tab::B;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
+    let seed_b = rt.core().layout_seed().expect("Tab B has live layout read");
+    assert_eq!(
+        seed_b.rects.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["tab-b-header"]
+    );
+
+    // Switch Tab B -> Tab Empty: no live reads -> `layout_seed()` is `None` while cold keys remain.
+    rt.update(|t, tx| {
+        tx.instant();
+        *t = Tab::Empty;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 2);
+    assert_eq!(rt.core().layout_seed(), None);
+}

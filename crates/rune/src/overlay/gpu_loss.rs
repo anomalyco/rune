@@ -144,6 +144,7 @@ impl OverlayCore {
         app.rt_mut().paint.set_native_materials(false);
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
         app.rt_mut().paint.set_windows_acrylic_materials(false);
+        self.on_explicit_hide(app);
         self.close_after_hidden(app);
         self.close_after_presented(app);
         if needs_refuse {

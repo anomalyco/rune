@@ -35,9 +35,14 @@ fn overlay_handlerless_hit_releases_native_ownership_in_every_input_mode() {
 fn a_click_through_overlay_that_follows_nothing_never_samples_the_pointer() {
     let pointer = PointerState { input: Cell::new(OverlayInput::None), ..Default::default() };
     assert!(!pointer.wanted());
-    pointer.follow.set(true);
-    assert!(pointer.wanted(), "following the pointer reads it");
-    pointer.follow.set(false);
+    assert!(!pointer.needs_poll());
+    pointer.follow.set(FollowMode::DisplayChange);
+    assert!(pointer.wanted(), "following display changes reads the pointer");
+    assert!(!pointer.needs_poll(), "120 Hz region poll stays off under OverlayInput::None");
+    pointer.follow.set(FollowMode::Continuous);
+    assert!(pointer.wanted(), "continuous FollowPointer reads the pointer");
+    assert!(!pointer.needs_poll(), "120 Hz region poll stays off under OverlayInput::None + FollowPointer");
+    pointer.follow.set(FollowMode::None);
     pointer.step(Event::Seen { down: true, at: (0.0, 0.0), over: true });
     assert!(pointer.wanted(), "a press it holds still needs its release");
     pointer.step(Event::Stopped);
@@ -204,10 +209,13 @@ fn regions_without_hit_areas_rest_the_poll_and_resume_when_one_arrives() {
     let now = crate::time::now();
     pointer.sync_poll(true, now);
     assert_eq!(pointer.poll_deadline(false), None, "an idle Regions overlay with no hit areas does not poll");
-    pointer.follow.set(true);
+    pointer.follow.set(FollowMode::DisplayChange);
     pointer.sync_poll(true, now);
     assert_eq!(pointer.poll_deadline(false), None, "following the pointer uses monitors without a 120 Hz poll");
-    pointer.follow.set(false);
+    pointer.follow.set(FollowMode::Continuous);
+    pointer.sync_poll(true, now);
+    assert_eq!(pointer.poll_deadline(false), None, "continuous FollowPointer uses monitors without a 120 Hz poll");
+    pointer.follow.set(FollowMode::None);
 
     // Gaining a hit region while hidden keeps the poll disarmed until shown.
     assert!(pointer.set_regions(&[[10.0, 10.0, 30.0, 30.0]], false, now));

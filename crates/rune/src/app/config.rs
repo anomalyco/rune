@@ -44,6 +44,7 @@ pub(crate) type OnFrameLanded<S> = std::rc::Rc<dyn Fn(&mut S, crate::FrameLanded
 pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) map_pointer: Option<crate::runtime::PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_key_up_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
@@ -81,6 +82,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
     pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
     pub(crate) strict_keys: Option<bool>,
     #[allow(clippy::type_complexity)]
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>>,
@@ -103,6 +105,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
         Self {
             map_pointer: self.map_pointer.clone(),
             on_focus: self.on_focus,
+            on_focus_exit: self.on_focus_exit,
             on_key_capture: self.on_key_capture,
             on_key_up_capture: self.on_key_up_capture,
             on_mods: self.on_mods,
@@ -140,6 +143,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             dev_stats: self.dev_stats,
             scene_setup: self.scene_setup.clone(),
             recover_panics: self.recover_panics,
+            capture_panic_location: self.capture_panic_location,
             strict_keys: self.strict_keys,
             panic_fallback: self.panic_fallback.clone(),
             on_panic: self.on_panic.clone(),
@@ -152,6 +156,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
         Self {
             map_pointer: None,
             on_focus: None,
+            on_focus_exit: None,
             on_key_capture: None,
             on_key_up_capture: None,
             on_mods: None,
@@ -189,6 +194,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             dev_stats: None,
             scene_setup: None,
             recover_panics: false,
+            capture_panic_location: false,
             strict_keys: None,
             panic_fallback: None,
             on_panic: None,
@@ -218,6 +224,7 @@ pub(crate) struct CoreConfig {
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
     pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
     pub(crate) strict_keys: Option<bool>,
 }
 
@@ -228,6 +235,7 @@ impl<S: 'static> Runtime<S> {
         let RuntimeConfig {
             map_pointer,
             on_focus,
+            on_focus_exit,
             on_key_capture,
             on_key_up_capture,
             on_mods,
@@ -265,6 +273,7 @@ impl<S: 'static> Runtime<S> {
             dev_stats,
             scene_setup,
             recover_panics,
+            capture_panic_location,
             strict_keys,
             panic_fallback,
             on_panic,
@@ -272,6 +281,7 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().set_reveal_fps(reveal_fps);
         self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
+        self.hooks.on_focus_exit = on_focus_exit;
         self.hooks.on_key_capture = on_key_capture;
         self.core_mut().set_has_on_key_up_capture(on_key_up_capture.is_some());
         self.hooks.on_key_up_capture = on_key_up_capture;
@@ -315,6 +325,7 @@ impl<S: 'static> Runtime<S> {
             dev_stats,
             scene_setup,
             recover_panics,
+            capture_panic_location,
             strict_keys,
         });
     }
@@ -598,6 +609,28 @@ impl<S: 'static> crate::App<S> {
         self.runtime.strict_keys = Some(strict);
         self
     }
+
+    /// Opts into capturing `file:line:col` source locations into [`crate::PanicReport::location`]
+    /// when panic recovery ([`Self::recover_panics`], [`Self::recover_panics_with`], or
+    /// [`Self::on_panic`]) catches a panic (default `false`).
+    ///
+    /// Off by default so Rune never touches the process-wide `std::panic::set_hook` unless you
+    /// opt in, keeping host crash reporters in full control. When enabled alongside panic
+    /// recovery, Rune lazily chains `std::panic::set_hook` once (forwarding unconditionally to
+    /// the previously installed hook) and records `PanicHookInfo::location()` only while an
+    /// active recovery scope is executing on the panicking thread.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let _app = App::new(AppSpec::new("Embed", (390.0, 844.0), || (), |_, _| el()))
+    ///     .recover_panics(true)
+    ///     .capture_panic_location(true);
+    /// ```
+    pub fn capture_panic_location(mut self, enabled: bool) -> Self {
+        self.runtime.capture_panic_location = enabled;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -621,6 +654,7 @@ mod tests {
         App::new(spec)
             .map_pointer(|_, pt| Some(pt))
             .on_focus(|s, f, _| s.focus.push(f))
+            .on_focus_exit(|_, _, _| {})
             .on_modifiers(|s, m, _| s.mods.push(m))
             .on_visibility(|s, v, _| s.visibility.push(v))
             .on_network_change(|_, _, _| {})
@@ -656,6 +690,7 @@ mod tests {
         let mut rt = configured_app().headless_runtime((200.0, 120.0), Env::default());
         assert!(rt.has_pointer_map());
         assert!(rt.hooks.on_focus.is_some());
+        assert!(rt.hooks.on_focus_exit.is_some());
         assert!(rt.hooks.on_mods.is_some());
         assert!(rt.hooks.on_visibility.is_some());
         assert!(rt.hooks.on_network_change.is_some());
@@ -729,7 +764,7 @@ mod tests {
         assert_eq!(cfg.trackpad_momentum, None);
         assert_eq!(cfg.test_id_attribute, None);
         assert!(cfg.map_pointer.is_none());
-        assert!(!cfg.recover_panics && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
-        assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_network_change.is_none() && cfg.on_clock_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
+        assert!(!cfg.recover_panics && !cfg.capture_panic_location && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
+        assert!(cfg.on_focus.is_none() && cfg.on_focus_exit.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_network_change.is_none() && cfg.on_clock_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

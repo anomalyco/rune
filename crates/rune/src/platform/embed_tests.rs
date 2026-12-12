@@ -655,6 +655,7 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
             true,
             WideColorBlend::Linear,
             WideColorDepth::Compact,
+            None,
         )
     }
     .expect("wide-color compact LayerHost");
@@ -736,8 +737,229 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
     drop(layer1);
 }
 
+
+fn layer_host_from_core_animation_layer_app_recovers_view_panic_on_main(_mtm: MainThreadMarker) {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    use crate::{App, PanicPhase, text};
+
+    // 1. Null CAMetalLayer fails fast with EmbedError::Surface without running App::init.
+    let init_ran = Arc::new(AtomicBool::new(false));
+    let init_flag = Arc::clone(&init_ran);
+    let null_spec = AppSpec::new("null-embed", (120.0, 80.0), || (), |_: &(), _| col());
+    let null_app = App::new_with(null_spec, move || {
+        init_flag.store(true, Ordering::SeqCst);
+    });
+    // SAFETY: passing null pointer specifically to verify the null-pointer rejection guard.
+    let err = unsafe {
+        LayerHost::from_core_animation_layer_app(
+            std::ptr::null_mut(),
+            null_app,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    };
+    assert!(matches!(err, Err(super::EmbedError::Surface(_))));
+    assert!(!init_ran.load(Ordering::SeqCst), "invalid CAMetalLayer must not run App::init");
+
+    // 2. Real CAMetalLayer with App-configured panic recovery, opt-in location, compositor, and srgb_blend(false).
+    struct EmbedPanicState {
+        broken: bool,
+        panic_line: Cell<u32>,
+        reports: Arc<Mutex<Vec<(PanicPhase, String, Option<String>, Option<String>)>>>,
+    }
+    struct CountCompositor(Arc<AtomicU32>);
+    impl Compositor<EmbedPanicState> for CountCompositor {
+        fn render(&mut self, f: &mut Frame<'_, EmbedPanicState>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            f.draw_ui();
+        }
+    }
+
+    fn embed_view(s: &EmbedPanicState, _: &mut Cx<EmbedPanicState>) -> El {
+        if s.broken {
+            s.panic_line.set(line!() + 1);
+            panic!("embed view boom");
+        }
+        col().key("embed-healthy").size(120.0, 80.0).child(text("ok"))
+    }
+
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let reports_init = Arc::clone(&reports);
+    let compositor_calls = Arc::new(AtomicU32::new(0));
+    let spec = AppSpec::new(
+        "embed-app-panic",
+        (120.0, 80.0),
+        || unreachable!("App::new_with supplies init"),
+        embed_view,
+    );
+    let app = App::new_with(spec, move || EmbedPanicState {
+        broken: true,
+        panic_line: Cell::new(0),
+        reports: reports_init,
+    })
+    .srgb_blend(false)
+    .capture_panic_location(true)
+    .compositor(CountCompositor(Arc::clone(&compositor_calls)))
+    .on_panic(|s: &mut EmbedPanicState, report, _tx| {
+        s.reports.lock().unwrap().push((
+            report.phase(),
+            report.message().to_owned(),
+            report.context().map(str::to_owned),
+            report.location().map(str::to_owned),
+        ));
+    })
+    .recover_panics_with(|_, report, _| {
+        col().key("embed-custom-fallback").size(120.0, 80.0).child(text(report.details()))
+    });
+
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and dropped after `host`.
+    let host = unsafe {
+        LayerHost::from_core_animation_layer_app(
+            Retained::as_ptr(&layer) as *mut std::ffi::c_void,
+            app,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    };
+    let Ok(mut host) = host else { return };
+    assert!(!host.runtime().srgb_blend(), "App::srgb_blend(false) must flow into LayerHost");
+    host.runtime_mut().set_window_key(Some("embed-ios"));
+
+    let out = host.frame();
+    assert!(out.drew, "LayerHost must survive a view panic and draw fallback UI");
+    assert!(compositor_calls.load(Ordering::Relaxed) >= 1, "App::compositor must attach on LayerHost");
+
+    let recorded = reports.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "App::on_panic must fire once for the recovered view panic");
+    let (phase, msg, ctx, loc) = &recorded[0];
+    assert_eq!(*phase, PanicPhase::View);
+    assert_eq!(msg, "embed view boom");
+    assert_eq!(ctx.as_deref(), Some("window=embed-ios"));
+    let loc = loc.as_deref().expect("capture_panic_location(true) must populate location");
+    assert!(
+        loc.contains("embed_tests.rs:") && loc.contains(&format!(":{}:", host.runtime().state.panic_line.get())),
+        "unexpected embedded view panic location {loc:?}"
+    );
+    drop(recorded);
+
+    // Fix state, recover, and verify healthy rendering resumes.
+    host.runtime_mut().state.broken = false;
+    host.runtime_mut().recover_panic();
+    let recovered = host.frame();
+    assert!(recovered.drew);
+    assert!(host.runtime().panic_report().is_none());
+
+    drop(host);
+    drop(layer);
+}
+
+#[test]
+fn layer_host_frame_emits_balanced_runtime_before_acquire_stages() { crate::testing::on_main(); }
+
+fn layer_host_frame_emits_balanced_runtime_before_acquire_stages_on_main(_mtm: MainThreadMarker) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::frame::stage::{FrameStage, StageBoundary, new_host_observability};
+
+    let events: Rc<RefCell<Vec<(FrameStage, StageBoundary, Option<u64>)>>> = Rc::new(RefCell::new(Vec::new()));
+    let outer_events: Rc<RefCell<Vec<FrameStage>>> = Rc::new(RefCell::new(Vec::new()));
+    let (cb, outer_cb) = (Rc::clone(&events), Rc::clone(&outer_events));
+    let app = crate::App::new(AppSpec::new("embed-stage-obs", (120.0, 80.0), || (), |_, _| col().size(120.0, 80.0)))
+        .on_frame_stage(move |e| cb.borrow_mut().push((e.stage(), e.boundary(), e.seq())));
+    let mut outer_app = crate::App::new(AppSpec::new("outer-win", (120.0, 80.0), || (), |_, _| col()))
+        .on_frame_stage(move |e| outer_cb.borrow_mut().push(e.stage()));
+    let outer_obs = new_host_observability(outer_app.observability.take(), Some("outer"));
+
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    // SAFETY: `layer` outlives `host` (dropped before `layer`); `on_main` guarantees UI thread.
+    let host = unsafe { LayerHost::from_core_animation_layer_app(Retained::as_ptr(&layer) as *mut std::ffi::c_void, app, (120.0, 80.0), 2.0, true, Arc::new(|| {})) };
+    let Ok(mut host) = host else { return };
+
+    {
+        let _outer = outer_obs.scope_stages(Some(99));
+        assert!(host.frame().drew);
+    }
+    assert!(outer_events.borrow().is_empty(), "embedded frame must stay isolated from outer stage observer");
+    let top: Vec<_> = events.borrow().iter().copied().filter(|(s, _, _)| matches!(s, FrameStage::Runtime | FrameStage::Acquire)).collect();
+    assert_eq!(top, [
+        (FrameStage::Runtime, StageBoundary::Begin, Some(0)),
+        (FrameStage::Runtime, StageBoundary::End, Some(0)),
+        (FrameStage::Acquire, StageBoundary::Begin, Some(0)),
+        (FrameStage::Acquire, StageBoundary::End, Some(0)),
+    ]);
+
+    events.borrow_mut().clear();
+    host.detach_surface();
+    assert!(!host.frame().drew);
+    assert!(events.borrow().is_empty(), "detached frame must skip before Runtime/Acquire stages");
+
+    drop(host);
+    drop(layer);
+}
+
+#[test]
+fn layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly() { crate::testing::on_main(); }
+
+fn layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly_on_main(_mtm: MainThreadMarker) {
+    use objc2::runtime::Bool;
+
+    use crate::platform::embed_frame::EmbedSurface;
+
+    #[derive(Default)]
+    struct SwitchState { blur: bool, switch_linear: bool }
+
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let framebuffer_only = || -> bool {
+        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
+        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
+        on.as_bool()
+    };
+    let view = |s: &SwitchState, _: &mut Cx<SwitchState>| -> El {
+        let root = col().size(120.0, 80.0);
+        if s.blur { root.child(crate::el().size(60.0, 40.0).backdrop_blur(4.0)) } else { root }
+    };
+    let spec = AppSpec::new("embed-prestep-switch", (120.0, 80.0), SwitchState::default, view);
+    // SAFETY: `layer` outlives `host` (dropped before `layer`); `on_main` guarantees UI thread.
+    let host = unsafe { LayerHost::from_core_animation_layer(Retained::as_ptr(&layer) as *mut std::ffi::c_void, &spec, SwitchState::default(), (120.0, 80.0), 2.0, true, Arc::new(|| {})) };
+    let Ok(mut host) = host else { return };
+    host.runtime_mut().poll = Some(|s, _, tx| {
+        if std::mem::take(&mut s.switch_linear) { tx.set_srgb_blend(false); }
+        false
+    });
+    assert!(host.steps_before_acquire(), "Apple Metal LayerHost must opt into Gate::PreStepped");
+    assert!(host.frame().drew && host.runtime().srgb_blend() && host.core.renderer.srgb_blend() && framebuffer_only());
+
+    // Simultaneous in-frame backdrop_blur(4.0) + tx.set_srgb_blend(false) reblends and upgrades
+    // COPY_SRC before acquiring a single drawable without dropping the frame.
+    host.runtime_mut().update(|s, tx| { s.blur = true; s.switch_linear = true; tx.instant(); });
+    let out = host.frame();
+    assert!(out.drew, "simultaneous pre-step backdrop_blur + srgb_blend(false) must present");
+    assert!(!host.runtime().srgb_blend() && !host.core.renderer.srgb_blend());
+    let attached = host.core.surface.as_ref().expect("attached");
+    assert!(attached.config.format.is_srgb(), "linear blend requires an sRGB-encoding surface");
+    assert!(attached.config.usage.contains(wgpu::TextureUsages::COPY_SRC) && !framebuffer_only());
+
+    drop(host);
+    drop(layer);
+}
+
 crate::testing::register_main_thread_tests! {
     layer_host_default_enforces_opaque_metal_layer_across_resize => layer_host_default_enforces_opaque_metal_layer_across_resize_on_main,
     layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text => layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main,
     layer_host_reattach_preserves_compact_wide_color_depth => layer_host_reattach_preserves_compact_wide_color_depth_on_main,
+    layer_host_from_core_animation_layer_app_recovers_view_panic => layer_host_from_core_animation_layer_app_recovers_view_panic_on_main,
+    layer_host_frame_emits_balanced_runtime_before_acquire_stages => layer_host_frame_emits_balanced_runtime_before_acquire_stages_on_main,
+    layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly => layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly_on_main,
 }

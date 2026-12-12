@@ -149,6 +149,56 @@ impl WindowMonitor {
             frame.set_gpu_us(completed.gpu_us);
         }
     }
+
+    pub(crate) fn record_post_frame_a11y(
+        &mut self,
+        target_seq: Option<u64>,
+        dur: std::time::Duration,
+    ) {
+        if self.capture.is_frozen() {
+            return;
+        }
+        let mut matched_seq = target_seq;
+        if let Some(sample) = self.frames.last_mut()
+            && target_seq.is_none_or(|s| sample.seq == s)
+        {
+            matched_seq = Some(sample.seq);
+            sample
+                .stages
+                .get_or_insert_with(StageTimes::default)
+                .add_stage(rune::FrameStage::A11y, dur);
+            if sample.work.is_some() {
+                self.stats_window
+                    .add_latest_stage(rune::FrameStage::A11y, dur);
+            }
+        }
+        if let Some(seq) = matched_seq {
+            if let Some(br) = self.recent_breaches.last_mut()
+                && br.seq == seq
+            {
+                br.stages
+                    .get_or_insert_with(StageTimes::default)
+                    .add_stage(rune::FrameStage::A11y, dur);
+            }
+            if let Some(peak) = self.held_peak.as_mut()
+                && peak.sample.seq == seq
+            {
+                peak.sample
+                    .stages
+                    .get_or_insert_with(StageTimes::default)
+                    .add_stage(rune::FrameStage::A11y, dur);
+                if let Some((frame, _)) = peak.export_frame.as_mut()
+                    && let Some(idx) = crate::stages::stage_index(rune::FrameStage::A11y)
+                {
+                    let us = crate::spans::nanos_to_us_round(dur.as_nanos());
+                    frame.add_stage_us(idx, us);
+                }
+            }
+        }
+        if let Some(ring) = self.export_ring.active_mut() {
+            let _ = ring.backfill_stage(matched_seq, rune::FrameStage::A11y, dur);
+        }
+    }
 }
 
 pub(super) fn frame_work_parts(

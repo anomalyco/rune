@@ -83,7 +83,7 @@ fn key(glyph: u32) -> GlyphKey {
 }
 
 fn fill() -> Fill {
-    Fill { record: 0, hint: 0, scale: 1.0, radius: 0.0, pen: [0.0; 2], coverage: 0 }
+    Fill { record: 1, hint: 0, scale: 1.0, radius: 0.0, pen: [0.0; 2], coverage: 0 }
 }
 
 fn blanks(atlas: &Atlas) -> usize {
@@ -401,6 +401,7 @@ fn rectangle_uploads_leave_the_same_texels_as_full_width_rows() {
 #[test]
 fn cpu_row_uploads_skip_the_scan_until_a_mask_is_gpu_filled() {
     let mut atlas = Atlas::new();
+    atlas.outlines = crate::outline::OutlineStore::from_texels(vec![[0; 4], [1, 0, 0, 0]]);
     let a = atlas.put(8, 8, &[7; 64], 0, 0).unwrap();
     atlas.map.insert(key(1), Residency::Uploaded(a));
     atlas.map.insert(key(2), Residency::Blank);
@@ -508,6 +509,7 @@ fn skipping_upload_scans_matches_scanning_every_upload() {
         // Zeroed by the allocator rather than grown a byte at a time in a debug build.
         for atlas in [&mut fast, &mut scan] {
             atlas.data = vec![0; (ATLAS_CPU_START_ROWS * ATLAS_SIZE) as usize];
+            atlas.outlines = crate::outline::OutlineStore::from_texels(vec![[0; 4], [1, 0, 0, 0]]);
         }
         let mut ops = Vec::new();
         for i in 0..LEN {

@@ -18,17 +18,16 @@
 mod catalog;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use rune::Icon;
-use serde_json::Value;
 
 use crate::IconPackError;
 use crate::pack::{
-    MAX_DYNAMIC_ICONS, MAX_DYNAMIC_MAPPINGS, MAX_LEAKED_BYTES, check_pack_size, icon_leak_bytes, parse_body,
-    parse_view, validate_name,
+    JsonScanner, MAX_DYNAMIC_ICONS, MAX_DYNAMIC_MAPPINGS, MAX_LEAKED_BYTES, check_pack_size, icon_leak_bytes,
+    validate_name,
 };
 
 struct DynamicFileIcons {
@@ -53,6 +52,13 @@ impl DynamicFileIcons {
     fn total_mappings(&self) -> usize {
         self.file_names.len().saturating_add(self.extensions.len()).saturating_add(self.folder_names.len())
     }
+}
+
+struct ParsedFilePack<'a> {
+    icons: HashMap<Cow<'a, str>, (f32, Cow<'a, str>)>,
+    file_names: HashMap<Box<str>, Cow<'a, str>>,
+    extensions: HashMap<Box<str>, Cow<'a, str>>,
+    folder_names: HashMap<Box<str>, (Cow<'a, str>, Cow<'a, str>)>,
 }
 
 static HAS_DYNAMIC: AtomicBool = AtomicBool::new(false);
@@ -144,60 +150,89 @@ pub fn has_registered_pack() -> bool {
 /// registered and an [`IconPackError`] is returned. Icons and mappings already present inline or
 /// previously registered are skipped idempotently. Returns the count of newly registered icons.
 pub fn register_file_icons_json(json: &str) -> Result<usize, IconPackError> {
-    check_pack_size("file", json)?;
-    let root: Value =
-        serde_json::from_str(json).map_err(|e| IconPackError::new(format!("invalid file icon pack JSON: {e}")))?;
+    let pack = parse_file_pack(json)?;
     let lock = DYNAMIC.get_or_init(|| RwLock::new(DynamicFileIcons::new()));
     let mut guard = lock.write().map_err(|_| IconPackError::new("file icon registry lock poisoned"))?;
-    let (added, mapped) = register_into(&mut guard, &root)?;
+    let (added, mapped) = apply_file_pack(&mut guard, pack)?;
     if added > 0 || mapped > 0 {
         HAS_DYNAMIC.store(true, Ordering::Release);
     }
     Ok(added)
 }
 
-fn register_into(state: &mut DynamicFileIcons, root: &Value) -> Result<(usize, usize), IconPackError> {
-    let Some(obj) = root.as_object() else {
+#[cfg(test)]
+fn register_into(state: &mut DynamicFileIcons, json: &str) -> Result<(usize, usize), IconPackError> {
+    let pack = parse_file_pack(json)?;
+    apply_file_pack(state, pack)
+}
+
+fn parse_file_pack<'a>(json: &'a str) -> Result<ParsedFilePack<'a>, IconPackError> {
+    check_pack_size("file", json)?;
+    let mut scanner = JsonScanner::new("file", json);
+    if scanner.peek() != Some(b'{') {
         return Err(IconPackError::new("file icon pack JSON root must be an object"));
-    };
-
-    let mut defs: Vec<(&str, f32, &str)> = Vec::new();
-    let mut def_names: HashSet<&str> = HashSet::new();
-    if let Some(icons_val) = obj.get("icons") {
-        let Some(icons_obj) = icons_val.as_object() else {
-            return Err(IconPackError::new("file icon pack \"icons\" must be an object"));
-        };
-        for (name, spec) in icons_obj {
-            validate_name("file icon name", name)?;
-            let Some(spec_obj) = spec.as_object() else {
-                return Err(IconPackError::new(format!("file icon {name:?} must be an object")));
-            };
-            let view = parse_view(name, spec_obj.get("view"))?;
-            let body = parse_body(name, spec_obj.get("body"))?;
-            def_names.insert(name.as_str());
-            defs.push((name.as_str(), view, body));
-        }
     }
+    let mut icons: HashMap<Cow<'a, str>, (f32, Cow<'a, str>)> = HashMap::new();
+    let mut file_names: HashMap<Box<str>, Cow<'a, str>> = HashMap::new();
+    let mut extensions: HashMap<Box<str>, Cow<'a, str>> = HashMap::new();
+    let mut folder_names: HashMap<Box<str>, (Cow<'a, str>, Cow<'a, str>)> = HashMap::new();
 
-    let file_names = parse_string_map(obj.get("fileNames"), "fileNames")?;
-    let extensions = parse_string_map(obj.get("fileExtensions"), "fileExtensions")?;
-    let folder_names = parse_folder_map(obj.get("folderNames"))?;
+    scanner.parse_object(|s, section| match section.as_ref() {
+        "icons" => {
+            if s.peek() != Some(b'{') {
+                return Err(IconPackError::new("file icon pack \"icons\" must be an object"));
+            }
+            icons.clear();
+            s.parse_object(|s, name| {
+                validate_name("file icon name", &name)?;
+                if s.peek() != Some(b'{') {
+                    return Err(IconPackError::new(format!("file icon {name:?} must be an object")));
+                }
+                let (view, body) = s.parse_icon_spec(&name)?;
+                icons.insert(name, (view, body));
+                Ok(())
+            })
+        }
+        "fileNames" => {
+            file_names = parse_string_map(s, "fileNames")?;
+            Ok(())
+        }
+        "fileExtensions" => {
+            extensions = parse_string_map(s, "fileExtensions")?;
+            Ok(())
+        }
+        "folderNames" => {
+            folder_names = parse_folder_map(s)?;
+            Ok(())
+        }
+        _ => s.skip_value(),
+    })?;
+    scanner.finish()?;
+
+    Ok(ParsedFilePack { icons, file_names, extensions, folder_names })
+}
+
+fn apply_file_pack(state: &mut DynamicFileIcons, pack: ParsedFilePack<'_>) -> Result<(usize, usize), IconPackError> {
+    let ParsedFilePack { icons, file_names, extensions, folder_names } = pack;
 
     let is_known = |icon_name: &str, state: &DynamicFileIcons| -> bool {
-        def_names.contains(icon_name) || inline_by_icon_name(icon_name).is_some() || state.icons.contains_key(icon_name)
+        icons.contains_key(icon_name) || inline_by_icon_name(icon_name).is_some() || state.icons.contains_key(icon_name)
     };
 
-    for (key, &target) in &file_names {
+    for (key, target) in &file_names {
+        let target = target.as_ref();
         if !is_known(target, state) {
             return Err(IconPackError::new(format!("fileNames[{key:?}] references unknown icon {target:?}")));
         }
     }
-    for (key, &target) in &extensions {
+    for (key, target) in &extensions {
+        let target = target.as_ref();
         if !is_known(target, state) {
             return Err(IconPackError::new(format!("fileExtensions[{key:?}] references unknown icon {target:?}")));
         }
     }
-    for (key, &(closed, open)) in &folder_names {
+    for (key, (closed, open)) in &folder_names {
+        let (closed, open) = (closed.as_ref(), open.as_ref());
         if !is_known(closed, state) {
             return Err(IconPackError::new(format!("folderNames[{key:?}][0] references unknown icon {closed:?}")));
         }
@@ -209,29 +244,30 @@ fn register_into(state: &mut DynamicFileIcons, root: &Value) -> Result<(usize, u
     // Filter to genuinely new icons & mappings (skipping inline and already-registered keys).
     let mut new_defs: Vec<(&str, f32, &str)> = Vec::new();
     let mut planned_leaked = 0usize;
-    for (name, view, body) in defs {
+    for (name, (view, body)) in &icons {
+        let name = name.as_ref();
         if inline_by_icon_name(name).is_some() || state.icons.contains_key(name) {
             continue;
         }
         planned_leaked = planned_leaked.saturating_add(icon_leak_bytes(name.len(), body.len()));
-        new_defs.push((name, view, body));
+        new_defs.push((name, *view, body.as_ref()));
     }
 
-    let new_file_names: Vec<(Box<str>, &str)> = file_names
+    let new_file_names: Vec<(Box<str>, Cow<'_, str>)> = file_names
         .into_iter()
         .filter(|(lower, _)| {
             let key: &str = lower;
             catalog::by_file_name(key).is_none() && !state.file_names.contains_key(key)
         })
         .collect();
-    let new_extensions: Vec<(Box<str>, &str)> = extensions
+    let new_extensions: Vec<(Box<str>, Cow<'_, str>)> = extensions
         .into_iter()
         .filter(|(lower, _)| {
             let key: &str = lower;
             catalog::by_extension(key).is_none() && !state.extensions.contains_key(key)
         })
         .collect();
-    let new_folder_names: Vec<(Box<str>, (&str, &str))> = folder_names
+    let new_folder_names: Vec<(Box<str>, (Cow<'_, str>, Cow<'_, str>))> = folder_names
         .into_iter()
         .filter(|(lower, _)| {
             let key: &str = lower;
@@ -273,19 +309,19 @@ fn register_into(state: &mut DynamicFileIcons, root: &Value) -> Result<(usize, u
 
     let mut mapped = 0usize;
     for (lower, target) in new_file_names {
-        if let Some(icon) = resolve(target, &state.icons) {
+        if let Some(icon) = resolve(&target, &state.icons) {
             state.file_names.insert(lower, icon);
             mapped += 1;
         }
     }
     for (lower, target) in new_extensions {
-        if let Some(icon) = resolve(target, &state.icons) {
+        if let Some(icon) = resolve(&target, &state.icons) {
             state.extensions.insert(lower, icon);
             mapped += 1;
         }
     }
     for (lower, (closed, open)) in new_folder_names {
-        if let (Some(c), Some(o)) = (resolve(closed, &state.icons), resolve(open, &state.icons)) {
+        if let (Some(c), Some(o)) = (resolve(&closed, &state.icons), resolve(&open, &state.icons)) {
             state.folder_names.insert(lower, (c, o));
             mapped += 1;
         }
@@ -298,6 +334,8 @@ fn register_into(state: &mut DynamicFileIcons, root: &Value) -> Result<(usize, u
 /// tables into the JSON pack format accepted by [`register_file_icons_json`].
 #[cfg(not(feature = "slim-web-icons"))]
 pub fn export_extra_json() -> String {
+    use serde_json::Value;
+
     let mut icons = serde_json::Map::new();
     for &icon in catalog::ALL {
         if matches!(icon.name, "document" | "folder" | "folder-open") {
@@ -328,61 +366,87 @@ pub fn export_extra_json() -> String {
     serde_json::to_string(&Value::Object(root)).expect("file icon pack JSON")
 }
 
-fn parse_string_map<'a>(section: Option<&'a Value>, field: &str) -> Result<HashMap<Box<str>, &'a str>, IconPackError> {
-    let Some(val) = section else { return Ok(HashMap::new()) };
-    let Some(obj) = val.as_object() else {
+fn parse_string_map<'a>(
+    scanner: &mut JsonScanner<'a>,
+    field: &str,
+) -> Result<HashMap<Box<str>, Cow<'a, str>>, IconPackError> {
+    if scanner.peek() != Some(b'{') {
         return Err(IconPackError::new(format!("file icon pack \"{field}\" must be an object")));
-    };
-    let mut out = HashMap::with_capacity(obj.len());
-    for (k, v) in obj {
-        validate_name(field, k)?;
+    }
+    let mut out = HashMap::new();
+    scanner.parse_object(|s, k| {
+        validate_name(field, &k)?;
         let lower = k.to_lowercase().into_boxed_str();
         validate_name(field, &lower)?;
-        let Some(target) = v.as_str().filter(|s| !s.is_empty()) else {
+        if s.peek() != Some(b'"') {
             return Err(IconPackError::new(format!(
                 "file icon pack {field}[{k:?}] must be a non-empty icon name string"
             )));
-        };
-        validate_name("file icon target", target)?;
+        }
+        let target = s.parse_string()?;
+        if target.is_empty() {
+            return Err(IconPackError::new(format!(
+                "file icon pack {field}[{k:?}] must be a non-empty icon name string"
+            )));
+        }
+        validate_name("file icon target", &target)?;
         out.insert(lower, target);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
-fn parse_folder_map(section: Option<&Value>) -> Result<HashMap<Box<str>, (&str, &str)>, IconPackError> {
-    let Some(val) = section else { return Ok(HashMap::new()) };
-    let Some(obj) = val.as_object() else {
+fn parse_folder_map<'a>(
+    scanner: &mut JsonScanner<'a>,
+) -> Result<HashMap<Box<str>, (Cow<'a, str>, Cow<'a, str>)>, IconPackError> {
+    if scanner.peek() != Some(b'{') {
         return Err(IconPackError::new("file icon pack \"folderNames\" must be an object"));
-    };
-    let mut out = HashMap::with_capacity(obj.len());
-    for (k, v) in obj {
-        validate_name("folderNames", k)?;
+    }
+    let mut out = HashMap::new();
+    scanner.parse_object(|s, k| {
+        validate_name("folderNames", &k)?;
         let lower = k.to_lowercase().into_boxed_str();
         validate_name("folderNames", &lower)?;
-        let Some(arr) = v.as_array() else {
+        if s.peek() != Some(b'[') {
             return Err(IconPackError::new(format!(
                 "file icon pack folderNames[{k:?}] must be a [closed, open] array"
             )));
-        };
-        if arr.len() != 2 {
+        }
+        let mut closed: Option<Cow<'a, str>> = None;
+        let mut open: Option<Cow<'a, str>> = None;
+        s.parse_array(|s, idx| {
+            if idx >= 2 {
+                return Err(IconPackError::new(format!(
+                    "file icon pack folderNames[{k:?}] must have exactly 2 icon names"
+                )));
+            }
+            if s.peek() != Some(b'"') {
+                return Err(IconPackError::new(format!(
+                    "file icon pack folderNames[{k:?}][{idx}] must be a non-empty icon name string"
+                )));
+            }
+            let target = s.parse_string()?;
+            if target.is_empty() {
+                return Err(IconPackError::new(format!(
+                    "file icon pack folderNames[{k:?}][{idx}] must be a non-empty icon name string"
+                )));
+            }
+            validate_name("folderNames icon target", &target)?;
+            if idx == 0 {
+                closed = Some(target);
+            } else {
+                open = Some(target);
+            }
+            Ok(())
+        })?;
+        let (Some(closed), Some(open)) = (closed, open) else {
             return Err(IconPackError::new(format!(
                 "file icon pack folderNames[{k:?}] must have exactly 2 icon names"
             )));
-        }
-        let Some(closed) = arr[0].as_str().filter(|s| !s.is_empty()) else {
-            return Err(IconPackError::new(format!(
-                "file icon pack folderNames[{k:?}][0] must be a non-empty icon name string"
-            )));
         };
-        validate_name("folderNames icon target", closed)?;
-        let Some(open) = arr[1].as_str().filter(|s| !s.is_empty()) else {
-            return Err(IconPackError::new(format!(
-                "file icon pack folderNames[{k:?}][1] must be a non-empty icon name string"
-            )));
-        };
-        validate_name("folderNames icon target", open)?;
         out.insert(lower, (closed, open));
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 

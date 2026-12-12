@@ -186,17 +186,21 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             PanelLifecycle::Visible {
                 mut capture_lease,
                 mut timer,
-                published,
+                mut published,
                 mut counters,
                 ..
             },
             PanelEvent::ControlApplied {
                 capture_after,
+                at,
+                raw_gen,
                 fallback_process,
                 fallback_history,
+                frozen_snapshot,
             },
         ) => {
             counters.last_capture = capture_after;
+            let mut control_sync = ControlSync::NeedsPublish;
             if capture_after == Capture::Frozen {
                 if matches!(capture_lease, CaptureLease::Live) {
                     let retained_process = pick_frozen_process(&published, fallback_process);
@@ -210,6 +214,19 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
                     fx.push(PanelEffect::CancelWake);
                     timer = IdleTimer::Quiet;
                 }
+                if let Some(snap) = frozen_snapshot {
+                    let at_clock = match &published {
+                        PublishedPhase::Warming { at_clock, .. }
+                        | PublishedPhase::Steady { at_clock, .. } => *at_clock,
+                        PublishedPhase::Initial => 0.0,
+                    };
+                    counters.win_rev = snap.window.revision;
+                    counters.pub_rev = counters.pub_rev.wrapping_add(1);
+                    counters.last_raw_gen = raw_gen;
+                    counters.last_proc_rev = snap.process.revision;
+                    published = PublishedPhase::from_snapshot(snap, at, at_clock);
+                    control_sync = ControlSync::Clean;
+                }
             } else if matches!(capture_lease, CaptureLease::Frozen { .. }) {
                 capture_lease = CaptureLease::Live;
                 fx.push(PanelEffect::AcquireLease);
@@ -218,7 +235,7 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
                 capture_lease,
                 timer,
                 published,
-                control_sync: ControlSync::NeedsPublish,
+                control_sync,
                 counters,
             };
         }

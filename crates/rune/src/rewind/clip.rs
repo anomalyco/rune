@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use super::tape::{FIELDS, MASK_BITS, MAX_ID, Q, Tape, TapeName};
+use super::tape::{FIELDS, MASK_BITS, MAX_ID, Q, StableKey, Tape, TapeName};
 
 /// Checkpoints every this many frames, so rebuilding a frame replays at most this many.
 const STRIDE: usize = 64;
@@ -98,7 +98,7 @@ impl Change {
 
 /// The last stretch of a window's frames, frozen by [`Rewind::freeze`](super::Rewind::freeze).
 pub struct Clip {
-    pub(crate) node_ids: Vec<u64>,
+    pub(crate) element_keys: Vec<StableKey>,
     pub(crate) names: Vec<TapeName>,
     pub(crate) static_names: Vec<bool>,
     pub(crate) evicted_frames: u64,
@@ -206,7 +206,7 @@ impl Clip {
             .collect();
 
         Clip {
-            node_ids: tape.node_ids.clone(),
+            element_keys: tape.element_keys.clone(),
             names: tape.names.clone(),
             static_names: tape.static_names.clone(),
             evicted_frames: tape.evicted_frames,
@@ -252,9 +252,18 @@ impl Clip {
     /// An element's name: its trace name, key or path.
     pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", TapeName::as_str) }
 
-    /// Runtime `NodeId.0` associated with clip element `id`, for unifying `.runecap` IDs.
+    /// Collision-resistant stable identity associated with clip element `id`, for unifying
+    /// `.runecap` semantic snapshots, historical semantic deltas, and timeline elements.
+    pub(crate) fn stable_key(&self, id: u32) -> Option<StableKey> {
+        self.element_keys.get(id as usize).copied()
+    }
+
+    /// Immutable 64-bit identifier associated with clip element `id`.
+    #[cfg(test)]
     pub(crate) fn node_id(&self, id: u32) -> Option<u64> {
-        self.node_ids.get(id as usize).copied()
+        self.element_keys
+            .get(id as usize)
+            .map(|k| k.legacy_id())
     }
 
     /// Whether element `id`'s stored name came from a static `El::trace_name`.
