@@ -1,5 +1,6 @@
 use super::web_lanes::{
-    FOREGROUND_RESERVE, FiberKind, IdleFibers, Lane, LaneQueues, SHARED_RUNNERS, StepItem,
+    FG_BURST_LIMIT, FOREGROUND_RESERVE, FiberKind, IdleFibers, Lane, LaneQueues, SHARED_RUNNERS,
+    StepItem,
 };
 
 #[test]
@@ -7,12 +8,13 @@ fn jspi_pool_partitions_16_fibers_into_12_shared_and_4_foreground_reserve() {
     assert_eq!(SHARED_RUNNERS, 12);
     assert_eq!(FOREGROUND_RESERVE, 4);
     assert_eq!(SHARED_RUNNERS + FOREGROUND_RESERVE, 16);
+    assert_eq!(FG_BURST_LIMIT, 8);
 }
 
 #[test]
 fn twelve_blocked_background_tasks_never_starve_four_foreground_reserve_slots() {
     let mut fibers = IdleFibers::<usize>::default();
-    let mut lanes = LaneQueues::<&'static str>::default();
+    let mut lanes = LaneQueues::<&'static str, &'static str>::default();
 
     for id in 0..SHARED_RUNNERS {
         fibers.park(FiberKind::Shared, id);
@@ -51,9 +53,9 @@ fn twelve_blocked_background_tasks_never_starve_four_foreground_reserve_slots() 
     }
     assert_eq!(lanes.background.len(), 4);
 
-    // Foreground drains and work arrive while all 12 shared fibers are still blocked:
+    // Foreground drain and work arrive while all 12 shared fibers are still blocked:
     // all 4 foreground-reserve fibers wake cleanly and never touch the queued background tasks.
-    lanes.drains_due = true;
+    lanes.register_drain("ch-fg");
     lanes.push_foreground("fg-1");
     lanes.push_foreground("fg-2");
     lanes.push_foreground("fg-3");
@@ -69,9 +71,13 @@ fn twelve_blocked_background_tasks_never_starve_four_foreground_reserve_slots() 
     assert!(woken_fg.iter().all(|&id| id >= 100));
     assert_eq!(fibers.idle_counts(), (0, 0));
 
-    // Foreground fibers dequeue drains first, then foreground work in FIFO order, and stop once
-    // foreground work is empty even though 4 background tasks are still waiting.
-    assert_eq!(lanes.pop_for_fiber(FiberKind::Foreground), StepItem::Drains);
+    // Foreground fibers dequeue claimable drains first, then foreground work in FIFO order, and
+    // stop once foreground work is empty even though 4 background tasks are still waiting.
+    assert_eq!(
+        lanes.pop_for_fiber(FiberKind::Foreground),
+        StepItem::Drain(0, "ch-fg")
+    );
+    assert!(!lanes.finish_drain(0, "ch-fg", false));
     assert_eq!(
         lanes.pop_for_fiber(FiberKind::Foreground),
         StepItem::Work("fg-1")
@@ -99,6 +105,128 @@ fn twelve_blocked_background_tasks_never_starve_four_foreground_reserve_slots() 
 }
 
 #[test]
+fn suspended_channel_never_strands_sibling_channels_and_requeues_if_pumped_in_flight() {
+    let mut fibers = IdleFibers::<usize>::default();
+    let mut lanes = LaneQueues::<&'static str, &'static str>::default();
+
+    for id in 0..4 {
+        fibers.park(FiberKind::Shared, id);
+    }
+    lanes.register_drain("ch-a");
+    lanes.register_drain("ch-b");
+
+    // Pump reports 2 claimable channels -> wakes 2 idle fibers so both channels run concurrently.
+    let claimable = lanes.mark_all_drains_pending();
+    assert_eq!(claimable, 2);
+    let woken: Vec<_> = (0..claimable)
+        .filter_map(|_| fibers.pop_for(Lane::Foreground))
+        .collect();
+    assert_eq!(woken.len(), 2);
+
+    // Fiber 1 claims Channel A and suspends in flight (handler has not called finish_drain yet).
+    let StepItem::Drain(idx_a, ch_a) = lanes.pop_for_fiber(FiberKind::Shared) else {
+        panic!("expected Fiber 1 to claim ch-a");
+    };
+    assert_eq!(ch_a, "ch-a");
+
+    // Fiber 2 immediately claims Channel B while Channel A is still suspended!
+    let StepItem::Drain(idx_b, ch_b) = lanes.pop_for_fiber(FiberKind::Shared) else {
+        panic!("expected Fiber 2 to claim ch-b while ch-a is in flight");
+    };
+    assert_eq!(ch_b, "ch-b");
+
+    // While Channel A is still suspended, Channel B completes cleanly.
+    assert!(!lanes.finish_drain(idx_b, ch_b, false));
+
+    // A new message/pump arrives while Channel A is still in flight: Channel B becomes
+    // immediately claimable (count == 1), and Channel A latches pending = true for when it returns.
+    assert_eq!(lanes.mark_all_drains_pending(), 1);
+    let StepItem::Drain(idx_b2, ch_b2) = lanes.pop_for_fiber(FiberKind::Foreground) else {
+        panic!("expected ch-b to be claimable again while ch-a is still suspended");
+    };
+    assert_eq!((idx_b2, ch_b2), (idx_b, "ch-b"));
+    assert!(!lanes.finish_drain(idx_b2, ch_b2, false));
+
+    // Channel A now resumes and finishes: finish_drain reports requeue = true because a pump
+    // arrived while it was suspended, and it becomes immediately claimable again.
+    assert!(
+        lanes.finish_drain(idx_a, ch_a, false),
+        "channel pumped while in flight must report requeue = true on finish"
+    );
+    assert!(lanes.has_claimable_drain());
+    assert_eq!(
+        lanes.pop_for_fiber(FiberKind::Shared),
+        StepItem::Drain(idx_a, "ch-a")
+    );
+    // Marking Channel A done removes it cleanly once no slot is in flight.
+    assert!(!lanes.finish_drain(idx_a, "ch-a", true));
+    assert!(!lanes.has_claimable_drain());
+}
+
+#[test]
+fn continuous_foreground_bursts_guarantee_bounded_background_progress_on_shared_and_timer_slices() {
+    let mut lanes = LaneQueues::<&'static str, &'static str>::default();
+    for _ in 0..20 {
+        lanes.push_foreground("fg");
+    }
+    lanes.push_background("bg-1");
+    lanes.push_background("bg-2");
+
+    // Shared fibers dispatch FG_BURST_LIMIT (8) consecutive foreground tasks, then admit 1
+    // background task and reset the streak.
+    let mut shared_seq = Vec::new();
+    for _ in 0..(FG_BURST_LIMIT * 2 + 2) {
+        let StepItem::Work(item) = lanes.pop_for_fiber(FiberKind::Shared) else {
+            panic!("expected work item");
+        };
+        shared_seq.push(item);
+    }
+    assert_eq!(shared_seq[FG_BURST_LIMIT], "bg-1");
+    assert_eq!(shared_seq[FG_BURST_LIMIT * 2 + 1], "bg-2");
+    assert!(shared_seq[..FG_BURST_LIMIT].iter().all(|&x| x == "fg"));
+    assert!(
+        shared_seq[(FG_BURST_LIMIT + 1)..(FG_BURST_LIMIT * 2 + 1)]
+            .iter()
+            .all(|&x| x == "fg")
+    );
+
+    // Foreground-reserve fibers NEVER dequeue background work even if the shared streak is at limit.
+    let mut reserve_lanes = LaneQueues::<&'static str, &'static str>::default();
+    for _ in 0..FG_BURST_LIMIT {
+        reserve_lanes.push_foreground("fg");
+    }
+    reserve_lanes.push_background("bg-only");
+    for _ in 0..FG_BURST_LIMIT {
+        assert_eq!(
+            reserve_lanes.pop_for_fiber(FiberKind::Shared),
+            StepItem::Work("fg")
+        );
+    }
+    assert_eq!(
+        reserve_lanes.pop_for_fiber(FiberKind::Foreground),
+        StepItem::Empty,
+        "foreground-reserve fibers must never run background tasks even at FG_BURST_LIMIT"
+    );
+    assert_eq!(
+        reserve_lanes.pop_for_fiber(FiberKind::Shared),
+        StepItem::Work("bg-only")
+    );
+
+    // Non-JSPI timer-slice fallback enforces the exact same FG_BURST_LIMIT fairness.
+    let mut slice_lanes = LaneQueues::<&'static str, &'static str>::default();
+    for _ in 0..(FG_BURST_LIMIT + 2) {
+        slice_lanes.push_foreground("fg");
+    }
+    slice_lanes.push_background("bg-slice");
+    let mut slice_seq = Vec::new();
+    while let Some(item) = slice_lanes.pop_timer_slice() {
+        slice_seq.push(item);
+    }
+    assert_eq!(slice_seq[FG_BURST_LIMIT], "bg-slice");
+    assert_eq!(slice_lanes.next_pending_lane(), None);
+}
+
+#[test]
 fn foreground_wake_prefers_shared_fibers_before_touching_reserve() {
     let mut fibers = IdleFibers::<&'static str>::default();
     fibers.park(FiberKind::Shared, "shared-0");
@@ -113,13 +241,17 @@ fn foreground_wake_prefers_shared_fibers_before_touching_reserve() {
 
 #[test]
 fn shared_fiber_and_non_jspi_timer_slice_prioritize_drains_then_foreground_then_background() {
-    let mut lanes = LaneQueues::<&'static str>::default();
+    let mut lanes = LaneQueues::<&'static str, &'static str>::default();
     lanes.push_background("bg-1");
     lanes.push_foreground("fg-1");
-    lanes.drains_due = true;
+    lanes.register_drain("ch-1");
 
-    // Shared fiber order: drains -> foreground -> background.
-    assert_eq!(lanes.pop_for_fiber(FiberKind::Shared), StepItem::Drains);
+    // Shared fiber order: claimable drain -> foreground -> background.
+    assert_eq!(
+        lanes.pop_for_fiber(FiberKind::Shared),
+        StepItem::Drain(0, "ch-1")
+    );
+    assert!(!lanes.finish_drain(0, "ch-1", false));
     assert_eq!(
         lanes.pop_for_fiber(FiberKind::Shared),
         StepItem::Work("fg-1")

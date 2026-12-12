@@ -30,6 +30,7 @@ pub(crate) struct SharedStateCell<S: 'static> {
     state: RefCell<Option<S>>,
     version: Cell<u64>,
     on_mutate: RefCell<Option<MutateHook>>,
+    turn_scope: Cell<Option<crate::app::TurnScope<S>>>,
 }
 
 impl<S: 'static> SharedStateCell<S> {
@@ -39,7 +40,16 @@ impl<S: 'static> SharedStateCell<S> {
             state: RefCell::new(Some(state)),
             version: Cell::new(1),
             on_mutate: RefCell::new(None),
+            turn_scope: Cell::new(None),
         }
+    }
+
+    pub(crate) fn set_turn_scope(&self, scope: Option<crate::app::TurnScope<S>>) {
+        self.turn_scope.set(scope);
+    }
+
+    pub(crate) fn turn_scope(&self) -> Option<crate::app::TurnScope<S>> {
+        self.turn_scope.get()
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -137,6 +147,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     ) -> Self {
         let (core, state, poll, on_key, hooks) = rt.into_parts();
         let state = Rc::new(SharedStateCell::new(state));
+        state.set_turn_scope(hooks.turn_scope);
         let seen_version = state.version();
         Self {
             core: Some(core),
@@ -187,6 +198,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         let mut hooks = RuntimeHooks::new(island.view);
         hooks.on_focus = island.on_focus;
         hooks.on_focus_exit = island.on_focus_exit;
+        hooks.turn_scope = state.turn_scope();
         let seen_version = state.version();
         Self {
             core: Some(core),
@@ -269,11 +281,86 @@ impl<S: 'static> SharedIslandRuntime<S> {
         let core = self.core.take().expect("shared island core is already lent");
         let hooks = self.hooks.take().expect("shared island hooks are already lent");
         let rt = Runtime::from_parts(core, state, self.poll, self.on_key, hooks);
-        let guard = Guard { slot: self, rt: Some(rt) };
-        f(guard.rt.as_ref().expect("temporary runtime present"))
+        let mut guard = Guard { slot: self, rt: Some(rt) };
+        guard
+            .rt
+            .as_mut()
+            .expect("temporary runtime present")
+            .in_turn_scope(|rt| f(rt))
+    }
+
+    /// Runs `f` inside `turn_scope` when configured and not already entered, matching desktop
+    /// `SharedRuntime::in_turn_scope`.
+    #[inline(always)]
+    fn in_turn_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.hooks.as_ref().is_none_or(|h| h.turn_scope.is_none() || h.turn_scope_open) {
+            return f(self);
+        }
+        self.in_turn_scope_cold(f)
+    }
+
+    #[cold]
+    fn in_turn_scope_cold<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(scope) = self.hooks.as_ref().and_then(|h| h.turn_scope) else {
+            return f(self);
+        };
+        let key = self.core.as_ref().and_then(RuntimeCore::window_key_rc);
+        self.run_turn_scope_hook(scope, key.as_deref(), true);
+        struct Guard<'a, S: 'static> {
+            rt: &'a mut SharedIslandRuntime<S>,
+            scope: crate::app::TurnScope<S>,
+            key: Option<Rc<str>>,
+        }
+        impl<S: 'static> Drop for Guard<'_, S> {
+            fn drop(&mut self) {
+                if let Some(h) = self.rt.hooks.as_mut() {
+                    h.turn_scope_open = false;
+                }
+                self.rt.run_turn_scope_hook(self.scope, self.key.as_deref(), false);
+            }
+        }
+        if let Some(h) = self.hooks.as_mut() {
+            h.turn_scope_open = true;
+        }
+        let guard = Guard { rt: self, scope, key };
+        f(guard.rt)
+    }
+
+    fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
+        let invoke = |state: &mut S| {
+            if enter {
+                scope.enter(state, key);
+            } else {
+                scope.leave(state, key);
+            }
+        };
+        let (recover, capture_loc) = self
+            .core
+            .as_ref()
+            .map_or((false, false), |c| (c.panic_recovery_enabled(), c.panic_location_capture_enabled()));
+        if recover {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                invoke(&mut self.state.borrow_mut());
+            }));
+            if let Err(payload) = res {
+                let mut payload = Some(payload);
+                self.with_driver_unscoped(&mut |core, driver| {
+                    if let Some(p) = payload.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, p);
+                    }
+                });
+            }
+        } else {
+            invoke(&mut self.state.borrow_mut());
+        }
     }
 
     pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        self.in_turn_scope(|rt| rt.with_driver_unscoped(f));
+    }
+
+    fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         let mut mutated = false;
         {
             let core = self
@@ -308,6 +395,10 @@ impl<S: 'static> SharedIslandRuntime<S> {
         if updates.is_empty() {
             return false;
         }
+        self.in_turn_scope(|rt| rt.drain_updates_unscoped(updates))
+    }
+
+    fn drain_updates_unscoped(&mut self, updates: Vec<crate::app::Update<S>>) -> bool {
         let mut any_changed = false;
         let core = self
             .core
@@ -356,27 +447,32 @@ impl<S: 'static> SharedIslandRuntime<S> {
     /// Invokes `App::on_panic` with `&mut S` and a fresh `Tx` when configured and when `S` is
     /// not currently borrowed on the panicking call stack. Returns `true` if the callback ran.
     pub(crate) fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
-        let Some(core) = self.core.as_mut() else {
-            return false;
-        };
-        let Some(hooks) = self.hooks.as_mut() else {
-            return false;
-        };
-        if hooks.on_panic.is_none() {
+        if self.core.is_none() || self.hooks.as_ref().is_none_or(|h| h.on_panic.is_none()) {
             return false;
         }
-        let Some(mut state) = self.state.try_borrow_mut() else {
+        if self.state.try_borrow_mut().is_none() {
             return false;
-        };
-        let mut app = AppRefMut {
-            state: &mut *state,
-            poll: self.poll,
-            on_key: self.on_key,
-            hooks,
-            state_mutated: None,
-        };
-        core.invoke_on_panic(&mut app, report);
-        true
+        }
+        self.in_turn_scope(|rt| {
+            let Some(core) = rt.core.as_mut() else {
+                return false;
+            };
+            let Some(hooks) = rt.hooks.as_mut() else {
+                return false;
+            };
+            let Some(mut state) = rt.state.try_borrow_mut() else {
+                return false;
+            };
+            let mut app = AppRefMut {
+                state: &mut *state,
+                poll: rt.poll,
+                on_key: rt.on_key,
+                hooks,
+                state_mutated: None,
+            };
+            core.invoke_on_panic(&mut app, report);
+            true
+        })
     }
 
     /// Synchronizes this island with mutations performed by sibling islands in the same group.
@@ -401,6 +497,10 @@ impl<S: 'static> SharedIslandRuntime<S> {
     /// return (safe if the page is later restored from bfcache).
     pub(crate) fn run_on_quit(&mut self) -> bool {
         let Some(f) = self.on_quit else { return false };
+        self.in_turn_scope(|rt| rt.run_on_quit_unscoped(f))
+    }
+
+    fn run_on_quit_unscoped(&mut self, f: fn(&mut S, &mut Tx)) -> bool {
         let mut mutated = false;
         {
             let core = self
@@ -453,8 +553,9 @@ impl<S: 'static> SharedIslandRuntime<S> {
 
     #[cfg(debug_assertions)]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn save_dev_state(&self) -> Option<Vec<u8>> {
-        self.dev_state.as_ref().map(|ds| ds.save(&self.state.borrow()))
+    pub(crate) fn save_dev_state(&mut self) -> Option<Vec<u8>> {
+        self.dev_state.as_ref()?;
+        self.in_turn_scope(|rt| rt.dev_state.as_ref().map(|ds| ds.save(&rt.state.borrow())))
     }
 }
 

@@ -6,9 +6,16 @@ use std::sync::mpsc::SendError;
 /// Like [`super::serve`], with a sender that schedules the drain instead of keeping a thread
 /// waiting for a message. Messages run in send order, one at a time. Use `serve` for an
 /// existing `Receiver` or a service that needs a dedicated thread.
-pub fn queue<T: Send + 'static>(name: impl Into<String>, each: impl FnMut(T) -> ControlFlow<()> + Send + 'static) -> Queue<T> {
+pub fn queue<T: Send + 'static>(
+    name: impl Into<String>,
+    each: impl FnMut(T) -> ControlFlow<()> + Send + 'static,
+) -> Queue<T> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    { Queue { inner: native::Inner::new(name.into(), Box::new(each)) } }
+    {
+        Queue {
+            inner: native::Inner::new(name.into(), Box::new(each)),
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let (inner, rx) = std::sync::mpsc::channel();
@@ -27,7 +34,11 @@ pub struct Queue<T> {
 }
 
 impl<T> Clone for Queue<T> {
-    fn clone(&self) -> Self { Self { inner: self.inner.clone() } }
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl<T: Send + 'static> Queue<T> {
@@ -44,13 +55,14 @@ impl<T: Send + 'static> Queue<T> {
     }
 }
 
-/// Pure two-lane task queue and JSPI fiber wake scheduler shared between `task/web.rs` and native
-/// unit tests (`task/queue_tests.rs`).
+/// Pure two-lane task queue, per-channel drain table, and JSPI fiber wake scheduler shared
+/// between `task/web.rs` and native unit tests (`task/queue_tests.rs`).
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) mod web_lanes {
     use std::collections::VecDeque;
 
-    /// Shared JSPI fibers: dequeue served drains, then foreground work, then background work.
+    /// Shared JSPI fibers: dequeue claimable drains, foreground work, and background work (with
+    /// bounded fairness via [`FG_BURST_LIMIT`]).
     #[cfg(any(
         test,
         all(
@@ -62,9 +74,9 @@ pub(super) mod web_lanes {
     ))]
     pub(crate) const SHARED_RUNNERS: usize = 12;
 
-    /// Reserved JSPI fibers: dequeue served drains and foreground work only, so slow background
-    /// tasks saturating all [`SHARED_RUNNERS`] fibers can never starve foreground work or channel
-    /// drains.
+    /// Reserved JSPI fibers: dequeue claimable drains and foreground work only, so slow
+    /// background tasks saturating all [`SHARED_RUNNERS`] fibers can never starve foreground work
+    /// or served channel drains.
     #[cfg(any(
         test,
         all(
@@ -75,6 +87,10 @@ pub(super) mod web_lanes {
         )
     ))]
     pub(crate) const FOREGROUND_RESERVE: usize = 4;
+
+    /// Maximum consecutive foreground tasks dispatched on shared runners (or non-JSPI timer
+    /// slices) while background work is queued before admitting one background task.
+    pub(crate) const FG_BURST_LIMIT: usize = 8;
 
     /// Scheduling priority lane for enqueued web task work.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +126,8 @@ pub(super) mod web_lanes {
         )
     ))]
     #[derive(Debug, PartialEq, Eq)]
-    pub(crate) enum StepItem<T> {
-        Drains,
+    pub(crate) enum StepItem<T, D> {
+        Drain(usize, D),
         Work(T),
         Empty,
     }
@@ -184,24 +200,40 @@ pub(super) mod web_lanes {
         }
     }
 
-    /// Two-lane work queues (foreground `work` + `background`) plus `drains_due` flag.
-    pub(crate) struct LaneQueues<T> {
-        pub(crate) work: VecDeque<T>,
-        pub(crate) background: VecDeque<T>,
-        pub(crate) drains_due: bool,
+    /// Explicit per-channel state for a registered web `task::serve` / `task::queue` drain.
+    enum DrainSlot<D> {
+        /// Idle (`in_flight == false`): claimable by any fiber when `pending == true`.
+        Idle { handler: D, pending: bool },
+        /// Currently running or JSPI-suspended on a fiber (`in_flight == true`). `pending`
+        /// latches any wakeup that arrives while suspended so the channel re-arms on return.
+        InFlight { pending: bool },
+        /// Handler broke or every sender disconnected; compacted once no slot is `InFlight`.
+        Gone,
     }
 
-    impl<T> Default for LaneQueues<T> {
+    /// Two-lane work queues (foreground `work` + `background` with bounded fairness) and
+    /// per-channel claimable drain slots.
+    pub(crate) struct LaneQueues<T, D> {
+        pub(crate) work: VecDeque<T>,
+        pub(crate) background: VecDeque<T>,
+        drains: Vec<DrainSlot<D>>,
+        drain_cursor: usize,
+        fg_streak: usize,
+    }
+
+    impl<T, D> Default for LaneQueues<T, D> {
         fn default() -> Self {
             Self {
                 work: VecDeque::new(),
                 background: VecDeque::new(),
-                drains_due: false,
+                drains: Vec::new(),
+                drain_cursor: 0,
+                fg_streak: 0,
             }
         }
     }
 
-    impl<T> LaneQueues<T> {
+    impl<T, D> LaneQueues<T, D> {
         pub(crate) fn push_foreground(&mut self, item: T) {
             self.work.push_back(item);
         }
@@ -210,9 +242,123 @@ pub(super) mod web_lanes {
             self.background.push_back(item);
         }
 
+        /// Registers a new served channel marked immediately pending for its first drain.
+        pub(crate) fn register_drain(&mut self, handler: D) {
+            self.drains.push(DrainSlot::Idle {
+                handler,
+                pending: true,
+            });
+        }
+
+        /// Marks every live channel pending and returns how many channels are immediately
+        /// claimable (`Idle { pending: true }`) right now.
+        pub(crate) fn mark_all_drains_pending(&mut self) -> usize {
+            let mut claimable = 0;
+            for slot in &mut self.drains {
+                match slot {
+                    DrainSlot::Idle { pending, .. } => {
+                        *pending = true;
+                        claimable += 1;
+                    }
+                    DrainSlot::InFlight { pending } => {
+                        *pending = true;
+                    }
+                    DrainSlot::Gone => {}
+                }
+            }
+            claimable
+        }
+
+        /// Claims one `Idle { pending: true }` channel in round-robin order, transitioning it to
+        /// `InFlight { pending: false }` so another fiber can claim sibling channels concurrently
+        /// while this channel is running or JSPI-suspended.
+        pub(crate) fn claim_drain(&mut self) -> Option<(usize, D)> {
+            let len = self.drains.len();
+            if len == 0 {
+                return None;
+            }
+            let start = self.drain_cursor % len;
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                if matches!(self.drains[idx], DrainSlot::Idle { pending: true, .. }) {
+                    let prev = std::mem::replace(
+                        &mut self.drains[idx],
+                        DrainSlot::InFlight { pending: false },
+                    );
+                    if let DrainSlot::Idle { handler, .. } = prev {
+                        self.drain_cursor = (idx + 1) % len;
+                        return Some((idx, handler));
+                    }
+                }
+            }
+            None
+        }
+
+        /// Returns a claimed channel handler after one drain pass. Returns `true` if another
+        /// `pump` / `Queue::send` marked this channel pending while it was in flight and it is
+        /// still live, so the caller wakes a fiber for a follow-up pass.
+        pub(crate) fn finish_drain(&mut self, idx: usize, handler: D, done: bool) -> bool {
+            let mut requeue = false;
+            if let Some(slot) = self.drains.get_mut(idx) {
+                let was_pending = matches!(slot, DrainSlot::InFlight { pending: true });
+                *slot = if done {
+                    DrainSlot::Gone
+                } else {
+                    requeue = was_pending;
+                    DrainSlot::Idle {
+                        handler,
+                        pending: was_pending,
+                    }
+                };
+            }
+            // Compact removed slots only while none is in flight: a fiber returns its handler by
+            // `idx`.
+            if !self
+                .drains
+                .iter()
+                .any(|s| matches!(s, DrainSlot::InFlight { .. }))
+            {
+                self.drains.retain(|s| !matches!(s, DrainSlot::Gone));
+                if self.drains.is_empty() {
+                    self.drain_cursor = 0;
+                } else {
+                    self.drain_cursor %= self.drains.len();
+                }
+            }
+            requeue
+        }
+
+        /// Whether any channel is currently `Idle { pending: true }` and ready to be claimed.
+        pub(crate) fn has_claimable_drain(&self) -> bool {
+            self.drains
+                .iter()
+                .any(|s| matches!(s, DrainSlot::Idle { pending: true, .. }))
+        }
+
+        /// Shared-lane work dequeue with bounded fairness: after [`FG_BURST_LIMIT`] consecutive
+        /// foreground dispatches while `background` is non-empty, admits one background task and
+        /// resets the streak.
+        fn pop_work_shared(&mut self) -> Option<T> {
+            if !self.background.is_empty() && self.fg_streak >= FG_BURST_LIMIT {
+                self.fg_streak = 0;
+                return self.background.pop_front();
+            }
+            if let Some(item) = self.work.pop_front() {
+                if !self.background.is_empty() {
+                    self.fg_streak = self.fg_streak.saturating_add(1);
+                } else {
+                    self.fg_streak = 0;
+                }
+                return Some(item);
+            }
+            self.fg_streak = 0;
+            self.background.pop_front()
+        }
+
         /// Dequeues the next step for a JSPI fiber according to its [`FiberKind`]:
-        /// - [`FiberKind::Shared`]: `drains_due` -> `work` -> `background`.
-        /// - [`FiberKind::Foreground`]: `drains_due` -> `work` only (never touches `background`).
+        /// - [`FiberKind::Shared`]: claimable drain -> bounded-fair foreground/background work.
+        /// - [`FiberKind::Foreground`]: claimable drain -> foreground `work` only (never touches
+        ///   `background`).
         #[cfg(any(
             test,
             all(
@@ -222,24 +368,25 @@ pub(super) mod web_lanes {
                 feature = "jspi"
             )
         ))]
-        pub(crate) fn pop_for_fiber(&mut self, kind: FiberKind) -> StepItem<T> {
-            if std::mem::take(&mut self.drains_due) {
-                return StepItem::Drains;
+        pub(crate) fn pop_for_fiber(&mut self, kind: FiberKind) -> StepItem<T, D> {
+            if let Some((idx, handler)) = self.claim_drain() {
+                return StepItem::Drain(idx, handler);
             }
-            if let Some(item) = self.work.pop_front() {
-                return StepItem::Work(item);
+            match kind {
+                FiberKind::Shared => self
+                    .pop_work_shared()
+                    .map_or(StepItem::Empty, StepItem::Work),
+                FiberKind::Foreground => self
+                    .work
+                    .pop_front()
+                    .map_or(StepItem::Empty, StepItem::Work),
             }
-            if kind == FiberKind::Shared
-                && let Some(item) = self.background.pop_front()
-            {
-                return StepItem::Work(item);
-            }
-            StepItem::Empty
         }
 
-        /// Non-JSPI timer-slice dequeue: always drains foreground `work` before `background`.
+        /// Non-JSPI timer-slice dequeue: uses the same bounded foreground/background fairness as
+        /// shared runners so continuous foreground bursts cannot starve background work.
         pub(crate) fn pop_timer_slice(&mut self) -> Option<T> {
-            self.work.pop_front().or_else(|| self.background.pop_front())
+            self.pop_work_shared()
         }
 
         /// Next lane still having queued work after a timer slice, preferring [`Lane::Foreground`].
@@ -271,19 +418,33 @@ mod native {
         each: Option<Handler<T>>,
         draining: bool,
     }
-    pub(super) struct Inner<T> { name: String, state: Mutex<Inbox<T>> }
+    pub(super) struct Inner<T> {
+        name: String,
+        state: Mutex<Inbox<T>>,
+    }
 
     impl<T: Send + 'static> Inner<T> {
         pub(super) fn new(name: String, each: Handler<T>) -> Arc<Self> {
-            Arc::new(Self { name, state: Mutex::new(Inbox { pending: VecDeque::new(), each: Some(each), draining: false }) })
+            Arc::new(Self {
+                name,
+                state: Mutex::new(Inbox {
+                    pending: VecDeque::new(),
+                    each: Some(each),
+                    draining: false,
+                }),
+            })
         }
 
         pub(super) fn send(self: &Arc<Self>, value: T) -> Result<(), SendError<T>> {
             let mut state = lock_unpoisoned(&self.state);
             if !state.draining {
-                if state.each.is_none() { return Err(SendError(value)); }
+                if state.each.is_none() {
+                    return Err(SendError(value));
+                }
                 let this = self.clone();
-                if super::super::spawn(self.name.clone(), move || this.drain()).is_err() { return Err(SendError(value)); }
+                if super::super::spawn(self.name.clone(), move || this.drain()).is_err() {
+                    return Err(SendError(value));
+                }
                 state.draining = true;
             }
             state.pending.push_back(value);
@@ -291,18 +452,28 @@ mod native {
         }
 
         fn drain(&self) {
-            let mut each = lock_unpoisoned(&self.state).each.take().expect("one drain per service");
+            let mut each = lock_unpoisoned(&self.state)
+                .each
+                .take()
+                .expect("one drain per service");
             loop {
                 let value = {
                     let mut state = lock_unpoisoned(&self.state);
                     match state.pending.pop_front() {
                         Some(v) => v,
-                        None => { state.each = Some(each); state.draining = false; return; }
+                        None => {
+                            state.each = Some(each);
+                            state.draining = false;
+                            return;
+                        }
                     }
                 };
                 // No queue lock across user work. As with a disconnected channel, a handler
                 // that breaks or panics drops queued messages and all later sends fail.
-                if !matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| each(value))), Ok(ControlFlow::Continue(()))) {
+                if !matches!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| each(value))),
+                    Ok(ControlFlow::Continue(()))
+                ) {
                     let mut state = lock_unpoisoned(&self.state);
                     state.draining = false;
                     let pending = std::mem::take(&mut state.pending);

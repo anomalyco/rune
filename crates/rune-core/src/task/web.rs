@@ -2,11 +2,12 @@
 //!
 //! With [`start_runners`] (from a JSPI export) they run on 16 fibers partitioned into 12 shared
 //! runners and 4 foreground-reserve runners: each fiber's work may [`wait`] on a promise, which
-//! suspends that fiber alone while frames, input and the other fibers go on. Background work
-//! ([`queue_background`]) runs only on the 12 shared fibers so slow background requests never
-//! starve foreground work or served channels. Without JSPI they run from a timer task, a few
-//! milliseconds at a time, unable to wait. Either way the queue is never borrowed while work
-//! runs, so work may queue more.
+//! suspends that fiber alone while frames, input and the other fibers go on. Served channels are
+//! claimed individually so one suspended channel never stalls another; background work
+//! ([`queue_background`]) runs only on the 12 shared fibers (with bounded fairness against
+//! foreground bursts) so slow background requests never starve foreground work or served
+//! channels. Without JSPI they run from a timer task, a few milliseconds at a time, unable to
+//! wait. Either way the queue is never borrowed while work runs, so work may queue more.
 
 #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 use std::cell::Cell;
@@ -38,20 +39,9 @@ pub(super) enum Served {
 /// The longest a timer task or a fiber runs work before it lets the page draw and take input.
 const SLICE: Duration = Duration::from_millis(8);
 
-/// A served channel's place in the queue.
-enum Slot {
-    Ready(Drain),
-    /// A fiber is draining it now.
-    Out,
-    /// Its handler broke, or every sender is gone.
-    Gone,
-}
-
 #[derive(Default)]
 struct Queue {
-    lanes: LaneQueues<Work>,
-    /// Served channels.
-    drains: Vec<Slot>,
+    lanes: LaneQueues<Work, Drain>,
     /// A timer task is set and hasn't run yet (without fibers).
     scheduled: bool,
     /// The fibers, once started; idle shared and foreground-reserve fibers wait here to be woken.
@@ -68,12 +58,12 @@ thread_local! {
 
 pub(super) fn queue(work: Work) {
     QUEUE.with(|q| q.borrow_mut().lanes.push_foreground(work));
-    schedule(Lane::Foreground);
+    schedule_n(Lane::Foreground, 1);
 }
 
 pub(super) fn queue_background(work: Work) {
     QUEUE.with(|q| q.borrow_mut().lanes.push_background(work));
-    schedule(Lane::Background);
+    schedule_n(Lane::Background, 1);
 }
 
 pub(super) fn queue_after(delay: Duration, work: Work) {
@@ -82,41 +72,52 @@ pub(super) fn queue_after(delay: Duration, work: Work) {
 }
 
 pub(super) fn serve(drain: Drain) {
-    QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
-        q.drains.push(Slot::Ready(drain));
-        q.lanes.drains_due = true;
-    });
-    schedule(Lane::Foreground);
+    QUEUE.with(|q| q.borrow_mut().lanes.register_drain(drain));
+    schedule_n(Lane::Foreground, 1);
 }
 
-/// After a batch of events (or an immediate `Queue::send`): the served channels get a look, when
-/// there are any.
+/// After a batch of events (or an immediate `Queue::send`): marks all live served channels pending
+/// and wakes up to one idle fiber per immediately claimable channel.
 pub(super) fn pump() {
-    let due = QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
-        q.lanes.drains_due |= !q.drains.is_empty();
-        q.lanes.drains_due
-    });
-    if due {
-        schedule(Lane::Foreground);
+    let claimable = QUEUE.with(|q| q.borrow_mut().lanes.mark_all_drains_pending());
+    if claimable > 0 {
+        schedule_n(Lane::Foreground, claimable);
     }
 }
 
-/// Gets what's waiting run: an idle fiber woken for `lane`, or one timer task set. With every
-/// eligible fiber busy, nothing: each looks at the queue again before it rests.
-fn schedule(lane: Lane) {
+/// Gets what's waiting run: wakes up to `count` idle fibers for `lane`, or sets one timer task
+/// when fibers are inactive. With every eligible fiber busy, nothing: each looks at the queue
+/// again before it rests.
+fn schedule_n(lane: Lane, count: usize) {
+    if count == 0 {
+        return;
+    }
     #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
     {
         enum Then {
-            Wake(Waker),
+            WakeOne(Waker),
+            WakeMany(Vec<Waker>),
             Timer,
             Nothing,
         }
         let then = QUEUE.with(|q| {
             let mut q = q.borrow_mut();
             if let Some(idle) = &mut q.fibers {
-                return idle.pop_for(lane).map_or(Then::Nothing, Then::Wake);
+                if count == 1 {
+                    return idle.pop_for(lane).map_or(Then::Nothing, Then::WakeOne);
+                }
+                let mut wakers = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let Some(waker) = idle.pop_for(lane) else {
+                        break;
+                    };
+                    wakers.push(waker);
+                }
+                return match wakers.len() {
+                    0 => Then::Nothing,
+                    1 => wakers.pop().map_or(Then::Nothing, Then::WakeOne),
+                    _ => Then::WakeMany(wakers),
+                };
             }
             if std::mem::replace(&mut q.scheduled, true) {
                 Then::Nothing
@@ -125,7 +126,12 @@ fn schedule(lane: Lane) {
             }
         });
         match then {
-            Then::Wake(fiber) => fiber.wake(),
+            Then::WakeOne(fiber) => fiber.wake(),
+            Then::WakeMany(fibers) => {
+                for fiber in fibers {
+                    fiber.wake();
+                }
+            }
             Then::Timer => {
                 let callback = Closure::once_into_js(run);
                 set_timeout(callback.unchecked_ref(), Duration::ZERO);
@@ -238,16 +244,25 @@ async fn fiber(kind: FiberKind) {
     }
 }
 
-/// Runs one piece of what's waiting for `kind`: served channels when due, then foreground work,
-/// and (for shared fibers only) background work. False when there was nothing eligible.
+/// Runs one piece of what's waiting for `kind`: one claimable served channel, else foreground
+/// work, and (for shared fibers only, with bounded fairness) background work. False when nothing
+/// eligible is ready.
 #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 fn step(kind: FiberKind) -> bool {
     let next = QUEUE.with(|q| q.borrow_mut().lanes.pop_for_fiber(kind));
     match next {
-        StepItem::Drains => {
+        StepItem::Drain(idx, mut drain) => {
             IN_WORK.set(true);
-            drain_all();
+            let served = drain();
             IN_WORK.set(false);
+            let requeue = QUEUE.with(|q| {
+                q.borrow_mut()
+                    .lanes
+                    .finish_drain(idx, drain, matches!(served, Served::Done))
+            });
+            if requeue {
+                schedule_n(Lane::Foreground, 1);
+            }
             true
         }
         StepItem::Work(work) => {
@@ -255,17 +270,17 @@ fn step(kind: FiberKind) -> bool {
             work();
             IN_WORK.set(false);
             // What the work fed a served channel gets a look next.
-            QUEUE.with(|q| {
-                let mut q = q.borrow_mut();
-                q.lanes.drains_due |= !q.drains.is_empty();
-            });
+            let claimable = QUEUE.with(|q| q.borrow_mut().lanes.mark_all_drains_pending());
+            if claimable > 0 {
+                schedule_n(Lane::Foreground, claimable);
+            }
             true
         }
         StepItem::Empty => false,
     }
 }
 
-/// Waits to be woken by `schedule`.
+/// Waits to be woken by `schedule_n`.
 #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 fn rest(kind: FiberKind) -> impl std::future::Future<Output = ()> {
     let mut parked = false;
@@ -300,59 +315,57 @@ fn yield_to_page() -> impl std::future::Future<Output = ()> {
     })
 }
 
-/// Without fibers: drains the served channels and runs queued work (foreground before background)
-/// until both are empty or the slice is spent; what's left gets another task.
+/// Without fibers: drains claimable served channels and runs queued work (with bounded
+/// foreground/background fairness) until empty or the slice is spent; what's left gets another
+/// task.
 fn run() {
     QUEUE.with(|q| q.borrow_mut().scheduled = false);
     let start = crate::time::now();
     loop {
-        drain_all();
+        drain_claimable(start);
+        if start.elapsed() >= SLICE {
+            break;
+        }
         let next = QUEUE.with(|q| q.borrow_mut().lanes.pop_timer_slice());
         let Some(work) = next else { break };
         work();
+        QUEUE.with(|q| {
+            let _ = q.borrow_mut().lanes.mark_all_drains_pending();
+        });
         if start.elapsed() >= SLICE {
             break;
         }
     }
-    drain_all();
-    if let Some(lane) = QUEUE.with(|q| q.borrow().lanes.next_pending_lane()) {
-        schedule(lane);
+    drain_claimable(start);
+    let next_lane = QUEUE.with(|q| {
+        let q = q.borrow();
+        if q.lanes.has_claimable_drain() {
+            Some(Lane::Foreground)
+        } else {
+            q.lanes.next_pending_lane()
+        }
+    });
+    if let Some(lane) = next_lane {
+        schedule_n(lane, 1);
     }
 }
 
-fn drain_all() {
-    let count = QUEUE.with(|q| q.borrow().drains.len());
-    for i in 0..count {
-        let Some(mut drain) = QUEUE.with(|q| {
-            let mut q = q.borrow_mut();
-            match q.drains.get_mut(i) {
-                Some(slot @ Slot::Ready(_)) => match std::mem::replace(slot, Slot::Out) {
-                    Slot::Ready(drain) => Some(drain),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }) else {
-            continue;
+fn drain_claimable(start: crate::time::Instant) {
+    loop {
+        let Some((idx, mut drain)) = QUEUE.with(|q| q.borrow_mut().lanes.claim_drain()) else {
+            break;
         };
         let served = drain();
         QUEUE.with(|q| {
-            let mut q = q.borrow_mut();
-            if let Some(slot) = q.drains.get_mut(i) {
-                *slot = match served {
-                    Served::Idle => Slot::Ready(drain),
-                    Served::Done => Slot::Gone,
-                };
-            }
+            let _ = q
+                .borrow_mut()
+                .lanes
+                .finish_drain(idx, drain, matches!(served, Served::Done));
         });
-    }
-    // Slots move only while none is out: a fiber running a drain puts it back by its place.
-    QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
-        if !q.drains.iter().any(|s| matches!(s, Slot::Out)) {
-            q.drains.retain(|s| matches!(s, Slot::Ready(_)));
+        if start.elapsed() >= SLICE {
+            break;
         }
-    });
+    }
 }
 
 fn millis(d: Duration) -> i32 {
