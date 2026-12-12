@@ -455,10 +455,10 @@ fn rotation_fps_paces_interval_normalizes_preserves_phase_and_keeps_default() {
     assert_eq!(LoopTrack::new(LoopSpec::rotation(1.0).fps(0.25), 0.0).frame_interval(), Some(1.0));
     for raw in [Cycle::DISPLAY_RATE, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(paced.fps(raw), plain, "raw {raw:?} returns to continuous rotation");
-        let literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: raw }, essential: false };
+        let literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: raw }, essential: false, follow_clock: false };
         assert_eq!(LoopTrack::new(literal, 0.0).frame_interval(), None, "literal {raw:?} normalizes");
     }
-    let small_literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: 0.25 }, essential: false };
+    let small_literal = LoopSpec { period: 1.0, delay: 0.0, kind: LoopKind::RotationPaced { fps: 0.25 }, essential: false, follow_clock: false };
     assert_eq!(LoopTrack::new(small_literal, 0.0).frame_interval(), Some(1.0));
 
     // Retiming between paced, continuous, and other periods/rates preserves presented phase.
@@ -590,6 +590,7 @@ fn slide_fps_paces_normalizes_preserves_easing_phase_and_times() {
             delay: 0.0,
             kind: LoopKind::SlidePaced { from: [0.0, 0.0], to: [-0.5, 0.0], easing: Easing::LINEAR, fps: raw },
             essential: false,
+            follow_clock: false,
         };
         assert_eq!(LoopTrack::new(lit, 0.0).frame_interval(), None, "literal {raw:?}");
     }
@@ -598,6 +599,7 @@ fn slide_fps_paces_normalizes_preserves_easing_phase_and_times() {
         delay: 0.0,
         kind: LoopKind::SlidePaced { from: [0.0, 0.0], to: [-0.5, 0.0], easing: Easing::LINEAR, fps: 0.1 },
         essential: false,
+        follow_clock: false,
     };
     assert_eq!(LoopTrack::new(small_lit, 0.0).frame_interval(), Some(1.0));
 
@@ -873,4 +875,38 @@ fn conic_angle_and_dash_phase_pacing_retime_and_finite_times() {
     assert!((finite_dash.sample(0.75, false) - 0.5).abs() < 1e-6);
     assert!(!finite_dash.active(1.0));
     assert!((finite_dash.sample(1.0, false) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn finite_follow_clock_advances_and_retime_with_times_at_uses_start() {
+    let base = LoopSpec::slide(4.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::LINEAR);
+    let wall = base.follow_clock(true);
+    assert!(!base.follow_clock);
+    assert!(wall.follow_clock);
+
+    // Default finite track ignores advance(); follow_clock(true) advances its timeline.
+    let mut keep = LoopTrack::with_times(base, 1, 0.0);
+    let mut synced = LoopTrack::with_times(wall, 1, 0.0);
+    keep.advance(0.75);
+    synced.advance(0.75);
+    assert!((keep.phase(1.25) - 0.3125).abs() < 1e-9);
+    assert!((synced.phase(1.25) - 0.5).abs() < 1e-9);
+    assert!(!synced.active(3.25), "reaches end after 4.0 s total elapsed (3.25 + 0.75)");
+
+    // Delayed follow_clock finite track also starts sooner after advance().
+    let mut delayed = LoopTrack::with_times(LoopSpec { delay: 2.0, ..wall }, 1, 0.0);
+    delayed.advance(0.75);
+    assert_eq!(delayed.pending_start(1.0), Some(1.25));
+    assert!((delayed.phase(3.25) - 0.5).abs() < 1e-9);
+
+    // retime_with_times_at starts restarted finite tracks at `start` (frame presented time),
+    // not `now` (pre-step time), avoiding double-counting frame `dt`.
+    let mut track = LoopTrack::with_times(wall, 1, 0.0);
+    let shrunk = LoopSpec::slide(2.5, [0.0, 0.0], [-1.0, 0.0])
+        .easing(Easing::LINEAR)
+        .follow_clock(true);
+    track.retime_with_times_at(shrunk, Some(1), 1.0, 1.5);
+    assert_eq!(track.phase(1.5), 0.0, "at presented frame time start=1.5, elapsed must be 0");
+    assert!((track.phase(2.0) - 0.2).abs() < 1e-9);
+    assert!(!track.active(4.0), "finishes cleanly at start + 2.5 = 4.0");
 }

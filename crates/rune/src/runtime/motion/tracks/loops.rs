@@ -171,7 +171,7 @@ impl MotionState {
                         .loops
                         .entry(n.id)
                         .and_modify(|l| {
-                            l.retime_with_times(spec, times, t);
+                            l.retime_with_times_at(spec, times, t, start);
                             l.set_enabled(true, t, lands || l.held(reduced_motion));
                         })
                         .or_insert_with(|| match times {

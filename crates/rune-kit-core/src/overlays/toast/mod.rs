@@ -351,7 +351,9 @@ impl Toast {
                     track = track.instant_changes();
                     let spec = LoopSpec {
                         delay,
-                        ..LoopSpec::slide(period, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::LINEAR)
+                        ..LoopSpec::slide(period, [0.0, 0.0], [-1.0, 0.0])
+                            .easing(Easing::LINEAR)
+                            .follow_clock(true)
                     };
                     row()
                         .key(format!("progress-run-{due_bits:016x}"))
