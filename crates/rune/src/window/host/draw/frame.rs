@@ -1,6 +1,28 @@
 use super::*;
 use super::quiet::loop_step;
 
+/// RAII re-entrancy guard for [`Host::draw_with`], ensuring nested or unwinding draws never
+/// corrupt frame-stage state or double-acquire a drawable.
+pub(super) struct DrawGuard<'a> {
+    pub(super) host: &'a mut Host,
+}
+
+impl<'a> DrawGuard<'a> {
+    pub(super) fn enter(host: &'a mut Host) -> Option<Self> {
+        if host.in_draw {
+            return None;
+        }
+        host.in_draw = true;
+        Some(Self { host })
+    }
+}
+
+impl Drop for DrawGuard<'_> {
+    fn drop(&mut self) {
+        self.host.in_draw = false;
+    }
+}
+
 impl FrameHost for WindowFrame<'_> {
     type Drawable = wgpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
@@ -344,7 +366,10 @@ impl FrameHost for WindowFrame<'_> {
             return;
         };
         #[cfg(target_os = "macos")]
-        l.set_live_resize(self.resizing && self.state.live_resize);
+        {
+            let in_live_resize = !self.state.hidden && crate::platform::macos::in_live_resize(&l.window);
+            l.set_live_resize(self.resizing && in_live_resize);
+        }
         // Acquire before latching live values so a drawable wait cannot age the input.
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]

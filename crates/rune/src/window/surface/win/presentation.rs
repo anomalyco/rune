@@ -436,4 +436,15 @@ impl Win {
             self.native.materials.set_live(&self.window, surface, on);
         }
     }
+
+    /// Presents a single synchronous non-live-resize frame (macOS zoom / un-zoom animation or
+    /// cross-display scale change) inside AppKit's active Core Animation transaction. Callers
+    /// pair `true` and `false` through an RAII guard so steady-state async presentation always
+    /// resumes immediately afterward when no other `PresentFlag` owner needs transactions.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn set_sync_resize_transaction(&mut self, on: bool) {
+        if let Some(surface) = &self.surface {
+            self.native.materials.set_sync_resize(surface, on);
+        }
+    }
 }

@@ -12,6 +12,9 @@ pub(in crate::window) use keys::window_key_fallback;
 #[cfg(test)]
 pub(in crate::window) use keys::{is_windows_close_chord, resolve_window_key_fallback};
 #[cfg(test)]
+#[path = "geometry_tests.rs"]
+mod geometry_tests;
+#[cfg(test)]
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;

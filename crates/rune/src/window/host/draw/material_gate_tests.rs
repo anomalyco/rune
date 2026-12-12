@@ -99,6 +99,7 @@ fn macos_material_sync_respects_other_transaction_owners_and_pending_unmount_hid
         (|f: &mut PresentFlag, on| f.moving(on)) as fn(&mut PresentFlag, bool) -> Option<bool>,
         |f, on| f.live(on),
         |f, on| f.launch(on),
+        |f, on| f.sync_resize(on),
     ] {
         assert_eq!(set(&mut flag, true), Some(true));
         assert!(materials_require_sync(Mode::Synced, true, true, true, static_frames, flag));

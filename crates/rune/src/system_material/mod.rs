@@ -497,8 +497,9 @@ pub(crate) fn materials_require_sync(
 }
 
 /// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame,
-/// a live resize, and a newly created window's order-in launch frame all need. One owner, so none
-/// turns it off under another.
+/// a live resize, a synchronous non-live resize (such as macOS zoom / un-zoom animations), and a
+/// newly created window's order-in launch frame all need. One owner, so none turns it off under
+/// another.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PresentFlag {
@@ -508,6 +509,7 @@ pub(crate) struct PresentFlag {
     dot_cycles: bool,
     live: bool,
     launch: bool,
+    sync_resize: bool,
     written: bool,
 }
 
@@ -555,8 +557,22 @@ impl PresentFlag {
         self.write()
     }
 
+    /// A synchronous non-live-resize redraw (such as macOS zoom / un-zoom frame animation or
+    /// cross-display scale change) is presenting one frame inside AppKit's current Core Animation
+    /// transaction. The value to write, when it changed.
+    pub(crate) fn sync_resize(&mut self, on: bool) -> Option<bool> {
+        self.sync_resize = on;
+        self.write()
+    }
+
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.native_views || self.dot_cycles || self.live || self.launch;
+        let on = self.moving
+            || self.materials
+            || self.native_views
+            || self.dot_cycles
+            || self.live
+            || self.launch
+            || self.sync_resize;
         (on != self.written).then(|| { self.written = on; on })
     }
 }
