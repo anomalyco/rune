@@ -287,6 +287,7 @@ impl EmitCtx<'_> {
             committed: self.empty_committed,
             committed_lists: self.empty_committed,
             committed_siblings: None,
+            parked: None,
             retained: None,
             pending: std::mem::take(&mut self.pending),
             reused: std::mem::take(&mut self.reused),

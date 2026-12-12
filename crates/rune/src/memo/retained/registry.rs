@@ -169,6 +169,16 @@ impl RetainedRegistry {
             && self.mounted.get(&id).is_some_and(|m| m.path == path)
     }
 
+    /// Whether `id` is staged at `path` in the current pass without duplication (regardless of
+    /// whether it was mounted in the immediately previous commit), for parked sibling remounts.
+    #[inline]
+    pub(crate) fn is_staged_at_path(&self, id: u64, path: &str) -> bool {
+        self.staged
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|staged| !staged.duplicate_in_pass && staged.path == path)
+    }
+
     /// Whether any region staged during the current rebuild pass sits strictly beneath `prefix`.
     #[inline]
     pub(crate) fn has_staged_under(&self, prefix: &str) -> bool {

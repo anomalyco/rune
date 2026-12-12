@@ -306,7 +306,7 @@ impl MemoCache {
     /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries` or
     /// `self.digest_entries`, reusing `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
     pub(super) fn prune_flattened(&mut self) {
-        if self.flattened.is_empty() && self.flattened_siblings.is_empty() {
+        if self.flattened.is_empty() && self.flattened_siblings.is_empty() && self.parked.is_empty() {
             return;
         }
         self.live_ids_scratch.clear();
@@ -318,6 +318,8 @@ impl MemoCache {
         );
         self.flattened.retain(|id, _| self.live_ids_scratch.contains(id));
         self.flattened_siblings.retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
+        let live = &self.live_ids_scratch;
+        self.parked.retain_built_ids(|id| live.contains(&id));
         self.live_ids_scratch.clear();
         self.sync_tables_gauge();
     }
@@ -655,6 +657,7 @@ impl MemoCache {
     /// Flushes all cold (unmounted) entries and shrinks table/scratch capacities to live bounds.
     pub(crate) fn rest(&mut self) {
         self.flush_cold();
+        self.clear_parked();
         self.shrink_sparse();
         super::reads::trim_dep_scratch_pool();
     }

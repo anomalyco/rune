@@ -663,6 +663,7 @@ impl Measurement<'_> {
                     committed: &self.memo.flattened,
                     committed_lists: &self.memo.flattened_lists,
                     committed_siblings: Some(&self.memo.flattened_siblings),
+                    parked: Some((&self.memo.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
                     reused,
@@ -705,7 +706,10 @@ impl Measurement<'_> {
                     n.set_virtual_mount(quiet);
                 }
             }
-            if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }
+            if self.committing {
+                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &taffy, &pending, self.text_epoch, self.commits);
+                release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
+            }
             taffy.finish_flatten();
             let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
             break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height };
