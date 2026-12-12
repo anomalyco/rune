@@ -1,0 +1,1 @@
+- Web: `rune-render` now compiles cleanly on threaded `wasm32` (`+atomics`) builds by pinning `ManagedHeadTexture`'s `!Send + !Sync` `wgpu::Texture` handles to their owning thread with a lock-free per-owner disposal inbox and explicit teardown hooks instead of gating `unsafe impl Send / Sync` on single-threaded `wasm32`.

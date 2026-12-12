@@ -37,6 +37,10 @@ pub use block_hash::{
 pub use compressed::ImageSlotTexture;
 #[cfg(any(target_os = "macos", target_os = "android"))]
 pub use head_control::PlainSubmitPinGuard;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use head_control::on_wasm_device_teardown;
+#[doc(hidden)]
+pub use head_control::{clear_current_thread_head_textures, drain_pending_head_drops};
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};

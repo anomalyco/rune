@@ -752,6 +752,8 @@ impl Drop for DevicePipelineGuard {
     fn drop(&mut self) {
         if self.cache.release_owner() {
             self.cache.evict();
+            #[cfg(target_arch = "wasm32")]
+            crate::upload::on_wasm_device_teardown(with_registry(|r| r.iter().any(|(_, w)| w.upgrade().is_some_and(|c| !c.is_evicted()))));
             #[cfg(not(target_arch = "wasm32"))]
             self.cache.pinned_coordinator.shutdown_and_join();
             #[cfg(any(target_os = "android", target_os = "linux"))]
