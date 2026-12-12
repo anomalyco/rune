@@ -29,7 +29,7 @@ impl Damage {
             swap,
             atlas,
             fade_stops,
-            whole_frames(),
+            self.effective_whole_frames(),
         )
     }
 
@@ -97,7 +97,7 @@ impl Damage {
             atlas,
             fade_stops,
             in_place,
-            whole_frames(),
+            self.effective_whole_frames(),
         )
     }
 
@@ -135,7 +135,7 @@ impl Damage {
             atlas,
             fade_stops,
             in_place,
-            whole_frames(),
+            self.effective_whole_frames(),
             &[],
             skip_prefix,
             allow_scroll,
@@ -170,7 +170,7 @@ impl Damage {
             atlas,
             fade_stops,
             in_place,
-            whole_frames(),
+            self.effective_whole_frames(),
             dirty_images,
             skip_prefix,
             allow_scroll,
@@ -203,7 +203,7 @@ impl Damage {
             atlas,
             fade_stops,
             in_place,
-            whole_frames(),
+            self.effective_whole_frames(),
             dirty_images,
             skip_prefix,
         )

@@ -146,6 +146,68 @@ pub(crate) fn plan_canvas_wake(
     }
 }
 
+/// What one web canvas should do when `StartCause::ResumeTimeReached` wakes the event loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebTimerResumeAction {
+    /// Neither a frame/app timer nor a dirty `on_rest` hook needs a wake: stay idle (zero rAF).
+    Idle,
+    /// Canvas is hidden, suspended, or occluded and has a due timer wake: step `covered_wake()`.
+    CoveredWake,
+    /// Canvas is visible and either has a due timer wake or `on_rest` dirtied the view: arm rAF.
+    RequestRedraw,
+}
+
+/// Decides how one web canvas responds to `StartCause::ResumeTimeReached` after stepping
+/// `RestEvent::Woke { now }` (`rest_dirty` is whether `App::on_rest` / `App::on_active_trim`
+/// marked the view stale).
+///
+/// When only the 10 s visible-idle `Rest` deadline expired and `on_rest` returned `false` (with no
+/// frame or app timer due), returns [`WebTimerResumeAction::Idle`] so idle VRAM reclamation
+/// completes silently with zero spurious `requestAnimationFrame` redraws.
+#[inline]
+pub(crate) fn plan_timer_resume(
+    raf: WebRafState,
+    hidden: bool,
+    suspended: bool,
+    frame_deadline: Option<f64>,
+    elapsed: f64,
+    polled_at: f64,
+    rest_dirty: bool,
+) -> WebTimerResumeAction {
+    let covered = web_timer_wake_covered(raf, hidden, suspended);
+    let frame_due = frame_deadline.is_some_and(|deadline| {
+        let target = if covered {
+            super::web_hidden_timer_target(deadline, polled_at)
+        } else {
+            deadline
+        };
+        target <= elapsed + 1e-4
+    });
+    if covered {
+        if frame_due {
+            WebTimerResumeAction::CoveredWake
+        } else {
+            WebTimerResumeAction::Idle
+        }
+    } else if frame_due || rest_dirty {
+        WebTimerResumeAction::RequestRedraw
+    } else {
+        WebTimerResumeAction::Idle
+    }
+}
+
+/// Merges an optional `Rest::wake_deadline` (`Instant`) into an optional earliest `Instant`.
+#[inline]
+pub(crate) fn merge_earliest_instant(
+    earliest: Option<crate::time::Instant>,
+    candidate: Option<crate::time::Instant>,
+) -> Option<crate::time::Instant> {
+    match (earliest, candidate) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 #[cfg(test)]
 #[path = "raf_wake_tests.rs"]
 mod tests;

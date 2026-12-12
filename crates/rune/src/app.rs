@@ -131,7 +131,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) keep_visible_during_quit_cleanup: bool,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
@@ -212,6 +212,7 @@ pub struct App<S: 'static> {
     pub(crate) wide_color_depth: crate::WideColorDepth,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
+    pub(crate) whole_frames: bool,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
@@ -355,6 +356,7 @@ impl<S: 'static> App<S> {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            whole_frames: false,
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),

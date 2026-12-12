@@ -353,7 +353,7 @@ impl IslandManager {
     /// Returns the earliest pending timer wake across all mounted islands, requesting immediate
     /// redraws for any visible idle island whose deadline has already arrived while avoiding
     /// `ControlFlow::WaitUntil` churn for visible islands with an armed rAF redraw.
-    pub(super) fn earliest_deadline(&self) -> Option<Instant> {
+    pub(super) fn earliest_deadline(&self, now: Instant) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         for slot in &self.slots {
             let mut needs_redraw = false;
@@ -378,11 +378,13 @@ impl IslandManager {
                     }
                     web_math::raf_wake::CanvasWakeAction::WaitUntil(target) => {
                         let at = wall_start + Duration::from_secs_f64(target.max(0.0));
-                        if earliest.is_none_or(|best| at < best) {
-                            earliest = Some(at);
-                        }
+                        earliest = web_math::raf_wake::merge_earliest_instant(earliest, Some(at));
                     }
                 }
+                earliest = web_math::raf_wake::merge_earliest_instant(
+                    earliest,
+                    r.rest.wake_deadline(r.raf_wake == web_math::raf_wake::WebRafState::Armed, now),
+                );
             }
             if needs_redraw {
                 slot.window.request_redraw();
@@ -391,32 +393,37 @@ impl IslandManager {
         earliest
     }
 
-    /// Wakes every island whose timer deadline is due when `ResumeTimeReached` fires.
-    pub(super) fn resume_timers(&mut self) {
+    /// Steps visible-idle rest and wakes every island whose timer deadline is due when
+    /// `ResumeTimeReached` fires.
+    pub(super) fn resume_timers(&mut self, now: Instant) {
         let mut to_unmount = Vec::new();
         for slot in &self.slots {
             let mut running = slot.running.borrow_mut();
             let Some(r) = &mut *running else { continue };
+            let rest_dirty = r.step_rest(crate::window::RestEvent::Woke { now });
             let rt = r.app.rt();
             let Some(wall_start) = rt.wall_start else { continue };
-            let Some(deadline) = r.merged_wake_deadline() else { continue };
-            let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, !slot.shared.is_visible(), r.suspended);
-            let target = if covered {
-                web_math::web_hidden_timer_target(deadline, rt.polled_at())
-            } else {
-                deadline
-            };
-            if target > wall_start.elapsed().as_secs_f64() + 1e-4 {
-                continue;
-            }
-            if covered {
-                r.app.covered_wake();
-                r.commit_requests(&slot.window);
-                if r.app.rt_mut().shell_request.take().is_some() {
-                    to_unmount.push(slot.id);
+            let action = web_math::raf_wake::plan_timer_resume(
+                r.raf_wake,
+                !slot.shared.is_visible(),
+                r.suspended,
+                r.merged_wake_deadline(),
+                wall_start.elapsed().as_secs_f64(),
+                rt.polled_at(),
+                rest_dirty,
+            );
+            match action {
+                web_math::raf_wake::WebTimerResumeAction::Idle => {}
+                web_math::raf_wake::WebTimerResumeAction::CoveredWake => {
+                    r.app.covered_wake();
+                    r.commit_requests(&slot.window);
+                    if r.app.rt_mut().shell_request.take().is_some() {
+                        to_unmount.push(slot.id);
+                    }
                 }
-            } else {
-                r.request_redraw(&slot.window);
+                web_math::raf_wake::WebTimerResumeAction::RequestRedraw => {
+                    r.request_redraw(&slot.window);
+                }
             }
         }
         for id in to_unmount {

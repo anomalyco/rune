@@ -150,6 +150,7 @@ pub struct WebIsland<S> {
     pub(crate) transparent: bool,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
+    pub(crate) whole_frames: Option<bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ready: Option<OnIslandReady>,
@@ -167,6 +168,7 @@ impl<S: 'static> WebIsland<S> {
             transparent: false,
             click_through_empty: false,
             preserve_host_focus: false,
+            whole_frames: None,
             on_key: None,
             on_focus: None,
             on_ready: None,
@@ -210,6 +212,22 @@ impl<S: 'static> WebIsland<S> {
     pub fn preserve_host_focus(mut self, enabled: bool) -> Self {
         self.preserve_host_focus = enabled;
         self
+    }
+
+    /// Always redraw and present whole frames on this island's canvas instead of maintaining a
+    /// retained `"last frame"` partial-redraw texture, overriding the primary app's
+    /// [`crate::App::whole_frames`] setting.
+    ///
+    /// `globalThis.RUNE_WHOLE_FRAMES` still overrides this setting at runtime.
+    pub fn whole_frames(mut self, enabled: bool) -> Self {
+        self.whole_frames = Some(enabled);
+        self
+    }
+
+    /// Effective `whole_frames` policy for this island given the primary app's inherited default.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn effective_whole_frames(&self, inherited: bool) -> bool {
+        self.whole_frames.unwrap_or(inherited)
     }
 
     /// Unhandled key callback scoped to this island's canvas focus.

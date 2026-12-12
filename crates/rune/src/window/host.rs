@@ -117,6 +117,8 @@ pub(crate) struct Host {
     pub(in crate::window) wide_color_depth: crate::WideColorDepth,
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
+    /// Per-window whole-frame redraw policy (`App::whole_frames`, default `false`).
+    pub(in crate::window) whole_frames: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,

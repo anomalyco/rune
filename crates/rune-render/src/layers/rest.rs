@@ -423,16 +423,7 @@ impl Renderer {
             resident.remove(&rt.key.node);
         }
         self.layers.trim_spare(0);
-        #[cfg(not(target_arch = "wasm32"))]
         let released_damage = if all { self.release_damage_retained() } else { self.trim_damage_idle() };
-        #[cfg(target_arch = "wasm32")]
-        let released_damage = if all {
-            let had_damage = self.retained_damage_residency().is_some();
-            self.release_damage_copy();
-            had_damage
-        } else {
-            false
-        };
         self.release_gpu_timer();
         if all {
             if evict_active_caches {

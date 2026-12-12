@@ -342,7 +342,7 @@ impl Browser {
                 return false;
             }
             let side = made.and_then(|ready| {
-                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
+                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.whole_frames, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
             });
             match side {
                 Ok(side) => {

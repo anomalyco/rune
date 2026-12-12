@@ -10,6 +10,8 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) srgb_blend: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) whole_frames: bool,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
@@ -43,6 +45,7 @@ impl Default for SharedWindowDefaults {
             font_smoothing: crate::FontSmoothing::default(),
             srgb_blend: true,
             vsync: true,
+            whole_frames: false,
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
@@ -73,6 +76,7 @@ impl SharedWindowDefaults {
             font_smoothing: app.runtime.font_smoothing,
             srgb_blend: app.runtime.srgb_blend,
             vsync: app.vsync,
+            whole_frames: app.whole_frames,
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,

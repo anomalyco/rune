@@ -93,7 +93,7 @@ pub(in crate::window) fn install_cpu_win(
         corners: None,
         timer_frame: TimerFrame::default(),
         loop_frame: LoopFrame::default(),
-        damage: Default::default(),
+        damage: crate::window::damage::Damage::with_whole_frames(host.whole_frames),
         presented: None,
         #[cfg(target_os = "windows")]
         covered_draw: CoveredDraw::Current,

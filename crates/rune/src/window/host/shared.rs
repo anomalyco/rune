@@ -13,6 +13,7 @@ use crate::window::WindowHandle;
 
 pub(super) struct SharedFrameConfig<S: 'static> {
     pub(super) vsync: bool,
+    pub(super) whole_frames: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
@@ -27,6 +28,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
     window_key: &str,
 ) -> SharedFrameConfig<S> {
     let vsync = spec.vsync.unwrap_or(defaults.vsync);
+    let whole_frames = spec.whole_frames.unwrap_or(defaults.whole_frames);
     let ambient_period = spec.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = spec.unfocused_period.unwrap_or(defaults.unfocused_period);
     let on_frame_drawn = spec
@@ -63,6 +65,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
     );
     SharedFrameConfig {
         vsync,
+        whole_frames,
         ambient_period,
         unfocused_period,
         on_frame_drawn,
@@ -101,6 +104,7 @@ impl Host {
 
         let SharedFrameConfig {
             vsync,
+            whole_frames,
             ambient_period,
             unfocused_period,
             on_frame_drawn,
@@ -256,6 +260,7 @@ impl Host {
                 wide_color_blend: crate::WideColorBlend::Linear,
                 wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
+                whole_frames,
                 native_handle,
                 hooks,
                 on_frame_encoded,

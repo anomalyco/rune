@@ -237,7 +237,7 @@ impl IslandManager {
             let fit_height = pending.fit_height;
             let keep_awake = pending.keep_awake;
             let confirm_leave = pending.confirm_leave;
-            let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
+            let (transparent, whole_frames, click_through_empty, preserve_host_focus) = (pending.transparent, pending.whole_frames, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
             let window_key = pending.window_key.clone();
@@ -321,6 +321,7 @@ impl IslandManager {
                 physical,
                 app.rt_mut(),
                 transparent,
+                whole_frames,
                 gpu_loss_policy,
                 slot.lost.clone(),
                 proxy.clone(),
@@ -367,7 +368,7 @@ impl IslandManager {
             let mut run = Running {
                 draw: Draw::Gpu(side), app, shared: slot.shared.clone(), proxy: proxy.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
-                suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
+                suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), rest: crate::window::Rest::default(), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,

@@ -131,15 +131,33 @@ impl WebWindows {
         }
     }
 
-    /// Releases every per-window GPU `Renderer` (on GPU loss, fallback to CPU, or teardown) and
-    /// hands each live window's glyph/image atlases back to the CPU painter.
+    /// Periodic soft trim of retained CPU and GPU caches on every live in-canvas window/overlay
+    /// slot during sustained active drawing.
+    pub(super) fn trim_unused(&mut self) {
+        let cpu_slots = &mut self.cpu;
+        let gpu_slots = &mut self.gpu;
+        self.manager.for_each_slot_rt_mut(|idx, rt| {
+            rt.trim_unused();
+            if let Some(slot) = cpu_slots.get_mut(idx).and_then(Option::as_mut) {
+                slot.painter.trim_unused(&mut rt.text.atlas.resident_caches);
+            }
+            if let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) {
+                slot.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+                slot.renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
+                let atlas = &mut rt.text.atlas;
+                let resident = &atlas.resident_caches;
+                atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+            }
+        });
+    }
+
     /// Releases retained CPU painter caches and scratch buffers on every live in-canvas
-    /// window/overlay slot when the browser tab is hidden.
-    pub(super) fn give_back_cpu(&mut self) {
+    /// window/overlay slot (`all == false` on visible idle rest; `all == true` on tab hide).
+    pub(super) fn give_back_cpu(&mut self, all: bool) {
         let mut resident = std::collections::HashMap::new();
         let mut dropped_active = false;
         for slot in self.cpu.iter_mut().flatten() {
-            dropped_active |= slot.painter.give_back(true, &mut resident);
+            dropped_active |= slot.painter.give_back(all, &mut resident);
         }
         if dropped_active {
             self.manager.for_each_rt_mut(|rt| {
@@ -149,9 +167,9 @@ impl WebWindows {
         }
     }
 
-    /// Releases retained GPU layer targets, image pages, backdrops, shaders, and upload staging
-    /// chunks on every live in-canvas window/overlay slot when the browser tab is hidden.
-    pub(super) fn give_back_gpu(&mut self) {
+    /// Releases retained GPU layer targets, image pages, backdrops, shaders, and (when `all`)
+    /// upload staging chunks on every live in-canvas window/overlay slot.
+    pub(super) fn give_back_gpu(&mut self, all: bool) {
         if !self.gpu.iter().any(Option::is_some) {
             return;
         }
@@ -160,14 +178,18 @@ impl WebWindows {
             let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) else {
                 return;
             };
-            let had_images = !rt.images.pages.is_empty();
+            let had_images = all && !rt.images.pages.is_empty();
             let caches_before = rt.text.atlas.resident_caches.len();
             let tiles_before = rt.text.atlas.resident_cache_tiles.len();
-            rt.drop_images();
+            if all {
+                rt.drop_images();
+            }
             rt.rest();
             slot.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
-            let _ = slot.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
-            slot.renderer.trim_uploads();
+            let _ = slot.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+            if all {
+                slot.renderer.trim_uploads();
+            }
             let atlas = &mut rt.text.atlas;
             let resident = &atlas.resident_caches;
             atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
@@ -177,7 +199,9 @@ impl WebWindows {
                 rt.invalidate();
             }
         });
-        self.staged = Vec::new();
+        if all {
+            self.staged = Vec::new();
+        }
     }
 
     pub(super) fn poll_gpu_checks(&mut self, gpu: &crate::render::Gpu) -> bool {

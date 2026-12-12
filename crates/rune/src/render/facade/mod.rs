@@ -544,7 +544,6 @@ impl Renderer {
         self.core.release_pipeline_cache();
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trim_unused(
         &mut self,

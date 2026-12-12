@@ -206,7 +206,7 @@ impl CpuPainter {
     }
 
     /// Active soft trim: drops cold layers/unused scratch and shrinks oversized buffers (2×).
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn trim_unused(&mut self, resident: &mut HashMap<u64, u64>) {
         self.layer_cache.trim_unused(resident);
         self.image_stamps.trim_unused();

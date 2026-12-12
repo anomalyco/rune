@@ -81,6 +81,29 @@ fn shared_window_vsync_inherits_primary_app_and_allows_per_window_override() {
 }
 
 #[test]
+fn shared_window_whole_frames_inherits_primary_app_and_allows_per_window_override() {
+    let app_default = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view));
+    let app_whole = App::new(AppSpec::new("main", (200.0, 120.0), || (), unit_view)).whole_frames(true);
+
+    let defaults_off = SharedWindowDefaults::from_app(&app_default);
+    let defaults_on = SharedWindowDefaults::from_app(&app_whole);
+    assert!(!defaults_off.whole_frames, "App::whole_frames defaults to false");
+    assert!(defaults_on.whole_frames, "SharedWindowDefaults must capture App::whole_frames(true)");
+
+    let mut inherit_off = SharedWindowSpec::new("w1", "W1", (100.0, 80.0), unit_view);
+    assert!(!take_shared_frame_config(&mut inherit_off, &defaults_off, "w1").whole_frames);
+
+    let mut inherit_on = SharedWindowSpec::new("w2", "W2", (100.0, 80.0), unit_view);
+    assert!(take_shared_frame_config(&mut inherit_on, &defaults_on, "w2").whole_frames);
+
+    let mut override_off = SharedWindowSpec::new("w3", "W3", (100.0, 80.0), unit_view).whole_frames(false);
+    assert!(!take_shared_frame_config(&mut override_off, &defaults_on, "w3").whole_frames);
+
+    let mut override_on = SharedWindowSpec::new("w4", "W4", (100.0, 80.0), unit_view).whole_frames(true);
+    assert!(take_shared_frame_config(&mut override_on, &defaults_off, "w4").whole_frames);
+}
+
+#[test]
 fn shared_window_ambient_and_unfocused_fps_inherit_primary_and_allow_override() {
     use std::time::Duration;
     use crate::app::ambient_period_from_fps;

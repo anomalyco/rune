@@ -106,6 +106,19 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         window_backdrop(backdrop: crate::WindowBackdrop) => window_backdrop;
+        /// Always redraw and present whole frames instead of maintaining a retained `"last frame"`
+        /// partial-redraw texture (default `false`).
+        ///
+        /// Useful on memory-constrained web or high-DPI surfaces that animate full-viewport scenes
+        /// (where a viewport-sized `"last frame"` texture would not pay off), or when verifying
+        /// partial-redraw output. Shared windows ([`crate::SharedWindowSpec::whole_frames`]) and
+        /// shared web islands ([`crate::WebIsland::whole_frames`]) inherit this setting unless
+        /// overridden explicitly.
+        ///
+        /// `RUNE_WHOLE_FRAMES` (native environment variable) or `globalThis.RUNE_WHOLE_FRAMES`
+        /// (web) overrides this setting at runtime (`1`/`true`/`on` forces whole frames;
+        /// `0`/`false`/`off` re-enables partial redraws).
+        whole_frames(enabled: bool) => whole_frames;
     }
 
     app_setters! { @opt

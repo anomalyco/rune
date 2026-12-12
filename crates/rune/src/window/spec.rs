@@ -233,6 +233,9 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         window_backdrop(backdrop: crate::WindowBackdrop);
+        /// Always redraw and present whole frames on this window instead of maintaining a
+        /// retained `"last frame"` partial-redraw texture, like [`App::whole_frames`].
+        whole_frames(enabled: bool);
         /// Send `Key::Modifier` presses and releases to this window, like `App::modifier_keys`.
         modifier_keys();
         /// Deliver hardware media transport keys ([`Key::Media`](crate::Key::Media)) to this window, like [`App::media_keys`](crate::App::media_keys).

@@ -64,6 +64,7 @@ fn make_pair(poll: Option<fn(&mut CounterState, f64, &mut crate::Tx) -> bool>) -
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        whole_frames: false,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,
@@ -285,6 +286,7 @@ fn shared_web_island_exposes_canvas_id_as_window_key() {
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        whole_frames: false,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,
@@ -399,6 +401,7 @@ fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        whole_frames: false,
     };
     let mut island_a = SharedIslandRuntime::from_primary(
         rt,
