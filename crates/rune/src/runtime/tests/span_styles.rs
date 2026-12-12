@@ -3,15 +3,19 @@
 //! `El::span_features_css` / `El::font_features`), and per-script fallback fonts
 //! (`App::script_fallback`, `Tx::set_script_fallback`, `Runtime::set_script_fallback`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use parley::PositionedLayoutItem;
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
 use super::*;
-use crate::el::{col, text};
-use crate::{App, AppSpec, Direction, Env, Family, Runtime, ScriptTag, SpanFamily, SpanStyle, TextCase, TextStyle};
+use crate::edit::{Ime, Key, KeyEvent, Mods, TextEdit};
+use crate::el::{col, text, text_input};
+use crate::{
+    App, AppSpec, Color, Direction, Env, Family, LineHeightMode, Runtime, ScriptTag, SpanFamily,
+    SpanStyle, TextCase, TextStyle,
+};
 
 const INTER: &[u8] = include_bytes!("../../../assets/web/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
@@ -479,4 +483,465 @@ fn family_features_on_app_tx_and_runtime_scope_to_family_and_rebuild_memos() {
     assert_eq!(BUILDS.get(), b0 + 3);
     assert_eq!(glyph_ids_in(single_layout(&rt, "t"), 1..2), plex_0_without_inter_default);
     crate::text::clear_family_features();
+}
+
+#[test]
+fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_wrap_and_copy() {
+    const SINGLE_TEXT: &str = "Use `iiii 0` now";
+    const MULTI_TEXT: &str = "Prose line with `iiii 0` and trailing words\nSecond `code 0` line";
+    let single_code_start = SINGLE_TEXT.find("iiii 0").unwrap();
+    let single_code_end = single_code_start + "iiii 0".len();
+    let multi_p0_code_start = MULTI_TEXT.find("iiii 0").unwrap();
+    let multi_p0_code_end = multi_p0_code_start + "iiii 0".len();
+    let multi_p1_offset = MULTI_TEXT.find('\n').unwrap() + 1;
+    let multi_p1_code_start = MULTI_TEXT.find("code 0").unwrap();
+    let multi_p1_code_end = multi_p1_code_start + "code 0".len();
+
+    struct State {
+        plain: TextEdit,
+        single: TextEdit,
+        multi: TextEdit,
+        empty: TextEdit,
+        single_range: Range<usize>,
+        sel_rects: RefCell<Vec<[f32; 4]>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        *s.sel_rects.borrow_mut() = cx.field_selection_rects("single");
+        let style = TextStyle::new(16.0, 400.0).lh(22.0);
+        let p0_start = MULTI_TEXT.find("iiii 0").unwrap();
+        let p0_end = p0_start + "iiii 0".len();
+        let p1_start = MULTI_TEXT.find("code 0").unwrap();
+        let p1_end = p1_start + "code 0".len();
+        col().w(360.0).gap(8.0)
+            .child(text_input(&s.plain, style).single_line().key("plain").w(340.0))
+            .child(
+                text_input(&s.single, style)
+                    .single_line()
+                    .key("single")
+                    .w(340.0)
+                    .span_style(
+                        SpanStyle::new(s.single_range.start, s.single_range.end)
+                            .family("Missing Font, IBM Plex Mono")
+                            .feature(*b"zero", 1)
+                            .baseline_offset(4.0)
+                            .expand_line_height(true)
+                            .line_height_mode(LineHeightMode::FontMetrics),
+                    )
+                    .on_edit(|st: &mut State| &mut st.single),
+            )
+            .child(
+                text_input(&s.multi, style)
+                    .key("multi")
+                    .w(150.0)
+                    .span_family(p0_start..p0_end, SpanFamily::Mono)
+                    .span_style(
+                        SpanStyle::new(p1_start, p1_end)
+                            .family("IBM Plex Mono")
+                            .feature(*b"zero", 1),
+                    )
+                    .on_edit(|st: &mut State| &mut st.multi),
+            )
+            .child(
+                text_input(&s.empty, style)
+                    .single_line()
+                    .key("empty")
+                    .w(200.0)
+                    .placeholder("Placeholder text", Color::WHITE)
+                    .span_family(0..4, "IBM Plex Mono"),
+            )
+    }
+
+    let ts = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        State {
+            plain: TextEdit::new(SINGLE_TEXT),
+            single: TextEdit::new(SINGLE_TEXT),
+            multi: TextEdit::new(MULTI_TEXT),
+            empty: TextEdit::new(""),
+            single_range: single_code_start..single_code_end,
+            sel_rects: RefCell::new(Vec::new()),
+        },
+        view,
+        (380.0, 260.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    rt.frame(0.0);
+
+    // 1. Vertical line-box overrides are stripped on text_input while family + features stay.
+    let single_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("single")).unwrap();
+    let stored = &single_node.text().unwrap().cold.span_styles;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].span_family(), Some(&SpanFamily::Named("Missing Font, IBM Plex Mono".into())));
+    assert_eq!(stored[0].span_features(), &[(*b"zero", 1)]);
+    assert_eq!(stored[0].span_baseline_offset(), None);
+    assert_eq!(stored[0].span_expand_line_height(), None);
+    assert_eq!(stored[0].span_line_height_mode(), None);
+
+    // 2. Single-line shaping resolves the CSS family list onto IBM Plex Mono for the code span only.
+    let plain_l = single_layout(&rt, "plain");
+    let single_l = single_layout(&rt, "single");
+    assert_eq!(families_in(plain_l, 0..SINGLE_TEXT.len()), vec!["Inter"]);
+    assert_eq!(families_in(single_l, 0..single_code_start), vec!["Inter"]);
+    assert_eq!(families_in(single_l, single_code_start..single_code_end), vec!["IBM Plex Mono"]);
+    assert_eq!(families_in(single_l, single_code_end..SINGLE_TEXT.len()), vec!["Inter"]);
+
+    // 3. Multi-line ParagraphLayout wraps paragraph 0 and shapes both paragraphs' monospace spans.
+    let multi_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("multi")).unwrap();
+    let crate::text::TextLayout::Paragraphs(paras) = multi_node.text_layout().unwrap() else {
+        panic!("expected Paragraphs layout for multi-line text_input");
+    };
+    assert_eq!(paras.paragraphs.len(), 2);
+    assert!(paras.paragraphs[0].layout.lines().count() >= 2, "constrained width must soft-wrap paragraph 0");
+    assert_eq!(families_in(&paras.paragraphs[0].layout, 0..multi_p0_code_start), vec!["Inter"]);
+    assert_eq!(
+        families_in(&paras.paragraphs[0].layout, multi_p0_code_start..multi_p0_code_end),
+        vec!["IBM Plex Mono"],
+    );
+    let p1_local_start = multi_p1_code_start - multi_p1_offset;
+    let p1_local_end = multi_p1_code_end - multi_p1_offset;
+    assert_eq!(families_in(&paras.paragraphs[1].layout, 0..p1_local_start), vec!["Inter"]);
+    assert_eq!(families_in(&paras.paragraphs[1].layout, p1_local_start..p1_local_end), vec!["IBM Plex Mono"]);
+    assert_ne!(
+        glyph_ids_in(&paras.paragraphs[0].layout, multi_p0_code_end - 1..multi_p0_code_end),
+        glyph_ids_in(&paras.paragraphs[1].layout, p1_local_end - 1..p1_local_end),
+        "OpenType `zero` on paragraph 1's monospace span must select slashed zero",
+    );
+    assert_eq!(
+        glyph_ids_in(single_l, single_code_end - 1..single_code_end),
+        glyph_ids_in(&paras.paragraphs[1].layout, p1_local_end - 1..p1_local_end),
+    );
+
+    // 4. Caret X/Y reflects wider monospace advance without vertical line-box drift.
+    let plain_flow = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().text_layout().unwrap().view();
+    let single_flow = single_node.text_layout().unwrap().view();
+    let plain_c5 = plain_flow.caret(single_code_start, parley::Affinity::Downstream, 1.0);
+    let plain_c11 = plain_flow.caret(single_code_end, parley::Affinity::Downstream, 1.0);
+    let single_c5 = single_flow.caret(single_code_start, parley::Affinity::Downstream, 1.0);
+    let single_c11 = single_flow.caret(single_code_end, parley::Affinity::Downstream, 1.0);
+    assert!((single_c5.x0 - plain_c5.x0).abs() < 0.5, "prefix advance must match Inter");
+    assert!(
+        single_c11.x0 > plain_c11.x0 + 4.0,
+        "monospace `iiii 0` must advance further than Inter: single={} plain={}",
+        single_c11.x0,
+        plain_c11.x0,
+    );
+    assert!((single_c11.y0 - plain_c11.y0).abs() < 0.5, "line-box Y must stay identical");
+    assert!((single_c11.y1 - plain_c11.y1).abs() < 0.5, "line-box height must stay identical");
+
+    // Multi-line paragraph 1 caret sits below soft-wrapped paragraph 0.
+    let multi_flow = multi_node.text_layout().unwrap().view();
+    let multi_c_p0 = multi_flow.caret(multi_p0_code_start, parley::Affinity::Downstream, 1.0);
+    let multi_c_p1 = multi_flow.caret(multi_p1_code_start, parley::Affinity::Downstream, 1.0);
+    assert!(multi_c_p1.y0 > multi_c_p0.y0 + 20.0, "paragraph 1 caret must sit below wrapped paragraph 0");
+
+    // 5. Pointer hit-testing lands accurately inside and right after the monospace span.
+    let single_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("single")).unwrap().rect;
+    let mid_x = single_rect[0] + ((single_c5.x0 + single_c11.x0) * 0.5) as f32;
+    let mid_y = single_rect[1] + ((single_c5.y0 + single_c5.y1) * 0.5) as f32;
+    let mid_hit = rt.text_offset_at("single", mid_x, mid_y).expect("hit inside monospace range");
+    assert!(
+        (single_code_start..=single_code_end).contains(&mid_hit),
+        "midpoint hit {mid_hit} must land inside {single_code_start}..={single_code_end}",
+    );
+    let after_x = single_rect[0] + single_c11.x0 as f32 + 2.0;
+    rt.pointer_down(after_x, mid_y);
+    rt.pointer_up(after_x, mid_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.single.focus >= single_code_end, "click after monospace span: {}", rt.state.single.focus);
+
+    // 6. Selection rects match the shaped monospace span width.
+    rt.update(|s, _| {
+        s.single.focused = true;
+        s.single.set_selection(single_code_start, single_code_end);
+    });
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    let rects = rt.state.sel_rects.borrow().clone();
+    assert_eq!(rects.len(), 1, "single-line selection should produce 1 rect: {rects:?}");
+    let expected_w = (single_c11.x0 - single_c5.x0) as f32;
+    assert!(
+        (rects[0][2] - expected_w).abs() < 1.5,
+        "selection width {} must match monospace span width {expected_w}",
+        rects[0][2],
+    );
+
+    // 7. Clipboard Copy and Cut preserve exact authored UTF-8 without leaking font metadata.
+    let cmd = |c: char| KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ..Mods::default() } };
+    rt.key(cmd('c'));
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.copy_request.take().as_deref(), Some("iiii 0"));
+    assert_eq!(rt.state.single.text, SINGLE_TEXT);
+
+    rt.key(cmd('x'));
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.copy_request.take().as_deref(), Some("iiii 0"));
+    assert_eq!(rt.state.single.text, "Use `` now");
+}
+
+#[test]
+fn text_input_span_family_tracks_typing_deletion_ime_preedit_and_memo_invalidation() {
+    struct State {
+        edit: TextEdit,
+        code_range: Option<Range<usize>>,
+        memo_edit: TextEdit,
+        unmemo_edit: TextEdit,
+        family: Option<SpanFamily>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(15.0, 400.0).lh(20.0);
+        let mut edit_el = text_input(&s.edit, style)
+            .single_line()
+            .key("edit")
+            .w(300.0)
+            .on_edit(|st: &mut State| &mut st.edit);
+        if let Some(r) = s.code_range.clone() {
+            edit_el = edit_el.span_family(r, "IBM Plex Mono");
+        }
+        let mut unmemo_el = text_input(&s.unmemo_edit, style)
+            .single_line()
+            .key("unmemo")
+            .w(300.0);
+        if let Some(f) = s.family.clone() {
+            unmemo_el = unmemo_el.span_family(3..7, f);
+        }
+        col().w(320.0).gap(8.0)
+            .child(edit_el)
+            .child(crate::memo("memo-wrap", &s.family, || {
+                let mut e = text_input(&s.memo_edit, style)
+                    .single_line()
+                    .key("memo-field")
+                    .w(300.0);
+                if let Some(f) = s.family.clone() {
+                    e = e.span_family(3..7, f);
+                }
+                col().child(e)
+            }))
+            .child(unmemo_el)
+    }
+
+    let mut edit = TextEdit::new("Hi `code`!");
+    edit.focused = true;
+    let ts = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        State {
+            edit,
+            code_range: Some(4..8),
+            memo_edit: TextEdit::new("Hi code!"),
+            unmemo_edit: TextEdit::new("Hi code!"),
+            family: None,
+        },
+        view,
+        (340.0, 180.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    rt.frame(0.0);
+
+    let span_ranges_of = |rt: &Runtime<State>, key: &str| -> Vec<(u32, u32)> {
+        rt.tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+            .text()
+            .unwrap()
+            .cold
+            .span_styles
+            .iter()
+            .map(|s| (s.start(), s.end()))
+            .collect()
+    };
+    let layout_addr = |rt: &Runtime<State>, key: &str| -> usize {
+        rt.tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+            .text_layout()
+            .unwrap()
+            .address()
+    };
+
+    assert_eq!(span_ranges_of(&rt, "edit"), vec![(4, 8)]);
+    assert_eq!(families_in(single_layout(&rt, "edit"), 4..8), vec!["IBM Plex Mono"]);
+    let memo_addr_0 = layout_addr(&rt, "memo-field");
+    let unmemo_addr_0 = layout_addr(&rt, "unmemo");
+    assert_eq!(families_in(single_layout(&rt, "memo-field"), 3..7), vec!["Inter"]);
+
+    // 1. IME preedit before `code` shifts the monospace range right by 2 bytes.
+    rt.update(|s, _| {
+        s.edit.set_caret(0);
+        s.edit.ime(&Ime::Preedit("ab".into(), Some((2, 2)), Vec::new()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(span_ranges_of(&rt, "edit"), vec![(6, 10)]);
+    assert_eq!(families_in(single_layout(&rt, "edit"), 6..10), vec!["IBM Plex Mono"]);
+
+    // 2. IME preedit inside `code` splits the range around the active composition.
+    rt.update(|s, _| {
+        s.edit.ime(&Ime::Preedit(String::new(), None, Vec::new()));
+        s.edit.set_caret(6);
+        s.edit.ime(&Ime::Preedit("XY".into(), Some((2, 2)), Vec::new()));
+    });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(span_ranges_of(&rt, "edit"), vec![(4, 6), (8, 10)]);
+    let split_l = single_layout(&rt, "edit");
+    assert_eq!(families_in(split_l, 4..6), vec!["IBM Plex Mono"]);
+    assert_eq!(families_in(split_l, 6..8), vec!["Inter"]);
+    assert_eq!(families_in(split_l, 8..10), vec!["IBM Plex Mono"]);
+
+    // 3. IME preedit replacing a selection covering `code` drops the range cleanly.
+    rt.update(|s, _| {
+        s.edit.ime(&Ime::Preedit(String::new(), None, Vec::new()));
+        s.edit.set_selection(3, 9);
+        s.edit.ime(&Ime::Preedit("zz".into(), Some((2, 2)), Vec::new()));
+    });
+    rt.frame(3.0 / 60.0);
+    assert!(span_ranges_of(&rt, "edit").is_empty());
+
+    // 4. Typing and deleting before the code range keep shaped families in sync.
+    rt.update(|s, _| {
+        s.edit.ime(&Ime::Preedit(String::new(), None, Vec::new()));
+        s.edit.set_caret(0);
+    });
+    rt.frame(4.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Text("Hey ".into()), mods: Mods::default() });
+    rt.update(|s, _| s.code_range = Some(8..12));
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.state.edit.text, "Hey Hi `code`!");
+    assert_eq!(families_in(single_layout(&rt, "edit"), 8..12), vec!["IBM Plex Mono"]);
+
+    rt.update(|s, _| s.edit.set_selection(0, 4));
+    rt.frame(6.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+    rt.update(|s, _| s.code_range = Some(4..8));
+    rt.frame(7.0 / 60.0);
+    assert_eq!(rt.state.edit.text, "Hi `code`!");
+    assert_eq!(families_in(single_layout(&rt, "edit"), 4..8), vec!["IBM Plex Mono"]);
+
+    // 5. Dynamic range updates invalidate memo and layout, and clearing reverts to Inter.
+    rt.update(|s, _| s.family = Some(SpanFamily::Mono));
+    rt.frame(8.0 / 60.0);
+    let memo_addr_1 = layout_addr(&rt, "memo-field");
+    let unmemo_addr_1 = layout_addr(&rt, "unmemo");
+    assert_ne!(memo_addr_1, memo_addr_0, "memoized text_input must relayout on span_family change");
+    assert_ne!(unmemo_addr_1, unmemo_addr_0, "text_input must relayout on span_family change");
+    assert_eq!(families_in(single_layout(&rt, "memo-field"), 3..7), vec!["IBM Plex Mono"]);
+    assert_eq!(families_in(single_layout(&rt, "unmemo"), 3..7), vec!["IBM Plex Mono"]);
+
+    rt.update(|s, _| s.family = None);
+    rt.frame(9.0 / 60.0);
+    assert_ne!(layout_addr(&rt, "memo-field"), memo_addr_1);
+    assert_ne!(layout_addr(&rt, "unmemo"), unmemo_addr_1);
+    assert_eq!(families_in(single_layout(&rt, "memo-field"), 3..7), vec!["Inter"]);
+    assert_eq!(families_in(single_layout(&rt, "unmemo"), 3..7), vec!["Inter"]);
+}
+
+#[test]
+fn text_input_span_family_secure_clears_when_masked_and_preserves_when_revealed() {
+    struct State {
+        masked: TextEdit,
+        masked_builder: TextEdit,
+        revealed: TextEdit,
+        toggled: TextEdit,
+        reveal_toggled: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(15.0, 400.0).lh(20.0);
+        col().w(300.0).gap(8.0)
+            .child(
+                text_input(&s.masked, style)
+                    .single_line()
+                    .key("masked")
+                    .w(280.0)
+                    .span_family(7..11, "IBM Plex Mono"),
+            )
+            .child(
+                text_input(&s.masked_builder, style)
+                    .single_line()
+                    .key("masked-builder")
+                    .w(280.0)
+                    .span_family(7..11, "IBM Plex Mono")
+                    .secure(),
+            )
+            .child(
+                text_input(&s.revealed, style)
+                    .single_line()
+                    .key("revealed")
+                    .w(280.0)
+                    .span_style(
+                        SpanStyle::new(7, 11)
+                            .family("IBM Plex Mono")
+                            .baseline_offset(4.0),
+                    ),
+            )
+            .child(
+                text_input(&s.toggled, style)
+                    .single_line()
+                    .key("toggled")
+                    .w(280.0)
+                    .span_family(7..11, "IBM Plex Mono")
+                    .secure()
+                    .revealed(s.reveal_toggled),
+            )
+    }
+
+    let ts = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        State {
+            masked: TextEdit::new("secret code").secure(),
+            masked_builder: TextEdit::new("secret code"),
+            revealed: TextEdit::new("secret code").secure().revealed(true),
+            toggled: TextEdit::new("secret code"),
+            reveal_toggled: false,
+        },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    rt.frame(0.0);
+
+    let span_styles_of = |rt: &Runtime<State>, key: &str| {
+        rt.tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+            .text()
+            .unwrap()
+            .cold
+            .span_styles
+            .clone()
+    };
+
+    // Masked secure inputs drop span_styles during flatten/commit regardless of builder order.
+    assert!(span_styles_of(&rt, "masked").is_empty());
+    assert!(span_styles_of(&rt, "masked-builder").is_empty());
+    assert!(span_styles_of(&rt, "toggled").is_empty());
+    assert!(!families_in(single_layout(&rt, "masked"), 0..100).iter().any(|f| f == "IBM Plex Mono"));
+    assert!(!families_in(single_layout(&rt, "masked-builder"), 0..100).iter().any(|f| f == "IBM Plex Mono"));
+
+    // Revealed secure input preserves input-safe span_styles through flatten into committed layout.
+    assert_eq!(span_styles_of(&rt, "revealed"), vec![SpanStyle::new(7, 11).family("IBM Plex Mono")]);
+    let revealed_l = single_layout(&rt, "revealed");
+    assert_eq!(families_in(revealed_l, 0..7), vec!["Inter"]);
+    assert_eq!(families_in(revealed_l, 7..11), vec!["IBM Plex Mono"]);
+
+    // Toggling .revealed(true) restores per-range font family in committed layout; false clears it.
+    rt.update(|s, _| s.reveal_toggled = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(span_styles_of(&rt, "toggled"), vec![SpanStyle::new(7, 11).family("IBM Plex Mono")]);
+    let toggled_l = single_layout(&rt, "toggled");
+    assert_eq!(families_in(toggled_l, 0..7), vec!["Inter"]);
+    assert_eq!(families_in(toggled_l, 7..11), vec!["IBM Plex Mono"]);
+
+    rt.update(|s, _| s.reveal_toggled = false);
+    rt.frame(2.0 / 60.0);
+    assert!(span_styles_of(&rt, "toggled").is_empty());
+    assert!(!families_in(single_layout(&rt, "toggled"), 0..100).iter().any(|f| f == "IBM Plex Mono"));
 }

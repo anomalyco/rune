@@ -346,6 +346,37 @@ impl SpanStyle {
             letter_spacing: self.letter_spacing,
         }
     }
+
+    /// Returns the subset of this override supported by editable `text_input` fields: preserves
+    /// `start`, `end`, `family`, `features`, and `letter_spacing`, clears vertical line-box
+    /// overrides (`baseline_offset`, `expand_line_height`, `line_height_mode`), and returns
+    /// `Some(out)` only when `out.has_effect()`.
+    #[doc(hidden)]
+    pub fn for_text_input(&self) -> Option<Self> {
+        let out = Self {
+            start: self.start,
+            end: self.end,
+            family: self.family.clone(),
+            features: self.features.clone(),
+            baseline_offset: None,
+            expand_line_height: None,
+            line_height_mode: None,
+            letter_spacing: self.letter_spacing,
+        };
+        out.has_effect().then_some(out)
+    }
+
+    /// Retained heap bytes owned by this override (named family buffer + OpenType features buffer).
+    #[doc(hidden)]
+    pub fn heap_bytes(&self) -> usize {
+        let family_bytes = match &self.family {
+            Some(SpanFamily::Named(s)) => s.capacity(),
+            _ => 0,
+        };
+        family_bytes.saturating_add(
+            self.features.capacity().saturating_mul(std::mem::size_of::<([u8; 4], u16)>()),
+        )
+    }
 }
 
 /// Inserts or updates `(tag, value)` in `list`, keeping the first position of a repeated tag so
