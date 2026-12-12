@@ -261,11 +261,12 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
+        frame_latency: Option<u32>,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         // SAFETY: caller guarantees `(display, window)` name a live window outliving this surface.
         let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window) }.map_err(EmbedError::Surface)?;
         Self::from_gpu_and_surface(
-            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent,
+            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
     }
 
@@ -343,6 +344,7 @@ impl<S: 'static> LayerHost<S> {
                 crate::WideColorBlend::Linear,
                 crate::WideColorDepth::Float16,
                 false,
+                None,
             )
         }
         .map_err(String::from)?;
@@ -412,6 +414,7 @@ impl<S: 'static> LayerHost<S> {
         options: LayerHostOptions,
     ) -> Result<Self, EmbedError> {
         let transparent = options.is_transparent() || app.window_options.transparent;
+        let frame_latency = options.requested_frame_latency().or(app.frame_latency);
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
@@ -431,6 +434,7 @@ impl<S: 'static> LayerHost<S> {
                 wide_color_blend,
                 wide_color_depth,
                 transparent,
+                frame_latency,
             )
         }?;
         let (spec, state, _shared, runtime_config) = app.into_parts(None);

@@ -81,6 +81,7 @@ struct LayerHostCore {
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
     wide_color_depth: crate::WideColorDepth,
+    frame_latency: Option<u32>,
     surface_health: EmbedSurfaceHealth,
     #[cfg(target_os = "android")]
     has_presented: bool,
@@ -104,11 +105,13 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
+        frame_latency: Option<u32>,
         unsupported_msg: &'static str,
     ) -> Result<(wgpu::SurfaceConfiguration, embed_frame::EmbedViewport, bool), EmbedError> {
         let vp = embed_frame::sanitize_embed_viewport(viewport, scale, gpu.device.limits().max_texture_dimension_2d);
-        let (mut config, _) = crate::window::surface_config_with_blend(
-            surface, &gpu.adapter, vp.px, requested_srgb_blend, false, wide_color, wide_color_blend, true,
+        let resolved_latency = crate::window::frame_latency(frame_latency);
+        let (mut config, _) = crate::window::surface_config_with_latency(
+            surface, &gpu.adapter, vp.px, requested_srgb_blend, false, wide_color, wide_color_blend, true, resolved_latency,
         )
         .ok_or_else(|| EmbedError::Surface(unsupported_msg.to_owned()))?;
         #[cfg(target_vendor = "apple")]
@@ -138,6 +141,7 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
+        frame_latency: Option<u32>,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         #[cfg(target_os = "android")]
@@ -161,6 +165,7 @@ impl LayerHostCore {
             wide_color,
             wide_color_blend,
             wide_color_depth,
+            frame_latency,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "android")]
             has_presented: false,
@@ -185,6 +190,7 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
+        frame_latency: Option<u32>,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         let (config, vp, srgb_blend) = Self::configure_embed_surface(
             &gpu,
@@ -196,10 +202,11 @@ impl LayerHostCore {
             wide_color_blend,
             wide_color_depth,
             transparent,
+            frame_latency,
             "embedded native surface has no supported wgpu surface configuration",
         )?;
         Self::finish_from_configured(
-            gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent,
+            gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
     }
 
@@ -261,6 +268,7 @@ impl LayerHostCore {
             self.wide_color_blend,
             wide_color_depth,
             self.transparent,
+            self.frame_latency,
             unsupported_msg,
         )
         .map_err(String::from)?;

@@ -45,6 +45,7 @@ impl LayerHostCore {
         wide_color_blend: crate::WideColorBlend,
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
+        frame_latency: Option<u32>,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         let mut last_embed_err: Option<EmbedError> = None;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
@@ -63,6 +64,7 @@ impl LayerHostCore {
                         wide_color_blend,
                         wide_color_depth,
                         transparent,
+                        frame_latency,
                         "embedded native surface has no supported wgpu surface configuration",
                     ) {
                         Ok(configured) => {
@@ -90,6 +92,7 @@ impl LayerHostCore {
             wide_color_blend,
             wide_color_depth,
             transparent,
+            frame_latency,
         )
     }
 
@@ -102,12 +105,13 @@ impl LayerHostCore {
     ) -> Result<bool, String> {
         // Drop any previous swapchain before creating a new surface.
         self.detach_surface();
-        let (srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent) = (
+        let (srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency) = (
             rt.srgb_blend(),
             self.wide_color,
             self.wide_color_blend,
             rt.wide_color_depth(),
             self.transparent,
+            self.frame_latency,
         );
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let acquired = unsafe {
@@ -127,6 +131,7 @@ impl LayerHostCore {
                         wide_color_blend,
                         wide_color_depth,
                         transparent,
+                        frame_latency,
                         "Android ANativeWindow has no supported wgpu surface configuration",
                     )
                     .map_err(String::from)
@@ -239,6 +244,7 @@ impl<S: 'static> LayerHost<S> {
         options: LayerHostOptions,
     ) -> Result<Self, EmbedError> {
         let transparent = options.is_transparent() || app.window_options.transparent;
+        let frame_latency = options.requested_frame_latency().or(app.frame_latency);
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
@@ -255,6 +261,7 @@ impl<S: 'static> LayerHost<S> {
                 wide_color_blend,
                 wide_color_depth,
                 transparent,
+                frame_latency,
             )
         }?;
         let (spec, state, _shared, runtime_config) = app.into_parts(None);
@@ -300,6 +307,7 @@ impl<S: 'static> LayerHost<S> {
                 crate::WideColorBlend::Linear,
                 crate::WideColorDepth::Float16,
                 false,
+                None,
             )
         }
         .map_err(String::from)?;

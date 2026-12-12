@@ -274,17 +274,18 @@ fn a_requested_frame_latency_only_lowers_the_default() {
 
     let expected_allow = cfg!(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "windows",
-        all(unix, not(target_os = "ios"), not(target_os = "android")),
+        all(unix, not(target_os = "android")),
     ));
     assert_eq!(
         ALLOW_FRAME_LATENCY, expected_allow,
-        "ALLOW_FRAME_LATENCY must be true on macOS, Windows, and desktop Unix/Linux and false on mobile",
+        "ALLOW_FRAME_LATENCY must be true on macOS, iOS, Windows, and desktop Unix/Linux and false on Android",
     );
 
-    // Desktop platforms that honour frame_latency (macOS, Windows, and desktop Unix/Linux) keep
+    // Platforms that honour frame_latency (macOS, iOS, Windows, and desktop Unix/Linux) keep
     // default_latency (2) when unset across every refresh rate, including 60 Hz, so ordinary
-    // windows and animating overlays never regress to 2-buffer serialization cliffs.
+    // windows, iOS views, and animating overlays never regress to 2-buffer serialization cliffs.
     for hz in [24.0, 48.0, 59.94, 60.0, 65.0, 75.0, 90.0, 120.0, 144.0, 240.0] {
         assert_eq!(effective_frame_latency(None, true, 2, Some(hz)), 2, "unset at {hz} Hz keeps default 2");
     }
@@ -292,7 +293,7 @@ fn a_requested_frame_latency_only_lowers_the_default() {
         assert_eq!(effective_frame_latency(None, true, 2, unknown), 2, "unset at {unknown:?} keeps default 2");
     }
 
-    // Explicit requests are honoured on all desktop platforms (clamped to 1..=2).
+    // Explicit requests are honoured on macOS, iOS, Windows, and desktop Unix/Linux (clamped to 1..=2).
     for refresh in [None, Some(60.0), Some(120.0)] {
         assert_eq!(effective_frame_latency(Some(0), true, 2, refresh), 1, "clamps 0 up to 1 ({refresh:?})");
         assert_eq!(effective_frame_latency(Some(1), true, 2, refresh), 1, "Some(1) honours 1 ({refresh:?})");
@@ -301,10 +302,10 @@ fn a_requested_frame_latency_only_lowers_the_default() {
         assert_eq!(effective_frame_latency(Some(u32::MAX), true, 2, refresh), 2);
     }
 
-    // Platforms that ignore frame_latency (mobile) keep default_latency for every request.
+    // Platforms that ignore frame_latency (Android) keep default_latency for every request.
     for refresh in [None, Some(60.0), Some(120.0)] {
         for req in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
-            assert_eq!(effective_frame_latency(req, false, 2, refresh), 2, "mobile ignores ({req:?}, {refresh:?})");
+            assert_eq!(effective_frame_latency(req, false, 2, refresh), 2, "Android ignores ({req:?}, {refresh:?})");
             assert_eq!(effective_frame_latency(req, false, 1, refresh), 1, "honours_request=false keeps default ({req:?}, {refresh:?})");
         }
     }
@@ -320,7 +321,7 @@ fn a_requested_frame_latency_only_lowers_the_default() {
     assert_eq!(frame_latency(Some(2)), FRAME_LATENCY);
     assert_eq!(frame_latency(Some(9)), FRAME_LATENCY);
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "windows"))]
     {
         assert_eq!(FRAME_LATENCY, 2);
         assert!(ALLOW_FRAME_LATENCY);
