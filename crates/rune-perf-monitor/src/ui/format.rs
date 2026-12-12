@@ -354,6 +354,8 @@ pub fn stage_pretty_label(stage: FrameStage) -> &'static str {
         FrameStage::Submit => "Submit",
         FrameStage::Upload => "Upload",
         FrameStage::Runtime => "Runtime",
+        FrameStage::Input => "Input",
+        FrameStage::Motion => "Motion",
         FrameStage::Redraw => "Redraw",
         FrameStage::DisplayLink => "Display link",
         FrameStage::Acquire => "Acquire",

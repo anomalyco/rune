@@ -175,6 +175,8 @@ impl RuntimeCore {
         dt: f64,
         instant_scroll: bool,
     ) -> bool {
+        let _motion_stage =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Motion);
         self.land_carried_interaction();
         self.motion.loops_stepped();
         let manual = app

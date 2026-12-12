@@ -138,6 +138,11 @@ impl RuntimeCore {
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
         let mut pending_actions = queue.into_deque();
+        if pending_actions.is_empty() {
+            return;
+        }
+        let _input_stage =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
         while let Some(queued) = pending_actions.pop_front() {
             if tx.cold().is_some_and(|cold| cold.paste > 0) {
                 self.latch_paste_requests(tx);

@@ -22,8 +22,8 @@ fn t(base: Instant, us: u64) -> Instant {
 }
 
 #[test]
-fn export_frame_packs_gpu_stats_and_backfill_within_144_byte_lock() {
-    assert!(std::mem::size_of::<ExportFrame>() <= 144);
+fn export_frame_packs_gpu_stats_and_backfill_within_152_byte_lock() {
+    assert!(std::mem::size_of::<ExportFrame>() <= 152);
 
     let mut frame = ExportFrame::from_parts(ExportFrameParts {
         seq: 7,

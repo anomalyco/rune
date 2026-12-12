@@ -330,10 +330,17 @@ impl RuntimeCore {
         mods_snapshot: Option<ModifiersSnapshot>,
         tx: &mut Tx,
     ) -> ActionResult {
-        // A caret key or a press reads the field's layout where it lands: a long paste's
-        // paragraphs still waiting there are shaped first. Typing at the caret needs none.
-        if !self.paint.text_rows.is_empty() && reads_text_layout(&action) {
-            self.fill_text_near();
+        // A caret key or a press reads the field's layout where it lands: shape waiting
+        // paragraphs only on the action's target subtree or focused node. Typing at the caret
+        // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
+        if reads_text_layout(&action)
+            && (!self.paint.text_rows.is_empty()
+                || self
+                    .tree
+                    .fresh_input_indices()
+                    .is_none_or(|ix| !ix.inputs.is_empty()))
+        {
+            self.fill_text_near_for(&action);
         }
         let saved_mods = mods_snapshot.map(|snap| {
             (
