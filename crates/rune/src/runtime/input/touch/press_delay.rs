@@ -15,6 +15,27 @@ use super::*;
 /// `ViewConfiguration.getTapTimeout()` / UIKit scroll-touch disambiguation.
 pub(in crate::runtime) const TOUCH_PRESS_DELAY: f64 = 0.12;
 
+/// Computes the visual press-delay deadline on the runtime clock. Under web policies
+/// (`ConfirmingTimer` and `HostContextMenu`), `event_time` is mapped onto the runtime clock from
+/// `PointerEvent.timeStamp`, so subtracting `event_processing_delay = now - event_time` when
+/// `0.0 < delay < TOUCH_PRESS_DELAY` anchors the highlight to the original touch timestamp instead
+/// of delaying it behind queued input processing (matching `compensated_hold_due`).
+pub(super) fn compensated_press_delay_due(
+    now: f64,
+    event_time: f64,
+    policy: TouchHoldPolicy,
+) -> f64 {
+    if policy == TouchHoldPolicy::DirectTimer || !event_time.is_finite() {
+        return now + TOUCH_PRESS_DELAY;
+    }
+    let delay = now - event_time;
+    if delay > 0.0 && delay < TOUCH_PRESS_DELAY {
+        now + (TOUCH_PRESS_DELAY - delay)
+    } else {
+        now + TOUCH_PRESS_DELAY
+    }
+}
+
 impl capture::PointerState {
     /// Whether the active primary press is inside its element and allowed to display visual
     /// pressed feedback (`false` while a touch press inside a scrollable viewport is waiting out
@@ -40,7 +61,13 @@ impl RuntimeCore {
     /// press visuals inside a scrollable ancestor, arming its wake deadline at
     /// `now + TOUCH_PRESS_DELAY`. Mouse, pen/stylus (`PrimaryPointer::Hover`), direct drag
     /// controls, and elements outside any scrollable viewport remain immediate.
-    pub(super) fn arm_touch_press_delay(&mut self, pending: bool, now: f64) {
+    pub(super) fn arm_touch_press_delay(
+        &mut self,
+        pending: bool,
+        now: f64,
+        event_time: f64,
+        policy: TouchHoldPolicy,
+    ) {
         if !pending
             || self.host.primary_pointer != cx::PrimaryPointer::Touch
             || self.press_drags()
@@ -59,7 +86,7 @@ impl RuntimeCore {
         if !self.node_has_press_visual(i) || !self.node_has_scrollable_ancestor(i) {
             return;
         }
-        let due = now + TOUCH_PRESS_DELAY;
+        let due = compensated_press_delay_due(now, event_time, policy);
         if let Some(held) = self.pointer.press.held_mut() {
             held.press_visual_due = Some(due);
         }
@@ -94,7 +121,7 @@ impl RuntimeCore {
         if held.press_visual_due.take().is_none() {
             return;
         }
-        if !held.inside() || held.modified_press.is_some() {
+        if !held.inside() || held.modified_press.is_some() || held.drag_handler.is_some() {
             return;
         }
         let path = held.path.clone();
@@ -131,6 +158,30 @@ impl RuntimeCore {
         }
         if flashed {
             self.pointer.track_active_node(id);
+            self.pointer.hover_dirty = true;
+        }
+    }
+
+    /// Immediately snaps visual press tracks of `id` back to rest when a scroll pan cancels a
+    /// touch press, so neither a continuing pan nor a same-frame pan-and-lift replays a release
+    /// spring while the viewport scrolls.
+    pub(in crate::runtime) fn snap_touch_press_tracks_to_rest(&mut self, id: NodeId) {
+        let mut snapped = false;
+        for (prop, rest) in [
+            (P_PRESS, 0.0),
+            (P_PRESS_SCALE, 1.0),
+            (P_PRESS_OX, 0.0),
+            (P_PRESS_OY, 0.0),
+        ] {
+            if self.scene.store().has(id, prop)
+                && (self.scene.store().target(id, prop) != Some(rest)
+                    || self.scene.get(id, prop) != Some(rest))
+            {
+                self.scene.set(id, prop, rest);
+                snapped = true;
+            }
+        }
+        if snapped {
             self.pointer.hover_dirty = true;
         }
     }

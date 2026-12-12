@@ -1,7 +1,7 @@
 use rune_motion::NodeId;
 
-use super::TOUCH_PRESS_DELAY;
-use super::super::hold::LONG_PRESS;
+use super::{TOUCH_PRESS_DELAY, compensated_press_delay_due};
+use super::super::hold::{LONG_PRESS, TouchHoldPolicy};
 use crate::color::Color;
 use crate::runtime::PrimaryPointer;
 use crate::runtime::motion::props::{P_PRESS, P_PRESS_OX, P_PRESS_OY, P_PRESS_SCALE};
@@ -409,4 +409,285 @@ fn idle_runtime_wakes_at_exact_touch_press_delay_deadline_without_further_events
     rt.touch(1, TouchPhase::Cancelled, 100.0, 180.0, expected + 0.02);
     rt.frame(DT);
     assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn claims_drag_axis_handoff_inside_scroll_clears_press_delay_and_never_flashes_on_release() {
+    #[derive(Default)]
+    struct ClaimSliderState {
+        taps: usize,
+        drags: Vec<(Phase, f32)>,
+    }
+
+    fn slider_list_view(_: &ClaimSliderState, _: &mut Cx<ClaimSliderState>) -> El {
+        let slider_row = el()
+            .key("slider")
+            .w_full()
+            .h(40.0)
+            .press(Color::WHITE.alpha(0.3))
+            .press_scale(0.95)
+            .claims_drag_axis(true)
+            .on_drag(|s: &mut ClaimSliderState, d: &mut Drag, _| {
+                s.drags.push((d.phase, d.dx));
+            })
+            .child(
+                el().key("thumb")
+                    .size(120.0, 40.0)
+                    .press(Color::WHITE.alpha(0.3))
+                    .press_scale(0.9)
+                    .on_press(|s: &mut ClaimSliderState| s.taps += 1),
+            );
+        let mut list = col()
+            .key("list")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .child(slider_row);
+        for i in 1..15 {
+            list = list.child(el().key(format!("filler{i}")).w_full().h(40.0));
+        }
+        list
+    }
+
+    let mut rt = Runtime::new(
+        ClaimSliderState::default(),
+        slider_list_view,
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(DT);
+
+    // 1. Touch down on pressable child inside claims_drag_axis slider in a scrollable list.
+    rt.touch(1, TouchPhase::Started, 60.0, 20.0, 1.0);
+    assert!(
+        rt.pointer.touch_press_delay_deadline().is_some(),
+        "thumb press inside scrollable list arms press delay before drag claim"
+    );
+    rt.frame(DT);
+    assert_eq!(press_tracks(&rt, "thumb"), (0.0, 1.0, 0.0, 0.0));
+    assert_eq!(press_tracks(&rt, "slider"), (0.0, 1.0, 0.0, 0.0));
+
+    // 2. Horizontal swipe past TOUCH_SLOP before TOUCH_PRESS_DELAY: slider claims drag and
+    //    clears press_visual_due so slider shows pressed during drag and thumb never flashes.
+    rt.touch(1, TouchPhase::Moved, 85.0, 20.0, 1.03);
+    assert_eq!(
+        rt.pointer.touch_press_delay_deadline(),
+        None,
+        "claims_drag_axis handoff must clear press_visual_due immediately"
+    );
+    rt.frame(DT);
+    let (slider_tint, slider_scale, _, _) = press_tracks(&rt, "slider");
+    assert!(
+        slider_tint > 0.0 && slider_scale < 1.0,
+        "claiming slider must show visual pressed state during drag, got tint={slider_tint} scale={slider_scale}"
+    );
+    assert_eq!(
+        press_tracks(&rt, "thumb"),
+        (0.0, 1.0, 0.0, 0.0),
+        "handed-off thumb must never flash pressed"
+    );
+
+    // 3. Lift while still inside the original TOUCH_PRESS_DELAY window: slider releases smoothly
+    //    without a spurious deferred tap flash, and thumb never fires on_press.
+    rt.touch(1, TouchPhase::Moved, 110.0, 20.0, 1.05);
+    rt.touch(1, TouchPhase::Ended, 110.0, 20.0, 1.06);
+    rt.frame(DT);
+    assert_eq!(rt.state.taps, 0, "claimed drag must not fire thumb on_press");
+    assert_eq!(rt.state.drags.first().map(|d| d.0), Some(Phase::Down));
+    assert_eq!(rt.state.drags.last().map(|d| d.0), Some(Phase::Up));
+    assert!(
+        rt.scene.store().target(node_id(&rt, "slider"), P_PRESS) == Some(0.0),
+        "slider must release cleanly after drag end"
+    );
+    for _ in 0..45 {
+        rt.frame(DT);
+    }
+    assert!(press_tracks(&rt, "slider").0 < 1e-3);
+    assert!((press_tracks(&rt, "slider").1 - 1.0).abs() < 1e-3);
+}
+
+#[test]
+fn same_frame_pan_cancel_and_touch_lift_snaps_promoted_press_without_release_spring() {
+    let mut rt = rig();
+    let (x, y) = (100.0, 180.0); // row4
+    let row4 = node_id(&rt, "row4");
+
+    // Hold past TOUCH_PRESS_DELAY so row4 is fully pressed.
+    rt.touch(1, TouchPhase::Started, x, y, 1.0);
+    for _ in 0..14 {
+        rt.frame(DT);
+    }
+    let (down_tint, down_scale, down_ox, down_oy) = press_tracks(&rt, "row4");
+    assert!(down_tint > 0.9 && down_scale < 0.92 && down_ox > 1.5 && down_oy > 2.0);
+
+    // Cross TOUCH_SLOP into scroll pan AND lift before the next frame runs.
+    rt.touch(1, TouchPhase::Moved, x, y - 35.0, 1.25);
+    rt.touch(1, TouchPhase::Ended, x, y - 35.0, 1.26);
+    rt.frame(DT);
+
+    assert_eq!(
+        press_tracks(&rt, "row4"),
+        (0.0, 1.0, 0.0, 0.0),
+        "same-frame pan+lift must snap promoted press tracks back to rest immediately"
+    );
+    assert!(
+        !rt.scene.store().is_animating(row4, P_PRESS)
+            && !rt.scene.store().is_animating(row4, P_PRESS_SCALE),
+        "same-frame pan+lift must not play a release spring while the list scrolls"
+    );
+    assert_eq!(drawn_width(&rt, "row4"), 200.0);
+    assert!(rt.state.taps.is_empty(), "panned touch must not fire on_press");
+    assert!(scroll_y(&rt, "list") > 25.0, "list must have scrolled");
+}
+
+#[test]
+fn multitouch_cancels_pending_press_delay_and_long_press_promotes_then_fires() {
+    #[derive(Default)]
+    struct LongPressListState {
+        taps: usize,
+        long_presses: usize,
+    }
+
+    fn long_press_list_view(_: &LongPressListState, _: &mut Cx<LongPressListState>) -> El {
+        col()
+            .key("list")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .children((0..15).map(|i| {
+                el().key(format!("row{i}"))
+                    .w_full()
+                    .h(40.0)
+                    .press(Color::WHITE.alpha(0.3))
+                    .press_scale(0.9)
+                    .on_press(|s: &mut LongPressListState| s.taps += 1)
+                    .on_long_press(|s: &mut LongPressListState, _, _| s.long_presses += 1)
+            }))
+    }
+
+    let mut rt = Runtime::new(
+        LongPressListState::default(),
+        long_press_list_view,
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.frame(0.0);
+
+    // 1. Second finger landing before TOUCH_PRESS_DELAY cancels the pending press and wake cleanly.
+    rt.touch(1, TouchPhase::Started, 100.0, 60.0, 0.0); // row1
+    assert!(rt.pointer.touch_press_delay_deadline().is_some());
+    rt.frame.test_clock_mut().unwrap().seek(0.03);
+    rt.frame(0.03);
+    assert_eq!(press_tracks(&rt, "row1"), (0.0, 1.0, 0.0, 0.0));
+
+    rt.touch(2, TouchPhase::Started, 140.0, 120.0, 0.03);
+    assert_eq!(
+        rt.pointer.touch_press_delay_deadline(),
+        None,
+        "second finger must cancel pending press-delay deadline"
+    );
+    assert_eq!(rt.wake_deadline(), None, "second finger must clear all pending wakes");
+    rt.frame.test_clock_mut().unwrap().seek(0.25);
+    rt.frame(0.22);
+    assert_eq!(
+        press_tracks(&rt, "row1"),
+        (0.0, 1.0, 0.0, 0.0),
+        "multi-touch cancelled row must never flash pressed past TOUCH_PRESS_DELAY"
+    );
+    rt.touch(2, TouchPhase::Ended, 140.0, 120.0, 0.26);
+    rt.touch(1, TouchPhase::Ended, 100.0, 60.0, 0.27);
+    rt.frame.test_clock_mut().unwrap().seek(0.28);
+    rt.frame(0.03);
+    assert_eq!((rt.state.taps, rt.state.long_presses), (0, 0));
+
+    // 2. Single finger held on an on_long_press row promotes to pressed at TOUCH_PRESS_DELAY,
+    //    then fires on_long_press at LONG_PRESS without firing on_press on lift.
+    rt.frame.test_clock_mut().unwrap().seek(1.0);
+    rt.frame(0.72);
+    rt.touch(3, TouchPhase::Started, 100.0, 60.0, 1.0);
+    assert!((rt.wake_deadline().unwrap() - (1.0 + TOUCH_PRESS_DELAY)).abs() < 1e-9);
+
+    rt.frame.test_clock_mut().unwrap().seek(1.0 + TOUCH_PRESS_DELAY + 0.02);
+    rt.frame(TOUCH_PRESS_DELAY + 0.02);
+    let (tint, scale, _, _) = press_tracks(&rt, "row1");
+    assert!(tint > 0.0 && scale < 1.0, "held on_long_press row must show pressed after delay");
+    assert_eq!(rt.state.long_presses, 0, "on_long_press must not fire before LONG_PRESS");
+    assert!((rt.wake_deadline().unwrap() - (1.0 + LONG_PRESS)).abs() < 1e-9);
+
+    rt.frame.test_clock_mut().unwrap().seek(1.0 + LONG_PRESS + 0.01);
+    rt.frame(LONG_PRESS - TOUCH_PRESS_DELAY);
+    assert_eq!(rt.state.long_presses, 1, "on_long_press must fire once LONG_PRESS elapses");
+    assert_eq!(rt.wake_deadline(), None);
+
+    rt.touch(3, TouchPhase::Ended, 100.0, 60.0, 1.55);
+    rt.frame.test_clock_mut().unwrap().seek(1.56);
+    rt.frame(0.05);
+    assert_eq!(rt.state.taps, 0, "lifting after on_long_press must not fire on_press");
+}
+
+#[test]
+fn web_touch_press_delay_anchors_to_original_mapped_event_timestamp() {
+    // Pure deadline compensation checks (mirroring compensated_hold_due).
+    assert!(
+        (compensated_press_delay_due(0.24, 0.20, TouchHoldPolicy::ConfirmingTimer)
+            - (0.20 + TOUCH_PRESS_DELAY))
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (compensated_press_delay_due(0.24, 0.20, TouchHoldPolicy::HostContextMenu)
+            - (0.20 + TOUCH_PRESS_DELAY))
+            .abs()
+            < 1e-9
+    );
+    // Stall >= TOUCH_PRESS_DELAY or future/NaN timestamp or DirectTimer arms full delay from now.
+    assert!(
+        (compensated_press_delay_due(0.40, 0.20, TouchHoldPolicy::ConfirmingTimer)
+            - (0.40 + TOUCH_PRESS_DELAY))
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (compensated_press_delay_due(0.20, 0.50, TouchHoldPolicy::ConfirmingTimer)
+            - (0.20 + TOUCH_PRESS_DELAY))
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (compensated_press_delay_due(0.20, f64::NAN, TouchHoldPolicy::ConfirmingTimer)
+            - (0.20 + TOUCH_PRESS_DELAY))
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (compensated_press_delay_due(0.24, 0.20, TouchHoldPolicy::DirectTimer)
+            - (0.24 + TOUCH_PRESS_DELAY))
+            .abs()
+            < 1e-9
+    );
+
+    // Runtime check: a queued web touch arriving 40 ms after its mapped timestamp wakes at
+    // event_time + TOUCH_PRESS_DELAY rather than processing_time + TOUCH_PRESS_DELAY.
+    let mut rt = Runtime::new(DelayState::default(), list_view, (200.0, 440.0), Env::new(false, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.core_mut().set_touch_hold_policy(TouchHoldPolicy::ConfirmingTimer);
+    rt.frame(0.0);
+
+    rt.frame.test_clock_mut().unwrap().seek(0.24);
+    rt.frame(0.24);
+    rt.touch(1, TouchPhase::Started, 100.0, 180.0, 0.20); // 40 ms processing delay
+    let expected = 0.20 + TOUCH_PRESS_DELAY;
+    let got = rt.wake_deadline().expect("queued web touch must arm press-delay wake");
+    assert!(
+        (got - expected).abs() < 1e-9,
+        "queued web touch wake should anchor to event_time + delay ({expected}), got {got}"
+    );
+
+    rt.frame.test_clock_mut().unwrap().seek(expected);
+    rt.frame(expected - 0.24);
+    let (tint, scale, _, _) = press_tracks(&rt, "row4");
+    assert!(
+        tint > 0.0 && scale < 1.0,
+        "queued web touch must promote right at event_time + TOUCH_PRESS_DELAY"
+    );
 }

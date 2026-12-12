@@ -503,7 +503,7 @@ impl RuntimeCore {
         let pending = matches!(mode, Mode::Pending { .. });
         let holds_scroll = pending || matches!(mode, Mode::Caught { .. });
         if !holds_scroll { self.touch_scroll_end(scroll, 0.0); }
-        self.arm_touch_press_delay(pending, now);
+        self.arm_touch_press_delay(pending, now, time, policy);
         let hold_event = self.prepare_touch_hold(start_hold, pending, (x, y), now, time, policy);
         let _ = self.step_touch_hold(hold_event);
         self.pointer.touch.hold_selected_text = false;
