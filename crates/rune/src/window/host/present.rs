@@ -9,7 +9,7 @@
 
 use super::Host;
 use crate::PresentedOutcome;
-use crate::compose::paint::precheck_pose_arm_stream;
+use crate::compose::precheck_pose_arm_stream;
 use crate::present::{FrameId, PosePlan, PoseRejectReason};
 use crate::render::pose::StagedPoseOp;
 use crate::time::Instant;

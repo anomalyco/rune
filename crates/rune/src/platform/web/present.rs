@@ -202,7 +202,7 @@ impl Running {
             };
             if let Some(content) = bridge.contents.first() {
                 let z_slot = content.z_slot.min(bridge.base_instances.len());
-                if let Err(reason) = crate::compose::paint::precheck_pose_arm_stream(
+                if let Err(reason) = crate::compose::precheck_pose_arm_stream(
                     &bridge.base_instances[..z_slot],
                     &content.instances,
                     &bridge.base_instances[z_slot..],
