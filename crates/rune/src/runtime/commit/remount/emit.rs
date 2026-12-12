@@ -108,7 +108,7 @@ impl Node {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn move_slice(
+pub(super) fn move_slice(
     old_nodes: &mut [Node],
     range: Range<usize>,
     nodes: &mut Vec<Node>,

@@ -8,6 +8,7 @@ use super::*;
 fn splice_parked_nodes(
     parked: &ParkedFlatSubtree,
     parent: Option<usize>,
+    text_epoch: u64,
     root_vm: impl Fn(usize) -> bool,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
@@ -34,6 +35,10 @@ fn splice_parked_nodes(
         n.epoch = crate::runtime::paint_keep::next_epoch();
         n.flags.set(types::NodeFlags::REBUILT, true);
         n.flags.set(types::NodeFlags::REPAINTED, true);
+        if n.has_text() && n.text_epoch() != text_epoch {
+            n.set_text_layout(None);
+            n.set_text_epoch(0);
+        }
         match pnode.parent() {
             None => {
                 n.set_parent(parent);
@@ -159,7 +164,7 @@ pub(in crate::runtime::commit::memo_reuse) fn try_splice_parked_memo(
         }
     }
     let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
-    let new_start = splice_parked_nodes(parked, parent, |_| root_vm, taffy, nodes, ctx);
+    let new_start = splice_parked_nodes(parked, parent, text_epoch, |_| root_vm, taffy, nodes, ctx);
     #[cfg(test)]
     deck.splices.set(deck.splices.get() + 1);
     Some(nodes[new_start].taffy)
@@ -224,6 +229,7 @@ pub(in crate::runtime::commit::memo_reuse) fn try_splice_parked_sibling_range(
     let new_start = splice_parked_nodes(
         parked,
         Some(parent),
+        text_epoch,
         |r| {
             children_slice[r]
                 .flags

@@ -227,7 +227,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn step_scroll_by(&mut self, dt: f32, catch_up: bool) -> bool {
         let slack_dt = self.motion.slack_dt.take();
         let (now, track_hand) = (self.clock, self.tracks_hand_scroll_hover());
-        let scale = f64::from(self.env.scale * self.zoom());
+        // `self.env.scale` already equals `window_scale * zoom`.
+        let scale = f64::from(self.env.scale);
         // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
         let land_wheels = !self.wheel_glides();
         let mut moving = false;

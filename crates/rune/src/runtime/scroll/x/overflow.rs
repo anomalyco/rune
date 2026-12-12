@@ -132,7 +132,7 @@ impl RuntimeCore {
         if let Some(active) = self.step_touch_scroll(id, overflow, dt, true) {
             return active;
         }
-        let scale = f64::from(self.env.scale * self.zoom());
+        let scale = f64::from(self.env.scale);
         let land_wheel = !self.wheel_glides();
         let track_hand = self.tracks_hand_scroll_hover();
         let (moving, hand_stepped) = self.scroll.step_x_state(
