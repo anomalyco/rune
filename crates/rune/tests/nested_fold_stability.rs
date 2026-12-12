@@ -201,10 +201,13 @@ fn run_nested_collapse_matrix(label: &str, shell_count: usize) {
                 // 3. Thought sticky header stays clamped (no upward ejection) and seals lifted body
                 //    within < 0.5 device px even at 2x DPI (closing the 1 px blind spot).
                 let head = find_el(&els, "thought-head");
+                // `elements().visible` intersects unsnapped `drawn` against the snapped `clip[1]`
+                // (which carries up to `0.50 px` resting grid phase `from_corr`).
+                let vis_tol = (0.5 + 1e-2) / scale;
                 assert!(
                     head.rect[1] >= 28.0 - px_tol
                         && head.rect[1] >= prev_head_y - px_tol
-                        && head.visible[3] >= 28.0 - px_tol,
+                        && head.visible[3] >= 28.0 - vis_tol,
                     "{label} scale={scale} fps={fps} frame={f}: thought-head ejected/clipped: prev={prev_head_y} cur={} visible={:?}",
                     head.rect[1],
                     head.visible

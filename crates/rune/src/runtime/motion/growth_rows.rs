@@ -22,9 +22,10 @@ pub(in crate::runtime) fn virtual_growth_origin_in(
 }
 
 impl RuntimeCore {
-    /// Device-pixel top clip edge for lifted fold row `i` (`GrowTrack::hide_above`), aligned to
-    /// its held/sticky header's rounded top edge so lifted body content never peeks out in a
-    /// 1–2 px sliver above the header.
+    /// Device-pixel top clip edge for lifted fold row `i` (`GrowTrack::hide_above`), flush with
+    /// its held/sticky header's painted top edge (exact continuous `f32`, matching `r[3]`) so
+    /// lifted body content never peeks above the header and fractional `r[1]` never slices off
+    /// the top of the header itself.
     pub(in crate::runtime) fn fold_lift_clip_top_px(&self, i: usize, r: [f32; 4], k: f32) -> f32 {
         let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else {
             return r[1];
@@ -37,10 +38,10 @@ impl RuntimeCore {
             return r[1];
         }
         let inset = (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0);
-        let mut top = (r[1] + inset * k).round();
+        let mut top = r[1] + inset * k;
         // When the header is stuck or held below the viewport's top edge (unscaled viewport),
-        // align the top clip to the header's stuck rounded top (never past its bottom-clamped
-        // stop inside `r`) so lifted body text never leaks above a stuck nested header.
+        // align the top clip to the header's stuck top (never past its bottom-clamped stop
+        // inside `r`) so lifted body text never leaks above a stuck nested header.
         if (k - self.env.scale).abs() <= 1e-4
             && self.tree.has_sticky
             && let Some(sf) = self.scroll.sticky_frame.get(i)
@@ -49,9 +50,9 @@ impl RuntimeCore {
         {
             let hdr_h = (self.tree.nodes[h].target[3] - self.tree.nodes[h].target[1]).max(0.0);
             let eff_inset = if tail { st_inset - hdr_h } else { st_inset };
-            let stuck_top = ((sf[0] + eff_inset) * k).round();
+            let stuck_top = (sf[0] + eff_inset) * k;
             let below_hdr = (self.tree.nodes[i].target[3] - self.tree.nodes[h].target[3]).max(0.0);
-            let max_top = (r[3] - (hdr_h + below_hdr) * k).round();
+            let max_top = r[3] - (hdr_h + below_hdr) * k;
             if stuck_top > top {
                 top = stuck_top.min(max_top).max(top);
             }
