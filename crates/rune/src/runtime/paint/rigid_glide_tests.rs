@@ -936,3 +936,31 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
     assert!(scroll_blits >= 3, "expected CpuPainter scroll blits on CPU scroll, got {scroll_blits}/{moved_frames}");
     assert!(max_kept > 0, "expected PaintKeep shift reuse on CPU scroll");
 }
+
+#[test]
+fn rigid_glide_hold_corr_keeps_resting_grid_phase_across_growth_travel() {
+    let id = rune_motion::NodeId(103);
+    let mut g = super::Glides::default();
+    // Resting at half-pixel offset -2427.50 px (scale 1.25): rest_corr = +0.50 px.
+    g.begin_frame(0.0, [800.0, 600.0]);
+    let (_, gl0) = g.rigid_glide_with(id, [0.0, -2427.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl0, [false, false]);
+
+    // Pinned growth moves by > 1 px while holding its resting pixel phase (+0.50 px).
+    g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
+    let (c1, gl1) = g.rigid_glide_with(id, [0.0, -1592.5], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl1, [false, true]);
+    assert!((c1[1] - 0.5).abs() < 1e-4, "must hold resting +0.50 px phase during growth: {c1:?}");
+
+    // Continues gliding sub-pixel while keeping constant +0.50 px phase.
+    g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
+    let (c2, gl2) = g.rigid_glide_with(id, [0.0, -1380.25], [false, true], [false, false], [false, true], true);
+    assert_eq!(gl2, [false, true]);
+    assert!((c2[1] - 0.5).abs() < 1e-4, "must hold +0.50 px phase mid-glide: {c2:?}");
+
+    // Growth lands at -1167.50 px (rest_corr = +0.50 px): lands directly at Rest with zero RIGID_SETTLE drift.
+    g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
+    let (_, gl3) = g.rigid_glide_with(id, [0.0, -1167.5], [false, false], [false, false], [false, false], true);
+    assert_eq!(gl3, [false, false]);
+    assert!(!g.easing(), "matching rest phase must not enter RIGID_SETTLE");
+}
