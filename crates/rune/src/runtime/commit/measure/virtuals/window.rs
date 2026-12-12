@@ -291,7 +291,10 @@ impl Measurement<'_> {
             false
         };
         let shown = std::mem::take(&mut v.shown);
-        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_overscan_fill(), &shown);
+        // Keep early retries on fresh windows viewport-first so viewport-height discovery or modest
+        // row-height overestimates do not dump full overscan on Frame 1; later retries widen before Forced.
+        let budgets_fresh_retry = matches!(self.pass, Pass::Retry { n: ..=4 });
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), budgets_fresh_retry, rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_overscan_fill(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
