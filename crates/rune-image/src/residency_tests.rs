@@ -13,15 +13,15 @@ use crate::{
     set_mock_purgeable_for_test,
 };
 
-static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 struct BudgetGuard {
     _lock: MutexGuard<'static, ()>,
 }
 
 impl BudgetGuard {
     fn lock() -> Self {
-        let lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::gpu_upload::GLOBAL_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         reset_residency_for_test();
         Self { _lock: lock }
     }

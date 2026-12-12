@@ -23,6 +23,12 @@ pub use payload::GpuUploadPayload;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
+/// Shared serialization lock for `rune-image` unit tests that mutate process-global GPU uploader
+/// registrations or the process-global GPU residency budget, preventing parallel tests from
+/// cross-contaminating each other's mock uploaders or budget state.
+#[cfg(test)]
+pub(crate) static GLOBAL_GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Side-length ceiling for shared shelf-atlas placement of decoded still images.
 ///
 /// Decoded still images with `width > STANDALONE_IMAGE_THRESHOLD || height > STANDALONE_IMAGE_THRESHOLD`,
