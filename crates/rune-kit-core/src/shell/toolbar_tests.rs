@@ -1,8 +1,8 @@
 use rune::render::{Kind, unpack_fade};
-use rune::{Color, Cx, ElementInfo, Env, Runtime, col, el, text};
+use rune::{Color, Cx, Direction, ElementInfo, Env, Runtime, TitlebarAction, col, el, row, text};
 
 use super::*;
-use crate::IconButton;
+use crate::{Button, IconButton};
 
 const LONG_TITLE: &str = "Quarterly planning notes for the upcoming cross-platform design review — architecture walkthrough and milestone breakdown";
 const BUTTONS: usize = 5;
@@ -380,4 +380,350 @@ fn clipped_trailing_button_does_not_intercept_press_over_title() {
     rt.pointer_up(sx, sy);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.shown, 1, "visible trailing button must still accept presses");
+}
+
+fn mid_x(rect: [f32; 4]) -> f32 {
+    rect[0] + rect[2] * 0.5
+}
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn probe_drag<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) -> Option<TitlebarAction> {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        if rt.take_titlebar_action().is_none() {
+            rt.pointer_move(x + 10.0, y);
+        }
+    }
+    let action = rt.take_titlebar_action();
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    action
+}
+
+#[derive(Clone)]
+enum CenterMode {
+    Title(String),
+    Box(f32),
+    Composite(String),
+}
+
+struct CenterState {
+    leading_w: f32,
+    trailing_w: f32,
+    pad: Option<f32>,
+    rtl: bool,
+    mode: CenterMode,
+}
+
+fn center_view(s: &CenterState, _: &mut Cx<CenterState>) -> El {
+    let k = Kit::neutral(true);
+    let mut bar = Toolbar::new();
+    if let Some(pad) = s.pad {
+        bar = bar.padding(pad);
+    }
+    if s.leading_w > 0.0 {
+        bar = bar.leading(el().key("lead-item").size(s.leading_w, 24.0));
+    }
+    if s.trailing_w > 0.0 {
+        bar = bar.trailing(el().key("trail-item").size(s.trailing_w, 24.0));
+    }
+    bar = match &s.mode {
+        CenterMode::Title(t) => bar.title(t.clone()),
+        CenterMode::Box(w) => bar.center(el().key("center-box").size(*w, 24.0)),
+        CenterMode::Composite(t) => bar.center(
+            // Deliberately no `.shrink()` on the wrapper row: `Toolbar::center` must shrink
+            // composite centre rows cleanly without overflowing side controls.
+            row()
+                .key("center-row")
+                .gap(6.0)
+                .center_y()
+                .child(el().key("center-icon").size(16.0, 16.0))
+                .child(text(t.clone()).key("center-label").font(k.ty.ui_medium).color(k.c.text_base).truncate()),
+        ),
+    };
+    let mut root = col().w_full().child(bar.build(&k));
+    if s.rtl {
+        root = root.dir(Direction::Rtl);
+    }
+    root
+}
+
+fn mount_center(state: CenterState, width: f32) -> Runtime<CenterState> {
+    let mut rt = Runtime::new(state, center_view, (width, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn center_and_title_stay_geometrically_centered_with_asymmetric_sides_and_padding() {
+    // Wide band with asymmetric SplitView-style leading padding (80 pt) + wide leading control
+    // versus narrow trailing control: both `.title(..)` and `.center(..)` stay centred at W / 2.
+    let rt = mount_center(
+        CenterState {
+            leading_w: 140.0,
+            trailing_w: 32.0,
+            pad: Some(80.0),
+            rtl: false,
+            mode: CenterMode::Title("Document.md".into()),
+        },
+        900.0,
+    );
+    let lead = info(&rt, "lead-item").rect;
+    let title = info(&rt, "title").rect;
+    let trail = info(&rt, "trail-item").rect;
+    assert!((lead[0] - 80.0).abs() <= 0.5, "leading starts at custom pad: {lead:?}");
+    assert!((mid_x(title) - 450.0).abs() <= 0.5, "title midpoint {} should sit at 450.0 ({title:?})", mid_x(title));
+    assert!(((trail[0] + trail[2]) - (900.0 - PAD)).abs() <= 0.5, "trailing stays at band end: {trail:?}");
+
+    let rt = mount_center(
+        CenterState {
+            leading_w: 140.0,
+            trailing_w: 32.0,
+            pad: Some(80.0),
+            rtl: false,
+            mode: CenterMode::Box(120.0),
+        },
+        900.0,
+    );
+    let center = info(&rt, "center-box").rect;
+    assert!((center[2] - 120.0).abs() <= 0.5, "center box keeps intrinsic width: {center:?}");
+    assert!((mid_x(center) - 450.0).abs() <= 0.5, "center box midpoint {} should sit at 450.0 ({center:?})", mid_x(center));
+}
+
+#[test]
+fn center_slot_shifts_before_shrinking_and_truncates_between_sides_without_overlap() {
+    // 1. Asymmetric medium width (600 pt): leading occupies 12 + 200 = 212 pt, trailing 28 + 12 = 40 pt.
+    // Symmetric span around 300 would allow only 160 pt, but 180 pt fits cleanly in the open space.
+    let rt = mount_center(
+        CenterState {
+            leading_w: 200.0,
+            trailing_w: 28.0,
+            pad: None,
+            rtl: false,
+            mode: CenterMode::Box(180.0),
+        },
+        600.0,
+    );
+    let lead = info(&rt, "lead-item").rect;
+    let center = info(&rt, "center-box").rect;
+    let trail = info(&rt, "trail-item").rect;
+    assert!((center[2] - 180.0).abs() <= 0.5, "center keeps full 180 pt width before shrinking: {center:?}");
+    assert!(center[0] >= lead[0] + lead[2] + GAP - 0.5, "clears leading: lead={lead:?} center={center:?}");
+    assert!(center[0] + center[2] <= trail[0] - GAP + 0.5, "clears trailing: center={center:?} trail={trail:?}");
+
+    // 2. Narrow band (420 pt) with long `.title(..)` and wide sides: both sides keep full widths
+    // on the band, and the title truncates strictly in the remaining middle space.
+    let rt = mount_center(
+        CenterState {
+            leading_w: 120.0,
+            trailing_w: 100.0,
+            pad: None,
+            rtl: false,
+            mode: CenterMode::Title(LONG_TITLE.into()),
+        },
+        420.0,
+    );
+    let lead = info(&rt, "lead-item").rect;
+    let title = info(&rt, "title");
+    let trail = info(&rt, "trail-item").rect;
+    assert!((lead[2] - 120.0).abs() <= 0.5, "leading keeps full width: {lead:?}");
+    assert!((trail[2] - 100.0).abs() <= 0.5, "trailing keeps full width: {trail:?}");
+    assert!(((trail[0] + trail[2]) - (420.0 - PAD)).abs() <= 0.5, "trailing stays inside band: {trail:?}");
+    assert!(title.rect[0] >= lead[0] + lead[2] + GAP - 0.5, "title clears leading: lead={lead:?} title={:?}", title.rect);
+    assert!(title.rect[0] + title.rect[2] <= trail[0] - GAP + 0.5, "title clears trailing: title={:?} trail={trail:?}", title.rect);
+    assert!(title.text_cut && title.rect[2] > 20.0, "title truncates inside remaining space: {title:?}");
+
+    // 3. Narrow band (420 pt) with composite `.center(row().child(icon).child(text(..).truncate()))`.
+    let rt = mount_center(
+        CenterState {
+            leading_w: 120.0,
+            trailing_w: 100.0,
+            pad: None,
+            rtl: false,
+            mode: CenterMode::Composite(LONG_TITLE.into()),
+        },
+        420.0,
+    );
+    let lead = info(&rt, "lead-item").rect;
+    let row_r = info(&rt, "center-row").rect;
+    let icon_r = info(&rt, "center-icon").rect;
+    let label = info(&rt, "center-label");
+    let trail = info(&rt, "trail-item").rect;
+    assert!((lead[2] - 120.0).abs() <= 0.5, "leading keeps width: {lead:?}");
+    assert!((trail[2] - 100.0).abs() <= 0.5, "trailing keeps width: {trail:?}");
+    assert!(((trail[0] + trail[2]) - (420.0 - PAD)).abs() <= 0.5, "trailing stays inside band: {trail:?}");
+    assert!(row_r[0] >= lead[0] + lead[2] + GAP - 0.5, "center row clears leading: lead={lead:?} row={row_r:?}");
+    assert!(row_r[0] + row_r[2] <= trail[0] - GAP + 0.5, "center row clears trailing: row={row_r:?} trail={trail:?}");
+    assert!((icon_r[2] - 16.0).abs() <= 0.5, "leading icon in center row keeps width: {icon_r:?}");
+    assert!(label.text_cut, "composite center text should truncate when squeezed");
+    assert!(
+        label.rect[0] + label.rect[2] <= row_r[0] + row_r[2] + 0.5,
+        "truncated text stays inside center row: label={:?} row={row_r:?}",
+        label.rect
+    );
+
+    // 4. Empty leading slot with large traffic-light / sidebar-toggle padding still protects the
+    // leading inset when squeezed.
+    let rt = mount_center(
+        CenterState {
+            leading_w: 0.0,
+            trailing_w: 40.0,
+            pad: Some(118.0),
+            rtl: false,
+            mode: CenterMode::Title(LONG_TITLE.into()),
+        },
+        320.0,
+    );
+    let title = info(&rt, "title").rect;
+    let trail = info(&rt, "trail-item").rect;
+    assert!(title[0] >= 118.0 + GAP - 0.5, "title clears empty leading inset: {title:?}");
+    assert!(title[0] + title[2] <= trail[0] - GAP + 0.5, "title clears trailing: title={title:?} trail={trail:?}");
+    assert!(((trail[0] + trail[2]) - (320.0 - PAD)).abs() <= 0.5, "trailing stays inside band: {trail:?}");
+}
+
+#[test]
+fn toolbar_label_sets_accessible_name_for_custom_center_and_preserves_title_default() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        TitleOnly,
+        CustomCenterWithLabelAfter,
+        CustomCenterWithLabelBefore,
+        TitleOverriddenByLabel,
+        BlankLabelFallsBackToTitle,
+        SidesOnlyWithLabel,
+        CustomCenterWithoutLabel,
+    }
+    fn view(case: &Case, _: &mut Cx<Case>) -> El {
+        let k = Kit::neutral(true);
+        let custom = || row().key("doc-title").child(text("README.md").font(k.ty.ui_medium));
+        let bar = match *case {
+            Case::TitleOnly => Toolbar::new().title("Project"),
+            Case::CustomCenterWithLabelAfter => Toolbar::new().center(custom()).label("Document toolbar"),
+            Case::CustomCenterWithLabelBefore => Toolbar::new().label("Document toolbar").center(custom()),
+            Case::TitleOverriddenByLabel => Toolbar::new().title("Project").label("Workspace bar"),
+            Case::BlankLabelFallsBackToTitle => Toolbar::new().title("Project").label("   "),
+            Case::SidesOnlyWithLabel => Toolbar::new().leading(el().size(20.0, 20.0)).label("Actions"),
+            Case::CustomCenterWithoutLabel => Toolbar::new().center(el().key("pill").size(40.0, 20.0)),
+        };
+        col().w_full().child(bar.build(&k))
+    }
+
+    for (case, expected_name) in [
+        (Case::TitleOnly, Some("Project")),
+        (Case::CustomCenterWithLabelAfter, Some("Document toolbar")),
+        (Case::CustomCenterWithLabelBefore, Some("Document toolbar")),
+        (Case::TitleOverriddenByLabel, Some("Workspace bar")),
+        (Case::BlankLabelFallsBackToTitle, Some("Project")),
+        (Case::SidesOnlyWithLabel, Some("Actions")),
+        (Case::CustomCenterWithoutLabel, None),
+    ] {
+        let mut rt = Runtime::new(case, view, (600.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let tree = rt.accessibility_json();
+        let bar = find_a11y(&tree, "toolbar").expect("toolbar landmark in a11y tree");
+        assert_eq!(bar["role"], "toolbar");
+        assert_eq!(bar.get("name").and_then(|v| v.as_str()), expected_name);
+    }
+
+    // With a centre slot, accessibility reading order is leading -> center -> trailing.
+    let mut rt = Runtime::new(Case::TitleOnly, view, (600.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let bar = find_a11y(&tree, "toolbar").expect("toolbar");
+    let child_keys: Vec<&str> = bar["children"]
+        .as_array()
+        .expect("toolbar children")
+        .iter()
+        .filter_map(|c| c.get("key").and_then(|k| k.as_str()))
+        .collect();
+    assert_eq!(child_keys, ["leading", "center", "trailing"]);
+}
+
+#[test]
+fn center_slot_supports_rtl_and_preserves_window_drag_and_button_presses() {
+    // RTL wide: leading sits on physical right, trailing on physical left, centre at W / 2.
+    let rt = mount_center(
+        CenterState {
+            leading_w: 120.0,
+            trailing_w: 36.0,
+            pad: None,
+            rtl: true,
+            mode: CenterMode::Box(100.0),
+        },
+        800.0,
+    );
+    let lead = info(&rt, "lead-item").rect;
+    let center = info(&rt, "center-box").rect;
+    let trail = info(&rt, "trail-item").rect;
+    assert!((mid_x(center) - 400.0).abs() <= 0.5, "RTL center midpoint {} should sit at 400.0 ({center:?})", mid_x(center));
+    assert!(((lead[0] + lead[2]) - (800.0 - PAD)).abs() <= 0.5, "RTL leading starts at right pad: {lead:?}");
+    assert!((trail[0] - PAD).abs() <= 0.5, "RTL trailing ends at left pad: {trail:?}");
+
+    // RTL tight: long title shrinks strictly between trailing (left) and leading (right).
+    let rt = mount_center(
+        CenterState {
+            leading_w: 100.0,
+            trailing_w: 80.0,
+            pad: None,
+            rtl: true,
+            mode: CenterMode::Title(LONG_TITLE.into()),
+        },
+        360.0,
+    );
+    let lead = info(&rt, "lead-item").rect;
+    let title = info(&rt, "title");
+    let trail = info(&rt, "trail-item").rect;
+    assert!((trail[0] - PAD).abs() <= 0.5, "RTL tight trailing stays at left pad: {trail:?}");
+    assert!(((lead[0] + lead[2]) - (360.0 - PAD)).abs() <= 0.5, "RTL tight leading stays at right pad: {lead:?}");
+    assert!(title.rect[0] >= trail[0] + trail[2] + GAP - 0.5, "RTL title clears trailing: trail={trail:?} title={:?}", title.rect);
+    assert!(title.rect[0] + title.rect[2] <= lead[0] - GAP + 0.5, "RTL title clears leading: title={:?} lead={lead:?}", title.rect);
+    assert!(title.text_cut, "RTL tight title should truncate");
+
+    // Interactive button in `.center(..)` accepts presses while empty wing space drags the window.
+    #[derive(Default)]
+    struct Clicks {
+        center: usize,
+    }
+    fn drag_view(_: &Clicks, _: &mut Cx<Clicks>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().child(
+            Toolbar::new()
+                .leading(el().key("lead").size(40.0, 24.0))
+                .center(
+                    Button::new("Workspace")
+                        .on_press(|s: &mut Clicks| s.center += 1)
+                        .build(&k)
+                        .key("center-btn"),
+                )
+                .trailing(el().key("trail").size(40.0, 24.0))
+                .build(&k),
+        )
+    }
+    let mut rt = Runtime::new(Clicks::default(), drag_view, (800.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let lead = info(&rt, "lead").rect;
+    let btn = info(&rt, "center-btn").rect;
+    let trail = info(&rt, "trail").rect;
+    let y = TOOLBAR_HEIGHT * 0.5;
+    assert!((mid_x(btn) - 400.0).abs() <= 0.5, "center button sits at band midpoint: {btn:?}");
+
+    let left_gap_x = (lead[0] + lead[2] + btn[0]) * 0.5;
+    assert_eq!(probe_drag(&mut rt, left_gap_x, y), Some(TitlebarAction::Drag), "empty leading wing drags window");
+    let right_gap_x = (btn[0] + btn[2] + trail[0]) * 0.5;
+    assert_eq!(probe_drag(&mut rt, right_gap_x, y), Some(TitlebarAction::Drag), "empty trailing wing drags window");
+
+    rt.pointer_move(mid_x(btn), y);
+    rt.pointer_down(mid_x(btn), y);
+    rt.pointer_up(mid_x(btn), y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_titlebar_action(), None, "center button must not trigger window drag");
+    assert_eq!(rt.state.center, 1, "center button must receive press");
 }

@@ -185,6 +185,10 @@
                 {
                   "children": [
                     {
+                      "key": "leading",
+                      "role": "group"
+                    },
+                    {
                       "children": [
                         {
                           "key": "title",
@@ -193,10 +197,6 @@
                         }
                       ],
                       "key": "center",
-                      "role": "group"
-                    },
-                    {
-                      "key": "leading",
                       "role": "group"
                     },
                     {
