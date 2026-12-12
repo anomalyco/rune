@@ -180,6 +180,7 @@ impl CommitState {
 
     fn growth_scene_rect(&self, nodes: &[Node], parent: usize, mut rect: MRect) -> MRect {
         if !self.virtuals.is_empty()
+            && nodes[parent].virtual_list()
             && let Some(v) = self.virtuals.get(nodes[parent].path.as_str())
             && v.uses_growth_rows()
         {
@@ -311,12 +312,15 @@ impl CommitState {
                 span_has_reveal_text,
             ) && parent_top_clean
                 && r_new.parent().map(|p| nodes[p].id) == r_old.parent().map(|p| tree.nodes[p].id)
-                && (self.virtuals.is_empty() || !self.virtuals.contains_key(r_new.path.as_str()))
+                && (self.virtuals.is_empty()
+                    || !r_new.virtual_list()
+                    || !self.virtuals.contains_key(r_new.path.as_str()))
                 && scene.is_resting_at(r_new.id, scene_rect)
                 && (motion.stacks.is_empty() || reorder_jump(span.new_start) == 0.0)
                 && (self.virtuals.is_empty()
                     || !r_new
                         .parent()
+                        .filter(|&p| nodes[p].virtual_list())
                         .and_then(|p| self.virtuals.get(nodes[p].path.as_str()))
                         .is_some_and(crate::el::virtual_list::VirtualList::replaced_view));
             // While any matched flight is active, avoid skipping ancestors of a flying node so

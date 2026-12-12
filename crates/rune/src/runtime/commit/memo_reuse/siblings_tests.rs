@@ -185,6 +185,7 @@ fn commit_flattened_rebases_multi_child_sibling_spans_and_rejects_gaps_or_rebase
         last_id: old_nodes[start + len - 1].id,
         inherited: test_inherited(),
         hover_within: None,
+        flags: FlattenedMemo::slice_flags(&old_nodes[start..start + len]),
     };
 
     let mut cache = MemoCache::default();

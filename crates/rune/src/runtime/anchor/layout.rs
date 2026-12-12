@@ -6,6 +6,27 @@ use super::{
     in_subtree, inherited_zoom, length, sticky, types, zoomed_gap, zoomed_rect,
 };
 use crate::el::{Flow, Pin};
+use crate::runtime::memo_reuse::ReusedSpan;
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline]
+fn any_box_written_in_node_range(taffy: &LayoutEngine, start: usize, end: usize) -> bool {
+    taffy.any_box_written_in_node_range(start, end)
+}
+
+#[cfg(feature = "baseline-taffy")]
+#[inline]
+fn any_box_written_in_node_range(_taffy: &LayoutEngine, _start: usize, _end: usize) -> bool {
+    true
+}
+
+#[inline]
+fn rect_bits_eq(a: MRect, b: MRect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+}
 
 /// Where an anchored overlay of `size` goes next to `t` (x0, y0, x1, y1) inside `bounds`
 /// (x0, y0, x1, y1), flipped to the opposite side and alignment when it doesn't fit, then kept
@@ -224,10 +245,24 @@ impl Measurement<'_> {
     /// Places every node from `taffy`'s layout: ids, local and window rects, insets, and
     /// anchored overlays beside their anchors.
     pub(in crate::runtime) fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
+        self.place_with_reused(taffy, nodes, &[]);
+    }
+
+    /// Places every node from `taffy`'s layout, skipping `taffy.box_layout` and
+    /// `tables.set_node_inset` on unchanged `same_path` [`ReusedSpan`] interiors whose root
+    /// geometry/inset is bit-identical and whose interior Taffy slots were not written this solve.
+    pub(in crate::runtime) fn place_with_reused(
+        &mut self,
+        taffy: &LayoutEngine,
+        nodes: &mut [Node],
+        reused: &[ReusedSpan],
+    ) {
         self.node_index.rebuild(nodes.len());
         let mut deferred = Vec::new();
         let mut span_y = Vec::new();
-        for i in 0..nodes.len() {
+        let mut span_idx = 0usize;
+        let mut i = 0usize;
+        while i < nodes.len() {
             let id = if nodes[i].id != NodeId(0) {
                 debug_assert_eq!(self.path_ids.get(nodes[i].path.as_str()).copied(), Some(nodes[i].id));
                 nodes[i].id
@@ -290,6 +325,89 @@ impl Measurement<'_> {
             if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
                 span_y.push(i);
             }
+
+            while span_idx < reused.len() && reused[span_idx].new_start < i {
+                span_idx += 1;
+            }
+            if let Some(span) = reused.get(span_idx)
+                && span.new_start == i
+                && span.same_path
+                && span.len > 1
+                && span.old_start + span.len <= self.nodes.len()
+                && span.new_start + span.len <= nodes.len()
+                && deferred.is_empty()
+                && span_y.is_empty()
+                && nodes[i].above.is_none()
+                && nodes[i].flow() != Flow::Rtl
+                && nodes[i].local.w > 0.0
+                && nodes[i].local.h > 0.0
+                && {
+                    let r_old = &self.nodes[span.old_start];
+                    nodes[i].id == r_old.id
+                        && nodes[i].taffy == r_old.taffy
+                        && rect_bits_eq(nodes[i].local, r_old.local)
+                        && nodes[i].target.map(f32::to_bits) == r_old.target.map(f32::to_bits)
+                        && nodes[i].same_inset_bits(r_old)
+                }
+                && !any_box_written_in_node_range(taffy, i + 1, i + span.len)
+            {
+                let span_root = i;
+                let mut k = 1usize;
+                while k < span.len {
+                    let ni = span_root + k;
+                    let oi = span.old_start + k;
+                    let old = &self.nodes[oi];
+                    let n = &nodes[ni];
+                    let can_copy = n.id != NodeId(0)
+                        && n.id == old.id
+                        && n.taffy == old.taffy
+                        && n.flow() != Flow::Rtl
+                        && n.parent().is_some_and(|p| p >= span_root && p < ni)
+                        && n.cold
+                            .get()
+                            .and_then(|c| c.rare.get())
+                            .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none());
+                    if !can_copy {
+                        break;
+                    }
+                    let id = n.id;
+                    debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
+                    nodes[ni].local = old.local;
+                    nodes[ni].target = old.target;
+                    nodes[ni].copy_inset_from(old);
+                    self.node_index.insert(id, ni);
+                    #[cfg(debug_assertions)]
+                    {
+                        let expected = taffy.box_layout(nodes[ni].taffy);
+                        debug_assert!(
+                            rect_bits_eq(
+                                nodes[ni].local,
+                                MRect::new(expected.x, expected.y, expected.w, expected.h)
+                            ),
+                            "reused span interior local mismatch at node {ni}"
+                        );
+                        let p = nodes[ni].parent().unwrap();
+                        let ex = nodes[p].target[0] + expected.x;
+                        let ey = nodes[p].target[1] + expected.y;
+                        let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
+                        debug_assert_eq!(
+                            nodes[ni].target.map(f32::to_bits),
+                            expected_target.map(f32::to_bits),
+                            "reused span interior target mismatch at node {ni}"
+                        );
+                        debug_assert_eq!(
+                            self.tables.node_inset(&nodes[ni]).map(f32::to_bits),
+                            expected.inset.map(f32::to_bits),
+                            "reused span interior inset mismatch at node {ni}"
+                        );
+                    }
+                    k += 1;
+                }
+                i = span_root + k;
+                span_idx += 1;
+                continue;
+            }
+            i += 1;
         }
         if !deferred.is_empty() {
             self.place_deferred(nodes, &mut deferred);

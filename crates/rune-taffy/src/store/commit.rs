@@ -40,6 +40,7 @@ impl LayoutStore {
         self.curr_children.clear();
         self.child_scratch.clear();
         self.node_idx.fill(UNMOUNTED);
+        self.box_written_bits.fill(0);
         self.prev_live = self.by_key.len();
         self.visited_existing = 0;
     }
@@ -58,9 +59,16 @@ impl LayoutStore {
     #[inline]
     pub fn can_reuse(&self, key: u64, slot: SlotId) -> bool {
         let idx = slot.0 as usize;
-        self.by_key.get(&key) == Some(&slot.0)
+        let ok = self.slot_owns_key(key, slot)
             && self.node_idx.get(idx).copied() == Some(UNMOUNTED)
-            && self.slots.get(idx).is_some_and(|s| !s.has_mutated())
+            && self.slots.get(idx).is_some_and(|s| !s.has_mutated());
+        debug_assert_eq!(
+            ok,
+            self.by_key.get(&key) == Some(&slot.0)
+                && self.node_idx.get(idx).copied() == Some(UNMOUNTED)
+                && self.slots.get(idx).is_some_and(|s| !s.has_mutated())
+        );
+        ok
     }
 
     /// Whether `key` has already been claimed earlier in this commit.
@@ -100,6 +108,10 @@ impl LayoutStore {
         for (old_key, _, slot, _) in items.clone() {
             let removed = self.by_key.remove(&old_key);
             debug_assert_eq!(removed, Some(slot.0));
+            self.slot_keys[slot.0 as usize] = 0;
+            if old_key == 0 {
+                self.zero_key_slot = None;
+            }
         }
         for (_, new_key, slot, node_idx) in items {
             if let Some(stale) = self.by_key.remove(&new_key) {
@@ -112,10 +124,18 @@ impl LayoutStore {
                     &mut self.resolved_insets,
                 );
                 self.node_idx[stale as usize] = UNMOUNTED;
+                self.slot_keys[stale as usize] = 0;
+                if new_key == 0 {
+                    self.zero_key_slot = None;
+                }
                 self.free.push(stale);
                 self.prev_live = self.prev_live.saturating_sub(1);
             }
             self.by_key.insert(new_key, slot.0);
+            self.slot_keys[slot.0 as usize] = new_key;
+            if new_key == 0 {
+                self.zero_key_slot = Some(slot.0);
+            }
             self.reuse_slot(slot, node_idx);
         }
     }
@@ -141,6 +161,7 @@ impl LayoutStore {
         self.curr_children.extend_from_slice(new_kids);
 
         if let Some(&s) = self.by_key.get(&key) {
+            debug_assert!(self.slot_owns_key(key, SlotId(s)));
             let idx = s as usize;
             let prev_idx = &mut self.node_idx[idx];
             let first_visit = *prev_idx == UNMOUNTED;
@@ -224,11 +245,13 @@ impl LayoutStore {
                 let idx = free_s as usize;
                 self.slots[idx] = new_slot;
                 self.node_idx[idx] = node_idx;
+                self.slot_keys[idx] = key;
                 free_s
             } else {
                 let s = self.slots.len() as u32;
                 self.slots.push(new_slot);
                 self.node_idx.push(node_idx);
+                self.slot_keys.push(key);
                 s
             };
             if let Some(m) = measure {
@@ -236,6 +259,9 @@ impl LayoutStore {
             }
             self.mutated_slots.push(s);
             self.by_key.insert(key, s);
+            if key == 0 {
+                self.zero_key_slot = Some(s);
+            }
             (SlotId(s), true)
         }
     }
@@ -251,6 +277,8 @@ impl LayoutStore {
         let Self {
             slots,
             node_idx,
+            slot_keys,
+            zero_key_slot,
             by_key,
             free,
             cache_overflows,
@@ -259,7 +287,7 @@ impl LayoutStore {
             resolved_insets,
             ..
         } = self;
-        by_key.retain(|_, &mut s| {
+        by_key.retain(|&key, &mut s| {
             let idx = s as usize;
             if node_idx[idx] == UNMOUNTED {
                 clear_slot_resources(
@@ -270,6 +298,10 @@ impl LayoutStore {
                     measures,
                     resolved_insets,
                 );
+                slot_keys[idx] = 0;
+                if key == 0 {
+                    *zero_key_slot = None;
+                }
                 free.push(s);
                 false
             } else {

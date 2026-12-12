@@ -109,12 +109,20 @@ fn preserve_inline_inset(
 pub struct LayoutStore {
     pub(crate) slots: Vec<RetainedSlot>,
     pub(crate) node_idx: Vec<u32>,
+    /// Dense parallel owner key per slot (`0` when dead/freed or owned by key `0`, disambiguated
+    /// by `zero_key_slot`), avoiding `by_key` hash probes on `can_reuse` / `mounted_style`.
+    pub(crate) slot_keys: Vec<u64>,
+    /// Slot currently owned by key `0`, if any, so key `0` never false-matches a freed slot.
+    pub(crate) zero_key_slot: Option<u32>,
     by_key: KeyMap<u32>,
     free: Vec<u32>,
     prev_children: Vec<u32>,
     pub(crate) curr_children: Vec<u32>,
     child_scratch: Vec<u32>,
     mutated_slots: Vec<u32>,
+    /// Per-`node_idx` bitset of slots whose `box_rect` / `inset` was written by `set_box_layout`
+    /// or `clear_box_layout` since the last `begin_commit` / `reset_computed_nodes`.
+    pub(crate) box_written_bits: Vec<u64>,
     pub(crate) cache_overflows: CacheOverflowPool,
     pub(crate) grid_infos: KeyMap<DetailedLayoutInfo>,
     measures: KeyMap<u64>,
@@ -137,12 +145,15 @@ impl LayoutStore {
         Self {
             slots: Vec::with_capacity(capacity),
             node_idx: Vec::with_capacity(capacity),
+            slot_keys: Vec::with_capacity(capacity),
+            zero_key_slot: None,
             by_key: KeyMap::with_capacity_and_hasher(capacity, Default::default()),
             free: Vec::new(),
             prev_children: Vec::with_capacity(capacity),
             curr_children: Vec::with_capacity(capacity),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
             mutated_slots: Vec::new(),
+            box_written_bits: Vec::new(),
             cache_overflows: CacheOverflowPool::new(),
             grid_infos: KeyMap::default(),
             measures: KeyMap::default(),
@@ -166,17 +177,79 @@ impl LayoutStore {
         &self.slots[id.0 as usize].style
     }
 
+    #[inline(always)]
+    pub(super) fn slot_owns_key(&self, key: u64, slot: SlotId) -> bool {
+        if key != 0 {
+            self.slot_keys.get(slot.0 as usize).copied() == Some(key)
+        } else {
+            self.zero_key_slot == Some(slot.0)
+        }
+    }
+
     /// Returns the stored style for `(key, id)` when `id` is still mounted for `key` in the
     /// current commit, or `None` if `id` was retired, recycled, or invalidated by compaction.
     #[inline]
     pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&CompactStyle> {
         let idx = id.0 as usize;
-        if self.by_key.get(&key) == Some(&id.0)
+        if self.slot_owns_key(key, id)
             && self.node_idx.get(idx).copied().is_some_and(|n| n != UNMOUNTED)
         {
+            debug_assert_eq!(self.by_key.get(&key), Some(&id.0));
             self.slots.get(idx).map(|s| &s.style)
         } else {
+            debug_assert!(
+                self.by_key.get(&key) != Some(&id.0)
+                    || self.node_idx.get(idx).copied().is_none_or(|n| n == UNMOUNTED)
+            );
             None
+        }
+    }
+
+    #[inline(always)]
+    fn mark_box_written(&mut self, idx: usize) {
+        let ni = self.node_idx[idx];
+        if ni == UNMOUNTED {
+            return;
+        }
+        let word = (ni as usize) >> 6;
+        if word >= self.box_written_bits.len() {
+            self.box_written_bits.resize(word + 1, 0);
+        }
+        self.box_written_bits[word] |= 1u64 << (ni & 63);
+    }
+
+    /// Whether `set_box_layout` or `clear_box_layout` ran on any mounted slot whose `node_idx`
+    /// falls in `start..end` since the last `begin_commit` or `reset_computed_nodes`.
+    #[inline]
+    pub fn any_box_written_in_node_range(&self, start: usize, end: usize) -> bool {
+        if start >= end || self.box_written_bits.is_empty() {
+            return false;
+        }
+        let first_word = start >> 6;
+        if first_word >= self.box_written_bits.len() {
+            return false;
+        }
+        let last_idx = end - 1;
+        let last_word_raw = last_idx >> 6;
+        let last_word = last_word_raw.min(self.box_written_bits.len() - 1);
+        let first_mask = !0u64 << (start & 63);
+        let last_mask = if last_word_raw < self.box_written_bits.len() {
+            !0u64 >> (63 - (last_idx & 63))
+        } else {
+            !0u64
+        };
+        if first_word == last_word {
+            (self.box_written_bits[first_word] & first_mask & last_mask) != 0
+        } else {
+            if (self.box_written_bits[first_word] & first_mask) != 0 {
+                return true;
+            }
+            for &w in &self.box_written_bits[first_word + 1..last_word] {
+                if w != 0 {
+                    return true;
+                }
+            }
+            (self.box_written_bits[last_word] & last_mask) != 0
         }
     }
 
@@ -188,6 +261,7 @@ impl LayoutStore {
             self.resolved_insets.remove(&(idx as u64));
         }
         slot.set_inset_mode(INSET_ZERO);
+        self.mark_box_written(idx);
     }
 
     #[inline(always)]
@@ -220,6 +294,7 @@ impl LayoutStore {
             slot.set_inset_mode(INSET_SIDE);
             self.resolved_insets.insert(idx as u64, inset);
         }
+        self.mark_box_written(idx);
     }
 
     #[inline(always)]
@@ -392,6 +467,7 @@ impl LayoutStore {
     #[inline]
     pub fn reset_computed_nodes(&mut self) {
         self.total_computed = 0;
+        self.box_written_bits.fill(0);
     }
 
     /// Cumulative cache-miss node layout evaluations executed across all [`Self::compute_layout`]
@@ -464,6 +540,8 @@ mod store_tests {
         let zero = LayoutStore::with_capacity(0);
         assert_eq!(zero.slots.capacity(), 0);
         assert_eq!(zero.node_idx.capacity(), 0);
+        assert_eq!(zero.slot_keys.capacity(), 0);
+        assert_eq!(zero.box_written_bits.capacity(), 0);
         assert_eq!(zero.by_key.capacity(), 0);
         assert_eq!(zero.prev_children.capacity(), 0);
         assert_eq!(zero.curr_children.capacity(), 0);
@@ -592,5 +670,174 @@ mod store_tests {
 
         store.reset_computed_nodes();
         assert_eq!(store.total_computed_nodes(), 0);
+    }
+
+    #[test]
+    fn slot_keys_sync_across_insert_reuse_remove_key_zero_rekey_and_clear() {
+        use crate::style::CompactStyle;
+
+        let mut store = LayoutStore::new();
+        // Commit 1: mount keys 0, 1, 2, and u64::MAX under root key 10.
+        store.begin_commit();
+        let m0 = store.begin_children();
+        let (s0, _) = store.sync_node(0, 1, CompactStyle::default(), None, false, m0, false);
+        let m1 = store.begin_children();
+        let (s1, _) = store.sync_node(1, 2, CompactStyle::default(), None, false, m1, false);
+        let m2 = store.begin_children();
+        let (s2, _) = store.sync_node(2, 3, CompactStyle::default(), None, false, m2, false);
+        let mmax = store.begin_children();
+        let (smax, _) = store.sync_node(u64::MAX, 4, CompactStyle::default(), None, false, mmax, false);
+        let mroot = store.begin_children();
+        store.push_child(s0);
+        store.push_child(s1);
+        store.push_child(s2);
+        store.push_child(smax);
+        let (mut root, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
+        store.end_commit(&mut root, |_, _| {});
+
+        assert!(store.mounted_style(0, s0).is_some());
+        assert!(store.mounted_style(0, s1).is_none());
+        assert!(store.mounted_style(1, s1).is_some());
+        assert!(store.mounted_style(u64::MAX, smax).is_some());
+
+        // Commit 2: drop key 0 and key 2; verify neither false-matches after retirement.
+        store.begin_commit();
+        assert!(store.can_reuse(0, s0));
+        assert!(store.can_reuse(1, s1));
+        assert!(store.can_reuse(u64::MAX, smax));
+        assert!(!store.can_reuse(0, s2));
+        store.reuse_slot(s1, 1);
+        store.reuse_slot(smax, 2);
+        let mroot = store.begin_children();
+        store.push_child(s1);
+        store.push_child(smax);
+        let (mut root, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
+        store.end_commit(&mut root, |_, _| {});
+
+        assert!(store.mounted_style(0, s0).is_none());
+        assert!(store.mounted_style(0, s2).is_none());
+        assert!(store.mounted_style(2, s2).is_none());
+        assert!(store.mounted_style(1, s1).is_some());
+        assert!(store.mounted_style(u64::MAX, smax).is_some());
+
+        // Commit 3: freed slots (with slot_keys[idx] == 0) must NEVER false-match key 0 in can_reuse.
+        store.begin_commit();
+        assert!(!store.can_reuse(0, s0));
+        assert!(!store.can_reuse(0, s2));
+        assert!(!store.can_reuse(2, s2));
+        // Rekey s1 (key 1 -> key 0) and smax (u64::MAX -> key 77), and recycle a freed slot for key 99.
+        let rekeys = [(1u64, 0u64, s1, 1u32), (u64::MAX, 77u64, smax, 2u32)];
+        store.rekey_and_reuse_batch(rekeys.into_iter());
+        let m99 = store.begin_children();
+        let (s99, _) = store.sync_node(99, 3, CompactStyle::default(), None, false, m99, false);
+        let mroot = store.begin_children();
+        store.push_child(s1);
+        store.push_child(smax);
+        store.push_child(s99);
+        let (mut root, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
+        store.end_commit(&mut root, |_, _| {});
+
+        assert!(store.mounted_style(0, s1).is_some());
+        assert!(store.mounted_style(0, s0).is_none());
+        assert!(store.mounted_style(1, s1).is_none());
+        assert!(store.mounted_style(77, smax).is_some());
+        assert!(store.mounted_style(u64::MAX, smax).is_none());
+        assert!(store.mounted_style(99, s99).is_some());
+
+        // Grow past the 64-slot compaction threshold, drop the fillers without compacting, then
+        // compact via `trim` so `compact_slots_inner` remaps key `0` alongside non-zero keys.
+        store.begin_commit();
+        store.reuse_slot(s1, 1);
+        store.reuse_slot(smax, 2);
+        store.reuse_slot(s99, 3);
+        let mut fillers = Vec::new();
+        for f in 0..80u32 {
+            let mf = store.begin_children();
+            let (sf, _) = store.sync_node(1000 + f as u64, 4 + f, CompactStyle::default(), None, false, mf, false);
+            fillers.push(sf);
+        }
+        let mroot = store.begin_children();
+        store.push_child(s1);
+        store.push_child(smax);
+        store.push_child(s99);
+        for sf in fillers {
+            store.push_child(sf);
+        }
+        let _ = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
+        store.finish_flatten();
+
+        store.begin_commit();
+        store.reuse_slot(s1, 1);
+        store.reuse_slot(smax, 2);
+        store.reuse_slot(s99, 3);
+        let mroot = store.begin_children();
+        store.push_child(s1);
+        store.push_child(smax);
+        store.push_child(s99);
+        let (mut root_slot, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, mroot, true);
+        store.finish_flatten();
+        assert!(store.needs_compact());
+
+        let mut remapped = [root_slot, s1, smax, s99];
+        store.trim(false, Some(&mut root_slot), |me, s| remapped[me as usize] = s);
+        assert_eq!(remapped[0], root_slot);
+        assert!(store.mounted_style(10, remapped[0]).is_some());
+        assert!(store.mounted_style(0, remapped[1]).is_some());
+        assert!(store.mounted_style(77, remapped[2]).is_some());
+        assert!(store.mounted_style(99, remapped[3]).is_some());
+
+        // Clear all nodes (live == 0) and trim both active and idle_rest.
+        store.begin_commit();
+        store.finish_flatten();
+        store.trim(false, None, |_, _| {});
+        assert!(store.mounted_style(0, remapped[1]).is_none());
+        assert!(store.zero_key_slot.is_none());
+        store.trim(true, None, |_, _| {});
+        assert_eq!(store.slot_keys.capacity(), 0);
+        assert!(store.zero_key_slot.is_none());
+    }
+
+    #[test]
+    fn box_written_bits_track_computed_ranges_across_word_boundaries() {
+        use taffy::geometry::Size;
+        use taffy::style::{AvailableSpace, Dimension};
+        use taffy::tree::LayoutOutput;
+        use crate::style::CompactStyle;
+
+        let mut store = LayoutStore::new();
+        store.begin_commit();
+        let mut kids = Vec::new();
+        for i in 1..=70u32 {
+            let m = store.begin_children();
+            let mut st = CompactStyle::default();
+            st.set_width(Dimension::length(10.0));
+            st.set_height(Dimension::length(10.0));
+            let (s, _) = store.sync_node(i as u64 + 1, i, st, None, false, m, false);
+            kids.push(s);
+        }
+        let mroot = store.begin_children();
+        for &k in &kids {
+            store.push_child(k);
+        }
+        let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, mroot, true);
+        store.end_commit(&mut root, |_, _| {});
+
+        assert!(!store.any_box_written_in_node_range(0, 71));
+        let room = Size {
+            width: AvailableSpace::Definite(200.0),
+            height: AvailableSpace::Definite(200.0),
+        };
+        store.compute_layout(root, room, |_, _, _| {
+            LayoutOutput::from_outer_size(Size { width: 10.0, height: 10.0 })
+        });
+        assert!(store.any_box_written_in_node_range(0, 1));
+        assert!(store.any_box_written_in_node_range(63, 64));
+        assert!(store.any_box_written_in_node_range(64, 65));
+        assert!(store.any_box_written_in_node_range(70, 71));
+        assert!(!store.any_box_written_in_node_range(71, 128));
+        assert!(!store.any_box_written_in_node_range(5, 5));
+
+        store.reset_computed_nodes();
+        assert!(!store.any_box_written_in_node_range(0, 71));
     }
 }
