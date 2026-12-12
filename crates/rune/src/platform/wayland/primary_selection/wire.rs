@@ -443,11 +443,15 @@ struct Controller {
     queue: EventQueue<QueueState>,
     state: QueueState,
     _serial_guard: Option<SerialGuard>,
+    dead: bool,
 }
 
 impl Controller {
     #[allow(unsafe_code)]
     fn open(display_ptr: usize) -> Option<DisplaySlot> {
+        if crate::platform::wayland::teardown::is_display_dead(display_ptr) {
+            return None;
+        }
         // SAFETY: winit owns `wl_display` while the event loop runs, and `shutdown()` clears
         // every controller strictly before winit closes `wl_display`.
         let backend = unsafe { Backend::from_foreign_display((display_ptr as *mut std::ffi::c_void).cast()) };
@@ -489,10 +493,21 @@ impl Controller {
             queue,
             state,
             _serial_guard: serial_guard,
+            dead: false,
         })))
     }
 
+    fn is_dead(&self) -> bool {
+        self.dead
+            || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn dispatch_pending(&mut self) {
+        if self.is_dead() {
+            self.dead = true;
+            return;
+        }
         if self.state.machine.availability() == Availability::Dead { return; }
         let ok = drain_queue(&mut self.queue, &mut self.state);
         if !ok || self.conn.backend().last_error().is_some() {
@@ -512,10 +527,12 @@ impl Controller {
         }
     }
 
-    fn needs_wake_on_read(&self) -> bool { self.state.machine.needs_wake_on_read() }
+    fn needs_wake_on_read(&self) -> bool {
+        !self.is_dead() && self.state.machine.needs_wake_on_read()
+    }
 
     fn has_pending_events(&self) -> bool {
-        self.state.machine.needs_wake_on_read() && self.queue.prepare_read().is_none()
+        self.needs_wake_on_read() && self.queue.prepare_read().is_none()
     }
 }
 
@@ -528,7 +545,8 @@ impl Drop for Controller {
         if let Some((_, reader)) = self.state.reader.take() { reader.cancel_and_join(); }
         ActiveReader::cancel_and_join_all(self.state.cancelled_readers.drain(..));
         ActiveWriter::cancel_and_join_all(&mut self.state.writers);
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }
@@ -583,7 +601,7 @@ pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadD
         };
         let (target, wake, deliver) = args.take()?;
         controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead {
+        if controller.is_dead() || controller.state.machine.availability() == Availability::Dead {
             return Some(ReadDispatch::Handled);
         }
         let preferred_seat = latest_input(controller.display_ptr).map(|c| c.seat);
@@ -649,7 +667,31 @@ pub(crate) fn has_pending_events() -> bool {
     }).unwrap_or(false)
 }
 
+/// Marks the primary-selection controller for `display_ptr` dead so `Drop` skips
+/// `libwayland-client` teardown after a fatal display error or once winit closes `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    CONTROLLERS
+        .try_with(|map| {
+            if let Ok(mut map) = map.try_borrow_mut()
+                && let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr)
+            {
+                controller.dead = true;
+            }
+        })
+        .ok();
+}
+
 /// Tears down all primary-selection controllers strictly before winit closes `wl_display`.
 pub(crate) fn shutdown() {
-    CONTROLLERS.try_with(|map| { map.borrow_mut().clear(); }).ok();
+    let drained = CONTROLLERS
+        .try_with(|map| {
+            map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    drop(drained);
+}
+
+#[cfg(test)]
+pub(crate) fn has_controller(display_ptr: usize) -> bool {
+    CONTROLLERS.try_with(|map| map.borrow().contains_key(&display_ptr)).unwrap_or(false)
 }

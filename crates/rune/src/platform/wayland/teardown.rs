@@ -30,16 +30,66 @@ pub(crate) enum SyncOutcome {
     TimedOut,
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+static DEAD_DISPLAYS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+const MAX_DEAD_DISPLAYS: usize = 64;
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn record_display_dead(display_ptr: usize) {
+    if display_ptr == 0 {
+        return;
+    }
+    let mut dead = DEAD_DISPLAYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !dead.contains(&display_ptr) {
+        if dead.len() >= MAX_DEAD_DISPLAYS {
+            dead.remove(0);
+        }
+        dead.push(display_ptr);
+    }
+}
+
+/// True after [`mark_display_dead`] has been recorded for `display_ptr` (until a fresh display
+/// opened at the same address clears it via [`clear_display_dead`]).
+///
+/// Needed alongside [`crate::platform::wayland::foreign_connection_is_dead`] because a clean
+/// `wl_display_disconnect` leaves `conn.backend().last_error() == None`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn is_display_dead(display_ptr: usize) -> bool {
+    display_ptr != 0
+        && DEAD_DISPLAYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&display_ptr)
+}
+
+/// Clears a previously marked `display_ptr` when a fresh `EventLoop` (or test) opens a new
+/// `wl_display` that may reuse a freed heap address.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn clear_display_dead(display_ptr: usize) {
+    if display_ptr == 0 {
+        return;
+    }
+    DEAD_DISPLAYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&ptr| ptr != display_ptr);
+}
+
 /// Marks every global Wayland helper installed for `display_ptr` dead so `Drop` and surviving
 /// guards skip `libwayland-client` teardown after a fatal display error or once winit closes
 /// `wl_display`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn mark_display_dead(display_ptr: usize) {
+    record_display_dead(display_ptr);
     crate::platform::layer_shell::SharedGlobals::mark_display_dead(display_ptr);
     crate::platform::wayland::drop::mark_display_dead(display_ptr);
     crate::platform::wayland::popup::wire::mark_display_dead(display_ptr);
     crate::platform::wayland::serial::wire::mark_display_dead(display_ptr);
     crate::platform::wayland::transient::mark_display_dead(display_ptr);
+    crate::platform::wayland::primary_selection::wire::mark_display_dead(display_ptr);
+    crate::platform::wayland::presentation::wire::mark_display_dead(display_ptr);
     #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
     crate::platform::wayland::foreign::wire::mark_display_dead(display_ptr);
 }

@@ -251,6 +251,66 @@ fn display_close_guard_marks_display_dead_before_holder_drops_on_return_and_unwi
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn owned_display_guard_outlives_windows_and_shutdown_globals_on_return_and_unwind() {
+    use std::sync::{Arc, Mutex};
+
+    struct TaggedDrop {
+        tag: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Drop for TaggedDrop {
+        fn drop(&mut self) {
+            self.log.lock().unwrap().push(self.tag.into());
+        }
+    }
+
+    // Normal post-`run_app` return: dead_display_guard + shutdown_globals + windows drop
+    // strictly before `owned_display_guard` disconnects `wl_display`.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    {
+        let owned_display_guard = TaggedDrop { tag: "owned_display.drop", log: Arc::clone(&log) };
+        let windows = TaggedDrop { tag: "windows.drop", log: Arc::clone(&log) };
+        let mark_log = Arc::clone(&log);
+        let dead_display_guard = DisplayCloseGuard::new(Some(0x1111), move |ptr| {
+            mark_log.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+        });
+        drop(dead_display_guard);
+        log.lock().unwrap().push("shutdown_globals".into());
+        drop(windows);
+        drop(owned_display_guard);
+    }
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["mark_dead:0x1111", "shutdown_globals", "windows.drop", "owned_display.drop"],
+    );
+
+    // Panic unwind: declaration order (`owned_display_guard` -> `windows` -> `dead_display_guard`)
+    // drops `dead_display_guard` (marking dead + shutting down globals) first, then `windows`,
+    // and disconnects `owned_display_guard` last.
+    let unwind_log = Arc::new(Mutex::new(Vec::new()));
+    let unwind_inner = Arc::clone(&unwind_log);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _owned_display_guard =
+            TaggedDrop { tag: "owned_display.drop", log: Arc::clone(&unwind_inner) };
+        let _windows = TaggedDrop { tag: "windows.drop", log: Arc::clone(&unwind_inner) };
+        let mark_log = Arc::clone(&unwind_inner);
+        let _dead_display_guard = DisplayCloseGuard::new(Some(0x2222), move |ptr| {
+            mark_log.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+            if std::thread::panicking() {
+                mark_log.lock().unwrap().push("shutdown_globals".into());
+            }
+        });
+        panic!("simulated run_app unwind");
+    }));
+    assert!(caught.is_err());
+    assert_eq!(
+        *unwind_log.lock().unwrap(),
+        vec!["mark_dead:0x2222", "shutdown_globals", "windows.drop", "owned_display.drop"],
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn launch_config_for_windows_honors_cpu_first_and_env_override() {
     use crate::CpuFirst;
     use crate::gpu::fallback::Policy;

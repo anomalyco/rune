@@ -497,9 +497,15 @@ pub(crate) fn mark_display_dead(display_ptr: usize) {
 /// Tears down all cached per-display Wayland popup controllers strictly before winit closes
 /// `wl_display`.
 pub(crate) fn shutdown() {
-    PENDING_WAKERS.try_with(|map| map.borrow_mut().clear()).ok();
+    PENDING_WAKERS
+        .try_with(|map| {
+            if let Ok(mut map) = map.try_borrow_mut() {
+                map.clear();
+            }
+        })
+        .ok();
     let drained = CONTROLLERS
-        .try_with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        .try_with(|cell| cell.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
         .unwrap_or_default();
     for &ptr in drained.keys() {
         unregister_display_thread(ptr);

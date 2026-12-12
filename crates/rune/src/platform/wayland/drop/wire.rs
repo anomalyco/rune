@@ -187,7 +187,10 @@ pub(crate) fn take(window: &winit::window::Window) -> (Vec<FileStep>, bool) {
 
 /// Tears down any remaining Wayland data-device controllers and serial listeners before exit.
 pub(crate) fn shutdown() {
-    CONTROLLERS.try_with(|map| { map.borrow_mut().clear(); }).ok();
+    let drained = CONTROLLERS
+        .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
+        .unwrap_or_default();
+    drop(drained);
     clipboard::clear_probe_caches();
     serial::wire::shutdown();
 }

@@ -52,6 +52,7 @@ enum Phase {
 
 /// One in-flight `wl_display.sync` callback on a private `EventQueue`.
 pub(crate) struct HideSync {
+    display_ptr: usize,
     conn: Connection,
     queue: EventQueue<SyncState>,
     state: SyncState,
@@ -63,6 +64,9 @@ impl HideSync {
     /// display connection has already failed.
     #[allow(unsafe_code)]
     pub(crate) fn new(display: WaylandDisplayHandle) -> Option<Self> {
+        if crate::platform::wayland::teardown::is_display_dead(display.display.as_ptr() as usize) {
+            return None;
+        }
         // SAFETY: winit owns this `wl_display` for the life of the event loop, which outlives
         // every overlay; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
@@ -70,6 +74,11 @@ impl HideSync {
     }
 
     pub(crate) fn from_connection(conn: Connection) -> Option<Self> {
+        let display_ptr = conn.backend().display_ptr() as usize;
+        if crate::platform::wayland::teardown::is_display_dead(display_ptr) {
+            crate::platform::wayland::forget_foreign_connection(&conn);
+            return None;
+        }
         let (kind, _) = classify_turn_error(None, None, conn.backend().last_error());
         if kind.is_some_and(connection::is_fatal) {
             return None;
@@ -85,6 +94,7 @@ impl HideSync {
             return None;
         }
         Some(Self {
+            display_ptr,
             conn,
             queue,
             state,
@@ -140,6 +150,7 @@ impl HideSync {
 impl Drop for HideSync {
     fn drop(&mut self) {
         if matches!(self.phase, Phase::Failed)
+            || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
             || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
         {
             if let Phase::Pending(cb) = std::mem::replace(&mut self.phase, Phase::Failed) {

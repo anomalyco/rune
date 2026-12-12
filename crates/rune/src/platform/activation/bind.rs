@@ -55,6 +55,9 @@ pub(super) fn wayland_connection_from_window(window: &Window) -> Option<(Connect
     ) else {
         return None;
     };
+    if crate::platform::wayland::teardown::is_display_dead(display.display.as_ptr() as usize) {
+        return None;
+    }
     // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
     // outlives every window; a foreign backend never closes it.
     let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
@@ -141,6 +144,7 @@ impl RegistryWire for BindWire<'_> {
 }
 
 struct PendingBindInner {
+    display_ptr: usize,
     conn: Connection,
     registry: Option<WlRegistry>,
     sync: Option<WlCallback>,
@@ -149,12 +153,20 @@ struct PendingBindInner {
     surface: WlSurface,
     seq: Seq,
     flash_machine: FlashState,
+    dead: bool,
 }
 
 impl PendingBindInner {
+    fn is_dead(&self) -> bool {
+        self.dead
+            || crate::platform::wayland::teardown::is_display_dead(self.display_ptr)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn destroy_proxies(mut self) {
         self.state.tearing_down = true;
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }
@@ -199,9 +211,16 @@ impl PendingBind {
         now: Instant,
         latch: Latch,
     ) -> Option<Self> {
+        let display_ptr = conn.backend().display_ptr() as usize;
         if wait.is_zero()
+            || crate::platform::wayland::teardown::is_display_dead(display_ptr)
             || conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
+            if crate::platform::wayland::teardown::is_display_dead(display_ptr)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+            }
             return None;
         }
         let mut seq = Seq::default();
@@ -233,11 +252,22 @@ impl PendingBind {
         let fatal = wire.fatal;
         drop(wire);
         if fatal || !started {
+            if crate::platform::wayland::teardown::is_display_dead(display_ptr)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+            }
             return None;
         }
         let (registry, sync) = match (registry, sync) {
             (Some(registry), Some(sync)) => (registry, sync),
             (registry, sync) => {
+                if crate::platform::wayland::teardown::is_display_dead(display_ptr)
+                    || crate::platform::wayland::foreign_connection_is_dead(&conn)
+                {
+                    crate::platform::wayland::forget_foreign_connection(&conn);
+                    return None;
+                }
                 if let Some(cb) = sync
                     && cb.is_alive()
                 {
@@ -252,6 +282,7 @@ impl PendingBind {
         };
         Some(Self {
             inner: Some(PendingBindInner {
+                display_ptr,
                 conn,
                 registry: Some(registry),
                 sync: Some(sync),
@@ -260,6 +291,7 @@ impl PendingBind {
                 surface,
                 seq,
                 flash_machine,
+                dead: false,
             }),
         })
     }
@@ -272,6 +304,11 @@ impl PendingBind {
         let Some(mut inner) = self.inner.take() else {
             return BindPoll::Unavailable;
         };
+        if inner.is_dead() {
+            inner.dead = true;
+            inner.destroy_proxies();
+            return BindPoll::Unavailable;
+        }
         if !inner.flash_machine.is_pending() {
             let latch = inner.flash_machine.latch();
             inner.destroy_proxies();
@@ -280,6 +317,7 @@ impl PendingBind {
         if !drain_queue(&mut inner.queue, &mut inner.state)
             || inner.conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
+            inner.dead = true;
             inner.destroy_proxies();
             return BindPoll::Unavailable;
         }
@@ -310,6 +348,7 @@ impl PendingBind {
                 FlashState::idle_for(inner.flash_machine.latch())
             };
             let mut activator = Activator::from_bound(BoundParts {
+                display_ptr: inner.display_ptr,
                 conn: inner.conn,
                 registry,
                 queue: inner.queue,
@@ -399,13 +438,13 @@ impl PendingBind {
     }
 
     pub(super) fn needs_wake_on_read(&self) -> bool {
-        self.inner.as_ref().is_some_and(|i| i.flash_machine.is_pending())
+        self.inner.as_ref().is_some_and(|i| !i.is_dead() && i.flash_machine.is_pending())
     }
 
     pub(super) fn has_pending_events(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|i| i.flash_machine.is_pending() && i.queue.prepare_read().is_none())
+        self.inner.as_ref().is_some_and(|i| {
+            !i.is_dead() && i.flash_machine.is_pending() && i.queue.prepare_read().is_none()
+        })
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

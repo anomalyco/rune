@@ -243,6 +243,7 @@ impl SharedGlobals {
     /// display teardown. Never calls into `libwayland-client`.
     pub(crate) fn is_dead(&self) -> bool {
         is_connection_dead(&self.fatal, &self.conn)
+            || crate::platform::wayland::teardown::is_display_dead(self.display)
     }
 
     /// Marks this shared foreign connection dead so `Drop` skips all `libwayland-client` calls.
