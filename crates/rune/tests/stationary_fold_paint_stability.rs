@@ -10,7 +10,7 @@
 //!    every frame (#6620).
 
 use rune::render::{KIND_GLYPH, KIND_IMAGE};
-use rune::{Cx, El, Env, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, col, el, row, text};
+use rune::{Cx, El, Env, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, TextStyle, WheelEvent, col, el, row, text};
 
 fn sticky_fold_view(open: &bool, _: &mut Cx<bool>) -> El {
     let header = row()
@@ -124,6 +124,7 @@ fn detached_keep_on_screen_sticky_header_glyphs_stay_invariant_through_settle_an
 
 struct SuffixPage {
     open: bool,
+    dh: f32,
     nested: bool,
     image: Option<Pixels>,
 }
@@ -135,7 +136,7 @@ fn fold_col() -> El {
 fn suffix_view(s: &SuffixPage, _: &mut Cx<SuffixPage>) -> El {
     let changing = fold_col()
         .key("fold")
-        .child(el().h(if s.open { 88.0 } else { 32.0 }));
+        .child(el().h(if s.open { 32.0 + s.dh } else { 32.0 }));
     let label = match &s.image {
         Some(px) => {
             text("Prefix = img").inline_image(9..12, InlineImage::new(px.clone(), 24.0, 13.25, 2.75))
@@ -179,7 +180,7 @@ fn make_checker_pixels() -> Pixels {
 fn run_pinned_suffix_cycle(scale: f32, image: bool, nested: bool) {
     let px = image.then(make_checker_pixels);
     let mut r = Runtime::new(
-        SuffixPage { open: false, nested, image: px },
+        SuffixPage { open: false, dh: 56.0, nested, image: px },
         suffix_view,
         (400.0, 600.0),
         Env::new(true, scale),
@@ -317,4 +318,361 @@ fn horizontal_scroll_inline_image_glides_subpixel_on_x_and_keeps_y_snapped() {
         img0[0] - 60.0,
         after[0]
     );
+}
+
+#[test]
+fn bottom_pinned_reversing_fold_and_empty_body_keep_zero_subpixel_drift() {
+    let cases = [
+        (1.8125_f32, false, 56.0_f32, false),
+        (1.8125, false, 83.0, false),
+        (1.8125, true, 83.0, false),
+        (1.8125, false, 83.0, true),
+        (1.8125, true, 83.0, true),
+        (1.8, false, 56.0, true),
+        (2.0, true, 164.0, true),
+    ];
+    for (scale, nested, dh, image) in cases {
+        let px = image.then(make_checker_pixels);
+        let mut r = Runtime::new(
+            SuffixPage { open: false, dh, nested, image: px },
+            suffix_view,
+            (400.0, 600.0),
+            Env::new(true, scale),
+        );
+        r.frame(0.0);
+        for _ in 0..60 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.scroll_pinned("v"), Some(true));
+        let kind = if image { KIND_IMAGE } else { KIND_GLYPH };
+        let base = kind_rects(&r, kind);
+        assert!(!base.is_empty(), "scale={scale} nested={nested} dh={dh} image={image}: missing instances");
+
+        for f in 0..190 {
+            let toggle = matches!(f, 0 | 12 | 24 | 108);
+            if toggle {
+                r.update(|s, tx| {
+                    s.open = !s.open;
+                    tx.animated();
+                });
+            }
+            r.frame(if toggle { 0.0 } else { 1.0 / 120.0 });
+            assert_eq!(
+                r.scroll_pinned("v"),
+                Some(true),
+                "scale={scale} nested={nested} dh={dh} image={image} frame {f}: lost bottom pin"
+            );
+            assert_eq!(
+                kind_rects(&r, kind),
+                base,
+                "scale={scale} nested={nested} dh={dh} image={image} frame {f}: stationary suffix drifted"
+            );
+        }
+    }
+
+    // Empty 46 pt fold body at 1.8125x paired against an unopened control runtime.
+    #[derive(Clone, Copy)]
+    struct EmptyFoldState {
+        open: bool,
+        hs: f32,
+    }
+    fn line_el(label: &str) -> El {
+        row()
+            .h(28.0)
+            .center_y()
+            .child(text(label.to_owned()).font(TextStyle::new(13.0, 440.0).lh(16.0)))
+    }
+    fn empty_fold_view(s: &EmptyFoldState, _: &mut Cx<EmptyFoldState>) -> El {
+        let change = col()
+            .w_full()
+            .child(line_el("Above"))
+            .children(s.open.then(|| col().key("detail").h(s.hs)));
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec {
+                spring: Spring::new(0.32, 0.0),
+                ..GrowthSpec::default()
+            })
+            .instant_entrances()
+            .child(el().h(1600.0))
+            .child(
+                col()
+                    .w_full()
+                    .child(change)
+                    .fold_glide(Spring::new(0.20, 0.0))
+                    .fold_feather(0.0)
+                    .key("change"),
+            )
+            .child(col().w_full().child(line_el("Held").key("title")).key("held"))
+            .child(el().h(68.0));
+        col()
+            .key("v")
+            .size(400.0, 600.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows)
+    }
+
+    let scale = 1.8125_f32;
+    let make = || {
+        let mut rt = Runtime::new(
+            EmptyFoldState { open: false, hs: 46.0 },
+            empty_fold_view,
+            (400.0, 600.0),
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    };
+    let mut active = make();
+    let mut control = make();
+    let y_px = live_rect(&active, "title")[1] * scale;
+    let title_glyphs = |rt: &Runtime<EmptyFoldState>| -> Vec<([f32; 4], [f32; 4])> {
+        rt.instances
+            .iter()
+            .filter(|i| {
+                i.params[1] == KIND_GLYPH
+                    && (y_px..y_px + 28.0 * scale).contains(&(i.rect[1] + i.rect[3] * 0.5))
+            })
+            .map(|i| (i.rect, i.clip))
+            .collect()
+    };
+    let orig = title_glyphs(&active);
+    assert_eq!(orig.len(), 4);
+    assert_eq!(title_glyphs(&control), orig);
+
+    active.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    for f in 0..75 {
+        let dt = if f == 0 { 0.0 } else { 1.0 / 120.0 };
+        control.frame(dt);
+        active.frame(dt);
+        assert_eq!(active.scroll_pinned("v"), Some(true));
+        assert_eq!(
+            title_glyphs(&active),
+            title_glyphs(&control),
+            "empty 46 pt fold frame {f}: stationary title glyphs drifted vs control"
+        );
+    }
+}
+
+#[test]
+fn shared_edge_fold_clip_never_bleeds_into_next_row() {
+    #[derive(Clone, Copy)]
+    struct ClipFoldState {
+        open: bool,
+        hs: f32,
+    }
+    fn line_el(label: &str) -> El {
+        row()
+            .h(28.0)
+            .center_y()
+            .child(text(label.to_owned()).font(TextStyle::new(13.0, 440.0).lh(16.0)))
+    }
+    fn clip_fold_view(s: &ClipFoldState, _: &mut Cx<ClipFoldState>) -> El {
+        let change = col()
+            .w_full()
+            .child(line_el("Above"))
+            .children(s.open.then(|| {
+                col()
+                    .key("detail")
+                    .h(s.hs)
+                    .child(el().h(s.hs - 28.0))
+                    .child(line_el("edit abcdefghijklmnopqrstuv").key("tool"))
+            }));
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec {
+                spring: Spring::new(0.32, 0.0),
+                ..GrowthSpec::default()
+            })
+            .instant_entrances()
+            .child(el().h(1600.0))
+            .child(
+                col()
+                    .w_full()
+                    .child(change)
+                    .fold_glide(Spring::new(0.20, 0.0))
+                    .fold_feather(0.0)
+                    .key("change"),
+            )
+            .child(col().w_full().child(line_el("Held").key("title")).key("held"))
+            .child(el().h(68.0));
+        col()
+            .key("v")
+            .size(400.0, 600.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows)
+    }
+
+    for (scale, hs, hz) in [(1.0_f32, 64.0_f32, 60.0_f64), (1.8125, 83.0, 120.0)] {
+        let mut r = Runtime::new(
+            ClipFoldState { open: false, hs },
+            clip_fold_view,
+            (400.0, 600.0),
+            Env::new(true, scale),
+        );
+        r.frame(0.0);
+        for _ in 0..100 {
+            r.frame(1.0 / 60.0);
+        }
+        assert_eq!(r.scroll_pinned("v"), Some(true));
+        let held_y_pt = live_rect(&r, "held")[1];
+        let next_top_px = (held_y_pt * scale + 0.5).floor();
+        let held_glyphs = |rt: &Runtime<ClipFoldState>| -> Vec<[f32; 4]> {
+            rt.instances
+                .iter()
+                .filter(|i| i.params[1] == KIND_GLYPH && i.rect[1] + i.rect[3] * 0.5 >= next_top_px)
+                .map(|i| i.rect)
+                .collect()
+        };
+        let orig_held = held_glyphs(&r);
+        assert_eq!(orig_held.len(), 4);
+
+        r.update(|s, tx| {
+            s.open = true;
+            tx.animated();
+        });
+        let mut saw_fold_glyphs = false;
+        let mut saw_fractional_change_top = false;
+        for f in 0..75 {
+            r.frame(if f == 0 { 0.0 } else { 1.0 / hz });
+            assert_eq!(r.scroll_pinned("v"), Some(true));
+            assert_eq!(
+                held_glyphs(&r),
+                orig_held,
+                "scale={scale} frame {f}: stationary next-row glyphs drifted"
+            );
+            let change_r = live_rect(&r, "change");
+            if (change_r[1] * scale - (change_r[1] * scale).round()).abs() > 1e-3 {
+                saw_fractional_change_top = true;
+            }
+            for inst in r.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+                let mid_y = inst.rect[1] + inst.rect[3] * 0.5;
+                if mid_y < next_top_px - 1.0 && inst.clip[3] < 1e5 {
+                    saw_fold_glyphs = true;
+                    assert!(
+                        inst.clip[3] <= next_top_px,
+                        "scale={scale} frame {f}: fold glyph clip bottom {} bled past next row top {next_top_px} (change={change_r:?})",
+                        inst.clip[3]
+                    );
+                }
+            }
+        }
+        assert!(saw_fold_glyphs, "scale={scale}: expected fold body glyphs clipped by the fold bottom");
+        assert!(saw_fractional_change_top, "scale={scale}: expected fractional intermediate fold top");
+    }
+}
+
+#[test]
+fn detached_scrollport_offscreen_streaming_growth_keeps_above_label_identical() {
+    fn view(tail_h: &f32, _: &mut Cx<f32>) -> El {
+        let label = row().key("label").h(28.0).center_y().child(text("Held"));
+        let rows = col()
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("above").h(1600.0))
+            .child(label)
+            .child(el().key("gap").h(210.0))
+            .child(el().key("tail").h(*tail_h).streaming(true));
+        col()
+            .key("v")
+            .size(400.0, 600.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows)
+    }
+
+    let make = |scale: f32, wheel_glide: bool| {
+        let mut r = Runtime::new(20.0_f32, view, (400.0, 600.0), Env::new(true, scale));
+        r.set_wheel_glide(wheel_glide);
+        r.frame(0.0);
+        for _ in 0..75 {
+            r.frame(1.0 / 60.0);
+        }
+        r
+    };
+
+    for scale in [1.0_f32, 1.75, 1.8125] {
+        let (mut a, mut b) = (make(scale, true), make(scale, true));
+        let mut saw_fractional_wheel = false;
+        for n in 0..150 {
+            let dy = match n {
+                0 => 186.0,
+                12 => 12.0,
+                24 | 32 | 45 | 60 | 75 => 3.0,
+                _ => 0.0,
+            };
+            if dy > 0.0 {
+                for r in [&mut a, &mut b] {
+                    r.wheel_event(WheelEvent::new(0.0, dy).precise(true).at(165.0, 300.0));
+                }
+            }
+            if n % 7 == 2 && n < 90 {
+                b.update(|h, tx| {
+                    *h += 34.0;
+                    tx.animated();
+                });
+                a.frame(0.0);
+                b.frame(0.0);
+            }
+            for r in [&mut a, &mut b] {
+                r.frame(1.0 / 120.0);
+                assert_eq!(r.scroll_pinned("v"), Some(false), "scale={scale} frame {n}: expected detached");
+                assert!(
+                    live_rect(r, "tail")[1] >= 600.0,
+                    "scale={scale} frame {n}: tail unexpectedly entered viewport"
+                );
+            }
+            let (ga, gb) = (kind_rects(&a, KIND_GLYPH), kind_rects(&b, KIND_GLYPH));
+            assert!(!ga.is_empty(), "scale={scale} frame {n}: expected visible label glyphs");
+            assert_eq!(
+                ga, gb,
+                "scale={scale} frame {n}: offscreen streaming growth perturbed detached label glyphs"
+            );
+            if (ga[0][1] - ga[0][1].round()).abs() > 1e-3 {
+                saw_fractional_wheel = true;
+            }
+        }
+        if scale > 1.0 {
+            assert!(
+                saw_fractional_wheel,
+                "scale={scale}: expected smooth subpixel wheel glide on detached viewport"
+            );
+        }
+    }
+
+    // Discrete wheel notches (`wheel_glide(false)`) with active offscreen growth also stay identical.
+    let (mut a, mut b) = (make(1.8125, false), make(1.8125, false));
+    for n in 0..90 {
+        if matches!(n, 0 | 12 | 24 | 36) {
+            let dy = if n == 0 { 186.0 } else { 12.0 };
+            for r in [&mut a, &mut b] {
+                r.wheel_event(WheelEvent::new(0.0, dy).notch(true).at(165.0, 300.0));
+            }
+        }
+        if n % 7 == 2 && n < 70 {
+            b.update(|h, tx| {
+                *h += 34.0;
+                tx.animated();
+            });
+            a.frame(0.0);
+            b.frame(0.0);
+        }
+        for r in [&mut a, &mut b] {
+            r.frame(1.0 / 120.0);
+            assert_eq!(r.scroll_pinned("v"), Some(false));
+            assert!(live_rect(r, "tail")[1] >= 600.0);
+        }
+        assert_eq!(
+            kind_rects(&a, KIND_GLYPH),
+            kind_rects(&b, KIND_GLYPH),
+            "discrete notch frame {n}: offscreen streaming growth perturbed detached label glyphs"
+        );
+    }
 }
