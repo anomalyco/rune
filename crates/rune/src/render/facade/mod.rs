@@ -234,6 +234,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_presence_blur_cohort(&mut self, cohort: &[crate::render::BlurCohortSlot]) {
+        self.core.set_presence_blur_cohort(cohort);
+    }
+
+    #[inline]
     pub fn format(&self) -> wgpu::TextureFormat {
         self.core.format()
     }
@@ -552,6 +557,12 @@ impl Renderer {
         images: &ImageAtlas,
     ) {
         self.core.trim_unused(resident, images);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn trim_spare_to_warm(&mut self) {
+        self.core.trim_spare_to_warm();
     }
 
     #[inline]

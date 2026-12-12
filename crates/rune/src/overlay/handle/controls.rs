@@ -12,6 +12,20 @@ impl SharedCore {
     fn set_follow_pointer(&self, follow: bool) { self.request(|q| q.follow_pointer = Some(follow)); }
     fn refollow_pointer(&self) { self.request(|q| q.refollow = true); }
     fn set_placement(&self, placement: Option<OverlayPlacement>) { self.request(|q| q.placement = Some(placement)); }
+    fn set_pointer_edge(&self, policy: crate::PointerEdgePolicy) {
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            q.pointer_edge = Some(policy);
+            self.pointer_edge.store(policy.to_u8(), Ordering::Release);
+        }
+        self.wake();
+    }
+    fn pointer_edge(&self) -> crate::PointerEdgePolicy {
+        crate::PointerEdgePolicy::from_u8(self.pointer_edge.load(Ordering::Acquire))
+    }
     fn set_display(&self, display: DisplayTarget) { self.request(|q| q.display = Some(display)); }
     fn request_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Take)); }
     fn release_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Release)); }
@@ -123,6 +137,22 @@ impl<T: 'static> OverlayHandle<T> {
     /// None restores the spec's legacy edge placement.
     #[inline(always)]
     pub fn set_placement(&self, placement: Option<OverlayPlacement>) { self.shared.core.set_placement(placement); }
+    /// Changes [`OverlaySpec::pointer_edge`](crate::OverlaySpec::pointer_edge) for
+    /// [`OverlayPlacement::FollowPointer`] and [`OverlayPlacement::AtPointer`], shown or not;
+    /// the latest call in one event-loop turn wins. Takes effect immediately without rebuilding
+    /// or redrawing the view when [`OverlayInput::None`] is active. Ignored by non-pointer
+    /// placements.
+    #[inline(always)]
+    pub fn set_pointer_edge(&self, policy: crate::PointerEdgePolicy) {
+        self.shared.core.set_pointer_edge(policy);
+    }
+    /// The pointer edge policy currently requested:
+    /// [`OverlaySpec::pointer_edge`](crate::OverlaySpec::pointer_edge) as built, or the latest
+    /// [`Self::set_pointer_edge`] call, before the event loop has applied it.
+    #[inline(always)]
+    pub fn pointer_edge(&self) -> crate::PointerEdgePolicy {
+        self.shared.core.pointer_edge()
+    }
     #[inline(always)]
     pub fn set_display(&self, display: DisplayTarget) { self.shared.core.set_display(display); }
 

@@ -71,12 +71,22 @@ pub struct Layers {
     /// Monotonic counters bumped when glyph/outline or image atlas texels mutate, invalidating
     /// implicit frame-to-frame reuse of unchanged isolated layer targets.
     pub atlas_content_gen: u64,
+    /// Monotonic counter bumped only on structural glyph/outline atlas changes (page growth,
+    /// shrink, reset, rebind, or eviction) that invalidate existing UVs or bind groups; append-only
+    /// glyph/outline uploads advance `atlas_content_gen` without bumping this counter.
+    pub atlas_structural_gen: u64,
     pub image_content_gen: u64,
+    /// Monotonic counter bumped only on structural image atlas changes (page drop, unbind,
+    /// resize/recreate, compaction, relocation, ring rotation, or prune) that invalidate existing
+    /// UVs or bind groups; append-only shelf rect writes and in-place slot pixel updates advance
+    /// `image_content_gen` without bumping this counter.
+    pub image_structural_gen: u64,
     /// Per-encoder layer encode tracker confirming only targets encoded into the
     /// exact `CommandEncoder` passed to `Renderer::before_submit`.
     pub encode_tracker: encode::EncodeTracker,
     pub cache_budget: u64,
     pub budget_sync: BudgetSync,
+    pub spare_policy: SparePolicy,
     pub frame_stamp: u64,
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
@@ -93,6 +103,10 @@ pub struct Layers {
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     pub plan_guard: Option<PlanGuard>,
     pub descriptor_commit: DescriptorCommit,
+    /// Per-renderer `rune.render.layers_cpu` heap-breakdown lease (auto-released on `Drop`).
+    pub(crate) layers_cpu_gauge: procwatch::Lease,
+    /// Per-renderer `rune.render.staging_cpu` heap-breakdown lease (`Mutex` allows `&self` resync).
+    pub(crate) staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(any(test, feature = "test-hooks"))]
     pub peak: u64,
@@ -111,6 +125,13 @@ pub struct Layers {
 }
 
 impl Layers {
+    pub fn with_spare_policy(spare_policy: SparePolicy) -> Self {
+        Self {
+            spare_policy,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub fn has_targets(&self) -> bool {
         !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets() || self.drop_shadow.has_targets() || self.blur_atlas.has_targets()
@@ -298,10 +319,13 @@ impl Default for Layers {
             allocations: 0,
             bindings: 0,
             atlas_content_gen: 1,
+            atlas_structural_gen: 1,
             image_content_gen: 1,
+            image_structural_gen: 1,
             encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
+            spare_policy: SparePolicy::STANDARD,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             explicit_formats: Vec::new(),
@@ -310,6 +334,8 @@ impl Default for Layers {
             top_scopes: Vec::new(),
             plan_guard: None,
             descriptor_commit: DescriptorCommit::default(),
+            layers_cpu_gauge: procwatch::Lease::empty(&rest::LAYERS_CPU_GAUGE),
+            staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&rest::STAGING_CPU_GAUGE)),
             #[cfg(any(test, feature = "test-hooks"))]
             peak: 0,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -339,9 +365,9 @@ pub struct Target {
     pub identity: u64,
     pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
-    pub composite_globals: Option<(wgpu::Buffer, [u32; 8])>,
+    pub composite_globals: Option<(rune_staging::OwnedBuffer, [u32; 8])>,
     pub composite_globals_state: CompositeGlobalsState,
-    pub texture: wgpu::Texture,
+    pub texture: rune_staging::OwnedTexture,
     pub view: wgpu::TextureView,
     pub slab_slot: slab::SlabSlot,
     pub slab_gen: u64,
@@ -429,12 +455,12 @@ impl Renderer {
     /// A target of `size`, backed by a slot in the shared projection and quad buffer slabs.
     fn make_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Target {
         let (width, height) = (size[0], size[1]);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("isolated group"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: self.layer_format(), usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         let slab_slot = self.layers.slabs.alloc_slot(device);
         let slab_gen = self.layers.slabs.generation();
@@ -462,7 +488,11 @@ impl Renderer {
             return false;
         }
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        let scopes_blend = self.layers.plan[index + 1..]
+            .iter()
+            .take_while(|c| c.begin < l.end)
+            .any(|c| c.parent == Some(index) && c.planned != Planned::Hidden && !c.blend_mode.is_normal());
+        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -489,7 +519,7 @@ impl Renderer {
         if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
         if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
         if let Some(ds) = &mut self.layers.drop_shadow.pipelines { ds.ensure_for_format(device, format); }
-        if let Some(ba) = &mut self.layers.blur_atlas.pipelines { ba.ensure_for_format(device, format); }
+        self.ensure_blur_atlas_format_checked(device, format);
         self.ensure_blend_modes_for_format(device, format);
     }
 
@@ -512,6 +542,22 @@ impl Renderer {
     fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
         while let Some(index) = layer {
             if self.layers.targets[index].is_some() { return Some(index); }
+            layer = self.layers.plan[index].parent;
+        }
+        None
+    }
+
+    /// Nearest materialized offscreen parent composite key `(parent_identity, slab_slot)`,
+    /// matching either an enclosing `Target` or an enclosing `BlurAtlas` tile hosting non-plain
+    /// child layers.
+    pub(crate) fn layer_parent_key(&self, mut layer: Option<usize>) -> Option<(u64, u32)> {
+        while let Some(index) = layer {
+            if let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) {
+                return Some((t.identity, t.slab_slot.index()));
+            }
+            if let Some(slot) = self.layers.blur_atlas.tile_slab_slot_for(index) {
+                return Some((blur_atlas::ATLAS_PARENT_ID, slot));
+            }
             layer = self.layers.plan[index].parent;
         }
         None

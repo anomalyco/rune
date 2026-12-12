@@ -920,3 +920,48 @@ fn provided_scope_explicit_debug_verify_and_hot_struct_sizes() {
     #[cfg(not(debug_assertions))]
     assert!(warnings.is_empty());
 }
+
+#[test]
+fn retained_region_reading_a11y_active_splices_without_fallback_and_rebuilds_on_toggle() {
+    struct S { tick: u32, read_a11y: bool, region: RetainedRegion, root_views: Arc<AtomicUsize> }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col().size(220.0, 40.0).child(el().key("host").size(220.0, 40.0).retained(&s.region, |s: &S, cx| {
+            let label = if s.read_a11y { format!("{}:{}", s.tick, cx.a11y_active()) } else { format!("{}:skip", s.tick) };
+            text(label).key("a11y-label")
+        }))
+    }
+
+    let root_views = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        S { tick: 0, read_a11y: false, region: RetainedRegion::new(), root_views: Arc::clone(&root_views) },
+        view,
+        (220.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.a11y_view(), None);
+    let label = |rt: &Runtime<S>| find_el(&rt.elements(), "a11y-label").and_then(|e| e.text.as_deref()).map(str::to_owned);
+
+    // First retained splice calls `cx.a11y_active()`: splices without fallback and records `Some(false)`.
+    rt.update_retained(|s, tx| { s.tick = 1; s.read_a11y = true; tx.instant(); s.region.invalidate(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.retained_stats().splices, rt.retained_stats().fallbacks), (1, 1, 0));
+    assert_eq!((rt.core().commit.a11y_view(), label(&rt).as_deref()), (Some(false), Some("1:false")));
+
+    // Activating a11y invalidates via `a11y_view_changed()`, rebuilding so the region observes `true`.
+    rt.core_mut().a11y_activate("Window");
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.core().commit.a11y_view(), label(&rt).as_deref()), (2, Some(true), Some("1:true")));
+
+    // Subsequent retained splice while a11y stays active splices cleanly with `cx.a11y_active() == true`.
+    rt.update_retained(|s, tx| { s.tick = 2; tx.instant(); s.region.invalidate(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.retained_stats().splices, rt.retained_stats().fallbacks), (2, 2, 0));
+    assert_eq!(label(&rt).as_deref(), Some("2:true"));
+
+    // Deactivating a11y invalidates again and returns the region to `false`.
+    rt.core_mut().a11y_deactivate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!((root_views.load(Ordering::Relaxed), rt.core().commit.a11y_view(), label(&rt).as_deref()), (3, Some(false), Some("2:false")));
+}

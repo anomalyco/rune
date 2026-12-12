@@ -458,4 +458,14 @@ impl CompactCache {
         let b = self.final_entry.baseline_first;
         (!b.is_nan()).then_some(b)
     }
+
+    /// Updates `baseline_first` in place on a warm `PerformLayout` cache entry without changing
+    /// its cached size or key, used after a bounded subtree solve when a first-in-flow child's
+    /// baseline propagates up a baseline-inactive flex spine.
+    #[inline(always)]
+    pub(crate) fn set_final_first_baseline(&mut self, baseline: Option<f32>) {
+        if (self.final_entry.meta & FINAL_VALID_BIT) != 0 {
+            self.final_entry.baseline_first = baseline.unwrap_or(f32::NAN);
+        }
+    }
 }

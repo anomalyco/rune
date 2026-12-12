@@ -42,21 +42,38 @@ impl Highlighter {
     /// coloured prefix so downstream span caches (`SHARED_SPAN_CACHE`, `code_editor::SPAN_CACHE`)
     /// reuse the exact allocation and single [`procwatch::Lease`] already owned by `CACHE`.
     pub(crate) fn highlight_with_src(&self, lang: Option<&str>, code: &str) -> (Rc<SharedSource>, Rc<[Highlight]>) {
+        let (src, out, _) = self.highlight_with_src_checked(lang, code);
+        (src, out)
+    }
+
+    pub(crate) fn highlight_with_src_checked(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+    ) -> (Rc<SharedSource>, Rc<[Highlight]>, bool) {
         let code = coloured_prefix(code);
         let cache_id = cache_id_with_web_gen(self.id);
         let key = hash_of((cache_id, lang, code));
-        if let Some(hit) = CACHE.with_borrow_mut(|c| {
+        if let Some((src, out)) = CACHE.with_borrow_mut(|c| {
             c.get(&key)
                 .filter(|e| e.id == cache_id && e.lang.as_deref() == lang && e.src.as_str() == code)
                 .map(|e| (Rc::clone(&e.src), Rc::clone(&e.out)))
         }) {
-            return hit;
+            return (src, out, false);
         }
-        let out: Rc<[Highlight]> = match &self.f {
-            None => builtin_rc(lang, code),
-            Some(f) => tidy(f(lang, code), code).into(),
+        let (out, provisional): (Rc<[Highlight]>, bool) = match &self.f {
+            None => {
+                let out = builtin_rc(lang, code);
+                (out, last_builtin_provisional())
+            }
+            Some(f) => (tidy(f(lang, code), code).into(), false),
         };
         let src = SharedSource::new(code);
+        if provisional {
+            // Do not pin temporary browser `Lang::AUTO` fallback tokens into the settled cache
+            // while `highlights.wasm` or the off-thread Web Worker job is still in flight.
+            return (src, out, true);
+        }
         let disjoint_bytes = lang.map_or(0, str::len) + out.len() * size_of::<Highlight>() + 96;
         let budget_bytes = src.len() + disjoint_bytes;
         CACHE.with_borrow_mut(|c| {
@@ -72,7 +89,7 @@ impl Highlighter {
                 disjoint_bytes,
             );
         });
-        (src, out)
+        (src, out, false)
     }
 
     /// Highlights a still-growing streaming code prefix (up to the first 128 KiB, cut at a line
@@ -129,8 +146,11 @@ impl Highlighter {
         }) {
             return hit;
         }
-        let (src, highlights) = self.highlight_with_src(lang, code);
+        let (src, highlights, provisional) = self.highlight_with_src_checked(lang, code);
         let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
+        if provisional {
+            return spans;
+        }
         let disjoint_bytes = lang.map_or(0, str::len) + spans.len() * size_of::<rune::Span>() + 96;
         let budget_bytes = src.len() + disjoint_bytes;
         SHARED_SPAN_CACHE.with_borrow_mut(|c| {
@@ -171,8 +191,11 @@ impl Highlighter {
         }) {
             return Some(hit);
         }
-        let (src, highlights) = self.highlight_with_src(lang, code);
+        let (src, highlights, provisional) = self.highlight_with_src_checked(lang, code);
         let spans: Rc<[rune::ColorSpan]> = theme.color_spans(&highlights, offset).into();
+        if provisional {
+            return Some(spans);
+        }
         let disjoint_bytes = lang.map_or(0, str::len) + spans.len() * size_of::<rune::ColorSpan>() + 96;
         let budget_bytes = src.len() + disjoint_bytes;
         SHARED_SPAN_CACHE.with_borrow_mut(|c| {
@@ -242,6 +265,14 @@ impl Highlighter {
         self.f.is_none()
     }
 
+    /// Whether the most recent built-in lex call on this thread returned temporary browser
+    /// `Lang::AUTO` fallback tokens while `highlights.wasm` or its off-thread Web Worker job is
+    /// still in flight (always `false` on native targets).
+    #[inline]
+    pub(crate) fn last_builtin_provisional() -> bool {
+        last_builtin_provisional()
+    }
+
     #[cfg(feature = "code-editor")]
     pub(crate) const fn id(&self) -> u64 {
         self.id
@@ -275,6 +306,18 @@ fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
     });
     v.truncate(MAX_TOKENS);
     v
+}
+
+#[inline]
+fn last_builtin_provisional() -> bool {
+    #[cfg(all(feature = "syntax", target_arch = "wasm32", target_os = "unknown"))]
+    {
+        LEXERS.with_borrow(|l| l.last_provisional())
+    }
+    #[cfg(not(all(feature = "syntax", target_arch = "wasm32", target_os = "unknown")))]
+    {
+        false
+    }
 }
 
 fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {

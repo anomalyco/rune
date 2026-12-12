@@ -126,7 +126,7 @@ impl RuntimeCore {
             content_limits: (None, None),
             caret: None,
             caret_read: false,
-            window_size_read: false,
+            window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state,
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,

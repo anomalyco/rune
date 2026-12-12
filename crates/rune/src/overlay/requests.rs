@@ -253,6 +253,7 @@ pub(crate) struct Requests {
     pub input: Option<crate::OverlayInput>,
     pub follow_pointer: Option<bool>,
     pub placement: Option<Option<crate::OverlayPlacement>>,
+    pub pointer_edge: Option<crate::PointerEdgePolicy>,
     pub display: Option<crate::DisplayTarget>,
     /// `request_keys` or `release_keys`: the latest wins.
     pub keys: Option<KeyRequest>,
@@ -293,7 +294,8 @@ pub(crate) struct Requests {
 impl Requests {
     pub(super) fn has_pending(&self) -> bool {
         self.input.is_some() || self.follow_pointer.is_some() || self.placement.is_some()
-            || self.display.is_some() || self.keys.is_some() || self.refollow
+            || self.pointer_edge.is_some() || self.display.is_some() || self.keys.is_some()
+            || self.refollow
             || self.visibility.is_some() || self.edge.is_some() || self.margin.is_some()
             || self.align.is_some() || self.size.is_some() || self.fit_size.is_some()
             || self.macos_level.is_some() || self.window_backdrop.is_some()

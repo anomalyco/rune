@@ -742,3 +742,12 @@ fn focus_requested_host_routes_by_key_honors_latest_order_and_closing_sender() {
     assert_eq!(run(&mut hosts), None);
     assert_eq!(hosts[0].as_deref().unwrap().focus_calls, 2);
 }
+
+#[test]
+fn hide_before_quit_hooks_only_defers_for_fast_exit_handoff() {
+    use super::exit::hide_before_quit_hooks;
+    assert!(hide_before_quit_hooks(true, false));
+    assert!(!hide_before_quit_hooks(true, true));
+    assert!(hide_before_quit_hooks(false, true));
+    assert!(hide_before_quit_hooks(false, false));
+}

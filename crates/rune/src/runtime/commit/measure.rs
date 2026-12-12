@@ -152,7 +152,7 @@ impl RuntimeCore {
         };
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
-            caret, caret_read: false, window_size_read: false,
+            caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
             edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
@@ -238,7 +238,7 @@ impl Measurement<'_> {
             defaults: Default::default(),
             window_size: self.window_size,
             viewport_metrics: self.viewport_metrics,
-            window_size_read: std::cell::Cell::new(false),
+            window_size_read: std::cell::Cell::new(cx::WindowSizeRead::NONE),
             caret: self.caret.clone(),
             caret_read: std::cell::Cell::new(false),
             wm_state: self.wm_state,
@@ -285,14 +285,14 @@ impl Measurement<'_> {
         self.key_diagnostics.begin_commit();
         let duplicates = crate::input::key_diagnostics::repair(&mut root);
         self.key_diagnostics.record_duplicates(duplicates);
-        self.expand_retained(&mut root, cx);
+        self.expand_retained(&mut root, cx, true);
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
         self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, false, false, None, false, keep_windows, false);
-        // Expand any retained regions constructed lazily inside virtual rows (`O(1)` no-op otherwise).
-        self.expand_retained(&mut root, cx);
+        // Expand any retained regions mounted inside virtual rows or eager virtualized lists (`O(1)` no-op otherwise).
+        self.expand_retained(&mut root, cx, false);
         portal::relocate_portals(self, &mut root, cx, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
         root
     }
@@ -530,6 +530,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height,
             retained_rebuilt: 0,
+            retained_window_reads: Vec::new(),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
@@ -618,7 +619,7 @@ impl Measurement<'_> {
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;
-            self.window_size_read = cx.window_size_read.get() || replayed.window_size;
+            self.window_size_read = cx.window_size_read.get().merge(replayed.window_size);
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
@@ -663,6 +664,7 @@ impl Measurement<'_> {
                     committed: &self.memo.flattened,
                     committed_lists: &self.memo.flattened_lists,
                     committed_siblings: Some(&self.memo.flattened_siblings),
+                    parked: Some((&self.memo.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
                     reused,
@@ -705,7 +707,10 @@ impl Measurement<'_> {
                     n.set_virtual_mount(quiet);
                 }
             }
-            if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }
+            if self.committing {
+                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &taffy, &pending, self.text_epoch, self.commits);
+                release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
+            }
             taffy.finish_flatten();
             let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
             break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height };
@@ -739,7 +744,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) defaults: cx::ViewDefaults,
     pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
     pub(in crate::runtime) caret_read: bool,
-    pub(in crate::runtime) window_size_read: Option<bool>,
+    pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
     pub(in crate::runtime) wm_state_read: Option<bool>,
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
@@ -760,6 +765,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
+    pub(in crate::runtime) retained_window_reads: Vec<(u64, cx::WindowSizeRead)>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
 }

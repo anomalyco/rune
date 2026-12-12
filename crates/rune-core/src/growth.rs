@@ -457,10 +457,20 @@ impl GrowTrack {
     pub fn hide_above(&mut self, above: f32) -> f32 {
         let pinned = self.lift() + self.h;
         let cut = above.min(self.h - self.target).max(0.0);
-        let next_h = self.exact_h() - f64::from(cut);
-        self.set_exact_h(next_h);
+        self.set_exact_h(self.exact_h() - f64::from(cut));
         self.span = (self.target - self.h).abs();
         self.lift = Lift::Riding { pinned };
+        cut
+    }
+
+    /// Cuts `cut` points off a shutting fold without lifting its own contents (a nested fold
+    /// inside it already cut and lifted `cut` points above its held header).
+    #[doc(hidden)]
+    pub fn cut_nested_above(&mut self, cut: f32) -> f32 {
+        let cut = cut.min(self.h - self.target).max(0.0);
+        self.set_exact_h((self.exact_h() - f64::from(cut)).max(f64::from(self.target)));
+        self.span = (self.target - self.h).abs();
+        self.lift = Lift::None;
         cut
     }
 
@@ -502,28 +512,20 @@ impl GrowTrack {
 
     /// A fold shutting over what it held, which its clip folds away (`El::fold_glide`).
     #[doc(hidden)]
-    pub fn shutting_fold(&self) -> bool {
-        matches!(self.motion, Motion::Fold { .. }) && self.h > self.target + 0.01
-    }
+    pub fn shutting_fold(&self) -> bool { matches!(self.motion, Motion::Fold { .. }) && self.h > self.target + 0.01 }
 
     /// Whether a glide last retargeted shut: landed, it still lifts and clips what it folded
     /// away until that has gone.
     #[doc(hidden)]
-    pub fn shut(&self) -> bool {
-        matches!(self.motion, Motion::Fold { shut: true, .. })
-    }
+    pub fn shut(&self) -> bool { matches!(self.motion, Motion::Fold { shut: true, .. }) }
 
     /// Whether it climbs on a stream's pace.
     #[doc(hidden)]
-    pub fn paced(&self) -> bool {
-        matches!(self.pace, Pace::Climbing { .. })
-    }
+    pub fn paced(&self) -> bool { matches!(self.pace, Pace::Climbing { .. }) }
 
     /// Whether a finished streaming climb is handing off to a waiting zero-height row below it.
     #[doc(hidden)]
-    pub fn superseded(&self) -> bool {
-        matches!(self.pace, Pace::Climbing { superseded: true, .. })
-    }
+    pub fn superseded(&self) -> bool { matches!(self.pace, Pace::Climbing { superseded: true, .. }) }
 
     #[doc(hidden)]
     pub fn set_superseded(&mut self, superseded: bool) {

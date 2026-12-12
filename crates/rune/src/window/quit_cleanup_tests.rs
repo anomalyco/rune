@@ -589,3 +589,79 @@ fn should_suppress_reopen_holds_for_both_hidden_and_visible_cleanup_and_defer_cl
     assert!(!should_defer_close_for_quit_cleanup(false, false, false, true, false, true));
     assert!(!should_defer_close_for_quit_cleanup(false, false, false, true, true, false));
 }
+
+#[test]
+fn interactive_quit_cleanup_honors_deferred_hide_for_fast_exit_handoff() {
+    use super::{begin_quit_cleanup_hosts_with_hide, hide_early_for_quit_cleanup};
+
+    // Pure policy checks: deferred hide skips early vanish only for non-SessionEnd fast exits.
+    assert!(hide_early_for_quit_cleanup(false, true, false));
+    assert!(!hide_early_for_quit_cleanup(false, true, true));
+    assert!(hide_early_for_quit_cleanup(true, true, true));
+    assert!(hide_early_for_quit_cleanup(false, false, true));
+
+    // Active cleanup with hide_early = false keeps the window visible (no vanish) while hooks run.
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let tokens = Rc::new(RefCell::new(Vec::new()));
+    let mem = crate::clipboard::memory();
+    let app = make_app("main", &events, &tokens)
+        .on_quit_cleanup(Duration::from_secs(2), on_quit_cleanup);
+    let host = CleanupHost::from_app("main", true, app, events.clone(), &mem);
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
+    let mut driver = CleanupDriver::default();
+    let mut quit_state = QuitState::Running;
+    let step = begin_quit_cleanup_hosts_with_hide(
+        &mut hosts,
+        &mut driver,
+        After::Exit,
+        QuitReason::User,
+        false,
+        false,
+        crate::time::now(),
+        None,
+        step_quit(&mut quit_state),
+        |_, token| {
+            events.borrow_mut().push("main:on_quit_cleanup".into());
+            tokens.borrow_mut().push(token);
+        },
+    );
+    assert_eq!(step, CleanupStep::KeepRunning);
+    assert!(
+        !events.borrow().iter().any(|e| e.ends_with(":vanish")),
+        "deferred hide must keep window visible during interactive quit cleanup: {:?}",
+        events.borrow()
+    );
+    tokens.borrow_mut().clear();
+
+    // Zero-hook immediate exit with hide_early = false also skips vanish so fast_exit hides after last().
+    let events2 = Rc::new(RefCell::new(Vec::new()));
+    let tokens2 = Rc::new(RefCell::new(Vec::new()));
+    let host2 = CleanupHost::from_app(
+        "main",
+        true,
+        make_app("main", &events2, &tokens2),
+        events2.clone(),
+        &mem,
+    );
+    let mut hosts2: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host2))];
+    let mut driver2 = CleanupDriver::default();
+    let mut quit_state2 = QuitState::Running;
+    let step2 = begin_quit_cleanup_hosts_with_hide(
+        &mut hosts2,
+        &mut driver2,
+        After::Exit,
+        QuitReason::User,
+        false,
+        false,
+        crate::time::now(),
+        None,
+        step_quit(&mut quit_state2),
+        |_, _| {},
+    );
+    assert_eq!(step2, CleanupStep::ExitNow { after: After::Exit, terminate_open: false });
+    assert!(
+        !events2.borrow().iter().any(|e| e.ends_with(":vanish")),
+        "deferred hide must skip immediate-exit vanish: {:?}",
+        events2.borrow()
+    );
+}

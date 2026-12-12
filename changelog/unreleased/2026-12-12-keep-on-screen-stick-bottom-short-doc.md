@@ -1,0 +1,1 @@
+- Fixed explicit `Tx::keep_on_screen` fold collapses inside `stick_bottom` viewports not re-arming bottom-following when a `give_way` fold exhausts available space and clamps to `st.max` (including `st.max == 0` when the closed document is shorter than the viewport), while keeping mid-collapse upward wheel interruptions detached when `max` subsequently shrinks to `0`.

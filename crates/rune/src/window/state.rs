@@ -12,7 +12,6 @@ pub(in crate::window) mod minimize;
 pub(crate) mod opacity;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod reopen;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod rest;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod reveal;
@@ -28,7 +27,6 @@ pub(crate) use life::Life;
 pub(crate) use minimize::{Minimize, MinimizeEvent};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use reopen::{ReopenState, apply_create_plan};
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use rest::{Rest, RestEffect, RestEvent};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use reveal::{Found, ResumeAction, Reveal, RevealEffect, create_visible, resume_action};

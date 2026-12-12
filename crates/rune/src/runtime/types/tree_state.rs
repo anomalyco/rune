@@ -1,5 +1,7 @@
 //! Retained node tree, id/key lookup tables, and per-commit node capability flags.
 
+mod gauges;
+
 use super::*;
 
 /// Retained node tree, id/key lookup tables and per-commit node capability flags.
@@ -218,87 +220,6 @@ impl InputIndices {
     }
 }
 
-#[inline]
-fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
-    v.capacity().saturating_mul(size_of::<T>())
-}
-
-#[inline]
-fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
-    if opt.is_some() { size_of::<T>() } else { 0 }
-}
-
-#[inline]
-fn map_cap_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
-    m.capacity()
-        .saturating_mul(size_of::<(K, V)>().saturating_add(1))
-}
-
-fn handlers_retained_bytes(
-    h: &crate::el::Handlers,
-    seen: &mut HashSet<usize>,
-    memo_active: bool,
-) -> usize {
-    let rc_hdr = 2 * size_of::<usize>();
-    let mut bytes = rc_hdr.saturating_add(size_of_val(h));
-    if let Some(r) = h.rare.get()
-        && (h.rare.strong_count() == 1
-            || (!memo_active && seen.insert(std::ptr::from_ref(r).addr())))
-    {
-        bytes = bytes
-            .saturating_add(rc_hdr)
-            .saturating_add(size_of_val(r))
-            .saturating_add(opt_box_bytes(&r.keymap))
-            .saturating_add(opt_box_bytes(&r.drop))
-            .saturating_add(opt_box_bytes(&r.app_drag))
-            .saturating_add(opt_box_bytes(&r.app_drop))
-            .saturating_add(r.app_drop.as_deref().map_or(0, |d| d.extra_heap_bytes()))
-            .saturating_add(opt_box_bytes(&r.edge_drags))
-            .saturating_add(opt_box_bytes(&r.long_press))
-            .saturating_add(opt_box_bytes(&r.system_context_menu))
-            .saturating_add(opt_box_bytes(&r.on_intersection));
-        if let Some(m) = &r.modal
-            && let Some(scope) = &m.scope
-        {
-            bytes = bytes.saturating_add(scope.capacity());
-        }
-        if let Some(g) = r.gestures.as_deref() {
-            bytes = bytes
-                .saturating_add(size_of_val(g))
-                .saturating_add(opt_box_bytes(&g.gesture_arena));
-        }
-        if let Some(acts) = r.custom_a11y_actions.as_deref() {
-            bytes = bytes
-                .saturating_add(size_of_val(acts))
-                .saturating_add(vec_cap_bytes(acts));
-            for a in acts {
-                bytes = bytes
-                    .saturating_add(a.id.capacity())
-                    .saturating_add(a.label.capacity());
-            }
-        }
-    }
-    bytes
-}
-
-fn visual_cold_retained_bytes(
-    vc: &crate::el::VisualCold,
-    seen: &mut HashSet<usize>,
-    memo_active: bool,
-) -> usize {
-    let rc_hdr = 2 * size_of::<usize>();
-    let mut bytes = rc_hdr.saturating_add(size_of_val(vc));
-    if let Some(vr) = vc.rare.get()
-        && (vc.rare.strong_count() == 1
-            || (!memo_active && seen.insert(std::ptr::from_ref(vr).addr())))
-    {
-        bytes = bytes
-            .saturating_add(rc_hdr)
-            .saturating_add(vr.retained_bytes());
-    }
-    bytes
-}
-
 impl TreeState {
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
@@ -368,114 +289,6 @@ impl TreeState {
         }
     }
 
-    /// Retained heap bytes of node arenas, shared `Rc<str>` paths, text/visual/cold boxes,
-    /// `NodeTables`, and lookup tables. `Rc` boxes with `strong_count() == 1` count directly;
-    /// shared `Rc`s skip when `memo_active` and deduplicate via `seen` otherwise.
-    pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
-        #[inline]
-        fn count_memo_shared<T: ?Sized>(
-            strong: usize,
-            shared: &T,
-            memo_active: bool,
-            seen: &mut HashSet<usize>,
-        ) -> bool {
-            if strong == 1 {
-                true
-            } else if memo_active {
-                false
-            } else {
-                seen.insert(std::ptr::from_ref(shared).cast::<u8>().addr())
-            }
-        }
-        let rc_hdr = 2 * size_of::<usize>();
-        let mut path_bytes: usize = self
-            .path_ids
-            .keys()
-            .filter(|p| !p.is_empty())
-            .map(|p| rc_hdr.saturating_add(p.len()))
-            .sum();
-        let mut seen: HashSet<usize> = HashSet::default();
-        let mut key_bytes = 0usize;
-        let mut text_box_bytes = 0usize;
-        let mut extra_box_bytes = 0usize;
-        let mut cold_box_bytes = 0usize;
-        for n in &self.nodes {
-            if !n.path.is_empty() && n.path.strong_count() == 1 {
-                path_bytes = path_bytes
-                    .saturating_add(rc_hdr)
-                    .saturating_add(n.path.len());
-            }
-            if let Some(k) = n.key.as_ref()
-                && count_memo_shared(Rc::strong_count(k), k.as_ref(), memo_active, &mut seen)
-            {
-                key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
-            }
-            if let Some(h) = n.handlers.get()
-                && count_memo_shared(n.handlers.strong_count(), h, memo_active, &mut seen)
-            {
-                extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(
-                    h,
-                    &mut seen,
-                    memo_active,
-                ));
-            }
-            if let Some(ex) = n.vis.cold.extra_get()
-                && count_memo_shared(n.vis.cold.extra_strong_count(), ex, memo_active, &mut seen)
-            {
-                extra_box_bytes = extra_box_bytes
-                    .saturating_add(rc_hdr)
-                    .saturating_add(size_of_val(ex));
-                if let Some(vc) = ex.cold.get()
-                    && count_memo_shared(ex.cold.strong_count(), vc, memo_active, &mut seen)
-                {
-                    extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(
-                        vc,
-                        &mut seen,
-                        memo_active,
-                    ));
-                }
-            }
-            if let Some(ex) = n.cold.extra() {
-                if let Some(tn) = ex.text.as_ref() {
-                    text_box_bytes = text_box_bytes.saturating_add(size_of_val(ex));
-                    let spec: &TextSpec = &tn.spec;
-                    if count_memo_shared(tn.spec.strong_count(), spec, memo_active, &mut seen) {
-                        text_box_bytes = text_box_bytes
-                            .saturating_add(rc_hdr)
-                            .saturating_add(spec.retained_bytes(&mut seen));
-                    }
-                } else {
-                    cold_box_bytes = cold_box_bytes.saturating_add(size_of_val(ex));
-                }
-                if let Some(c) = ex.cold.get()
-                    && (ex.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(c) as usize))
-                {
-                    cold_box_bytes =
-                        cold_box_bytes.saturating_add(c.retained_bytes(&mut seen, memo_active));
-                }
-            }
-        }
-        (self
-            .nodes
-            .capacity()
-            .saturating_add(self.spare_nodes.capacity()))
-        .saturating_mul(size_of::<Node>())
-        .saturating_add(path_bytes)
-        .saturating_add(key_bytes)
-        .saturating_add(text_box_bytes)
-        .saturating_add(extra_box_bytes)
-        .saturating_add(cold_box_bytes)
-        .saturating_add(vec_cap_bytes(&self.built_ids))
-        .saturating_add(vec_cap_bytes(&self.aspect_snap))
-        .saturating_add(vec_cap_bytes(&self.versioned_shape_nodes))
-        .saturating_add(self.input_indices.retained_bytes())
-        .saturating_add(self.node_index.retained_bytes())
-        .saturating_add(map_cap_bytes(&self.path_ids))
-        .saturating_add(map_cap_bytes(&self.exit_slots))
-        .saturating_add(self.tables.retained_bytes())
-        .saturating_add(self.key_index.retained_bytes())
-    }
-
     /// Compacts per-tree `NodeTables` against live `self.nodes` when `spare_nodes` is empty
     /// and any table crossed its compaction threshold, preventing permanent saturation after
     /// responsive resize drags or dynamic inset/motion churn.
@@ -484,22 +297,6 @@ impl TreeState {
         if self.spare_nodes.is_empty() && self.tables.needs_compact() {
             self.tables.compact(&mut self.nodes);
         }
-    }
-
-    /// Syncs `rune.runtime.nodes` without compacting `NodeTables` (used on post-commit ticks).
-    #[inline]
-    pub(in crate::runtime) fn sync_nodes_gauge_only(&mut self, memo_active: bool) {
-        if procwatch::gauges_enabled() {
-            self.nodes_gauge.set(self.retained_bytes(memo_active));
-        }
-    }
-
-    /// Compacts saturated `NodeTables` (when `spare_nodes` is empty) and syncs
-    /// `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
-    #[inline]
-    pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo_active: bool) {
-        self.maybe_compact_tables();
-        self.sync_nodes_gauge_only(memo_active);
     }
 
     /// Whether any node in the tree is `El::sticky_top` or `El::sticky_bottom`.
@@ -754,41 +551,5 @@ impl TreeState {
     ) -> Option<usize> {
         (parent + 1..end)
             .find(|&j| self.nodes[j].parent() == Some(parent) && self.nodes[j].path == path)
-    }
-}
-
-impl RuntimeCore {
-    /// Syncs commit-sampled `procwatch::Gauge::heap` arena leases (`layout`, `nodes`, `paint`,
-    /// `interaction`).
-    #[inline]
-    pub(in crate::runtime) fn sync_arena_gauges(&mut self) {
-        self.commit.sync_layout_gauge();
-        self.tree
-            .sync_nodes_gauge_only(!self.commit.memo.is_empty());
-        self.paint
-            .sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
-        self.sync_interaction_gauge();
-    }
-
-    /// Syncs `rune.runtime.interaction` (`HitState`, `MotionState`, and `ScrollTables` retained
-    /// capacities, excluding shared `Rewind`). Called only on commit-sampled / `trim_unused` /
-    /// `rest` / `release_hidden` paths so scroll-only and focus-only turns stay O(1).
-    pub(in crate::runtime) fn sync_interaction_gauge(&mut self) {
-        if !procwatch::gauges_enabled() {
-            return;
-        }
-        let hit_bytes = self.hit.retained_bytes();
-        let motion_bytes = self.motion.retained_bytes();
-        let scroll_bytes = vec_cap_bytes(&self.scroll.stuck)
-            .saturating_add(self.scroll.sticky_frame.retained_bytes())
-            .saturating_add(vec_cap_bytes(&self.scroll.sticky_bands))
-            .saturating_add(map_cap_bytes(&self.scroll.fold_sections))
-            .saturating_add(map_cap_bytes(&self.scroll.scrolls))
-            .saturating_add(vec_cap_bytes(&self.scroll.stop_reanchor));
-        self.paint.interaction_gauge.set(
-            hit_bytes
-                .saturating_add(scroll_bytes)
-                .saturating_add(motion_bytes),
-        );
     }
 }

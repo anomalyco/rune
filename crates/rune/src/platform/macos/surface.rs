@@ -15,12 +15,16 @@ pub(crate) fn present_with_transaction(surface: &wgpu::Surface, on: bool) {
     crate::gpu::with_layer(surface, |layer| unsafe { let _: () = msg_send![layer, setPresentsWithTransaction: Bool::new(on)]; });
 }
 
-/// A first frame drawn before AppKit has finished launching (the first window is made in
-/// `applicationWillFinishLaunching:`): Core Animation's transaction, which holds the window's
-/// layers and the drawable presented in it, goes to the window server now. The run loop turn
-/// that would commit it comes only after AppKit's own launch work.
-pub(crate) fn flush_while_launching() {
-    if !launching() { return; }
+/// Flushes the current Core Animation transaction immediately after a window's first frame
+/// presents inside the launch transaction (`presentsWithTransaction = YES`), committing the
+/// window's order-in and first Metal drawable to WindowServer before deferred startup work
+/// (`sync_ime`, menu bar setup, `DisplayLink`, `a11y_adapter`, `drop::install`, and
+/// `App::on_ready`).
+///
+/// Runs unconditionally (including under `applicationDidFinishLaunching:`, where
+/// `NSRunningApplication.isFinishedLaunching` is already `true` and gating on `launching()`
+/// previously skipped the flush).
+pub(crate) fn flush_launch_transaction() {
     // SAFETY: a class method on the main thread.
     unsafe {
         if let Some(transaction) = objc2::runtime::AnyClass::get(c"CATransaction") {

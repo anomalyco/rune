@@ -4,10 +4,8 @@
 //! `jump`, `excursion`) and coarse pixel-grid checks miss:
 //! - Whenever a visible, non-looping element's unsnapped screen-space edges (`exact_px`) hold
 //!   still between consecutive frames, its painted device-pixel box edges (`box_px`) and emitted
-//!   `KIND_GLYPH` quads (`glyph_px`) must also hold still within the rule's threshold — except
-//!   for `<= 1.00 px` glyph rasterization snaps on stationary text labels whose exact rect,
-//!   scale, and painted box held still (macOS / CoreText integer-pixel glyph snapping across
-//!   frames during nearby disclosure, mode, or menu transitions).
+//!   `KIND_GLYPH` quads (`glyph_px`) must also hold still within the rule's sub-pixel threshold
+//!   (`0.25 px`), including cumulative drift across stationary text spans.
 //! - Whenever a painted element's unsnapped `exact_px` rect itself jitters out and back by at
 //!   least the rule's threshold (even by `1.00 px`) with no user input asking for the return,
 //!   `pixel-jitter` catches that real layout/transform jitter too — while allowing smooth
@@ -27,11 +25,8 @@ use super::{
 /// (tight enough that slow `.motion_snaps()` springs crossing a 0.5 px boundary never trip it).
 const STATIONARY_EXACT_PX: f32 = 1e-4;
 
-/// Maximum glyph rasterization snap (in device px) ignored on a stationary text label whose exact
-/// layout/presented rect, scale, and painted box all held still. Covers `<= 1.00 px` macOS /
-/// CoreText integer-pixel glyph snapping plus `f32` ULP slack across power-of-two coordinates,
-/// while still catching real `> 1.00 px` pixel regressions.
-const STATIONARY_TEXT_GLYPH_SNAP_PX: f32 = 1.0 + 1e-3;
+// Stationary text labels use the same strict sub-pixel `rule("pixel-jitter")` threshold (0.25 px)
+// as boxes and icons so virtual-clock runs never mask 1 px text jitter on stationary rows.
 
 /// Maximum consecutive stationary frames an exact-rect jitter spike may hold before snapping back.
 const EXACT_JITTER_MAX_HOLD_FRAMES: usize = 3;
@@ -128,8 +123,7 @@ fn pair_eligible<'a>(
 }
 
 /// Tracks glyph bounds and per-glyph origin extrema across a contiguous stationary span of a text
-/// label so a `<= 1.00 px` rasterization snap oscillating between two adjacent integer pixels
-/// passes while cumulative drift or single-frame shifts exceeding `1.00 px` are still caught.
+/// label so both single-frame shifts and cumulative sub-pixel creep reaching `thresh` are caught.
 struct StationaryGlyphSpan {
     min_bounds: [f32; 4],
     max_bounds: [f32; 4],
@@ -147,12 +141,12 @@ impl StationaryGlyphSpan {
         }
     }
 
-    fn update_and_check(&mut self, g0: &GlyphProbe, g1: &GlyphProbe) -> Option<String> {
+    fn update_and_check(&mut self, g0: &GlyphProbe, g1: &GlyphProbe, thresh: f32) -> Option<String> {
         if self.anchor.len() != g1.origins.len() {
             *self = Self::new(g0);
         }
         let (axis, d) = max_delta_axis(g0.bounds, g1.bounds);
-        if d.abs() > STATIONARY_TEXT_GLYPH_SNAP_PX {
+        if d.abs() >= thresh {
             return Some(format!("glyph {axis} shifted {d:+.2} px while exact rect held still"));
         }
         let mut best_span = (EDGE_NAMES[0], 0.0f32);
@@ -164,7 +158,7 @@ impl StationaryGlyphSpan {
                 best_span = (name, span);
             }
         }
-        if best_span.1 > STATIONARY_TEXT_GLYPH_SNAP_PX {
+        if best_span.1 >= thresh {
             return Some(format!(
                 "glyph {} drifted {:.2} px while exact rect held still",
                 best_span.0, best_span.1
@@ -174,7 +168,7 @@ impl StationaryGlyphSpan {
             return None;
         }
         let (axis, d) = max_glyph_origin_delta(&g0.origins, &g1.origins);
-        if d.abs() > STATIONARY_TEXT_GLYPH_SNAP_PX {
+        if d.abs() >= thresh {
             return Some(format!(
                 "interior glyph {axis} shifted {d:+.2} px while exact rect held still"
             ));
@@ -200,7 +194,7 @@ impl StationaryGlyphSpan {
                 best_origin_span = ("y", sy);
             }
         }
-        (best_origin_span.1 > STATIONARY_TEXT_GLYPH_SNAP_PX).then(|| {
+        (best_origin_span.1 >= thresh).then(|| {
             format!(
                 "interior glyph {} drifted {:.2} px while exact rect held still",
                 best_origin_span.0, best_origin_span.1
@@ -401,9 +395,8 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
             let stationary_hit = if max_edge_delta(e0, e1) < STATIONARY_EXACT_PX {
                 let text_label = is_text_label(t, s0, s1);
                 // Check emitted glyph quads (when visible glyph count is unchanged so clipping or
-                // truncation changes never false-positive). Stationary text labels allow <= 1.00 px
-                // integer-pixel glyph rasterization snaps (macOS/CoreText) while still catching
-                // > 1.00 px shifts or cumulative drift; non-text glyph leaves (icons) stay strict.
+                // truncation changes never false-positive). Both text labels and icons enforce
+                // strict sub-pixel stability (`thresh`) including cumulative span drift.
                 let glyph_hit = match (&p0.glyph_px, &p1.glyph_px) {
                     (Some(g0), Some(g1))
                         if !g0.origins.is_empty() && g0.origins.len() == g1.origins.len() =>
@@ -411,7 +404,7 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
                         if text_label {
                             glyph_span
                                 .get_or_insert_with(|| StationaryGlyphSpan::new(g0))
-                                .update_and_check(g0, g1)
+                                .update_and_check(g0, g1, thresh)
                         } else {
                             glyph_span = None;
                             let (axis, d) = max_delta_axis(g0.bounds, g1.bounds);

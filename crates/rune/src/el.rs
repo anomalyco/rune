@@ -766,9 +766,7 @@ impl El {
     #[inline]
     pub fn push_child(&mut self, child: El) -> &mut Self {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
-        if child.flags.has(ElFlags::HAS_VIRTUAL) {
-            self.flags.set(ElFlags::HAS_VIRTUAL, true);
-        }
+        self.flags.propagate_from(child.flags);
         self.children.push(child);
         self
     }
@@ -783,8 +781,8 @@ impl El {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         let start = self.children.len();
         self.children.extend(children);
-        if self.children[start..].iter().any(|c| c.flags.has(ElFlags::HAS_VIRTUAL)) {
-            self.flags.set(ElFlags::HAS_VIRTUAL, true);
+        for child in &self.children[start..] {
+            self.flags.propagate_from(child.flags);
         }
         self
     }

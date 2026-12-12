@@ -69,6 +69,10 @@ impl Markdown {
     /// text), key it for a flight into a viewer, or attach an opt-in
     /// [`ImageMenu`](rune::ImageMenu) (`el.image_menu(ImageMenu::new(frame.image)...)`).
     ///
+    /// When `f` sets `.key(...)` on the returned element, Markdown keeps that key on the framed
+    /// image inside the outer block container (`b{index}` or [`Markdown::block_keys`]). Leaving
+    /// the returned element unkeyed places the block key directly on it with no extra wrapper.
+    ///
     /// ```
     /// # use rune::ImageMenu;
     /// # use rune_kit_core::{Kit, Markdown};

@@ -392,6 +392,11 @@ impl BaselineLayoutStore {
         None
     }
 
+    /// Upstream `taffy::TaffyTree` does not expose cached container baselines; no-op under
+    /// `--features baseline-taffy`.
+    #[inline]
+    pub fn set_first_baseline(&mut self, _id: SlotId, _baseline: Option<f32>) {}
+
     #[inline]
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
         let &s = self.by_key.get(&key)?;

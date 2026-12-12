@@ -714,3 +714,76 @@ fn on_key_preview_bubbles_along_logical_owner_and_focus_skips_foreign_portals() 
     press_key(&mut rt, Key::Text("k".into()));
     assert_eq!(rt.state.preview_hits, 1);
 }
+
+#[test]
+fn cloned_prebuilt_portal_owner_relocates_and_mounts_retained_content() {
+    use crate::{RetainedRegion, text};
+
+    struct S {
+        open: bool,
+        tick: u32,
+        region: RetainedRegion,
+        cached_owner: El,
+        cached_target: El,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el().key("root").size(300.0, 200.0);
+        if s.open {
+            root = root.child(s.cached_owner.clone());
+        }
+        root.child(s.cached_target.clone())
+    }
+
+    let region = RetainedRegion::new();
+    let cached_owner = el().key("cloned-trig").size(80.0, 28.0).portal(
+        POPOVERS,
+        region
+            .view("cloned-pop-reg", |s: &S, _| {
+                text(format!("cp:{}", s.tick)).key("cloned-pop-txt").size(120.0, 24.0)
+            })
+            .size(120.0, 24.0),
+    );
+    let cached_target = overlay_host("cloned-pop-host", POPOVERS);
+
+    let mut rt = Runtime::new(
+        S { open: false, tick: 0, region, cached_owner, cached_target },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert!(!rt.state.region.is_mounted());
+    assert_eq!(rt.core().commit.portal_relocation_scans(), 0);
+
+    // Cloned prebuilt portal owner + target must relocate without fresh .portal() calls in view().
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.region.is_mounted(),
+        "cloned prebuilt portal owner must relocate and mount its RetainedRegion"
+    );
+    assert!(
+        rt.portal_warnings().is_empty(),
+        "cloned overlay_target must match without fallback warnings: {:?}",
+        rt.portal_warnings()
+    );
+    let els = rt.elements();
+    let pop_txt = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("cloned-pop-txt") && !e.exiting)
+        .expect("cloned portal retained child must mount");
+    assert_eq!(pop_txt.text.as_deref(), Some("cp:0"));
+    assert!(pop_txt.path.contains("/#p"), "expected portal path, got {}", pop_txt.path);
+
+    // Closing unmounts cleanly.
+    rt.update(|s, tx| {
+        s.open = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.region.is_mounted());
+}

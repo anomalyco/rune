@@ -93,14 +93,14 @@ fn make_uniform_slab(
     layout: &wgpu::BindGroupLayout,
     stride: u32,
     capacity: usize,
-) -> (wgpu::Buffer, wgpu::BindGroup) {
+) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
     let size = (u64::from(stride) * capacity.max(1) as u64).max(size_of::<InlineCutoutUniforms>() as u64);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("inline cutout uniforms"),
         size,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    }));
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("inline cutout bind group"),
         layout,
@@ -124,7 +124,7 @@ pub struct InlineCutoutPipelines {
     entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
-    uniforms: wgpu::Buffer,
+    uniforms: rune_staging::OwnedBuffer,
     pub bind_group: wgpu::BindGroup,
     upload_meta: super::descriptor::SlotMeta,
 }
@@ -279,6 +279,7 @@ fn layer_is_plain_cutout(l: &Layer) -> bool {
         && l.opacity == 1.0
         && l.blend == Blend::SourceOver
         && l.blend_mode.is_normal()
+        && !l.isolated
         && l.blur == 0.0
         && l.turn.is_none()
 }
@@ -513,6 +514,40 @@ impl Renderer {
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..4, draw.leaf_instance..draw.leaf_instance + 1);
     }
+
+    /// Draws an inline leaf cutout inside a blur-atlas Pass 0 capture using the hosting tile's
+    /// `TileCaptureSlot` projection.
+    pub(crate) fn draw_inline_cutout_into_atlas(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        slot: u32,
+        tile: &super::blur_atlas::TileCaptureSlot,
+    ) {
+        let Some(cache) = self.layers.cutout.as_ref() else {
+            return;
+        };
+        let Some(pipeline) = cache.get(format) else {
+            return;
+        };
+        let Some(draw) = self.layers.inline_cutouts.get(slot as usize) else {
+            return;
+        };
+        let bind = if draw.leaf_is_image {
+            tile.images
+                .get(draw.image_page as usize)
+                .and_then(Option::as_ref)
+                .unwrap_or(&tile.base)
+        } else {
+            &tile.base
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(slot as usize)]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        self.frame_draw_counters.add_draws(1);
+        pass.draw(0..4, draw.leaf_instance..draw.leaf_instance + 1);
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -532,6 +567,7 @@ mod tests {
             opacity: 1.0,
             blend: Blend::SourceOver,
             blend_mode: BlendMode::Normal,
+            isolated: false,
             blur: 0.0,
             blur_atlas: false,
             shader: None,

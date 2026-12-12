@@ -14,7 +14,7 @@ impl ImageAtlas {
     /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
     /// freeing their shelf spans and emptying pages left with zero slots.
     pub fn end_frame(&mut self) {
-        if crate::residency::gpu_budget_active() {
+        if self.gpu_budget_active() {
             self.end_frame_budgeted();
             return;
         }
@@ -83,7 +83,7 @@ impl ImageAtlas {
     /// callers can remap already-built image instances in place before the next `build()`.
     #[doc(hidden)]
     pub fn rest_with_moves(&mut self) -> Vec<RelocatedSlot> {
-        if crate::residency::gpu_budget_active() {
+        if self.gpu_budget_active() {
             return self.rest_budgeted();
         }
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
@@ -273,7 +273,7 @@ impl ImageAtlas {
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
     /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
-        if crate::residency::gpu_budget_active() {
+        if self.gpu_budget_active() {
             self.trim_unused_budgeted();
             return;
         }

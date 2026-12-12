@@ -131,7 +131,7 @@ impl AnimationStore {
     fn live_lane_count(&self) -> usize {
         let mut live_lanes = 0usize;
         for (t, meta) in self.t_meta.iter().enumerate() {
-            if meta.alive {
+            if meta.is_alive() {
                 live_lanes += self.t_n[t] as usize;
             }
         }
@@ -163,7 +163,7 @@ impl AnimationStore {
             // In place, no `t_lane0` clone: `copy_track` reads only `t_lane0[t]`, before it is
             // overwritten here, and never another track's.
             for t in 0..self.t_meta.len() {
-                if !self.t_meta[t].alive {
+                if !self.t_meta[t].is_alive() {
                     continue;
                 }
                 self.t_lane0[t] = packed.copy_track(self, t);
@@ -266,7 +266,7 @@ impl AnimationStore {
 
         for (old_t, &old) in self.t_meta.iter().enumerate() {
             let mut meta = old;
-            if !meta.alive {
+            if !meta.is_alive() {
                 continue;
             }
             let new_t = t_meta.len() as u32;
@@ -289,7 +289,7 @@ impl AnimationStore {
             ids.retain_mut(|id| {
                 let old = id.index as usize;
                 let Some(&new_t) = remap.get(old) else { return false };
-                if new_t == NONE || !old_meta[old].alive || old_meta[old].generation != id.generation {
+                if new_t == NONE || !old_meta[old].is_alive() || old_meta[old].generation != id.generation {
                     return false;
                 }
                 id.index = new_t;
@@ -306,7 +306,7 @@ impl AnimationStore {
                 let old = track.index as usize;
                 if let Some(&new_t) = remap.get(old)
                     && new_t != NONE
-                    && self.t_meta[old].alive
+                    && self.t_meta[old].is_alive()
                     && self.t_meta[old].generation == track.generation
                 {
                     track.index = new_t;

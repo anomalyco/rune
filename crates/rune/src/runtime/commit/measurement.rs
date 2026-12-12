@@ -110,7 +110,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) kept_lists: Vec<(String, Vec<bool>)>,
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     pub(in crate::runtime) caret_read: bool,
-    pub(in crate::runtime) window_size_read: bool,
+    pub(in crate::runtime) window_size_read: cx::WindowSizeRead,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
     pub(in crate::runtime) wm_state_read: bool,
     pub(in crate::runtime) primary_pointer: cx::PrimaryPointer,

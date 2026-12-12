@@ -172,6 +172,11 @@ impl StrokeStyle {
     #[inline]
     pub fn is_dashed(&self) -> bool { !self.dash_array.is_empty() }
 
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.dash_array.capacity().saturating_mul(std::mem::size_of::<f32>())
+    }
+
     /// Advances `dash_offset` forward by `delta` wrapped modulo the pattern period so
     /// [`Shape::trimmed`] keeps dashes pinned along the original path.
     pub(super) fn advance_dash_offset(&mut self, delta: f32) {
@@ -279,6 +284,20 @@ pub fn expand_stroke_into(
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) {
     expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
+}
+
+/// Releases all retained thread-local stroke expansion scratch buffers on idle rest or hidden
+/// window release.
+#[doc(hidden)]
+pub fn clear_stroke_scratch() {
+    ribbon::clear_stroke_scratch();
+}
+
+/// Shrinks oversized thread-local stroke expansion scratch buffers during active periodic soft
+/// trims while keeping moderate warm capacity for steady-state strokes.
+#[doc(hidden)]
+pub fn trim_stroke_scratch() {
+    ribbon::trim_stroke_scratch();
 }
 
 #[cfg(test)]

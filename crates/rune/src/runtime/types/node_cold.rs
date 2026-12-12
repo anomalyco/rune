@@ -356,6 +356,8 @@ impl NodeRare {
                 .saturating_add(vec_cap_bytes(&inp.line_widgets))
                 .saturating_add(vec_cap_bytes(&inp.line_layouts))
                 .saturating_add(vec_cap_bytes(&inp.no_wrap_ranges))
+                .saturating_add(vec_cap_bytes(&inp.span_styles))
+                .saturating_add(inp.span_styles.iter().map(crate::text::SpanStyle::heap_bytes).sum::<usize>())
                 .saturating_add(vec_cap_bytes(&inp.spellcheck_skip))
                 .saturating_add(inp.concealed_override.as_ref().map_or(0, vec_cap_bytes))
                 .saturating_add(inp.replacements_override.as_ref().map_or(0, |v| {

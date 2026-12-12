@@ -611,3 +611,30 @@ fn embedded_inter_demand_latches_for_explicit_inter_when_plex_covers_vietnamese(
         "explicit Family::Named(\"Geist\") covered by Geist must not demand Inter",
     );
 }
+
+#[test]
+fn decode_owned_face_to_blob_handles_sfnt_limits_and_corrupt_woff2() {
+    let (sfnt_hash, sfnt_blob) =
+        super::decode_owned_face_to_blob(GEIST.to_vec(), MAX_FONT_BYTES)
+            .expect("valid SFNT wraps directly");
+    assert_eq!(sfnt_blob.data(), GEIST);
+    assert_ne!(sfnt_hash, 0);
+    assert!(super::decode_owned_face_to_blob(Vec::new(), MAX_FONT_BYTES).is_none());
+    assert!(super::decode_owned_face_to_blob(GEIST.to_vec(), GEIST.len() - 1).is_none());
+    assert!(super::decode_owned_face_to_blob(b"wOF2corrupt".to_vec(), MAX_FONT_BYTES).is_none());
+}
+
+#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn decode_owned_face_to_blob_matches_decoded_woff2_fixture() {
+    let expected = crate::decode_woff2(GEIST_WOFF2).expect("GEIST_WOFF2 decodes cleanly");
+    let (woff2_hash, woff2_blob) =
+        super::decode_owned_face_to_blob(GEIST_WOFF2.to_vec(), MAX_FONT_BYTES)
+            .expect("valid WOFF2 decodes to SFNT blob");
+    let (sfnt_hash, sfnt_blob) =
+        super::decode_owned_face_to_blob(expected.clone(), MAX_FONT_BYTES)
+            .expect("decoded SFNT wraps directly");
+    assert_eq!(woff2_hash, sfnt_hash);
+    assert_eq!(woff2_blob.data(), expected.as_slice());
+    assert_eq!(woff2_blob.data(), sfnt_blob.data());
+}

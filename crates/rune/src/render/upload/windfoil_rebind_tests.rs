@@ -479,7 +479,7 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     let mut shrink_r = Renderer::new_classic(device, OFFSCREEN_FORMAT);
     let mut shrink_text = TextSystem::default();
     shrink_text.begin_frame();
-    let sq0 = shrink_text.icon_quad(&ICON, 1000, [0.0, 0.0]).expect("p0");
+    let sq0 = shrink_text.icon_quad(&ICON, 1030, [0.0, 0.0]).expect("p0");
     let sq1 = shrink_text.icon_quad(&ICON, 1042, [0.0, 0.0]).expect("p1");
     let shrink_layer = isolated_group(
         [0.0, 0.0, 64.0, 64.0],
@@ -501,8 +501,8 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
     shrink_r.prepare(device, queue, &mut shrink_text.atlas, &[], SIZE);
     assert_eq!(
         shrink_r.atlas.height(),
-        ATLAS_START_ROWS,
-        "emptied page 0 shrinks directly to ATLAS_START_ROWS during adoption",
+        ATLAS_PAGE0_START_ROWS,
+        "emptied page 0 shrinks directly to ATLAS_PAGE0_START_ROWS during adoption",
     );
     assert!(
         shrink_r.atlas_pages.is_empty(),
@@ -529,17 +529,18 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
     };
     let (device, queue) = (&gpu.device, &gpu.queue);
 
-    // 1. Classic growth-only (256 -> 512 rows, no outlines).
+    // 1. Classic growth-only (ATLAS_PAGE0_START_ROWS -> *2, no outlines).
+    let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1000 } else { 300 };
     let mut classic = Renderer::new_classic(device, OFFSCREEN_FORMAT);
     let mut text = TextSystem::default();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
     classic.prepare(device, queue, &mut text.atlas, &[], SIZE);
-    assert_eq!(classic.atlas.height(), ATLAS_START_ROWS);
+    assert_eq!(classic.atlas.height(), ATLAS_PAGE0_START_ROWS);
     let gen_before = classic.layers.binding_generation();
 
     text.begin_frame();
-    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, grow_icon, [0.0, 0.0]).is_some());
     classic.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert!(classic.uber.outlines().is_none());
     assert!(
@@ -548,7 +549,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
             .usage()
             .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
     );
-    assert_eq!(classic.atlas.height(), ATLAS_START_ROWS * 2);
+    assert_eq!(classic.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
     assert_eq!(
         classic.layers.binding_generation(),
         gen_before + 1,
@@ -617,7 +618,7 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
         .expect("overflow page 1 icon");
     assert_eq!(q_small.atlas_page(), 0);
     assert_eq!(q_overflow.atlas_page(), 1);
-    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS);
+    assert!(text.atlas.page_rows(0) > ATLAS_PAGE0_START_ROWS);
     assert_eq!(text.atlas.page_count(), 2);
 
     let mut renderer = Renderer::new_classic(device, OFFSCREEN_FORMAT);

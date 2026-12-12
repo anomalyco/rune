@@ -93,16 +93,12 @@ impl OutputSink<'_> {
                 self.writer.set_size((wp, hp));
                 let out_path = dir.join(format!("frame_{:04}.png", shot.k - self.start_frame));
                 if rgba16le.is_some() {
-                    let is_hdr = matches!(
-                        color.transfer,
-                        crate::image::Transfer::Pq | crate::image::Transfer::Hlg
-                    );
                     let png_px = if shot.video {
                         rgba16le.as_ref().unwrap().clone()
                     } else {
                         rgba16le.take().unwrap()
                     };
-                    self.writer.png16(out_path, png_px, is_hdr)?;
+                    self.writer.png16(out_path, png_px, color)?;
                 } else if let Some(px) = rgba8.as_ref() {
                     self.writer.png(out_path, px.clone())?;
                 }

@@ -311,6 +311,8 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         opacity_motion,
         lead,
         animated_changes,
+        unmirrored,
+        width_leads,
         instant_entrances,
         option_as_alt,
         ime_purpose,
@@ -329,6 +331,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_grid_full_rows,
         virtual_rows,
         virtual_rows_version,
+        virtual_rows_prefix_version,
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
@@ -388,6 +391,8 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
+        && a.unmirrored == *unmirrored
+        && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
@@ -407,6 +412,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && (opt_rc_eq(&a.virtual_rows, virtual_rows)
             || (expanded_virtual_root && a.virtual_rows.is_none() && virtual_rows.is_some()))
         && a.virtual_rows_version == *virtual_rows_version
+        && a.virtual_rows_prefix_version == *virtual_rows_prefix_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
@@ -602,6 +608,8 @@ pub(in crate::runtime) fn same_root_el(
     } = base;
     // Flags flattening handles itself, or that only describe the children.
     let ignored = crate::el::ElFlags::HAS_VIRTUAL
+        | crate::el::ElFlags::HAS_PORTAL
+        | crate::el::ElFlags::HAS_RETAINED
         | crate::el::ElFlags::MEMO_EXTENDED
         | crate::el::ElFlags::VIRTUAL_MOUNT;
     let mut a = el.flags;

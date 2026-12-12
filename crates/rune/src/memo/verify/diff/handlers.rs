@@ -167,6 +167,7 @@ pub(super) fn diff_input(
         || ia.line_widgets != ib.line_widgets
         || ia.line_layouts != ib.line_layouts
         || ia.no_wrap_ranges != ib.no_wrap_ranges
+        || ia.span_styles != ib.span_styles
         || ia.rich_style != ib.rich_style
         || ia.code_block_style != ib.code_block_style
         || ia.field_menu_disabled != ib.field_menu_disabled
@@ -236,6 +237,8 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         opacity_motion,
         lead,
         animated_changes,
+        unmirrored,
+        width_leads,
         instant_entrances,
         option_as_alt,
         ime_purpose,
@@ -254,6 +257,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         virtual_grid_full_rows,
         virtual_rows: _,
         virtual_rows_version,
+        virtual_rows_prefix_version,
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
@@ -304,6 +308,8 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
+        && a.unmirrored == *unmirrored
+        && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
@@ -321,6 +327,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_grid == *virtual_grid
         && a.virtual_grid_full_rows == *virtual_grid_full_rows
         && a.virtual_rows_version == *virtual_rows_version
+        && a.virtual_rows_prefix_version == *virtual_rows_prefix_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan

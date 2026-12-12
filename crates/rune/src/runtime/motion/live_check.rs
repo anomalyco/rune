@@ -331,7 +331,7 @@ impl NodePrint {
             }), None),
             ("trailing on last line", |t| key(|h| t.cold.trailing_last_line.map(|tr| (tr.gap.to_bits(), tr.child)).hash(h)), None),
             ("line widgets", |t| key(|h| for w in &t.cold.line_widgets {
-                (w.at, w.height.to_bits(), w.child).hash(h);
+                (w.at, w.height.to_bits(), w.child, w.auto).hash(h);
             }), None),
             ("highlights", |t| key(|h| for hl in &t.cold.highlights {
                 (hl.start, hl.end, hl.authored_start, hl.authored_end).hash(h);

@@ -32,6 +32,7 @@ use std::{
 
 pub mod disk;
 mod element_shaders;
+mod gauge;
 pub mod types;
 pub use types::*;
 
@@ -136,7 +137,8 @@ impl<K: PartialEq, V: Clone> BoundedList<K, V> {
     }
 }
 
-/// Per device: windows share both the cached modules and the DX12 shader blobs.
+/// Active retention after the last compilation before purging cached `ShaderModule`s and DX12 blobs.
+pub(crate) const SHADER_CACHE_ACTIVE_RETENTION: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 enum ShaderCachePurge {
     #[default]
@@ -170,7 +172,7 @@ impl ShaderCachePurge {
             }
             ShaderEvent::ActiveTrim(now) => {
                 let Self::Compiled { at } = *self else { return ShaderEffect::DropLocal };
-                if now.saturating_duration_since(at) < std::time::Duration::from_secs(60) {
+                if now.saturating_duration_since(at) < SHADER_CACHE_ACTIVE_RETENTION {
                     return ShaderEffect::Keep;
                 }
             }
@@ -212,7 +214,6 @@ impl Store {
     }
 }
 
-#[derive(Default)]
 struct Store {
     shader_purge: ShaderCachePurge,
     ubers: BoundedList<UberKey, CachedUber>,
@@ -248,6 +249,7 @@ struct Store {
     element_shader_watchers: Vec<(ElementShaderPipelineKey, Vec<std::sync::Weak<rune_core::live::Wake>>)>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     disk_cache: Option<super::vulkan_cache::DeviceDiskCache>,
+    gauge: procwatch::Lease,
 }
 
 /// Declares the per-device pipeline cache's typed `get_*`/`put_*` accessors and keeps
@@ -416,7 +418,7 @@ impl DevicePipelineCache {
                 id,
                 owners: AtomicUsize::new(1),
                 evicted: AtomicBool::new(id.is_none()),
-                store: Mutex::new(Store::default()),
+                store: Mutex::new(Self::new_store(id.is_some())),
                 #[cfg(target_os = "windows")]
                 shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator,
@@ -426,7 +428,7 @@ impl DevicePipelineCache {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self { id, owners: Cell::new(1), evicted: Cell::new(id.is_none()), store: RefCell::new(Store::default()) }
+            Self { id, owners: Cell::new(1), evicted: Cell::new(id.is_none()), store: RefCell::new(Self::new_store(id.is_some())) }
         }
     }
 
@@ -641,43 +643,34 @@ impl DevicePipelineCache {
         Some(f(&guard))
     }
 
-    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
-        if self.is_evicted() {
-            return None;
-        }
+    fn write_unsynced<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        if self.is_evicted() { return None; }
         #[cfg(not(target_arch = "wasm32"))]
         let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_arch = "wasm32")]
         let mut guard = self.store.borrow_mut();
-        if self.is_evicted() {
-            return None;
-        }
+        if self.is_evicted() { return None; }
         Some(f(&mut guard))
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn total_entries(&self) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.store.lock().unwrap_or_else(|e| e.into_inner()).total_entries()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.store.borrow().total_entries()
-        }
+    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        let has_device = self.id.is_some();
+        self.write_unsynced(|s| { let out = f(s); s.sync_wgpu_cpu_gauge(has_device); out })
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn uber_pipeline_count(&self) -> usize {
+    fn inspect_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.store.lock().unwrap_or_else(|e| e.into_inner()).uber_pipelines.len()
-        }
+        { f(&self.store.lock().unwrap_or_else(|e| e.into_inner())) }
         #[cfg(target_arch = "wasm32")]
-        {
-            self.store.borrow().uber_pipelines.len()
-        }
+        { f(&self.store.borrow()) }
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn total_entries(&self) -> usize { self.inspect_store(Store::total_entries) }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn uber_pipeline_count(&self) -> usize { self.inspect_store(|s| s.uber_pipelines.len()) }
 }
 
 /// RAII owner held on [`super::super::Gpu`] (declared ahead of `Gpu::device`) so dropping the
@@ -751,6 +744,8 @@ impl Drop for DevicePipelineGuard {
     fn drop(&mut self) {
         if self.cache.release_owner() {
             self.cache.evict();
+            #[cfg(target_arch = "wasm32")]
+            crate::upload::on_wasm_device_teardown(with_registry(|r| r.iter().any(|(_, w)| w.upgrade().is_some_and(|c| !c.is_evicted()))));
             #[cfg(not(target_arch = "wasm32"))]
             self.cache.pinned_coordinator.shutdown_and_join();
             #[cfg(any(target_os = "android", target_os = "linux"))]

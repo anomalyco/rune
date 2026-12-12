@@ -613,6 +613,16 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.paint_at_scale(scale)
     }
 
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the window's live
+    /// UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per view
+    /// point without modifying the live frame.
+    ///
+    /// Capture limits apply only to `rect`'s scaled pixel size while preserving ancestor clips,
+    /// siblings, and overlays and culling elements outside `rect`.
+    pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
+        self.rt.paint_rect_at_scale(rect, scale)
+    }
+
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
     /// [`ScaledPaint`] at `scale` device pixels per view point without modifying the live frame.
     pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
@@ -639,6 +649,24 @@ impl<S: 'static> Frame<'_, S> {
         Ok(size)
     }
 
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the window's UI at
+    /// `scale` device pixels per view point and encodes it directly into `view` on this frame's
+    /// `encoder`, returning the painted `(width, height)` in device pixels.
+    pub fn draw_ui_rect_at_scale(
+        &mut self,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        rect: [f32; 4],
+        scale: f32,
+    ) -> Result<(u32, u32), String> {
+        let scaled = self.rt.paint_rect_at_scale(rect, scale)?;
+        let size = scaled.size;
+        let range = scaled.instance_range();
+        self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
+        Ok(size)
+    }
+
     /// Draws `range` of a [`ScaledPaint`] into an app-owned `view` on this frame's `encoder` with
     /// grayscale text blending (`lcd_frame = false`), calling `hook` at each `El::effect` slot.
     ///
@@ -654,6 +682,7 @@ impl<S: 'static> Frame<'_, S> {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        self.rt.core_mut().frame.clear_default_ui_prepared();
         let paint = self.rt.paint_buffers_mut();
         #[cfg(feature = "media")]
         let had_live_surfaces = !paint.surfaces.is_empty();

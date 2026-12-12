@@ -439,7 +439,12 @@ impl RuntimeCore {
         };
         let interrupted_motion = !mode_settled;
         if moved || interrupted_motion {
-            st.land(stick);
+            if stick && dy > 0.0 && st.offset >= st.max - 0.5 {
+                st.land(false);
+                st.let_down = true;
+            } else {
+                st.land(stick);
+            }
         }
         if moved && track_hand {
             self.note_hand_scroll_step(id, now);
@@ -653,8 +658,9 @@ impl RuntimeCore {
         };
         self.cancel_and_halt_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
-        // The ease's time follows the distance in device pixels, as Chromium measures it.
-        let scale = f64::from(self.env.scale * self.zoom());
+        // The ease's time follows the distance in device pixels (`env.scale = window_scale * zoom`),
+        // as Chromium measures it.
+        let scale = f64::from(self.env.scale);
         let curve_cfg = self.scroll.wheel_curve();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             self.wheel_input_begins();

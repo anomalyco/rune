@@ -2,7 +2,7 @@
 
 use super::{
     BUDGET, ENTRY_BYTES, Entry, FORMAT, ICON_FONT, Item, KEY_BYTES, MAGIC, Mask, MaskCache,
-    Snapshot, StableKey, font_identity,
+    Snapshot, StableKey, font_identity, is_poisoned_zero_mask,
 };
 use crate::{FxHashMap, FxHashSet, GlyphKey, HashMap, QueuedFill, outline};
 
@@ -60,7 +60,10 @@ pub(super) fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
         if w > crate::atlas::ATLAS_SIZE || h > crate::atlas::ATLAS_SIZE { return None; }
         let len = (w as usize).saturating_mul(h as usize).saturating_mul(if color { 4 } else { 1 });
         let next = offset.checked_add(len)?;
-        if let (Ok(left), Ok(top), Ok(at_u32), Some(key)) = (i16::try_from(left), i16::try_from(top), u32::try_from(offset), StableKey::read(&e[..KEY_BYTES])) {
+        let slice = data.get(offset..next)?;
+        if !is_poisoned_zero_mask(w, h, slice)
+            && let (Ok(left), Ok(top), Ok(at_u32), Some(key)) = (i16::try_from(left), i16::try_from(top), u32::try_from(offset), StableKey::read(&e[..KEY_BYTES]))
+        {
             entries.insert(key, Entry::new(at_u32, w as u16, h as u16, left, top, lcd, color));
         }
         offset = next;
@@ -86,7 +89,8 @@ fn push_entry(
     bytes: &[u8],
 ) {
     let m = m.unwrap_or(Mask { w: 0, h: 0, left: 0, top: 0, lcd: false, color: false });
-    if i16::try_from(m.left).is_err()
+    if is_poisoned_zero_mask(m.w, m.h, bytes)
+        || i16::try_from(m.left).is_err()
         || i16::try_from(m.top).is_err()
         || table.len().saturating_add(ENTRY_BYTES).saturating_add(data.len()).saturating_add(bytes.len()) > budget
         || !seen.insert(key)
@@ -130,20 +134,22 @@ impl Snapshot {
                     hint_map.insert(old_hint, new_hint);
                 }
             }
-            for (old_rec, key) in rebuild.records {
-                let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
-                let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
-                let coords: &[i16] = rebuild
-                    .coords
-                    .get(&(key.font, key.index, key.coords))
-                    .map_or(&[], |c| c.as_ref());
-                let hinting = outline::Hinting::from_key(key.hinted);
-                if let outline::Found::Outline(g) = local.glyph(key, || {
-                    outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)
-                }) {
-                    rec_map.insert(old_rec, g.record);
+            outline::with_texel_scratch(|texel_scratch| {
+                for (old_rec, key) in rebuild.records {
+                    let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
+                    let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
+                    let coords: &[i16] = rebuild
+                        .coords
+                        .get(&(key.font, key.index, key.coords))
+                        .map_or(&[], |c| c.as_ref());
+                    let hinting = outline::Hinting::from_key(key.hinted);
+                    if let outline::Found::Outline(g) = local.glyph_with(key, texel_scratch, |buf| {
+                        outline::extract_into(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting, buf)
+                    }) {
+                        rec_map.insert(old_rec, g.record);
+                    }
                 }
-            }
+            });
             let mut idx_map = Vec::with_capacity(self.fills.len());
             for (orig_idx, q) in self.fills.iter().enumerate() {
                 let Some(&record) = rec_map.get(&q.fill.record) else { continue };

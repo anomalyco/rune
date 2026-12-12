@@ -28,6 +28,20 @@ impl Scene {
             (at0[1] - 1.0).abs() > 1e-5 || (at1[1] - 1.0).abs() > 1e-5
         })
     }
+    /// Maximum blur sigma (points) carried by `id`'s active `Entering`/`Exiting` presence
+    /// transition (including delayed nodes still waiting at `opacity == 0`), or `0.0` when
+    /// settled, under Reduce Motion, or without presence blur.
+    pub fn active_presence_blur(&self, id: NodeId) -> f32 {
+        if self.store.reduced_motion() {
+            return 0.0;
+        }
+        let Some(i) = self.slot(id) else { return 0.0 };
+        if !matches!(self.presence_public(i), Phase::Entering | Phase::Exiting { .. }) {
+            return 0.0;
+        }
+        let (at0, at1) = self.presence_pair(i);
+        at0[6].max(at1[6]).max(0.0)
+    }
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
     pub fn exiting(&self) -> &[NodeId] {
         &self.exiting
@@ -48,8 +62,15 @@ impl Scene {
     /// difference from [`presented`](Self::presented) is the motion still in flight. Only a
     /// node whose [`Presented::flags`] has `ANIMATED` or `ANCESTOR_ANIMATED` can be moving.
     pub fn rest(&self, id: NodeId) -> Option<Rect> {
-        let r = &self.rests[self.slot(id)?];
-        r.moving.then(|| snap_rect(r.rect(), self.store.pixel_scale()))
+        let i = self.slot(id)?;
+        let r = &self.rests[i];
+        if !r.moving {
+            return None;
+        }
+        let n = &self.nodes[i];
+        let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
+        let target = snap_rect(r.rect(), self.presented_scale);
+        (target != snap_rect(shown, self.presented_scale)).then_some(target)
     }
     /// Unquantized root-space presented horizontal origin (points) accumulated in `f64`.
     pub fn exact_x_f64(&self, id: NodeId) -> Option<f64> {

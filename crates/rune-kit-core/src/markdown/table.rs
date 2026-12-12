@@ -320,13 +320,14 @@ impl Renderer<'_> {
     pub(super) fn table(
         &self,
         t: &Table,
-        pre: Option<&super::memo::PreTable>,
+        pre_block: Option<&super::memo::PreBlock>,
         head_maps: &[SpanMap],
         row_maps: &[Vec<SpanMap>],
         top_level: bool,
     ) -> El {
         let s = &self.s;
-        let data = Rows { t, pre, head_maps, row_maps };
+        let pre = pre_block.and_then(super::memo::PreBlock::table);
+        let data = Rows { t, pre_block, pre, head_maps, row_maps };
         let geom = self.table_geometry(data, top_level);
         let Geometry { ring, fill, inset, center, total, ref fixed, .. } = geom;
         // A frame's ring is `box-shadow: inset 0 0 0 0.5px`, which keeps its fractional width;

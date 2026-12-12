@@ -9,12 +9,47 @@ use rune_image::{BlockFormat, BlockPageMeta};
 
 use crate::Renderer;
 
+/// Image-page GPU texture stored in `Renderer::images`: either solely owned by that page slot
+/// (shelf RGBA8, block tail, single-mip block, or software fallback) or a non-owning shared
+/// handle whose lifetime is owned by `BlockGpuTexture` or a device-shared pool.
+#[doc(hidden)]
+pub enum ImageSlotTexture {
+    Owned(rune_staging::OwnedTexture),
+    Shared(wgpu::Texture),
+}
+
+impl std::ops::Deref for ImageSlotTexture {
+    type Target = wgpu::Texture;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(t) => t,
+            Self::Shared(t) => t,
+        }
+    }
+}
+
+impl AsRef<wgpu::Texture> for ImageSlotTexture {
+    #[inline]
+    fn as_ref(&self) -> &wgpu::Texture {
+        self
+    }
+}
+
+impl PartialEq<wgpu::Texture> for ImageSlotTexture {
+    #[inline]
+    fn eq(&self, other: &wgpu::Texture) -> bool {
+        self.as_ref() == other
+    }
+}
+
 /// Shared multi-mip GPU texture owned by one standalone or block-compressed image (`source_id`).
 ///
 /// Multiple `ImageAtlas` pages viewing different mip levels of the same image bind different
 /// `base_mip_level` views of this single `wgpu::Texture` so the GPU stores each mip chain once.
 pub(crate) struct BlockGpuTexture {
-    pub(crate) texture: wgpu::Texture,
+    pub(crate) texture: rune_staging::OwnedTexture,
     pub(crate) generation: u64,
     pub(crate) alloc_id: u64,
     pub(crate) format: wgpu::TextureFormat,
@@ -37,12 +72,17 @@ pub(crate) struct BlockImageState {
     pub(crate) mip_levels: Vec<u32>,
     pub(crate) keys: Vec<Option<(u64, u32, u64, u64)>>,
     pub(crate) page_kinds: Vec<Option<PageTexKind>>,
+    pub(crate) page_rings: Vec<Option<crate::upload::page_ring::PageTextureRing>>,
+    /// Monotonic bind-group generation bumped by `Renderer::rebind_all` so parked ring spares
+    /// lazily rebuild obsolete bind groups on rotation instead of restoring stale atlas/outline binds.
+    pub(crate) bind_gen: u64,
     pub(crate) textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     pub(crate) standalone_textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     /// Dirty-page incremental sync cursor matching the last uploaded `ImageAtlas`.
     pub(crate) last_atlas_id: Option<u64>,
     pub(crate) last_full_sync_epoch: u64,
     pub(crate) last_dirty_epoch: u64,
+    pub(crate) last_layout_gen: u64,
     pub(crate) needs_full_sync: bool,
     /// Page indices that could not bind on a prior frame (e.g. awaiting async reload/upload).
     pub(crate) retry_pages: Vec<usize>,
@@ -58,11 +98,14 @@ impl Default for BlockImageState {
             mip_levels: Vec::new(),
             keys: Vec::new(),
             page_kinds: Vec::new(),
+            page_rings: Vec::new(),
+            bind_gen: 0,
             textures: rustc_hash::FxHashMap::default(),
             standalone_textures: rustc_hash::FxHashMap::default(),
             last_atlas_id: None,
             last_full_sync_epoch: 0,
             last_dirty_epoch: 0,
+            last_layout_gen: 0,
             needs_full_sync: true,
             retry_pages: Vec::new(),
             dirty_scratch: Vec::new(),
@@ -159,6 +202,9 @@ impl Renderer {
     /// in O(1), immediately dropping unused shared block/standalone textures with zero scans.
     pub(crate) fn unbind_image_page(&mut self, index: usize) -> bool {
         let had = self.images.get_mut(index).and_then(Option::take).is_some();
+        if let Some(ring) = self.uploads.block_images.page_rings.get_mut(index) {
+            *ring = None;
+        }
         if let Some(m) = self.uploads.block_images.mip_levels.get_mut(index) {
             *m = 0;
         }
@@ -228,7 +274,7 @@ impl Renderer {
             self.uploads.block_images.standalone_textures.insert(
                 source_id,
                 BlockGpuTexture {
-                    texture,
+                    texture: texture.into(),
                     generation,
                     alloc_id,
                     format,
@@ -268,7 +314,7 @@ impl Renderer {
             self.uploads.block_images.textures.insert(
                 source_id,
                 BlockGpuTexture {
-                    texture,
+                    texture: texture.into(),
                     generation,
                     alloc_id,
                     format,
@@ -289,6 +335,11 @@ impl Renderer {
                 if let Some((tex, _)) = slot {
                     f(idx, tex);
                 }
+                if let Some(Some(ring)) = blocks.page_rings.get(idx) {
+                    for spare in ring.spares() {
+                        f(idx, spare);
+                    }
+                }
             }
             return;
         }
@@ -306,6 +357,11 @@ impl Renderer {
                 seen.push(*source_id);
             }
             f(idx, tex);
+            if let Some(Some(ring)) = blocks.page_rings.get(idx) {
+                for spare in ring.spares() {
+                    f(idx, spare);
+                }
+            }
         }
     }
 
@@ -389,7 +445,7 @@ impl Renderer {
                     None,
                     view_mip,
                 );
-                self.images[index] = Some((uploaded.texture.clone(), bind));
+                self.images[index] = Some((ImageSlotTexture::Shared(uploaded.texture.clone()), bind));
                 self.uploads.block_images.mip_levels[index] = view_mip;
                 self.uploads.block_images.keys[index] = Some(key);
                 self.uploads.block_images.page_kinds[index] = Some(PageTexKind::Block);
@@ -484,7 +540,7 @@ impl Renderer {
             } else {
                 images.mark_block_page_uploaded(index);
             }
-            let bt_tex = self.uploads.block_images.textures.get(&meta.source_id).unwrap().texture.clone();
+            let bt_tex = self.uploads.block_images.textures.get(&meta.source_id).unwrap().texture.clone_handle();
             let same_binding = self.uploads.block_images.keys[index] == Some(key)
                 && self.uploads.block_images.page_kinds[index] == Some(PageTexKind::Block)
                 && self.uploads.block_images.mip_levels[index] == meta.mip_level
@@ -502,7 +558,7 @@ impl Renderer {
                     None,
                     meta.mip_level,
                 );
-                self.images[index] = Some((bt_tex, bind));
+                self.images[index] = Some((ImageSlotTexture::Shared(bt_tex), bind));
                 self.uploads.block_images.mip_levels[index] = meta.mip_level;
                 self.uploads.block_images.keys[index] = Some(key);
                 self.uploads.block_images.page_kinds[index] = Some(PageTexKind::Block);
@@ -591,7 +647,7 @@ impl Renderer {
                 None,
                 0,
             );
-            self.images[index] = Some((texture, bind));
+            self.images[index] = Some((ImageSlotTexture::Owned(texture.into()), bind));
             self.uploads.block_images.mip_levels[index] = 0;
             self.uploads.block_images.keys[index] = Some(key);
             self.uploads.block_images.page_kinds[index] = None;
@@ -660,7 +716,7 @@ impl Renderer {
             None,
             0,
         );
-        self.images[index] = Some((texture, bind));
+        self.images[index] = Some((ImageSlotTexture::Owned(texture.into()), bind));
         self.uploads.block_images.mip_levels[index] = 0;
         self.uploads.block_images.keys[index] = Some(key);
         self.uploads.block_images.page_kinds[index] = None;

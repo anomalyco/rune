@@ -88,10 +88,11 @@ impl RuntimeCore {
         }
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
         let has_path = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_path);
-        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || rigid_gliding);
+        let any_rigid_gliding = rigid_gliding[0] || rigid_gliding[1];
+        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || any_rigid_gliding);
         let (glide, off) = if can_subpx_glide {
-            let ox = r[0] - r[0].round();
-            let oy = r[1] - r[1].round();
+            let ox = if gliding || rigid_gliding[0] { r[0] - r[0].round() } else { 0.0 };
+            let oy = if gliding || rigid_gliding[1] { r[1] - r[1].round() } else { 0.0 };
             let eps = if !has_grad && !has_path && self.text.draws_outline_glides() {
                 1.0 / 256.0
             } else {
@@ -193,9 +194,12 @@ impl RuntimeCore {
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
         }
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
-        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding && !rigid_gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
+        // Rigid translation preserves 1:1 scale; `inline_image_rect` snaps the unglided resting
+        // origin and adds `glide` afterwards so stationary axes never resample while gliding axes
+        // move smoothly sub-pixel alongside surrounding glyphs.
+        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
         let mut leaf = TextLeaf {
-            i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding: gliding || rigid_gliding, resting_image, place_masks, direct,
+            i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding: gliding || any_rigid_gliding, resting_image, place_masks, direct,
             ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades, loop_vis,
             input_caret, caret: None, selected_ink: None, rows: 0.0..0.0, inline_image_wake: None,
         };

@@ -5,12 +5,14 @@ use std::rc::Rc;
 use rune::machine::Effects;
 use rune::time::Instant;
 
-use crate::ui::lifecycle::{CaptureLease, PanelEffect, PanelEvent, PanelLifecycle, step_lifecycle};
+use crate::ui::lifecycle::{
+    CaptureLease, PanelEffect, PanelEvent, PanelLifecycle, pick_frozen_process, step_lifecycle,
+};
 use crate::ui::observer::{
     PerfProcessFeed, SelfDraw, WakeSlot, active_budget_ms, extract_published_host_spans,
 };
 use crate::ui::ring::{CeilEvent, base_ceil_for_budget, step_ceil};
-use crate::ui::snapshot::project_snapshot_with_origin;
+use crate::ui::snapshot::project_live_snapshot_with_origin;
 use crate::{Capture, Control};
 
 use super::{PanelPollOutcome, PerfPanelState};
@@ -89,7 +91,7 @@ impl PerfPanelState {
     /// Releases the [`crate::SamplingLease`] immediately on [`Control::Freeze`] and re-acquires it on
     /// [`Control::Resume`] / [`Control::Arm`] while visible.
     pub fn control(&mut self, cmd: Control, at: Instant, feed: &PerfProcessFeed) {
-        let (capture_after, next_fp, next_spans) = {
+        let (capture_after, next_fp, next_spans, raw_gen) = {
             let mut core = self.observer.core.borrow_mut();
             core.monitor.control(cmd, at);
             if cmd == Control::Clear {
@@ -103,7 +105,12 @@ impl PerfPanelState {
             core.raw_gen = core.raw_gen.wrapping_add(1);
             let snap = core.monitor.snapshot(at);
             let spans = extract_published_host_spans(&core.monitor, at).map(Rc::new);
-            (snap.capture(), snap.fast_paths().map(Rc::new), spans)
+            (
+                snap.capture(),
+                snap.fast_paths().map(Rc::new),
+                spans,
+                core.raw_gen,
+            )
         };
         self.fast_paths = next_fp;
         self.host_spans = next_spans;
@@ -117,12 +124,44 @@ impl PerfPanelState {
             );
         let fallback_process = entering_frozen.then(|| feed.metrics());
         let fallback_history = entering_frozen.then(|| Box::new(feed.history().clone()));
+        // Project the frozen snapshot immediately (with full `frames`) so switching `Live -> Frozen`
+        // never renders a stale-empty `frames` slice between `control(Control::Freeze)` and poll.
+        let frozen_snapshot = if capture_after == Capture::Frozen
+            && let PanelLifecycle::Visible {
+                capture_lease,
+                published,
+                counters,
+                ..
+            } = &self.lifecycle
+        {
+            let process = match capture_lease {
+                CaptureLease::Frozen {
+                    retained_process, ..
+                } => retained_process.clone(),
+                CaptureLease::Live => pick_frozen_process(published, fallback_process.clone()),
+            };
+            let next_win_rev = counters.win_rev.wrapping_add(1);
+            let core = self.observer.core.borrow();
+            Some(Rc::new(project_live_snapshot_with_origin(
+                &core.monitor,
+                at,
+                core.origin,
+                next_win_rev,
+                core.ceil_state.rung_ms(),
+                process,
+            )))
+        } else {
+            None
+        };
         for effect in step_lifecycle(
             &mut self.lifecycle,
             PanelEvent::ControlApplied {
                 capture_after,
+                at,
+                raw_gen,
                 fallback_process,
                 fallback_history,
+                frozen_snapshot,
             },
         ) {
             match effect {
@@ -224,7 +263,7 @@ impl PerfPanelState {
                     };
                     let (snap, next_fp, next_spans, raw_gen) = {
                         let core = self.observer.core.borrow();
-                        let s = project_snapshot_with_origin(
+                        let s = project_live_snapshot_with_origin(
                             &core.monitor,
                             now,
                             core.origin,

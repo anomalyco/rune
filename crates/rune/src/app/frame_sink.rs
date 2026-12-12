@@ -9,10 +9,12 @@ impl<S: 'static> App<S> {
     /// headless frame-range run (`--frames`, `--duration`, `--until-idle`, `--max-duration`,
     /// `--video`, `--out`, or `--strip`) on a dedicated writer thread off the render thread.
     ///
-    /// Works without ffmpeg installed (for example `--frames 60` needs no `--video` or `--out`),
-    /// and can also run alongside `--video`, `--out`, `--strip`, `--snap`, or `--desktop`. Pure
-    /// `--snap`, `--tree`, `--html`, `--list-*`, and `--frames 0` runs leave the sink untouched.
-    /// Ignored in windowed, web, and mobile runs. Calling this again replaces the previous sink.
+    /// Also delivers every stepped frame synchronously when driving the app via
+    /// [`HeadlessStepper`](crate::tooling::HeadlessStepper). Works without ffmpeg installed (for
+    /// example `--frames 60` needs no `--video` or `--out`), and can also run alongside
+    /// `--video`, `--out`, `--strip`, `--snap`, or `--desktop`. Pure `--snap`, `--tree`,
+    /// `--html`, `--list-*`, and `--frames 0` runs leave the sink untouched. Ignored in
+    /// windowed, web, and mobile runs. Calling this again replaces the previous sink.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, CapturedFrame, FrameSink, el};
@@ -64,12 +66,14 @@ impl<S: 'static> App<S> {
     /// (for example into `IOSurface` / `CVPixelBuffer` textures for VideoToolbox encoding in
     /// `Rgba8Unorm*`, `Bgra8Unorm*`, `Rgb10a2Unorm`, or `Rgba16Float`).
     ///
-    /// Follows the same frame-range triggers as [`App::frame_sink`] (`--frames`, `--duration`,
-    /// `--until-idle`, `--max-duration`, `--video`, `--out`, or `--strip`) on single-window and
-    /// `--window KEY` headless runs. Skips CPU readback and staging buffer allocation unless
-    /// `--out`, `--strip`, `--snap`, `--video`, `--first-pixels`, or a companion CPU
-    /// [`FrameSink`] is also active. Ignored on `--desktop`, windowed, web, and mobile runs.
-    /// Calling this again replaces the previous GPU sink.
+    /// Also drives every stepped frame synchronously when running via
+    /// [`HeadlessStepper`](crate::tooling::HeadlessStepper). Follows the same frame-range
+    /// triggers as [`App::frame_sink`] (`--frames`, `--duration`, `--until-idle`,
+    /// `--max-duration`, `--video`, `--out`, or `--strip`) on single-window and `--window KEY`
+    /// headless runs. Skips CPU readback and staging buffer allocation unless `--out`, `--strip`,
+    /// `--snap`, `--video`, `--first-pixels`, or a companion CPU [`FrameSink`] is also active.
+    /// Ignored on `--desktop`, windowed, web, and mobile runs. Calling this again replaces the
+    /// previous GPU sink.
     pub fn gpu_frame_sink(mut self, sink: impl GpuFrameSink) -> Self {
         self.gpu_frame_sink = Some(Box::new(sink));
         self

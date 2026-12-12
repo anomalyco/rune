@@ -203,9 +203,12 @@ impl Browser {
                         crate::marks::mark("web.gpu.lost");
                         side.gpu.device.destroy();
                         drop(side);
+                        r.note_retained_present_device_lost();
                         r.app.release_compositor_gpu();
                         r.in_canvas.release_gpu();
-                        r.app.rt_mut().reset_shader_statuses();
+                        let rt = r.app.rt_mut();
+                        rt.images.invalidate();
+                        rt.reset_shader_statuses();
                     }
                     web_math::LossAction::FallbackToCpu { .. } => {
                         let warn = format!("rune: the WebGPU device was lost ({why}); drawing on CPU while recovering");
@@ -354,6 +357,7 @@ impl Browser {
                             r.draw = Draw::Gpu(side);
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
+                            rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
                             if let Some(window) = &self.window { r.request_redraw(window); }
@@ -361,6 +365,11 @@ impl Browser {
                         Some(WebDrawEffect::StartHandover { restored }) => {
                             side.gpu.queue.submit([]);
                             let barrier = gpu::when_done(&side, &self.proxy, Wake::HandoverBuilt);
+                            {
+                                let rt = r.app.rt_mut();
+                                rt.text.atlas.resident_caches.clear();
+                                rt.invalidate();
+                            }
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else {
                                 unreachable!("checked above")
                             };

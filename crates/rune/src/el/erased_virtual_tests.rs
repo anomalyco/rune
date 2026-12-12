@@ -638,15 +638,15 @@ fn erased_row_source_and_heights_handle_two_slot_playground_and_dropped_stage() 
 
     // Both slots live: reads shell and stage together without reborrowing.
     let two = StatesRef::two(&shell, &stage);
-    assert_eq!((source.key)(two, 1).as_ref(), "s1");
-    assert!(matches!((source.key)(two, 1), Cow::Borrowed("s1")));
+    assert_eq!(source.cow_key(two, 1).as_ref(), "s1");
+    assert!(matches!(source.cow_key(two, 1), Cow::Borrowed("s1")));
     let built = source.build_row(two, 1);
     assert_eq!(built.key.as_deref(), Some("s1"));
     assert_eq!(heights.get(two, 1), Some(60.0));
 
     // Stage dropped: checked `StateRef::cast` degrades cleanly instead of panicking.
     let one = StatesRef::one(&shell);
-    assert_eq!((source.key)(one, 1).as_ref(), "dropped");
+    assert_eq!(source.cow_key(one, 1).as_ref(), "dropped");
     let fallback = source.build_row(one, 1);
     assert_eq!(fallback.key.as_deref(), Some("fallback"));
     assert_eq!(heights.get(one, 1), None);

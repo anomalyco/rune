@@ -30,16 +30,24 @@ pub trait GpuImageUploader: Send + Sync + 'static {
 
 static UPLOADERS: Mutex<Vec<Weak<dyn GpuImageUploader>>> = Mutex::new(Vec::new());
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static PENDING_PRE_DEVICE_TAILS: Mutex<Vec<Weak<State>>> = Mutex::new(Vec::new());
+
 /// Registers a weak device uploader handle, pruning any dead entries.
 pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
     let key = uploader.upgrade().map(|u| u.device_key());
-    let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|w| {
-        w.upgrade()
-            .is_some_and(|u| u.is_live() && Some(u.device_key()) != key)
-    });
+    {
+        let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|w| {
+            w.upgrade()
+                .is_some_and(|u| u.is_live() && Some(u.device_key()) != key)
+        });
+        if key.is_some() {
+            list.push(uploader);
+        }
+    }
     if key.is_some() {
-        list.push(uploader);
+        flush_pending_pre_device_tails();
     }
 }
 
@@ -67,6 +75,184 @@ pub(crate) fn live_uploaders(only_device: Option<u64>) -> Vec<Arc<dyn GpuImageUp
         }
     });
     out
+}
+
+/// Returns `true` when at least one live off-thread GPU uploader is registered.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn has_any_live_uploader() -> bool {
+    let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut found = false;
+    list.retain(|w| {
+        if let Some(u) = w.upgrade() && u.is_live() {
+            found = true;
+            true
+        } else {
+            false
+        }
+    });
+    found
+}
+
+/// Parks `state` in `PENDING_PRE_DEVICE_TAILS` without immediately flushing (used when every
+/// currently registered uploader rejected tail publication so we wait for a new/recovered uploader
+/// or budget clear instead of busy-spinning).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn park_pending_tail_no_flush(state: Weak<State>) {
+    let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|w| w.strong_count() > 0);
+    if !pending.iter().any(|w| Weak::ptr_eq(w, &state)) {
+        pending.push(state);
+    }
+}
+
+/// Records `state` as awaiting device tail publication (under `gpu_budget_active()`), flushing
+/// immediately if an uploader registered concurrently after a pre-device miss or budget cleared.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn defer_pre_device_tail(state: Weak<State>) {
+    let had_uploader = has_any_live_uploader();
+    park_pending_tail_no_flush(state);
+    if !crate::residency::gpu_budget_active() || (!had_uploader && has_any_live_uploader()) {
+        flush_pending_pre_device_tails();
+    }
+}
+
+/// Called when `ImageCache::set_gpu_budget(None)` clears the global budget so any images decoded
+/// before device registration become ready and wake immediately.
+pub(crate) fn on_budget_cleared() {
+    flush_pending_pre_device_tails();
+}
+
+/// Schedules off-thread tail publication for a synchronously decoded image (`Blocks` or inline
+/// `Rgba <= 64x64`) under an active GPU budget, or defers until the first live uploader registers.
+pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let Some(st) = state.upgrade() else {
+            return;
+        };
+        if !st.gpu_budget_active() {
+            finalize_ready_without_tail(&st);
+            return;
+        }
+        if st.has_any_live_uploader() {
+            if !crate::decode::publish_tail_later(state) {
+                finalize_ready_without_tail(&st);
+            }
+        } else {
+            defer_pre_device_tail(state);
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let _ = state;
+}
+
+fn flush_pending_pre_device_tails() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let batch = {
+            let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        if !crate::residency::gpu_budget_active() {
+            for weak in batch {
+                if let Some(state) = weak.upgrade() {
+                    finalize_ready_without_tail(&state);
+                }
+            }
+            return;
+        }
+        if !has_any_live_uploader() {
+            let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
+            for weak in batch {
+                if weak.strong_count() > 0 && !pending.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+                    pending.push(weak);
+                }
+            }
+            return;
+        }
+        for weak in batch {
+            if weak.strong_count() == 0 {
+                continue;
+            }
+            if !crate::decode::publish_tail_later(weak.clone())
+                && let Some(state) = weak.upgrade()
+            {
+                finalize_ready_without_tail(&state);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn finalize_ready_without_tail(state: &Arc<State>) {
+    if !state.mark_ready() {
+        return;
+    }
+    let has_mips = matches!(state.decoded.get(), Some(Ok(_)));
+    if has_mips {
+        state.pixels.notify_all();
+        if state.gpu.warm_requested() {
+            let _queued = dispatch_gpu_upload(state, None);
+        }
+    }
+    crate::Image::new(Arc::clone(state)).drain_followers();
+    if let Some(waker) = &state.waker {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+    }
+}
+
+/// Runs off the UI thread on a decode worker to publish a deferred image's device-shared tail,
+/// flip `State::ready = true`, drain any KTX2 followers, and wake the cache once.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn run_publish_tail_job(state: Arc<State>) {
+    if state.is_ready() {
+        return;
+    }
+    if !state.gpu_budget_active() {
+        finalize_ready_without_tail(&state);
+        return;
+    }
+    let Some(Ok(slot)) = state.decoded.get() else {
+        finalize_ready_without_tail(&state);
+        return;
+    };
+    let (decoded, gpu_only) = match slot {
+        DecodedSlot::Retained(d) if d.motion.is_none() && d.is_non_empty() => (Arc::clone(d), None),
+        DecodedSlot::GpuOnly(h) => match h.snapshot() {
+            Some(d) if d.motion.is_none() && d.is_non_empty() => (d, Some(Arc::clone(h))),
+            _ => {
+                finalize_ready_without_tail(&state);
+                return;
+            }
+        },
+        _ => {
+            finalize_ready_without_tail(&state);
+            return;
+        }
+    };
+    let Some(plan) = publish_budget_tails_on_decode(&state, &decoded, gpu_only.as_ref()) else {
+        if state.gpu_budget_active() {
+            // Either no uploader is registered yet OR every live uploader rejected tail
+            // publication: never lie with `is_ready() == true`; park until a live uploader
+            // registers or the budget is cleared.
+            defer_pre_device_tail(Arc::downgrade(&state));
+            return;
+        }
+        finalize_ready_without_tail(&state);
+        return;
+    };
+    if !state.mark_ready() {
+        return;
+    }
+    state.pixels.notify_all();
+    start_budget_heads_after_decode(&state, plan);
+    crate::Image::new(Arc::clone(&state)).drain_followers();
+    if let Some(waker) = &state.waker {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+    }
 }
 
 /// Returns `true` when `device_key` currently has a live registered off-thread GPU uploader.
@@ -104,7 +290,7 @@ pub(crate) fn publish_budget_tails_on_decode(
     decoded: &Arc<Decoded>,
     gpu_only: Option<&Arc<GpuOnlyImage>>,
 ) -> Option<BudgetDecodeUploadPlan> {
-    if !crate::residency::gpu_budget_active() {
+    if !state.gpu_budget_active() {
         return None;
     }
     let uploaders = live_uploaders(None);
@@ -127,10 +313,16 @@ pub(crate) fn publish_budget_tails_on_decode(
         gpu_only.cloned(),
         false,
     );
+    let has_tail_level = crate::residency::first_tail_level(base_size, mip_count).is_some();
     let mut any_tail_published = false;
-    for uploader in &uploaders {
-        if uploader.publish_tail_sync(&payload) {
-            any_tail_published = true;
+    if has_tail_level {
+        for uploader in &uploaders {
+            if uploader.publish_tail_sync(&payload) {
+                any_tail_published = true;
+            }
+        }
+        if !any_tail_published {
+            return None;
         }
     }
     Some(BudgetDecodeUploadPlan {

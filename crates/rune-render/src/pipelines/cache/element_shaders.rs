@@ -26,19 +26,19 @@ impl DevicePipelineCache {
         &self,
         key: ElementShaderPipelineKey,
     ) -> Option<wgpu::RenderPipeline> {
-        self.write(|s| s.element_shader_pipelines.get(&key)).flatten()
+        self.write_unsynced(|s| s.element_shader_pipelines.get(&key)).flatten()
     }
 
     /// Returns whether `key` is recorded as failed in the per-device LRU cache, refreshing its
     /// recency.
     pub fn is_element_shader_failed(&self, key: ElementShaderPipelineKey) -> bool {
-        self.write(|s| s.element_shader_failed.get(&key).is_some()).unwrap_or(false)
+        self.write_unsynced(|s| s.element_shader_failed.get(&key).is_some()).unwrap_or(false)
     }
 
     /// Non-blocking settled status (`Ready`, `Failed`, or `Pending`) for `key` in the per-device
     /// cache.
     pub fn element_shader_status(&self, key: ElementShaderPipelineKey) -> ShaderStatus {
-        self.write(|s| {
+        self.write_unsynced(|s| {
             if s.element_shader_pipelines.get(&key).is_some() {
                 ShaderStatus::Ready
             } else if s.element_shader_failed.get(&key).is_some() {

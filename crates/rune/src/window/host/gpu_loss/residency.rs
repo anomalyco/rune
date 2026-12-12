@@ -111,4 +111,29 @@ impl Host {
             w.request_redraw();
         }
     }
+
+    /// Executes a single post-frame cold-cache trim queued via [`crate::Tx::request_cold_trim`]:
+    /// evicts stale text layouts down to `512 KiB`, flushes cold memos and parked virtuals, runs
+    /// companion `trim_unused` hooks, and trims `Layers::spare` down to the warm floor without
+    /// disturbing mounted views or active loops.
+    pub(in crate::window) fn apply_post_frame_cold_trim(&mut self) {
+        if !self.app.rt_mut().apply_pending_cold_trim() {
+            return;
+        }
+        if let Some((gpu, renderer)) = &mut self.gpu {
+            let pools = self.retire.trim_spare_to_warm(
+                gpu,
+                renderer,
+                self.app.rt_mut(),
+                self.native_handle.residency_detail(),
+            );
+            self.native_handle.sync_runtime_residency(self.app.rt(), pools);
+        } else {
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut()) {
+                p.trim_unused(&mut self.app.rt_mut().text.atlas.resident_caches);
+            }
+        }
+        crate::window::rest::maybe_trim_heap();
+    }
 }

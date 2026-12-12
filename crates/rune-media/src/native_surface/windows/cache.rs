@@ -4,6 +4,7 @@
 
 use super::Importer;
 use super::acquire;
+use super::copy::{self, CachedSourceTextures};
 use super::format;
 use super::shared::{SharedSource, SharedTexture};
 use crate::native_surface::Format;
@@ -18,11 +19,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use wgpu::hal::api::Dx12;
 
-/// How many opened textures and fences an importer keeps across active surfaces.
-const OPENED: usize = 16;
+/// How many opened textures and fences an importer keeps across active surfaces (matches 5-slot
+/// producer rings plus 1 spare slot without pinning 16 full-resolution WDDM shared commits).
+const OPENED: usize = 6;
 /// Imports on one surface without touching a cached shared texture before it is considered
 /// abandoned (e.g. a producer recreated handles at the same dimensions). Matches `OPENED` so
-/// producers cycling up to 16 ring textures stay cached without reopening every frame.
+/// producers cycling up to 6 ring textures stay cached without reopening every frame.
 pub(super) const STALE_IMPORTS: u64 = OPENED as u64;
 
 pub(super) enum TextureKey {
@@ -39,7 +41,8 @@ pub(super) struct CachedTexture {
     format: Format,
     array_size: u32,
     last_import: u64,
-    resource: ID3D12Resource,
+    _resource: ID3D12Resource,
+    source_textures: CachedSourceTextures,
 }
 
 impl CachedTexture {
@@ -158,7 +161,7 @@ impl Importer {
         surface: usize,
         import_gen: u64,
         frame: &SharedTexture,
-    ) -> Result<(ID3D12Resource, u32), String> {
+    ) -> Result<(CachedSourceTextures, u32), String> {
         let size = frame.size();
         let fmt = frame.format();
         let slice = frame.array_slice_index();
@@ -186,13 +189,13 @@ impl Importer {
                 ));
             }
             self.textures[i].last_import = import_gen;
-            let resource = self.textures[i].resource.clone();
+            let source_textures = self.textures[i].source_textures.clone();
             if i + 1 < self.textures.len()
                 && let Some(entry) = self.textures.remove(i)
             {
                 self.textures.push_back(entry);
             }
-            return Ok((resource, array_size));
+            return Ok((source_textures, array_size));
         }
         let (resource, key, handle_live, label): (
             ID3D12Resource,
@@ -229,6 +232,12 @@ impl Importer {
             slice,
             &label,
         )?;
+        let source_textures =
+            copy::wrap_shared_resource(&self.device, &resource, size, fmt, array_size);
+        #[cfg(test)]
+        {
+            self.source_wraps += 1;
+        }
         if self.textures.len() >= OPENED {
             self.textures.pop_front();
             self.needs_poll = true;
@@ -241,9 +250,10 @@ impl Importer {
             format: fmt,
             array_size,
             last_import: import_gen,
-            resource: resource.clone(),
+            _resource: resource,
+            source_textures: source_textures.clone(),
         });
-        Ok((resource, array_size))
+        Ok((source_textures, array_size))
     }
 
     pub(super) fn fence(

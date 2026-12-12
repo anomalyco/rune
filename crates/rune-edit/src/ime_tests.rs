@@ -1,4 +1,4 @@
-use super::{IME_WINDOW_BYTES, Ime, splits_crlf};
+use super::{Clause, IME_WINDOW_BYTES, Ime, splits_crlf};
 use crate::TextEdit;
 
 #[test]
@@ -160,4 +160,46 @@ fn exact_budget_crlf_boundary_and_shrink_no_ping_pong() {
     grow.insert("");
     let back = grow.ime_text_window(Some(over.start), IME_WINDOW_BYTES).unwrap();
     assert_eq!(back.start, over.start);
+}
+
+#[test]
+fn preedit_cursor_is_clamped_to_char_boundaries_and_ordered() {
+    let mut edit = TextEdit::new("");
+
+    // Non-char-boundary offsets inside 3-byte Japanese scalars floor to char boundaries (0, 3).
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((1, 4)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((0, 3)))));
+    assert_eq!(edit.preedit_target(), Some((0, 3)));
+    let clauses = edit.preedit_clauses();
+    assert_eq!(clauses, vec![Clause::new(0..3).target(), Clause::new(3..9)]);
+    for c in &clauses {
+        assert!("日本語".is_char_boundary(c.range().start));
+        assert!("日本語".is_char_boundary(c.range().end));
+    }
+
+    // Reversed mid-char range is clamped and ordered into (lo, hi).
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((5, 1)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((0, 3)))));
+    assert_eq!(edit.preedit_target(), Some((0, 3)));
+
+    // Both offsets inside the same scalar collapse to an empty cursor with no target clause.
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((1, 2)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((0, 0)))));
+    assert_eq!(edit.preedit_target(), None);
+    assert_eq!(edit.preedit_clauses(), vec![Clause::new(0..9)]);
+
+    // Out-of-bounds offsets clamp to text.len() without panicking.
+    let _ = edit.ime(&Ime::Preedit("日本語".into(), Some((50, 99)), Vec::new()));
+    assert_eq!(edit.preedit(), Some(("日本語", Some((9, 9)))));
+    assert_eq!(edit.preedit_target(), None);
+    assert_eq!(edit.preedit_clauses(), vec![Clause::new(0..9)]);
+
+    // Invalid platform clauses are dropped and fallback still uses the sanitized cursor.
+    let _ = edit.ime(&Ime::Preedit(
+        "日本語".into(),
+        Some((1, 4)),
+        vec![Clause::new(1..4).target()],
+    ));
+    assert_eq!(edit.preedit_target(), Some((0, 3)));
+    assert_eq!(edit.preedit_clauses(), vec![Clause::new(0..3).target(), Clause::new(3..9)]);
 }

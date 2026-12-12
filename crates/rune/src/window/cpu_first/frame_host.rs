@@ -431,6 +431,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         if B::LATCH_POST_FRAME && !self.state.hidden && !self.state.resizing {
             self.host.latch_post_frame_requests(now);
         }
+        self.host.apply_post_frame_cold_trim();
     }
 }
 

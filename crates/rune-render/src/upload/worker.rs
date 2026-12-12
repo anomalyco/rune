@@ -38,6 +38,8 @@ pub struct ImageUploadThreadCounters {
     pub gpu_copies: u64,
     pub upload_pages_visited: u64,
     pub upload_encoders_submitted: u64,
+    pub ring_rotations: u64,
+    pub ring_catchup_bytes: u64,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -50,6 +52,8 @@ thread_local! {
             gpu_copies: 0,
             upload_pages_visited: 0,
             upload_encoders_submitted: 0,
+            ring_rotations: 0,
+            ring_catchup_bytes: 0,
         }) };
 }
 
@@ -105,6 +109,26 @@ pub(crate) fn note_upload_page_visited() {
     THREAD_COUNTERS.with(|c| {
         let mut v = c.get();
         v.upload_pages_visited = v.upload_pages_visited.saturating_add(1);
+        c.set(v);
+    });
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+pub(crate) fn note_ring_rotation() {
+    THREAD_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.ring_rotations = v.ring_rotations.saturating_add(1);
+        c.set(v);
+    });
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+pub(crate) fn note_ring_catchup_bytes(bytes: u64) {
+    THREAD_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.ring_catchup_bytes = v.ring_catchup_bytes.saturating_add(bytes);
         c.set(v);
     });
 }

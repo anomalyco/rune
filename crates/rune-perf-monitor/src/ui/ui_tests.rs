@@ -869,13 +869,25 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
         .unwrap();
     assert_eq!(via_closure, 2);
 
-    // Projected PanelSnapshot aligns frame at_ms, memory sample at_ms, and rest reclaim at_ms
-    // against the same shared launch origin.
+    // Live published PanelSnapshot omits redundant WindowMetrics::frames (passive charts read
+    // LiveRing directly) while keeping worst/memory/rest timestamps aligned to launch origin.
     let pub_snap = panel.snapshot().unwrap();
-    assert!((pub_snap.window.frames[0].at_ms - 502.0).abs() < 1e-3);
-    assert!((pub_snap.window.frames[1].at_ms - 1_207.0).abs() < 1e-3);
+    assert!(pub_snap.window.frames.is_empty());
+    assert!((pub_snap.window.worst.unwrap().point.at_ms - 1_207.0).abs() < 1e-3);
     assert!((pub_snap.process.samples[0].at_ms - 1_500.0).abs() < 1e-3);
     assert!((pub_snap.process.last_rest_reclaim_at_ms.unwrap() - 2_000.0).abs() < 1e-3);
+
+    // Freezing populates full WindowMetrics::frames immediately (BEFORE polling) so charts never
+    // flash empty on the Live -> Frozen transition.
+    panel.control(Control::Freeze, now, &feed);
+    let frozen_immediate = panel.snapshot().unwrap();
+    assert_eq!(frozen_immediate.window.capture, Capture::Frozen);
+    assert_eq!(frozen_immediate.window.frames.len(), 2);
+    assert_eq!(frozen_immediate.window.frame_count(), 2);
+    assert!((frozen_immediate.window.frames[0].at_ms - 502.0).abs() < 1e-3);
+    assert!((frozen_immediate.window.frames[1].at_ms - 1_207.0).abs() < 1e-3);
+    let _out = panel.poll_with_clock(&mut feed, now, 2.05, true);
+    assert_eq!(panel.snapshot().unwrap().window.frames.len(), 2);
 
     // Seeded mode returns None / empty for live monitor accessors.
     panel.install_seeded(std::rc::Rc::new(PanelSnapshot::default()));
@@ -898,65 +910,58 @@ fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
     let gen_cell = obs.drawn_gen();
     let start_gen = gen_cell.get();
 
-    // 18 frames at 4 ms intervals (~250 Hz over 68 ms): paced at 7 ms (bumps every 8 ms -> 9 total),
-    // while 60 Hz (16.7 ms) and 120 Hz ProMotion (8.33 ms) advance 1:1 without beat judder.
-    for i in 0..18u64 {
+    let push = |ms: u64, seq: u64, upd: f64, enc: f64| {
         obs.observe_encoded_parts_for_test(
-            at_ms(base, i * 4),
-            i + 1,
+            at_ms(base, ms),
+            seq,
             FrameOutcome::Drawn,
-            Some(2.0),
-            Some(0.5),
+            Some(upd),
+            Some(enc),
             None,
             None,
         );
+    };
+    // 18 calm frames at 4 ms intervals (~250 Hz over 68 ms): paced at 33 ms (~30 Hz: bumps at
+    // t=0 ms and t=36 ms -> 2 total, leaving t=40..68 ms buffered in Pending).
+    for i in 0..18u64 {
+        push(i * 4, i + 1, 2.0, 0.5);
     }
     assert_eq!(panel.live_ring_bars().len(), 18);
-    assert_eq!(
-        gen_cell.get() - start_gen,
-        9,
-        "250 Hz burst must coalesce to 7 ms pacing"
-    );
+    assert_eq!(gen_cell.get() - start_gen, 2, "calm 250 Hz burst must coalesce to 33 ms pacing");
 
-    // Ceiling step-up bumps drawn_gen immediately even inside the 7 ms pacing window (2 ms after t=64 ms).
+    // Ceiling step-up bumps drawn_gen immediately even inside the 33 ms pacing window.
     let before_spike = gen_cell.get();
-    obs.observe_encoded_parts_for_test(
-        at_ms(base, 66),
-        19,
-        FrameOutcome::Drawn,
-        Some(24.0),
-        Some(2.0),
-        None,
-        None,
-    );
+    push(66, 19, 24.0, 2.0);
     assert!(panel.ceil_ms() > 8.0);
-    assert_eq!(
-        gen_cell.get(),
-        before_spike + 1,
-        "ceiling step-up must bypass pacing"
-    );
+    assert_eq!(gen_cell.get(), before_spike + 1, "ceiling step-up must bypass pacing");
 
-    // Trailing frame inside the 7 ms window buffers in Pending, then flushes on Publish.
-    obs.observe_encoded_parts_for_test(
-        at_ms(base, 68),
-        20,
-        FrameOutcome::Drawn,
-        Some(2.0),
-        Some(0.5),
-        None,
-        None,
-    );
-    assert_eq!(gen_cell.get(), before_spike + 1);
+    // Ordinary budget breach below the already-raised ceiling still bypasses the 33 ms window.
+    let ceil_after_spike = panel.ceil_ms();
+    push(67, 20, 18.0, 1.0);
+    assert_eq!(panel.ceil_ms(), ceil_after_spike);
+    assert_eq!(gen_cell.get(), before_spike + 2, "budget breach must bypass 33 ms pacing");
+
+    // Trailing calm frame inside the 33 ms window buffers in Pending, then flushes on Publish.
+    push(68, 21, 2.0, 0.5);
+    assert_eq!(gen_cell.get(), before_spike + 2);
     let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
     assert!(pub_out.changed);
-    assert_eq!(
-        gen_cell.get(),
-        before_spike + 2,
-        "snapshot publish must flush buffered trailing bars"
-    );
+    assert_eq!(gen_cell.get(), before_spike + 3, "publish must flush buffered trailing bars");
 
     // Control::Clear resets pacing and bumps drawn_gen immediately.
     panel.control(Control::Clear, at_ms(base, 410), &feed);
-    assert_eq!(gen_cell.get(), before_spike + 3);
+    assert_eq!(gen_cell.get(), before_spike + 4);
     panel.close();
+}
+
+#[test]
+fn waterfall_classifies_input_and_motion_stages_under_host() {
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("input")),
+        Some(0)
+    );
+    assert_eq!(
+        super::waterfall::stage_name_to_waterfall_idx(Some("motion")),
+        Some(0)
+    );
 }

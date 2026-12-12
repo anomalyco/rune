@@ -34,6 +34,9 @@ pub(crate) struct SharedCore {
     /// `OverlayHandle::set_suspend_during_file_dialog`), readable immediately before the event loop
     /// applies it.
     pub(in crate::overlay) suspend_during_file_dialog: AtomicBool,
+    /// Latest requested `pointer_edge` policy (`OverlaySpec::pointer_edge` or the most recent
+    /// `OverlayHandle::set_pointer_edge`), readable immediately before the event loop applies it.
+    pub(in crate::overlay) pointer_edge: AtomicU8,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
     pub(crate) closed: AtomicBool,
 }
@@ -60,6 +63,13 @@ impl SharedCore {
         }
         f(&mut self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         self.wake();
+    }
+
+    pub(crate) fn init_pointer_edge(&self, policy: crate::PointerEdgePolicy) {
+        let q = crate::sync::lock_unpoisoned(&self.requests);
+        if q.pointer_edge.is_none() {
+            self.pointer_edge.store(policy.to_u8(), Ordering::Release);
+        }
     }
 
     fn mark_closed(&self) -> bool {

@@ -458,8 +458,8 @@ pub(in crate::runtime::paint) fn quantize_px_f64(v: f64) -> f32 {
 }
 
 /// Quantizes `(rigid_y + err) * scale + snap_phase + snap_phase_err` onto the 1/64 px grid,
-/// keeping the exact legacy `f32` expression when both residuals are zero so `PaintKeep`
-/// scroll-shift agrees bit-for-bit.
+/// keeping the exact legacy `f32` expression when all phase and error terms are zero so
+/// `PaintKeep` scroll-shift agrees bit-for-bit.
 #[inline]
 pub(in crate::runtime::paint) fn quantize_rigid_y(
     rigid_y: f32,
@@ -468,8 +468,8 @@ pub(in crate::runtime::paint) fn quantize_rigid_y(
     snap_phase_err: f64,
     scale: f32,
 ) -> f32 {
-    if err == 0.0 && snap_phase_err == 0.0 {
-        pixel_snap::quantize_px(rigid_y * scale + snap_phase)
+    if err == 0.0 && snap_phase == 0.0 && snap_phase_err == 0.0 {
+        pixel_snap::quantize_px(rigid_y * scale)
     } else {
         quantize_px_f64(
             (f64::from(rigid_y) + err) * f64::from(scale)
@@ -596,7 +596,13 @@ pub(in crate::runtime) fn inh_keys(
     h.write_u32(p.turn);
     h.write_u8(p.scale_motion as u8);
     h.write_u8(p.flags);
-    if is_default_cold || (c.clip_spill.is_some() && c.is_default_sans_clip_spill()) {
+    let base_default = is_default_cold || {
+        let mut b = *c;
+        (b.snap_steady[0], b.snap_contain[0]) = (0.0, 0.0);
+        (b.group_rect, b.fade_origin, b.paint_fade_origin) = (DEFAULT_GROUP_RECT, NO_CLIP, NO_CLIP);
+        b.eq_sans_clip_spill(&InhCold::DEFAULT)
+    };
+    if base_default {
         h.write_u8(0);
     } else {
         h.write_u8(1);
@@ -619,8 +625,7 @@ pub(in crate::runtime) fn inh_keys(
         hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);
         hash_f32s(&mut h, &c.press_off_by);
-        hash_f32s(&mut h, &c.snap_steady);
-        hash_f32s(&mut h, &c.snap_contain);
+        hash_f32s(&mut h, &[c.snap_steady[1], c.snap_contain[1]]);
         hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
         // `scroll_dy_err` and `scroll_rigid_err` carry `f32` sum residuals that change on every
@@ -681,7 +686,7 @@ pub(in crate::runtime) fn inh_keys(
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
     (full, base)
 }
 

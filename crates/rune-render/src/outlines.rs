@@ -142,7 +142,7 @@ impl Renderer {
         if rows > cur_rows {
             self.submit_fills();
             if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
-                let grown = Self::outline_texture(device, target_rows);
+                let grown = rune_staging::OwnedTexture::from(Self::outline_texture(device, target_rows));
                 let old = std::mem::replace(outlines, grown);
                 if store.has_full_cpu_texels() {
                     store.invalidate();
@@ -159,7 +159,7 @@ impl Renderer {
             // Emptied outline store: shrink straight back to `MIN_ROWS` on all backends with zero `COPY_SRC`.
             self.submit_fills();
             if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
-                *outlines = Self::outline_texture(device, min_rows);
+                *outlines = Self::outline_texture(device, min_rows).into();
             }
             self.rebind_all(device);
             mutated = true;
@@ -169,7 +169,7 @@ impl Renderer {
             // non-empty 4× shrink to `shrink_idle_outlines` on `trim_unused` / `give_back`.
             self.submit_fills();
             if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
-                *outlines = Self::outline_texture(device, target_rows);
+                *outlines = Self::outline_texture(device, target_rows).into();
                 store.invalidate();
             }
             self.rebind_all(device);
@@ -211,7 +211,7 @@ impl Renderer {
         };
         self.submit_fills();
         let old = if let variant::Uber::Windfoil { outlines, .. } = &mut self.uber {
-            let shrunk = Self::outline_texture(&device, new_rows);
+            let shrunk = rune_staging::OwnedTexture::from(Self::outline_texture(&device, new_rows));
             let old = std::mem::replace(outlines, shrunk);
             if let Some(s) = &staging {
                 let copy_rows = used_rows.min(old.height()).min(new_rows);
@@ -228,7 +228,7 @@ impl Renderer {
             self.rebind_spare_targets_for_shrink(&device);
             self.rebind_active_composites(&device);
             self.refresh_layer_bindings(&device);
-            self.layers.bump_atlas_content_gen();
+            self.layers.bump_atlas_structural_gen();
             if let Some(s) = staging {
                 s.submit();
             }
@@ -269,6 +269,7 @@ impl Renderer {
 
     /// Every bind group again, for a new shader or outline texture.
     pub fn rebind_all(&mut self, device: &wgpu::Device) {
+        self.uploads.block_images.bind_gen = self.uploads.block_images.bind_gen.wrapping_add(1);
         let outlines = self.uber.outlines();
         self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, &self.stand_in, &self.image_sampler, None);
         for page in 0..self.atlas_pages.len() {

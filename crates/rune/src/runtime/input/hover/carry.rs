@@ -257,7 +257,7 @@ impl RuntimeCore {
         let capture_inside = if !captured {
             false
         } else if self.pointer.pressing() {
-            self.pointer.press_inside()
+            self.pointer.press_visual_active()
                 && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
         } else if self.pointer.secondary_held() {
             !self.pointer.left()

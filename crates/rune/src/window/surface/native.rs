@@ -57,6 +57,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) slot_wake: super::MetalSlotWake,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
     pub(in crate::window) mode: crate::window::macos::SurfaceMode,
+    /// Whether its accessibility adapter waits past Frame 1 flush (`finish_macos_post_frame_setup`).
+    pub(in crate::window) a11y_start: A11yStart,
     /// Forgets the window's traffic-light spot.
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.
@@ -228,10 +230,10 @@ pub(in crate::window) struct Native {
     pub(in crate::window) last_maximized: bool,
 }
 
-/// When a window's accessibility adapter is made: with the window (Windows, a screen reader is
-/// running), or in the loop's first turn after the first frame. Linux always waits: AT-SPI's
-/// adapter spawns a D-Bus thread and connects to the session bus, which launch must not carry.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+/// When a window's accessibility adapter is made: with the window (Windows / macOS when an
+/// assistive client is active), or after the first frame (Windows/Linux on the next turn; macOS
+/// right after `flush_launch_transaction()` in the same startup turn).
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::window) enum A11yStart {
     #[default]
@@ -239,9 +241,10 @@ pub(in crate::window) enum A11yStart {
     AfterFirstFrame,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl A11yStart {
     /// Whether the adapter is still owed, given whether the first frame is up.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(in crate::window) fn owed(self, first_frame_ready: bool) -> bool {
         self == Self::AfterFirstFrame && first_frame_ready
     }

@@ -161,7 +161,7 @@ fn dialog_future_wakes_and_delivers_outcome() {
         fn wake(self: Arc<Self>) { self.0.store(true, Ordering::SeqCst); }
     }
 
-    let slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let slot = Arc::new(Mutex::new(Slot::new()));
     let mut fut = DialogFuture::from_slot(Arc::clone(&slot));
     let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&flag));
@@ -220,7 +220,7 @@ fn format_filters_indexed_preserves_original_indices_across_skipped_entries() {
 
 #[test]
 fn dialog_future_delivers_saved_choice_and_cancellation() {
-    let slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let slot = Arc::new(Mutex::new(Slot::new()));
     let mut fut = DialogFuture::from_slot(Arc::clone(&slot));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let expected = SaveFileChoice { path: PathBuf::from("drawing.dxf"), filter_index: Some(2) };
@@ -230,7 +230,7 @@ fn dialog_future_delivers_saved_choice_and_cancellation() {
         other => panic!("unexpected poll result: {other:?}"),
     }
 
-    let cancel_slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let cancel_slot = Arc::new(Mutex::new(Slot::new()));
     let mut cancel_fut = DialogFuture::from_slot(Arc::clone(&cancel_slot));
     complete_slot(&cancel_slot, Ok(DialogAnswer::Saved(None)));
     match Pin::new(&mut cancel_fut).poll(&mut cx) {

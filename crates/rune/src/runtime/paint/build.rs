@@ -345,6 +345,8 @@ impl RuntimeCore {
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
+            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu();
+            layers::record_presence_blur_cohort_node(&mut self.paint.presence_blur_cohort, &self.tree.nodes, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, pinh.scale, pcold.anchor, pcold.anchor_to, clip, vp, s, p.blur);
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
                 pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, Some(self.pointer.flight_rests_mut()))
@@ -536,6 +538,15 @@ impl RuntimeCore {
                 };
                 self.paint.pixel_snap.snapped(n.id, motion, (r_paint_exact, raw), snap_ctx, (snap_layer, sc), pcold.snap_parent.filter(|_| !marquee_snap))
             };
+            if snaps && unscaled && !snap_disabled && snap_layer == 0 && !is_flight && n.above.is_none()
+                && size_frac[1].is_none() && !press_gliding && frac_rest_edges.is_none()
+                && let Some(b) = scroll_pose::growth_row_snapped_bottom(
+                    &self.scene, n.id, masked_pose.map(|mp| mp.exact), rest, presented_y, r_paint_exact[3],
+                    row_h, if self.is_exiting(n.id) { 0.0 } else { n.local.h }, off_d_rest[1], &pinh, &pcold, rigid[1], s,
+                )
+            {
+                r[3] = b;
+            }
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
                 let (hr, a) = pixel_snap::hairline(r, r_paint_exact);
                 r = hr;
@@ -650,7 +661,7 @@ impl RuntimeCore {
             }
 
             if self.tree.has_retained_layer {
-                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, fade_origin, parent_rigid: pinh.rigid, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, fallback_baked, &mut clip, &mut pinh_clips.0, &mut visible);
+                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_px: r, r_exact, clip_px: clip, fade, fade_origin, parent_rigid: pinh.rigid, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, fallback_baked, &mut clip, &mut pinh_clips.0, &mut rounded, &mut visible);
                 if self.retained_capture_is_node(i) && clip == NO_CLIP { mixed_mask_fade = None; }
             }
             let layers::LayerScope {
@@ -671,7 +682,7 @@ impl RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, turned_layer_idx,
+                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, gpu_presence_k, turned_layer_idx,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash, glyph_count,
                 clip: &mut clip,
@@ -745,7 +756,7 @@ impl RuntimeCore {
                     o: o * hairline_alpha,
                     base_own, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, hit_clip, fade, fade_origin, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
+                    m, clip, hit_clip, fade, fade_origin, rounded, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: !layers.is_empty(),

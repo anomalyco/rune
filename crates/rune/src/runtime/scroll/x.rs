@@ -478,7 +478,7 @@ impl RuntimeCore {
         let (glides, curve_cfg, scale, now, track_hand) = (
             notch && self.wheel_glides(),
             self.scroll.wheel_curve(),
-            f64::from(self.env.scale * self.zoom()),
+            f64::from(self.env.scale),
             self.now_clock(),
             self.tracks_hand_scroll_hover(),
         );

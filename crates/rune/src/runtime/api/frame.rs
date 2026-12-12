@@ -142,6 +142,10 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()
     }
+    #[inline]
+    pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
+        self.core().presence_blur_cohort()
+    }
 
     /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
     /// live-subscription counters.
@@ -286,6 +290,18 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn tracing(&self) -> bool {
         self.core().tracing()
+    }
+
+    /// Attaches or replaces the scene's motion-lint trace writer.
+    #[inline(always)]
+    pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        self.core_mut().set_trace(trace);
+    }
+
+    /// Detaches and returns the scene's motion-lint trace writer, if any.
+    #[inline(always)]
+    pub fn take_trace(&mut self) -> Option<rune_motion::MotionTrace> {
+        self.core_mut().take_trace()
     }
 
     /// A scalar from the actual draw path (e.g. `shell.width`).

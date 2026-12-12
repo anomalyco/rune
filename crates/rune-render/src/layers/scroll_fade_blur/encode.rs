@@ -255,6 +255,26 @@ impl Renderer {
                 break;
             }
             let span = batch.start.max(range.start)..batch.end.min(range.end);
+            let bind = match *bind_kind {
+                BatchBind::Image(page) => {
+                    target.images.get(page).and_then(Option::as_ref).unwrap_or(&target.base)
+                }
+                BatchBind::Glyph(page) => {
+                    let Some(b) = crate::draw::runs::resolve_glyph_bind(
+                        target.glyphs.get(page).and_then(Option::as_ref),
+                        &target.base,
+                        crate::draw::runs::span_has_glyph(&self.kinds, span.clone()),
+                        page,
+                    ) else {
+                        if batch.end <= range.end {
+                            batch_idx += 1;
+                            continue;
+                        }
+                        break;
+                    };
+                    b
+                }
+            };
             let mut draw_vis = |vis: Range<u32>| {
                 if !pipeline_bound {
                     pass.set_pipeline(pipeline);
@@ -265,10 +285,6 @@ impl Renderer {
                     vertex_bound = true;
                 }
                 if bound_group != Some(*bind_kind) {
-                    let bind = match *bind_kind {
-                        BatchBind::Image(page) => target.images.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
-                        BatchBind::Glyph(page) => target.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
-                    };
                     pass.set_bind_group(0, bind, &[]);
                     bound_group = Some(*bind_kind);
                 }

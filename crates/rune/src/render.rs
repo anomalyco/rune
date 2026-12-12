@@ -151,7 +151,7 @@ pub(crate) use warmup::{warm_gpu_made, warm_gpu_then};
 
 pub use rune_core::{Blend, BlendMode};
 #[cfg(test)]
-pub(crate) use rune_render::ATLAS_START_ROWS;
+pub(crate) use rune_render::{ATLAS_PAGE0_START_ROWS, ATLAS_START_ROWS};
 pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
@@ -207,6 +207,7 @@ pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
+pub(crate) use rune_render::BlurCohortSlot;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render::uber_shader_identity;

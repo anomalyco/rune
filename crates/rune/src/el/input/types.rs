@@ -329,6 +329,8 @@ pub struct InputSpec {
     pub(crate) line_layouts: Vec<crate::text::LineLayout>,
     /// [`El::no_wrap_range`] / [`El::no_wrap_ranges`] ranges over `edit.text`, mapped onto the drawn text.
     pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
+    /// [`El::span_family`] / [`El::span_style`] overrides over `edit.text`, mapped onto the drawn text.
+    pub(crate) span_styles: Vec<crate::text::SpanStyle>,
     pub(crate) rich_style: crate::edit::RichStyle,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,

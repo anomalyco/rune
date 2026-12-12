@@ -180,7 +180,7 @@ impl Host {
             return false;
         };
         let (atlas_epoch, binding_epoch) = renderer.pose_epochs();
-        let mut deferred_for_rev = false;
+        let mut deferred_reason: Option<PoseRejectReason> = None;
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
             // Arm strictly lazily on an actual wheel/scroll gesture (never on typing, streaming,
             // or status-label rebuilds) and at most once per `base_stream_rev`.
@@ -188,11 +188,17 @@ impl Host {
                 return None;
             }
             let frame = bridge.latest_frame()?;
-            let Ok((_, plan)) =
-                bridge.plan_arm_single_layer(&frame, [size.0, size.1], atlas_epoch, binding_epoch)
-            else {
-                deferred_for_rev = true;
-                return None;
+            let plan = match bridge.plan_arm_single_layer(
+                &frame,
+                [size.0, size.1],
+                atlas_epoch,
+                binding_epoch,
+            ) {
+                Ok((_, plan)) => plan,
+                Err(reason) => {
+                    deferred_reason = Some(reason);
+                    return None;
+                }
             };
             let rev = bridge.base_stream_rev();
             if renderer.is_armed_for(plan.layer_id, plan.content_key, rev, size)
@@ -203,8 +209,10 @@ impl Host {
             Some((plan, rev))
         });
         let Some((plan, base_stream_rev)) = arm_plan else {
-            if deferred_for_rev && let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut()
+            if let Some(reason) = deferred_reason
+                && let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut()
             {
+                bridge.record_pose_rejection(reason);
                 bridge.note_arm_deferred_for_current_rev();
             }
             return false;

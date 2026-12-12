@@ -127,3 +127,75 @@ fn a_path_finds_its_node_through_its_id_or_a_scan_when_the_index_is_stale() {
     rt.tree.node_index.insert(id_a, b);
     assert_eq!(rt.tree.find_path(&path_a, |_| true), Some(a));
 }
+
+#[test]
+fn live_sources_tracks_pixels_live_text_and_bindings_across_memo_reuse_and_wakes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LiveApp {
+        tick: u32,
+        px: crate::Pixels,
+        label: crate::LiveText,
+        op: crate::Live<f32>,
+    }
+
+    fn live_view(s: &LiveApp, _: &mut crate::Cx<LiveApp>) -> crate::El {
+        let mut root = col().w_full().h_full().child(crate::memo("media-memo", 0u32, || {
+            col()
+                .key("media-memo")
+                .child(el().key("memo-px").size(16.0, 16.0).pixels(&s.px))
+                .child(text("init").key("memo-live-txt").live_text(&s.label))
+        }));
+        for i in 0..40 {
+            root = root.child(el().key(format!("static-{i}")).h(4.0));
+        }
+        root.child(el().key("dyn-op").size(10.0, 10.0).live_opacity(&s.op))
+            .child(text(format!("tick {}", s.tick)).key("tick"))
+    }
+
+    let px = crate::Pixels::new();
+    px.set(2, 2, vec![255u8; 16]);
+    let label = crate::LiveText::new("v0");
+    let op = crate::Live::new(1.0f32);
+    let mut rt = Runtime::new(
+        LiveApp { tick: 0, px: px.clone(), label: label.clone(), op: op.clone() },
+        live_view,
+        (300.0, 400.0),
+        Env::default(),
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    rt.set_live_waker({
+        let wakes = wakes.clone();
+        Arc::new(move || { wakes.fetch_add(1, Ordering::SeqCst); })
+    });
+    rt.frame(0.0);
+
+    let check = |rt: &mut Runtime<LiveApp>| {
+        let lists = rt.core_mut().node_lists();
+        assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+        let px_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("memo-px")).unwrap();
+        let txt_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("memo-live-txt")).unwrap();
+        let op_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("dyn-op")).unwrap();
+        assert_eq!(lists.live_sources, vec![px_idx, txt_idx, op_idx]);
+        assert_eq!(lists.live, vec![txt_idx, op_idx], "pixels-only node stays out of latch_live list");
+    };
+
+    check(&mut rt);
+
+    // Mutate a sibling so `media-memo` is carried via `memo_reused` (`NodeLists::carry_range`).
+    let builds0 = rt.commit.memo_builds();
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo_builds(), builds0, "media-memo must be reused");
+    check(&mut rt);
+
+    // Publishing to the reused memo's Pixels must still wake the runtime through `live_sources`.
+    let _ = rt.core_mut().take_live_wake();
+    let before = wakes.load(Ordering::SeqCst);
+    px.set(2, 2, vec![128u8; 16]);
+    assert!(
+        wakes.load(Ordering::SeqCst) > before,
+        "reused memo Pixels must stay subscribed via NodeLists::live_sources"
+    );
+}

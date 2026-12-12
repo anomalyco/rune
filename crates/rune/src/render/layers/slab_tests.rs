@@ -631,6 +631,7 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
     assert_eq!(rest::SPARE_TRIM_GRACE_FRAMES, 120);
 
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let images = crate::pixels::ImageAtlas::default();
 
@@ -727,6 +728,7 @@ fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_s
     // Even when the freshest surviving spare sits at a high slab slot (slot 19), trim_unused
     // compacts spare slots down near 0 so LayerSlabs shrinks 32 -> 16 and rebinds cleanly.
     let mut renderer2 = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer2.layers.spare_policy = SparePolicy::STANDARD;
     let burst: Vec<Instance> = (0..20)
         .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]))
         .collect();

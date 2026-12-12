@@ -2,25 +2,28 @@
 //!
 //! - **Apple Silicon TBDR and `wasm32`** (`RetainedDamagePolicy::AppleTbdr`): skips `> 32 MiB`
 //!   targets, gates `> 8 MiB` targets behind `8` consecutive small-area (`<= 20%`) frames, and
-//!   releases gated `Behind` textures after `30` whole frames.
+//!   releases `Behind` textures after `16` whole frames.
+//! - **Mobile Vulkan / GLES TBDR GPUs** (`RetainedDamagePolicy::MobileTbdr`, e.g. Android and
+//!   Qualcomm Adreno / ARM Mali / Immortalis / PowerVR / Samsung Xclipse): skips `> 32 MiB`
+//!   targets, gates `> 8 MiB` non-scroll partial frames behind `8` consecutive small-area
+//!   (`<= 20%`) frames (so `> 20%` sheets stay on a single `LoadOp::Clear` GMEM pass), preserves
+//!   2-frame `ScrollBlit` priming, and releases `Behind` textures after `16` whole frames.
 //! - **Low-fill-rate UMA and software GPUs** (`RetainedDamagePolicy::LowFillRateUma`, e.g. Intel
-//!   Gen7.5–Gen11 HD/UHD/Iris non-Xe and CPU/WARP rasterizers): gates `>= 4 MiB` viewports
-//!   (including `1920×1080` at `7.91 MiB`) behind `8` consecutive small-area frames and releases
-//!   gated `Behind` textures after `30` whole frames instead of pinning a full-window copy across
-//!   `360` whole frames of tab switches and sidebar toggles.
+//!   Gen7.5–Gen11 HD/UHD/Iris non-Xe and CPU/WARP rasterizers): keeps standard two-frame priming
+//!   and reuses `"last frame"` across all partial-damage areas (no `<= 20%` TBDR small-area
+//!   rejection, avoiding double whole-frame overdraw on immediate-mode GPUs), and releases
+//!   `Behind` for `>= 4 MiB` viewports via [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames).
 //! - **Discrete GPUs and modern Iris Xe / Arc** (`RetainedDamagePolicy::Standard`): keep the
-//!   standard two-frame priming path and `360`-frame `Behind` release unchanged.
+//!   standard two-frame priming path and `16`-frame `Behind` release across all target sizes.
 
 #![forbid(unsafe_code)]
 
 use super::{APPLE_TBDR_GATE_MIN_BYTES, RetainedSpec, USE_TBDR_RETAINED_GATE};
 
-/// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs gate `"last frame"`
-/// allocation behind [`super::APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames
-/// (`<= 20%` viewport) and shorten `Behind` release to [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`].
-///
-/// At `4 MiB`, standard `1920×1080` SDR viewports (`7.91 MiB`) are gated while small `< 4 MiB`
-/// popups and overlays (`<= 1280×720` = `3.52 MiB`) remain on fast 2-frame priming.
+/// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs select
+/// [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames) via
+/// [`RetainedDamagePolicy::shortens_behind_release_for`] while preserving standard 2-frame priming
+/// and full-area partial reuse without TBDR small-area rejection.
 pub const LOW_FILL_RATE_UMA_GATE_MIN_BYTES: u64 = 4 << 20;
 const _: () = assert!(LOW_FILL_RATE_UMA_GATE_MIN_BYTES < APPLE_TBDR_GATE_MIN_BYTES);
 
@@ -121,15 +124,21 @@ pub fn is_low_fill_rate_uma(info: &wgpu::AdapterInfo) -> bool {
 /// Runtime gating policy for the full-window `"last frame"` partial-damage texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedDamagePolicy {
-    /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and 360-frame `Behind`
+    /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and `16`-frame `Behind`
     /// release with no viewport-size small-area gate.
     Standard,
     /// Apple Silicon TBDR and `wasm32` policy: skips `> 32 MiB` targets, gates `> 8 MiB` targets
-    /// behind `8` consecutive small-area (`<= 20%`) frames, and releases gated `Behind` textures
-    /// after `30` whole frames.
+    /// behind `8` consecutive small-area (`<= 20%`) frames, and releases `Behind` textures
+    /// after `16` whole frames.
     AppleTbdr,
-    /// Low-fill-rate UMA / software GPU policy: gates `>= 4 MiB` viewports behind `8` consecutive
-    /// small-area (`<= 20%`) frames and releases gated `Behind` textures after `30` whole frames.
+    /// Mobile Vulkan / GLES TBDR policy (Android and Qualcomm Adreno / ARM Mali / Immortalis /
+    /// Imagination PowerVR / Samsung Xclipse): skips `> 32 MiB` targets, gates `> 8 MiB`
+    /// non-scroll partial updates behind `8` consecutive small-area (`<= 20%`) frames while
+    /// preserving 2-frame `ScrollBlit` priming, and releases `Behind` textures after `16` frames.
+    MobileTbdr,
+    /// Low-fill-rate UMA / software GPU policy: keeps standard 2-frame priming and full-area
+    /// partial reuse without TBDR small-area rejection, and selects `Behind` release for
+    /// `>= 4 MiB` viewports via [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` whole frames).
     LowFillRateUma,
 }
 
@@ -146,6 +155,8 @@ impl RetainedDamagePolicy {
     pub const fn platform_default() -> Self {
         if USE_TBDR_RETAINED_GATE {
             Self::AppleTbdr
+        } else if cfg!(target_os = "android") {
+            Self::MobileTbdr
         } else {
             Self::Standard
         }
@@ -159,20 +170,40 @@ impl RetainedDamagePolicy {
         }
         match adapter {
             Some(a) => Self::for_adapter_info(&a.get_info()),
-            None => Self::Standard,
+            None => Self::platform_default(),
         }
     }
 
     /// Selects the retained-damage policy for `info` on the current build target.
     pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
-        Self::for_adapter_info_with(info, USE_TBDR_RETAINED_GATE)
+        Self::for_adapter_info_for_target(info, USE_TBDR_RETAINED_GATE, cfg!(target_os = "android"))
     }
 
     /// Pure policy selector parameterized by `use_apple_tbdr` so unit tests can verify Apple
-    /// Silicon, `wasm32`, low-fill-rate UMA, and discrete/modern adapters on every host OS.
+    /// Silicon, `wasm32`, mobile TBDR, low-fill-rate UMA, and discrete/modern adapters on every
+    /// host OS.
     pub fn for_adapter_info_with(info: &wgpu::AdapterInfo, use_apple_tbdr: bool) -> Self {
+        Self::for_adapter_info_for_target(info, use_apple_tbdr, false)
+    }
+
+    /// Pure policy selector parameterized by `use_apple_tbdr` and `is_android` so unit tests can
+    /// verify Android fallback behavior alongside desktop and mobile adapters on every host OS.
+    ///
+    /// Android targets always select [`Self::MobileTbdr`] (unless `use_apple_tbdr`). On other
+    /// targets, mobile GPU detection is restricted to Vulkan/GLES backends so Windows DX12
+    /// Snapdragon laptops stay on [`Self::Standard`].
+    pub fn for_adapter_info_for_target(
+        info: &wgpu::AdapterInfo,
+        use_apple_tbdr: bool,
+        is_android: bool,
+    ) -> Self {
         if use_apple_tbdr {
             Self::AppleTbdr
+        } else if is_android
+            || (matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Gl)
+                && rune_gpu::present_policy::is_mobile_gpu(info))
+        {
+            Self::MobileTbdr
         } else if is_low_fill_rate_uma(info) {
             Self::LowFillRateUma
         } else {
@@ -183,17 +214,34 @@ impl RetainedDamagePolicy {
     /// Whether this policy skips retained-damage allocation completely for `(size, format)`.
     #[inline]
     pub fn exceeds_cap_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
-        matches!(self, Self::AppleTbdr) && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format)
+        matches!(self, Self::AppleTbdr | Self::MobileTbdr)
+            && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format)
     }
 
     /// Whether this policy gates `(size, format)` behind [`super::TbdrDamageGate`] (`8` consecutive
-    /// `<= 20%` small-area frames) and shortens `Behind` release to `30` frames.
+    /// `<= 20%` small-area frames, rejecting `> 20%` partial frames).
+    ///
+    /// Active on [`Self::AppleTbdr`] and [`Self::MobileTbdr`] (`> 8 MiB`). Immediate-mode GPUs
+    /// (`Standard` and `LowFillRateUma`) return `false`, keeping 2-frame priming and full-area
+    /// partial reuse.
     #[inline]
-    pub fn gates_target_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+    pub fn gates_small_area_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
+        matches!(self, Self::AppleTbdr | Self::MobileTbdr)
+            && RetainedSpec::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES
+    }
+
+    /// Whether this policy selects [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames)
+    /// for `(size, format)` across sustained whole-frame bursts.
+    #[inline]
+    pub fn shortens_behind_release_for(
+        self,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> bool {
         let bytes = RetainedSpec::logical_bytes_for(size, format);
         match self {
             Self::Standard => false,
-            Self::AppleTbdr => bytes > APPLE_TBDR_GATE_MIN_BYTES,
+            Self::AppleTbdr | Self::MobileTbdr => bytes > APPLE_TBDR_GATE_MIN_BYTES,
             Self::LowFillRateUma => bytes >= LOW_FILL_RATE_UMA_GATE_MIN_BYTES,
         }
     }
@@ -204,6 +252,8 @@ impl RetainedDamagePolicy {
         match (self, exceeded_cap) {
             (Self::AppleTbdr, true) => "apple tbdr size",
             (Self::AppleTbdr, false) => "apple tbdr area",
+            (Self::MobileTbdr, true) => "mobile tbdr size",
+            (Self::MobileTbdr, false) => "mobile tbdr area",
             (Self::LowFillRateUma, _) => "low fill rate uma area",
             (Self::Standard, _) => "damage gate",
         }

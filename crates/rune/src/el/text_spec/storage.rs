@@ -216,6 +216,7 @@ impl TextRare {
             bytes = bytes.saturating_add(s.capacity());
         }
         for p in &self.pills { bytes = bytes.saturating_add(opt_box_bytes(&p.bare)); }
+        for s in &self.span_styles { bytes = bytes.saturating_add(s.heap_bytes()); }
         bytes
     }
 }

@@ -534,7 +534,7 @@ fn rounded_box_shape(inst: &Instance) -> Option<([f32; 4], [f32; 4])> {
 /// a 1 px border) with the same curve style (circular vs. continuous) and an equal or tighter
 /// clamped radius is already anti-aliased by the primitive's own `sd_rounded` and drops to `0.0`,
 /// preventing the clip mask from squaring edge alpha.
-fn residual_clip_radii(
+pub(in crate::runtime::paint) fn residual_clip_radii(
     shape_edges: [f32; 4],
     shape_radii: [f32; 4],
     clip_edges: [f32; 4],

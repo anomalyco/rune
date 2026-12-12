@@ -107,6 +107,7 @@ impl Measurement<'_> {
             provided: entry.provided.clone(),
             builder: entry.builder.clone(),
             child: None,
+            window_size_read: cx::WindowSizeRead::NONE,
             #[cfg(debug_assertions)]
             snapshot: Vec::new(),
         })

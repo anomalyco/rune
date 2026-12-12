@@ -64,11 +64,11 @@ fn flatten_node<E: FlattenEl>(
     let scale = t.scale;
     let el_ref = el.as_el();
     if parent_sx.is_none()
-        && let Some(slot) = memo_reuse::try_reuse_memo(
+        && let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
             el_ref, parent, t.path_buf, index, motion, in_row, scale, t.taffy, t.nodes, t.memo_ctx,
         )
     {
-        return (slot, false);
+        return (slot, dirty);
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
         if parent_sx.is_none()
@@ -169,6 +169,7 @@ fn flatten_node<E: FlattenEl>(
         in_row
     };
     let animated_changes = el_ref.cold.animated_changes;
+    let width_leads = el_ref.cold.width_leads;
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
         || ((portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_changes)
             || parent.is_some_and(|p| t.nodes[p].instant_changes()))
@@ -502,10 +503,7 @@ fn flatten_node<E: FlattenEl>(
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
-    node_flags.set(
-        types::NodeFlags::WIDTH_LEADS,
-        flags.has(ElFlags::WIDTH_LEADS),
-    );
+    node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);
     node_flags.set(types::NodeFlags::INSTANT_CHANGES, instant_changes);
     node_flags.set(types::NodeFlags::ANIMATED_CHANGES, animated_changes);
     node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, instant_entrances);
@@ -615,12 +613,16 @@ fn flatten_node<E: FlattenEl>(
     } else {
         t.path_buf.truncate(prev_len);
     }
+    let force_measure_dirty = secure_measure
+        || t.nodes[me]
+            .text_spec()
+            .is_some_and(inline::has_auto_line_widgets);
     let (slot, dirty) = t.taffy.sync_node(
         id.0,
         me as u32,
         style.into_owned(),
         measure,
-        secure_measure,
+        force_measure_dirty,
         child_mark,
         children_dirty,
     );

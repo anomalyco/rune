@@ -1,169 +1,87 @@
-//! Column 2 (`Stages`) Budget Waterfall, inline `↳` top host span row(s), and cache footer
-//! shared by [`super::layout_full`]'s `BottomFull` and `RightFull` decks.
+//! Column 2 (`Stages`) Budget Waterfall, permanently reserved inline `↳` host span slot, and
+//! cache footer shared by [`super::layout_full`]'s `BottomFull` and `RightFull` decks.
 
-use std::collections::hash_map::DefaultHasher;
-use std::fmt::Write as _;
-use std::hash::{Hash, Hasher};
+mod rows;
+mod shapes;
 
-use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
-use rune_perf::live::CacheCounts;
+use rune::{El, Side, col, el, row};
 
+pub(crate) use self::rows::{
+    elide_middle_chars, format_cache_tooltip, format_cache_whole, format_host_spans_tooltip,
+    format_top_span_label, format_waterfall_tooltip, rank_host_spans,
+};
+#[cfg(test)]
+pub(crate) use self::shapes::{QuantizedWaterfall, cache_key, hash_waterfall, quantize_top_spans};
+pub(crate) use self::shapes::{StageShapes, quantize_half_px, quantize_hundredth_ms};
+
+use self::rows::{nowrap_ltr, render_blame_row, render_wf_row};
+use self::shapes::{
+    CacheKey, QuantizedWaterfall as QWaterfall, cache_key as compute_cache_key,
+    quantize_top_spans as compute_top_spans,
+};
 use crate::ui::charts::StageMode;
 use crate::ui::dock::PerfLayout;
-use crate::ui::format::{format_1, format_1_key, format_2, format_2_key, format_cache_pct_key};
-use crate::ui::sections::right_cell;
+use crate::ui::format::{format_1, format_2};
+use crate::ui::sections::{HEADER_NOTE_GAP, header_left_cluster, metric_pair, section_header};
 use crate::ui::theme::{PerfTheme, typo};
-use crate::ui::waterfall::{
-    WATERFALL_STAGE_LABELS, WaterfallData, build_budget_hairline_shape,
-    build_waterfall_hatch_shape, build_waterfall_segment_shape, resolve_waterfall,
-};
-use crate::ui::{
-    PanelViewCtx, PerfAction, PerfSpanEntry, f32_canon_bits, ghost_button, h_rule, hash_spans,
-};
+use crate::ui::waterfall::{WATERFALL_STAGE_LABELS, resolve_waterfall};
+use crate::ui::{PanelViewCtx, PerfAction, PerfSpanEntry, ghost_button, h_rule, hash_spans};
 
 const LABEL_COL_W: f32 = 48.0;
 const MS_COL_W: f32 = 38.0;
 const ROW_GAP_X: f32 = 6.0;
 
-#[inline]
-fn nowrap_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
-    text(content)
-        .font(font)
-        .color(color)
-        .nowrap()
-        .dir(Direction::Ltr)
+// Invariant vertical waterfall geometry so toggling `has_unattr`, empty/populated data, or
+// blame states produces `0.00 px` vertical movement across `Runtime`–`Encode` and `*-hspans`.
+const WF_BODY_PT: f32 = 1.5;
+const WF_BODY_PB: f32 = 1.0;
+const WF_AXIS_H: f32 = 10.5;
+const WF_WRAP_GAP: f32 = 1.0;
+const WF_ROW_H: f32 = 10.0;
+const WF_ROW_GAP: f32 = 1.0;
+/// Fixed 7-row height (`6` named stages + `1` reserved `Unattr` slot).
+const WF_ROWS_SHELL_H: f32 = 7.0 * WF_ROW_H + 6.0 * WF_ROW_GAP;
+const WF_UPPER_H: f32 = WF_AXIS_H + WF_WRAP_GAP + WF_ROWS_SHELL_H;
+const SPAN_ROW_H: f32 = 11.5;
+const SPAN_PT: f32 = 0.5;
+const SPAN_GAP: f32 = 1.0;
+/// Outer Stages chrome: `3 pt` top pad + `25 pt` header + `0.5 pt` rule + `24 pt` cache footer.
+const STAGES_CHROME_H: f32 = 52.5;
+
+#[cfg(test)]
+thread_local! {
+    static STAGE_COL_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[inline]
-fn truncate_ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
-    text(content)
-        .font(font)
-        .color(color)
-        .truncate()
-        .shrink()
-        .min_w(0.0)
-        .dir(Direction::Ltr)
+#[cfg(test)]
+pub(crate) fn stage_col_builds() -> u64 {
+    STAGE_COL_BUILDS.get()
 }
 
+/// Fixed vertical height reserved for `max_spans` inline `↳` host blame rows.
 #[inline]
-fn pct_of(ms: f64, denom: f64) -> u32 {
-    if denom > 0.0 {
-        ((ms / denom) * 100.0).round().clamp(0.0, 100.0) as u32
+pub(crate) const fn reserved_blame_h(max_spans: usize) -> f32 {
+    if max_spans == 0 {
+        0.0
     } else {
-        0
+        SPAN_PT + (max_spans as f32) * SPAN_ROW_H + (max_spans.saturating_sub(1) as f32) * SPAN_GAP
     }
 }
 
-fn hash_waterfall(wf: &WaterfallData) -> u64 {
-    let mut h = DefaultHasher::new();
-    wf.has_data.hash(&mut h);
-    wf.budget_pct.hash(&mut h);
-    wf.culprit_mask.hash(&mut h);
-    wf.budget_ms.to_bits().hash(&mut h);
-    wf.total_ms.to_bits().hash(&mut h);
-    wf.unattr_ms.to_bits().hash(&mut h);
-    format_1_key(Some(wf.budget_ms)).hash(&mut h);
-    format_1_key(Some(wf.total_ms)).hash(&mut h);
-    format_2_key(Some(wf.unattr_ms)).hash(&mut h);
-    for ms in wf.stages {
-        ms.to_bits().hash(&mut h);
-        format_2_key(Some(ms)).hash(&mut h);
-    }
-    h.finish()
-}
-
-/// Formats a compact whole-percent cache readout (`"94%"` / `"—"`), cold when `< 85%` at `>= 50`.
-pub(crate) fn format_cache_whole(counts: CacheCounts) -> (String, bool) {
-    match counts.hit_rate().filter(|r| r.is_finite()) {
-        Some(rate) => {
-            let pct = (rate * 100.0).clamp(0.0, 100.0);
-            let cold = counts.total() >= 50 && pct < 85.0;
-            (format!("{pct:.0}%"), cold)
-        }
-        None => ("—".to_owned(), false),
-    }
-}
-
-pub(crate) fn format_cache_tooltip(name: &str, counts: CacheCounts) -> String {
-    let total = counts.total();
-    match counts.hit_rate().filter(|r| r.is_finite()) {
-        Some(rate) => {
-            let pct = (rate * 100.0).clamp(0.0, 100.0);
-            format!("{name} · {}/{total} hits ({pct:.1}%)", counts.hits)
-        }
-        None => format!("{name} · no samples yet"),
-    }
-}
-
-/// Ranks spans descending by duration (stable on original index) and formats Top 5 + `topSystem` tooltip.
-pub(crate) fn rank_host_spans<'a>(
-    spans: &'a [PerfSpanEntry<'a>],
-    limit: usize,
-) -> Vec<&'a PerfSpanEntry<'a>> {
-    let mut indexed: Vec<(usize, &'a PerfSpanEntry<'a>)> = spans.iter().enumerate().collect();
-    if limit == 0 || indexed.is_empty() {
-        return Vec::new();
-    }
-    if indexed.len() > limit {
-        indexed.select_nth_unstable_by_key(limit - 1, |&(idx, sp)| {
-            (std::cmp::Reverse(sp.duration_us), idx)
-        });
-        indexed.truncate(limit);
-    }
-    indexed.sort_unstable_by_key(|&(idx, sp)| (std::cmp::Reverse(sp.duration_us), idx));
-    indexed.into_iter().map(|(_, sp)| sp).collect()
-}
-
-pub(crate) fn format_host_spans_tooltip(
-    spans: &[PerfSpanEntry<'_>],
-    top_system: Option<(&'static str, u32)>,
-) -> String {
-    let top5 = rank_host_spans(spans, 5);
-    let mut out = String::with_capacity(192);
-    out.push_str("Top host spans");
-    for sp in &top5 {
-        out.push('\n');
-        if let Some(st) = sp.stage {
-            out.push_str(st);
-            out.push('/');
-        }
-        out.push_str(sp.name);
-        write!(out, " — {:.2} ms", sp.duration_ms()).ok();
-        if let Some(pct) = sp.share_pct.filter(|v| v.is_finite()) {
-            write!(out, " ({}%)", pct.round().clamp(0.0, 100.0) as u32).ok();
-        }
-    }
-    if let Some((sys, us)) = top_system.filter(|(s, _)| !s.is_empty()) {
-        write!(
-            out,
-            "\nTop system: {sys} ({:.2} ms)",
-            f64::from(us) / 1_000.0
-        )
-        .ok();
-    }
-    out
-}
-
-/// Display name for the top span row, appending `› {top_system}` when distinct.
-pub(crate) fn format_top_span_label(
-    name: &str,
-    idx: usize,
-    top_system: Option<(&'static str, u32)>,
-) -> String {
-    if idx == 0
-        && let Some((sys, _)) = top_system
-        && !sys.is_empty()
-        && sys != name
-        && !name.contains(sys)
-    {
-        return format!("{name} › {sys}");
-    }
-    name.to_owned()
-}
-
+/// Exact minimum vertical height required by [`render_stage_section`] for `max_spans` blame rows
+/// so callers never allow the blame slot to intrude into the cache footer.
 #[inline]
-fn cache_key(c: CacheCounts) -> ((u64, bool), u64, u64) {
-    (format_cache_pct_key(c), c.hits, c.misses)
+pub(crate) const fn required_stages_h(max_spans: usize) -> f32 {
+    let blame = reserved_blame_h(max_spans);
+    let body = WF_BODY_PT
+        + WF_UPPER_H
+        + if max_spans > 0 {
+            WF_WRAP_GAP + blame
+        } else {
+            0.0
+        }
+        + WF_BODY_PB;
+    STAGES_CHROME_H + body
 }
 
 #[derive(Hash)]
@@ -171,18 +89,18 @@ struct StageColKey {
     theme: PerfTheme,
     layout: PerfLayout,
     mode: StageMode,
+    observer_id: usize,
     action_sink_id: usize,
-    col_w_bits: u32,
-    body_h_bits: u32,
-    trailing_reserve_bits: u32,
+    col_w_half_px: u32,
+    body_h_half_px: u32,
+    trailing_reserve_half_px: u32,
     max_host_spans: usize,
     wf_digest: u64,
-    has_host_span_table: bool,
     spans_digest: u64,
-    top_system: Option<(&'static str, u32)>,
-    memo_cache: ((u64, bool), u64, u64),
-    paint_cache: ((u64, bool), u64, u64),
-    app_cache: ((u64, bool), u64, u64),
+    top_system: Option<(&'static str, u32, bool)>,
+    memo_cache: CacheKey,
+    paint_cache: CacheKey,
+    app_cache: CacheKey,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -199,61 +117,106 @@ pub(crate) fn render_stage_section<S: 'static>(
     } else {
         ("bf", "bf-stages", "bf-sbody", "bf-caches")
     };
+    // Blame slot stays permanently reserved even when no host span table is registered.
+    let _ = ctx.has_host_span_table;
     let theme = &ctx.theme;
     let w = &ctx.snapshot.window;
     let mode = ctx.stage_mode;
     let wf = resolve_waterfall(w, mode, ctx.pace.vsync_ms);
-    let inner_w = (col_w - 24.0).max(140.0);
-    let track_w = (inner_w - LABEL_COL_W - MS_COL_W - ROW_GAP_X * 2.0).max(40.0);
-    let wf_digest = hash_waterfall(&wf);
-    let spans_digest = hash_spans(ctx.resolved_spans);
-    let memo_cache = cache_key(w.caches.memo);
-    let paint_cache = cache_key(w.caches.paint);
-    let app_cache = cache_key(w.caches.app);
+    let qwf = QWaterfall::from_waterfall(&wf);
+    let q_wf = qwf.to_display_waterfall();
+
+    let col_w_half_px = quantize_half_px(col_w);
+    let body_h_half_px = quantize_half_px(avail_body_h);
+    let trailing_reserve_half_px = quantize_half_px(trailing_reserve.max(0.0));
+    let q_col_w = (col_w_half_px as f32) * 0.5;
+    let q_trailing_reserve = (trailing_reserve_half_px as f32) * 0.5;
+    let q_inner_w = (q_col_w - 24.0).max(140.0);
+    let track_w_half_px =
+        quantize_half_px((q_inner_w - LABEL_COL_W - MS_COL_W - ROW_GAP_X * 2.0).max(40.0));
+    let q_track_w = (track_w_half_px as f32) * 0.5;
+
+    if wf.has_data {
+        ctx.observer
+            .stage_shapes(layout)
+            .sync(&wf, &qwf, &q_wf, track_w_half_px, theme);
+    }
+
+    let wf_digest = qwf.digest();
+    let (q_spans, q_spans_len) = compute_top_spans(ctx.resolved_spans);
+    let q_spans_slice = &q_spans[..q_spans_len];
+    let spans_digest = hash_spans(q_spans_slice);
+    let q_top_system = ctx
+        .host_spans_top_system
+        .map(|(sys, us)| (sys, quantize_hundredth_ms(f64::from(us) / 1_000.0), us > 0));
+    let memo_cache = compute_cache_key(w.caches.memo);
+    let paint_cache = compute_cache_key(w.caches.paint);
+    let app_cache = compute_cache_key(w.caches.app);
+    let observer_id = ctx.observer.identity();
+
     let stages_ver = StageColKey {
         theme: *theme,
         layout,
         mode,
+        observer_id,
         action_sink_id: ctx.on_action.identity(),
-        col_w_bits: f32_canon_bits(col_w),
-        body_h_bits: f32_canon_bits(avail_body_h),
-        trailing_reserve_bits: f32_canon_bits(trailing_reserve.max(0.0)),
+        col_w_half_px,
+        body_h_half_px,
+        trailing_reserve_half_px,
         max_host_spans,
         wf_digest,
-        has_host_span_table: ctx.has_host_span_table,
         spans_digest,
-        top_system: ctx.host_spans_top_system,
+        top_system: q_top_system,
         memo_cache,
         paint_cache,
         app_cache,
     };
 
     rune::memo(stages_key, stages_ver, || {
-        // Header (25 pt): `Stages  {total:.1} ms · {budget_pct}%` left; whisper-ghost `Avg | Spike` right.
-        let mut hdr_left = row()
-            .gap(6.0)
-            .items_center()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .clip_soft(0.0)
-            .child(nowrap_ltr("Stages", typo::SECTION_TITLE, theme.text_muted).shrink_by(0.0));
-        if wf.has_data {
-            let total_lbl = format!("{} ms", format_1(Some(wf.total_ms)));
-            let pct_color = if wf.budget_pct > 100 {
-                theme.vermilion
-            } else {
-                theme.text_faint
-            };
-            hdr_left = hdr_left
-                .child(nowrap_ltr(total_lbl, typo::META_MED, theme.text_chrome).shrink_by(0.0))
-                .child(
-                    nowrap_ltr(format!("· {}%", wf.budget_pct), typo::MICRO, pct_color)
-                        .shrink_by(0.0),
-                );
-        }
+        #[cfg(test)]
+        STAGE_COL_BUILDS.with(|c| c.set(c.get().wrapping_add(1)));
 
-        let mut hdr_right = row()
+        // Header (25 pt): shed secondary `%` and total `ms` cleanly before `Stages` clips.
+        // Right side holds `Avg | Spike` (~68 pt) + header gap (6 pt) + optional dock reserve + gap (4 pt).
+        let right_overhead = if q_trailing_reserve > 0.0 { 80.0 } else { 76.0 };
+        let hdr_left_avail = (q_inner_w - q_trailing_reserve - right_overhead).max(0.0);
+        let show_title = hdr_left_avail >= 44.0;
+        let show_total = show_title && hdr_left_avail >= 96.0;
+        let show_pct = show_total && hdr_left_avail >= 138.0;
+
+        let readout = (qwf.has_data && show_total).then(|| {
+            let total_lbl = format!("{} ms", format_1(Some(q_wf.total_ms)));
+            let mut r = row()
+                .gap(HEADER_NOTE_GAP)
+                .items_baseline()
+                .shrink_by(0.0)
+                .child(nowrap_ltr(total_lbl, typo::HEADER_VALUE, theme.text_chrome));
+            if show_pct {
+                let (pct_font, pct_color) = if qwf.budget_pct > 100 {
+                    (typo::HEADER_NOTE_MED, theme.vermilion)
+                } else {
+                    (typo::HEADER_NOTE, theme.text_faint)
+                };
+                r = r.child(nowrap_ltr(
+                    format!("· {}%", qwf.budget_pct),
+                    pct_font,
+                    pct_color,
+                ));
+            }
+            r
+        });
+        let hdr_left = header_left_cluster(
+            [key_prefix, "-shdr-l"].concat(),
+            show_title.then_some("Stages"),
+            readout,
+            theme,
+        )
+        .grow(1.0)
+        .help(format_waterfall_tooltip(&q_wf))
+        .help_delay(0.0)
+        .help_side(Side::Top);
+
+        let hdr_right = row()
             .gap(2.0)
             .items_center()
             .shrink_by(0.0)
@@ -262,7 +225,7 @@ pub(crate) fn render_stage_section<S: 'static>(
                 ctx,
                 "Avg",
                 "Average stage durations",
-                "Rolling mean stage durations",
+                "Average stage breakdown\nRolling mean over recent frames",
                 Some(mode == StageMode::Avg),
                 None,
                 PerfAction::SetStageMode(StageMode::Avg),
@@ -272,98 +235,72 @@ pub(crate) fn render_stage_section<S: 'static>(
                 ctx,
                 "Spike",
                 "Spike stage durations",
-                "Worst captured frame stage breakdown",
+                "Spike stage breakdown\nWorst captured frame in window",
                 Some(mode == StageMode::Spike),
                 None,
                 PerfAction::SetStageMode(StageMode::Spike),
             ));
-        if trailing_reserve > 0.0 {
-            hdr_right = hdr_right.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
-        }
 
-        let header = row()
-            .key([key_prefix, "-shdr"].concat())
-            .w_full()
-            .h(25.0)
-            .px(12.0)
-            .items_center()
-            .justify_between()
-            .gap(6.0)
-            .shrink_by(0.0)
-            .child(hdr_left)
-            .child(hdr_right);
+        let header = section_header(
+            [key_prefix, "-shdr"].concat(),
+            hdr_left,
+            Some(hdr_right),
+            q_trailing_reserve,
+        );
 
-        // Body: Axis + 6 chronological waterfall rows (+ optional Unattr hatch) + continuous vertical
-        // dashed vsync hairline + inline `↳` top host span row(s).
+        // Body: invariant top-anchored waterfall upper area (fixed `WF_UPPER_H` for empty and
+        // populated states, with fixed 7-row `rows_shell`) + permanently reserved blame slot.
         let body_ver = (
             mode,
+            observer_id,
             wf_digest,
-            f32_canon_bits(track_w),
-            f32_canon_bits(avail_body_h),
+            track_w_half_px,
             max_host_spans,
-            ctx.has_host_span_table,
             spans_digest,
-            ctx.host_spans_top_system,
+            q_top_system,
             *theme,
         );
         let body = rune::memo(body_key, body_ver, || {
-            let inner = if !wf.has_data {
-                let empty = if mode == StageMode::Spike {
-                    "No spike breakdown yet"
-                } else {
-                    "Waiting for stage samples"
-                };
-                col().w_full().grow(1.0).center().child(nowrap_ltr(
-                    empty,
-                    typo::MICRO,
-                    theme.text_faint,
-                ))
-            } else {
-                render_waterfall_body(
-                    key_prefix,
-                    &wf,
-                    track_w,
-                    avail_body_h,
-                    ctx.resolved_spans,
-                    ctx.host_spans_top_system,
-                    ctx.has_host_span_table,
-                    max_host_spans,
-                    theme,
-                )
-            };
-            let pad_y = if avail_body_h < 104.0 { 2.0 } else { 3.0 };
+            let inner = render_waterfall_body(
+                key_prefix,
+                mode,
+                &qwf,
+                &q_wf,
+                q_track_w,
+                ctx.observer.stage_shapes(layout),
+                q_spans_slice,
+                q_top_system,
+                max_host_spans,
+                theme,
+            );
             col()
                 .key(body_key)
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .px(12.0)
-                .py(pad_y)
-                .justify_center()
+                .pt(WF_BODY_PT)
+                .pb(WF_BODY_PB)
                 .child(inner)
         });
 
-        // Footer (24 pt): `Memo {memo}% · Paint {paint}% · App {app}%` with exact hits/total tooltips.
+        // Footer (24 pt): `Memo {memo}% · Paint {paint}% · App {app}%` with quantized rate tooltips.
         let caches_ver = (memo_cache, paint_cache, app_cache, *theme);
         let footer = rune::memo(caches_key, caches_ver, || {
             let (memo_s, memo_cold) = format_cache_whole(w.caches.memo);
             let (paint_s, paint_cold) = format_cache_whole(w.caches.paint);
             let (app_s, app_cold) = format_cache_whole(w.caches.app);
             let item = |key: String, lbl: &'static str, val: String, cold: bool, tip: String| {
-                row()
-                    .key(key)
-                    .gap(4.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .help(tip)
-                    .help_delay(0.0)
-                    .help_side(Side::Top)
-                    .child(nowrap_ltr(lbl, typo::MICRO, theme.text_faint))
-                    .child(nowrap_ltr(
-                        val,
-                        typo::META_MED,
-                        if cold { theme.amber } else { theme.text_chrome },
-                    ))
+                metric_pair(
+                    key,
+                    lbl,
+                    val,
+                    if cold { theme.amber } else { theme.text_chrome },
+                    theme,
+                )
+                .help(tip)
+                .help_delay(0.0)
+                .help_side(Side::Top)
             };
             row()
                 .key(caches_key)
@@ -413,382 +350,279 @@ pub(crate) fn render_stage_section<S: 'static>(
 #[allow(clippy::too_many_arguments)]
 fn render_waterfall_body(
     key_prefix: &str,
-    wf: &WaterfallData,
+    mode: StageMode,
+    qwf: &QWaterfall,
+    q_wf: &crate::ui::waterfall::WaterfallData,
     track_w: f32,
-    avail_body_h: f32,
-    spans: &[PerfSpanEntry<'_>],
-    top_system: Option<(&'static str, u32)>,
-    has_span_table: bool,
+    stage_shapes: &StageShapes,
+    q_spans: &[PerfSpanEntry<'_>],
+    q_top_system: Option<(&'static str, u32, bool)>,
     max_host_spans: usize,
     theme: &PerfTheme,
 ) -> El {
-    let scale_max = wf.scale_max();
-    let line_frac = wf.budget_line_frac();
-    let label_frac = wf.budget_label_frac();
-    let has_unattr = wf.unattr_ms > 0.0;
-    let has_culprits = wf.has_culprits();
-    let max_stage_ms = wf.stages.iter().copied().fold(0.0f64, f64::max);
-    let tight = avail_body_h < 104.0;
-    let axis_h = if has_unattr || tight {
-        10.5f32
+    let upper = if !qwf.has_data {
+        let empty = if mode == StageMode::Spike {
+            "No spike breakdown yet"
+        } else {
+            "Waiting for stage samples"
+        };
+        col()
+            .key([key_prefix, "-wf-empty"].concat())
+            .w_full()
+            .h(WF_UPPER_H)
+            .shrink_by(0.0)
+            .center()
+            .child(nowrap_ltr(empty, typo::MICRO, theme.text_faint))
     } else {
-        11.0f32
-    };
+        let label_frac = q_wf.budget_label_frac();
+        let has_unattr = qwf.has_unattr();
+        let has_culprits = q_wf.has_culprits();
 
-    // Axis: `0` flush left of track; `{vsync:.1} ms` centered above clamped label position.
-    let vsync_lbl = format!("{} ms", format_1(Some(wf.budget_ms)));
-    let lbl_box_w = 40.0f32;
-    let budget_x = label_frac * track_w;
-    let budget_left = (budget_x - lbl_box_w * 0.5).clamp(10.0, (track_w - lbl_box_w).max(10.0));
-    let axis_track = el()
-        .grow(1.0)
-        .min_w(0.0)
-        .h(axis_h)
-        .child(el().pin(Some(0.0), Some(0.0), None, None).child(nowrap_ltr(
-            "0",
-            typo::AXIS,
-            theme.text_faint,
-        )))
-        .child(
-            row()
-                .key([key_prefix, "-wf-budget-lbl"].concat())
-                .pin(Some(budget_left), Some(0.0), None, None)
-                .w(lbl_box_w)
-                .h(axis_h)
-                .center()
-                .child(nowrap_ltr(vsync_lbl, typo::AXIS, theme.text_muted)),
-        );
-    let axis_row = row()
-        .key([key_prefix, "-wf-axis"].concat())
-        .w_full()
-        .h(axis_h)
-        .gap(ROW_GAP_X)
-        .items_center()
-        .shrink_by(0.0)
-        .child(el().size(LABEL_COL_W, 1.0).shrink_by(0.0))
-        .child(axis_track)
-        .child(el().size(MS_COL_W, 1.0).shrink_by(0.0));
-
-    // 6 fixed chronological rows (+ optional 7th hatched `Unattr` row when `unattr_ms >= 0.05 ms`).
-    // Sized so 6 rows + Unattr + inline `↳` span fit inside 105.5 pt at 166 pt BottomFull.
-    let (row_h, row_gap) = if has_unattr {
-        (10.0f32, 1.5f32)
-    } else if tight {
-        (10.5f32, 1.5f32)
-    } else {
-        (11.5f32, 1.5f32)
-    };
-    let mut rows_shell = col()
-        .key([key_prefix, "-wf-rows"].concat())
-        .w_full()
-        .gap(row_gap)
-        .shrink_by(0.0);
-
-    let mut cursor = 0.0f64;
-    for (idx, &label) in WATERFALL_STAGE_LABELS.iter().enumerate() {
-        let ms = wf.stages[idx];
-        let left_frac = (cursor / scale_max) as f32;
-        let width_frac = if ms > 0.0 {
-            (ms / scale_max) as f32
-        } else {
-            0.0
-        };
-        cursor += ms;
-
-        let is_culprit = wf.culprit_mask[idx];
-        let is_calm_peak = !has_culprits && ms > 0.0 && (ms - max_stage_ms).abs() <= 1e-9;
-        let seg_fill = if is_culprit {
-            theme.vermilion
-        } else if is_calm_peak {
-            theme.stage_peak()
-        } else if ms > 0.25 {
-            theme.stage_mid()
-        } else {
-            theme.stage_low()
-        };
-        let (lbl_font, lbl_color) = if is_culprit {
-            (typo::ROW_LABEL_NARROW_MED, theme.text_chrome)
-        } else if ms > 0.0 {
-            (typo::ROW_LABEL_NARROW, theme.text_muted)
-        } else {
-            (typo::ROW_LABEL_NARROW, theme.text_faint)
-        };
-        let val_color = if is_culprit {
-            theme.vermilion
-        } else if ms > 0.0 {
-            theme.text_chrome
-        } else {
-            theme.text_faint
-        };
-        let pct = pct_of(ms, wf.total_ms);
-        let tip = if is_culprit {
-            format!(
-                "{label} · {} ms ({pct}%) · Culprit: removing culprit set brings work ≤ {} ms",
-                format_2(Some(ms)),
-                format_1(Some(wf.budget_ms))
-            )
-        } else if has_culprits {
-            format!(
-                "{label} · {} ms ({pct}%) · Not a budget culprit",
-                format_2(Some(ms))
-            )
-        } else {
-            format!(
-                "{label} · {} ms ({pct}%) · Within {} ms vsync budget",
-                format_2(Some(ms)),
-                format_1(Some(wf.budget_ms))
-            )
-        };
-
-        let track = el()
+        // Axis: `0` flush left of track; `{vsync:.1} ms` centered above clamped label position.
+        let vsync_lbl = format!("{} ms", format_1(Some(q_wf.budget_ms)));
+        let lbl_box_w = 40.0f32;
+        let budget_x = label_frac * track_w;
+        let budget_left = (budget_x - lbl_box_w * 0.5).clamp(10.0, (track_w - lbl_box_w).max(10.0));
+        let axis_track = el()
             .grow(1.0)
             .min_w(0.0)
-            .h(6.5)
-            .radius(2.0)
-            .clip_rounded(2.0)
-            .fill(theme.surface_1)
-            .shape_with(move |size, _| {
-                build_waterfall_segment_shape(size, left_frac, width_frac, seg_fill)
-            });
-
-        let wf_row = row()
-            .key(format!("{key_prefix}-wf-{idx}"))
+            .h(WF_AXIS_H)
+            .child(el().pin(Some(0.0), Some(0.0), None, None).child(nowrap_ltr(
+                "0",
+                typo::AXIS,
+                theme.text_faint,
+            )))
+            .child(
+                row()
+                    .key([key_prefix, "-wf-budget-lbl"].concat())
+                    .pin(Some(budget_left), Some(0.0), None, None)
+                    .w(lbl_box_w)
+                    .h(WF_AXIS_H)
+                    .center()
+                    .child(nowrap_ltr(vsync_lbl, typo::AXIS, theme.text_muted)),
+            );
+        let axis_row = row()
+            .key([key_prefix, "-wf-axis"].concat())
             .w_full()
-            .h(row_h)
+            .h(WF_AXIS_H)
             .gap(ROW_GAP_X)
             .items_center()
             .shrink_by(0.0)
-            .help(tip)
-            .help_delay(0.0)
-            .help_side(Side::Top)
-            .child(
-                row()
-                    .w(LABEL_COL_W)
-                    .shrink_by(0.0)
-                    .items_center()
-                    .child(nowrap_ltr(label, lbl_font, lbl_color)),
-            )
-            .child(track)
-            .child(right_cell(
-                MS_COL_W,
-                nowrap_ltr(format_2(Some(ms)), typo::ROW_VALUE_NARROW, val_color),
-            ));
-        rows_shell = rows_shell.child(wf_row);
-    }
+            .child(el().size(LABEL_COL_W, 1.0).shrink_by(0.0))
+            .child(axis_track)
+            .child(el().size(MS_COL_W, 1.0).shrink_by(0.0));
 
-    if has_unattr {
-        let left_frac = (cursor / scale_max) as f32;
-        let width_frac = (wf.unattr_ms / scale_max) as f32;
-        let is_culprit = wf.culprit_mask[6];
-        let (bg, stroke) = if is_culprit {
-            (theme.vermilion_soft(), theme.vermilion)
-        } else {
-            (theme.surface_2(), theme.hatch_stroke())
-        };
-        let (lbl_font, lbl_color) = if is_culprit {
-            (typo::ROW_LABEL_NARROW_MED, theme.text_chrome)
-        } else {
-            (typo::ROW_LABEL_NARROW, theme.text_muted)
-        };
-        let val_color = if is_culprit {
-            theme.vermilion
-        } else {
-            theme.text_muted
-        };
-        let pct = pct_of(wf.unattr_ms, wf.total_ms);
-        let tip = format!(
-            "Unattributed · {} ms ({pct}%) · Frame work outside timed stage boundaries",
-            format_2(Some(wf.unattr_ms))
-        );
-        let track = el()
-            .grow(1.0)
-            .min_w(0.0)
-            .h(6.5)
-            .radius(2.0)
-            .clip_rounded(2.0)
-            .fill(theme.surface_1)
-            .shape_with(move |size, _| {
-                build_waterfall_hatch_shape(size, left_frac, width_frac, bg, stroke)
-            });
-        rows_shell = rows_shell.child(
-            row()
-                .key([key_prefix, "-wf-unattr"].concat())
-                .w_full()
-                .h(row_h)
-                .gap(ROW_GAP_X)
-                .items_center()
-                .shrink_by(0.0)
-                .help(tip)
-                .help_delay(0.0)
-                .help_side(Side::Top)
-                .child(
-                    row()
-                        .w(LABEL_COL_W)
-                        .shrink_by(0.0)
-                        .items_center()
-                        .child(nowrap_ltr("Unattr", lbl_font, lbl_color)),
-                )
-                .child(track)
-                .child(right_cell(
-                    MS_COL_W,
-                    nowrap_ltr(
-                        format_2(Some(wf.unattr_ms)),
-                        typo::ROW_VALUE_NARROW,
-                        val_color,
-                    ),
-                )),
-        );
-    }
+        // Fixed 7-row container so showing/hiding `Unattr` never shifts `Runtime`–`Encode` or blame.
+        let mut rows_shell = col()
+            .key([key_prefix, "-wf-rows"].concat())
+            .w_full()
+            .h(WF_ROWS_SHELL_H)
+            .gap(WF_ROW_GAP)
+            .shrink_by(0.0);
 
-    // ONE continuous vertical dashed vsync hairline spanning all active waterfall tracks.
-    let hairline_color = theme.border_strong();
-    let budget_overlay = el()
-        .key([key_prefix, "-wf-hairline"].concat())
-        .pin(
-            Some(LABEL_COL_W + ROW_GAP_X),
-            Some(-1.0),
-            Some(MS_COL_W + ROW_GAP_X),
-            Some(-1.0),
-        )
-        .shape_with(move |size, scale| {
-            build_budget_hairline_shape(size, scale, line_frac, hairline_color)
-        });
-    rows_shell = rows_shell.child(budget_overlay);
-
-    let mut wrap = col()
-        .key([key_prefix, "-wf-wrap"].concat())
-        .w_full()
-        .gap(1.5)
-        .shrink_by(0.0)
-        .child(axis_row)
-        .child(rows_shell);
-
-    // Inline `↳` Top Host Span row(s) directly below `Encode`, decimal-aligned with the 38 pt ms column.
-    // Sheds gracefully when compressed to the 156 pt floor with an active Unattr row so zero rows clip.
-    let eff_max_spans = if has_unattr && tight {
-        0
-    } else {
-        max_host_spans
-    };
-    let span_row_h = if has_unattr { 11.0f32 } else { 11.5f32 };
-    let span_pt = if has_unattr { 0.5f32 } else { 1.0f32 };
-    if eff_max_spans > 0 {
-        let ranked = rank_host_spans(spans, eff_max_spans);
-        if !ranked.is_empty() {
-            let tip = format_host_spans_tooltip(spans, top_system);
-            let mut sp_col = col()
-                .key([key_prefix, "-hspans"].concat())
-                .w_full()
-                .pt(span_pt)
-                .gap(1.0)
-                .shrink_by(0.0);
-            for (idx, sp) in ranked.into_iter().enumerate() {
-                let ms = sp.duration_ms();
-                let hot = wf.is_span_hot(sp.stage, ms);
-                let arrow_col = if hot {
-                    theme.vermilion
-                } else {
-                    theme.text_faint
-                };
-                let name_col = if hot {
-                    theme.text_chrome
-                } else {
-                    theme.text_faint
-                };
-                let name_font = if hot {
-                    typo::ROW_LABEL_NARROW_MED
-                } else {
-                    typo::ROW_LABEL_NARROW
-                };
-                let val_col = if hot {
-                    theme.vermilion
-                } else {
-                    theme.text_muted
-                };
-                let display_name = format_top_span_label(sp.name, idx, top_system);
-                let left = row()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .items_center()
-                    .child(nowrap_ltr("↳", typo::ROW_LABEL_NARROW, arrow_col).shrink_by(0.0))
-                    .child(truncate_ltr(display_name, name_font, name_col).grow(1.0));
-                sp_col = sp_col.child(
-                    row()
-                        .key(format!("{key_prefix}-hsp-{idx}"))
-                        .w_full()
-                        .h(span_row_h)
-                        .gap(ROW_GAP_X)
-                        .items_center()
-                        .shrink_by(0.0)
-                        .help(tip.clone())
-                        .help_delay(0.0)
-                        .help_side(Side::Top)
-                        .child(left)
-                        .child(right_cell(
-                            MS_COL_W,
-                            nowrap_ltr(format_2(Some(ms)), typo::ROW_VALUE_NARROW, val_col),
-                        )),
-                );
-            }
-            wrap = wrap.child(sp_col);
-        } else if let Some((sys, us)) = top_system.filter(|(s, u)| !s.is_empty() && *u > 0) {
-            let ms = f64::from(us) / 1_000.0;
-            let hot = wf.is_span_hot(Some("runtime"), ms);
-            let arrow_col = if hot {
-                theme.vermilion
+        for (idx, &label) in WATERFALL_STAGE_LABELS.iter().enumerate() {
+            let ms = q_wf.stages[idx];
+            let active = qwf.stage_nonzero(idx);
+            let is_culprit = qwf.culprit_mask[idx];
+            let (lbl_font, lbl_color) = if is_culprit {
+                (typo::ROW_LABEL_NARROW_MED, theme.text_chrome)
+            } else if active {
+                (typo::ROW_LABEL_NARROW, theme.text_muted)
             } else {
-                theme.text_faint
+                (typo::ROW_LABEL_NARROW, theme.text_faint)
             };
-            let name_col = if hot {
+            let val_color = if is_culprit {
+                theme.vermilion
+            } else if active {
                 theme.text_chrome
             } else {
                 theme.text_faint
             };
-            let val_col = if hot {
+            let tip = rows::format_stage_row_tooltip(label, ms, q_wf, is_culprit, has_culprits);
+            let track = stage_shapes.segment_track_el(idx, theme.surface_1);
+            rows_shell = rows_shell.child(render_wf_row(
+                format!("{key_prefix}-wf-{idx}"),
+                label,
+                lbl_font,
+                lbl_color,
+                track,
+                ms,
+                val_color,
+                tip,
+                WF_ROW_H,
+                ROW_GAP_X,
+                LABEL_COL_W,
+                MS_COL_W,
+            ));
+        }
+
+        if has_unattr {
+            let is_culprit = qwf.culprit_mask[6];
+            let (lbl_font, lbl_color) = if is_culprit {
+                (typo::ROW_LABEL_NARROW_MED, theme.text_chrome)
+            } else {
+                (typo::ROW_LABEL_NARROW, theme.text_muted)
+            };
+            let val_color = if is_culprit {
                 theme.vermilion
             } else {
                 theme.text_muted
             };
-            let left = row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(3.0)
-                .items_center()
-                .child(nowrap_ltr("↳", typo::ROW_LABEL_NARROW, arrow_col).shrink_by(0.0))
-                .child(truncate_ltr(sys, typo::ROW_LABEL_NARROW, name_col).grow(1.0));
-            wrap = wrap.child(
-                row()
-                    .key([key_prefix, "-hsp-0"].concat())
-                    .w_full()
-                    .h(span_row_h)
-                    .pt(span_pt)
-                    .gap(ROW_GAP_X)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .help(format!("Top system: {sys} ({ms:.2} ms)"))
-                    .help_delay(0.0)
-                    .help_side(Side::Top)
-                    .child(left)
-                    .child(right_cell(
-                        MS_COL_W,
-                        nowrap_ltr(format_2(Some(ms)), typo::ROW_VALUE_NARROW, val_col),
-                    )),
+            let pct = rows::pct_of(q_wf.unattr_ms, q_wf.total_ms);
+            let tip = format!(
+                "Unattributed · {} ms ({pct}% of frame)\nWork outside timed stage boundaries",
+                format_2(Some(q_wf.unattr_ms)),
             );
-        } else if has_span_table {
-            wrap = wrap.child(
-                row()
-                    .key([key_prefix, "-hsp-empty"].concat())
-                    .w_full()
-                    .h(span_row_h)
-                    .pt(span_pt)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .child(nowrap_ltr("↳ —", typo::ROW_LABEL_NARROW, theme.text_faint)),
-            );
+            let track = stage_shapes.unattr_track_el(theme.surface_1);
+            rows_shell = rows_shell.child(render_wf_row(
+                [key_prefix, "-wf-unattr"].concat(),
+                "Unattr",
+                lbl_font,
+                lbl_color,
+                track,
+                q_wf.unattr_ms,
+                val_color,
+                tip,
+                WF_ROW_H,
+                ROW_GAP_X,
+                LABEL_COL_W,
+                MS_COL_W,
+            ));
         }
+
+        // ONE continuous vertical dashed vsync hairline spanning active waterfall tracks only.
+        let hairline_bottom = if has_unattr { -1.0 } else { WF_ROW_H };
+        let budget_overlay = stage_shapes.hairline_overlay_el(
+            key_prefix,
+            LABEL_COL_W + ROW_GAP_X,
+            MS_COL_W + ROW_GAP_X,
+            hairline_bottom,
+        );
+        rows_shell = rows_shell.child(budget_overlay);
+
+        col()
+            .w_full()
+            .h(WF_UPPER_H)
+            .gap(WF_WRAP_GAP)
+            .shrink_by(0.0)
+            .child(axis_row)
+            .child(rows_shell)
+    };
+
+    let mut wrap = col()
+        .key([key_prefix, "-wf-wrap"].concat())
+        .w_full()
+        .gap(WF_WRAP_GAP)
+        .shrink_by(0.0)
+        .child(upper);
+
+    // Permanently reserved fixed-height inline `↳` host span slot across empty, unattributed,
+    // calm, and breach states so zero vertical jitter occurs anywhere in Stages.
+    if max_host_spans > 0 {
+        let reserved_h = reserved_blame_h(max_host_spans);
+        let mut sp_col = col()
+            .key([key_prefix, "-hspans"].concat())
+            .w_full()
+            .h(reserved_h)
+            .pt(SPAN_PT)
+            .gap(SPAN_GAP)
+            .shrink_by(0.0)
+            .clip_soft(0.0)
+            .instant_changes();
+        let top_sys_us = q_top_system.map(|(s, c, _)| (s, c.saturating_mul(10)));
+        let ranked = if qwf.has_data {
+            &q_spans[..q_spans.len().min(max_host_spans)]
+        } else {
+            &[]
+        };
+        if !ranked.is_empty() {
+            let tip = format_host_spans_tooltip(q_spans, top_sys_us);
+            for (idx, sp) in ranked.iter().enumerate() {
+                let ms = sp.duration_ms();
+                let hot = q_wf.is_span_hot(sp.stage, ms);
+                let display_name = format_top_span_label(sp.name, idx, top_sys_us);
+                sp_col = sp_col.child(render_blame_row(
+                    format!("{key_prefix}-hsp-{idx}"),
+                    if hot {
+                        theme.vermilion
+                    } else {
+                        theme.text_faint
+                    },
+                    display_name,
+                    if hot {
+                        typo::ROW_LABEL_NARROW_MED
+                    } else {
+                        typo::ROW_LABEL_NARROW
+                    },
+                    if hot {
+                        theme.text_chrome
+                    } else {
+                        theme.text_faint
+                    },
+                    Some((
+                        format_2(Some(ms)),
+                        if hot {
+                            theme.vermilion
+                        } else {
+                            theme.text_muted
+                        },
+                    )),
+                    tip.clone(),
+                    SPAN_ROW_H,
+                    ROW_GAP_X,
+                    MS_COL_W,
+                ));
+            }
+        } else if qwf.has_data
+            && let Some((sys, hundredths, true)) =
+                q_top_system.filter(|(s, _, _)| !s.trim().is_empty())
+        {
+            let ms = f64::from(hundredths) / 100.0;
+            let hot = q_wf.is_span_hot(Some("runtime"), ms);
+            let sys_line = rows::format_top_system_line(sys, ms)
+                .unwrap_or_else(|| format!("Top system ({ms:.2} ms)"));
+            sp_col = sp_col.child(render_blame_row(
+                [key_prefix, "-hsp-0"].concat(),
+                if hot {
+                    theme.vermilion
+                } else {
+                    theme.text_faint
+                },
+                sys.trim(),
+                typo::ROW_LABEL_NARROW,
+                if hot {
+                    theme.text_chrome
+                } else {
+                    theme.text_faint
+                },
+                Some((
+                    format_2(Some(ms)),
+                    if hot {
+                        theme.vermilion
+                    } else {
+                        theme.text_muted
+                    },
+                )),
+                format!("Top host system\n{sys_line}"),
+                SPAN_ROW_H,
+                ROW_GAP_X,
+                MS_COL_W,
+            ));
+        } else {
+            sp_col = sp_col.child(render_blame_row(
+                [key_prefix, "-hsp-empty"].concat(),
+                theme.text_faint,
+                "—",
+                typo::ROW_LABEL_NARROW,
+                theme.text_faint,
+                None,
+                "Host span blame\nNo host spans recorded for this frame".to_owned(),
+                SPAN_ROW_H,
+                ROW_GAP_X,
+                MS_COL_W,
+            ));
+        }
+        wrap = wrap.child(sp_col);
     }
 
     wrap

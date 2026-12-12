@@ -42,26 +42,159 @@ pub(super) fn is_scroll_safe_layer(inst: &Instance) -> bool {
         && all_finite(inst.fill)
 }
 
-/// Validates every instance in `instances` for GPU scroll-blit safety and balanced layer scopes.
-/// Returns `Some(has_layers)` when safe, or `None` on any hazard (`BackdropBlur`, `Effect`,
-/// unknown kind, non-in-place layer, unbalanced layer markers, or non-finite geometry).
-pub(super) fn validate_stream(instances: &[Instance]) -> Option<bool> {
+/// Whether `inst` is a stationary enclosing `Kind::Layer` safe to keep matched across a GPU
+/// scroll blit over scrolling descendants: pointwise `Blend::SourceOver` / `BlendMode::Normal`
+/// without explicit isolation (`params[0] == 0.0`), no `El::cache` (`params[3] == 0.0`), and no
+/// circular cutout hole (`radii == [0.0; 4]`).
+#[inline]
+pub(super) fn is_stationary_enclosing_scroll_layer(inst: &Instance) -> bool {
+    is_scroll_safe_layer(inst)
+        && inst.params[3] == 0.0
+        && inst.radii == [0.0; 4]
+        && inst.params[0] == 0.0
+}
+
+/// Expands an axis-aligned instance's `rect ∩ clip` outward by `pad + 1.0` device pixels, clamped
+/// to `size`. Returns `None` on non-finite geometry or negative padding, `Some(None)` when empty.
+#[inline]
+pub(super) fn hazard_expanded_bounds(inst: &Instance, pad: f32, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
+    if !all_finite(inst.rect) || !all_finite(inst.clip) || !pad.is_finite() || pad < 0.0 {
+        return None;
+    }
+    let x0 = inst.rect[0].max(inst.clip[0]);
+    let y0 = inst.rect[1].max(inst.clip[1]);
+    let x1 = (inst.rect[0] + inst.rect[2]).min(inst.clip[2]);
+    let y1 = (inst.rect[1] + inst.rect[3]).min(inst.clip[3]);
+    if !(x1 > x0 && y1 > y0) {
+        return Some(None);
+    }
+    let m = pad + 1.0;
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let rx0 = (x0 - m).floor().clamp(0.0, w) as u32;
+    let ry0 = (y0 - m).floor().clamp(0.0, h) as u32;
+    let rx1 = (x1 + m).ceil().clamp(0.0, w) as u32;
+    let ry1 = (y1 + m).ceil().clamp(0.0, h) as u32;
+    Some((rx1 > rx0 && ry1 > ry0).then_some([rx0, ry0, rx1, ry1]))
+}
+
+/// Conservative device-pixel footprint of a `Kind::BackdropBlur` (`inst.rect` expanded by
+/// `ceil(3 * sigma) + 2 + 1` px, clamped to `size`), matching `backdrop_blur::plan_region` +
+/// `padded_edges_to_i32(..., 1.0, size)` in `rune-render` so disjointness guarantees
+/// `arm_damage_scroll_culled` accepts.
+#[inline]
+pub(super) fn backdrop_blur_expanded_bounds(inst: &Instance, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
+    let sigma = inst.params[0];
+    if !all_finite(inst.rect) || !all_finite(inst.clip) || !sigma.is_finite() || sigma < 0.0 {
+        return None;
+    }
+    let x0 = inst.rect[0];
+    let y0 = inst.rect[1];
+    let x1 = inst.rect[0] + inst.rect[2];
+    let y1 = inst.rect[1] + inst.rect[3];
+    if !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let m = (3.0 * sigma).ceil() + 3.0;
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let rx0 = (x0 - m).floor().clamp(0.0, w) as u32;
+    let ry0 = (y0 - m).floor().clamp(0.0, h) as u32;
+    let rx1 = (x1 + m).ceil().clamp(0.0, w) as u32;
+    let ry1 = (y1 + m).ceil().clamp(0.0, h) as u32;
+    Some((rx1 > rx0 && ry1 > ry0).then_some([rx0, ry0, rx1, ry1]))
+}
+
+/// Whether `inst` is an axis-aligned non-scroll-safe `Kind::Layer` (plain blur, `LAYER_MASK_PARAM`,
+/// or `LAYER_FADE_STOPS_PARAM`) whose footprint can be conservatively bounded in screen space when
+/// it stays stationary and disjoint from the scroll blit and dirty rects.
+#[inline]
+pub(super) fn edge_disjoint_layer_pad(inst: &Instance) -> Option<f32> {
+    if inst.kind() != Some(Kind::Layer)
+        || inst.is_affine_layer()
+        || inst.is_perspective_layer()
+        || inst.border[1] != 0.0
+        || !inst.params[2].is_finite()
+        || inst.params[2] < 0.0
+        || !all_finite(inst.rect)
+        || !all_finite(inst.clip)
+        || !all_finite(inst.radii)
+        || !all_finite(inst.fill)
+    {
+        return None;
+    }
+    if !(inst.params[3] == 0.0
+        || inst.params[3] == 1.0
+        || inst.params[3] == crate::render::LAYER_MASK_PARAM
+        || inst.params[3] == crate::render::LAYER_FADE_STOPS_PARAM)
+    {
+        return None;
+    }
+    Some((3.0 * inst.params[2]).ceil() + 2.0)
+}
+
+#[inline]
+fn overlaps_any(r: [u32; 4], regions: &[[u32; 4]]) -> bool {
+    regions.iter().any(|&reg| intersect_rect(r, reg).is_some())
+}
+
+#[inline]
+pub(super) fn expand_rect_clamped(r: [u32; 4], pad: f32, size: (u32, u32)) -> [u32; 4] {
+    let m = pad.max(0.0).ceil() as u32;
+    [
+        r[0].saturating_sub(m),
+        r[1].saturating_sub(m),
+        r[2].saturating_add(m).min(size.0),
+        r[3].saturating_add(m).min(size.1),
+    ]
+}
+
+/// Validates `instances` for GPU scroll-blit safety and balanced layer scopes across the full stream.
+///
+/// Well-formed, finite `BackdropBlur` records and axis-aligned non-scroll-safe `Kind::Layer` scopes
+/// (`LAYER_MASK_PARAM`, `LAYER_FADE_STOPS_PARAM`, or plain blurred layers) anywhere in the stream
+/// are flagged via the second tuple element so later stages verify they are stationary, carve any
+/// border-hugging obstacles off `dst_rect`, and reject any overlap with `[dst_rect, src_rect] ∪ draw_xy`.
+pub(super) fn validate_stream(instances: &[Instance], size: (u32, u32)) -> Option<(bool, bool)> {
     let mut depth = 0usize;
     let mut has_layers = false;
+    let mut has_hazards = false;
+    let mut disjoint_layer: Option<(usize, f32)> = None;
+
     for inst in instances {
         match inst.kind() {
             Some(Kind::Layer) => {
-                if !is_scroll_safe_layer(inst) {
-                    return None;
+                if let Some((open_depth, outer_pad)) = disjoint_layer {
+                    let pad = edge_disjoint_layer_pad(inst)?;
+                    let total_pad = outer_pad + pad;
+                    let _ = hazard_expanded_bounds(inst, total_pad, size)?;
+                    disjoint_layer = Some((open_depth, total_pad));
+                    depth += 1;
+                    has_layers = true;
+                } else if is_scroll_safe_layer(inst) {
+                    depth += 1;
+                    has_layers = true;
+                } else {
+                    let pad = edge_disjoint_layer_pad(inst)?;
+                    let _ = hazard_expanded_bounds(inst, pad, size)?;
+                    disjoint_layer = Some((depth, pad));
+                    has_hazards = true;
+                    depth += 1;
+                    has_layers = true;
                 }
-                depth += 1;
-                has_layers = true;
             }
             Some(Kind::LayerEnd) => {
                 depth = depth.checked_sub(1)?;
                 has_layers = true;
+                if let Some((open_depth, _)) = disjoint_layer
+                    && open_depth == depth
+                {
+                    disjoint_layer = None;
+                }
             }
-            Some(Kind::BackdropBlur | Kind::Effect) | None => return None,
+            Some(Kind::BackdropBlur) => {
+                let _ = backdrop_blur_expanded_bounds(inst, size)?;
+                has_hazards = true;
+            }
+            Some(Kind::Effect) | None => return None,
             Some(kind) => {
                 if !all_finite(inst.rect) || !all_finite(inst.clip) {
                     return None;
@@ -72,7 +205,73 @@ pub(super) fn validate_stream(instances: &[Instance]) -> Option<bool> {
             }
         }
     }
-    (depth == 0).then_some(has_layers)
+    (depth == 0 && disjoint_layer.is_none()).then_some((has_layers, has_hazards))
+}
+
+/// Verifies every `BackdropBlur` or non-scroll-safe `Kind::Layer` (and its children, expanded by
+/// any enclosing blur filter radius) across the full stream stays strictly disjoint from both
+/// `blit_rects` (`[dst_rect, src_rect]`) and `draw_rects` (final `draw_xy`).
+pub(super) fn disjoint_hazards_clear(
+    instances: &[Instance],
+    blit_rects: &[[u32; 4]],
+    draw_rects: &[[u32; 4]],
+    size: (u32, u32),
+) -> bool {
+    let hits = |b: [u32; 4]| overlaps_any(b, blit_rects) || overlaps_any(b, draw_rects);
+    let mut depth = 0usize;
+    let mut disjoint_depth: Option<(usize, f32)> = None;
+    for inst in instances {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if disjoint_depth.is_some() || !is_scroll_safe_layer(inst) {
+                    let Some(pad) = edge_disjoint_layer_pad(inst) else {
+                        return false;
+                    };
+                    let total_pad = disjoint_depth.map_or(pad, |(_, outer)| outer + pad);
+                    let Some(maybe_b) = hazard_expanded_bounds(inst, total_pad, size) else {
+                        return false;
+                    };
+                    if maybe_b.is_some_and(hits) {
+                        return false;
+                    }
+                    disjoint_depth = Some(match disjoint_depth {
+                        Some((d, _)) => (d, total_pad),
+                        None => (depth, total_pad),
+                    });
+                }
+                depth += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+                if let Some((d, _)) = disjoint_depth
+                    && d == depth
+                {
+                    disjoint_depth = None;
+                }
+            }
+            Some(Kind::BackdropBlur) => {
+                let Some(maybe_b) = backdrop_blur_expanded_bounds(inst, size) else {
+                    return false;
+                };
+                if maybe_b.is_some_and(hits) {
+                    return false;
+                }
+            }
+            Some(_) => {
+                if let Some((_, blur_pad)) = disjoint_depth
+                    && let Some(b) = bounds(inst, size)
+                    && hits(expand_rect_clamped(b, blur_pad, size))
+                {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    depth == 0 && disjoint_depth.is_none()
 }
 
 /// Translation axis mode for voter bucketing.
@@ -137,7 +336,10 @@ pub(super) fn hash_flat_style(i: &Instance) -> u64 {
 #[inline]
 pub(super) fn moved_by(new_inst: &Instance, old_inst: &Instance, dx: i32, dy: i32) -> bool {
     let kind = new_inst.kind();
-    if kind != old_inst.kind() || matches!(kind, Some(Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) | None) {
+    if kind != old_inst.kind()
+        || matches!(kind, Some(Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) | None)
+        || (kind == Some(Kind::Layer) && !is_scroll_safe_layer(new_inst))
+    {
         return false;
     }
     let mut shifted = *old_inst;
@@ -180,7 +382,7 @@ fn max_corner_reach(w: f32, h: f32, radii: [f32; 4]) -> f32 {
 
 /// Decodes conservative clip-edge fade insets `[left, top, right, bottom]` matching `clip.wgsl`.
 #[inline]
-fn clip_fade_inset(fade: [u32; 4]) -> Option<[f32; 4]> {
+pub(super) fn clip_fade_inset(fade: [u32; 4]) -> Option<[f32; 4]> {
     if fade == [0; 4] {
         return Some([0.5; 4]);
     }

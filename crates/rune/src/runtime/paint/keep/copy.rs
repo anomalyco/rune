@@ -23,17 +23,17 @@ impl RuntimeCore {
         if !r.keep || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot) { return None; }
         #[cfg(debug_assertions)]
         let force_copy = k.force_copy;
-        // Inside a scaled layer: copy only in place once the layer is settled, steady, and still.
+        // Inside a scaled layer: in-place copy requires a settled, steady, still layer; shifted
+        // horizontal integer-pixel reuse is validated strictly inside `shift::plan`.
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let layer = pcold.snap_layer;
-        if layer != 0
-            && (r.inh != inh
-                || pinh.scale_motion != ScaleMotion::Still
-                || !self.paint.pixel_snap.layer_steady(layer))
-        {
-            return None;
-        }
         let plan = if r.inh == inh {
+            if layer != 0
+                && (pinh.scale_motion != ScaleMotion::Still
+                    || !self.paint.pixel_snap.layer_steady(layer))
+            {
+                return None;
+            }
             if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
                 let s = self.env.scale;
                 let subpx_x = pcold.rigid_gliding[0] && {

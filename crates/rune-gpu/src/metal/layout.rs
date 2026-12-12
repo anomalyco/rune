@@ -7,7 +7,7 @@
 //! adding the layout's base.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use super::submit::TextureUses;
 
 use objc2_metal::{MTLBuffer, MTLSamplerState, MTLTexture};
 use wgpu::custom::*;
@@ -117,7 +117,7 @@ pub(crate) struct GroupRaw {
     #[allow(dead_code, reason = "held to keep samplers referenced via gpuResourceID alive")]
     pub(super) retained_samplers: Vec<Obj<dyn MTLSamplerState>>,
     /// In-flight usage counters of shared textures bound by this group.
-    pub(super) texture_uses: Vec<Arc<AtomicUsize>>,
+    pub(super) texture_uses: Vec<Arc<TextureUses>>,
     /// Lazy-initialized texture views (Private render targets and uninitialized Shared textures)
     /// bound by this group.
     pub(super) lazy_views: Vec<(Arc<TextureRaw>, SubresourceRange)>,

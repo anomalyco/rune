@@ -29,7 +29,7 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
     }
     let mut h = rune_motion::Fx::default();
     h.write_u64(base);
-    pixel_snap.hash_layer_snap(snap_layer, &mut h);
+    pixel_snap.hash_layer_snap_base(snap_layer, &mut h);
     h.finish()
 }
 
@@ -50,7 +50,8 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
         bits(&mut h, &band);
         base = h.finish();
     }
-    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
+    let lx = pixel_snap.layer_snap_x(c.snap_layer);
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold`, sticky band,
@@ -144,7 +145,8 @@ pub(super) fn cached_inh_keys(
         let raw_base = fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
         if has_sticky { fold_sticky(raw_base) } else { raw_base }
     };
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
+    let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
     debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, clips, pcold, is_default));
     (full, inh_base)
@@ -157,60 +159,139 @@ pub(super) struct ScanCtx {
     has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
-    has_reveals: bool, has_loops: bool, has_static_scales: bool, has_retreating_shadows: bool,
-    has_active_growth: bool, has_active_rigid: bool,
-    has_keeps: bool,
+    has_row_mask: bool,
+    has_reveals: bool,
+    has_loops: bool,
+    has_active_growth: bool,
+    has_active_rigid: bool,
+    has_unresolved_hold: bool,
+    has_unresolved_fold_header: bool,
     has_exits: bool,
-    has_lifted: bool,
-    any_dynamic: bool,
+    any_per_node_dynamic: bool,
     plain_own: Option<u64>,
-    collapsed_caret: Option<usize>,
 }
 
-impl ScanCtx {
-    #[inline]
-    pub(super) fn new(rt: &RuntimeCore, has_ranged: bool) -> Self {
-        let collapsed_caret = rt
-            .edit
-            .selectable
-            .phase
-            .selection()
-            .filter(|sel| sel.far.is_none() && sel.anchor == sel.focus)
-            .and_then(|_| rt.caret_browse_focus_in(&rt.tree.nodes))
-            .map(|(fi, _, _)| fi);
-        let has_dissolve = rt.tree.has_dissolve;
-        let has_modal = rt.active_modal().is_some();
-        let has_versioned_shape = rt.tree.has_versioned_shapes();
-        let has_reveals = !rt.motion.reveals_is_empty();
-        let has_loops = !rt.motion.loops_is_empty();
-        let has_static_scales = !rt.paint.static_scales.is_empty();
-        let has_retreating_shadows = !rt.motion.retreating_shadows.is_empty();
-        let has_active_growth = rt.motion.has_active_growth;
-        let has_active_rigid = rt.paint.pixel_snap.has_any_active_rigid();
-        let has_keeps = rt.scroll.requests.has_keeps();
-        let has_exits = !rt.scene.exiting().is_empty();
-        let has_row_mask = !rt.paint.row_mask.is_empty();
-        let plain_own = (!has_dissolve && !has_modal && !rt.tree.has_cache && !has_versioned_shape
-            && rt.paint.row_dy.is_empty() && rt.paint.row_h.is_empty() && !has_row_mask)
-            .then(|| {
-                let mut h = rune_motion::Fx::default();
-                bits(&mut h, &[0.0, -1.0, -1.0]);
-                h.write_u8(1 << 1);
-                h.finish()
-            });
-        let any_dynamic = has_ranged || has_row_mask || collapsed_caret.is_some()
-            || has_reveals || has_loops || has_static_scales || has_retreating_shadows
-            || has_active_growth || has_active_rigid
-            || has_keeps || has_exits;
-        Self {
-            has_dissolve, has_modal, has_versioned_shape,
-            passive_shape_mode: rt.paint.passive_shape_mode,
-            has_reveals, has_loops, has_static_scales, has_retreating_shadows,
-            has_active_growth, has_active_rigid,
-            has_keeps, has_exits,
-            has_lifted: rt.paint.keep.has_lifted,
-            any_dynamic, plain_own, collapsed_caret,
+/// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
+/// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, settling static scales,
+/// retreating shadows, held sticky headers, and fold headers — and builds [`ScanCtx`] for the
+/// remaining per-node checks.
+pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
+    let n = rt.tree.nodes.len();
+    let collapsed_caret = rt
+        .edit
+        .selectable
+        .phase
+        .selection()
+        .filter(|sel| sel.far.is_none() && sel.anchor == sel.focus)
+        .and_then(|_| rt.caret_browse_focus_in(&rt.tree.nodes))
+        .map(|(fi, _, _)| fi);
+    if let Some(fi) = collapsed_caret
+        && fi < n
+    {
+        rt.paint.keep.scan_flags[fi] |= SCAN_DYNAMIC_EXCL;
+    }
+    if !rt.paint.static_scales.is_empty() {
+        let node_index = &rt.tree.node_index;
+        let state::PaintState {
+            static_scales,
+            keep,
+            ..
+        } = &mut rt.paint;
+        for &id in static_scales.keys() {
+            if let Some(&i) = node_index.get(&id)
+                && i < n
+            {
+                keep.scan_flags[i] |= SCAN_DYNAMIC_EXCL;
+            }
         }
+    }
+    if !rt.motion.retreating_shadows.is_empty() {
+        let node_index = &rt.tree.node_index;
+        let scan_flags = &mut rt.paint.keep.scan_flags;
+        for &id in rt.motion.retreating_shadows.keys() {
+            if let Some(&i) = node_index.get(&id)
+                && i < n
+            {
+                scan_flags[i] |= SCAN_DYNAMIC_EXCL;
+            }
+        }
+    }
+    let mut has_unresolved_hold = false;
+    if rt.scroll.requests.has_keeps() {
+        let tree = &rt.tree;
+        let scan_flags = &mut rt.paint.keep.scan_flags;
+        for keep in rt.scroll.requests.keeps() {
+            if let Some(hold) = &keep.hold {
+                if let Some(i) = tree.index_of_path(&hold.path)
+                    && i < n
+                {
+                    scan_flags[i] |= SCAN_DYNAMIC_EXCL;
+                } else {
+                    has_unresolved_hold = true;
+                }
+            }
+        }
+    }
+    let mut has_unresolved_fold_header = false;
+    if !rt.motion.fold_headers.is_empty() {
+        let tree = &rt.tree;
+        let scan_flags = &mut rt.paint.keep.scan_flags;
+        for path in rt.motion.fold_headers.values() {
+            if let Some(i) = tree.index_of_path(path)
+                && i < n
+            {
+                scan_flags[i] |= SCAN_DYNAMIC_EXCL;
+            } else {
+                has_unresolved_fold_header = true;
+            }
+        }
+    }
+
+    let has_dissolve = rt.tree.has_dissolve;
+    let has_modal = rt.active_modal().is_some();
+    let has_versioned_shape = rt.tree.has_versioned_shapes();
+    let has_reveals = !rt.motion.reveals_is_empty();
+    let has_loops = !rt.motion.loops_is_empty();
+    let has_active_growth = rt.motion.has_active_growth;
+    let has_active_rigid = rt.paint.pixel_snap.has_any_active_rigid();
+    let has_exits = !rt.scene.exiting().is_empty();
+    let has_row_mask = !rt.paint.row_mask.is_empty();
+    let plain_own = (!has_dissolve
+        && !has_modal
+        && !rt.tree.has_cache
+        && !has_versioned_shape
+        && rt.paint.row_dy.is_empty()
+        && rt.paint.row_h.is_empty()
+        && !has_row_mask)
+        .then(|| {
+            let mut h = rune_motion::Fx::default();
+            bits(&mut h, &[0.0, -1.0, -1.0]);
+            h.write_u8(1 << 1);
+            h.finish()
+        });
+    let any_per_node_dynamic = has_row_mask
+        || has_reveals
+        || has_loops
+        || has_active_growth
+        || has_active_rigid
+        || has_unresolved_hold
+        || has_unresolved_fold_header
+        || has_exits;
+    ScanCtx {
+        has_dissolve,
+        has_modal,
+        has_versioned_shape,
+        passive_shape_mode: rt.paint.passive_shape_mode,
+        has_row_mask,
+        has_reveals,
+        has_loops,
+        has_active_growth,
+        has_active_rigid,
+        has_unresolved_hold,
+        has_unresolved_fold_header,
+        has_exits,
+        any_per_node_dynamic,
+        plain_own,
     }
 }
 
@@ -292,28 +373,26 @@ fn own_key_with(
 
 #[inline]
 pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
+    const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
     let own = match ctx.plain_own {
         Some(default_own) if !rt.tree.nodes[i].virtual_list() && !rt.tree.nodes[i].vis.screen_box() => default_own,
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
     let flags = rt.paint.keep.scan_flags[i];
-    let fit = (flags & SCAN_FITS) != 0
-        && (!ctx.has_lifted || (flags & SCAN_LIFTED_EXCL) == 0)
-        && (!ctx.any_dynamic || dynamic_ok_with(rt, ctx, i, (flags & SCAN_RANGED) != 0));
+    let fit = (flags & FIT_MASK) == SCAN_FITS
+        && (!ctx.any_per_node_dynamic || dynamic_ok_with(rt, ctx, i));
     (own, fit)
 }
 
 #[inline]
-fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, is_ranged: bool) -> bool {
-    if is_ranged || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
+fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
+    if ctx.has_row_mask && rt.paint.row_mask_at(i) >= 0.0 {
         return false;
     }
-    if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales || ctx.has_retreating_shadows {
+    if ctx.has_reveals || ctx.has_loops {
         let id = rt.tree.nodes[i].id;
         if (ctx.has_reveals && rt.motion.reveal_fading(id))
             || (ctx.has_loops && rt.motion.has_loop(id))
-            || (ctx.has_static_scales && rt.paint.static_scales.contains_key(&id))
-            || (ctx.has_retreating_shadows && rt.motion.has_retreating_shadows(id))
         {
             return false;
         }
@@ -324,7 +403,14 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, is_ranged: bool) -
     {
         return false;
     }
-    if ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some() {
+    if (ctx.has_unresolved_hold && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some())
+        || (ctx.has_unresolved_fold_header
+            && rt
+                .motion
+                .fold_headers
+                .values()
+                .any(|p| p == &rt.tree.nodes[i].path))
+    {
         return false;
     }
     if ctx.has_exits && rt.subtree_exiting(i) {
@@ -410,6 +496,8 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
         && !rt.motion.has_retreating_shadows(id)
         && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
+        && (rt.motion.fold_headers.is_empty()
+            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
 

@@ -428,7 +428,7 @@ fn precheck_nested(
     }
     if !m.state_unchanged && v.keys_version.is_none() {
         let state = m.app.states_ref();
-        if !(0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i]) {
+        if !rows.all_keys_match(state, &v.keys) {
             return None;
         }
     }

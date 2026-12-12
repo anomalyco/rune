@@ -795,7 +795,7 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_FLAG_PREMULTIPLIED, 1);
     assert_eq!(sc::IMAGE_FLAG_TINT, 2);
     assert_eq!(sc::IMAGE_FLAG_NEAREST, 4);
-    assert_eq!((sc::IMAGE_FLAG_DISPLAY_P3, sc::IMAGE_FLAG_LINEAR, sc::IMAGE_FLAG_BT2020, sc::IMAGE_FLAG_INVERT), (8, 16, 32, 64));
+    assert_eq!((sc::IMAGE_FLAG_DISPLAY_P3, sc::IMAGE_FLAG_LINEAR, sc::IMAGE_FLAG_BT2020, sc::IMAGE_FLAG_INVERT, sc::IMAGE_FLAG_OPAQUE), (8, 16, 32, 64, 128));
     assert_eq!(sc::IMAGE_WRAP_EXTEND, 2);
     assert_eq!(sc::IMAGE_WRAP_REPEAT, 3);
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);
@@ -924,7 +924,7 @@ fn wgsl_generated_constants_match_naga_ir() {
     let img_fast = wgsl::parse_str(variant::image_fast_wgsl()).expect("parse image_fast.wgsl");
     check_locs("image_fast", &img_fast, &[
         ("rect", sc::ATTR_RECT_LOC), ("radii", sc::ATTR_RADII_LOC), ("fill", sc::ATTR_FILL_LOC),
-        ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
+        ("params", sc::ATTR_PARAMS_LOC), ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
     ]);
 }
 

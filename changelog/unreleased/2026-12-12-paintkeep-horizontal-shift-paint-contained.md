@@ -1,0 +1,1 @@
+- Enable `PaintKeep` horizontal integer-pixel shift reuse across `El::paint_contained`, `El::paint_contained_self`, and settled unit-scale `snap_layer` subtrees while preserving bit-exact clipping, containment snapping, and safe repaint fallbacks on non-integer shifts, vertical shifts, layer changes, or newly exposed clipped children.

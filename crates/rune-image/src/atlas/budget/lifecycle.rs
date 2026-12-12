@@ -465,7 +465,7 @@ impl ImageAtlas {
     /// unmanaged `Pixels` pages.
     #[doc(hidden)]
     pub fn rest_unseen(&mut self) {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             let _cleared = self.clear();
             return;
         }
@@ -488,7 +488,7 @@ impl ImageAtlas {
     /// pressure evicts all volatile and non-drawn offscreen heads immediately.
     #[doc(hidden)]
     pub fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             return;
         }
         if !critical {

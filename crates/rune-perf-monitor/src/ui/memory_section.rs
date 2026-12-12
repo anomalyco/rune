@@ -1,32 +1,34 @@
 //! Column 3 (`Memory`) section shared by [`super::layout_full`]'s `BottomFull` and `RightFull`
-//! decks: primary OS working-set header with leak-slope highlight, clean `MemorySpark` tray,
-//! domain-pure `Heap | Native` hatched composition bar, `2×2` vitals grid (`Heap`, `Native`,
-//! `GPU` / `CPU atlas`, `Alloc`), and platform-aware `RSS`/`Peak` + `Rest` footer.
+//! decks: primary OS working-set header with leak-slope highlight, passive `El::shape_with_rev`
+//! `MemorySpark` tray and domain-pure `Heap | Native` hatched composition bar, `2×2` vitals grid
+//! (`Heap`, `Native`, `GPU` / `CPU atlas`, `Alloc`), and platform-aware `RSS`/`Peak` + `Rest`
+//! footer.
 
 mod rows;
+mod shapes;
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 
-use rune::{Color, Direction, El, Shape, Side, TextStyle, col, el, row, text};
+pub(crate) use self::rows::{
+    ALLOC_TOOLTIP, build_memory_footer, format_heap_tooltip, format_memory_tooltip,
+    format_native_tooltip, resolve_gfx_gauge,
+};
+pub(crate) use self::shapes::MemoryShapes;
+#[cfg(test)]
+pub(crate) use self::shapes::{QuantizedPrimaryMemory, hash_displayed_gauges};
 
-pub(crate) use self::rows::{build_memory_footer, format_memory_tooltip, resolve_gfx_gauge};
-
+use self::shapes::{QuantizedPrimaryMemory as QPrimaryMemory, hash_displayed_gauges as q_gauges};
 use crate::Capture;
-use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::dock::PerfLayout;
-use crate::ui::format::{
-    format_1_key, format_alloc_mean, format_alloc_mean_key, format_bytes_mb, format_bytes_mb_key,
-};
+use crate::ui::format::{format_1_key, format_alloc_mean, format_alloc_mean_key, format_bytes_mb};
+use crate::ui::sections::{HEADER_NOTE_GAP, header_left_cluster, metric_pair, section_header};
 use crate::ui::snapshot::{
-    MemoryPoint, PrimaryMemory, PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary,
-    memory_breakdown, primary_memory,
+    PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary, memory_breakdown, primary_memory,
 };
+use crate::ui::stage_section::quantize_half_px;
 use crate::ui::theme::{PerfTheme, typo};
-use crate::ui::waterfall::{build_hatch_swatch_shape, push_hatch_rect};
-use crate::ui::{
-    PanelViewCtx, chart_el, chart_tray, f32_canon_bits, f64_canon_bits, h_rule, hash_gauges,
-};
+use crate::ui::waterfall::build_hatch_swatch_shape;
+use crate::ui::{PanelViewCtx, chart_tray, h_rule};
 
 #[cfg(test)]
 thread_local! {
@@ -36,65 +38,6 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn memory_col_builds() -> u64 {
     MEMORY_COL_BUILDS.get()
-}
-
-fn hash_memory_samples(samples: &[MemoryPoint]) -> u64 {
-    let mut h = DefaultHasher::new();
-    samples.len().hash(&mut h);
-    for s in samples {
-        let at_bits = if s.at_ms.is_finite() {
-            f64_canon_bits(s.at_ms)
-        } else {
-            u64::MAX
-        };
-        (
-            at_bits,
-            s.footprint_bytes,
-            s.footprint_peak_bytes,
-            s.resident_bytes,
-            s.resident_peak_bytes,
-            s.anonymous_resident_bytes,
-            s.heap_live_bytes,
-        )
-            .hash(&mut h);
-    }
-    h.finish()
-}
-
-#[derive(Hash)]
-struct MemoryColKey<'a> {
-    theme: PerfTheme,
-    layout: PerfLayout,
-    observer_id: usize,
-    col_w_bits: u32,
-    spark_h_bits: u32,
-    trailing_reserve_bits: u32,
-    proc_rev: u64,
-    proc_status: ProcessStatus,
-    sample_count: usize,
-    static_samples_digest: u64,
-    latest_spark: Option<(
-        u64,
-        Option<u64>,
-        Option<u64>,
-        Option<u64>,
-        Option<u64>,
-        Option<u64>,
-        Option<i64>,
-    )>,
-    primary: Option<PrimaryMemory>,
-    climbing: bool,
-    slope_present: bool,
-    slope_key: u64,
-    rest_drop: Option<i64>,
-    rest_reclaim_at_bits: Option<u64>,
-    renderer: rune::RendererKind,
-    gauges_digest: u64,
-    alloc_key: u64,
-    alloc_warn: bool,
-    export_busy: bool,
-    frozen: bool,
-    close_hint: Option<&'a str>,
 }
 
 /// UI frame allocation rate threshold above which the `Alloc` readout turns amber (`100 KB/f`).
@@ -109,44 +52,27 @@ fn ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
         .dir(Direction::Ltr)
 }
 
-/// Draws the domain-pure `6 pt` OS memory composition bar (`[■ Heap | ▨ Native 45° hatch]`).
-fn build_composition_bar_shape(
-    size: [f32; 2],
-    heap_frac: Option<f32>,
-    trimmed_heap: bool,
-    theme: &PerfTheme,
-) -> Shape {
-    let [w, h] = size;
-    if !(w.is_finite() && h.is_finite() && w >= 2.0 && h >= 1.0) {
-        return Shape::new();
-    }
-    let gap = 1.5f32;
-    let peak = theme.stage_peak();
-    let surf2 = theme.surface_2();
-    let hatch = theme.hatch_stroke();
-    match heap_frac.filter(|f| f.is_finite()) {
-        Some(frac) => {
-            let f = frac.clamp(0.0, 1.0);
-            if f <= 0.01 {
-                return push_hatch_rect(Shape::new(), [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2);
-            }
-            if f >= 0.99 {
-                return Shape::new().rounded_rect([0.0, 0.0, w, h], 1.5, peak);
-            }
-            let avail = (w - gap).max(2.0);
-            let heap_w = (avail * f).clamp(3.0, (avail - 3.0).max(3.0));
-            let native_x = (heap_w + gap).min(w);
-            let native_w = (w - native_x).max(0.0);
-            let s = Shape::new().rounded_rect([0.0, 0.0, heap_w, h], 1.5, peak);
-            if native_w > 0.5 {
-                push_hatch_rect(s, [native_x, 0.0, native_w, h], 1.5, surf2, hatch, 4.2)
-            } else {
-                s
-            }
-        }
-        None if trimmed_heap => Shape::new().rounded_rect([0.0, 0.0, w, h], 1.5, peak),
-        _ => push_hatch_rect(Shape::new(), [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2),
-    }
+#[derive(Hash)]
+struct MemoryColKey<'a> {
+    theme: PerfTheme,
+    layout: PerfLayout,
+    observer_id: usize,
+    col_w_half_px: u32,
+    spark_h_half_px: u32,
+    trailing_reserve_half_px: u32,
+    proc_status: ProcessStatus,
+    primary: Option<QPrimaryMemory>,
+    climbing: bool,
+    slope_present: bool,
+    slope_key: u64,
+    rest_drop: Option<i64>,
+    renderer: rune::RendererKind,
+    gauges_digest: u64,
+    alloc_key: u64,
+    alloc_warn: bool,
+    export_busy: bool,
+    frozen: bool,
+    close_hint: Option<&'a str>,
 }
 
 pub(crate) fn render_memory_section<S: 'static>(
@@ -184,61 +110,56 @@ pub(crate) fn render_memory_section<S: 'static>(
     let pm = p
         .latest()
         .map(|s| primary_memory(s, cfg!(target_os = "windows")));
+    let qpm = pm.as_ref().map(QPrimaryMemory::from_primary);
     let slope_mb = p.slope_mb_per_sec();
     let climbing = slope_mb.is_some_and(|s| s >= 0.25);
+    let slope_present = slope_mb.is_some();
     let rest_drop = p.rest_drop_mb();
     let exact_spark_h = spark_h.round().max(36.0);
+    let col_w_half_px = quantize_half_px(col_w);
+    let spark_h_half_px = quantize_half_px(exact_spark_h);
+    let trailing_reserve_half_px = quantize_half_px(trailing_reserve.max(0.0));
+    let q_col_w = (col_w_half_px as f32) * 0.5;
+    let q_trailing_reserve = (trailing_reserve_half_px as f32) * 0.5;
     let alloc_warn = w
         .mean_alloc_bytes
         .is_some_and(|b| b.is_finite() && b > ALLOC_WARN_BYTES);
     let alloc_key = format_alloc_mean_key(w.mean_alloc_bytes);
-    let gauges_digest = hash_gauges(ctx.attribution.gauges);
-    let latest_spark = p.latest().map(|s| {
-        let at_bits = if s.at_ms.is_finite() {
-            f64_canon_bits(s.at_ms)
-        } else {
-            u64::MAX
-        };
-        (
-            at_bits,
-            s.footprint_bytes,
-            s.footprint_peak_bytes,
-            s.resident_bytes,
-            s.resident_peak_bytes,
-            s.anonymous_resident_bytes,
-            s.heap_live_bytes,
-        )
-    });
-    let static_samples_digest = if ctx.live_bars {
-        0
-    } else {
-        hash_memory_samples(&p.samples)
-    };
-    let rest_reclaim_at_bits = p
-        .last_rest_reclaim_at_ms
-        .filter(|v| v.is_finite())
-        .map(f64_canon_bits);
+    let gauges_digest = q_gauges(ctx.attribution.gauges);
     let slope_key = format_1_key(slope_mb);
+
+    if p.status == ProcessStatus::Available
+        && let Some(m) = pm
+    {
+        let bd = memory_breakdown(&m);
+        let trimmed = is_heap_exceeding_primary(&m);
+        let bar_w_half_px = quantize_half_px((q_col_w - 24.0).max(2.0));
+        let spark_w_half_px = quantize_half_px((q_col_w - 30.0).max(1.0));
+        let spark_inner_h_half_px = quantize_half_px((exact_spark_h - 6.0).max(1.0));
+        let mem_shapes = ctx.observer.memory_shapes(layout);
+        mem_shapes.sync_spark(
+            &ctx.snapshot,
+            spark_w_half_px,
+            spark_inner_h_half_px,
+            *theme,
+        );
+        mem_shapes.sync_comp_bar(bd.map(|b| b.heap_frac), trimmed, bar_w_half_px, *theme);
+    }
 
     let observer_id = ctx.observer.identity();
     let mem_ver = MemoryColKey {
         theme: *theme,
         layout,
         observer_id,
-        col_w_bits: f32_canon_bits(col_w),
-        spark_h_bits: f32_canon_bits(exact_spark_h),
-        trailing_reserve_bits: f32_canon_bits(trailing_reserve.max(0.0)),
-        proc_rev: p.revision,
+        col_w_half_px,
+        spark_h_half_px,
+        trailing_reserve_half_px,
         proc_status: p.status,
-        sample_count: p.samples.len(),
-        static_samples_digest,
-        latest_spark,
-        primary: pm,
+        primary: qpm,
         climbing,
-        slope_present: slope_mb.is_some(),
+        slope_present,
         slope_key,
         rest_drop,
-        rest_reclaim_at_bits,
         renderer: ctx.renderer_kind,
         gauges_digest,
         alloc_key,
@@ -254,46 +175,42 @@ pub(crate) fn render_memory_section<S: 'static>(
 
         let bd = pm.as_ref().and_then(memory_breakdown);
 
-        // Header (25 pt): `Memory` (omitted when tight) + `{primary_mb} MB` + conditional amber
-        // `+{slope:.1}/s` left; pixel-locked right dock reserve right.
-        let show_title = trailing_reserve <= 0.0 || (col_w - trailing_reserve) >= 170.0;
+        // Header (25 pt): `Memory` (omitted when tight) + baseline-locked `{primary_mb} MB` +
+        // conditional amber `+{slope:.1}/s` left; pixel-locked right dock reserve right.
+        let show_title = q_trailing_reserve <= 0.0 || (q_col_w - q_trailing_reserve) >= 170.0;
         let primary_str = pm
             .map(|m| format_bytes_mb(m.bytes, false))
             .unwrap_or_else(|| "—".to_owned());
-        let mut hdr_left = row()
-            .key([key_prefix, "-mhdr-l"].concat())
-            .gap(6.0)
-            .items_center()
-            .shrink()
-            .min_w(0.0)
-            .clip_soft(0.0);
-        if show_title {
-            hdr_left = hdr_left.child(ltr("Memory", typo::SECTION_TITLE, theme.text_muted));
-        }
-        hdr_left = hdr_left.child(ltr(primary_str, typo::PACE_NUM, theme.text_chrome));
+        let mut readout = row()
+            .gap(HEADER_NOTE_GAP)
+            .items_baseline()
+            .shrink_by(0.0)
+            .child(ltr(primary_str, typo::HEADER_VALUE, theme.text_chrome));
         if climbing && let Some(s) = slope_mb {
-            hdr_left = hdr_left.child(ltr(format!("+{s:.1}/s"), typo::MICRO_MED, theme.amber));
+            readout = readout.child(ltr(
+                format!("+{s:.1}/s"),
+                typo::HEADER_NOTE_MED,
+                theme.amber,
+            ));
         }
+        let mut hdr_left = header_left_cluster(
+            [key_prefix, "-mhdr-l"].concat(),
+            show_title.then_some("Memory"),
+            Some(readout),
+            theme,
+        );
         if let Some(m) = pm {
             hdr_left = hdr_left
                 .help(format_memory_tooltip(&m, slope_mb, rest_drop))
                 .help_delay(0.0)
                 .help_side(Side::Top);
         }
-
-        let mut header = row()
-            .key([key_prefix, "-mhdr"].concat())
-            .w_full()
-            .h(25.0)
-            .px(12.0)
-            .items_center()
-            .justify_between()
-            .gap(6.0)
-            .shrink_by(0.0)
-            .child(hdr_left);
-        if trailing_reserve > 0.0 {
-            header = header.child(el().size(trailing_reserve, 1.0).shrink_by(0.0));
-        }
+        let header = section_header(
+            [key_prefix, "-mhdr"].concat(),
+            hdr_left,
+            None,
+            q_trailing_reserve,
+        );
 
         // Body: 54 pt clean MemorySpark tray + 6 pt domain-pure composition bar + 2×2 vitals grid.
         let body = if p.status != ProcessStatus::Available {
@@ -340,34 +257,18 @@ pub(crate) fn render_memory_section<S: 'static>(
                     .child(tray)
                     .child(row2)
             })
-        } else if let Some(pm) = pm {
+        } else if let (Some(pm), Some(qpm)) = (pm, qpm) {
             let heap_u64 = pm.heap_bytes.and_then(|b| u64::try_from(b).ok());
-            let trimmed = is_heap_exceeding_primary(&pm);
-            let spark_ver = (
-                observer_id,
-                static_samples_digest,
-                p.revision,
-                p.samples.len(),
-                latest_spark,
-                rest_reclaim_at_bits,
-                climbing,
-                pm.kind,
-                exact_spark_h as i32,
-                *theme,
-            );
+            let trimmed = qpm.heap_trimmed;
+            let spark_ver = (observer_id, qpm.kind, exact_spark_h as i32, *theme);
             let vitals_ver = (
-                pm.kind,
-                format_bytes_mb_key(pm.bytes),
-                format_bytes_mb_key(heap_u64),
+                observer_id,
+                qpm.kind,
+                qpm.bytes_key,
+                qpm.heap_key,
+                qpm.heap_present,
                 trimmed,
-                bd.map(|b| {
-                    (
-                        b.heap_pct,
-                        b.overhead_pct,
-                        format_bytes_mb_key(Some(b.non_heap_bytes)),
-                        f32_canon_bits(b.heap_frac.clamp(0.0, 1.0)),
-                    )
-                }),
+                qpm.breakdown,
                 ctx.renderer_kind,
                 gauges_digest,
                 alloc_key,
@@ -376,16 +277,17 @@ pub(crate) fn render_memory_section<S: 'static>(
             );
             let mem_body_ver = (spark_ver, vitals_ver);
             rune::memo(mbody_key, mem_body_ver, || {
+                let mem_shapes = ctx.observer.memory_shapes(layout);
                 let spark = rune::memo(spark_tray_key, spark_ver, || {
                     let spark_help = match pm.kind {
                         PrimaryMemoryKind::PrivateWs => {
-                            "Private WS (solid) and counted live heap (dashed)"
+                            "Process memory history\nSolid: Private WS · Dashed: live heap"
                         }
                         PrimaryMemoryKind::Footprint => {
-                            "Physical footprint (solid), peak (dashed), and live heap (dashed)"
+                            "Process memory history\nSolid: footprint · Dashed: peak & live heap"
                         }
                         PrimaryMemoryKind::Rss => {
-                            "Resident working set (solid), peak (dashed), and live heap (dashed)"
+                            "Process memory history\nSolid: RSS · Dashed: peak & live heap"
                         }
                     };
                     chart_tray(
@@ -393,12 +295,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                         theme,
                         5.0,
                         3.0,
-                        chart_el(
-                            &[key_prefix, "-mspark"].concat(),
-                            ctx,
-                            PerfChartKind::MemorySpark,
-                            ChartOpts::default(),
-                        ),
+                        mem_shapes.spark_el([key_prefix, "-mspark"].concat()),
                     )
                     .w_full()
                     .h(exact_spark_h)
@@ -409,11 +306,9 @@ pub(crate) fn render_memory_section<S: 'static>(
 
                 let vitals = rune::memo(vitals_key, vitals_ver, || {
                     let gfx = resolve_gfx_gauge(ctx.renderer_kind, ctx.attribution.gauges);
-                    let heap_frac = bd.map(|b| b.heap_frac);
-                    let comp_theme = *theme;
                     let comp_tip = match bd {
                         Some(b) => format!(
-                            "{} composition (domain-pure) · Heap {} ({}%) · Native {} ({}%) · {} ({}) reported separately",
+                            "{} breakdown\nHeap {} ({}%) · Native {} ({}%)\n{} ({}) tracked separately",
                             pm.label,
                             format_bytes_mb(Some(b.heap_bytes), false),
                             b.heap_pct,
@@ -423,60 +318,28 @@ pub(crate) fn render_memory_section<S: 'static>(
                             gfx.value,
                         ),
                         None if trimmed => {
-                            "Live heap exceeds resident working set (pages trimmed/paged out)"
+                            "Process memory breakdown\nLive heap exceeds resident WS\n(pages trimmed or paged out)"
                                 .to_owned()
                         }
                         None => format!(
-                            "{} composition · {} ({}) reported separately",
+                            "{} breakdown\n{} ({}) tracked separately",
                             pm.label, gfx.label, gfx.value
                         ),
                     };
-                    let comp_bar = el()
-                        .key([key_prefix, "-msplit"].concat())
-                        .w_full()
-                        .h(6.0)
-                        .radius(3.0)
-                        .clip_rounded(3.0)
-                        .fill(theme.bg_base)
-                        .shrink_by(0.0)
-                        .help(comp_tip)
-                        .help_delay(0.0)
-                        .help_side(Side::Top)
-                        .shape_with(move |size, _| {
-                            build_composition_bar_shape(size, heap_frac, trimmed, &comp_theme)
-                        });
+                    let comp_bar = mem_shapes.comp_bar_el(
+                        [key_prefix, "-msplit"].concat(),
+                        theme.bg_base,
+                        comp_tip,
+                    );
 
                     let mut heap_val = format_bytes_mb(heap_u64, false);
                     if bd.is_none() && trimmed {
                         heap_val.push('*');
                     }
-                    let native_bytes = bd
-                        .map(|b| b.non_heap_bytes)
-                        .or_else(|| if heap_u64.is_none() { pm.bytes } else { None });
+                    let native_bytes = bd.map(|b| b.non_heap_bytes);
                     let native_val = format_bytes_mb(native_bytes, false);
-                    let heap_tip = match bd {
-                        Some(b) => format!(
-                            "Live Rust heap · {} ({}% of {})",
-                            format_bytes_mb(Some(b.heap_bytes), false),
-                            b.heap_pct,
-                            pm.label
-                        ),
-                        None if trimmed => {
-                            "Live Rust heap · exceeds resident working set (pages trimmed/paged out)"
-                                .to_owned()
-                        }
-                        None => "Live Rust heap".to_owned(),
-                    };
-                    let native_tip = match bd {
-                        Some(b) => format!(
-                            "Non-heap private memory · {} ({}% — allocator pages, driver, stacks)",
-                            format_bytes_mb(Some(b.non_heap_bytes), false),
-                            b.overhead_pct
-                        ),
-                        None => {
-                            "Non-heap private memory (allocator pages, driver, stacks)".to_owned()
-                        }
-                    };
+                    let heap_tip = format_heap_tooltip(&pm);
+                    let native_tip = format_native_tooltip(&pm);
 
                     let surf2 = theme.surface_2();
                     let hatch = theme.hatch_stroke();
@@ -504,7 +367,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                                 )
                                 .child(ltr("Heap", typo::ROW_LABEL_NARROW, theme.text_muted)),
                         )
-                        .child(ltr(heap_val, typo::ROW_VALUE, theme.text_chrome));
+                        .child(ltr(heap_val, typo::ROW_VALUE_NARROW, theme.text_chrome));
 
                     let native_cell = row()
                         .key([key_prefix, "-v-native"].concat())
@@ -525,15 +388,12 @@ pub(crate) fn render_memory_section<S: 'static>(
                                 .child(
                                     el().size(4.5, 4.5)
                                         .radius(1.0)
-                                        .clip_rounded(1.0)
                                         .shrink_by(0.0)
-                                        .shape_with(move |size, _| {
-                                            build_hatch_swatch_shape(size, surf2, hatch)
-                                        }),
+                                        .shape(build_hatch_swatch_shape([4.5, 4.5], surf2, hatch)),
                                 )
-                                .child(ltr("Native", typo::ROW_LABEL_NARROW, theme.text_faint)),
+                                .child(ltr("Native", typo::ROW_LABEL_NARROW, theme.text_muted)),
                         )
-                        .child(ltr(native_val, typo::ROW_VALUE, theme.text_muted));
+                        .child(ltr(native_val, typo::ROW_VALUE_NARROW, theme.text_muted));
 
                     let row1 = row()
                         .key([key_prefix, "-v-r1"].concat())
@@ -582,7 +442,7 @@ pub(crate) fn render_memory_section<S: 'static>(
 
         // Footer (24 pt): platform-aware `RSS {rss}` (Windows) / `Peak {peak}` (macOS/Linux) left +
         // `Rest {delta}` (or `Commit`/`Anon` before first rest) right — full breakdown in tooltip.
-        let foot_ver = (pm, rest_drop, slope_mb.is_some(), slope_key, *theme);
+        let foot_ver = (qpm, rest_drop, slope_present, slope_key, *theme);
         let footer = rune::memo(mfoot_key, foot_ver, || {
             let mut r = row()
                 .key(mfoot_key)
@@ -596,29 +456,29 @@ pub(crate) fn render_memory_section<S: 'static>(
             if let Some(m) = pm {
                 let f = build_memory_footer(&m, rest_drop);
                 let tip = format_memory_tooltip(&m, slope_mb, rest_drop);
-                let left = row()
-                    .key([key_prefix, "-mf-l"].concat())
-                    .gap(4.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .help(tip.clone())
-                    .help_delay(0.0)
-                    .help_side(Side::Top)
-                    .child(ltr(f.left_label, typo::MICRO, theme.text_faint))
-                    .child(ltr(f.left_value, typo::META_MED, theme.text_muted));
-                let right = row()
-                    .key([key_prefix, "-mf-r"].concat())
-                    .gap(4.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .help(tip)
-                    .help_delay(0.0)
-                    .help_side(Side::Top)
-                    .child(ltr(f.right_label, typo::MICRO, theme.text_faint))
-                    .child(ltr(f.right_value, typo::META, theme.text_muted));
+                let left = metric_pair(
+                    [key_prefix, "-mf-l"].concat(),
+                    f.left_label,
+                    f.left_value,
+                    theme.text_muted,
+                    theme,
+                )
+                .help(tip.clone())
+                .help_delay(0.0)
+                .help_side(Side::Top);
+                let right = metric_pair(
+                    [key_prefix, "-mf-r"].concat(),
+                    f.right_label,
+                    f.right_value,
+                    theme.text_muted,
+                    theme,
+                )
+                .help(tip)
+                .help_delay(0.0)
+                .help_side(Side::Top);
                 r = r.child(left).child(right);
             } else {
-                r = r.child(ltr("—", typo::MICRO, theme.text_faint));
+                r = r.child(ltr("—", typo::META, theme.text_faint));
             }
             r
         });
@@ -656,7 +516,7 @@ fn render_vitals_row2(
         .child(ltr(gfx.label, typo::ROW_LABEL_NARROW, theme.text_muted))
         .child(ltr(
             gfx.value.clone(),
-            typo::ROW_VALUE,
+            typo::ROW_VALUE_NARROW,
             if gfx.has_value {
                 theme.text_chrome
             } else {
@@ -672,13 +532,13 @@ fn render_vitals_row2(
         .items_center()
         .justify_between()
         .gap(4.0)
-        .help("UI frame allocation rate · Mean Rust heap allocated per drawn frame (> 100 KB/f amber)")
+        .help(ALLOC_TOOLTIP)
         .help_delay(0.0)
         .help_side(Side::Top)
-        .child(ltr("Alloc", typo::ROW_LABEL_NARROW, theme.text_faint))
+        .child(ltr("Alloc", typo::ROW_LABEL_NARROW, theme.text_muted))
         .child(ltr(
             alloc_str.to_owned(),
-            typo::ROW_VALUE,
+            typo::ROW_VALUE_NARROW,
             if alloc_warn {
                 theme.amber
             } else {

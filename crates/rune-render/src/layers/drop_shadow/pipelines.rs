@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{BlendMode, blend_mode_state, metallib, pipelines::cache};
 
-pub(super) fn make_r8_texture(device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+pub(super) fn make_r8_texture(device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
+    let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
             width: size[0].max(1),
@@ -23,7 +23,7 @@ pub(super) fn make_r8_texture(device: &wgpu::Device, label: &'static str, size: 
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    });
+    }));
     let view = texture.create_view(&Default::default());
     (texture, view)
 }
@@ -32,8 +32,8 @@ pub(super) fn make_accum_texture(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     size: [u32; 2],
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
+    let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("drop shadow accum"),
         size: wgpu::Extent3d {
             width: size[0].max(1),
@@ -46,18 +46,18 @@ pub(super) fn make_accum_texture(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    });
+    }));
     let view = texture.create_view(&Default::default());
     (texture, view)
 }
 
-fn make_uniform_buffer(device: &wgpu::Device, label: &'static str, stride: u32, capacity: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+fn make_uniform_buffer(device: &wgpu::Device, label: &'static str, stride: u32, capacity: usize) -> rune_staging::OwnedBuffer {
+    rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: u64::from(stride) * (capacity.max(1) as u64),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    })
+    }))
 }
 
 /// Lazy GPU pipelines and shared dynamic uniform slabs for drop shadows.
@@ -68,7 +68,7 @@ pub struct DropShadowPipelines {
     pub(super) blur_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) blur_stride: u32,
     blur_capacity: usize,
-    pub(super) blur_uniforms: wgpu::Buffer,
+    pub(super) blur_uniforms: rune_staging::OwnedBuffer,
     pub(super) blur_slab_gen: u64,
 
     comp_bind_layout: wgpu::BindGroupLayout,
@@ -77,11 +77,11 @@ pub struct DropShadowPipelines {
     comp_entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     pub(super) comp_stride: u32,
     comp_capacity: usize,
-    pub(super) comp_uniforms: wgpu::Buffer,
+    pub(super) comp_uniforms: rune_staging::OwnedBuffer,
     pub(super) comp_slab_gen: u64,
 
     linear_sampler: wgpu::Sampler,
-    pub(super) dummy_r8: wgpu::Texture,
+    pub(super) dummy_r8: rune_staging::OwnedTexture,
     pub(super) dummy_view: wgpu::TextureView,
     pub(super) zero_blur_composite_bind: Option<(u64, wgpu::BindGroup)>,
 }

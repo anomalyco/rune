@@ -329,3 +329,247 @@ fn unpinned_zero_edge_fills_via_overscan_fill_and_no_scroll_anchor_skips_unpinne
         "no_scroll_anchor scrolled-up settle finishes on Frame 0"
     );
 }
+
+#[test]
+fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_remount() {
+    struct App {
+        open: bool,
+        estimate: f32,
+        actual: f32,
+        built: Rc<RefCell<Vec<usize>>>,
+    }
+
+    const COUNT: usize = 300;
+    const VIEW_H: f32 = 300.0;
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        if !s.open {
+            return col().key("closed").size(300.0, VIEW_H);
+        }
+        let built = s.built.clone();
+        let actual = s.actual;
+        // Default 2.0x overscan would mount 3.0 viewports (900 pt = 45 rows at 20 pt) on Pass::Retry
+        // if retry dropped to SelectBudget::None.
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                s.estimate,
+                |_: &App, i| Cow::Owned(format!("r{i}")),
+                move |_: &App, i| {
+                    let built = built.clone();
+                    memo(format!("r{i}"), 0u32, move || {
+                        built.borrow_mut().push(i);
+                        el().w_full().h(actual).fill(Color::WHITE)
+                    })
+                },
+            );
+        col()
+            .key("scroll")
+            .size(300.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    // 1. Fresh unpinned Commit::Instant open (estimate == actual == 20 pt, 15 visible rows):
+    //    Frame 1 mounts visible (0..15) + 1 guard row (0..16), NOT 1.5 vp (23 rows) or 3.0 vp (45 rows).
+    let built_exact = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        App {
+            open: false,
+            estimate: 20.0,
+            actual: 20.0,
+            built: built_exact.clone(),
+        },
+        view,
+        (300.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    built_exact.borrow_mut().clear();
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.instant();
+    });
+    let anim_f1 = rt.frame(1.0 / 120.0);
+    let path = "scroll/rows";
+    let (range_f1, uncovered_f1, deferred_f1) = {
+        let v = &rt.core().commit.virtuals[path];
+        let (off, pin) = rt
+            .core()
+            .tree
+            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+        (
+            v.range.clone(),
+            v.viewport_uncovered(off, pin),
+            v.has_deferred_overscan_fill(),
+        )
+    };
+    assert!(!uncovered_f1, "Frame 1 covers 100% of the visible viewport");
+    assert!(deferred_f1 && anim_f1, "Frame 1 defers offscreen overscan");
+    assert_eq!(
+        range_f1,
+        0..16,
+        "Commit::Instant fresh open mounts 15 visible + 1 guard row, got {range_f1:?}",
+    );
+
+    let rebuilds_after_f1 = rt.stats.rebuilds;
+    while rt.frame(1.0 / 120.0) {}
+    assert_eq!(
+        rt.stats.rebuilds, rebuilds_after_f1,
+        "deferred overscan hydrates strictly via Remount",
+    );
+    assert_eq!(
+        rt.core().commit.virtuals[path].range,
+        0..45,
+        "settled window reaches full 3.0 vp (45 rows)",
+    );
+
+    // 2. Fresh unpinned Commit::Instant open that triggers Pass::Retry (estimate 60 pt vs actual
+    //    20 pt): Pass 1 mounts 0..6 (120 pt < 300 pt) -> Pass::Retry runs and STILL stays tightly
+    //    bounded to visible + guard (~16 rows), NOT full 3.0 vp (45 rows)!
+    let built_retry = Rc::new(RefCell::new(Vec::new()));
+    let mut rt_retry = Runtime::new(
+        App {
+            open: false,
+            estimate: 60.0,
+            actual: 20.0,
+            built: built_retry.clone(),
+        },
+        view,
+        (300.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt_retry.frame(0.0);
+    built_retry.borrow_mut().clear();
+    rt_retry.update(|s, tx| {
+        s.open = true;
+        tx.instant();
+    });
+    let anim_retry_f1 = rt_retry.frame(1.0 / 120.0);
+    let (range_retry_f1, uncovered_retry_f1, deferred_retry_f1) = {
+        let v = &rt_retry.core().commit.virtuals[path];
+        let (off, pin) = rt_retry
+            .core()
+            .tree
+            .virtual_window_offset(&rt_retry.core().scroll.scrolls, v);
+        (
+            v.range.clone(),
+            v.viewport_uncovered(off, pin),
+            v.has_deferred_overscan_fill(),
+        )
+    };
+    assert!(
+        !uncovered_retry_f1,
+        "Pass::Retry on fresh open must still cover 100% of the visible viewport",
+    );
+    assert!(
+        range_retry_f1.len() <= 20,
+        "Pass::Retry on fresh open must stay bounded near viewport+guard instead of 45-row 2.0x overscan: {range_retry_f1:?}",
+    );
+    assert!(
+        deferred_retry_f1 && anim_retry_f1,
+        "Pass::Retry defers offscreen overscan for subsequent Remount frames",
+    );
+    let rebuilds_retry_f1 = rt_retry.stats.rebuilds;
+    for _ in 0..64 {
+        if rt_retry.frame(1.0 / 120.0) {
+            continue;
+        }
+        let Some(due) = rt_retry.wake_deadline() else {
+            break;
+        };
+        rt_retry.frame((due - rt_retry.clock).max(1.0 / 120.0));
+    }
+    assert_eq!(
+        rt_retry.stats.rebuilds, rebuilds_retry_f1,
+        "post-retry overscan hydration stays on Remount",
+    );
+    assert_eq!(
+        rt_retry.core().commit.virtuals[path].range,
+        0..45,
+        "settled post-retry window reaches full 3.0 vp overscan",
+    );
+}
+
+#[test]
+fn fresh_virtual_rows_extreme_overestimate_converges_without_forcing_all_rows() {
+    struct App {
+        passes: Rc<std::cell::Cell<usize>>,
+        built: Rc<RefCell<Vec<usize>>>,
+    }
+
+    const TOTAL: usize = 500;
+    const VIEW_H: f32 = 600.0;
+    const ESTIMATE: f32 = 400.0;
+    const ACTUAL: f32 = 20.0;
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let passes = s.passes.clone();
+        let built = s.built.clone();
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                TOTAL,
+                ESTIMATE,
+                |_: &App, i| Cow::Owned(format!("r{i}")),
+                move |_: &App, i| {
+                    if i == 0 {
+                        passes.set(passes.get() + 1);
+                    }
+                    let built = built.clone();
+                    memo(format!("r{i}"), 0u32, move || {
+                        built.borrow_mut().push(i);
+                        el().w_full().h(ACTUAL).fill(Color::WHITE)
+                    })
+                },
+            );
+        col()
+            .key("scroll")
+            .size(300.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    let passes = Rc::new(std::cell::Cell::new(0));
+    let built = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        App {
+            passes: passes.clone(),
+            built: built.clone(),
+        },
+        view,
+        (300.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let path = "scroll/rows";
+    let (range, uncovered) = {
+        let v = &rt.core().commit.virtuals[path];
+        let (off, pin) = rt
+            .core()
+            .tree
+            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+        (v.range.clone(), v.viewport_uncovered(off, pin))
+    };
+    assert!(!uncovered, "viewport must be 100% covered on Frame 1");
+    assert!(
+        passes.get() <= 4,
+        "20x overestimate must converge in <= 4 passes instead of hitting Pass::Forced, took {}",
+        passes.get(),
+    );
+    assert!(
+        range.len() < 60 && built.borrow().len() < 60,
+        "must NEVER mount all {TOTAL} rows: range={range:?} built={}",
+        built.borrow().len(),
+    );
+    assert!(
+        range.len() >= 30,
+        "must mount at least the 30 visible 20 pt rows for a 600 pt viewport: {range:?}",
+    );
+}

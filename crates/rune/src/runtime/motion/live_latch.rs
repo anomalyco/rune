@@ -220,7 +220,7 @@ impl timer_wake::FrameState {
         &mut self,
         nodes: &mut [Node],
         live: &[usize],
-        has_live_pixels: bool,
+        live_sources: &[usize],
         scene: &Scene,
         clock: f64,
     ) {
@@ -231,7 +231,7 @@ impl timer_wake::FrameState {
                 for bound in &mut rare.live { bound.attach(&self.live_clock, clock); }
             }
         }
-        if live.is_empty() && !has_live_pixels && self.live_subscriptions.is_empty() {
+        if live_sources.is_empty() && self.live_subscriptions.is_empty() {
             self.live.subscribed(false);
             return;
         }
@@ -273,12 +273,8 @@ impl timer_wake::FrameState {
                     .or_insert_with(|| source.subscribe(self.live.waker()));
             }
         };
-        if has_live_pixels {
-            for node in nodes.iter() { visit(node); }
-        } else {
-            for &i in live {
-                if let Some(node) = nodes.get(i) { visit(node); }
-            }
+        for &i in live_sources {
+            if let Some(node) = nodes.get(i) { visit(node); }
         }
         self.live_subscriptions.retain(|_, s| s.active.load(Ordering::Acquire));
         self.live.subscribed(sampled);
@@ -347,7 +343,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn subscribe_live(&mut self) {
         let lists = self.tree.node_lists(self.commit.commit_gen());
-        self.frame.subscribe_live(&mut self.tree.nodes, &lists.live, self.tree.has_live_pixels, &self.scene, self.clock);
+        self.frame.subscribe_live(&mut self.tree.nodes, &lists.live, &lists.live_sources, &self.scene, self.clock);
     }
 
     /// Clear before this frame reads anything a source publishes (a picture's size for layout,

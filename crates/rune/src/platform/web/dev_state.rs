@@ -57,8 +57,8 @@ impl Drop for Guard {
 pub(super) fn install(key: String, running: Weak<RefCell<Option<super::Running>>>) -> Guard {
     let closure = Closure::<dyn Fn()>::new(move || {
         let Some(cell) = running.upgrade() else { return };
-        let Ok(guard) = cell.try_borrow() else { return };
-        let Some(r) = guard.as_ref() else { return };
+        let Ok(mut guard) = cell.try_borrow_mut() else { return };
+        let Some(r) = guard.as_mut() else { return };
         if let Some(bytes) = r.app.save_dev_state() {
             store_bytes(&key, &bytes);
         }

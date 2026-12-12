@@ -306,3 +306,65 @@ fn trim_unused_fourth_quiet_tick_preserves_direct_draw_and_shrinks_on_next_prepa
     renderer.trim_unused(&mut atlas.resident_caches, &images);
     assert_eq!(renderer.instances.capacity(), 4_096);
 }
+
+#[test]
+fn shadow_diff_early_skip_and_classify_shadow_span_preserve_flags_and_image_scan() {
+    let base: Vec<Instance> = (0..4 * BLOCK)
+        .map(|i| square((i % 16) as f32 * 8.0, (i / 16) as f32 * 8.0))
+        .collect();
+    let mut next = base.clone();
+    // Mutate across all 4 blocks with `occ_valid = false` and empty layer scopes so
+    // `classify_shadow_span_counted` skips redundant 128 B `same()` comparisons.
+    for idx in (0..next.len()).step_by(BLOCK) {
+        next[idx].rect[0] += 3.0;
+    }
+    let mut held_empty_scopes = base.clone();
+    let mut held_with_scope = base.clone();
+    let (out_empty, cmp_empty) = diff_shadow_with(
+        &mut held_empty_scopes,
+        &next,
+        false,
+        Some(&[]),
+        0,
+        |_, _| {},
+    );
+    let (out_scoped, cmp_scoped) = diff_shadow_with(
+        &mut held_with_scope,
+        &next,
+        false,
+        Some(&[(240, 255)]),
+        0,
+        |_, _| {},
+    );
+    assert!(!out_empty.rebatch && !out_empty.layer_structure_changed && !out_empty.layers_touched);
+    assert!(out_empty.invalidate_occlusion);
+    assert!(same(&held_empty_scopes, &next));
+    assert!(
+        cmp_empty < cmp_scoped,
+        "empty-scope early skip must compare strictly fewer slots than scoped diff ({cmp_empty} vs {cmp_scoped})"
+    );
+    assert_eq!(out_scoped.uploaded_instances, out_empty.uploaded_instances);
+
+    // Direct `classify_shadow_span` check: empty scopes + invalidated occlusion still detects
+    // a newly introduced `Kind::Layer`, sets all 4 flags, and exits immediately at `offset + 1`.
+    let mut with_layer = base.clone();
+    with_layer[12] = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
+    let mut outcome = DiffOutcome {
+        invalidate_occlusion: true,
+        ..DiffOutcome::default()
+    };
+    let scan = block_hash::classify_shadow_span(&base, &with_layer, 0..BLOCK, &[], &mut outcome);
+    assert!(
+        outcome.invalidate_occlusion
+            && outcome.layers_touched
+            && outcome.rebatch
+            && outcome.layer_structure_changed
+    );
+    assert_eq!(
+        scan,
+        image_fast::SpanImageScan::Prefix {
+            scanned: 13,
+            bounds: None,
+        }
+    );
+}

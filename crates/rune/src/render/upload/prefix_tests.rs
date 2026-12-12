@@ -677,9 +677,9 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     rig.step_tail(dt, "v1");
     assert_eq!(rig.render_and_check("warm").1.prefix_hits, 1);
 
-    // 1. Glyph atlas epoch bump after build.
+    // 1. Structural glyph atlas epoch bump after build.
     rig.step_tail(dt, "v2");
-    rig.fast.layers.bump_atlas_content_gen();
+    rig.fast.layers.bump_atlas_structural_gen();
     let (_, atlas_stats) = rig.render_and_check("atlas bump");
     assert_eq!(
         (
@@ -692,11 +692,16 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     rig.step_tail(dt, "v3");
     assert_eq!(rig.render_and_check("post-atlas").1.prefix_hits, 1);
 
-    // 2. Image atlas epoch bump (`Pixels::update_rects`).
+    // 2. In-place `Pixels::update_rects` preserves `image_structural_gen` (prefix HITS with exact
+    //    updated pixels), while a structural image epoch bump rejects cleanly.
     let updated_rgba = [240u8, 80, 40, 255].repeat(144);
     badge_fast.update_rects(12, 12, &updated_rgba, &[[0, 0, 12, 12]]);
     badge_ref.update_rects(12, 12, &updated_rgba, &[[0, 0, 12, 12]]);
     rig.step_tail(dt, "v4");
+    let (_, inplace_stats) = rig.render_and_check("image in-place");
+    assert_eq!((inplace_stats.prefix_hits, inplace_stats.prefix_fallbacks), (1, 0));
+    rig.step_tail(dt, "v4b");
+    rig.fast.layers.bump_image_structural_gen();
     let (_, img_stats) = rig.render_and_check("image bump");
     assert_eq!(
         (
@@ -855,6 +860,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         text_emit_key: before_stamp.text_emit_key,
         proof_compared_instances: 0,
         strict_verify: true,
+        ..UploadPrefixProof::default()
     };
 
     rig.fast.next_instances_with_prefix(
@@ -903,6 +909,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         text_emit_key: after_stamp.text_emit_key,
         proof_compared_instances: 0,
         strict_verify: true,
+        ..UploadPrefixProof::default()
     };
     rig.fast.reset_upload_prefix_stats();
     rig.fast
@@ -933,6 +940,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         text_emit_key: cur_stamp.text_emit_key,
         proof_compared_instances: 0,
         strict_verify: true,
+        ..UploadPrefixProof::default()
     };
     rig.fast.reset_upload_prefix_stats();
     rig.fast
@@ -956,6 +964,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         next_stream_gen: sync_gen, prefix_len: 0, suffix_len: 0, prefix_has_layers: false,
         scale_bits: sync_before.scale_bits, paint_vp_bits: sync_before.paint_vp_bits,
         text_emit_key: sync_before.text_emit_key, proof_compared_instances: 0, strict_verify: true,
+        ..UploadPrefixProof::default()
     };
     next_insts[tail_slot as usize].fill[2] = 0.66;
     rig.fast.next_instances_with_prefix(paint + 2, Some(vec![tail_slot]), Some(sync_proof), &next_insts);

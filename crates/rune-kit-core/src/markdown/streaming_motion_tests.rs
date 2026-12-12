@@ -20,6 +20,11 @@ fn assert_still<S: 'static>(rt: &Runtime<S>, context: &str) {
     for e in rt.elements().into_iter().filter(|e| !e.exiting) {
         assert!(!e.moving, "{context}: element {:?} ({}) must not be moving", e.key, e.path);
         assert!(!e.revealing, "{context}: element {:?} ({}) must not be revealing", e.key, e.path);
+        // A drawing's pieces are placed by an offset inside its fit: the presented rect includes
+        // that offset while the layout target does not, so motion above is the check that counts.
+        if e.path.contains("/diagram/fit/") {
+            continue;
+        }
         for axis in 0..4 {
             assert!(
                 (e.rect[axis] - e.target[axis]).abs() < 1e-2,

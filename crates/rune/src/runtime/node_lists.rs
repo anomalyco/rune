@@ -32,6 +32,9 @@ pub(in crate::runtime) struct NodeLists {
     /// Nodes with `El::group_motion`, `El::hover_group_shared`, or `El::group_scale`: what
     /// `fill_candidates` inspects offscreen instead of scanning `0..nodes.len()`.
     pub(in crate::runtime) hover_group_members: Vec<usize>,
+    /// All nodes with any live wake source (`live`, `Pixels`, shader textures, live shapes, or
+    /// image pills): what `subscribe_live` visits instead of scanning `0..nodes.len()`.
+    pub(in crate::runtime) live_sources: Vec<usize>,
 }
 
 impl NodeLists {
@@ -41,7 +44,7 @@ impl NodeLists {
         lists
     }
 
-    fn lists(&self) -> [&Vec<usize>; 13] {
+    fn lists(&self) -> [&Vec<usize>; 14] {
         let Self {
             scrolls,
             on_layout,
@@ -56,6 +59,7 @@ impl NodeLists {
             live,
             scroll_snaps,
             hover_group_members,
+            live_sources,
         } = self;
         [
             scrolls,
@@ -71,10 +75,11 @@ impl NodeLists {
             drawn_rect,
             reveal_caret,
             hover_group_members,
+            live_sources,
         ]
     }
 
-    fn lists_mut(&mut self) -> [&mut Vec<usize>; 13] {
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 14] {
         let Self {
             scrolls,
             on_layout,
@@ -89,6 +94,7 @@ impl NodeLists {
             live,
             scroll_snaps,
             hover_group_members,
+            live_sources,
         } = self;
         [
             scrolls,
@@ -104,6 +110,7 @@ impl NodeLists {
             drawn_rect,
             reveal_caret,
             hover_group_members,
+            live_sources,
         ]
     }
 
@@ -167,18 +174,33 @@ impl NodeLists {
         if has_scroll_chrome && !put_scroll_offset {
             put(6, i);
         }
+        let mut has_live_source = has_live;
         if let Some(v) = n.vis.cold.get() {
-            if v.shader.as_ref().is_some_and(|s| s.has_live())
-                || v.shape_builder.as_ref().is_some_and(|sb| sb.is_active())
-            {
+            let shader_live = v.shader.as_ref().is_some_and(|s| s.has_live());
+            let shape_active = v.shape_builder.as_ref().is_some_and(|sb| sb.is_active());
+            if shader_live || shape_active {
                 has_live = true;
+                has_live_source = true;
+            }
+            if v.pixels.is_some()
+                || v.shader.as_ref().is_some_and(|s| s.has_textures())
+                || v.shape_builder.as_ref().is_some_and(|sb| sb.live_source().is_some())
+            {
+                has_live_source = true;
             }
             if v.group_motion.is_some() || v.hover_share.is_some() || v.group_scale.is_some() {
                 put(12, i);
             }
         }
-        if has_live || n.text().is_some_and(|t| t.cold.live.is_some()) {
+        let tc = n.text_spec().and_then(|t| t.cold.get());
+        if has_live || tc.is_some_and(|c| c.live.is_some()) {
             put(8, i);
+            has_live_source = true;
+        }
+        if has_live_source
+            || tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image))
+        {
+            put(13, i);
         }
     }
 
@@ -262,7 +284,7 @@ impl NodeLists {
     #[cfg(test)]
     fn describe(&self, nodes: &[Node]) -> bool {
         let lists = self.lists();
-        let mut next = [0usize; 13];
+        let mut next = [0usize; 14];
         let mut same = true;
         Self::sort(nodes, |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);

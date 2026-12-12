@@ -1,0 +1,351 @@
+//! WebGL2 context-loss watching, device/shader loss handling, terminal GPU-loss latch, and
+//! WebGL2 context restore scheduling for [`Browser`].
+
+use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
+
+#[cfg(feature = "webgl")]
+use super::deliver_gpu;
+#[cfg(feature = "webgl")]
+use super::super::gpu;
+use super::super::{
+    Browser, Start, Wake,
+    gpu::Loss,
+    health,
+    recovery::CpuCanvasFallback,
+    web_math,
+};
+
+impl Browser {
+    /// Installs `webglcontextlost` / `webglcontextrestored` listeners on the page's canvas once
+    /// WebGL2 has attached to it. Lives on `Browser` so restore events still arrive after a lost
+    /// `GpuSide` has been dropped.
+    pub(in crate::platform::web) fn ensure_webgl_watch(&mut self) {
+        if self.webgl_watch.is_some() {
+            return;
+        }
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else {
+            return;
+        };
+        let (lost, restored_lost, restored_ok, proxy_lost, proxy_restored) = (
+            self.lost.clone(),
+            self.webgl_restored.clone(),
+            self.webgl_restored.clone(),
+            self.proxy.clone(),
+            self.proxy.clone(),
+        );
+        self.webgl_watch = Some(health::WebglWatch::new(
+            &canvas,
+            web_math::webgl_prevent_default(self.gpu_loss_policy),
+            move |why| {
+                restored_lost.set(false);
+                *lost.borrow_mut() = Some(Loss::WebGl(why));
+                proxy_lost.send_event(Wake::App).ok();
+            },
+            move || {
+                restored_ok.set(true);
+                proxy_restored.send_event(Wake::App).ok();
+            },
+        ));
+    }
+
+    /// The browser lost the GPU device or WebGL2 context. Under `GpuLossPolicy::Recover`, WebGPU
+    /// loss triggers bounded re-acquisition (`WebGpuRecovery`), mirroring WebGL2 restore (falling
+    /// back to CPU on full-window `CpuFirst` pages or pausing in `Draw::ContextLost` on `GpuFirst`
+    /// / inline / document pages). WebGL2 context loss falls back to the CPU canvas on full-window
+    /// pages or pauses inline/document pages without exiting, so a later `webglcontextrestored`
+    /// brings WebGL2 back. True when the app ended.
+    pub(in crate::platform::web) fn lost_device(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        self.islands.drain_lost_devices(&mut self.shared_webgpu);
+        let mut loss = self.lost.borrow_mut().take();
+        if loss.is_none()
+            && self
+                .webgl_watch
+                .as_ref()
+                .is_some_and(health::WebglWatch::is_lost)
+            && self
+                .running
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.draw.gpu().is_some_and(|s| s.backend == wgpu::Backend::Gl))
+        {
+            loss = Some(Loss::WebGl("WebGL2 context lost".into()));
+        }
+        let Some(loss) = loss else { return false };
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        let why = loss.reason();
+        let window_key = self
+            .running
+            .borrow()
+            .as_ref()
+            .map(|r| r.window_key.clone());
+        loss.emit_diagnostic(window_key.as_deref());
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
+            self.enter_terminal_gpu_loss(why.to_owned());
+            let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
+            return false;
+        }
+        if !loss.is_webgl() {
+            self.shared_webgpu = None;
+            return self.handle_webgpu_loss(event_loop, why);
+        }
+        match web_math::loss_action_for_policy(
+            self.gpu_loss_policy,
+            true,
+            self.start == Start::GpuFirst,
+            self.embedded,
+            self.document,
+        ) {
+            web_math::LossAction::TerminalLatch => {
+                self.enter_terminal_gpu_loss(why.to_owned());
+                let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
+                return false;
+            }
+            web_math::LossAction::Fatal => {
+                let message = format!(
+                    "The GPU device was lost ({why}). Reload the page to draw again."
+                );
+                self.fail_gpu_fatal(
+                    event_loop,
+                    crate::GpuFallbackStage::DeviceLost,
+                    why,
+                    &message,
+                );
+                return true;
+            }
+            web_math::LossAction::PauseForRestore => {
+                let mut running = self.running.borrow_mut();
+                let Some(r) = &mut *running else {
+                    return false;
+                };
+                let Some(side) =
+                    r.draw
+                        .pause_for_restore(web_math::draw_mode::WebDrawEvent::WebGlLostPause)
+                else {
+                    return false;
+                };
+                r.last_presented = None;
+                self.webgl_restoring = false;
+                web_sys::console::warn_1(
+                    &format!("rune: the WebGL2 context was lost ({why}); waiting for restore")
+                        .into(),
+                );
+                crate::marks::mark("web.gpu.lost");
+                side.gpu.device.destroy();
+                drop(side);
+                r.note_retained_present_device_lost();
+                r.app.release_compositor_gpu();
+                r.in_canvas.release_gpu();
+                let rt = r.app.rt_mut();
+                rt.images.invalidate();
+                rt.reset_shader_statuses();
+                return false;
+            }
+            web_math::LossAction::FallbackToCpu { .. } => {}
+        }
+        let warn = format!("rune: the GPU device was lost ({why}); the page draws on the CPU");
+        match self.fall_back_to_cpu_canvas(
+            Some(&window),
+            |has_cpu_canvas| {
+                web_math::draw_mode::WebDrawEvent::WebGlLostFallback { has_cpu_canvas }
+            },
+            Some(&warn),
+            Some("web.gpu.lost"),
+        ) {
+            CpuCanvasFallback::Switched => {
+                self.webgl_restoring = false;
+                false
+            }
+            CpuCanvasFallback::NoCpuCanvas => {
+                let message = format!(
+                    "The GPU device was lost ({why}). Reload the page to draw again."
+                );
+                self.fail_gpu_fatal(
+                    event_loop,
+                    crate::GpuFallbackStage::DeviceLost,
+                    why,
+                    &message,
+                );
+                true
+            }
+            CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
+        }
+    }
+
+    /// Handles an async browser WebGPU error-scope rejection of the primary uber shader or
+    /// pipeline (`Renderer::poll_uber_check`). On a GPU-first page, records `window_error`, shows
+    /// the error on the page and ends the app so it never stays blank; on a CPU-first page, stays
+    /// on or falls back to the CPU 2D canvas. Returns true when the app ended.
+    pub(in crate::platform::web) fn failed_shader(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let why = {
+            let mut running = self.running.borrow_mut();
+            let Some(r) = &mut *running else {
+                return false;
+            };
+            r.draw
+                .gpu_mut()
+                .and_then(|side| side.renderer.poll_uber_check())
+        };
+        let Some(why) = why else { return false };
+        self.cancel_webgpu_recovery();
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
+            self.enter_terminal_gpu_loss(format!("The GPU rejected Rune's shader ({why})."));
+            let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
+            return false;
+        }
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        if self.start == Start::GpuFirst || self.embedded || self.document {
+            let message = format!("The GPU rejected Rune's shader ({why}).");
+            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Shader, &why, &message);
+            return true;
+        }
+        let warn = format!(
+            "rune: the GPU rejected the renderer shader ({why}); the page draws on the CPU"
+        );
+        match self.fall_back_to_cpu_canvas(
+            Some(&window),
+            |has_cpu_canvas| {
+                web_math::draw_mode::WebDrawEvent::ShaderFailedFallback { has_cpu_canvas }
+            },
+            Some(&warn),
+            Some("web.gpu.failed"),
+        ) {
+            CpuCanvasFallback::Switched => {
+                let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
+                false
+            }
+            CpuCanvasFallback::NoCpuCanvas => {
+                let message = format!("The GPU rejected Rune's shader ({why}).");
+                self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Shader, &why, &message);
+                true
+            }
+            CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
+        }
+    }
+
+    /// Enters `GpuLossPolicy::Terminal` latched state on web: keeps the page and canvas alive in
+    /// the DOM (never calling `self.end(event_loop)`), drops `GpuSide` and calls
+    /// `release_compositor_gpu()`, refuses CPU fallback and WebGL2 restore, records the first
+    /// reason in `SharedCore::window_error`, and wakes `AppSpec::poll` once.
+    pub(in crate::platform::web) fn enter_terminal_gpu_loss(&mut self, reason: String) {
+        // Its one effect, `Latch`, is the rest of this function; a page already latched does none of it.
+        if self
+            .terminal
+            .step(web_math::gpu_recovery::WebTerminalEvent::Enter)
+            .is_empty()
+        {
+            return;
+        }
+        self.cancel_webgpu_recovery();
+        let bounded = crate::render::loss_latch::truncate_reason(
+            &reason,
+            crate::render::loss_latch::GpuFailureKind::DeviceLost,
+        );
+        self.webgl_restored.set(false);
+        self.webgl_restoring = false;
+        self.shared.set_window_error(Some(bounded));
+        crate::marks::mark("web.gpu.lost");
+        let window = self.window.clone();
+        if let Some(r) = &mut *self.running.borrow_mut() {
+            r.last_presented = None;
+            r.shutdown_retained_present();
+            r.draw.enter_terminal_failed();
+            r.app.release_compositor_gpu();
+            r.in_canvas.release_gpu();
+            r.app.rt_mut().reset_shader_statuses();
+            r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
+            r.app.cancel_after_presented();
+            r.teardown_terminal_input(window.as_ref());
+        }
+        self.proxy.send_event(Wake::App).ok();
+    }
+
+    /// Handles `Wake::App` while `terminal` is latched: runs `AppSpec::poll` once without
+    /// redrawing, applies non-GPU requests (page title, clipboard, quit), and stays idle.
+    pub(in crate::platform::web) fn drain_terminal_wake(&mut self, event_loop: &ActiveEventLoop) {
+        let requests = self.shared.take_window();
+        if let Some(scheme) = requests.color_scheme {
+            crate::window::set_app_color_scheme_state(scheme);
+        }
+        if requests.quit.is_some() {
+            self.end(event_loop);
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
+            let _ = r.app.drain_updates();
+            for effect in self
+                .terminal
+                .step(web_math::gpu_recovery::WebTerminalEvent::AppWake)
+            {
+                match effect {
+                    web_math::gpu_recovery::WebTerminalEffect::PollHidden => {
+                        let _ = r.app.poll_hidden();
+                    }
+                    web_math::gpu_recovery::WebTerminalEffect::Latch => {}
+                }
+            }
+            r.commit_requests(window);
+            r.app.rt_mut().shell_request.take().is_some()
+        } else {
+            false
+        };
+        if should_end {
+            self.end(event_loop);
+        }
+    }
+
+    /// Rebuilds the WebGL2 `GpuSide` after `webglcontextrestored` fires on the canvas.
+    pub(in crate::platform::web) fn maybe_restore_webgl(&mut self) {
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || self.terminal.failed() {
+            self.webgl_restored.set(false);
+            return;
+        }
+        if !self.webgl_restored.get() || self.webgl_restoring {
+            return;
+        }
+        if self
+            .webgl_watch
+            .as_ref()
+            .is_some_and(health::WebglWatch::is_lost)
+        {
+            return;
+        }
+        let (features, canvas_now, srgb_blend) = {
+            let running = self.running.borrow();
+            let Some(r) = &*running else { return };
+            if !r.draw.mode().can_restore_webgl() {
+                self.webgl_restored.set(false);
+                return;
+            }
+            let srgb = r.app.rt().srgb_blend();
+            (r.app.compositor_features(), Some((r.size, srgb)), srgb)
+        };
+        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else {
+            return;
+        };
+        self.webgl_restored.set(false);
+        #[cfg(feature = "webgl")]
+        {
+            self.webgl_restoring = true;
+            let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
+            let (pending, proxy, shared) = (
+                self.pending.clone(),
+                self.proxy.clone(),
+                self.shared.clone(),
+            );
+            wasm_bindgen_futures::spawn_local(async move {
+                let result =
+                    gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await;
+                deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, false).await;
+            });
+        }
+        #[cfg(not(feature = "webgl"))]
+        let _ = (canvas, features, canvas_now, srgb_blend);
+    }
+}

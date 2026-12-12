@@ -2,7 +2,7 @@
 
 use crate::{Align, Cx, El, ScreenEdge};
 
-use super::{OverlayCreated, OverlayOptions, OverlaySpec, WaylandSurface};
+use super::{OverlayCreated, OverlayOptions, OverlaySpec, PointerEdgePolicy, WaylandSurface};
 
 macro_rules! overlay_setters {
     (@set $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
@@ -35,7 +35,7 @@ impl<T: 'static> OverlaySpec<T> {
             frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None,
-            renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
+            renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None,
             outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
@@ -59,6 +59,13 @@ impl<T: 'static> OverlaySpec<T> {
         /// Sets display targeting, placement, stacking, capture exclusion, and native input policy,
         /// preserving any other builder settings already configured on this overlay.
         options(options: OverlayOptions) => options;
+        /// Selects how pointer-anchored placements ([`OverlayPlacement::FollowPointer`](crate::OverlayPlacement::FollowPointer)
+        /// and [`OverlayPlacement::AtPointer`](crate::OverlayPlacement::AtPointer)) handle display
+        /// edges (defaults to [`PointerEdgePolicy::Clamp`]).
+        ///
+        /// Update at runtime with [`OverlayHandle::set_pointer_edge`](crate::OverlayHandle::set_pointer_edge).
+        /// Ignored by non-pointer placements (`Edge`, `Rect`, `FullScreen`).
+        pointer_edge(policy: PointerEdgePolicy) => pointer_edge;
         /// Temporarily hides this overlay while any native file dialog in this app is open
         /// (whether opened by the main window, another window, another overlay, or this overlay
         /// itself) and restores it automatically once no file dialog remains open (defaults to

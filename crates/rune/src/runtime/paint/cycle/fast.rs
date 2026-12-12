@@ -142,27 +142,21 @@ impl OpacityTrackSlot {
     }
 
     #[inline]
-    pub(super) fn has_index(&self, target: usize) -> bool {
-        match &self.kind {
-            SlotKind::Rect { at, .. } | SlotKind::Layer { at, .. } => *at == target,
-            SlotKind::Instances(items) => items.iter().any(|it| it.at == target),
-        }
-    }
-
-    #[inline]
     pub(super) fn layer_folded(&mut self, start: usize, opacity: f32) -> bool {
         match &mut self.kind {
-            SlotKind::Rect { at, .. } if *at == start + 1 => {
-                *at = start;
+            SlotKind::Rect { at, .. } if *at > start => {
+                *at -= 1;
                 self.fold_scale *= opacity;
                 true
             }
-            SlotKind::Instances(items) if items.len() == 1 && items[0].at == start + 1 => {
-                items[0].at = start;
-                self.fold_scale *= opacity;
-                if !items[0].scale_params_w && Kind::from_f32(items[0].kind).is_some_and(|k| k.opacity_fields().params_w) {
-                    items[0].params_w *= opacity;
+            SlotKind::Instances(items) if !items.is_empty() && items.iter().all(|it| it.at > start) => {
+                for it in items.iter_mut() {
+                    it.at -= 1;
+                    if !it.scale_params_w && Kind::from_f32(it.kind).is_some_and(|k| k.opacity_fields().params_w) {
+                        it.params_w *= opacity;
+                    }
                 }
+                self.fold_scale *= opacity;
                 true
             }
             _ => false,
@@ -263,7 +257,7 @@ impl paint_state::PaintState {
         before: usize,
         primitives: usize,
         folded: bool,
-        lone_unscaled: Option<Instance>,
+        unscaled: Option<([Instance; 8], usize)>,
     ) {
         let Some(ot) = self.keep.cycles.open_track.take() else { return };
         let c = &self.keep.cycles;
@@ -294,8 +288,16 @@ impl paint_state::PaintState {
         let (kind, from_folded_layer) = if folded {
             if primitives == 0 {
                 (SlotKind::Instances(Vec::new()), true)
-            } else if let Some(u) = lone_unscaled.and_then(|u| SavedInst::from_unscaled(start, &u)) {
-                (SlotKind::Instances(vec![u]), true)
+            } else if let Some((buf, count)) = unscaled {
+                let Some(items) = buf[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, u)| SavedInst::from_unscaled(start + k, u))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return;
+                };
+                (SlotKind::Instances(items), true)
             } else {
                 return;
             }

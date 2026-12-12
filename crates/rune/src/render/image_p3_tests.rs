@@ -99,7 +99,7 @@ fn display_p3_image_renders_unclamped_on_rgba16float_matching_color_p3() {
     );
     assert_eq!(
         imgs[1].params[2] as u32,
-        sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_DISPLAY_P3,
+        sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_DISPLAY_P3 | sc::IMAGE_FLAG_OPAQUE,
     );
 
     let format = wgpu::TextureFormat::Rgba16Float;
@@ -388,7 +388,7 @@ fn display_p3_pixels_set_shared_and_set_gamut_render_matching_color_p3_and_png()
     assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3);
     assert_eq!(
         imgs[2].params[2] as u32,
-        sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3,
+        sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3 | sc::IMAGE_FLAG_OPAQUE,
     );
     assert_eq!(imgs[3].params[2] as u32, sc::IMAGE_FLAG_NEAREST);
 

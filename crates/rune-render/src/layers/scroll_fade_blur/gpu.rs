@@ -34,16 +34,16 @@ struct StripRenderSig {
 /// GPU textures, uniform buffers, and bind groups for one active blurred strip.
 pub struct StripTarget {
     pub src: Target,
-    pub tmp: wgpu::Texture,
+    pub tmp: rune_staging::OwnedTexture,
     pub tmp_view: wgpu::TextureView,
-    pass1_uniform: wgpu::Buffer,
+    pass1_uniform: rune_staging::OwnedBuffer,
     pub pass1_bind: wgpu::BindGroup,
-    pass2_uniform: wgpu::Buffer,
+    pass2_uniform: rune_staging::OwnedBuffer,
     pub pass2_bind: wgpu::BindGroup,
     pub composite: wgpu::BindGroup,
     composite_parent: Option<(u64, u32)>,
     composite_slab_gen: u64,
-    pub quad: wgpu::Buffer,
+    pub quad: rune_staging::OwnedBuffer,
     pass1_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
     pass2_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
     quad_cache: DescriptorSlot<QUAD_BYTES>,
@@ -344,7 +344,7 @@ impl Renderer {
     ) -> Option<StripTarget> {
         let src = self.make_target(device, cap_bucket);
         let fmt = self.layer_format();
-        let tmp = device.create_texture(&wgpu::TextureDescriptor {
+        let tmp = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("scroll fade blur strip"),
             size: wgpu::Extent3d { width: tmp_bucket[0], height: tmp_bucket[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -353,20 +353,20 @@ impl Renderer {
             format: fmt,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        }));
         let tmp_view = tmp.create_view(&Default::default());
-        let pass1_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let pass1_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scroll fade blur pass1 uniforms"),
             size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let pass2_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let pass2_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scroll fade blur pass2 uniforms"),
             size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let pipelines = self.layers.scroll_fade_blur.pipelines.as_ref()?;
         let pass1_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scroll fade blur pass1"),
@@ -392,7 +392,7 @@ impl Renderer {
             &self.image_sampler,
             None,
         );
-        let quad = Self::instance_buffer(device, 1);
+        let quad = rune_staging::OwnedBuffer::from(Self::instance_buffer(device, 1));
         let src_slab_gen = src.slab_gen;
         Some(StripTarget {
             src,

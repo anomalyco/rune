@@ -20,7 +20,11 @@ impl PresentBridge {
         binding_epoch: u64,
     ) -> Result<(ArmedPoseLayer, PosePlan), PoseRejectReason> {
         if self.contents.is_empty() || frame.layers.is_empty() {
-            return Err(PoseRejectReason::NoArmedLayer);
+            return Err(if !self.last_fallback_poses.is_empty() {
+                PoseRejectReason::UnsupportedSubtree
+            } else {
+                PoseRejectReason::NoArmedLayer
+            });
         }
         if self.contents.len() > POSE_MAX_ARMED_LAYERS || frame.layers.len() > POSE_MAX_ARMED_LAYERS
         {

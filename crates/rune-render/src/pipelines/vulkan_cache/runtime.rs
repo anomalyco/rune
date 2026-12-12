@@ -328,7 +328,6 @@ impl DeviceDiskCache {
         }
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     pub fn is_handle_open(&self) -> bool {
         matches!(self.handle, CacheHandleState::Open(_))
     }

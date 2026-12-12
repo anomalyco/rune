@@ -340,11 +340,9 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
         still_filling,
         "15-viewport jump must require multi-frame budgeted overscan fill"
     );
-    let mid_content = rt.present_layer_content(RetainedLayerId(1)).unwrap();
     assert!(
-        mid_content.virtual_window.is_none()
-            && mid_content.painted_coverage.has_pose_blocking_descendants,
-        "intermediate budgeted-fill frame must fail-closed against premature PoseOnly arming"
+        rt.present_layer_content(RetainedLayerId(1)).is_none(),
+        "intermediate budgeted-fill frame must take zero-penalty pass-through instead of capturing Eligible"
     );
     {
         let bridge = rt.core().paint.present.as_deref().unwrap();
@@ -483,11 +481,9 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
 #[test]
 fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutated_lists() {
     let assert_blocks_arm = |rt: &Runtime<()>, id: RetainedLayerId, label: &str| {
-        let content = rt.present_layer_content(id).expect(label);
         assert!(
-            content.virtual_window.is_none()
-                && content.painted_coverage.has_pose_blocking_descendants,
-            "{label}: must fail-closed without VirtualWindowCertificate"
+            rt.present_layer_content(id).is_none(),
+            "{label}: ineligible stationary scrollport must take zero-penalty pass-through"
         );
         let bridge = rt.core().paint.present.as_deref().unwrap();
         assert_eq!(
@@ -818,9 +814,13 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         rt_focus.core().kbd.focus.path().is_some(),
         "clicking row-inp must focus the text input inside the virtual row"
     );
-    let c_focus = rt_focus.present_layer_content(RetainedLayerId(18)).unwrap();
     assert!(
-        c_focus.virtual_window.is_none() && c_focus.painted_coverage.has_pose_blocking_descendants,
+        rt_focus.present_layer_content(RetainedLayerId(18)).is_none(),
+        "focused input inside virtual row must take zero-penalty pass-through"
+    );
+    assert_eq!(
+        rt_focus.present_arm_pose_headless([260, 200]),
+        Err(PoseRejectReason::UnsupportedSubtree),
         "focused input inside virtual row must fail-closed"
     );
 

@@ -17,17 +17,66 @@ mod payload;
 pub use dispatch::{GpuImageUploader, register_gpu_uploader, unregister_gpu_uploader};
 pub(crate) use dispatch::{
     dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload, dispatch_gpu_upload_for_pixels,
-    has_live_uploader, publish_budget_tails_on_decode, start_budget_heads_after_decode,
+    has_live_uploader, on_budget_cleared, publish_budget_tails_on_decode,
+    schedule_tail_publish_or_defer, start_budget_heads_after_decode,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use dispatch::{defer_pre_device_tail, has_any_live_uploader, run_publish_tail_job};
 pub use payload::GpuUploadPayload;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
-/// Shared serialization lock for `rune-image` unit tests that mutate process-global GPU uploader
-/// registrations or the process-global GPU residency budget, preventing parallel tests from
-/// cross-contaminating each other's mock uploaders or budget state.
-#[cfg(test)]
-pub(crate) static GLOBAL_GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+/// Lock-free test-scope isolation for `rune-image` unit tests that mutate the process-global
+/// GPU residency budget or register mock GPU uploaders.
+///
+/// Only budget/uploader tests acquire `GLOBAL_GPU_TEST_LOCK` via `enter()`, which publishes a
+/// unique non-zero epoch. Non-budget tests never acquire any lock: their `ImageCache` / `State` /
+/// `ImageAtlas` instances stamp `epoch = 0`, so they never observe another parallel test's global
+/// GPU budget or mock uploader and cannot deadlock even if a test leaks an `ImageCache`.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) mod test_scope {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    static GLOBAL_GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+    static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+    thread_local! {
+        static OWNED_EPOCH: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) struct ScopeGuard {
+        prev_thread_epoch: u64,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    pub(crate) fn enter() -> ScopeGuard {
+        let lock = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        ACTIVE_EPOCH.store(epoch, Ordering::Release);
+        let prev_thread_epoch = OWNED_EPOCH.with(|c| c.replace(epoch));
+        ScopeGuard { prev_thread_epoch, _lock: lock }
+    }
+
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            OWNED_EPOCH.with(|c| c.set(self.prev_thread_epoch));
+            ACTIVE_EPOCH.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_thread_epoch() -> u64 {
+        OWNED_EPOCH.with(Cell::get)
+    }
+
+    #[inline]
+    pub(crate) fn is_epoch_active(epoch: u64) -> bool {
+        epoch != 0 && ACTIVE_EPOCH.load(Ordering::Acquire) == epoch
+    }
+}
 
 /// Side-length ceiling for shared shelf-atlas placement of decoded still images.
 ///
@@ -262,6 +311,22 @@ impl GpuResidentSlot {
         };
         drop(dropped);
         published
+    }
+
+    /// Returns clones of every live published device-shared tail so follower states share the
+    /// exact same `Arc` texture and `Arc` slot lease without allocating another tail slot.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn clone_live_tails(&self) -> Vec<PublishedTail> {
+        if !self.has_tail.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let (tails, dead) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let dead = Self::prune_dead_tails(&mut inner, &self.has_tail);
+            (inner.tails.clone(), dead)
+        };
+        drop(dead);
+        tails
     }
 
     /// Returns the largest published live device-shared tail (smallest mip `level`) for

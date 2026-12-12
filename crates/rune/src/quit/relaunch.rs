@@ -211,10 +211,125 @@ fn process(pid: u32) -> Option<(bool, bool)> {
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-fn wait(pid: u32) {
-    let deadline = crate::time::now() + WAIT;
+fn wait_poll(pid: u32, deadline: std::time::Instant) {
     while alive(pid) && crate::time::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn wait(pid: u32) {
+    wait_poll(pid, crate::time::now() + WAIT);
+}
+
+#[cfg(target_os = "macos")]
+fn wait(pid: u32) {
+    wait_for_relaunch_parent(pid, WAIT);
+}
+
+/// Waits up to `timeout` for process `pid` to exit using macOS `kqueue` (`EVFILT_PROC` /
+/// `NOTE_EXIT`), falling back to [`wait_poll`] if `kqueue` setup or waiting fails.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn wait_for_relaunch_parent(pid: u32, timeout: std::time::Duration) {
+    struct KqFd(libc::c_int);
+    impl Drop for KqFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid kqueue file descriptor owned exclusively by `KqFd`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pid_t <= 0 || !alive(pid) {
+        return;
+    }
+    let deadline = crate::time::now() + timeout;
+
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1 on error.
+    let raw_kq = unsafe { libc::kqueue() };
+    if raw_kq < 0 {
+        wait_poll(pid, deadline);
+        return;
+    }
+    let kq = KqFd(raw_kq);
+
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT | libc::EV_RECEIPT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+    let mut receipt: libc::kevent = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `kq.0` is open; `change` and `receipt` are valid single-element pointers.
+        let n = unsafe { libc::kevent(kq.0, &change, 1, &mut receipt, 1, std::ptr::null()) };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                if !alive(pid) || crate::time::now() >= deadline {
+                    return;
+                }
+                continue;
+            }
+            wait_poll(pid, deadline);
+            return;
+        }
+        if n == 0 {
+            wait_poll(pid, deadline);
+            return;
+        }
+        if (receipt.flags & libc::EV_ERROR) != 0 {
+            if receipt.data == 0 {
+                break;
+            }
+            if receipt.data == libc::ESRCH as libc::intptr_t {
+                return;
+            }
+            wait_poll(pid, deadline);
+            return;
+        }
+        if receipt.filter == libc::EVFILT_PROC && (receipt.fflags & libc::NOTE_EXIT) != 0 {
+            return;
+        }
+        break;
+    }
+
+    // Post-register race check in case `pid` exited right around filter registration.
+    if !alive(pid) {
+        return;
+    }
+
+    // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    loop {
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let ts = libc::timespec {
+            tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+            tv_nsec: remaining.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: `kq.0` is open; `event` and `ts` are valid pointers for this call.
+        let n = unsafe { libc::kevent(kq.0, std::ptr::null(), 0, &mut event, 1, &ts) };
+        if n >= 0 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            if !alive(pid) {
+                return;
+            }
+            continue;
+        }
+        wait_poll(pid, deadline);
+        return;
     }
 }
 
@@ -233,4 +348,103 @@ pub(crate) fn alive(pid: u32) -> bool {
 #[cfg(not(any(unix, target_os = "windows")))]
 fn alive(_pid: u32) -> bool {
     false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::wait_for_relaunch_parent;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn kqueue_wait_wakes_promptly_on_child_exit() {
+        // Launch `/bin/cat -u` (unbuffered) and complete a 1-byte roundtrip so fork/exec and
+        // dyld startup finish before the timed 10 ms exit window begins.
+        let mut child = Command::new("/bin/cat")
+            .arg("-u")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/cat -u");
+        let pid = child.id();
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        stdin.write_all(b"r").expect("write readiness byte");
+        stdin.flush().expect("flush readiness byte");
+        let mut byte = [0u8; 1];
+        stdout.read_exact(&mut byte).expect("read readiness byte");
+        assert_eq!(byte, *b"r");
+
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let started = crate::time::now();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let closed_at = crate::time::now();
+            drop(stdin);
+            exit_tx.send(closed_at).expect("send child close timestamp");
+        });
+
+        wait_for_relaunch_parent(pid, Duration::from_millis(500));
+        let woke_at = crate::time::now();
+
+        closer.join().expect("closer thread");
+        let closed_at = exit_rx.recv().expect("receive child close timestamp");
+        let status = child.wait().expect("reap /bin/cat -u");
+        assert!(status.success(), "/bin/cat -u should exit cleanly on EOF: {status}");
+
+        let total = woke_at.saturating_duration_since(started);
+        let wake_latency = woke_at.saturating_duration_since(closed_at);
+        assert!(
+            total >= Duration::from_millis(8),
+            "wait_for_relaunch_parent returned before the 10 ms child exited: {total:?}",
+        );
+        assert!(
+            wake_latency < Duration::from_millis(100),
+            "kqueue EVFILT_PROC should wake promptly after child exit (well ahead of 500 ms deadline), got wake_latency={wake_latency:?}, total={total:?}",
+        );
+    }
+
+    #[test]
+    fn kqueue_wait_returns_immediately_for_exited_process_and_respects_timeout() {
+        let mut exited = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let exited_pid = exited.id();
+        let exited_status = exited.wait().expect("reap /usr/bin/true");
+        assert!(exited_status.success(), "/usr/bin/true should succeed: {exited_status}");
+
+        let t0 = crate::time::now();
+        wait_for_relaunch_parent(exited_pid, Duration::from_millis(500));
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "already-exited process should return immediately, got {:?}",
+            t0.elapsed(),
+        );
+
+        let mut live = Command::new("/bin/cat")
+            .arg("-u")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn live /bin/cat -u");
+        let live_pid = live.id();
+        let stdin = live.stdin.take();
+        let t1 = crate::time::now();
+        wait_for_relaunch_parent(live_pid, Duration::from_millis(20));
+        let waited = t1.elapsed();
+        drop(stdin);
+        let live_status = live.wait().expect("reap live /bin/cat -u");
+        assert!(live_status.success(), "live /bin/cat -u should exit cleanly on EOF: {live_status}");
+        assert!(
+            waited >= Duration::from_millis(15) && waited < Duration::from_millis(250),
+            "bounded timeout should return near 20 ms, got {waited:?}",
+        );
+    }
 }

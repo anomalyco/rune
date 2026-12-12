@@ -3,7 +3,7 @@ use crate::render::{Instance, Kind};
 use super::super::RectList;
 use super::super::trim::{FAST_BLOCK, same_block};
 use super::flat_rect::{
-    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, prefix_layers_safe,
+    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, middle_layers_safe,
     push_sym_diff_strips, shared_opaque_interior,
 };
 use super::{InlineArea, MANY, Scratch, bounds, hash};
@@ -23,6 +23,34 @@ const MAX_RUN_CANDIDATES: usize = 16;
 fn sorted_count(sorted: &[(u64, usize)], h: u64) -> usize {
     let lo = sorted.partition_point(|&(x, _)| x < h);
     sorted[lo..].iter().take_while(|&&(x, _)| x == h).count()
+}
+
+/// Returns `true` when `needle` does not appear byte-identically at any unchanged index outside
+/// `diffs` (matching `diff.rs`'s middle-slice uniqueness guard `!new_hashes.contains(&h)` /
+/// `!old_hashes.contains(&h)` so duplicate unchanged instances stay in exact parity).
+fn absent_outside_diffs(slice: &[Instance], diffs: &[usize], needle: &Instance) -> bool {
+    let needle_bytes = bytemuck::bytes_of(needle);
+    let mut cursor = 0usize;
+    for &d in diffs {
+        for inst in &slice[cursor..d] {
+            if inst.params[1] == needle.params[1]
+                && inst.rect == needle.rect
+                && bytemuck::bytes_of(inst) == needle_bytes
+            {
+                return false;
+            }
+        }
+        cursor = d + 1;
+    }
+    for inst in &slice[cursor..] {
+        if inst.params[1] == needle.params[1]
+            && inst.rect == needle.rect
+            && bytemuck::bytes_of(inst) == needle_bytes
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Pairs unique (`+1` / `-1`) same-style opaque `Kind::Rect` instances within one contiguous run
@@ -55,6 +83,7 @@ fn collect_run_pairs(
             if is_unique_old(h)
                 && !out.iter().any(|p| p.old_hash == h)
                 && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
+                && absent_outside_diffs(old, diffs, &old[idx])
             {
                 old_cands[old_n] = (idx, h);
                 old_n += 1;
@@ -65,6 +94,7 @@ fn collect_run_pairs(
             if is_unique_new(h)
                 && !out.iter().any(|p| p.new_hash == h)
                 && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
+                && absent_outside_diffs(new, diffs, &new[idx])
             {
                 new_cands[new_n] = (idx, h);
                 new_n += 1;
@@ -159,12 +189,10 @@ pub(super) fn try_same_len_fast_diff(
     s.sym_pairs.clear();
     let has_flat_cand = s.diffs.iter().any(|&i| is_flat_opaque_rect(&old[i]))
         && s.diffs.iter().any(|&i| is_flat_opaque_rect(&new[i]));
-    // Match `diff.rs`'s `!has_layer && prefix_layers_safe` guard across the entire middle slice so
-    // unchanged layer markers (including non-in-place blurred/turned layers) disable pairing
-    // identically on both fast and general paths.
-    let allow_sym = has_flat_cand
-        && !old.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)))
-        && prefix_layers_safe(old_prefix);
+    // Lines 143-147 already rejected any mismatched `Kind::Layer | Kind::LayerEnd` index, so
+    // every layer marker in `old` and `new` is unchanged (`layer_markers_unchanged == true`).
+    // Mirror `diff.rs`'s `middle_layers_safe` guard for exact fast/general parity.
+    let allow_sym = has_flat_cand && middle_layers_safe(old_prefix, old, new, true);
     if m <= FAST_STACK_MAX {
         let mut old_h = [0u64; FAST_STACK_MAX];
         let mut new_h = [0u64; FAST_STACK_MAX];

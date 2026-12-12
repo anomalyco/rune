@@ -4,7 +4,9 @@ use std::sync::Arc;
 use super::plan::{Disposition, Planned};
 use super::*;
 
+mod cull;
 mod tracker;
+use cull::{inline_clip_scissor, layer_encode_mask};
 pub use tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
 /// Returns the sorted indices of top-level `plan` entries whose `[begin, end]` scopes lie inside
@@ -179,6 +181,10 @@ impl Renderer {
     }
 
     pub(crate) fn encode_layers_timed_inner(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) -> bool {
+        self.encode_layers_timed_for_rects(encoder, timestamps, hook, None)
+    }
+
+    pub(crate) fn encode_layers_timed_for_rects(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>, damage_rects: Option<&[[u32; 4]]>) -> bool {
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -188,11 +194,73 @@ impl Renderer {
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
-        self.encode_blur_atlas(encoder, &mut first, begin_ts, &mut recorded_targets);
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.layers.blur_atlas.reset_encode_counters();
+
+        let encode_mask = damage_rects.filter(|_| !self.layers.plan.is_empty()).map(|rects| {
+            layer_encode_mask(
+                &self.layers.plan, &self.layers.planner.dispositions,
+                |i| if matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Tiled { .. })) {
+                    self.layers.tiled.get(i).is_some_and(|al| al.tiles.iter().any(|t| t.needs_render))
+                } else {
+                    self.layers.targets.get(i).and_then(Option::as_ref).is_some_and(|t| !t.skip_render)
+                },
+                |i| {
+                    let active = self.layers.scroll_fade_blur.get(i)?;
+                    let (mut vis, mut any) = ([None; 4], false);
+                    for (slot, st) in vis.iter_mut().zip(&active.strips) {
+                        if let Some(st) = st.as_ref().filter(|s| !s.skip_render) { *slot = Some(st.geom.vis_rect); any = true; }
+                    }
+                    Some((vis, any))
+                },
+                rects,
+            )
+        });
+
+        // Compute offscreen isolation depth across BOTH Render/Tiled/ScrollFadeBlur targets and
+        // BlurAtlas pages so post-order encoding (max_depth -> 0) has zero dependency cycles.
+        let plan_len = self.layers.plan.len();
+        let mut node_depth = vec![0u16; plan_len];
+        let mut max_depth = 0u16;
+        for (i, l) in self.layers.plan.iter().enumerate() {
+            let mut d = match l.parent {
+                Some(p) => {
+                    let pd = node_depth[p];
+                    let p_off = matches!(
+                        self.layers.planner.dispositions.get(p),
+                        Some(
+                            Disposition::Render { .. }
+                                | Disposition::Cached { .. }
+                                | Disposition::Tiled { .. }
+                                | Disposition::ScrollFadeBlur { .. }
+                                | Disposition::BlurAtlas { .. }
+                        )
+                    );
+                    pd.saturating_add(u16::from(p_off))
+                }
+                None => 0,
+            };
+            if matches!(self.layers.planner.dispositions.get(i), Some(Disposition::BlurAtlas { .. }))
+                && let Some((page_idx, _)) = self.layers.blur_atlas.lookup(i)
+                && let Some(page) = self.layers.blur_atlas.active_pages().get(page_idx)
+            {
+                d = d.max(page.depth);
+            }
+            node_depth[i] = d;
+            max_depth = max_depth.max(d);
+        }
+        for page in self.layers.blur_atlas.active_pages() {
+            max_depth = max_depth.max(page.depth);
+        }
+
+        for depth in (0..=max_depth).rev() {
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
+            if node_depth[index] != depth { continue; }
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
-                self.encode_scroll_fade_blur_layer(encoder, index, &mut first, begin_ts);
+                if encode_mask.as_ref().is_none_or(|m| m[index]) {
+                    self.encode_scroll_fade_blur_layer(encoder, index, &mut first, begin_ts);
+                }
                 continue;
             }
             if matches!(disposition, Disposition::Tiled { .. }) {
@@ -227,6 +295,7 @@ impl Renderer {
                 continue;
             }
             if !matches!(disposition, Disposition::Render { .. }) { continue; }
+            if encode_mask.as_ref().is_some_and(|m| !m[index]) { continue; }
             let Some(target) = &self.layers.targets[index] else { continue };
             if target.skip_render { continue; }
             let rect = disposition.rect();
@@ -275,6 +344,8 @@ impl Renderer {
             let seq = self.layers.encode_tracker.alloc_seq();
             target.encode_sync.on_record(seq);
             recorded_targets.push((Arc::clone(&target.encode_sync), seq));
+        }
+        self.encode_blur_atlas_depth(encoder, depth, &mut first, begin_ts, &mut recorded_targets);
         }
         if !recorded_targets.is_empty() {
             self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
@@ -362,12 +433,20 @@ impl Renderer {
                     }
                 }
             } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
-                if let Some((page_idx, start_slot)) = self.layers.blur_atlas.lookup(index) {
+                if let Some((page_idx, start_slot)) = self.layers.blur_atlas.lookup(index)
+                    && let Some(start_source) = self
+                        .layers
+                        .blur_atlas
+                        .active_pages()
+                        .get(page_idx)
+                        .and_then(|p| p.tiles.get(start_slot))
+                        .map(|t| t.source)
+                {
                     let mut end_slot = start_slot as u32 + 1;
                     let mut run_end = l.end;
                     let mut next_idx = index + 1;
-                    // Coalesce contiguous sibling BlurAtlas tiles on the same page with zero
-                    // intervening primitives into a single instanced composite draw call.
+                    // Coalesce contiguous sibling BlurAtlas tiles on the same page and composite
+                    // source texture with zero intervening primitives into one instanced draw call.
                     while next_idx < plan.len() {
                         let nl = plan[next_idx];
                         if nl.begin != run_end + 1 || nl.end >= range.end {
@@ -379,12 +458,22 @@ impl Renderer {
                         if self.layers.blur_atlas.lookup(next_idx) != Some((page_idx, end_slot as usize)) {
                             break;
                         }
+                        let next_source = self
+                            .layers
+                            .blur_atlas
+                            .active_pages()
+                            .get(page_idx)
+                            .and_then(|p| p.tiles.get(end_slot as usize))
+                            .map(|t| t.source);
+                        if next_source != Some(start_source) {
+                            break;
+                        }
                         end_slot += 1;
                         run_end = nl.end;
                         index = next_idx;
                         next_idx += 1;
                     }
-                    self.draw_blur_atlas_run(pass, format, page_idx, start_slot as u32..end_slot, target);
+                    self.draw_blur_atlas_run(pass, format, page_idx, start_slot as u32..end_slot, start_source, target);
                     cursor = run_end + 1;
                     if cursor >= range.end {
                         break;
@@ -416,27 +505,11 @@ impl Renderer {
                 // (`breaker`).
                 if l.clip != NO_CLIP {
                     let (origin, size) = self.target_frame(target);
-                    let (cx0, cy0) = (l.clip[0].max(origin[0]), l.clip[1].max(origin[1]));
-                    let (cx1, cy1) = (l.clip[2].min(origin[0] + size[0] as f32), l.clip[3].min(origin[1] + size[1] as f32));
-                    if cx1 > cx0 && cy1 > cy0 {
-                        let (mut x0, mut y0) = (
-                            ((cx0 - origin[0]).floor().clamp(0.0, size[0] as f32)) as u32,
-                            ((cy0 - origin[1]).floor().clamp(0.0, size[1] as f32)) as u32,
-                        );
-                        let (mut x1, mut y1) = (
-                            ((cx1 - origin[0]).ceil().clamp(0.0, size[0] as f32)) as u32,
-                            ((cy1 - origin[1]).ceil().clamp(0.0, size[1] as f32)) as u32,
-                        );
-                        // Inside an enclosing inline clip: both apply.
-                        let outer = pass.scissor();
-                        if let Some([ox, oy, ow, oh]) = outer {
-                            (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
-                        }
-                        if x1 > x0 && y1 > y0 {
-                            pass.set_scissor(Some([x0, y0, x1 - x0, y1 - y0]), size);
-                            self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
-                            pass.set_scissor(outer, size);
-                        }
+                    let outer = pass.scissor();
+                    if let Some(scissor) = inline_clip_scissor(l.clip, origin, size, outer, pass.bound()) {
+                        pass.set_scissor(Some(scissor), size);
+                        self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
+                        pass.set_scissor(outer, size);
                     }
                 } else {
                     self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
@@ -571,4 +644,67 @@ impl Renderer {
             self.draw_with_effects(pass, format, range, target, hook);
         }
     }
+
+    /// Draws ascending culled instance runs for one partial-damage rectangle, restoring enclosing
+    /// `Disposition::Inline` clips around interior runs and skipping runs clipped empty.
+    pub(crate) fn draw_culled_layer_runs(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
+        let plan = &self.layers.plan;
+        if plan.is_empty() {
+            for run in runs { self.draw_layer_range(pass, format, run.clone(), None, hook); }
+            return;
+        }
+        let ((origin, size), bound) = (self.target_frame(None), pass.bound());
+        open.clear();
+        let (mut plan_idx, mut skip_until) = (0usize, 0u32);
+        for run in runs {
+            if run.is_empty() || run.end <= skip_until { continue; }
+            while open.last().is_some_and(|&top| plan[top].end < run.start) { open.pop(); }
+            while plan_idx < plan.len() && plan[plan_idx].begin < run.start {
+                let l = plan[plan_idx];
+                if l.end >= run.end { open.push(plan_idx); plan_idx += 1; }
+                else if l.end < run.start { plan_idx += 1 + plan[plan_idx + 1..].partition_point(|n| n.begin <= l.end); }
+                else { plan_idx += 1; }
+            }
+            if open.is_empty() { self.draw_layer_range(pass, format, run.clone(), None, hook); continue; }
+            let (mut clipped_out, mut scissor, mut fallback_scope) = (false, None, None);
+            for &idx in &*open {
+                let l = plan[idx];
+                let disp = self.layers.planner.dispositions.get(idx).copied().unwrap_or(Disposition::Skip);
+                match disp {
+                    Disposition::Inline => {}
+                    Disposition::Skip if l.planned == Planned::Inline => {}
+                    Disposition::Skip => { clipped_out = true; break; }
+                    other => {
+                        debug_assert!(false, "culled run {run:?} split non-inline layer {idx} ({other:?})");
+                        fallback_scope = Some(l.begin..l.end + 1);
+                        break;
+                    }
+                }
+                if l.clip != NO_CLIP {
+                    match inline_clip_scissor(l.clip, origin, size, scissor, bound) {
+                        Some(sc) => scissor = Some(sc),
+                        None => { clipped_out = true; break; }
+                    }
+                }
+            }
+            if clipped_out { continue; }
+            let draw_range = match fallback_scope {
+                Some(scope) => { skip_until = scope.end; scope }
+                None => run.clone(),
+            };
+            if scissor.is_some() {
+                let outer = pass.scissor();
+                pass.set_scissor(scissor, size);
+                self.draw_layer_range(pass, format, draw_range, None, hook);
+                pass.set_scissor(outer, size);
+            } else {
+                self.draw_layer_range(pass, format, draw_range, None, hook);
+            }
+        }
+    }
 }
+
+
+#[cfg(test)]
+#[path = "encode_tests.rs"]
+mod tests;

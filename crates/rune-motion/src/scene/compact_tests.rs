@@ -1,4 +1,4 @@
-use crate::scene::storage::{HOT_TRACK_COUNT, LastPose, PresenceSlot};
+use crate::scene::storage::{HOT_TRACK_COUNT, LastPose, PresenceSlot, cold_track_key};
 use crate::{
     Anim, AnimExt, Color, Corners, Edge, LayoutAnim, Mount, NodeId, NodeSpec, Phase, Presented,
     Rect, Scene, Sides, Spring, Transition, Vec2, prop,
@@ -75,6 +75,29 @@ fn scene_estimated_bytes_tracks_growth_and_shrink_to_live() {
         scene.remove(NodeId(10 + i));
     }
     scene.frame_at(1.0);
+    assert_eq!(scene.len(), 1, "all 1000 exiting children retired");
+    assert_eq!(scene.changed().len(), 1000, "final exit frame emitted 1000 changed snapshots");
+    assert_eq!(scene.paint_changed().len(), 1000, "final exit frame emitted 1000 paint_changed IDs");
+    let unread_changed = scene.changed().to_vec();
+    let unread_paint = scene.paint_changed().to_vec();
+
+    // First trim keeps unread outputs intact while compacting dead node and store storage.
+    scene.shrink_to_live();
+    assert_eq!(scene.changed(), unread_changed.as_slice(), "first shrink_to_live preserves unread changed()");
+    assert_eq!(
+        scene.paint_changed(),
+        unread_paint.as_slice(),
+        "first shrink_to_live preserves unread paint_changed()"
+    );
+    assert!(
+        scene.store().estimated_bytes() < peak_store / 4,
+        "shrink_to_live must drop store bytes: {} vs {peak_store}",
+        scene.store().estimated_bytes()
+    );
+
+    // Once a clean idle frame drains unread outputs, `shrink_to_live()` trims output buffers too.
+    scene.frame_at(1.1);
+    assert!(scene.changed().is_empty() && scene.paint_changed().is_empty());
     scene.shrink_to_live();
     let rested_scene = scene.estimated_bytes();
     let rested_store = scene.store().estimated_bytes();
@@ -767,11 +790,28 @@ fn settled_at_base_tracks_retire_and_idle_out_buffer_shrinks_to_256() {
     let sample_id = NodeId(10);
     let sample_before = scene.presented(sample_id).unwrap();
     let bytes_before = scene.estimated_bytes();
+    let cold_cap_before = scene.cold_tracks.capacity();
+    assert!(cold_cap_before >= 400, "cold_tracks grew for 200 SCALE + 200 FILL + 1 SCROLL: {cold_cap_before}");
 
     scene.shrink_to_live();
     assert_eq!(scene.store.track_len(), 2, "only non-base OPACITY and no-base SCROLL survive");
     assert_eq!(scene.nodes[scene.slot(sample_id).unwrap()].track_mask, 0, "retired node clears track_mask");
-    assert!(scene.cold_tracks.is_empty() && scene.cold_tracks.capacity() == 0);
+    let scroll_slot = scene.slot(keep_scroll).unwrap();
+    let scroll_tid = scene
+        .store
+        .track_id(keep_scroll, prop::SCROLL)
+        .expect("live SCROLL track survives in store");
+    assert_eq!(scene.cold_tracks.len(), 1, "only live no-base SCROLL cold track survives");
+    assert_eq!(
+        scene.cold_tracks.get(&cold_track_key(scroll_slot as u32, prop::SCROLL.id)).copied(),
+        Some(scroll_tid),
+        "cold_tracks retains remapped TrackId for keep_scroll"
+    );
+    assert!(
+        scene.cold_tracks.capacity() < cold_cap_before && scene.cold_tracks.capacity() <= 32,
+        "cold_tracks shrank to idle floor around surviving SCROLL: {} (was {cold_cap_before})",
+        scene.cold_tracks.capacity()
+    );
     assert!(scene.out.capacity() <= 256, "idle Scene::out shrank to <= 256: {}", scene.out.capacity());
     assert!(
         scene.paint_changed.capacity() <= 256,
@@ -790,6 +830,17 @@ fn settled_at_base_tracks_retire_and_idle_out_buffer_shrinks_to_256() {
     assert!(scene.frame_at(4.05).animating, "retired node animates smoothly from settled base frame");
     assert!(!scene.frame_at(8.0).animating);
     assert_eq!(scene.presented(sample_id).unwrap().rect, Rect::new(32.0, 0.0, 240.0, 8.0));
+
+    // Unmounting the node with the sole surviving cold track empties `cold_tracks` and releases its table.
+    scene.unmount(keep_scroll);
+    scene.shrink_to_live();
+    assert!(scene.store.track_id(keep_scroll, prop::SCROLL).is_none());
+    assert!(
+        scene.cold_tracks.is_empty() && scene.cold_tracks.capacity() == 0,
+        "unmounting keep_scroll releases cold_tracks capacity: len={}, cap={}",
+        scene.cold_tracks.len(),
+        scene.cold_tracks.capacity()
+    );
 }
 
 #[test]

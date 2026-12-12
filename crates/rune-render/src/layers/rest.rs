@@ -7,7 +7,10 @@ mod spare;
 use super::plan::Disposition;
 use super::*;
 use crate::pipelines::cache::ShaderEffect;
-pub use spare::{SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_BYTES, WARM_SPARE_TARGETS, warm_spare_bytes};
+pub use spare::{
+    IGPU_WARM_SPARE_TARGETS, LAYERS_CPU_GAUGE, SPARE_TRIM_GRACE_FRAMES, STAGING_CPU_GAUGE,
+    WARM_SPARE_BYTES, WARM_SPARE_TARGETS, warm_spare_bytes,
+};
 
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
@@ -35,8 +38,15 @@ impl Layers {
     pub fn trim_spare(&mut self, limit: u64) {
         self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
         let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
-        while bytes > limit || self.spare.len() > MAX_SPARE_TARGETS {
-            let oldest = self.spare.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
+        let max_targets = self.spare_policy.max_targets;
+        while bytes > limit || self.spare.len() > max_targets {
+            let oldest = self
+                .spare
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, t)| (t.last_used, std::cmp::Reverse(t.slab_slot.index())))
+                .unwrap()
+                .0;
             bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
         }
     }
@@ -107,6 +117,9 @@ impl Renderer {
         self.layers.scroll_fade_blur.pipelines = None;
         self.layers.drop_shadow.pipelines = None;
         self.layers.blur_atlas.pipelines = None;
+        if self.breakers.blur_atlas.working() {
+            self.breakers.blur_atlas = breaker::Health::Untried;
+        }
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
@@ -118,6 +131,7 @@ impl Renderer {
             self.layers.spare.clear();
             self.layers.slabs.clear();
         }
+        self.sync_layers_and_staging_gauges();
     }
 
     /// Clears `cache` identity tags on all live and retained layer targets while keeping their GPU
@@ -131,13 +145,17 @@ impl Renderer {
         }
         self.layers.forget_descriptors();
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
-        self.layers.clear_tiled_cache_tags(spare_bytes_for_bpp(bpp));
+        self.layers
+            .clear_tiled_cache_tags(self.layers.spare_policy.max_bytes_for_bpp(bpp));
     }
 
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
     pub fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
         self.layers.blur_atlas.clear_all();
+        if self.breakers.blur_atlas.working() {
+            self.breakers.blur_atlas = breaker::Health::Untried;
+        }
         self.layers.release_blur_pool();
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare)
         {
@@ -184,6 +202,7 @@ impl Renderer {
         self.backdrop_blur = None;
         self.effect_warm.shader_changed();
         self.breakers.reset_all();
+        self.sync_layers_and_staging_gauges();
     }
 
     /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
@@ -219,7 +238,7 @@ impl Renderer {
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool(
                 "glyph-atlas",
-                &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes),
+                &mut std::iter::once(self.atlas.as_ref()).chain(self.atlas_pages.iter().map(|p| p.0.as_ref())).map(texture_bytes),
             ),
             {
                 let mut n = 0usize;
@@ -479,6 +498,7 @@ impl Renderer {
             self.layers.blur_atlas.release_targets();
             self.layers.release_blur_pool();
             if rune_image::gpu_budget_active() {
+                let _ = self.reset_drawn_frame_buffers_for_give_back();
                 self.prune_images(images);
             } else {
                 self.clear_images();
@@ -490,6 +510,7 @@ impl Renderer {
         } else {
             self.prune_images(images);
             self.uploads.shrink_idle();
+            self.layers.blur_atlas.scratch.clear_and_shrink();
             #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
         }
@@ -516,6 +537,7 @@ impl Renderer {
         if all || self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
             drop(self.backdrop_blur.take());
         }
+        crate::upload::drain_pending_head_drops();
         self.shrink_idle_text_textures();
         if !all {
             self.uploads.trim_oversized();
@@ -528,6 +550,7 @@ impl Renderer {
         self.drop_shader_modules();
         #[cfg(not(target_arch = "wasm32"))]
         self.release_pipeline_cache();
+        self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
         released_damage
@@ -599,10 +622,12 @@ impl Renderer {
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// expired `El::cache` textures, evicts spares older than [`SPARE_TRIM_GRACE_FRAMES`] and caps
-    /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`], expires stale retained damage
-    /// by age or frame count, prunes emptied image atlas textures and unused backdrops, trims
-    /// staging chunks, and demotes quiet upload shadows. After 60 s without compilation,
-    /// discard shader modules and DX12 blobs while keeping compiled pipelines warm.
+    /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`] (or drains spares when
+    /// retained damage expires or window unfocus exceeds `2 s`), expires stale retained damage
+    /// by age, frame count, or unfocus, prunes emptied image atlas textures and unused backdrops,
+    /// trims staging chunks, and demotes quiet upload shadows. After `5 s` without compilation
+    /// (once pinned pipelines have settled), discards shader modules and DX12 blobs while keeping
+    /// compiled pipelines warm.
     pub fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
         self.layers.retained.retain(|t| {
@@ -630,9 +655,11 @@ impl Renderer {
         if !self.layers.has_active_render_blur() {
             self.layers.release_blur_pool();
         }
+        let now = rune_core::time::now();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
-        self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
-        self.trim_damage_active();
+        if !self.trim_unfocused_resources(now) {
+            self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
+        }
         self.prune_images(images);
         self.trim_layer_slabs();
         self.layers.forget_descriptors();
@@ -650,8 +677,16 @@ impl Renderer {
         self.shrink_idle_text_textures();
         self.disarm_pose();
         self.uploads.trim_oversized();
-        let now = rune_core::time::now();
-        if let Some(cache) = self.shader_cache_for_trim() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let startup_settled = self.pinned.is_some()
+            && !self.pinned_building.is_building()
+            && matches!(
+                self.effect_warm.state,
+                crate::effect_warm::State::Ready(_) | crate::effect_warm::State::Consumed
+            );
+        #[cfg(target_arch = "wasm32")]
+        let startup_settled = true;
+        if startup_settled && let Some(cache) = self.shader_cache_for_trim() {
             cache.trim_shader_modules(now, |effect| self.apply_shader_purge(effect));
         }
         let demoted = self.uploads.trim_unused_shadow(now);
@@ -665,6 +700,7 @@ impl Renderer {
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_compact_glyph_workers();
+        self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
@@ -673,6 +709,7 @@ impl Renderer {
     /// frame's uploads would make new ones).
     pub fn trim_uploads(&self) {
         self.uploads.trim();
+        self.sync_staging_cpu_gauge();
     }
 
     /// Whether any recyclable oversized upload chunks are in flight on the GPU.

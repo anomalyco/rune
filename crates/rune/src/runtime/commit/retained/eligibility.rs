@@ -636,8 +636,7 @@ impl RuntimeCore {
             return Some(RetainedFallbackReason::LayoutBoundsChanged);
         }
         if self.commit.reuse.scale != self.env.scale
-            || (self.commit.reuse.window_size_read
-                && self.commit.reuse.window_size != self.cx_window_size())
+            || self.window_size_moved()
             || self.commit.reuse.srgb != Some(self.paint.srgb_blend())
             || self.a11y_view_changed()
             || !self.commit.retained.env_matches(self.retained_env_stamp())

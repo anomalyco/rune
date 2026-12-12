@@ -29,6 +29,22 @@ pub(super) fn inline_heap_bytes(inl: &Inline) -> usize {
 }
 
 #[inline]
+pub(super) fn list_items_slice_heap_bytes(items: &[Vec<Block>]) -> usize {
+    items
+        .iter()
+        .map(|item| item.capacity() * size_of::<Block>() + item.iter().map(block_heap_bytes).sum::<usize>())
+        .sum()
+}
+
+#[inline]
+pub(super) fn list_map_items_slice_heap_bytes(items: &[Vec<BlockMap>]) -> usize {
+    items
+        .iter()
+        .map(|item| item.capacity() * size_of::<BlockMap>() + item.iter().map(block_map_heap_bytes).sum::<usize>())
+        .sum()
+}
+
+#[inline]
 pub(super) fn table_rows_slice_heap_bytes(rows: &[Vec<Inline>]) -> usize {
     rows.iter().map(|row| row.capacity() * size_of::<Inline>() + row.iter().map(inline_heap_bytes).sum::<usize>()).sum()
 }

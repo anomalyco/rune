@@ -425,7 +425,7 @@ impl LayerSlabs {
     pub fn projection_binding(&self, slot: u32) -> Option<(&wgpu::Buffer, u64)> {
         match &self.storage {
             SlabStorage::Allocated(alloc) => {
-                Some((&alloc.projection, projection_offset(slot, alloc.proj_stride)))
+                Some((&*alloc.projection, projection_offset(slot, alloc.proj_stride)))
             }
             SlabStorage::Empty => {
                 debug_assert!(false, "layer projection slab allocated while targets live");

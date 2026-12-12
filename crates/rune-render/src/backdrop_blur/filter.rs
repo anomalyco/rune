@@ -266,7 +266,7 @@ pub struct BackdropFilterGpu {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub shader: Option<crate::dxbc::TrackedShader>,
     pub composites: Vec<(wgpu::TextureFormat, FilterPipelines)>,
-    pub uniforms: wgpu::Buffer,
+    pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
     pub result: Option<wgpu::BindGroup>,
     pub result_pyramid_gen: u64,
@@ -312,12 +312,12 @@ impl BackdropFilterGpu {
             immediate_size: 0,
         });
         let capacity = MAX_BACKDROP_BLURS;
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("backdrop blur filter uniforms"),
             size: capacity as u64 * SLOT,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         Self {
             bind_layout,
             pipeline_layout,
@@ -379,7 +379,7 @@ impl BackdropFilterGpu {
             size: target as u64 * SLOT,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }).into();
         self.capacity = target;
         self.result = None;
         self.result_pyramid_gen = 0;

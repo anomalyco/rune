@@ -105,18 +105,37 @@
 //! closes. [`render_streamed`] lays the finished source out as [`render`] and
 //! [`render_with_hover`] do (they draw everything the frame it mounts), so a diagram settles in
 //! one glide once it has all arrived and doesn't move after.
+//!
+//! A complete line that draws nothing must not take the drawing before it off screen.
+//! [`try_render_streaming_fence`] draws one open fence by its [`FenceId`]: the same complete
+//! lines cost a comparison, a line that only extends the last one builds once held to its
+//! layouts, and a line that reads into no drawing at all leaves the last drawing that did paint
+//! in place (`held`) until a later line draws again, the fence closes ([`forget_fence`]), or
+//! the stream ends. The drawing is kept per fence, never as the answer for its failing text.
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod bridge;
 mod canvas;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod chart;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+mod coalesce;
 mod error;
+mod fence;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[path = "fence_tests.rs"]
+mod fence_tests;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod fetch;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod graph;
 mod header;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod layout;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod measure;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod parser;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -134,6 +153,8 @@ mod wasm_host;
 mod web_state;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 mod wire;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod worker;
 
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 
@@ -161,6 +182,7 @@ pub use canvas::drawing::prepare_drawing;
 pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::model::Hover;
 pub use error::MermaidError;
+pub use fence::{FenceDrawing, FenceId, forget_fence, try_render_streaming_fence};
 pub use style::DiagramStyle;
 pub use web_state::set_web_mermaid_url;
 pub use web_state::set_web_waker;

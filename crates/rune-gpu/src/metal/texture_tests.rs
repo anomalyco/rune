@@ -331,7 +331,7 @@ fn busy_shared_texture_falls_back_to_staged_blit_preserving_order() {
     harness.draw_into(&mut enc1, &view1, &group, true, None, 1);
     let cb1 = enc1.finish();
 
-    let uses = tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().load(Ordering::Acquire);
+    let uses = tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().active();
     assert!(uses > 0, "unsubmitted command buffer must hold a texture usage guard");
 
     staging.write_texture_rows(&tex, 0, &green);
@@ -363,7 +363,7 @@ fn busy_shared_texture_falls_back_to_staged_blit_preserving_order() {
     // Drop hold and wait for GPU so texture becomes idle while RED is still pending in staging.
     drop(hold);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert_eq!(tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().load(Ordering::Acquire), 0);
+    assert_eq!(tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().active(), 0);
 
     staging.write_texture_rows(&tex, 0, &blue);
     assert_eq!(staging.stats().direct, direct_before, "second write must not bypass earlier pending write");
@@ -890,7 +890,7 @@ fn texture_writes_reap_completed_work_without_running_its_callbacks() {
     let target = make_texture(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
     let view = target.create_view(&Default::default());
     let staging = rune_staging::Staging::new(&device, &queue);
-    let uses = || tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().load(Ordering::Acquire);
+    let uses = || tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().active();
     for (through_staging, px) in [(false, [0, 255, 0, 255]), (true, [0, 0, 255, 255])] {
         let mut encoder = device.create_command_encoder(&Default::default());
         harness.draw_into(&mut encoder, &view, &group, true, None, 1);

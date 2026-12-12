@@ -69,7 +69,7 @@ mod commit;
 mod core_prefix;
 use core_prefix::runtime_core_fields;
 mod cx;
-pub(crate) use cx::{PrimaryPointer, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
+pub(crate) use cx::{PrimaryPointer, WindowSizeRead, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
 mod drag_out_host;
 mod edge_pump;
 pub(crate) mod elements;
@@ -178,6 +178,7 @@ use input::pointer::CLICK_SLOP;
 
 pub(crate) use motion::completion::AnimCompleteRequest;
 pub(crate) use motion::live_check::{fold_live, fold_local};
+pub(crate) use motion::timer_wake::PreparedUiConsume;
 pub use motion::motion_elements::MotionElement;
 #[cfg(test)]
 use motion::live_check;

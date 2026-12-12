@@ -70,6 +70,7 @@ impl RuntimeCore {
                 if owner < r { break; }
                 layers.pop();
                 let before = self.instances.len();
+                let layer_opacity = self.instances[start].fill[3];
                 let folded = if active_cache.is_some_and(|ac| ac.instance_start == start) {
                     let ac = active_cache.take().unwrap();
                     self.paint.close_cached_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
@@ -81,7 +82,7 @@ impl RuntimeCore {
                 // recorded after the marker moved down one.
                 if folded {
                     let owner_slot = self.retained_unmark_owner_slot(owner);
-                    scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot);
+                    scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     self.paint.keep.recs[owner].keep = false;

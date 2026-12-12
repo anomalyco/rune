@@ -1,0 +1,1 @@
+- Quantize GPU `DotCycle` sampling to `spec.fps` (keeping `Cycle::DISPLAY_RATE` unquantized) so `PaintKeep` and `UploadPrefixProof` keep sub-step frames clean, and extend `UploadPrefixProof` with inline zero-allocation interior clean spans (`UploadCleanSpan`) for fail-closed multi-span shadow diffing even when trailing instance counts change.

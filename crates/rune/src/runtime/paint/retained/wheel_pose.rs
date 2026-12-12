@@ -264,7 +264,8 @@ impl RuntimeCore {
         }
 
         let stick = node.scroll.is_some_and(|s| s.stick_bottom);
-        let scale = f64::from(self.env.scale * self.zoom());
+        // `self.env.scale` already equals `window_scale * zoom`.
+        let scale = f64::from(self.env.scale);
         curve.follow(st.offset);
         if curve.target() > st.max || (stick && curve.ends_at_end() && curve.target() < st.max) {
             curve.retarget(st.max, scale);
@@ -516,6 +517,14 @@ impl RuntimeCore {
             Err(r) => r,
             Ok(()) => PoseRejectReason::UnrelatedDirtyOrCommit,
         };
+        if wheel_only
+            && reason == PoseRejectReason::NoArmedLayer
+            && !active_runtime_glide
+            && bridge.armed_pose_layer().is_none()
+        {
+            // Already counted during wheel dispatch by `route_wheel_*` / `note_wheel_rejected_for_pose`.
+            return;
+        }
         if reason == PoseRejectReason::OutsidePaintedCoverage {
             bridge.request_same_gesture_rearm();
         }

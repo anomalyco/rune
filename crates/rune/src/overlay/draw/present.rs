@@ -437,6 +437,7 @@ fn is_unchanged(overlay: &mut OverlayFrame<'_>, info: &StepInfo) -> bool {
 
 #[inline]
 fn on_unchanged(overlay: &mut OverlayFrame<'_>, _info: &StepInfo) {
+    overlay.app.rt_mut().restore_unchanged_upload_prefix();
     overlay.more = overlay.core.unchanged_frame(overlay.app);
 }
 

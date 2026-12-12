@@ -806,6 +806,7 @@ fn caught_lift_and_caught_pan_keep_buttons_press_and_web_activation_paired() {
         drag_axis: None,
         across: None,
         claim: None,
+        select_drag: false,
     };
     let moved: Vec<_> = step_touch(
         &mut h_state,

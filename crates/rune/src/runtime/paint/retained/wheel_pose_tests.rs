@@ -414,3 +414,315 @@ fn drawn_rect_into_skips_hidden_matches_fractional_dpi_and_straddling_rounded_op
         );
     }
 }
+#[test]
+fn cx_zoom_125_wheel_ease_and_pose_only_match_device_pixel_grid() {
+    fn zoomed_view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.zoom(1.25);
+        let v_rows = (0..24usize).map(|i| {
+            el().key(format!("zr-{i}"))
+                .size(140.0, 28.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let h_cols = (0..20usize).map(|i| {
+            el().key(format!("zc-{i}"))
+                .size(40.0, 24.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(14)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 720.0),
+            0.0,
+        ));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                col()
+                    .key("zoom-scroll")
+                    .absolute(8.0, 8.0)
+                    .size(160.0, 100.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(v_rows)
+                    .retained_layer(spec),
+            )
+            .child(
+                crate::el::row()
+                    .key("zoom-scroll-x")
+                    .absolute(8.0, 116.0)
+                    .size(160.0, 32.0)
+                    .scroll_x()
+                    .children(h_cols),
+            )
+    }
+
+    let mut rt_pose = Runtime::new((), zoomed_view, (240.0, 200.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), zoomed_view, (240.0, 200.0), Env::new(true, 1.0));
+    rt_pose.set_wheel_glide(true);
+    rt_ref.set_wheel_glide(true);
+    settle(&mut rt_pose);
+    settle(&mut rt_ref);
+
+    assert_eq!(rt_pose.zoom(), 1.25);
+    assert_eq!(rt_pose.env().scale, 1.25);
+    assert_eq!(rt_ref.env().scale, 1.25);
+
+    // Arm PoseOnly at physical surface size `[240, 200]` (`192x160` view pt * `1.25` scale).
+    let _ = rt_pose
+        .present_arm_pose_headless([240, 200])
+        .expect("zoomed 1.25x scrollport must arm PoseOnly");
+
+    // 37.0 view pt snaps to `round(37.0 * 1.25) / 1.25 = 36.8` (vs buggy zoom^2 `1.5625` -> `37.12`).
+    let notch_y = WheelEvent::new(0.0, -37.0)
+        .at(80.0, 50.0)
+        .precise(false)
+        .notch(true);
+    rt_pose.wheel_event(notch_y);
+    rt_ref.wheel_event(notch_y);
+
+    let mut pose_steps = 0usize;
+    let mut settled_pose = false;
+    for _ in 0..64 {
+        let _ = rt_pose
+            .present_step_pose_headless([240, 200])
+            .expect("WheelEase under Cx::zoom(1.25) must stay on PoseOnly");
+        pose_steps += 1;
+        let _ = rt_ref.frame(crate::frame::clock::RESUME_STEP);
+        let pose_y = rt_pose.scroll_offset_f64("zoom-scroll").unwrap().1;
+        let ref_y = rt_ref.scroll_offset_f64("zoom-scroll").unwrap().1;
+        assert!(
+            (pose_y - ref_y).abs() <= 1e-4,
+            "PoseOnly and step_scroll must match at step {pose_steps} under Cx::zoom(1.25): pose={pose_y} ref={ref_y}"
+        );
+        let pres_y = rt_pose
+            .present_latest_frame()
+            .unwrap()
+            .layer(RetainedLayerId(14))
+            .unwrap()
+            .scroll_offset
+            .y;
+        assert!(
+            (f64::from(pres_y) - pose_y).abs() <= 1e-4,
+            "presenter scroll_offset must stay synchronized at 1.25x zoom: pres={pres_y} pose={pose_y}"
+        );
+        if !rt_pose
+            .core()
+            .scroll
+            .scrolls
+            .values()
+            .any(|st| st.mode.wheel().is_some())
+        {
+            settled_pose = true;
+            break;
+        }
+    }
+    assert!(pose_steps > 1 && settled_pose, "WheelEase must glide and settle cleanly on PoseOnly");
+
+    let expected = (37.0_f64 * 1.25).round() / 1.25;
+    let final_pose_y = rt_pose.scroll_offset_f64("zoom-scroll").unwrap().1;
+    let final_ref_y = rt_ref.scroll_offset_f64("zoom-scroll").unwrap().1;
+    assert!(
+        (final_pose_y - expected).abs() <= 1e-5,
+        "vertical WheelEase must snap to 1.25x device-pixel grid ({expected}), got {final_pose_y}"
+    );
+    assert!(
+        (final_ref_y - expected).abs() <= 1e-5,
+        "reference vertical WheelEase must snap to 1.25x grid ({expected}), got {final_ref_y}"
+    );
+
+    // Horizontal WheelEase (`scroll/x.rs` + `scroll/x/overflow.rs`) must also snap to 1.25x, not zoom^2.
+    rt_ref.wheel_event(
+        WheelEvent::new(-37.0, 0.0)
+            .at(80.0, 130.0)
+            .precise(false)
+            .notch(true),
+    );
+    for _ in 0..64 {
+        if !rt_ref.frame(crate::frame::clock::RESUME_STEP) {
+            break;
+        }
+    }
+    let final_x = rt_ref.scroll_offset_f64("zoom-scroll-x").unwrap().0;
+    assert!(
+        (final_x - expected).abs() <= 1e-5,
+        "horizontal WheelEase must snap to 1.25x device-pixel grid ({expected}), got {final_x}"
+    );
+}
+
+#[test]
+fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_step_and_dedups_gate()
+{
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let mut prefix = col().key("prefix").w_full();
+        for i in 0..72usize {
+            prefix = prefix.child(
+                el().key(format!("p-{i}"))
+                    .size(200.0, 2.0)
+                    .fill(if i % 2 == 0 { CARD_A } else { CARD_B }),
+            );
+        }
+        let list = col()
+            .key("vlist")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .virtual_rows(
+                40,
+                32.0,
+                |_: &u32, i| format!("vr-{i}").into(),
+                |_: &u32, i| {
+                    let inner = col()
+                        .key(format!("code-{i}"))
+                        .w(180.0)
+                        .h(24.0)
+                        .scroll_x()
+                        .scroll_edge_fade(24.0)
+                        .child(el().size(480.0, 24.0).fill(CARD_A));
+                    let mut row_el = col().key(format!("r-{i}")).size(180.0, 32.0).child(inner);
+                    if i == 0 {
+                        row_el = row_el.child(
+                            el().key("spin")
+                                .size(6.0, 6.0)
+                                .fill(CARD_B)
+                                .a11y_hidden()
+                                .cycle(crate::Cycle {
+                                    period: 1.0,
+                                    phase: 0.0,
+                                    stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                                    still: 0.5,
+                                    fps: crate::Cycle::DISPLAY_RATE,
+                                }),
+                        );
+                    }
+                    row_el
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(41))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(prefix)
+            .child(
+                col()
+                    .key("vscroll")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .retained_layer(spec),
+            )
+            .child(
+                el().key("tail")
+                    .absolute(10.0, 165.0)
+                    .size(16.0 + (*tick as f32), 10.0)
+                    .fill(CARD_A),
+            )
+    }
+
+    let mut rt = Runtime::new(0u32, view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // 1. Horizontal `.scroll_x()` inside vertical `virtual_rows` must NOT block PoseOnly.
+    assert!(
+        rt.present_layer_content(RetainedLayerId(41)).is_some(),
+        "horizontal inner scroller inside vertical virtual_rows must stay Eligible"
+    );
+
+    // 2. Stationary Direct retained layer preserves `upload_prefix_proof` over the unshifted prefix.
+    rt.update(|t, _| *t += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    let proof = rt
+        .core()
+        .upload_prefix_proof(false)
+        .expect("stationary retained layer must preserve upload_prefix_proof");
+    assert!(
+        proof.prefix_len >= 64,
+        "unshifted base prefix must certify >= 64 instances, got {}",
+        proof.prefix_len
+    );
+
+    // 3. `loop_step` patches in-place inside a stationary Direct retained layer and mirrors into
+    //    `content.instances` instead of aborting with `retained present`.
+    rt.wall_start = Some(crate::time::now());
+    let _ = rt.frame(0.0);
+    rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(0.25));
+    let patched = rt
+        .core_mut()
+        .loop_step(1.0 / 20.0)
+        .expect("stationary Direct retained layer must allow loop_step inside layer");
+    assert!(!patched.is_empty());
+
+    // 4. Duplicate `NoArmedLayer` gate logging on `wheel_only` frames is suppressed.
+    rt.wall_start = None;
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    let no_armed_after_wheel = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::NoArmedLayer);
+    assert_eq!(no_armed_after_wheel, 1);
+    rt.core_mut().record_pose_gate_rejection(
+        true,
+        false,
+        Err(PoseRejectReason::NoArmedLayer),
+        false,
+        false,
+    );
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::NoArmedLayer),
+        no_armed_after_wheel,
+        "wheel_only gate must not double-count NoArmedLayer already logged by route_wheel_*"
+    );
+
+    // 5. After arming, vertical PoseOnly succeeds even with horizontal `.scroll_x().scroll_edge_fade(24.0)`.
+    let _ = rt.frame(1.0 / 60.0);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("vertical virtual_rows with horizontal .scroll_x().scroll_edge_fade() must arm PoseOnly");
+
+    // 6. An invisible (`opacity == 0.0`) retained layer containing a cycle must refuse `loop_step`
+    //    instead of patching unrelated base instances when `bridge.shifts` is empty.
+    fn hidden_retained_view(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(el().key("base-a").size(40.0, 40.0).fill(CARD_A))
+            .child(
+                el().key("hidden-ret")
+                    .size(40.0, 40.0)
+                    .fill(CARD_B)
+                    .child(
+                        el().key("hidden-spin")
+                            .size(8.0, 8.0)
+                            .fill(CARD_A)
+                            .a11y_hidden()
+                            .cycle(crate::Cycle {
+                                period: 1.0,
+                                phase: 0.0,
+                                stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                                still: 0.5,
+                                fps: crate::Cycle::DISPLAY_RATE,
+                            }),
+                    )
+                    .retained_layer(
+                        RetainedLayerSpec::new(RetainedLayerId(42)).with_opacity(0.0),
+                    ),
+            )
+            .child(el().key("base-b").size(40.0, 40.0).fill(CARD_B))
+    }
+    let mut rt_hidden = Runtime::new((), hidden_retained_view, (200.0, 120.0), Env::new(true, 1.0));
+    rt_hidden.wall_start = Some(crate::time::now());
+    let _ = rt_hidden.frame(0.0);
+    rt_hidden.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(0.25));
+    assert_eq!(
+        rt_hidden.core_mut().loop_step(1.0 / 20.0),
+        Err("retained present"),
+        "invisible retained layer with captured cycle must fail closed on loop_step"
+    );
+}

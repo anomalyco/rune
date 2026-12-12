@@ -16,7 +16,7 @@ impl OverlayCore {
         let core = self;
         match event {
             WindowEvent::Moved(_) => {
-                core.position_owner.step(input::PositionEvent::WindowMoved);
+                core.step_position_owner(input::PositionEvent::WindowMoved);
                 if core.sizing.mode.fits_any() {
                     let (area, _) = core.target_metrics(event_loop);
                     if area.is_some() { core.last_work_area = area; }
@@ -31,7 +31,6 @@ impl OverlayCore {
                 if let Some(window) = core.cpu.as_ref().map(|c| c.window.clone()) {
                     let scale = crate::window::backing_scale(&window);
                     core.rescale_cpu(app, scale);
-                    core.dirty = true;
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -157,7 +156,7 @@ impl OverlayCore {
                 core.take_titlebar_action(app);
                 core.begin_drag_out(app.rt_mut());
                 if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
-                    core.position_owner.step(input::PositionEvent::LeftReleased);
+                    core.step_position_owner(input::PositionEvent::LeftReleased);
                 }
                 core.dirty = true;
                 if !(is_edge && core.dispatch_immediate_pointer(app)) {

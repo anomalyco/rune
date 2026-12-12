@@ -204,20 +204,32 @@ fn unchanged_frames_skip_redundant_uniform_writes_on(gpu: Gpu) {
     renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
     assert_eq!(renderer.uniform_writes(), 3);
 
-    // Staging path: set_staging invalidates cached uniforms so the next prepare stages once,
-    // then steady-state frames stage zero additional uniform writes.
+    // Staging path: set_staging invalidates cached uniforms so the next prepare stages uniforms
+    // once, then steady-state frames stage zero additional uniform writes while texture bytes stage
+    // via ByteRingPool.
     let staging = rune_staging::Staging::new(&gpu.device, &gpu.queue);
     renderer.set_staging(staging.clone());
+    let uniforms_before_staging = renderer.uniform_writes();
     let _ = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
-    let staged_after_first = staging.stats().writes;
-    assert_eq!(staged_after_first, 1, "first frame after set_staging uploads once");
+    let uniforms_after_first = renderer.uniform_writes();
+    assert_eq!(
+        uniforms_after_first,
+        uniforms_before_staging + 1,
+        "first frame after set_staging uploads uniforms once"
+    );
 
     for id in 9..=15u64 {
-        surface.push_bytes(solid_bgra(8, 4, [(id * 10) as u8, 128, 64, 255]), id).unwrap();
+        surface
+            .push_bytes(solid_bgra(8, 4, [(id * 10) as u8, 128, 64, 255]), id)
+            .unwrap();
         let p = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
         assert!(pixel(&p, 16, 0, 0)[3].abs_diff(191) <= 2);
     }
-    assert_eq!(staging.stats().writes, staged_after_first, "steady frames must stage zero uniform writes");
+    assert_eq!(
+        renderer.uniform_writes(),
+        uniforms_after_first,
+        "steady frames must stage zero uniform writes"
+    );
 }
 
 #[test]

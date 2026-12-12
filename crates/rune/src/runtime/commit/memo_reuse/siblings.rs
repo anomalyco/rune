@@ -18,6 +18,14 @@ pub(crate) enum FlatTarget {
     Sibling(SiblingSpanKey),
 }
 
+/// Outcome of attempting to reuse or warm-splice a retained-sibling range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum SiblingReuse {
+    Miss,
+    Live,
+    Parked,
+}
+
 /// Attempts to reuse the committed flattened nodes for one contiguous same-path sibling range
 /// `children_slice` (`first_child_idx..first_child_idx + children_slice.len()`) under `parent`.
 ///
@@ -35,25 +43,41 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
     parent_path: &str,
     inherited: InheritedFlatten,
     hover_within: Option<(Anim, Anim)>,
+    allow_live: bool,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
-) -> bool {
+) -> SiblingReuse {
     if children_slice.is_empty() {
-        return false;
+        return SiblingReuse::Miss;
     }
-    let committed_siblings = ctx.committed_siblings;
+    let committed_siblings = allow_live.then_some(ctx.committed_siblings).flatten();
     let Some(flat) = committed_siblings.and_then(|m| m.get(&key)) else {
-        return false;
+        return if super::parked::try_splice_parked_sibling_range(
+            key,
+            children_slice,
+            first_child_idx,
+            parent,
+            parent_path,
+            inherited,
+            hover_within,
+            taffy,
+            nodes,
+            ctx,
+        ) {
+            SiblingReuse::Parked
+        } else {
+            SiblingReuse::Miss
+        };
     };
     let Some(end) = flat.start.checked_add(flat.len) else {
-        return false;
+        return SiblingReuse::Miss;
     };
     if flat.len == 0 || end > ctx.old_present_len || end > ctx.old_nodes.len() {
-        return false;
+        return SiblingReuse::Miss;
     }
     if flat.inherited != inherited || flat.hover_within != hover_within {
-        return false;
+        return SiblingReuse::Miss;
     }
     let old_slice = &ctx.old_nodes[flat.start..end];
     if old_slice[0].is_moved_stub()
@@ -61,13 +85,13 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
         || old_slice[0].id != flat.root_id
         || old_slice[flat.len - 1].id != flat.last_id
     {
-        return false;
+        return SiblingReuse::Miss;
     }
     let Some(old_parent) = old_slice[0].parent() else {
-        return false;
+        return SiblingReuse::Miss;
     };
     if old_parent >= flat.start {
-        return false;
+        return SiblingReuse::Miss;
     }
     let mut found_roots = 0usize;
     for (k, old) in old_slice.iter().enumerate() {
@@ -78,7 +102,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
             || old.has_table_overflow()
             || !taffy.can_reuse(old.id.0, old.taffy)
         {
-            return false;
+            return SiblingReuse::Miss;
         }
         if !old.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
             old.vis
@@ -86,12 +110,12 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
                 .as_ref()
                 .is_some_and(|p| super::super::flatten::pixel_ratio(p) == r)
         }) {
-            return false;
+            return SiblingReuse::Miss;
         }
         match old.parent() {
             Some(p) if p == old_parent => {
                 let Some(child_el) = children_slice.get(found_roots) else {
-                    return false;
+                    return SiblingReuse::Miss;
                 };
                 if child_el.key.as_deref() != old.key.as_deref()
                     || !super::path_matches(
@@ -101,16 +125,16 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
                         first_child_idx + found_roots,
                     )
                 {
-                    return false;
+                    return SiblingReuse::Miss;
                 }
                 found_roots += 1;
             }
             Some(p) if p >= flat.start && p < flat.start + k => {}
-            _ => return false,
+            _ => return SiblingReuse::Miss,
         }
     }
     if found_roots != children_slice.len() {
-        return false;
+        return SiblingReuse::Miss;
     }
 
     let new_start = nodes.len();
@@ -183,7 +207,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
         moved: can_move,
     });
     ctx.old_cursor = end;
-    true
+    SiblingReuse::Live
 }
 
 /// Rebases `flattened_siblings` across `reused` (sorted, non-zero, pairwise-disjoint by

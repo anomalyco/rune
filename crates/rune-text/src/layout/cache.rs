@@ -1,6 +1,8 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
 mod maintenance;
+mod pool;
+use pool::LayoutPool;
 
 use std::rc::Rc;
 
@@ -34,6 +36,9 @@ impl CacheLease {
     }
 }
 
+/// Evicted-layout debt threshold before amortised `retain_shapes` sweeps `ShapeIndex`.
+pub(super) const SHAPES_RETAIN_DEBT: usize = 64;
+
 /// Shaped text by hash, tracking the running sum of [`Entry::cost`] across every mutation so
 /// [`evict_to`] can skip scanning buckets while the whole cache fits inside its byte budget.
 pub(crate) struct Cache<T> {
@@ -41,12 +46,14 @@ pub(crate) struct Cache<T> {
     bytes: u64,
     gauge: procwatch::Lease,
     hints: Option<Box<LayoutHints>>,
+    recycle: Option<Box<LayoutPool>>,
 }
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
         Self {
             hints: None,
+            recycle: None,
             map: HashMap::default(),
             bytes: 0,
             gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
@@ -54,22 +61,129 @@ impl<T> Default for Cache<T> {
     }
 }
 
+/// Hashbrown physical bucket + control-byte + group-padding overhead for a map with `cap`
+/// logical capacity and `entry_size` bytes per `(K, V)` slot.
+#[inline]
+pub(crate) fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap < 8 {
+        (cap + 1).next_power_of_two()
+    } else {
+        cap.saturating_mul(8).saturating_div(7).next_power_of_two()
+    };
+    buckets
+        .saturating_mul(entry_size.saturating_add(1))
+        .saturating_add(16)
+}
+
+/// `shape_key -> layout_key` index for width-only re-breaks, attributing its hashbrown bucket
+/// capacity to `rune.text.caches` (`CACHES_GAUGE`).
+#[derive(Default)]
+pub(crate) struct ShapeIndex {
+    map: HashMap<u64, u64>,
+    lease: CacheLease,
+    evict_debt: usize,
+}
+
+pub(crate) struct ShapeEntry<'a> {
+    index: &'a mut ShapeIndex,
+    key: u64,
+}
+
+impl ShapeEntry<'_> {
+    #[inline]
+    pub(crate) fn or_insert(self, default: u64) {
+        let prev_cap = self.index.map.capacity();
+        self.index.map.entry(self.key).or_insert(default);
+        if self.index.map.capacity() != prev_cap {
+            self.index.sync_gauge();
+        }
+    }
+}
+
+impl ShapeIndex {
+    #[inline]
+    pub(crate) fn map_bytes(&self) -> usize {
+        hashbrown_map_bytes(self.map.capacity(), std::mem::size_of::<(u64, u64)>())
+    }
+
+    #[inline]
+    pub(crate) fn sync_gauge(&mut self) {
+        self.lease.set(self.map_bytes());
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
+    #[inline]
+    pub(crate) fn entry(&mut self, key: u64) -> ShapeEntry<'_> {
+        ShapeEntry { index: self, key }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: u64, v: u64) -> Option<u64> {
+        let prev_cap = self.map.capacity();
+        let prev = self.map.insert(k, v);
+        if self.map.capacity() != prev_cap {
+            self.sync_gauge();
+        }
+        prev
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, k: &u64) -> Option<u64> {
+        self.map.remove(k)
+    }
+
+    #[inline]
+    pub(super) fn note_evicted(&mut self, shape: u64, key: u64) {
+        if self.map.get(&shape) == Some(&key) {
+            self.map.remove(&shape);
+        }
+        self.evict_debt = self.evict_debt.saturating_add(1);
+    }
+
+    #[inline]
+    pub(super) fn evict_debt(&self) -> usize {
+        self.evict_debt
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.evict_debt = 0;
+        self.sync_gauge();
+    }
+
+    #[inline]
+    pub(crate) fn shrink_to_floor(&mut self, floor: usize) {
+        let cap = self.map.len().saturating_mul(2).max(floor);
+        if self.map.capacity() > cap {
+            self.map.shrink_to(cap);
+            self.sync_gauge();
+        }
+    }
+}
+
+impl std::ops::Deref for ShapeIndex {
+    type Target = HashMap<u64, u64>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
 impl<T> Cache<T> {
     /// Hashbrown physical bucket + control-byte + group-padding overhead of `self.map`.
     #[inline]
     pub(crate) fn map_bytes(&self) -> usize {
-        let cap = self.map.capacity();
-        if cap == 0 {
-            return 0;
-        }
-        let buckets = if cap < 8 {
-            (cap + 1).next_power_of_two()
-        } else {
-            cap.saturating_mul(8).saturating_div(7).next_power_of_two()
-        };
-        buckets
-            .saturating_mul(std::mem::size_of::<(u64, Entry<T>)>() + 1)
-            .saturating_add(16)
+        hashbrown_map_bytes(self.map.capacity(), std::mem::size_of::<(u64, Entry<T>)>())
     }
 
     /// Total Rust-heap bytes accounted to `rune.text.layouts`: entry payloads plus `map` buckets.
@@ -156,6 +270,7 @@ impl<T> Cache<T> {
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.hints = None;
+        self.recycle = None;
         self.map.clear();
         self.bytes = 0;
         self.sync_gauge();
@@ -205,18 +320,16 @@ pub(super) fn take_layout_cx_resets() -> usize {
 }
 
 #[inline]
-fn retain_shapes<S: std::hash::BuildHasher>(
-    shapes: &mut std::collections::HashMap<u64, u64, S>,
-    layouts: &Cache<Rc<Layout<Ink>>>,
-) {
+fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
-    let before = shapes.len();
-    shapes.retain(|_, key| layouts.contains_key(key));
-    // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe).
-    if shapes.len() < before && layouts.len() > 0 {
+    let before = shapes.map.len();
+    shapes.map.retain(|_, key| layouts.contains_key(key));
+    // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe),
+    // including entries already removed in O(1) via `ShapeIndex::note_evicted` (`evict_debt > 0`).
+    if (shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
         for (&key, entry) in layouts.iter() {
-            match shapes.entry(entry.shape) {
+            match shapes.map.entry(entry.shape) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(key);
                 }
@@ -230,13 +343,15 @@ fn retain_shapes<S: std::hash::BuildHasher>(
             }
         }
     }
+    shapes.evict_debt = 0;
+    shapes.sync_gauge();
 }
 
 /// Keys only: the previous width can be reused once its node lets go.
 /// Eviction and ownership stay with the ordinary cache.
 const ALTERNATES: usize = 2048;
 const INTRINSICS: usize = 1024;
-const PROBE_BYTES: usize = 512 << 10;
+const PROBE_BYTES: usize = 128 << 10;
 
 #[derive(Default)]
 struct Intrinsic {
@@ -268,6 +383,74 @@ impl LayoutHints {
 impl Cache<Rc<Layout<Ink>>> {
     fn clear_hints(&mut self) {
         self.hints = None;
+    }
+
+    pub(super) fn clear_recycled(&mut self) {
+        self.recycle = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recycled_count(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recycled_gauge_bytes(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
+    }
+
+    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Layout<Ink>, usize) {
+        let want = text_len.saturating_mul(LAYOUT_PER_BYTE).saturating_add(LAYOUT_BASE);
+        self.recycle
+            .as_mut()
+            .and_then(|p| p.take(want))
+            .unwrap_or_else(|| (Layout::default(), 0))
+    }
+
+    pub(super) fn remove_recycling(
+        &mut self,
+        k: &u64,
+        shapes: &mut ShapeIndex,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+    ) {
+        let Some(e) = self.map.remove(k) else {
+            return;
+        };
+        self.bytes -= e.cost as u64;
+        self.sync_gauge();
+        shapes.note_evicted(e.shape, *k);
+        layout_ids.forget(&e.value);
+        LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
+        if let Some(pool) = self.recycle.as_mut() {
+            pool.sync_gauge();
+        }
+    }
+
+    pub(super) fn retain_recycling(
+        &mut self,
+        shapes: &mut ShapeIndex,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+        mut keep: impl FnMut(&u64, &mut Entry<Rc<Layout<Ink>>>) -> bool,
+    ) {
+        let mut evicted = false;
+        for (k, e) in self.map.extract_if(|k, e| !keep(k, e)) {
+            self.bytes -= e.cost as u64;
+            evicted = true;
+            shapes.note_evicted(e.shape, k);
+            layout_ids.forget(&e.value);
+            LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
+        }
+        if evicted {
+            self.sync_gauge();
+            if let Some(pool) = self.recycle.as_mut() {
+                pool.sync_gauge();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_hints(&self) -> bool {
+        self.hints.is_some()
     }
 
     pub(super) fn remember_width(&mut self, shape: u64, key: u64) {
@@ -421,6 +604,15 @@ impl<T> Entry<T> {
     }
 
     #[inline]
+    pub(crate) fn with_min_cost(mut self, min_cost: usize) -> Self {
+        let min_u32 = min_cost.min(u32::MAX as usize) as u32;
+        if min_u32 > self.cost {
+            self.cost = min_u32;
+        }
+        self
+    }
+
+    #[inline]
     pub(crate) fn with_single_line_adv(mut self, adv: f32) -> Self {
         self.single_line_adv = adv;
         self
@@ -557,7 +749,7 @@ const LAYOUT_BASE: usize = 1280;
 
 #[path = "cache_evict.rs"]
 mod evict;
-use evict::evict_to;
+use evict::{evict_to, evict_to_recycling};
 pub(crate) use evict::{
     LAYOUT_CX_RESET_TEXT_BYTES, LayoutCxScratch, LayoutCxScratchEffect, LayoutCxScratchEvent,
     STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES,

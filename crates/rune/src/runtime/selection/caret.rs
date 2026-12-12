@@ -533,7 +533,7 @@ impl RuntimeCore {
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
         if self.host.visual_viewport_y != band {
             self.host.visual_viewport_y = band;
-            if self.commit.window_size_read() {
+            if self.commit.window_size_read().both() {
                 self.commit.dirty = true;
             } else if self.tree.has_above {
                 self.commit.relayout = true;

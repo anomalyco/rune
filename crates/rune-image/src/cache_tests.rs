@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[test]
 fn request_set_recovers_from_poisoned_entries_and_runs_waker_unlocked() {
-    let slot: Arc<OnceLock<Arc<ImageCache>>> = Arc::new(OnceLock::new());
+    let slot: Arc<OnceLock<Weak<ImageCache>>> = Arc::new(OnceLock::new());
     let slot_for_waker = slot.clone();
     let unlocked_in_waker = Arc::new(AtomicBool::new(false));
     let unlocked_flag = unlocked_in_waker.clone();
@@ -14,7 +14,7 @@ fn request_set_recovers_from_poisoned_entries_and_runs_waker_unlocked() {
     let cache = Arc::new(ImageCache::new(Arc::new(move || {
         let count = wakes_for_waker.fetch_add(1, Ordering::SeqCst) + 1;
         if count == 1
-            && let Some(cache) = slot_for_waker.get()
+            && let Some(cache) = slot_for_waker.get().and_then(Weak::upgrade)
         {
             if !matches!(cache.entries.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
                 unlocked_flag.store(true, Ordering::SeqCst);
@@ -23,7 +23,7 @@ fn request_set_recovers_from_poisoned_entries_and_runs_waker_unlocked() {
             assert_eq!(nested.size(), Some([1, 1]));
         }
     })));
-    assert!(slot.set(cache.clone()).is_ok());
+    assert!(slot.set(Arc::downgrade(&cache)).is_ok());
 
     let cache_to_poison = cache.clone();
     let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {

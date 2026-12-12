@@ -526,6 +526,7 @@ impl Host {
         };
         // Neither a poll nor a frame comes to schedule the updates' `wake_after`s.
         if !polled && !framed { self.app.rt_mut().schedule_pending_wakes(); }
+        if !framed && !self.app.rt().needs_commit() { self.apply_post_frame_cold_trim(); }
         if offscreen.is_some() { self.app.compositor_offscreen_wake_finished(); }
     }
 
@@ -681,7 +682,6 @@ impl Host {
             }
         }
     }
-
 
     /// `cover` starts or stops covering the window. Covered, it stops pacing and rests, and is
     /// no longer live; uncovered, its first frame paints the settled state of what changed

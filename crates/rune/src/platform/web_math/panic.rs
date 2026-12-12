@@ -183,6 +183,71 @@ impl Drop for PanicGateGuard<'_> {
     }
 }
 
+/// Explicit lifecycle state of fatal web panic teardown so listener disposal and notifications
+/// run in a deterministic, non-reentrant sequence exactly once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PanicTeardownState {
+    #[default]
+    Live,
+    TearingDown,
+    TornDown,
+}
+
+/// Inputs driving [`step_panic_teardown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanicTeardownEvent {
+    /// A panic entered the hook.
+    Enter,
+    /// First-panic teardown finished cleanly.
+    Finished,
+}
+
+/// Ordered side effects executed during fatal web panic teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanicTeardownEffect {
+    /// Mark active canvases `data-rune-panicked="true"`, set `quitting`, and dispatch `runepanic`.
+    MarkAndDispatch,
+    /// Invoke registered JS disposal/cleanup hooks immediately so live DOM listeners cannot call
+    /// back into poisoned Wasm even if a chained hook or `App::on_panic` traps.
+    RunCleanupHooks,
+    /// Invoke the previously chained panic hook.
+    InvokeChainedHook,
+    /// Invoke `App::on_panic` on non-borrowed targets and drop their `Running` guards.
+    InvokeAppOnPanicAndDrop,
+}
+
+/// Advances [`PanicTeardownState`], returning the ordered teardown effects for the first panic,
+/// only the chained hook on subsequent non-reentrant panics, and no effects while re-entering.
+pub(crate) fn step_panic_teardown(
+    state: &mut PanicTeardownState,
+    event: PanicTeardownEvent,
+) -> crate::machine::Effects<PanicTeardownEffect> {
+    use crate::machine::Effects;
+    match (*state, event) {
+        (PanicTeardownState::Live, PanicTeardownEvent::Enter) => {
+            *state = PanicTeardownState::TearingDown;
+            let mut effects = Effects::none();
+            effects.push(PanicTeardownEffect::MarkAndDispatch);
+            effects.push(PanicTeardownEffect::RunCleanupHooks);
+            effects.push(PanicTeardownEffect::InvokeChainedHook);
+            effects.push(PanicTeardownEffect::InvokeAppOnPanicAndDrop);
+            effects
+        }
+        (PanicTeardownState::TearingDown, PanicTeardownEvent::Enter) => Effects::none(),
+        (PanicTeardownState::TornDown, PanicTeardownEvent::Enter) => {
+            *state = PanicTeardownState::TearingDown;
+            Effects::one(PanicTeardownEffect::InvokeChainedHook)
+        }
+        (PanicTeardownState::TearingDown, PanicTeardownEvent::Finished) => {
+            *state = PanicTeardownState::TornDown;
+            Effects::none()
+        }
+        (PanicTeardownState::Live | PanicTeardownState::TornDown, PanicTeardownEvent::Finished) => {
+            Effects::none()
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "panic_tests.rs"]
 mod tests;

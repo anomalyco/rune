@@ -2,7 +2,7 @@
 //! and standalone/acceleration-structure commits.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use objc2::rc::autoreleasepool;
@@ -22,7 +22,7 @@ use super::super::encode::{clear_subresource, zero_shared_subresource};
 use super::super::ray_query::BlasRaw;
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
-use super::{Callback, Clears, Held, Keep, Pending, State, Uploads, completed};
+use super::{Callback, Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
 
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
@@ -152,7 +152,8 @@ impl Shared {
 
     /// Signals `value` on the shared event, commits `cb`, and tracks `cb` with its unretained
     /// resources until Metal marks `cb` completed.
-    pub(in super::super) fn commit_pending(&self, st: &mut State, pending: Pending) {
+    pub(in super::super) fn commit_pending(&self, st: &mut State, mut pending: Pending) {
+        pending.keep.stamp_submit(pending.value);
         pending.cb.encodeSignalEvent_value(
             ProtocolObject::<dyn MTLEvent>::from_ref(&*self.event),
             pending.value,
@@ -163,9 +164,10 @@ impl Shared {
 
     /// Assigns the next signal value and commits a standalone command buffer with no drawable or
     /// external event wait.
-    fn commit_standalone(&self, st: &mut State, cb: Obj<dyn MTLCommandBuffer>, keep: Keep) {
+    fn commit_standalone(&self, st: &mut State, cb: Obj<dyn MTLCommandBuffer>, mut keep: Keep) {
         st.last += 1;
         let value = st.last;
+        keep.stamp_submit(value);
         self.commit_pending(
             st,
             Pending {
@@ -441,7 +443,7 @@ impl Shared {
         reason: &'static str,
         encode: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
         keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
-        texture_use: Option<&Arc<AtomicUsize>>,
+        texture_use: Option<&Arc<TextureUses>>,
     ) {
         let mut st = self.lock();
         if st.uploads.is_none() {

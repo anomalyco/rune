@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 use windows_sys::Win32::{Foundation::{ERROR_ACCESS_DENIED, GetLastError, LPARAM, LRESULT, POINT, RECT, WPARAM}, UI::WindowsAndMessaging::*};
-use crate::input::pointer_observer::Observer;
+use crate::input::pointer_observer::{FollowMode, Observer};
 use crate::time::Instant;
 
 /// How long a `WH_MOUSE_LL` sample can override a pre-move `GetCursorPos` value before
@@ -289,8 +289,18 @@ impl MouseWatch {
         resolve_pointer(&self.tracker, super::pointer_position, crate::time::now())
     }
 
+    /// Configures continuous pointer observation without querying window or monitor rects
+    /// (used by click-through `OverlayInput::None` + `FollowMode::Continuous` overlays).
+    pub fn geometry_continuous(&self) {
+        let canvas = [0, 0, 0, 0];
+        if !self.observer.needs_geometry(canvas, FollowMode::Continuous) {
+            return;
+        }
+        self.observer.configure(canvas, Vec::new(), FollowMode::Continuous);
+    }
+
     /// Main-thread snapshot. The hook reads no HWND, application state, or renderer locks.
-    pub fn geometry(&self, hwnd: windows_sys::Win32::Foundation::HWND, follow: bool) {
+    pub fn geometry(&self, hwnd: windows_sys::Win32::Foundation::HWND, follow: FollowMode) {
         use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors};
         // SAFETY: `RECT` is a plain Win32 C struct for which all-zeros is a valid initial value.
         let mut rect: RECT = unsafe { std::mem::zeroed() };
@@ -308,7 +318,7 @@ impl MouseWatch {
             1
         }
         // SAFETY: `EnumDisplayMonitors` synchronously invokes `monitor` on this thread while `displays` is exclusively borrowed and alive.
-        if follow { unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(monitor), (&mut displays as *mut Vec<[i32; 4]>) as LPARAM); } }
+        if follow.needs_displays() { unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(monitor), (&mut displays as *mut Vec<[i32; 4]>) as LPARAM); } }
         self.observer.configure(canvas, displays, follow);
     }
 }

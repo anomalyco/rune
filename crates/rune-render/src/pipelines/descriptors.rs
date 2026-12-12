@@ -62,7 +62,7 @@ impl Renderer {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
         };
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        Self::texture_with_usage(
+        let tex = Self::texture_with_usage(
             device,
             "image atlas",
             format,
@@ -70,7 +70,9 @@ impl Renderer {
             height,
             usage,
             plain_view_formats(device, format),
-        )
+        );
+        rune_gpu::init_shared_texture_zero(&tex);
+        tex
     }
 
     /// Dedicated per-image multi-mip RGBA8 texture (`MTLStorageMode::Shared` on Apple Silicon,

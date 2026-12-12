@@ -522,6 +522,30 @@ impl RuntimeCore {
         })
     }
 
+    /// Whether any growth stack inside vertical scroll viewport `s` (without crossing a nested
+    /// vertical scroll viewport) currently has active row growth, climbs, or slides.
+    pub(in crate::runtime) fn viewport_growth_moving(&self, s: usize) -> bool {
+        if !self.motion.has_active_growth {
+            return false;
+        }
+        if self
+            .scroll_stack(s)
+            .and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id))
+            .is_some_and(|st| st.moving || st.growing || st.slides.shifts().next().is_some())
+        {
+            return true;
+        }
+        self.motion.stacks.iter().any(|(id, st)| {
+            (st.moving || st.growing || st.slides.shifts().next().is_some())
+                && self
+                    .tree
+                    .node_index
+                    .get(id)
+                    .copied()
+                    .is_some_and(|c| self.viewport_of(c) == Some(s))
+        })
+    }
+
     /// How much further content `c` of viewport `i` has to travel to its layout than the
     /// viewport's presented bottom `bottom` has.
     fn stuck_lag(&self, i: usize, c: usize, bottom: f32) -> Option<f64> {

@@ -83,10 +83,7 @@ impl DiffState {
     /// removed lines), so a switch made in a handler that calls `Tx::motion` springs them to
     /// their new places.
     pub fn set_mode(&mut self, mode: DiffMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.rebuild();
-        }
+        self.switch_mode(mode);
     }
 
     /// In split mode, the one side `file` shows across the whole width, as a single column:

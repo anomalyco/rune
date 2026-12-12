@@ -252,7 +252,7 @@ fn feed_frame(
 
 #[test]
 fn hidden_monitor_allocates_zero_fast_path_state_and_omits_fast_paths_identically() {
-    assert!(std::mem::size_of::<ExportFrame>() <= 144);
+    assert!(std::mem::size_of::<ExportFrame>() <= 152);
     assert_eq!(std::mem::size_of::<FrameCacheCounts>(), 16);
 
     let base = rune::time::now();

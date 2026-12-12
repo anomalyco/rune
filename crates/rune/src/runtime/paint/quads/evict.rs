@@ -1,0 +1,224 @@
+//! Eviction, active soft trimming, and idle rest compaction for [`TextQuads`].
+
+use super::*;
+
+impl TextQuads {
+    pub(super) fn retain_entries(&mut self, mut keep: impl FnMut(Slot, &Entry) -> bool) {
+        let (bytes, glide_entries) = (&mut self.bytes, &mut self.glide_entries);
+        self.entries.retain(|&slot, e| {
+            let k = keep(slot, e);
+            if !k {
+                *bytes -= e.heap_bytes();
+                if slot.phase != 0 {
+                    *glide_entries -= 1;
+                }
+            }
+            k
+        });
+    }
+
+    pub(super) fn evict_lru_to(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        keep_stamp: u64,
+        stash: bool,
+        eligible: impl Fn(Slot, &Entry) -> bool,
+    ) {
+        if self.entries.len() <= max_entries && self.bytes <= max_bytes {
+            return;
+        }
+        let mut order: Vec<(u64, Slot)> = self
+            .entries
+            .iter()
+            .filter(|&(&slot, e)| eligible(slot, e))
+            .map(|(&slot, e)| (e.stamp, slot))
+            .collect();
+        order.sort_unstable_by_key(|&(stamp, _)| stamp);
+        for (stamp, slot) in order {
+            if self.entries.len() <= max_entries && self.bytes <= max_bytes {
+                break;
+            }
+            if stamp != keep_stamp
+                && let Some(old) = self.entries.remove(&slot)
+            {
+                self.bytes -= old.heap_bytes();
+                if slot.phase != 0 {
+                    self.glide_entries -= 1;
+                }
+                if stash {
+                    Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn begin_frame(&mut self) {
+        self.frame += 1;
+        if !self.frame.is_multiple_of(PRUNE_FRAMES) || self.entries.is_empty() {
+            return;
+        }
+        let before = self.entries.len();
+        let (frame, bytes, glide_entries) = (self.frame, &mut self.bytes, &mut self.glide_entries);
+        let (spare, max_b) = (&mut self.spare, self.max_bytes);
+        self.entries.retain(|slot, e| {
+            let keep = frame - e.used < PRUNE_FRAMES;
+            if !keep {
+                *bytes -= e.heap_bytes();
+                if slot.phase != 0 {
+                    *glide_entries -= 1;
+                }
+                Self::stash_spare(spare, max_b, e.take_bufs());
+            }
+            keep
+        });
+        if self.entries.len() != before {
+            self.sync_gauge();
+        }
+    }
+
+    /// Drops every cached quad entry, spare buffer, and scratch table, freeing their heap storage.
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.entries = HashMap::default();
+        self.spare = None;
+        self.style_map_scratch = HashMap::default();
+        self.piece_color_scratch = Vec::new();
+        self.uncacheable_whole = Vec::new();
+        self.uncacheable_whole_next = 0;
+        self.glide_entries = 0;
+        self.bytes = 0;
+        self.sync_gauge();
+    }
+
+    /// Active soft trim (`TrimUnused`): drops unmounted nodes and spare buffers, drops stale
+    /// secondary/superseded multi-piece entries not used recently, shrinks per-entry `Vec` slack
+    /// over 25%, and LRU-evicts unseen offscreen entries (`!is_seen(id)`) down to
+    /// `ACTIVE_SOFT_TEXT_QUAD_BYTES` while keeping currently visible/seen entries warm.
+    pub(in crate::runtime) fn trim_unused(
+        &mut self,
+        is_mounted: impl Fn(NodeId) -> bool,
+        is_seen: impl Fn(NodeId) -> bool,
+    ) {
+        self.trim_pass(false, is_mounted, is_seen);
+    }
+
+    /// Drops cached quads for unkept nodes and shrinks the bucket table. When `idle_rest == false`,
+    /// runs an active soft trim treating every `keep_node` match as mounted and seen.
+    pub(in crate::runtime) fn rest(&mut self, idle_rest: bool, keep_node: impl Fn(NodeId) -> bool) {
+        self.trim_pass(idle_rest, &keep_node, &keep_node);
+    }
+
+    fn trim_pass(
+        &mut self,
+        idle: bool,
+        keep_node: impl Fn(NodeId) -> bool,
+        is_seen: impl Fn(NodeId) -> bool,
+    ) {
+        self.spare = None;
+        self.style_map_scratch.clear();
+        self.piece_color_scratch.clear();
+        if idle {
+            self.style_map_scratch = HashMap::default();
+            self.piece_color_scratch = Vec::new();
+            self.uncacheable_whole = Vec::new();
+            self.uncacheable_whole_next = 0;
+        } else {
+            if self.style_map_scratch.capacity() > MAX_ACTIVE_STYLE_MAP_CAP {
+                self.style_map_scratch.shrink_to(MAX_ACTIVE_STYLE_MAP_CAP);
+            }
+            if self.piece_color_scratch.capacity() > MAX_ACTIVE_COLOR_SCRATCH_CAP {
+                self.piece_color_scratch
+                    .shrink_to(MAX_ACTIVE_COLOR_SCRATCH_CAP);
+            }
+        }
+        self.retain_entries(|s, _| keep_node(s.node));
+        if self.glide_entries > 0 || self.entries.keys().any(|s| s.piece > 0) {
+            let mut newest: HashMap<NodeId, u64> = HashMap::default();
+            for (s, e) in &self.entries {
+                let u = newest.entry(s.node).or_insert(e.used);
+                *u = (*u).max(e.used);
+            }
+            let frame = self.frame;
+            self.retain_entries(|s, e| {
+                let superseded = newest.get(&s.node).is_some_and(|&u| e.used < u);
+                if idle {
+                    !superseded && s.phase == 0
+                } else {
+                    let stale = frame.saturating_sub(e.used) >= ACTIVE_STALE_PIECE_FRAMES;
+                    !(stale && (superseded || ((s.piece > 0 || s.phase > 0) && !is_seen(s.node))))
+                }
+            });
+        }
+        let shrink =
+            |len: usize, cap: usize| cap > len && (idle || (cap - len).saturating_mul(4) > cap);
+        for e in self.entries.values_mut() {
+            let before = e.heap_bytes();
+            if shrink(e.instances.len(), e.instances.capacity()) {
+                e.instances.shrink_to_fit();
+            }
+            if shrink(e.pages.len(), e.pages.capacity()) {
+                e.pages.shrink_to_fit();
+            }
+            if shrink(e.page_gens.len(), e.page_gens.capacity()) {
+                e.page_gens.shrink_to_fit();
+            }
+            if shrink(e.extra_styles.len(), e.extra_styles.capacity()) {
+                e.extra_styles.shrink_to_fit();
+            }
+            if shrink(e.extra_uvs.len(), e.extra_uvs.capacity()) {
+                e.extra_uvs.shrink_to_fit();
+            }
+            self.bytes = self.bytes - before + e.heap_bytes();
+        }
+        let max_e = if idle {
+            self.max_entries.min(IDLE_TEXT_QUAD_ENTRIES)
+        } else {
+            usize::MAX
+        };
+        let cap_b = self.max_bytes.min(if idle {
+            IDLE_TEXT_QUAD_BYTES
+        } else {
+            ACTIVE_SOFT_TEXT_QUAD_BYTES
+        });
+        self.evict_lru_to(max_e, cap_b, u64::MAX, false, |s, _| {
+            idle || !is_seen(s.node)
+        });
+        let len = self.entries.len();
+        if len == 0 {
+            self.entries = HashMap::default();
+            self.style_map_scratch = HashMap::default();
+            self.piece_color_scratch = Vec::new();
+            self.uncacheable_whole = Vec::new();
+            self.uncacheable_whole_next = 0;
+        } else {
+            let cap = if idle {
+                len.max(16)
+            } else {
+                len.saturating_mul(2).max(64)
+            };
+            let lim = if idle { cap.saturating_mul(2) } else { cap };
+            if self.entries.capacity() > lim {
+                self.entries.shrink_to(cap);
+            }
+        }
+        self.sync_gauge();
+    }
+
+    pub(super) fn evict(&mut self, keep_stamp: u64) {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            self.entries.clear();
+            self.spare = None;
+            self.style_map_scratch.clear();
+            self.piece_color_scratch.clear();
+            self.uncacheable_whole.clear();
+            self.uncacheable_whole_next = 0;
+            self.glide_entries = 0;
+            self.bytes = 0;
+            return;
+        }
+        let max_e = (self.max_entries - self.max_entries / 4).max(1);
+        let max_b = self.max_bytes - self.max_bytes / 4;
+        self.evict_lru_to(max_e, max_b, keep_stamp, true, |_, _| true);
+    }
+}

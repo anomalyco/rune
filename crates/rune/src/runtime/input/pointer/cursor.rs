@@ -127,11 +127,22 @@ impl RuntimeCore {
         drag_move: bool,
         emit_move: bool,
     ) {
+        self.move_pointer_inner(app, x, y, drag_move, emit_move);
+    }
+
+    fn move_pointer_inner(
+        &mut self,
+        app: &dyn ViewDriver,
+        x: f32,
+        y: f32,
+        drag_move: bool,
+        emit_move: bool,
+    ) -> Option<Option<usize>> {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.pointer_position_locked() {
-            return;
+            return None;
         }
         self.sync_presented_scroll_chrome_for_input();
         let was_left = self.pointer.left();
@@ -147,14 +158,23 @@ impl RuntimeCore {
         if in_vp {
             self.pointer.set_left(false);
         }
+        // Retained hit testing depends on `present_event_time_s()` and presenter frames
+        // independently of `commit_gen`, so never reuse a cached hit while retained layers
+        // are active.
+        let retained_active = self.paint.has_active_retained_layers();
         let known_top = if emit_move {
             let top = self.top_hit(x, y);
             if let Some(t) = top {
                 self.queue_pointer_move_hits(x, y, t);
             }
-            Some(top)
+            (!retained_active).then_some(top)
         } else {
             None
+        };
+        let known_hover_top = match known_top {
+            Some(None) => Some(None),
+            Some(Some(i)) if !self.tree.nodes[i].focus.hover_below => Some(Some(i)),
+            _ => None,
         };
         self.refresh_hover_with_top(x, y, known_top);
         if drag_move
@@ -169,7 +189,7 @@ impl RuntimeCore {
                 now,
                 false,
             ) {
-                return;
+                return known_hover_top;
             }
         }
         if drag_move {
@@ -178,7 +198,7 @@ impl RuntimeCore {
                 if self.owns_active_app_drag() {
                     if !self.in_viewport(x, y) {
                         if self.try_handoff_app_drag_to_drag_out(app, (x, y)) {
-                            return;
+                            return known_hover_top;
                         }
                     } else {
                         self.pointer.app_drag.reset_outside_handoff();
@@ -192,7 +212,7 @@ impl RuntimeCore {
             if drag_move {
                 self.step_long_press_drag_move(x, y);
             }
-            return;
+            return known_hover_top;
         }
         if !self.pointer.is_touch_input() {
             self.step_mouse_long_press_move(x, y);
@@ -202,35 +222,38 @@ impl RuntimeCore {
                 self.selection_drag(x, y);
                 self.edge_scroll_moved(x, y);
             }
-            return;
+            return known_hover_top;
         };
-        let (path, at, drag_out) = (held.path.clone(), held.at, held.drag_out);
+        let (at, drag_out) = (held.at, held.drag_out);
         if self.step_pending_app_drag(app, (x, y)) {
-            return;
+            return known_hover_top;
         }
         if drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold))
+            && let Some(path) = self.pointer.press.path().map(str::to_owned)
             && self.start_drag_out(app, path)
         {
-            return;
+            return known_hover_top;
         }
         if self.edit.text_drag.is_engaged() {
             if drag_move {
                 self.step_text_drag_move(x, y, true);
             }
-            return;
+            return known_hover_top;
         }
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);
         if claimed {
             self.pointer.long_press.disarm_mouse();
-            self.refresh_hover(x, y);
+            let claim_top = (!self.paint.has_active_retained_layers())
+                .then_some(known_top)
+                .flatten();
+            self.refresh_hover_with_top(x, y, claim_top);
         }
         let runtime_now = self.input_clock();
         let event_time = self.pointer.touch.event_time;
         let Some(held) = self.pointer.press.held() else {
-            return;
+            return known_hover_top;
         };
-        let (path, d, at, button, is_drag, is_touch, activation) = (
-            held.path.clone(),
+        let (d, at, button, is_drag, is_touch, activation) = (
             held.drag,
             held.at,
             held.button,
@@ -260,10 +283,16 @@ impl RuntimeCore {
         }
         if self.edit.input_click.captured() {
             self.input_drag(x, y, drag_move);
-            return;
+            return known_hover_top;
         }
-        let Some(i) = self.live_index(&path) else {
-            if is_drag && self.virtual_drag_alive(&path) {
+        let Some(i) = self.pointer.press.path().and_then(|p| self.live_index(p)) else {
+            if is_drag
+                && self
+                    .pointer
+                    .press
+                    .path()
+                    .is_some_and(|p| self.virtual_drag_alive(p))
+            {
                 if (moved || was_left || claimed)
                     && let Some(held) = self
                         .pointer
@@ -273,7 +302,9 @@ impl RuntimeCore {
                 {
                     held.hit = held.hit.step(capture::HitEvent::Moved { inside: false });
                 }
-                if drag_move {
+                if drag_move
+                    && let Some(path) = self.pointer.press.path().map(str::to_owned)
+                {
                     let (dx, dy) = (x - at.0, y - at.1);
                     let [lx, ly] = [d.start_x + dx, d.start_y + dy];
                     let d = Drag {
@@ -294,7 +325,7 @@ impl RuntimeCore {
                         .push_press(Action::Drag(path, d, button), activation);
                 }
             }
-            return;
+            return known_hover_top;
         };
         let (id, r, has_drag) = (
             self.tree.nodes[i].id,
@@ -321,7 +352,10 @@ impl RuntimeCore {
                 held.hit = held.hit.step(capture::HitEvent::Moved { inside });
             }
         }
-        if has_drag && drag_move {
+        if has_drag
+            && drag_move
+            && let Some(path) = self.pointer.press.path().map(str::to_owned)
+        {
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
             let d = Drag {
@@ -341,6 +375,7 @@ impl RuntimeCore {
                 .queue
                 .push_press(Action::Drag(path, d, button), activation);
         }
+        known_hover_top
     }
 
     /// Updates pointer coordinates and hover/drag state, returning true only when the move
@@ -361,6 +396,7 @@ impl RuntimeCore {
             return false;
         }
         let was_dirty = self.commit.dirty;
+        let prev_commit_gen = self.commit.commit_gen();
         let queued = self.frame.queue.len();
         let capture_inside = self.pointer.press_inside();
         let prev_link = self.hovered_link();
@@ -369,12 +405,17 @@ impl RuntimeCore {
             .press_held()
             .is_some_and(|h| h.link.is_some() && !h.moved && h.inside());
         let prev_sel = self.selection_drag_snapshot();
-        let prev_drop_caret = self.edit.text_drag.drop_caret().cloned();
+        let check_drop_caret = self.edit.text_drag.is_engaged();
+        let prev_drop_caret = if check_drop_caret {
+            self.edit.text_drag.drop_caret().cloned()
+        } else {
+            None
+        };
         let prev_edge = self.edit.selectable.edge.running();
         let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
-        self.pointer_move(app, x, y);
-        (!was_dirty && self.commit.dirty)
+        let known_hover_top = self.move_pointer_inner(app, x, y, true, true);
+        if (!was_dirty && self.commit.dirty)
             || self.frame.queue.len() != queued
             || self.pointer.press_inside() != capture_inside
             || self.pointer.drag_out_request.is_some()
@@ -386,14 +427,26 @@ impl RuntimeCore {
                 .is_some_and(|h| h.link.is_some() && !h.moved && h.inside())
                 != prev_link_pressed
             || self.selection_drag_snapshot() != prev_sel
-            || self.edit.text_drag.drop_caret() != prev_drop_caret.as_ref()
+            || (check_drop_caret && self.edit.text_drag.drop_caret() != prev_drop_caret.as_ref())
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
             || self.has_due_scroll_snap()
             || crate::app_drag::is_globally_active()
-            || self.interaction_changes()
-            || self.help_changes()
+        {
+            return true;
+        }
+        let known_top = if self.pointer.left() || self.pointer.pos.is_none() {
+            Some(None)
+        } else if !self.paint.has_active_retained_layers()
+            && self.pointer.pos == Some((x, y))
+            && self.commit.commit_gen() == prev_commit_gen
+        {
+            known_hover_top
+        } else {
+            None
+        };
+        self.interaction_changes_with_top(known_top) || self.help_changes()
     }
 
     /// A button holds the pointer: the OS keeps sending its moves to this window, and a leave

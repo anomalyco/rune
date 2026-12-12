@@ -1,4 +1,4 @@
-//! Unit and pixel-equivalence tests for the straight-alpha plain `Rgba8Unorm` image-atlas view
+//! Unit and pixel-equivalence tests for the plain `Rgba8Unorm` image-atlas view
 //! fast path (`images_plain` @ binding 6) across sRGB-blend, linear-blend, Display P3, straight vs
 //! premultiplied alpha, tinting, filtering, wrap modes, `image_fast.wgsl`, isolated layers, and
 //! `cpu_boot`.
@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 
+use super::draw::{LARGE_IMAGE_MIN_AREA, RunPipeline, SpanRunPolicy, emit_span_draws};
 use super::{
     Blend, Gpu, Instance, KIND_IMAGE, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
     OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, RunKind, blend_state, cpu_boot, dxbc,
@@ -238,23 +239,83 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
     let premul_disc_img = cache.rgba(24, 24, disc_raw);
     premul_photo_img.wait().expect("decodes premul photo");
     premul_disc_img.wait().expect("decodes premul disc");
+    let near_opaque_raw = {
+        let mut v = Vec::with_capacity(24 * 16 * 4);
+        for y in 0..16u32 {
+            for x in 0..24u32 {
+                // Adversarial near-1.0 alpha (`254/255` beside `255/255`): must NOT set
+                // `IMAGE_FLAG_OPAQUE` even when hardware bilinear alpha rounds close to 1.0.
+                let a = if (x + y) % 2 == 0 { 255u8 } else { 254u8 };
+                v.extend_from_slice(&[210, 90 + (x * 5) as u8, 50 + (y * 9) as u8, a]);
+            }
+        }
+        v
+    };
+    let premul_near_img = cache.rgba(24, 16, near_opaque_raw);
+    premul_near_img.wait().expect("decodes premul near-opaque");
     let p3_pixels = Pixels::new();
     p3_pixels.set_gamut(8, 8, p3_raw, ColorGamut::DisplayP3);
-    let guard = Pixels::from_rgba(8, 8, [255, 0, 255, 255].repeat(64));
+    let magenta_guard = |gw: u32, gh: u32| {
+        Pixels::from_rgba(gw, gh, [255, 0, 255, 255].repeat((gw * gh) as usize))
+    };
+    let (guard_p0, guard_p1, guard_p2, guard_p3) = (
+        magenta_guard(8, 16),
+        magenta_guard(8, 16),
+        magenta_guard(8, 16),
+        magenta_guard(8, 16),
+    );
+    let (guard_d0, guard_d1, guard_d2) = (
+        magenta_guard(8, 24),
+        magenta_guard(8, 24),
+        magenta_guard(8, 24),
+    );
 
     let mut images = ImageAtlas::default();
-    let _g0 = images.place(&guard, [8.0, 8.0]).expect("guard 0");
+    let g_p0 = images.place(&guard_p0, [8.0, 16.0]).expect("guard p0");
     let p_str_photo = images.place(&straight_photo, [24.0, 16.0]).expect("str photo");
-    let _g1 = images.place(&guard, [8.0, 8.0]).expect("guard 1");
+    let g_p1 = images.place(&guard_p1, [8.0, 16.0]).expect("guard p1");
     let p_pm_photo = images
         .place(premul_photo_img.pixels(), [24.0, 16.0])
         .expect("pm photo");
-    let _g2 = images.place(&guard, [8.0, 8.0]).expect("guard 2");
+    let g_p2 = images.place(&guard_p2, [8.0, 16.0]).expect("guard p2");
+    let p_pm_near = images
+        .place(premul_near_img.pixels(), [24.0, 16.0])
+        .expect("pm near");
+    let g_p3 = images.place(&guard_p3, [8.0, 16.0]).expect("guard p3");
+    let g_d0 = images.place(&guard_d0, [8.0, 24.0]).expect("guard d0");
     let p_str_disc = images.place(&straight_disc, [24.0, 24.0]).expect("str disc");
+    let g_d1 = images.place(&guard_d1, [8.0, 24.0]).expect("guard d1");
     let p_pm_disc = images
         .place(premul_disc_img.pixels(), [24.0, 24.0])
         .expect("pm disc");
+    let g_d2 = images.place(&guard_d2, [8.0, 24.0]).expect("guard d2");
     let p_p3 = images.place(&p3_pixels, [8.0, 8.0]).expect("p3");
+
+    // Distinct guard handles must occupy physically adjacent shelf slots with zero gap.
+    for (left, right, label) in [
+        (g_p0, p_str_photo, "g_p0 -> str_photo"),
+        (p_str_photo, g_p1, "str_photo -> g_p1"),
+        (g_p1, p_pm_photo, "g_p1 -> pm_photo"),
+        (p_pm_photo, g_p2, "pm_photo -> g_p2"),
+        (g_p2, p_pm_near, "g_p2 -> pm_near"),
+        (p_pm_near, g_p3, "pm_near -> g_p3"),
+        (g_d0, p_str_disc, "g_d0 -> str_disc"),
+        (p_str_disc, g_d1, "str_disc -> g_d1"),
+        (g_d1, p_pm_disc, "g_d1 -> pm_disc"),
+        (p_pm_disc, g_d2, "pm_disc -> g_d2"),
+    ] {
+        assert_eq!(left.page, right.page, "{label}: must share atlas page");
+        assert_eq!(left.rect[1], right.rect[1], "{label}: must share shelf row");
+        assert_eq!(
+            left.rect[0] + left.rect[2],
+            right.rect[0],
+            "{label}: guard must be physically adjacent in atlas"
+        );
+    }
+    assert!(p_pm_photo.opaque, "all-255 decoded photo must report opaque=true");
+    assert!(!p_pm_disc.opaque, "translucent decoded disc must report opaque=false");
+    assert!(!p_pm_near.opaque, "near-1.0 alpha (254/255) decoded image must report opaque=false");
+    assert!(!p_str_photo.opaque, "unverified raw straight-alpha Pixels reports opaque=false");
 
     let (w, h) = (192u32, 128u32);
     let clear = [0.12, 0.14, 0.18, 1.0];
@@ -285,7 +346,7 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         image_inst(
             [48.0, 4.0, 37.0, 25.0],
             p_pm_photo,
-            sc::IMAGE_FLAG_PREMULTIPLIED,
+            sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE,
             1,
         ),
         image_inst(
@@ -326,6 +387,7 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
 
     let draw_with = |ren: &mut Renderer,
                      format: wgpu::TextureFormat,
+                     size: (u32, u32),
                      disable_plain: bool,
                      use_image_fast: bool,
                      images: &mut ImageAtlas,
@@ -339,16 +401,35 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
             ren.pinned = Some(Vec::new());
         }
         ren.upload_images(device, queue, images);
-        ren.prepare(device, queue, atlas, insts, (w, h));
+        ren.prepare(device, queue, atlas, insts, size);
         if use_image_fast {
             assert!(
+                !ren.kinds.is_empty() && ren.kinds.iter().all(|&k| k == RunKind::FastImageLarge),
+                "isolated image_fast draw must classify every instance as FastImageLarge, got {:?}",
                 ren.kinds
-                    .iter()
-                    .any(|k| matches!(k, RunKind::FastImage | RunKind::FastImageLarge)),
-                "premultiplied images must route to image_fast.wgsl"
             );
+            let mut mask = [false; variant::PINNED_SLOTS];
+            mask[variant::PINNED_SLOT_IMAGE_FAST] = true;
+            for policy in [SpanRunPolicy::Standard, SpanRunPolicy::VulkanWide] {
+                let mut draws = Vec::new();
+                let split = emit_span_draws(
+                    &ren.kinds,
+                    0..insts.len() as u32,
+                    Some(mask),
+                    false,
+                    false,
+                    policy,
+                    |r, p| draws.push((r, p)),
+                );
+                assert!(split, "{policy:?}: isolated fast-image draw must split to pinned pipeline");
+                assert!(
+                    !draws.is_empty()
+                        && draws.iter().all(|(_, p)| *p == RunPipeline::PinnedImageFast),
+                    "{policy:?}: isolated fast-image draw must dispatch PinnedImageFast, got {draws:?}"
+                );
+            }
         }
-        let target = Offscreen::with_format(device, w, h, format);
+        let target = Offscreen::with_format(device, size.0, size.1, format);
         let mut enc = device.create_command_encoder(&Default::default());
         ren.draw(&mut enc, &target.view, clear);
         target.copy(&mut enc);
@@ -356,13 +437,12 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         target.read(device)
     };
 
-    // 1. sRGB-blend frame (`OFFSCREEN_FORMAT`): uber plain ON, uber plain OFF, image_fast ON.
+    // 1. sRGB-blend mixed scene (`OFFSCREEN_FORMAT`): uber plain ON vs uber plain OFF.
     let mut ren_srgb = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
     ren_srgb.set_srgb_blend(true);
     ren_srgb.pinned_building.cancel_and_join();
-    let srgb_on = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, false, false, &mut images, &mut atlas, &instances);
-    let srgb_off = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, true, false, &mut images, &mut atlas, &instances);
-    let srgb_fast = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, false, true, &mut images, &mut atlas, &instances);
+    let srgb_on = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, (w, h), false, false, &mut images, &mut atlas, &instances);
+    let srgb_off = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, (w, h), true, false, &mut images, &mut atlas, &instances);
 
     // Zero magenta atlas bleed anywhere in the frame.
     for y in 0..h {
@@ -373,19 +453,25 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         }
     }
 
-    // Opaque straight-alpha photo matches exact f64 bilinear mix of encoded bytes <= 1 LSB.
-    for y in 0..r_str_photo[3] {
-        for x in 0..r_str_photo[2] {
-            let want = exact_srgb_bilinear(&photo_raw, 24, 16, r_str_photo[2], r_str_photo[3], x, y);
-            let at = (((r_str_photo[1] + y) * w + (r_str_photo[0] + x)) * 4) as usize;
-            for c in 0..3 {
-                let diff = (srgb_on[at + c] as f64 - want[c]).abs();
-                assert!(
-                    diff <= 1.0 + 1e-3,
-                    "straight photo at ({x},{y}) ch {c}: got {}, exact {:.3}",
-                    srgb_on[at + c],
-                    want[c]
-                );
+    // Opaque straight-alpha and premultiplied photos both use the 1-tap hardware bilinear
+    // `images_plain` path and match exact f64 bilinear mix of encoded bytes <= 1 LSB.
+    for (label, region) in [
+        ("straight photo", r_str_photo),
+        ("premul photo (shader)", r_pm_photo),
+    ] {
+        for y in 0..region[3] {
+            for x in 0..region[2] {
+                let want = exact_srgb_bilinear(&photo_raw, 24, 16, region[2], region[3], x, y);
+                let at = (((region[1] + y) * w + (region[0] + x)) * 4) as usize;
+                for c in 0..3 {
+                    let diff = (srgb_on[at + c] as f64 - want[c]).abs();
+                    assert!(
+                        diff <= 1.0 + 1e-3,
+                        "{label} at ({x},{y}) ch {c}: got {}, exact {:.3}",
+                        srgb_on[at + c],
+                        want[c]
+                    );
+                }
             }
         }
     }
@@ -403,10 +489,8 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         }
     }
 
-    // Premultiplied images, Display P3, and tinted masks stay bit-identical (0 LSB) to fallback.
+    // Display P3 and tinted masks bypass `images_plain` and stay bit-identical (0 LSB) to fallback.
     for (label, region) in [
-        ("premul photo", r_pm_photo),
-        ("premul disc", r_pm_disc),
         ("Display P3", r_p3),
         ("tinted mask", r_tint),
     ] {
@@ -417,8 +501,11 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         );
     }
 
-    // Straight-alpha translucent disc, Repeat wrap, and isolated layer stay <= 1 LSB of fallback.
+    // Opaque/translucent premultiplied images, straight-alpha disc, Repeat wrap, and isolated
+    // layer stay <= 1 LSB of the non-plain 4-tap fallback.
     for (label, region) in [
+        ("premul photo", r_pm_photo),
+        ("premul disc", r_pm_disc),
         ("straight disc", r_str_disc),
         ("repeat wrap", r_str_repeat),
         ("isolated layer", r_layer),
@@ -426,18 +513,6 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         let d = region_max_diff(&srgb_on, &srgb_off, w, region);
         assert!(d <= 1, "{label} drifted by {d} LSB vs non-plain fallback");
     }
-
-    // `image_fast.wgsl` matches `shader.wgsl` identically (0 LSB) on both opaque photo and soft disc.
-    assert_eq!(
-        region_max_diff(&srgb_on, &srgb_fast, w, r_pm_photo),
-        0,
-        "image_fast.wgsl opaque photo must match shader.wgsl"
-    );
-    assert_eq!(
-        region_max_diff(&srgb_on, &srgb_fast, w, r_pm_disc),
-        0,
-        "image_fast.wgsl translucent disc must match shader.wgsl"
-    );
 
     // CPU `cpu_boot` parity on all 8 non-layer image primitives.
     for (label, region) in [
@@ -463,19 +538,87 @@ fn plain_view_gpu_srgb_and_linear_equivalence_across_all_image_modes() {
         assert!(worst <= 2, "CPU/GPU srgb parity failed for {label}: max diff {worst}");
     }
 
-    // 2. Linear-blend frame (`OFFSCREEN_FORMAT_LINEAR`, including the isolated `Rgba8UnormSrgb`
-    //    layer target): plain view ON vs OFF must be bit-identical (0 LSB) everywhere.
+    // 2. Isolated `image_fast.wgsl` GPU parity pass: every tile exceeds `LARGE_IMAGE_MIN_AREA`
+    //    (4,096 px^2) so `PINNED_SLOT_IMAGE_FAST` genuinely dispatches on every backend.
+    let (fw, fh) = (256u32, 160u32);
+    let r_fast_photo = [4u32, 4, 128, 64]; // 8,192 px^2
+    let r_fast_disc = [140u32, 4, 72, 72]; // 5,184 px^2
+    let r_fast_near = [4u32, 80, 128, 64]; // 8,192 px^2 (near-1.0 alpha, opaque=false)
+    for r in [r_fast_photo, r_fast_disc, r_fast_near] {
+        assert!((r[2] * r[3]) as f32 > LARGE_IMAGE_MIN_AREA);
+    }
+    let fast_instances = vec![
+        image_inst(
+            [4.0, 4.0, 128.0, 64.0],
+            p_pm_photo,
+            sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE,
+            1,
+        ),
+        image_inst(
+            [140.0, 4.0, 72.0, 72.0],
+            p_pm_disc,
+            sc::IMAGE_FLAG_PREMULTIPLIED,
+            1,
+        ),
+        image_inst(
+            [4.0, 80.0, 128.0, 64.0],
+            p_pm_near,
+            sc::IMAGE_FLAG_PREMULTIPLIED,
+            1,
+        ),
+    ];
+    let fast_uber_on = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, (fw, fh), false, false, &mut images, &mut atlas, &fast_instances);
+    let fast_uber_off = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, (fw, fh), true, false, &mut images, &mut atlas, &fast_instances);
+    let fast_pipe_on = draw_with(&mut ren_srgb, OFFSCREEN_FORMAT, (fw, fh), false, true, &mut images, &mut atlas, &fast_instances);
+
+    for y in 0..fh {
+        for x in 0..fw {
+            let at = ((y * fw + x) * 4) as usize;
+            let (r, g, b) = (fast_pipe_on[at], fast_pipe_on[at + 1], fast_pipe_on[at + 2]);
+            assert!(!(r > 230 && g < 15 && b > 230), "image_fast atlas bleed at ({x},{y})");
+        }
+    }
+    assert_eq!(
+        fast_uber_on, fast_pipe_on,
+        "image_fast.wgsl must match shader.wgsl bit-for-bit (0 LSB) across opaque, disc, and near-1.0 alpha tiles"
+    );
+    for y in 0..r_fast_photo[3] {
+        for x in 0..r_fast_photo[2] {
+            let want = exact_srgb_bilinear(&photo_raw, 24, 16, r_fast_photo[2], r_fast_photo[3], x, y);
+            let at = (((r_fast_photo[1] + y) * fw + (r_fast_photo[0] + x)) * 4) as usize;
+            for c in 0..3 {
+                let diff = (fast_pipe_on[at + c] as f64 - want[c]).abs();
+                assert!(
+                    diff <= 1.0 + 1e-3,
+                    "image_fast opaque photo at ({x},{y}) ch {c}: got {}, exact {:.3}",
+                    fast_pipe_on[at + c],
+                    want[c]
+                );
+            }
+        }
+    }
+    for (label, region) in [
+        ("fast opaque photo", r_fast_photo),
+        ("fast translucent disc", r_fast_disc),
+        ("fast near-1.0 alpha", r_fast_near),
+    ] {
+        let d = region_max_diff(&fast_uber_on, &fast_uber_off, fw, region);
+        assert!(d <= 1, "{label} drifted by {d} LSB vs non-plain fallback");
+    }
+
+    // 3. Linear-blend frame (`OFFSCREEN_FORMAT_LINEAR`, including the isolated `Rgba8UnormSrgb`
+    //    layer target): plain view ON vs OFF and `image_fast.wgsl` vs `shader.wgsl` stay 0 LSB.
     let mut ren_lin =
         Renderer::try_create(device, OFFSCREEN_FORMAT_LINEAR, false).expect("linear renderer");
     ren_lin.set_srgb_blend(false);
     ren_lin.pinned_building.cancel_and_join();
-    let lin_on = draw_with(&mut ren_lin, OFFSCREEN_FORMAT_LINEAR, false, false, &mut images, &mut atlas, &instances);
-    let lin_off = draw_with(&mut ren_lin, OFFSCREEN_FORMAT_LINEAR, true, false, &mut images, &mut atlas, &instances);
-    let lin_fast = draw_with(&mut ren_lin, OFFSCREEN_FORMAT_LINEAR, false, true, &mut images, &mut atlas, &instances);
+    let lin_on = draw_with(&mut ren_lin, OFFSCREEN_FORMAT_LINEAR, (w, h), false, false, &mut images, &mut atlas, &instances);
+    let lin_off = draw_with(&mut ren_lin, OFFSCREEN_FORMAT_LINEAR, (w, h), true, false, &mut images, &mut atlas, &instances);
     assert_eq!(lin_on, lin_off, "linear-blend frame must be bit-identical regardless of plain view");
+    let fast_lin_uber = draw_with(&mut ren_lin, OFFSCREEN_FORMAT_LINEAR, (fw, fh), false, false, &mut images, &mut atlas, &fast_instances);
+    let fast_lin_pipe = draw_with(&mut ren_lin, OFFSCREEN_FORMAT_LINEAR, (fw, fh), false, true, &mut images, &mut atlas, &fast_instances);
     assert_eq!(
-        region_max_diff(&lin_on, &lin_fast, w, r_pm_photo),
-        0,
-        "linear-blend image_fast.wgsl must match shader.wgsl"
+        fast_lin_uber, fast_lin_pipe,
+        "linear-blend image_fast.wgsl must match shader.wgsl bit-for-bit (0 LSB)"
     );
 }

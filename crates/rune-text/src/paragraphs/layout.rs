@@ -331,9 +331,10 @@ impl TextSystem {
                         }
                         found_li
                     };
-                    widget_lines.push((li, w));
-                    if li < last_li {
-                        let gap_px = f64::from(w.height) * f64::from(scale);
+                    let wh = if w.height.is_finite() && w.height > 0.0 { w.height } else { 0.0 };
+                    widget_lines.push((li, LineWidgetRun { height: wh, ..w }));
+                    if li < last_li && wh > 0.0 {
+                        let gap_px = f64::from(wh) * f64::from(scale);
                         total_interior_gap += gap_px;
                         if let Some(last) = interior_gaps.last_mut().filter(|(prev_li, _)| *prev_li == li) {
                             last.1 += gap_px;
@@ -359,7 +360,7 @@ impl TextSystem {
                 (height, widths) = (base_h + total_interior_gap as f32, [layout.width(), layout.full_width()]);
             }
             let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
-            if !interior_gaps.is_empty() {
+            if !widget_lines.is_empty() {
                 let mut prev_li = usize::MAX;
                 let mut wy = 0.0f32;
                 for &(li, w) in &widget_lines {

@@ -110,7 +110,7 @@ fn gpu_backed_staging_drains_exact_bordered_rects_and_updates_animated_slots_in_
         rects.push((x, y, w, h));
         apply_rect(&mut gpu_fb, x, y, w, h, bytes);
     });
-    assert_eq!(rects.len(), 2, "uploaded two tight rects");
+    assert_eq!(rects.len(), 1, "adjacent same-shelf masks coalesce into one tight upload rect");
     assert!(!atlas.page_needs_upload(0));
 
     // Verify plain glyph interior and 1-px zero gutter.
@@ -225,9 +225,14 @@ fn gpu_backed_copy_glyph_mask_evict_and_release_masks_recover_cleanly() {
     assert_eq!(atlas.copy_glyph_mask(&q_lcd, &mut out), Some((2, 1)));
     assert_eq!(out, vec![60, 120]);
 
-    // Evicting page 0 drops sparse bytes and gauge to 0 immediately.
+    // Evicting page 0 retains sparse capacities for zero-alloc refill; trim_unused frees at rest.
+    let cap_before = atlas.cpu_bytes();
     atlas.evict_page(0);
-    assert_eq!(atlas.cpu_bytes(), 0);
+    assert!(!atlas.has_sparse_masks(0));
+    assert_eq!(atlas.cpu_bytes(), cap_before, "evict_page retains sparse buffer capacity");
+    assert!(atlas.cpu_residency().evictable_bytes > 0);
+    atlas.trim_unused();
+    assert_eq!(atlas.cpu_bytes(), 0, "trim_unused releases empty sparse capacity at rest");
     if procwatch::gauges_enabled() {
         assert_eq!(atlas.gauge.bytes(), 0);
     }
@@ -732,4 +737,102 @@ fn copy_glyph_mask_reconstructs_promoted_gpu_mask_byte_exact() {
         }
     }
     assert!(compared > 0);
+}
+
+#[test]
+fn coalesced_sparse_uploads_batch_shelf_strips_without_clobbering_gaps_and_keep_capacity_on_evict() {
+    let mut atlas = Atlas::new();
+    atlas.set_backing(AtlasBacking::Gpu);
+    let mut scratch = Vec::new();
+    let mut gpu_fb = vec![0u8; (ATLAS_SIZE * 64) as usize];
+
+    // 12 sequential glyphs on shelf 0 coalesce into 1 single writeTexture rect.
+    let mut placed = Vec::new();
+    for i in 0..12u8 {
+        let mask = vec![20 + i * 10; 10 * 12];
+        let g = atlas.put(10, 12, &mask, 0, 0).expect("glyph placed");
+        placed.push((g, 20 + i * 10));
+    }
+    let mut rects = Vec::new();
+    atlas.drain_sparse_uploads(0, false, &mut scratch, |x, y, w, h, bytes| {
+        rects.push((x, y, w, h));
+        apply_rect(&mut gpu_fb, x, y, w, h, bytes);
+    });
+    assert_eq!(rects.len(), 1, "12 adjacent shelf glyphs must coalesce into 1 upload rect");
+    for &(g, val) in &placed {
+        let off = (u32::from(g.y) * ATLAS_SIZE + u32::from(g.x)) as usize;
+        assert_eq!(gpu_fb[off], val, "coalesced glyph pixel must match");
+        assert_eq!(gpu_fb[off - 1], 0, "1-px left gutter must stay transparent");
+    }
+
+    // A Windfoil GPU fill sitting between two new CPU masks creates a gap -> splits into 2 rects.
+    let left = atlas.put(8, 12, &[77u8; 96], 0, 0).expect("left cpu mask");
+    let _gpu_mid = atlas.reserve(key(99), 10, 12, 0, 0, dummy_fill(1)).expect("gpu fill gap");
+    let right = atlas.put(8, 12, &[88u8; 96], 0, 0).expect("right cpu mask");
+    let mut split_rects = Vec::new();
+    atlas.drain_sparse_uploads(0, false, &mut scratch, |x, y, w, h, bytes| {
+        split_rects.push((x, y, w, h));
+        apply_rect(&mut gpu_fb, x, y, w, h, bytes);
+    });
+    assert_eq!(split_rects.len(), 2, "must split around resident GPU fill gap");
+    assert_eq!(gpu_fb[(u32::from(left.y) * ATLAS_SIZE + u32::from(left.x)) as usize], 77);
+    assert_eq!(gpu_fb[(u32::from(right.y) * ATLAS_SIZE + u32::from(right.x)) as usize], 88);
+
+    // Evicting page 0 reuses slab and entries capacity with zero heap reallocations on refill.
+    let slab_ptr = atlas.sparse.slab.as_ptr();
+    let entries_ptr = atlas.sparse.entries.as_ptr();
+    let slab_cap = atlas.sparse.slab.capacity();
+    let entries_cap = atlas.sparse.entries.capacity();
+    atlas.evict_page(0);
+    assert_eq!(atlas.sparse.slab.capacity(), slab_cap);
+    assert_eq!(atlas.sparse.entries.capacity(), entries_cap);
+    for i in 0..12u8 {
+        atlas.put(10, 12, &vec![50 + i; 120], 0, 0).expect("refill glyph");
+    }
+    assert_eq!(atlas.sparse.slab.as_ptr(), slab_ptr, "slab reused with zero realloc");
+    assert_eq!(atlas.sparse.entries.as_ptr(), entries_ptr, "entries reused with zero realloc");
+}
+
+#[test]
+fn oversized_sparse_mask_splits_into_256kib_row_bands_and_trim_frees_empty_cpu_slots() {
+    let mut atlas = Atlas::new();
+    // Record a CPU slot before switching to Gpu, then evict so `cpu_slots` is empty with capacity.
+    assert!(atlas.put(8, 8, &[5u8; 64], 0, 0).is_some());
+    atlas.evict_page(0);
+    assert!(atlas.sparse.cpu_slots.is_empty() && atlas.sparse.cpu_slots.capacity() > 0);
+    let res_before = atlas.sparse.residency_bytes();
+    assert_eq!(res_before.3, res_before.0, "empty sparse page with empty cpu_slots is 100% evictable");
+    atlas.trim_unused();
+    assert_eq!(atlas.sparse.cpu_slots.capacity(), 0, "trim_unused frees empty cpu_slots capacity");
+    assert_eq!(atlas.sparse.heap_bytes(), 0);
+
+    // A single 1024x1024 mask (1026x1026 with 1-px gutters > 256 KiB) must stream in <= 256 KiB bands.
+    atlas.set_backing(AtlasBacking::Gpu);
+    let mut mask = vec![0u8; 1024 * 1024];
+    for row in 0..1024usize {
+        mask[row * 1024] = ((row % 251) + 1) as u8;
+        mask[row * 1024 + 1023] = (((row + 7) % 251) + 1) as u8;
+    }
+    let g = atlas.put(1024, 1024, &mask, 0, 0).expect("1024x1024 placed");
+    let mut scratch = Vec::new();
+    let mut gpu_fb = vec![99u8; (ATLAS_SIZE * 1030) as usize];
+    let mut bands = Vec::new();
+    atlas.drain_sparse_uploads(0, false, &mut scratch, |x, y, w, h, bytes| {
+        assert!(bytes.len() <= 256 * 1024, "each band must stay <= 256 KiB (got {})", bytes.len());
+        bands.push((x, y, w, h));
+        apply_rect(&mut gpu_fb, x, y, w, h, bytes);
+    });
+    assert!(bands.len() >= 4, "1026x1026 mask must split across multiple <= 256 KiB row bands");
+    assert!(scratch.capacity() <= 256 * 1024, "scratch must never allocate past 256 KiB cap");
+    let (gx, gy) = (u32::from(g.x) as usize, u32::from(g.y) as usize);
+    // Verify top/bottom/side gutters are zeroed and interior rows match byte-for-byte.
+    assert_eq!(gpu_fb[(gy - 1) * ATLAS_SIZE as usize + gx], 0);
+    assert_eq!(gpu_fb[(gy + 1024) * ATLAS_SIZE as usize + gx], 0);
+    for row in [0usize, 1, 255, 512, 1023] {
+        let base = (gy + row) * ATLAS_SIZE as usize + gx;
+        assert_eq!(gpu_fb[base - 1], 0, "left gutter row {row}");
+        assert_eq!(gpu_fb[base], ((row % 251) + 1) as u8, "first pixel row {row}");
+        assert_eq!(gpu_fb[base + 1023], (((row + 7) % 251) + 1) as u8, "last pixel row {row}");
+        assert_eq!(gpu_fb[base + 1024], 0, "right gutter row {row}");
+    }
 }

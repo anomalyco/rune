@@ -251,6 +251,33 @@ impl RuntimeCore {
             }
         }
 
+        if self.tree.has_sticky {
+            let drawn_y = require_unpinned.and_then(|st| match st.drawn {
+                crate::runtime::PixelHold::Unseen => None,
+                _ => Some(st.drawn.y()),
+            });
+            for j in (viewport_idx + 1)..self.tree.nodes.len() {
+                if !self.is_descendant_of(j, viewport_idx) {
+                    break;
+                }
+                let dn = &self.tree.nodes[j];
+                if dn.sticky.is_none() || dn.hidden() {
+                    continue;
+                }
+                match self.sticky_top_phase_for_node(viewport_idx, j, ref_y, drawn_y) {
+                    Ok(crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { y_stick }) => {
+                        intersect_hi(y_stick, false);
+                    }
+                    Ok(crate::runtime::scroll::sticky::StickyTopPhase::Pushed { y_push }) => {
+                        intersect_lo(y_push, false);
+                    }
+                    Ok(crate::runtime::scroll::sticky::StickyTopPhase::Clamped) | Err(()) => {
+                        return Err(());
+                    }
+                }
+            }
+        }
+
         if lo > hi || (lo == hi && !(lo_inc && hi_inc)) {
             return Err(());
         }

@@ -44,7 +44,8 @@ fn rows<'a>(doc: &'a cache::Doc, meta: &'a cache::Meta, index: usize) -> Option<
         Some(BlockMap::Table(m)) => (m.head.as_slice(), m.rows.as_slice()),
         _ => (&[][..], &[][..]),
     };
-    Some(Rows { t, pre: meta.get(index).and_then(|m| m.table()), head_maps, row_maps })
+    let pre_block = meta.get(index).map(Rc::as_ref);
+    Some(Rows { t, pre_block, pre: pre_block.and_then(memo::PreBlock::table), head_maps, row_maps })
 }
 
 impl Markdown {

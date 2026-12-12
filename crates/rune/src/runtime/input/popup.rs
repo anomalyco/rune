@@ -46,6 +46,15 @@ impl Popups {
     /// The first is showing.
     pub(crate) fn is_open(&self) -> bool { matches!(self, Popups::Showing { .. }) }
 
+    /// Drops the front pop-up if it is a text menu (`text_menu == true`), whether queued or open.
+    pub(crate) fn dismiss_front_text_menu(&mut self) -> bool {
+        if !self.front().is_some_and(|r| r.text_menu) {
+            return false;
+        }
+        let _ = self.answer_first();
+        true
+    }
+
     /// The host opens the first: it shows from now until it's answered.
     fn open_first(&mut self) -> Option<&Request> {
         if let Popups::Queued(queue) = self {
@@ -102,6 +111,16 @@ impl RuntimeCore {
     /// open pop-up is a text menu (a text field's menu or selectable text's Copy menu).
     pub(crate) fn front_is_text_menu(&self) -> bool {
         self.host.text_menus && self.host.popups.front().is_some_and(|r| r.text_menu)
+    }
+
+    /// Dismisses the front text menu (queued or open) without invoking a pick, used when a touch
+    /// hold transitions into selection dragging or a web selection handle grab begins.
+    pub(crate) fn dismiss_front_text_menu(&mut self) -> bool {
+        if !self.host.popups.dismiss_front_text_menu() {
+            return false;
+        }
+        self.clear_popup_fallback();
+        true
     }
 
     /// Takes the next queued text menu for a host with `host.text_menus`, marking it open.

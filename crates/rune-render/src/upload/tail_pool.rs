@@ -37,9 +37,30 @@ struct TailPoolPage {
     write_lock: Arc<Mutex<()>>,
     allocator: TailShelfAllocator,
     live_slots: usize,
-    /// Freed slots whose shared texture was still referenced by an in-flight GPU frame at drop
-    /// time; drained into `allocator` once `is_shared_texture_idle` becomes true (zero GPU wait).
-    deferred_frees: Vec<(u32, u32, u32)>,
+    /// Freed slots paired with the per-submission completion fence captured at drop time;
+    /// reclaimed individually back into `allocator` as soon as their captured GPU submission
+    /// completes, even while newer frames keep sampling other slots on this same page.
+    deferred_frees: Vec<(u32, u32, u32, rune_gpu::SharedTextureFence)>,
+}
+
+impl TailPoolPage {
+    fn reclaim_completed_frees(&mut self) {
+        if self.deferred_frees.is_empty() {
+            return;
+        }
+        let tex = &self.texture.texture;
+        let meta = self.meta;
+        let page_w = self.width;
+        let allocator = &mut self.allocator;
+        self.deferred_frees.retain_mut(|(fx, fy, fw, fence)| {
+            if rune_gpu::is_shared_texture_fence_complete(tex, fence) {
+                allocator.free(meta, *fx, *fy, *fw, page_w);
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 struct TailPoolState {
@@ -105,10 +126,14 @@ impl DeviceTailPool {
                 if page.live_slots == 0 {
                     dropped_page = Some(st.pages.swap_remove(pos));
                     unregistered = true;
-                } else if rune_gpu::is_shared_texture_idle(&page.texture.texture) {
-                    page.allocator.free(meta, x, y, w, page.width);
                 } else {
-                    page.deferred_frees.push((x, y, w));
+                    page.reclaim_completed_frees();
+                    let mut fence = rune_gpu::shared_texture_fence(&page.texture.texture);
+                    if rune_gpu::is_shared_texture_fence_complete(&page.texture.texture, &mut fence) {
+                        page.allocator.free(meta, x, y, w, page.width);
+                    } else {
+                        page.deferred_frees.push((x, y, w, fence));
+                    }
                 }
             }
         }
@@ -184,19 +209,20 @@ impl DeviceTailPool {
             if st.closed {
                 return false;
             }
-            let mut found = None;
-            for page in &mut st.pages {
+            // Reclaim completed per-slot fences on matching pages and pack fuller pages first
+            // (descending `live_slots`) so sparse overflow pages drain and drop.
+            let mut candidates: Vec<(usize, usize)> = Vec::new();
+            for (idx, page) in st.pages.iter_mut().enumerate() {
                 if page.meta != meta || page.native_block != native_block {
                     continue;
                 }
-                if !page.deferred_frees.is_empty()
-                    && rune_gpu::is_shared_texture_idle(&page.texture.texture)
-                {
-                    let frees = std::mem::take(&mut page.deferred_frees);
-                    for (fx, fy, fw) in frees {
-                        page.allocator.free(meta, fx, fy, fw, page.width);
-                    }
-                }
+                page.reclaim_completed_frees();
+                candidates.push((idx, page.live_slots));
+            }
+            candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let mut found = None;
+            for (idx, _) in candidates {
+                let page = &mut st.pages[idx];
                 if let Some((x, y)) = page.allocator.allocate(meta, tw, th, page.width, page.height) {
                     page.live_slots = page.live_slots.saturating_add(1);
                     found = Some((

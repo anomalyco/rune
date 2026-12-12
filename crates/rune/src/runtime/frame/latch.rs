@@ -378,6 +378,9 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.release_damage_copy) {
             self.host.companion.request_release_damage_copy();
         }
+        if tx.take_cold(|cold| &mut cold.cold_trim) {
+            self.host.companion.request_cold_trim();
+        }
         let gpu_reads = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
         if !gpu_reads.is_empty() {
             self.host.companion.push_gpu_resource_reads(gpu_reads);
@@ -473,6 +476,16 @@ impl RuntimeCore {
     }
 
     pub fn tracing(&self) -> bool { self.frame.tracing_channels() || self.scene.tracing() }
+
+    /// Attaches or replaces the scene's motion-lint trace writer.
+    pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        self.scene.set_trace(trace);
+    }
+
+    /// Detaches and returns the scene's motion-lint trace writer, if any.
+    pub fn take_trace(&mut self) -> Option<rune_motion::MotionTrace> {
+        self.scene.take_trace()
+    }
 
     /// Refreshes the focus snapshot fields on `tx` together so [`Tx::focused`],
     /// [`Tx::focused_path`], [`Tx::text_focused`], and [`Tx::focus_within`] stay consistent.

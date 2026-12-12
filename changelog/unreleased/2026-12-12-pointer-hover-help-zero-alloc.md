@@ -1,0 +1,1 @@
+- Perf(input): short-circuit `pointer_hovers` ancestor checks before geometric containment, reuse `HoverHold` scratch buffers and cached `top_hover_hit` in `interaction_changes`, compare tooltips in `help_changes` using zero-allocation borrowed `TargetRef`/`OverRef`, and avoid eager path and `DropCaret` clones on pointer moves.

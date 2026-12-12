@@ -68,6 +68,18 @@ impl LiveShape {
         lock_unpoisoned(&self.inner.state).current.clone()
     }
 
+    /// Approximate heap bytes owned by this live shape handle (current and recycled spare buffers).
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<LiveShapeInner>();
+        if let Ok(st) = self.inner.state.try_lock() {
+            bytes = bytes
+                .saturating_add(st.current.retained_bytes())
+                .saturating_add(st.spare.retained_bytes());
+        }
+        bytes
+    }
+
     /// Replaces the stored [`Shape`]. Returns `false` without waking subscribers when `shape`
     /// equals the current one.
     pub fn set(&self, shape: Shape) -> bool {

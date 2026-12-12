@@ -253,6 +253,27 @@ fn build_scroll_fade_blur(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn build_blur_atlas(
+    device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<layers::blur_atlas::BlurAtlasPipelines> {
+    let ba = checked_build(device, || {
+        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, bind_layout);
+        ba.ensure_blur(device, layer_format);
+        if cancelled() { return None; }
+        ba.ensure_for_format(device, format);
+        if layer_format != format && !cancelled() { ba.ensure_for_format(device, layer_format); }
+        ba.drop_shader_modules();
+        Some(ba)
+    }).ok().flatten();
+    if ba.is_some() { crate::pipelines::cache::flush_pipeline_cache_async(device); }
+    ba
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn build_backdrop_blur(
     device: &wgpu::Device,
     bind_layout: &wgpu::BindGroupLayout,
@@ -363,9 +384,12 @@ fn run_worker(job: WarmJob) {
             // `warmed_for` never stalls behind optional ScrollFade::blur compilation.
             if cancelled() || sender.send(part).is_err() { break; }
             if ok && !cancelled() {
-                let scroll_fade_blur = build_scroll_fade_blur(&device, &bind_layout, format, layer_format, &cancelled);
-                if !cancelled() && scroll_fade_blur.is_some() {
-                    let secondary = WarmedEffects { scroll_fade_blur, ..WarmedEffects::default() };
+                let blur_atlas = build_blur_atlas(&device, &bind_layout, format, layer_format, &cancelled);
+                let scroll_fade_blur = if !cancelled() {
+                    build_scroll_fade_blur(&device, &bind_layout, format, layer_format, &cancelled)
+                } else { None };
+                if !cancelled() && (blur_atlas.is_some() || scroll_fade_blur.is_some()) {
+                    let secondary = WarmedEffects { blur_atlas, scroll_fade_blur, ..WarmedEffects::default() };
                     if sender.send(secondary).is_err() { break; }
                 }
             }
@@ -480,14 +504,15 @@ impl Renderer {
         if let Some(link) = &self.effect_warm.link { link.frame(); }
         self.effect_warm.poll();
         let built = self.built_effects();
-        let (affine, mask, sfb) = (
+        let (affine, mask, sfb, ba) = (
             self.layers.affine.is_some(),
             self.layers.mask.is_some(),
             self.layers.scroll_fade_blur.pipelines.is_some(),
+            self.layers.blur_atlas.pipelines.is_some(),
         );
         match &mut self.effect_warm.state {
-            State::Warming { .. } => self.effect_warm.partial.prune(built, affine, mask, sfb),
-            State::Ready(warmed) => warmed.prune(built, affine, mask, sfb),
+            State::Warming { .. } => self.effect_warm.partial.prune(built, affine, mask, sfb, ba),
+            State::Ready(warmed) => warmed.prune(built, affine, mask, sfb, ba),
             State::Idle | State::Consumed => {}
         }
         self.effect_warm.finish_if_empty();
@@ -649,6 +674,31 @@ impl Renderer {
         let sfb = self.effect_warm.peek_warmed()?.scroll_fade_blur.take();
         self.effect_warm.finish_if_empty();
         sfb
+    }
+
+    /// Non-blockingly installs pre-compiled `BlurAtlasPipelines` (respecting `refuse_blur_atlas`)
+    /// and validates any extra active formats.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_harvest_warmed_blur_atlas(&mut self, device: &wgpu::Device) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.breakers.refuse_blur_atlas {
+            if let Some(w) = self.effect_warm.peek_warmed() { w.blur_atlas = None; }
+            self.effect_warm.finish_if_empty();
+            return false;
+        }
+        let Some(ba) = self.effect_warm.peek_warmed().and_then(|w| w.blur_atlas.take()) else {
+            return false;
+        };
+        self.effect_warm.finish_if_empty();
+        let extra_fmts: Vec<_> = self.layers.explicit_formats.iter().copied()
+            .chain(self.extra.iter().map(|&(f, _)| f)).collect();
+        let mut ba = ba;
+        let ok = checked_build(device, || {
+            for fmt in &extra_fmts { ba.ensure_for_format(device, *fmt); }
+        }).is_ok();
+        if !ok { return false; }
+        self.layers.blur_atlas.pipelines = Some(ba);
+        true
     }
 
     /// Harvests pre-compiled `BackdropBlur` pipelines if the worker built them (waiting for the

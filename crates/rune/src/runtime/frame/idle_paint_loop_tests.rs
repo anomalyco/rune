@@ -669,3 +669,144 @@ fn clamped_wheel_does_not_set_scroll_mode_hand_scrolling_or_by_hand() {
         );
     }
 }
+#[test]
+fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
+    #[derive(Default)]
+    struct KeepSlackScene {
+        rows: usize,
+        dock: f32,
+    }
+
+    fn keep_view(s: &KeepSlackScene, _: &mut Cx<KeepSlackScene>) -> El {
+        let mut stack = col().key("stack").w_full().growth({
+            let mut g = crate::el::GrowthSpec::default();
+            g.spring = crate::Spring::new(0.08, 0.0);
+            g.edge.mask_max = 0.0;
+            g.edge.floor = 0.0;
+            g
+        });
+        for i in 0..s.rows {
+            stack = stack.child(
+                el().key(format!("r{i}"))
+                    .w_full()
+                    .h(if i >= 20 { 12.0 } else { 32.0 })
+                    .fill(if i % 2 == 0 { BG_EVEN } else { BG_ODD }),
+            );
+        }
+        col()
+            .size(280.0, 320.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(stack),
+            )
+            .child(el().key("dock").w_full().h(s.dock).fill(ACCENT))
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            KeepSlackScene {
+                rows: 20,
+                dock: 110.0,
+            },
+            keep_view,
+            (280.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(DT_120);
+        rt.update(|s, tx| {
+            s.dock = 36.0;
+            s.rows = 21;
+            tx.motion_curve(rune_motion::Curve::tween(
+                0.025,
+                rune_motion::Easing::EASE_OUT,
+            ));
+        });
+        for _ in 0..48 {
+            if !rt.frame(DT_120) {
+                break;
+            }
+        }
+        rt
+    };
+
+    let mut fast = make();
+    let mut reference = make();
+    let vp_idx = fast
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("scroll"))
+        .unwrap();
+    let target_idx = fast
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("r15"))
+        .unwrap();
+    let vp_id = fast.core().tree.nodes[vp_idx].id;
+    assert!(
+        fast.core().scroll.scrolls[&vp_id].slack.height().abs() > 0.5,
+        "expected passive non-zero slack hold before SLACK_WAIT expires"
+    );
+
+    // Attach a passive Keep matching the target's exact drawn Y position.
+    let was = (fast.core().paint.drawn[target_idx][1] - fast.core().paint.drawn[vp_idx][1])
+        / fast.core().paint.drawn_scale_at(vp_idx).max(1e-4);
+    let make_keep = |rt: &Runtime<KeepSlackScene>, y: f32| {
+        crate::runtime::scroll::requests::Event::Arrive(
+            crate::runtime::scroll::requests::Request::Capture(
+                crate::runtime::scroll::sticky::Keep {
+                    path: rt.core().tree.nodes[target_idx].path.to_string(),
+                    viewport: rt.core().tree.nodes[vp_idx].path.to_string(),
+                    was: y,
+                    virtual_row: None,
+                    hold: None,
+                    fallbacks: Vec::new(),
+                    explicit: false,
+                },
+            ),
+        )
+    };
+    let fast_ev = make_keep(&fast, was);
+    fast.core_mut().scroll.requests.step(fast_ev);
+    let ref_ev = make_keep(&reference, was);
+    reference.core_mut().scroll.requests.step(ref_ev);
+    // Establish the IdlePaintStamp with the passive keep present.
+    fast.frame(DT_120);
+    reference.frame(DT_120);
+    assert!(
+        fast.core().scroll.requests.has_keeps(),
+        "passive keep must stay alive while slack is held"
+    );
+
+    // Next quiet frame before SLACK_WAIT expires skips build() cleanly and stays bit-identical.
+    let skips_before = fast.core().idle_skip_counts().0;
+    let build_before = fast.core().tree.build_gen;
+    fast.frame(DT_120);
+    reference.core_mut().paint.fast.idle_stamp = None;
+    reference.frame(DT_120);
+    assert_eq!(
+        fast.core().tree.build_gen, build_before,
+        "passive unchanged scroll keep must allow try_skip_idle_build"
+    );
+    assert!(fast.core().idle_skip_counts().0 > skips_before);
+    assert_bit_identical(&fast, &reference, "passive scroll keep idle skip");
+
+    // Perturbing the keep anchor (`was`) fails closed to a full rebuild.
+    let moved_ev = make_keep(&fast, was + 8.0);
+    fast.core_mut().scroll.requests.step(moved_ev);
+    let build_before_move = fast.core().tree.build_gen;
+    fast.frame(DT_120);
+    assert!(
+        fast.core().tree.build_gen > build_before_move,
+        "moved keep target must fail closed and rebuild"
+    );
+}

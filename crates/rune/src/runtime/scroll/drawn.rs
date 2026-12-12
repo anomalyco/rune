@@ -206,7 +206,7 @@ pub(in crate::runtime) enum SnapEvent {
 }
 
 mod reflow;
-pub(in crate::runtime) use reflow::{pair_phase_px, pair_phase_triple, wrap_phase_px};
+pub(in crate::runtime) use reflow::{pair_phase_px, pair_phase_quad, pair_phase_triple, wrap_phase_px};
 use reflow::{ReflowContext, add_phase_px, apply_reflow, match_pinned_reflow, scaled_ulp_tol_px};
 #[cfg(test)]
 pub(in crate::runtime) use reflow::{combine_phase_px, combine_phase_triple};
@@ -248,12 +248,12 @@ impl SnapPhase {
         self.step_pair(event).0
     }
 
-    /// Advances the state machine and returns `(rigid_phase_px, exact_phase_px, shift_int)`.
-    pub(in crate::runtime) fn step_triple(&mut self, event: SnapEvent) -> (f32, f64, i64) {
+    /// Advances the state machine and returns `(rigid_phase_px, rigid_phase_err, exact_phase_px, shift_int)`.
+    pub(in crate::runtime) fn step_quad(&mut self, event: SnapEvent) -> (f32, f64, f64, i64) {
         match event {
             SnapEvent::Concealed => {
                 *self = SnapPhase::Unseen;
-                (0.0, 0.0, 0)
+                (0.0, 0.0, 0.0, 0)
             }
             SnapEvent::AnchorShift(delta) => {
                 if let SnapPhase::Active { phase_px, quant_px, shift_int, pending_shift, anchor, .. } = self {
@@ -273,23 +273,23 @@ impl SnapPhase {
                             }
                         }
                     }
-                    pair_phase_triple(*phase_px, *quant_px, *shift_int)
+                    pair_phase_quad(*phase_px, *quant_px, *shift_int)
                 } else {
-                    (0.0, 0.0, 0)
+                    (0.0, 0.0, 0.0, 0)
                 }
             }
             SnapEvent::Still { drawn, exact } => {
                 self.note_still(drawn, exact);
                 match self {
                     SnapPhase::Active { phase_px, quant_px, shift_int, #[cfg(debug_assertions)] last_returned, .. } => {
-                        let out = pair_phase_triple(*phase_px, *quant_px, *shift_int);
+                        let out = pair_phase_quad(*phase_px, *quant_px, *shift_int);
                         #[cfg(debug_assertions)]
                         if let Some((_, d, e, _, _, _, p)) = &mut last_returned.0 {
                             (*d, *e, *p) = (drawn, if exact.is_finite() { exact } else { drawn }, out.0);
                         }
                         out
                     }
-                    SnapPhase::Unseen => (0.0, 0.0, 0),
+                    SnapPhase::Unseen => (0.0, 0.0, 0.0, 0),
                 }
             }
             SnapEvent::Paint { commit_gen, drawn, exact, pinned, tail, tail_settled, virtual_before, scale } => {
@@ -300,6 +300,12 @@ impl SnapPhase {
                 )
             }
         }
+    }
+
+    /// Advances the state machine and returns `(rigid_phase_px, exact_phase_px, shift_int)`.
+    pub(in crate::runtime) fn step_triple(&mut self, event: SnapEvent) -> (f32, f64, i64) {
+        let (r, _, e, k) = self.step_quad(event);
+        (r, e, k)
     }
 
     /// Advances the state machine and returns `(rigid_phase_px, exact_phase_px)` paired on the
@@ -326,10 +332,10 @@ impl SnapPhase {
         matched: &mut Vec<Option<(usize, bool)>>,
         prev_map: &mut HashMap<NodeId, usize>,
         scale: f32,
-    ) -> (f32, f64, i64) {
+    ) -> (f32, f64, f64, i64) {
         if !scale.is_finite() || scale <= 0.0 {
             *self = SnapPhase::Unseen;
-            return (0.0, 0.0, 0);
+            return (0.0, 0.0, 0.0, 0);
         }
         let exact64 = if exact.is_finite() { exact } else { drawn64 };
         let build_settled = |mut reuse: Vec<TailEdges>| {
@@ -363,7 +369,7 @@ impl SnapPhase {
             SnapPhase::Unseen => {
                 let anchor = if tail_settled { build_settled(Vec::new()) } else { build_empty_unsettled() };
                 *self = make_active(0.0, 0.0, 0, anchor, tail_settled, 0.0);
-                (0.0, 0.0, 0)
+                (0.0, 0.0, 0.0, 0)
             }
             SnapPhase::Active { scale: old_scale, mut phase_px, mut quant_px, mut shift_int, pending_shift, mut anchor, #[cfg(debug_assertions)] last_returned } => {
                 let scale_changed = old_scale != scale;
@@ -411,7 +417,7 @@ impl SnapPhase {
                         let (r, _) = match_pinned_reflow(prev.tail, &prev.rows, prev.rows_shift, tail, true, 0.0, cur_rows, false, false, ctx, matched, prev_map);
                         apply_reflow(r, drawn64, exact64, s64, &mut phase_px, &mut quant_px, &mut shift_int);
                     }
-                    let out = pair_phase_triple(phase_px, quant_px, shift_int);
+                    let out = pair_phase_quad(phase_px, quant_px, shift_int);
                     #[cfg(debug_assertions)]
                     if let Some((pcg, pd, pe, ps, pp, true, po)) = last_returned.0
                         && pending_shift == 0.0 && pcg == commit_gen && pd == drawn64 && pe == exact64 && ps == scale && pp == pinned
@@ -436,7 +442,7 @@ impl SnapPhase {
                         #[cfg(debug_assertions)] { used_dy = row_dy; }
                         apply_reflow(r, drawn64 - row_dy, exact64 - row_dy, s64, &mut lp, &mut lq, &mut li);
                     }
-                    let out = pair_phase_triple(lp, lq, li);
+                    let out = pair_phase_quad(lp, lq, li);
                     #[cfg(debug_assertions)]
                     if let Some((pcg, pd, pe, ps, pp, false, po)) = last_returned.0
                         && used_dy == 0.0 && pending_shift == 0.0 && pcg == commit_gen && pd == drawn64 && pe == exact64 && ps == scale && pp == pinned
@@ -447,7 +453,7 @@ impl SnapPhase {
                     *self = make_active(phase_px, quant_px, shift_int, anchor, false, out.0);
                     out
                 } else {
-                    let out = pair_phase_triple(phase_px, quant_px, shift_int);
+                    let out = pair_phase_quad(phase_px, quant_px, shift_int);
                     *self = make_active(phase_px, quant_px, shift_int, build_empty_unsettled(), false, out.0);
                     out
                 }
@@ -463,14 +469,14 @@ impl RuntimeCore {
     pub(in crate::runtime) fn step_scroll_snap(
         &mut self, i: usize, id: NodeId, commit_gen: u64, drawn: f64, exact: f64,
         pinned: bool, held: bool, hold: PixelHold, needs: bool, scale: f32,
-    ) -> (f32, f64, i64) {
+    ) -> (f32, f64, f64, i64) {
         let sample = needs.then(|| {
             let mut rows = std::mem::take(&mut self.scroll.snap_scratch.rows);
             let s = self.scroll_snap_sample_into(i, pinned, &mut rows);
             self.scroll.snap_scratch.rows = rows;
             s
         });
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return (0.0, 0.0, 0) };
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return (0.0, 0.0, 0.0, 0) };
         (st.held, st.drawn) = (held, hold);
         let sc = &mut self.scroll.snap_scratch;
         let tracks_row_dy = drawn > 0.0 && exact > 0.0 && st.offset > 0.0 && st.slack.height() == 0.0;
@@ -479,7 +485,7 @@ impl RuntimeCore {
                 commit_gen, drawn, exact, pinned, s.tail, s.tail_settled, s.tail_h_settled,
                 s.tail_row_dy, s.virtual_before, tracks_row_dy && s.controls_scroll, &sc.rows, &mut sc.matched, &mut sc.prev_map, scale,
             ),
-            None => st.snap_phase.step_triple(SnapEvent::Still { drawn, exact }),
+            None => st.snap_phase.step_quad(SnapEvent::Still { drawn, exact }),
         }
     }
 
@@ -528,27 +534,103 @@ impl RuntimeCore {
         }
         let use_local = cur == i;
         let top64 = f64::from(top);
-        let row_entry = |j: usize| -> RowSample {
+        let row_entry = |j: usize, base_y: f64, anc_dy: f64, anc_settled: bool| -> RowSample {
             let n = &self.tree.nodes[j];
             let row_h = self.paint.row_h_at(j);
             let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
-            let row_dy = f64::from(self.paint.row_dy_at(j));
-            let settled = row_dy.abs() <= 1e-4 && h_settled;
+            let local_dy = f64::from(self.paint.row_dy_at(j));
+            let row_dy = anc_dy + local_dy;
+            let settled = anc_settled && local_dy.abs() <= 1e-4 && h_settled;
             let (row_top, row_bottom) = if use_local {
-                let y = base_y64 + f64::from(n.local.y);
+                let y = base_y + f64::from(n.local.y);
                 (y, y + f64::from(n.local.h))
             } else {
                 (f64::from(n.target[1]) - top64, f64::from(n.target[3]) - top64)
             };
             RowSample { edges: TailEdges { id: n.id, top: row_top, bottom: row_bottom }, settled, h_settled, row_dy }
         };
-        let kids = live_children(container);
-        let last = if pinned {
-            rows.extend(kids.map(row_entry));
-            rows.last().copied()
+        let (mut tail_node, mut last) = if pinned {
+            let mut last_idx = None;
+            for j in live_children(container) {
+                rows.push(row_entry(j, base_y64, 0.0, true));
+                last_idx = Some(j);
+            }
+            (last_idx, rows.last().copied())
         } else {
-            kids.last().map(row_entry)
+            let last_idx = live_children(container).last();
+            (last_idx, last_idx.map(|j| row_entry(j, base_y64, 0.0, true)))
         };
+        // When the tail row wraps a nested growth stack (e.g. a `fold_glide` group containing an
+        // inner `.growth()` stack with a stationary suffix below a folding row), descend into that
+        // nested stack so `SnapPhase` sees the stationary inner tail row and its accumulated
+        // `row_dy` on frame 0 instead of waiting for the enclosing fold to settle.
+        let has_nested_stacks = !self.motion.stacks.is_empty()
+            && (self.tree.nodes[container].growth.is_none() || self.motion.stacks.len() > 1);
+        if has_nested_stacks {
+            let mut anc_base_y64 = base_y64;
+            let mut anc_row_dy = 0.0f64;
+            let mut anc_settled = true;
+            while let Some(cur_j) = tail_node
+                && let Some(cur_entry) = last
+            {
+                if self.tree.nodes[cur_j].scroll.is_some() {
+                    break;
+                }
+                let mut probe = cur_j;
+                let mut extra_y64 = f64::from(self.tree.nodes[cur_j].local.y);
+                if self.tree.nodes[cur_j].virtual_list()
+                    && let Some(v) = self.commit.virtuals.get(self.tree.nodes[cur_j].path.as_str())
+                {
+                    extra_y64 += v.layout_origin;
+                }
+                let mut extra_dy = f64::from(self.paint.row_dy_at(cur_j));
+                let mut extra_settled = cur_entry.settled;
+                let mut found_stack = None;
+                for _ in 0..8 {
+                    let Some(child) = live_children(probe).last() else { break };
+                    let cn = &self.tree.nodes[child];
+                    if cn.scroll.is_some() {
+                        break;
+                    }
+                    extra_y64 += f64::from(cn.local.y);
+                    if cn.virtual_list()
+                        && let Some(v) = self.commit.virtuals.get(cn.path.as_str())
+                    {
+                        extra_y64 += v.layout_origin;
+                    }
+                    let c_dy = f64::from(self.paint.row_dy_at(child));
+                    let c_rh = self.paint.row_h_at(child);
+                    let c_h_settled = c_rh < 0.0 || (c_rh - cn.local.h).abs() <= 1e-4;
+                    extra_dy += c_dy;
+                    extra_settled &= c_dy.abs() <= 1e-4 && c_h_settled;
+                    if cn.growth.is_some() && self.motion.stacks.contains_key(&cn.id) {
+                        found_stack = Some(child);
+                        break;
+                    }
+                    probe = child;
+                }
+                let Some(nested) = found_stack else { break };
+                anc_base_y64 += extra_y64;
+                anc_row_dy += extra_dy;
+                anc_settled &= extra_settled;
+                let (next_node, next_last) = if pinned {
+                    let mut last_idx = None;
+                    for j in live_children(nested) {
+                        rows.push(row_entry(j, anc_base_y64, anc_row_dy, anc_settled));
+                        last_idx = Some(j);
+                    }
+                    (last_idx, last_idx.and_then(|_| rows.last().copied()))
+                } else {
+                    let last_idx = live_children(nested).last();
+                    (last_idx, last_idx.map(|j| row_entry(j, anc_base_y64, anc_row_dy, anc_settled)))
+                };
+                if next_node.is_none() {
+                    break;
+                }
+                tail_node = next_node;
+                last = next_last;
+            }
+        }
         let (tail, tail_settled, tail_h_settled, tail_row_dy) =
             last.map_or((None, true, true, 0.0), |r| (Some(r.edges), r.settled, r.h_settled, r.row_dy));
         // True when `container`'s direct-child branch is the tallest scroll child controlling overflow.

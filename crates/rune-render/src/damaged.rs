@@ -40,12 +40,12 @@ pub use retained::{
     is_low_fill_rate_uma,
 };
 pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32, rect_covers};
-#[cfg(not(target_arch = "wasm32"))]
 pub use arm::gather_bounds_inline;
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::restore_via_copy;
+pub use cull::{gather_bounds, patched_bounds};
 #[cfg(not(target_arch = "wasm32"))]
-pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, loop_instance_geom_changed, patch_loop_units, patched_bounds, units};
+pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, loop_instance_geom_changed, patch_loop_units, units};
 
 use super::*;
 
@@ -416,9 +416,9 @@ impl Renderer {
     }
 
     /// Disarms any pending partial-damage rectangles before encoding a forced whole-frame draw
-    /// (such as Win32 drag-resize into a shared target) without advancing `RetainedState::Behind`
-    /// frame expiry — the completed frame still reports once via [`Self::damage_drawn`].
-    #[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+    /// (such as Win32 drag-resize into a shared target or a compositor target/clear mismatch)
+    /// without advancing `RetainedState::Behind` frame expiry — the completed frame still reports
+    /// once via [`Self::damage_drawn`].
     pub fn disarm_damage(&self) {
         let mut d = lock(&self.damage);
         d.armed.clear();
@@ -444,6 +444,32 @@ impl Renderer {
         d.sync_gauge();
         drop(d);
         drop(retired_scroll);
+    }
+
+    /// Disarms any pending partial-damage rectangles when armed for a different `viewport` or
+    /// `clear` colour (for example when a compositor mutates `Frame::size` after `Frame::prepare_ui`
+    /// and then calls `Frame::draw_ui`).
+    pub fn disarm_damage_if_target_differs(&self, viewport: (u32, u32), clear: [f32; 4]) {
+        let matches = {
+            let d = lock(&self.damage);
+            if d.armed.is_empty() {
+                true
+            } else {
+                let armed_size = d
+                    .retained
+                    .priming_spec()
+                    .map(|s| s.size)
+                    .or_else(|| {
+                        d.retained
+                            .as_allocated()
+                            .map(|k| (k.texture.width(), k.texture.height()))
+                    });
+                armed_size == Some(viewport) && d.clear == clear
+            }
+        };
+        if !matches {
+            self.disarm_damage();
+        }
     }
 
     /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.

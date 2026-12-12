@@ -64,7 +64,7 @@ impl<'a> Lookup<'a> {
         growing: bool,
         font_epoch: u64,
     ) -> Self {
-        let web_gen = crate::web_ready_generation();
+        let web_gen = crate::web_state::web_module_generation();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         src.hash(&mut h);
         style.hash(&mut h);
@@ -102,7 +102,7 @@ impl<'a> Lookup<'a> {
 
 /// Equal exactly where [`DiagramStyle`]'s hash is: a NaN width matches itself, and the minimum
 /// scale compares by bits.
-fn same_style(a: &DiagramStyle, b: &DiagramStyle) -> bool {
+pub(super) fn same_style(a: &DiagramStyle, b: &DiagramStyle) -> bool {
     let width = |w: f32| {
         if w == 0.0 {
             0
@@ -313,6 +313,14 @@ fn points(op: &Op) -> &[[f32; 2]] {
 
 /// About how many bytes a kept scene holds.
 fn built_bytes(src: &str, built: &Built) -> usize {
+    std::mem::size_of::<Entry>()
+        + src.len()
+        + built.0.as_ref().map_or(0, |s| scene_bytes(s))
+        + built.1.as_ref().map_or(0, |m| m.heap_bytes())
+}
+
+/// About how many bytes `s` holds.
+pub(super) fn scene_bytes(s: &Scene) -> usize {
     let shape = |s: &rune::Shape| {
         std::mem::size_of_val(s.ops.as_slice())
             + s.ops
@@ -328,39 +336,33 @@ fn built_bytes(src: &str, built: &Built) -> usize {
                 })
                 .sum::<usize>()
     };
-    let scene = built.0.as_ref().map_or(0, |s| {
-        std::mem::size_of::<Scene>()
-            + s.title.as_ref().map_or(0, String::len)
-            + s.pieces
-                .iter()
-                .map(|p| std::mem::size_of_val(p) + p.key.len() + shape(&p.shape))
-                .sum::<usize>()
-            + s.labels
-                .iter()
-                .map(|l| std::mem::size_of_val(l) + l.text.len())
-                .sum::<usize>()
-            + s.label_keys
-                .iter()
-                .map(|k| std::mem::size_of_val(k) + k.0.len())
-                .sum::<usize>()
-            + s.hovers
-                .iter()
-                .map(|h| {
-                    std::mem::size_of_val(h)
-                        + h.key.len()
-                        + shape(&h.lit)
-                        + std::mem::size_of_val(h.labels.as_slice())
-                })
-                .sum::<usize>()
-            + s.ops
-                .iter()
-                .map(|op| std::mem::size_of_val(op) + std::mem::size_of_val(points(op)))
-                .sum::<usize>()
-    });
-    std::mem::size_of::<Entry>()
-        + src.len()
-        + scene
-        + built.1.as_ref().map_or(0, |m| m.heap_bytes())
+    std::mem::size_of::<Scene>()
+        + s.title.as_ref().map_or(0, String::len)
+        + s.pieces
+            .iter()
+            .map(|p| std::mem::size_of_val(p) + p.key.len() + shape(&p.shape))
+            .sum::<usize>()
+        + s.labels
+            .iter()
+            .map(|l| std::mem::size_of_val(l) + l.text.len())
+            .sum::<usize>()
+        + s.label_keys
+            .iter()
+            .map(|k| std::mem::size_of_val(k) + k.0.len())
+            .sum::<usize>()
+        + s.hovers
+            .iter()
+            .map(|h| {
+                std::mem::size_of_val(h)
+                    + h.key.len()
+                    + shape(&h.lit)
+                    + std::mem::size_of_val(h.labels.as_slice())
+            })
+            .sum::<usize>()
+        + s.ops
+            .iter()
+            .map(|op| std::mem::size_of_val(op) + std::mem::size_of_val(points(op)))
+            .sum::<usize>()
 }
 
 pub(crate) fn scenes_slot() -> Rc<RefCell<Cache>> {
@@ -381,14 +383,14 @@ thread_local! {
 /// for the next build to hold to.
 pub(crate) type Built = (Result<Rc<Scene>, MermaidError>, Option<Rc<SteadyMemory>>);
 
-fn cached(k: &Lookup<'_>) -> Option<Built> {
+pub(super) fn cached(k: &Lookup<'_>) -> Option<Built> {
     scenes_slot().borrow_mut().get(k)
 }
 
 /// Returns the epoch to tag a freshly built scene with, or `None` if `font_epoch()` changed
 /// mid-build (outside cold global font initialization `0 -> 1`, which runs in `ensure_fonts`
 /// before the first text measurement) so a potentially stale or torn build is not cached.
-fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
+pub(crate) fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
     if post == pre || (pre == 0 && post == 1) {
         Some(post)
     } else {
@@ -400,7 +402,7 @@ fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
 /// (or completed cold global font initialization `0 -> 1`). Never caches transient browser
 /// [`MermaidError::ModuleUnavailable`] responses so diagrams upgrade immediately once
 /// `mermaid.wasm` finishes loading.
-fn cache_built(pre: &Lookup<'_>, b: &Built) {
+pub(super) fn cache_built(pre: &Lookup<'_>, b: &Built) {
     if matches!(b.0, Err(MermaidError::ModuleUnavailable)) {
         return;
     }
@@ -408,7 +410,7 @@ fn cache_built(pre: &Lookup<'_>, b: &Built) {
     let Some(epoch) = settled_epoch(pre.font_epoch, now) else {
         return;
     };
-    if epoch == pre.font_epoch && crate::web_ready_generation() == pre.web_gen {
+    if epoch == pre.font_epoch && crate::web_state::web_module_generation() == pre.web_gen {
         scenes_slot().borrow_mut().insert(pre, b.clone());
     } else {
         let post = Lookup::with_epoch(pre.src, pre.style, pre.hover, pre.growing, epoch);
@@ -423,6 +425,8 @@ pub(crate) fn built(
     hover: Option<(Hover, Color)>,
     prev: Option<Option<Rc<SteadyMemory>>>,
 ) -> Built {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::wasm_host::drain_worker_inbox();
     let key = Lookup::new(src, style, hover, prev.is_some());
     if let Some(b) = cached(&key) {
         return b;
@@ -433,7 +437,7 @@ pub(crate) fn built(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn build(
+pub(super) fn build(
     src: &str,
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
@@ -465,14 +469,17 @@ fn build(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn build(
+pub(super) fn build(
     src: &str,
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
     prev: Option<Option<Rc<SteadyMemory>>>,
 ) -> Built {
     use crate::header::{HeaderKind, classify_header};
-    match classify_header(src) {
+    use crate::wasm_host::SceneDispatch;
+    use crate::web_state::JobKey;
+
+    let diagram_hint = match classify_header(src) {
         HeaderKind::Empty => return (Err(MermaidError::Empty), prev.flatten()),
         HeaderKind::Unsupported(header) => {
             return (
@@ -482,13 +489,30 @@ fn build(
                 prev.flatten(),
             );
         }
-        HeaderKind::Supported(_) => {}
-    }
+        HeaderKind::Supported(name) => name,
+    };
     let growing = prev.is_some();
+    let font_epoch = rune::text::font_epoch();
+    let module_gen = crate::web_state::web_module_generation();
+    let lookup = Lookup::with_epoch(src, style, hover, growing, font_epoch);
     let prev_mem = prev.as_ref().and_then(|p| p.as_deref());
     let held = prev_mem.map_or([0.0; 2], |m| m.size);
-    match crate::wasm_host::render_scene(src, style, hover, growing, prev_mem) {
-        Ok((res, next_mem)) => {
+    match crate::wasm_host::render_scene_or_enqueue(
+        JobKey::Scene(lookup.hash),
+        lookup.hash,
+        src,
+        style,
+        hover,
+        growing,
+        None,
+        false,
+        prev_mem,
+        font_epoch,
+        module_gen,
+        diagram_hint,
+    ) {
+        SceneDispatch::Pending => (Err(MermaidError::ModuleUnavailable), None),
+        SceneDispatch::Settled(res, next_mem) => {
             if growing {
                 let mut memory = next_mem.unwrap_or_default();
                 let res = res.map(|mut s| {
@@ -501,8 +525,34 @@ fn build(
                 (res.map(Rc::new), None)
             }
         }
-        Err(err) => (Err(err), None),
     }
+}
+
+/// Inserts a settled off-thread Worker scene into the active runtime's scene cache when both
+/// `font_epoch` and `module_gen` remain valid.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn store_async_result(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+    growing: bool,
+    font_epoch: u64,
+    module_gen: u64,
+    result: Result<Scene, MermaidError>,
+) {
+    if matches!(result, Err(MermaidError::ModuleUnavailable)) {
+        return;
+    }
+    if crate::web_state::web_module_generation() != module_gen {
+        return;
+    }
+    let Some(epoch) = settled_epoch(font_epoch, rune::text::font_epoch()) else {
+        return;
+    };
+    let key = Lookup::with_epoch(src, style, hover, growing, epoch);
+    scenes_slot()
+        .borrow_mut()
+        .insert(&key, (result.map(Rc::new), None));
 }
 
 /// How many uncached lines back a growing build replays synchronously to keep small diagrams and
@@ -519,14 +569,45 @@ pub(crate) fn growing(
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
 ) -> Result<Rc<Scene>, MermaidError> {
+    growing_built(src, style, hover).0
+}
+
+/// [`growing`], keeping the layouts of the last line built for the next build to hold to.
+pub(super) fn growing_built(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+) -> Built {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::wasm_host::drain_worker_inbox();
     let mut chain = vec![src.trim_end()];
     let mut prev = None;
     if let Some(b) = cached(&Lookup::new(chain[0], style, hover, true)) {
-        return b.0;
+        return b;
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    if !crate::wasm_host::is_ready() {
-        return build(chain[0], style, hover, Some(None)).0;
+    if !crate::wasm_host::is_ready() || crate::wasm_host::is_worker_mode() {
+        let mut cursor = chain[0];
+        let mut settled_prefix = None;
+        for _ in 0..MAX_HELD_LINES {
+            let Some(shorter) = cursor.rfind('\n').map(|i| cursor[..i].trim_end()) else {
+                break;
+            };
+            if let Some(b) = cached(&Lookup::new(shorter, style, hover, true))
+                && b.0.is_ok()
+            {
+                settled_prefix = Some(b);
+                break;
+            }
+            cursor = shorter;
+        }
+        let next = built(chain[0], style, hover, Some(None));
+        if matches!(next.0, Err(MermaidError::ModuleUnavailable))
+            && let Some(prev_scene) = settled_prefix
+        {
+            return prev_scene;
+        }
+        return next;
     }
     let mut truncated = false;
     while let Some(shorter) = chain
@@ -561,7 +642,36 @@ pub(crate) fn growing(
         }
         prev = b.1;
     }
-    built(last, style, hover, Some(prev)).0
+    built(last, style, hover, Some(prev))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A failure the next fence build should return instead of drawing, for tests that exercise
+    /// the held-drawing path (a real mid-stream failure needs a size bound, not a bad line: the
+    /// parsers skip what they don't read).
+    static INJECTED_FAILURE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes the next fence build fail with a recoverable error ([`MermaidError::NoItems`]).
+#[cfg(test)]
+pub(crate) fn inject_failure() {
+    INJECTED_FAILURE.with(|n| n.set(n.get() + 1));
+}
+
+/// Takes the failure [`inject_failure`] asked for, if any.
+#[cfg(test)]
+pub(super) fn take_injected_failure() -> Option<MermaidError> {
+    INJECTED_FAILURE.with(|n| {
+        (n.get() > 0).then(|| {
+            n.set(n.get() - 1);
+            MermaidError::NoItems {
+                diagram: "flowchart".into(),
+                line: None,
+                statement: None,
+            }
+        })
+    })
 }
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]

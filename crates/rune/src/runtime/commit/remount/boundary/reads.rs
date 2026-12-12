@@ -18,6 +18,7 @@ struct DeferredExteriorRead {
 
 #[derive(Clone, Debug)]
 struct ProjectedListReads {
+    slot_idx: usize,
     id: NodeId,
     path: types::NodePath,
     slot: SlotId,
@@ -28,7 +29,7 @@ struct ProjectedListReads {
 #[derive(Clone, Debug, Default)]
 pub(super) struct BoundaryReads {
     exterior: Vec<DeferredExteriorRead>,
-    list: Option<ProjectedListReads>,
+    lists: Vec<ProjectedListReads>,
 }
 
 fn node_matches_highlight(n: &Node, scope: Option<&str>, selector: &str) -> bool {
@@ -68,7 +69,7 @@ pub(super) fn validate_layout_reads(
     seen: &layout_read::LayoutRects,
     old_scroll_idx: usize,
     old_scroll_end: usize,
-    old_list_idx: usize,
+    projected_old_lists: &[usize],
 ) -> Result<BoundaryReads, RemountBoundaryBlocker> {
     if reads.is_empty() {
         return Ok(BoundaryReads::default());
@@ -92,22 +93,25 @@ pub(super) fn validate_layout_reads(
             return Err(LAYOUT_READ);
         }
         if let Some(target_idx) = lookup(scope, selector) {
-            if target_idx == old_list_idx
+            if let Some(slot_idx) = projected_old_lists
+                .iter()
+                .position(|&old_list_idx| old_list_idx == target_idx)
                 && raw == key
                 && r.same.is_some()
                 && layout_read::seen_rect(seen, key).is_some()
             {
-                let list = &nodes[old_list_idx];
-                deferred
-                    .list
-                    .get_or_insert_with(|| ProjectedListReads {
+                let list = &nodes[target_idx];
+                if let Some(entry) = deferred.lists.iter_mut().find(|e| e.slot_idx == slot_idx) {
+                    entry.reads.push(index);
+                } else {
+                    deferred.lists.push(ProjectedListReads {
+                        slot_idx,
                         id: list.id,
                         path: list.path.clone(),
                         slot: list.taffy,
-                        reads: Vec::new(),
-                    })
-                    .reads
-                    .push(index);
+                        reads: vec![index],
+                    });
+                }
                 continue;
             }
             if (old_scroll_idx..old_scroll_end).contains(&target_idx) {
@@ -172,47 +176,52 @@ impl BoundaryReads {
     pub(super) fn check_list_projections(
         &self,
         nodes: &[Node],
-        new_list_idx: usize,
+        projected_new_lists: &[usize],
         reads: &layout_read::LayoutReads,
         seen: &layout_read::LayoutRects,
     ) -> Result<(), RemountBoundaryBlocker> {
-        let Some(proof) = &self.list else {
+        if self.lists.is_empty() {
             return Ok(());
-        };
-        let list = &nodes[new_list_idx];
-        if list.id != proof.id || list.path != proof.path || list.taffy != proof.slot {
-            return Err(SHADOW_CHECK);
-        }
-        // RuntimeCore::placed(scrolled = false): no ancestor of this non-nested list
-        // is anchored or contributes a virtual origin. Use local size, not rounded edge differences.
-        let rect = [
-            list.target[0] + 0.0,
-            list.target[1] + 0.0,
-            list.local.w,
-            list.local.h,
-        ];
-        // Inline text placement can still reposition descendants after this check.
-        if std::iter::successors(list.parent(), |&i| nodes[i].parent()).any(|i| {
-            nodes[i]
-                .text_spec()
-                .is_some_and(text_layout::needs_inline_placement)
-        }) {
-            return Err(LAYOUT_READ);
         }
         let mut lookup = selector_lookup(nodes);
-        for &idx in &proof.reads {
-            let read = &reads[idx];
-            let (scope, selector) = layout_read::split_scoped_key(&read.key);
-            if lookup(scope, selector) != Some(new_list_idx) {
+        for proof in &self.lists {
+            let Some(&new_list_idx) = projected_new_lists.get(proof.slot_idx) else {
+                return Err(SHADOW_CHECK);
+            };
+            let list = &nodes[new_list_idx];
+            if list.id != proof.id || list.path != proof.path || list.taffy != proof.slot {
                 return Err(SHADOW_CHECK);
             }
-            let recorded = layout_read::seen_rect(seen, &read.key);
-            if read
-                .same
-                .as_ref()
-                .is_none_or(|same| same.moved(recorded, Some(rect)))
-            {
+            // RuntimeCore::placed(scrolled = false): no ancestor of this non-nested list
+            // is anchored or contributes a virtual origin. Use local size, not rounded edge differences.
+            let rect = [
+                list.target[0] + 0.0,
+                list.target[1] + 0.0,
+                list.local.w,
+                list.local.h,
+            ];
+            // Inline text placement can still reposition descendants after this check.
+            if std::iter::successors(list.parent(), |&i| nodes[i].parent()).any(|i| {
+                nodes[i]
+                    .text_spec()
+                    .is_some_and(text_layout::needs_inline_placement)
+            }) {
                 return Err(LAYOUT_READ);
+            }
+            for &idx in &proof.reads {
+                let read = &reads[idx];
+                let (scope, selector) = layout_read::split_scoped_key(&read.key);
+                if lookup(scope, selector) != Some(new_list_idx) {
+                    return Err(SHADOW_CHECK);
+                }
+                let recorded = layout_read::seen_rect(seen, &read.key);
+                if read
+                    .same
+                    .as_ref()
+                    .is_none_or(|same| same.moved(recorded, Some(rect)))
+                {
+                    return Err(LAYOUT_READ);
+                }
             }
         }
         Ok(())

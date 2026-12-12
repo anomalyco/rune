@@ -346,6 +346,37 @@ impl SpanStyle {
             letter_spacing: self.letter_spacing,
         }
     }
+
+    /// Returns the subset of this override supported by editable `text_input` fields: preserves
+    /// `start`, `end`, `family`, `features`, and `letter_spacing`, clears vertical line-box
+    /// overrides (`baseline_offset`, `expand_line_height`, `line_height_mode`), and returns
+    /// `Some(out)` only when `out.has_effect()`.
+    #[doc(hidden)]
+    pub fn for_text_input(&self) -> Option<Self> {
+        let out = Self {
+            start: self.start,
+            end: self.end,
+            family: self.family.clone(),
+            features: self.features.clone(),
+            baseline_offset: None,
+            expand_line_height: None,
+            line_height_mode: None,
+            letter_spacing: self.letter_spacing,
+        };
+        out.has_effect().then_some(out)
+    }
+
+    /// Retained heap bytes owned by this override (named family buffer + OpenType features buffer).
+    #[doc(hidden)]
+    pub fn heap_bytes(&self) -> usize {
+        let family_bytes = match &self.family {
+            Some(SpanFamily::Named(s)) => s.capacity(),
+            _ => 0,
+        };
+        family_bytes.saturating_add(
+            self.features.capacity().saturating_mul(std::mem::size_of::<([u8; 4], u16)>()),
+        )
+    }
 }
 
 /// Inserts or updates `(tag, value)` in `list`, keeping the first position of a repeated tag so
@@ -530,12 +561,16 @@ pub(crate) struct ParsedStyleFeatures {
 
 impl ParsedStyleFeatures {
     fn heap_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
         let slices = self
             .features
             .len()
             .saturating_add(self.ligated.as_ref().map_or(0, |l| l.len()))
             .saturating_mul(std::mem::size_of::<parley::FontFeature>());
-        slices.saturating_add(std::mem::size_of::<(&'static str, Self)>())
+        let rc_headers = rc_hdr.saturating_mul(1 + usize::from(self.ligated.is_some()));
+        slices
+            .saturating_add(rc_headers)
+            .saturating_add(std::mem::size_of::<(&'static str, Self)>())
     }
 }
 
@@ -600,13 +635,35 @@ pub(crate) struct FeatureCache {
     /// FIFO in insertion order: evicting the oldest is an O(1) `pop_front`.
     entries: VecDeque<(&'static str, ParsedStyleFeatures)>,
     bytes: usize,
+    lease: crate::layout::cache::CacheLease,
 }
 
 impl FeatureCache {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let slack = self
+            .entries
+            .capacity()
+            .saturating_sub(self.entries.len())
+            .saturating_mul(std::mem::size_of::<(&'static str, ParsedStyleFeatures)>());
+        self.bytes.saturating_add(slack)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.lease.set(self.heap_bytes());
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to(0);
         self.bytes = 0;
+        self.sync_gauge();
     }
 
     #[cfg(test)]
@@ -656,6 +713,7 @@ impl FeatureCache {
             }
             self.bytes = self.bytes.saturating_add(cost);
             self.entries.push_back((css, parsed.clone()));
+            self.sync_gauge();
         }
         parsed
     }

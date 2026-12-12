@@ -497,8 +497,6 @@ mod pace_wake_tests {
 
     #[test]
     fn keep_clear_for_reuse_avoids_sustained_thrash_and_shrinks_idle_spikes() {
-        use std::sync::atomic::AtomicUsize;
-
         let mut small = super::super::Keep::with_capacity(64);
         small.push(Arc::new(1u8));
         small.clear_for_reuse();
@@ -506,14 +504,14 @@ mod pace_wake_tests {
 
         // Sustained 600-entry frames keep working capacity without per-frame grow/shrink thrash.
         let mut sustained = super::super::Keep::with_capacity(1024);
-        let tex_use = Arc::new(AtomicUsize::new(0));
+        let tex_use = Arc::new(super::super::TextureUses::new());
         for _ in 0..5 {
             for _ in 0..600 {
                 sustained.push(Arc::new(1u8));
                 sustained.use_texture(&tex_use);
             }
             sustained.clear_for_reuse();
-            assert_eq!(tex_use.load(Ordering::Acquire), 0);
+            assert_eq!(tex_use.active(), 0);
             assert!(
                 sustained.capacity() >= 1024,
                 "sustained 600-entry frames must retain working capacity, got {}",

@@ -40,4 +40,32 @@ impl Host {
             }
         }
     }
+
+    /// Installs macOS window pieces deferred past `flush_launch_transaction()`: the accessibility
+    /// adapter (when no assistive client was active at window creation) and drag-and-drop
+    /// registration (`registerForDraggedTypes:`). Runs on the same startup turn after Frame 1 has
+    /// flushed to WindowServer and before any user interaction.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn finish_macos_post_frame_setup(&mut self) {
+        if self.life.finished() {
+            return;
+        }
+        let need_a11y = self.win.as_ref().is_some_and(|w| {
+            w.native.a11y_start == native::A11yStart::AfterFirstFrame && w.a11y.is_none()
+        });
+        if need_a11y {
+            let adapter = self.win.as_ref().and_then(|w| self.a11y_adapter(&w.window));
+            crate::marks::mark("window.a11y");
+            if let Some(w) = self.win.as_mut() {
+                w.native.a11y_start = w.native.a11y_start.made();
+                w.a11y = adapter;
+                if let Some(a) = &mut w.a11y {
+                    a.focus(w.window.has_focus());
+                }
+            }
+        }
+        if let Some(w) = self.win.as_mut() && w.native._drop.is_none() {
+            w.native._drop = crate::platform::macos::drop::install(&w.window);
+        }
+    }
 }

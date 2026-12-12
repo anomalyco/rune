@@ -2,11 +2,13 @@
 //!
 //! When a macOS window draws its first frame during creation (`first_frame_after_create`),
 //! AppKit may not have reported the window visible yet (`window.uncovered`). Presenting that
-//! frame with `presentsWithTransaction = YES` in the order-in transaction lets the window come
-//! on screen with its first drawable. If Metal still reports that pre-order-in drawable skipped
-//! (`presentedTime == 0.0`) or `window.uncovered` arrives before any drawable has displayed,
-//! [`LaunchDisplay`] requests one immediate redraw with urgent display-link admission so it
-//! never waits for the next display-link tick.
+//! frame with `presentsWithTransaction = YES` in the order-in transaction and flushing
+//! `CATransaction` immediately lets the window come on screen with its first drawable. When
+//! `window.uncovered` arrives before Metal's `addPresentedHandler` callback runs, [`LaunchDisplay`]
+//! stays in `AwaitingDisplay` instead of re-encoding a redundant second frame; if Metal reports
+//! the pre-order-in drawable skipped (`presentedTime == 0.0`), [`LaunchDisplay`] requests one
+//! immediate recovery redraw with urgent display-link admission so it never waits for the next
+//! display-link tick.
 //!
 //! [`should_attach_launch_hook`] and [`should_detach_temporary_hook`] govern attaching a
 //! lightweight `LayerHook` during launch even when no `App::on_frame_presented` hook or trace
@@ -25,8 +27,9 @@ pub(crate) enum LaunchDisplay {
     Settled,
     /// A launch frame was presented before display confirmation and no drawable has reached the
     /// screen yet. `skipped` records whether Metal already reported a drawable skipped
-    /// (`presentedTime == 0.0`).
-    AwaitingDisplay { skipped: bool },
+    /// (`presentedTime == 0.0`), and `has_confirmation` records whether a `LayerHook` is attached
+    /// to deliver `DrawableDisplayed` / `DrawableSkipped` callbacks.
+    AwaitingDisplay { skipped: bool, has_confirmation: bool },
     /// One immediate recovery redraw was triggered on `window.uncovered` (or after a skipped
     /// drawable on an already-uncovered window); waits for display confirmation without firing
     /// duplicate recovery redraws.
@@ -37,7 +40,10 @@ pub(crate) enum LaunchDisplay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaunchDisplayEvent {
     /// The window presented its launch frame during creation while no drawable had displayed yet.
-    LaunchFramePresented,
+    /// `has_confirmation` is `true` when Metal's `LayerHook` is attached and can report
+    /// `DrawableDisplayed` / `DrawableSkipped`; when `false`, `Uncovered` falls back to one
+    /// immediate recovery redraw so an idle window can never stay blank.
+    LaunchFramePresented { has_confirmation: bool },
     /// Metal reported a drawable skipped (`presentedTime == 0.0`). `uncovered` is true when
     /// AppKit already considers the window visible (`!window_occluded`).
     DrawableSkipped { uncovered: bool },
@@ -65,7 +71,7 @@ impl LaunchDisplay {
     /// Whether Metal skip notifications should wake the main run loop so an already-uncovered
     /// window can redraw immediately if its launch drawable is reported skipped.
     pub(crate) const fn watches_skip(self) -> bool {
-        matches!(self, Self::AwaitingDisplay { skipped: false })
+        matches!(self, Self::AwaitingDisplay { skipped: false, has_confirmation: true })
     }
 
     pub(crate) fn step(&mut self, event: LaunchDisplayEvent) -> Effects<LaunchDisplayEffect> {
@@ -73,15 +79,16 @@ impl LaunchDisplay {
         use LaunchDisplayEffect as F;
         use LaunchDisplayEvent as E;
         match (*self, event) {
-            (S::Settled, E::LaunchFramePresented) => {
-                *self = S::AwaitingDisplay { skipped: false };
+            (S::Settled, E::LaunchFramePresented { has_confirmation }) => {
+                *self = S::AwaitingDisplay { skipped: false, has_confirmation };
                 Effects::none()
             }
             (S::AwaitingDisplay { .. } | S::RedrawnAfterUncover, E::DrawableDisplayed | E::Reset) => {
                 *self = S::Settled;
                 Effects::none()
             }
-            (S::AwaitingDisplay { .. }, E::Uncovered) => {
+            (S::AwaitingDisplay { skipped: true, .. }, E::Uncovered)
+            | (S::AwaitingDisplay { has_confirmation: false, .. }, E::Uncovered) => {
                 *self = S::RedrawnAfterUncover;
                 Effects::one(F::RedrawNow)
             }
@@ -89,8 +96,8 @@ impl LaunchDisplay {
                 *self = S::RedrawnAfterUncover;
                 Effects::one(F::RedrawNow)
             }
-            (S::AwaitingDisplay { skipped: false }, E::DrawableSkipped { uncovered: false }) => {
-                *self = S::AwaitingDisplay { skipped: true };
+            (S::AwaitingDisplay { skipped: false, has_confirmation }, E::DrawableSkipped { uncovered: false }) => {
+                *self = S::AwaitingDisplay { skipped: true, has_confirmation };
                 Effects::none()
             }
             _ => Effects::none(),
@@ -148,7 +155,11 @@ impl super::Win {
         {
             return;
         }
-        let _ = self.native.launch_display.step(LaunchDisplayEvent::LaunchFramePresented);
+        let has_confirmation = self.native.present.is_some() && self.native.present_log.is_some();
+        let _ = self
+            .native
+            .launch_display
+            .step(LaunchDisplayEvent::LaunchFramePresented { has_confirmation });
         if let Some(log) = &self.native.present_log {
             log.watch_skip(self.native.launch_display.watches_skip());
         }

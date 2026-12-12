@@ -1,0 +1,1 @@
+- Use a single hardware bilinear `images_plain` (`Rgba8Unorm`) tap for verified opaque (`IMAGE_FLAG_OPAQUE`) premultiplied sRGB images on `srgb_blend` frames in `image_fast.wgsl` and `shader.wgsl`, eliminating 4× `textureLoad` and 12× `pow()` per pixel on opaque decoded photos while preserving exact 4-tap premultiplied sRGB filtering on translucent images.

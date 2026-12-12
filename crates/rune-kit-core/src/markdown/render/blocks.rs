@@ -316,7 +316,7 @@ impl Renderer<'_> {
                     BlockMap::Table(tm) => (tm.head.as_slice(), tm.rows.as_slice()),
                     _ => (&[][..], &[][..]),
                 };
-                bidi::directed(self.table(t, pre.and_then(memo::PreBlock::table), head_maps, row_maps, top_level), bidi::table_dir(t))
+                bidi::directed(self.table(t, pre, head_maps, row_maps, top_level), bidi::table_dir(t))
             }
             Block::Image { src, alt, title } => self.image(src, alt, title),
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),

@@ -353,7 +353,7 @@ impl RuntimeCore {
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some() || h.reveal_caret.is_some())
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
-                    || self.paint.inh_scratch[j].snap_off() || !rec.keep
+                    || self.paint.inh_scratch[j].snap_off() || !rec.keep || sr.contain != 0
                 {
                     ok = false; break;
                 }
@@ -486,7 +486,7 @@ impl RuntimeCore {
         let lists = self.node_lists();
         let slots = &self.paint.keep.cycles.scrolls;
         let track_slots = &self.paint.keep.cycles.track_slots;
-        let scale_f64 = f64::from(self.env.scale * self.zoom());
+        let scale_f64 = f64::from(self.env.scale);
         let land_wheels = !self.wheel_glides();
         let commit_gen = self.commit.commit_gen();
         let mut steps = Vec::with_capacity(slots.len());

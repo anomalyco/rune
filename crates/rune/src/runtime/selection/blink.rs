@@ -513,7 +513,7 @@ impl super::super::RuntimeCore {
         let now = self.clock;
         for effect in self.edit.caret_blink.step(BlinkEvent::Observe { target, mode, now }) {
             match effect {
-                BlinkEffect::WakeAt(due) => self.wake_for_clock(due),
+                BlinkEffect::WakeAt(due) => self.wake_for_caret_blink(due),
             }
         }
         self.edit.caret_blink.alpha()

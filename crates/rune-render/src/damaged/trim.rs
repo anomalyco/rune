@@ -330,14 +330,110 @@ impl Renderer {
         dropped
     }
 
-    /// Releases stale damage and resets the copy ring after 360 non-partial draws,
-    /// 5 s behind, or 15 s current without a partial draw. Blit/clear pipelines stay warm.
-    pub fn trim_damage_active(&mut self) -> bool {
+    /// Records native window focus transitions on retained partial damage (`false` arms the
+    /// `2 s` sustained-unfocus release timer; `true` clears it and resumes normal priming).
+    pub fn set_window_focused(&mut self, focused: bool) -> bool {
+        self.set_window_focused_at(focused, rune_core::time::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_window_focused`].
+    pub fn set_window_focused_at(&mut self, focused: bool, now: rune_core::time::Instant) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let policy = d.policy;
         let (_, retired) = d
             .retained
-            .step_with_policy(RetainedEvent::ActiveTrim, policy);
+            .step_with_clock(RetainedEvent::WindowFocus { focused }, policy, || now);
+        let dropped = retired.is_some();
+        if dropped {
+            d.copy_ring.reset();
+            d.sync_gauge();
+        }
+        drop(retired);
+        dropped
+    }
+
+    /// Whether the window has been unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`),
+    /// avoiding `time::now()` while the window is focused.
+    #[inline]
+    pub fn is_damage_sustained_unfocused(&self) -> bool {
+        lock(&self.damage)
+            .retained
+            .unfocused_since()
+            .is_some_and(|since| {
+                rune_core::time::now().saturating_duration_since(since)
+                    >= super::retained::UNFOCUSED_RETAINED_RELEASE_AFTER
+            })
+    }
+
+    /// Whether the window has been unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`).
+    #[inline]
+    pub fn is_damage_sustained_unfocused_at(&self, now: rune_core::time::Instant) -> bool {
+        lock(&self.damage).retained.is_sustained_unfocused(now)
+    }
+
+    /// Records native window focus changes on the renderer and immediately reclaims retained
+    /// damage and spare layers if the window has already been unfocused for `>= 2 s`.
+    pub fn on_window_focus(&mut self, focused: bool) -> bool {
+        let now = rune_core::time::now();
+        let dropped = self.set_window_focused_at(focused, now);
+        if !focused && (dropped || self.is_damage_sustained_unfocused_at(now)) {
+            return self.trim_unfocused_resources(now) || dropped;
+        }
+        dropped
+    }
+
+    /// Fast per-frame production check: once an unfocused window crosses the `2 s` threshold and
+    /// still holds `retained_damage` or spare layers, releases both immediately (zero `time::now`
+    /// cost while focused).
+    #[inline]
+    pub(crate) fn maybe_trim_unfocused_resources(&mut self) -> bool {
+        let now = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            let Some(since) = d.retained.unfocused_since() else {
+                return false;
+            };
+            if d.retained.as_allocated().is_none() && self.layers.spare.is_empty() {
+                return false;
+            }
+            let now = rune_core::time::now();
+            if now.saturating_duration_since(since)
+                < super::retained::UNFOCUSED_RETAINED_RELEASE_AFTER
+            {
+                return false;
+            }
+            now
+        };
+        self.trim_unfocused_resources(now)
+    }
+
+    /// Releases retained partial damage and all spare layer targets once the window has been
+    /// unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`) or active damage expires.
+    pub fn trim_unfocused_resources(&mut self, now: rune_core::time::Instant) -> bool {
+        let sustained = self.is_damage_sustained_unfocused_at(now);
+        let dropped_damage = self.trim_damage_active_at(now);
+        let had_spares = !self.layers.spare.is_empty();
+        if sustained || dropped_damage {
+            self.layers.trim_spare(0);
+            self.trim_layer_slabs();
+            self.sync_layers_and_staging_gauges();
+        }
+        dropped_damage || (sustained && had_spares)
+    }
+
+    /// Releases stale damage and resets the copy ring after `16` non-partial draws,
+    /// `4 s` behind or current without a partial draw, or `2 s` of window unfocus.
+    /// Blit/clear pipelines stay warm.
+    pub fn trim_damage_active(&mut self) -> bool {
+        self.trim_damage_active_at(rune_core::time::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::trim_damage_active`].
+    pub fn trim_damage_active_at(&mut self, now: rune_core::time::Instant) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let policy = d.policy;
+        let (_, retired) = d
+            .retained
+            .step_with_clock(RetainedEvent::ActiveTrim, policy, || now);
         let dropped = retired.is_some();
         let retired_scroll = if dropped {
             d.copy_ring.reset();

@@ -1,0 +1,1 @@
+- Added axis-scoped window size readers (`Cx::window_width` and `Cx::window_height`) alongside `Cx::window_size`, tracking width and height reads independently across views, memos, and `RetainedRegion` subtrees so resizes along an unread axis stay on fast relayout without rerunning the view (#6674).

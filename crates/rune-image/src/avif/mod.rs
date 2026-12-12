@@ -130,4 +130,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "orientation_tests.rs"]
-mod orientation_tests;
+pub(crate) mod orientation_tests;

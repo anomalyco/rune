@@ -217,6 +217,57 @@ impl RowDownsampler {
     }
 }
 
+/// Scans a PNG datastream's chunks (pre- or post-`IDAT`, bounded to 4096 chunks) for an `eXIf`
+/// chunk and returns its EXIF orientation, or `NoTransforms` when absent or malformed.
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+pub(crate) fn png_exif_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return image::metadata::Orientation::NoTransforms;
+    }
+    let mut pos = 8usize;
+    for _ in 0..4_096 {
+        let Some(header) = bytes.get(pos..pos + 12) else { break };
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        let Some(data_end) = (pos + 8).checked_add(len) else { break };
+        let Some(next) = data_end.checked_add(4) else { break };
+        if next > bytes.len() {
+            break;
+        }
+        if kind == b"eXIf" {
+            return image::metadata::Orientation::from_exif_chunk(&bytes[pos + 8..data_end])
+                .unwrap_or(image::metadata::Orientation::NoTransforms);
+        }
+        if kind == b"IEND" {
+            break;
+        }
+        pos = next;
+    }
+    image::metadata::Orientation::NoTransforms
+}
+
+/// Scans a RIFF WebP container (bounded to 4096 chunks) for an `EXIF` chunk and returns its EXIF
+/// orientation, or `NoTransforms` when absent or malformed.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return image::metadata::Orientation::NoTransforms;
+    }
+    let mut pos = 12usize;
+    for _ in 0..4_096 {
+        let Some((fourcc, payload, next)) = crate::header::read_riff_chunk(bytes, pos) else {
+            break;
+        };
+        if &fourcc == b"EXIF" {
+            let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
+            return image::metadata::Orientation::from_exif_chunk(tiff)
+                .unwrap_or(image::metadata::Orientation::NoTransforms);
+        }
+        pos = next;
+    }
+    image::metadata::Orientation::NoTransforms
+}
+
 /// Applies an EXIF [`image::metadata::Orientation`] to a straight-alpha RGBA8 buffer.
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub(crate) fn apply_orientation_rgba(
@@ -403,7 +454,7 @@ pub(crate) fn decode_png_scaled(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn dct_scaled_side(full: u32, scale_eighths: u32) -> u32 {
+pub(crate) fn dct_scaled_side(full: u32, scale_eighths: u32) -> u32 {
     (full * scale_eighths).div_ceil(8)
 }
 

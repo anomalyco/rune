@@ -78,6 +78,11 @@ mod macos;
 pub(crate) fn install_macos_app_accessibility() {
     macos::install_app_accessibility();
 }
+/// Whether macOS reports an active assistive client (VoiceOver, Switch Control, or app-level AX).
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) fn macos_assistive_client_active() -> bool { macos::assistive_client_active() }
+#[cfg(all(not(feature = "accessibility"), target_os = "macos"))]
+pub(crate) fn macos_assistive_client_active() -> bool { false }
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
 mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]

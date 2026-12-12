@@ -24,6 +24,8 @@ impl Renderer {
     }
 
     fn upload_images_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
+        crate::upload::drain_pending_head_drops();
+        let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         self.uploads.pinned_budget_atlases.pin(images.atlas_id());
         #[cfg(not(target_arch = "wasm32"))]
         let uploader_key = crate::upload::worker::for_device(device, self.device_key.as_u64())
@@ -31,6 +33,9 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let uploader_key: Option<u64> = None;
         if images.pages.is_empty() && self.images.is_empty() {
+            let mut scratch = std::mem::take(&mut self.uploads.block_images.dirty_scratch);
+            images.take_dirty_pages(&mut scratch);
+            self.uploads.block_images.dirty_scratch = scratch;
             if !retain_cpu {
                 images.set_gpu_device_key(uploader_key);
                 images.release_cpu_pages();
@@ -47,23 +52,36 @@ impl Renderer {
             self.uploads.block_images.standalone_textures.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.page_kinds.clear();
+            self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.retry_pages.clear();
             self.uploads.block_images.needs_full_sync = true;
+            self.layers.bump_image_structural_gen_only();
             images.invalidate();
         }
 
         let atlas_id = images.atlas_id();
         let full_sync_epoch = images.full_sync_epoch();
         let dirty_epoch = images.dirty_epoch();
+        let layout_gen = images.layout_gen();
         let old_len = self.images.len();
         let new_len = images.pages.len();
 
+        let atlas_switched = self
+            .uploads
+            .block_images
+            .last_atlas_id
+            .is_some_and(|prev| prev != atlas_id)
+            || (self.uploads.block_images.last_atlas_id == Some(atlas_id)
+                && self.uploads.block_images.last_full_sync_epoch != full_sync_epoch);
+        let layout_changed = self.uploads.block_images.last_atlas_id == Some(atlas_id)
+            && self.uploads.block_images.last_layout_gen != layout_gen;
         let full_sync = self.uploads.block_images.needs_full_sync
             || self.uploads.block_images.last_atlas_id != Some(atlas_id)
             || self.uploads.block_images.last_full_sync_epoch != full_sync_epoch;
 
         // Fast O(1) steady-state exit when nothing changed since the previous frame.
         if !full_sync
+            && !layout_changed
             && old_len == new_len
             && self.uploads.block_images.last_dirty_epoch == dirty_epoch
             && self.uploads.block_images.retry_pages.is_empty()
@@ -74,11 +92,16 @@ impl Renderer {
             return self.refresh_layer_bindings(device);
         }
 
+        if atlas_switched || layout_changed {
+            self.layers.bump_image_structural_gen_only();
+        }
+
         let mut dropped_or_replaced = false;
         if new_len < old_len {
             for index in new_len..old_len {
                 if self.unbind_image_page(index) {
                     self.layers.invalidate_caches_for_image_page(index);
+                    self.layers.bump_image_structural_gen_only();
                     self.layers.bump_image_page_content(index);
                     dropped_or_replaced = true;
                 }
@@ -89,6 +112,7 @@ impl Renderer {
             self.uploads.block_images.mip_levels.resize(new_len, 0);
             self.uploads.block_images.keys.resize(new_len, None);
             self.uploads.block_images.page_kinds.resize(new_len, None);
+            self.uploads.block_images.page_rings.resize_with(new_len, || None);
             self.layers.resize_image_versions(new_len);
         }
 
@@ -210,6 +234,7 @@ impl Renderer {
             });
             let mut force_full = recreated;
             if recreated {
+                self.uploads.block_images.page_rings[index] = None;
                 let prev = self.images[index].take();
                 dropped_or_replaced |= prev.is_some();
                 let texture = Self::image_texture(device, width, height);
@@ -225,20 +250,35 @@ impl Renderer {
                     force_full = false;
                 }
                 let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
-                self.images[index] = Some((texture, bind));
+                self.images[index] = Some((super::ImageSlotTexture::Owned(texture.into()), bind));
                 self.uploads.block_images.mip_levels[index] = 0;
                 self.uploads.block_images.keys[index] = None;
                 self.uploads.block_images.page_kinds[index] = None;
                 self.layers.bump_image_version(index);
             }
-            let texture = &self.images[index].as_ref().unwrap().0;
-            let mut uploaded = false;
-            images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
-                uploaded = true;
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::upload::worker::note_texture_write();
-                staging.write_texture_rect(texture, x, y, w, h, bytes);
-            });
+            let uploaded = if rune_gpu::uses_shared_textures(device) {
+                self.upload_shared_shelf_page(
+                    device,
+                    &staging,
+                    images,
+                    index,
+                    width,
+                    height,
+                    recreated,
+                    force_full,
+                    &mut dropped_or_replaced,
+                )
+            } else {
+                let texture = &self.images[index].as_ref().unwrap().0;
+                let mut wrote = false;
+                images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
+                    wrote = true;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::upload::worker::note_texture_write();
+                    staging.write_texture_rect(texture, x, y, w, h, bytes);
+                });
+                wrote
+            };
             if recreated || uploaded {
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
@@ -251,6 +291,7 @@ impl Renderer {
         self.uploads.block_images.last_atlas_id = Some(atlas_id);
         self.uploads.block_images.last_full_sync_epoch = images.full_sync_epoch();
         self.uploads.block_images.last_dirty_epoch = images.dirty_epoch();
+        self.uploads.block_images.last_layout_gen = images.layout_gen();
         self.uploads.block_images.needs_full_sync = false;
 
         if !retain_cpu {
@@ -288,13 +329,41 @@ impl Renderer {
         let Some(device) = self.live_device_for_trim() else { return false };
         let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
+        let fill_shrunk = if matches!(self.uber, crate::variant::Uber::Windfoil { .. }) {
+            self.submit_fills();
+            if let crate::variant::Uber::Windfoil { fill, .. } = &mut self.uber {
+                fill.shrink_if_oversized(&device)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if wide_shrunk || compact_shrunk {
             self.forget_instances();
             #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
             self.disarm_pose();
         }
-        wide_shrunk || compact_shrunk
+        wide_shrunk || compact_shrunk || fill_shrunk
+    }
+
+    /// Zeroes drawn instance counts and per-frame batch/effect lists, resets the compact glyph
+    /// stream to `Inactive`, and shrinks an oversized GPU instance buffer back to its floor.
+    ///
+    /// Shared by [`Self::clear_images`] and hidden-window `give_back(true)` under an active GPU
+    /// image residency budget (where live `ImageAtlas` textures stay pruned rather than wiped).
+    pub(crate) fn reset_drawn_frame_buffers_for_give_back(&mut self) -> bool {
+        self.count = 0;
+        self.reset_compact_glyphs_to_inactive();
+        if let crate::variant::Uber::Windfoil { fill, .. } = &mut self.uber {
+            fill.clear_last_fill_instances();
+        }
+        self.image_batches.clear();
+        self.effects.clear();
+        self.uploads.batched = false;
+        self.uploads.first_layer = None;
+        self.shrink_instance_buffer_if_oversized(0)
     }
 
     /// Drops every uploaded image page's GPU texture and any layer bind groups referencing them,
@@ -303,27 +372,23 @@ impl Renderer {
     /// textures/bind groups for pages still present in `ImageAtlas`.
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
-        self.count = 0;
-        self.reset_compact_glyphs_to_inactive();
-        self.image_batches.clear();
-        self.effects.clear();
-        self.uploads.batched = false;
-        self.uploads.first_layer = None;
-        let shrunk = self.shrink_instance_buffer_if_oversized(0);
+        let shrunk = self.reset_drawn_frame_buffers_for_give_back();
         let had_slots = !self.images.is_empty()
             || !self.uploads.block_images.textures.is_empty()
-            || !self.uploads.block_images.standalone_textures.is_empty();
+            || !self.uploads.block_images.standalone_textures.is_empty()
+            || !self.uploads.block_images.page_rings.is_empty();
         if had_slots || had {
             self.images.clear();
             self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.page_kinds.clear();
+            self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
             self.uploads.block_images.retry_pages.clear();
             self.uploads.block_images.needs_full_sync = true;
             self.layers.clear_images();
-            if had { self.layers.bump_image_content_gen(); }
+            if had { self.layers.bump_image_structural_gen(); }
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if had_slots || had || shrunk {
@@ -354,6 +419,7 @@ impl Renderer {
             self.uploads.block_images.mip_levels.truncate(images.pages.len());
             self.uploads.block_images.keys.truncate(images.pages.len());
             self.uploads.block_images.page_kinds.truncate(images.pages.len());
+            self.uploads.block_images.page_rings.truncate(images.pages.len());
             self.layers.resize_image_versions(images.pages.len());
         }
         for index in 0..self.images.len() {
@@ -396,10 +462,23 @@ impl Renderer {
                 changed = true;
             }
         }
+        if let Some(device) = self.live_device_for_trim() {
+            rune_gpu::reap_shared_device(&device);
+        }
+        for slot in &mut self.uploads.block_images.page_rings {
+            if let Some(ring) = slot {
+                if ring.trim_idle_spares() {
+                    dropped = true;
+                }
+                if ring.is_empty() {
+                    *slot = None;
+                }
+            }
+        }
         if changed {
             self.uploads.block_images.needs_full_sync = true;
             self.layers.prune_stale_image_bindings();
-            self.layers.bump_image_content_gen();
+            self.layers.bump_image_structural_gen();
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if changed || shrunk {
@@ -429,5 +508,145 @@ impl Renderer {
             total += crate::residency::texture_logical_bytes(t);
         });
         total
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use bytemuck::Zeroable;
+
+    use crate::draw::compact_glyph::{
+        CompactGlyphBuilding, CompactGlyphPlan, CompactGlyphState, CompactLifecycleEvent,
+    };
+    use crate::{Atlas, ImageAtlas, Instance, KIND_EFFECT, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+
+    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct GpuBudgetGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl GpuBudgetGuard {
+        fn activate(resident: u64) -> Self {
+            let lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            rune_image::ImageCache::set_gpu_budget(Some(rune_image::GpuBudget {
+                resident,
+                volatile: 0,
+            }));
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for GpuBudgetGuard {
+        fn drop(&mut self) {
+            rune_image::ImageCache::set_gpu_budget(None);
+        }
+    }
+
+    fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        if let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            && let Ok(pair) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        {
+            return Some(pair);
+        }
+        #[cfg(feature = "test-gpu-noop")]
+        {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::NOOP;
+            descriptor.backend_options.noop.enable = true;
+            let instance = wgpu::Instance::new(descriptor);
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        }
+        #[cfg(not(feature = "test-gpu-noop"))]
+        {
+            None
+        }
+    }
+
+    #[test]
+    fn give_back_all_under_active_gpu_budget_resets_drawn_buffers_while_pruning_images() {
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let budget = GpuBudgetGuard::activate(64 << 20);
+        assert!(rune_image::gpu_budget_active());
+
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        let mut atlas = Atlas::new();
+        let mut images = ImageAtlas::default();
+
+        // Upload a live image page so we verify give_back(true) prunes rather than wipes it.
+        let pixels = rune_image::Pixels::from_rgba(64, 64, vec![255u8; 64 * 64 * 4]);
+        assert!(images.place(&pixels, [64.0, 64.0]).is_some());
+        renderer.upload_images(&device, &queue, &mut images);
+        assert!(renderer.has_images());
+
+        // Prepare an oversized frame (>= 4x the 256-slot floor) with an effect slot.
+        let mut instances: Vec<Instance> = (0..2_047)
+            .map(|i| Instance {
+                rect: [(i % 64) as f32, (i / 64) as f32, 8.0, 8.0],
+                fill: [1.0, 0.0, 0.0, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            })
+            .collect();
+        instances.push(Instance {
+            rect: [0.0, 0.0, 16.0, 16.0],
+            params: [0.0, KIND_EFFECT, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        });
+        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, (256, 256));
+        renderer.uploads.first_layer = Some(0);
+        assert_eq!(renderer.count, 2_048);
+        assert!(renderer.instances.capacity() >= 2_048);
+        assert!(!renderer.image_batches.is_empty());
+        assert!(!renderer.effects.is_empty());
+        assert!(renderer.uploads.batched);
+        assert_eq!(renderer.uploads.first_layer, Some(0));
+
+        // Transition compact_glyphs out of Inactive so we prove give_back(true) resets it.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let effects = renderer.compact_glyphs.step(CompactLifecycleEvent::BuildStarted(Box::new(
+            CompactGlyphBuilding::test_stub(CompactGlyphPlan::default(), Arc::clone(&cancel)),
+        )));
+        assert!(effects.into_iter().next().is_none());
+        assert!(renderer.compact_glyphs.is_building());
+
+        // Hidden-window give_back(true) with gpu_budget_active() == true tears down all drawn
+        // frame buffers and shrinks the oversized instance buffer while keeping live budgeted
+        // ImageAtlas textures resident.
+        let mut resident = HashMap::new();
+        let _ = renderer.give_back(true, &mut resident, &images);
+        assert_eq!(renderer.count, 0);
+        assert!(matches!(renderer.compact_glyphs, CompactGlyphState::Inactive(_)));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(renderer.image_batches.is_empty());
+        assert!(renderer.effects.is_empty());
+        assert!(!renderer.uploads.batched);
+        assert!(renderer.uploads.first_layer.is_none());
+        assert_eq!(renderer.instances.capacity(), 256);
+        assert!(
+            renderer.has_images(),
+            "give_back(true) under active GPU budget must prune rather than wipe live images"
+        );
+
+        // Once the GPU budget is disabled, give_back(true) falls back to full clear_images().
+        drop(budget);
+        assert!(!rune_image::gpu_budget_active());
+        let _ = renderer.give_back(true, &mut resident, &images);
+        assert!(!renderer.has_images());
     }
 }

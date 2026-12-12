@@ -259,15 +259,39 @@ pub fn parse_outline_glide_override(raw: Option<&str>) -> Option<bool> {
     }
 }
 
+/// PCI/Khronos vendor ID for Qualcomm Adreno mobile GPUs.
+pub const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+
+/// PCI/Khronos vendor ID for ARM Mali / Immortalis mobile GPUs.
+pub const ARM_VENDOR_ID: u32 = 0x13B5;
+
+/// PCI/Khronos vendor ID for Imagination PowerVR mobile GPUs.
+pub const IMAGINATION_VENDOR_ID: u32 = 0x1010;
+
+/// Whether `info` describes a mobile tile-based GPU (Qualcomm Adreno, ARM Mali / Immortalis,
+/// Imagination PowerVR, or Samsung Xclipse) where per-pixel Windfoil outline evaluation during
+/// fixed-scale glides saturates fragment throughput and memory bandwidth.
+pub fn is_mobile_gpu(info: &wgpu::AdapterInfo) -> bool {
+    matches!(
+        info.vendor,
+        QUALCOMM_VENDOR_ID | ARM_VENDOR_ID | IMAGINATION_VENDOR_ID
+    ) || contains_ascii_ignore_case(&info.name, "adreno")
+        || has_ascii_word_ignore_case(&info.name, "mali")
+        || has_ascii_word_ignore_case(&info.name, "immortalis")
+        || contains_ascii_ignore_case(&info.name, "powervr")
+        || contains_ascii_ignore_case(&info.name, "xclipse")
+}
+
 /// Whether fixed-scale text glides (translation/scroll/`RigidGlide`) should evaluate per-pixel
 /// Windfoil outlines (`Emit::Outline`) on `info`, honoring an explicit `RUNE_OUTLINE_GLIDE`
 /// override (`env_override`).
 ///
-/// Defaults to `true` on Apple Silicon, discrete GPUs, high-tier Intel Arc/Xe2/Xe3 integrated
-/// GPUs, and AMD/NVIDIA adapters; returns `false` on Gen7–Gen12 Xe-LP Intel integrated GPUs
-/// (HD, UHD 6xx/7xx, bare UHD, Iris Plus/Pro, Iris Xe, and non-Arc Intel Graphics) and
-/// software/CPU rasterizers so fixed-scale glides stay on cached atlas quads (`Emit::Atlas` /
-/// `TextQuads`) while actual scale motion still evaluates outlines.
+/// Defaults to `true` on desktop Apple Silicon, discrete GPUs, high-tier Intel Arc/Xe2/Xe3
+/// integrated GPUs, and desktop AMD/NVIDIA adapters; returns `false` on mobile targets
+/// (Android / iOS), mobile GPUs (Qualcomm Adreno, ARM Mali / Immortalis, PowerVR, Xclipse),
+/// Gen7–Gen12 Xe-LP Intel integrated GPUs (HD, UHD 6xx/7xx, bare UHD, Iris Plus/Pro, Iris Xe,
+/// and non-Arc Intel Graphics), and software/CPU rasterizers so fixed-scale glides stay on cached
+/// atlas quads (`Emit::Atlas` / `TextQuads`) while actual scale motion still evaluates outlines.
 pub fn outline_gliding_for_adapter_with(
     info: &wgpu::AdapterInfo,
     env_override: Option<bool>,
@@ -275,7 +299,12 @@ pub fn outline_gliding_for_adapter_with(
     if let Some(explicit) = env_override {
         return explicit;
     }
-    !is_software_rasterizer(info) && !is_low_fill_rate_intel_igpu(info)
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return false;
+    }
+    !is_software_rasterizer(info)
+        && !is_low_fill_rate_intel_igpu(info)
+        && !is_mobile_gpu(info)
 }
 
 /// Resolves [`outline_gliding_for_adapter_with`] using the process's [`OUTLINE_GLIDE_ENV`]

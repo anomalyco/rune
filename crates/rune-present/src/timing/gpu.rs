@@ -9,12 +9,16 @@ use std::sync::Arc;
 /// Cumulative per-reason counts for GPU frames that drew whole instead of partial damage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DamageWholeReasons {
-    /// Changed area exceeded the partial-damage threshold (`"most of it changed"`).
+    /// Changed area exceeded the partial-damage threshold (`"most of it changed"`,
+    /// `"apple tbdr area"`, `"low fill rate uma area"`).
     pub most_changed: u64,
     /// Too many disjoint dirty rectangles changed (`"many changed"`).
     pub many_changed: u64,
-    /// Instance ordering or layer hazards prevented partial diffing (`"reordered"`).
+    /// Instance ordering prevented partial diffing (`"reordered"`).
     pub reordered: u64,
+    /// Non-in-place layer, backdrop blur, effect, or native surface hazard prevented partial
+    /// redraw (`"layer"`, `"backdrop blur"`, `"effect"`, `"surface"`).
+    pub layer_or_effect: u64,
     /// Surface, adapter, environment, or composition policy forced whole frames
     /// (`"surface forces whole"`, `"legacy intel dx12"`, `"dx12 warp"`, `"whole frames"`,
     /// `"not in place"`, `"alpha"`, `"compositor"`, `"translucent clear"`, `"drag resize sync"`).
@@ -39,15 +43,16 @@ impl DamageWholeReasons {
     #[inline]
     pub fn record_reason(&mut self, reason: &str) {
         match reason {
-            "most of it changed" => self.most_changed = self.most_changed.saturating_add(1),
+            "most of it changed" | "apple tbdr area" | "low fill rate uma area" => {
+                self.most_changed = self.most_changed.saturating_add(1);
+            }
             "many changed" => self.many_changed = self.many_changed.saturating_add(1),
-            "reordered" | "layer" | "backdrop blur" | "effect" | "surface" => {
-                self.reordered = self.reordered.saturating_add(1);
+            "reordered" => self.reordered = self.reordered.saturating_add(1),
+            "layer" | "backdrop blur" | "effect" | "surface" => {
+                self.layer_or_effect = self.layer_or_effect.saturating_add(1);
             }
             "surface forces whole"
-            | "apple tbdr area"
             | "apple tbdr size"
-            | "low fill rate uma area"
             | "damage gate"
             | "legacy intel dx12"
             | "dx12 warp"
@@ -89,6 +94,7 @@ impl DamageWholeReasons {
         self.most_changed
             .saturating_add(self.many_changed)
             .saturating_add(self.reordered)
+            .saturating_add(self.layer_or_effect)
             .saturating_add(self.surface_forces_whole)
             .saturating_add(self.kept_behind_or_init)
             .saturating_add(self.glyph_atlas)
@@ -103,6 +109,7 @@ impl DamageWholeReasons {
         self.most_changed >= prev.most_changed
             && self.many_changed >= prev.many_changed
             && self.reordered >= prev.reordered
+            && self.layer_or_effect >= prev.layer_or_effect
             && self.surface_forces_whole >= prev.surface_forces_whole
             && self.kept_behind_or_init >= prev.kept_behind_or_init
             && self.glyph_atlas >= prev.glyph_atlas
@@ -122,6 +129,7 @@ impl DamageWholeReasons {
             most_changed: self.most_changed - baseline.most_changed,
             many_changed: self.many_changed - baseline.many_changed,
             reordered: self.reordered - baseline.reordered,
+            layer_or_effect: self.layer_or_effect - baseline.layer_or_effect,
             surface_forces_whole: self.surface_forces_whole - baseline.surface_forces_whole,
             kept_behind_or_init: self.kept_behind_or_init - baseline.kept_behind_or_init,
             glyph_atlas: self.glyph_atlas - baseline.glyph_atlas,
@@ -159,6 +167,7 @@ impl DamageFastPathSnapshot {
                 most_changed: 0,
                 many_changed: 0,
                 reordered: 0,
+                layer_or_effect: 0,
                 surface_forces_whole: 0,
                 kept_behind_or_init: 0,
                 glyph_atlas: 0,

@@ -58,12 +58,14 @@ impl PerfObserverHandle {
         let just_froze = !was_frozen && core.monitor.snapshot(at).capture() == Capture::Frozen;
         let is_unprompted_self_draw =
             core.self_draw == SelfDraw::IgnoreNextUnprompted && !has_input && !just_froze;
+        let mut breached = false;
         if is_drawn && let Some(sample) = core.monitor.latest_frame().copied() {
             let bar = LiveBar::from_sample(&sample);
             let budget_ms = active_budget_ms(core);
             let breaches_or_spikes = bar
                 .work_ms_pos()
                 .is_some_and(|ms| ms > budget_ms || ms > prev_ceil);
+            breached = breaches_or_spikes;
             if !is_unprompted_self_draw || breaches_or_spikes {
                 core.live_ring.push(bar);
                 let latest_p995 = bar.p995_ms_opt();
@@ -77,7 +79,7 @@ impl PerfObserverHandle {
                     &mut core.live_chart_pace,
                     LiveChartEvent::BarPushed {
                         now: at,
-                        immediate: just_froze || ceil_changed,
+                        immediate: just_froze || ceil_changed || breaches_or_spikes,
                     },
                 ) {
                     self.bump_drawn_gen();
@@ -88,7 +90,7 @@ impl PerfObserverHandle {
         if core.self_draw == SelfDraw::IgnoreNextUnprompted {
             if is_drawn {
                 core.self_draw = SelfDraw::Normal;
-                if !has_input && !just_froze && !ceil_stepped_up {
+                if !has_input && !just_froze && !ceil_stepped_up && !breached {
                     return None;
                 }
             } else if !has_input {
@@ -97,7 +99,7 @@ impl PerfObserverHandle {
         }
 
         core.raw_gen = core.raw_gen.wrapping_add(1);
-        (just_froze || ceil_stepped_up)
+        (just_froze || ceil_stepped_up || breached)
             .then(|| core.waker.clone())
             .flatten()
     }

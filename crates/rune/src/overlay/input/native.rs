@@ -79,6 +79,9 @@ impl OverlayCore {
 
     #[cfg_attr(any(target_os = "ios", target_os = "android", wayland_only), allow(dead_code))]
     pub(in crate::overlay) fn observe_pointer(&mut self, app: &mut dyn OverlayApp, x: f32, y: f32) {
+        if self.options.input.resolved(self.interactive) == OverlayInput::None {
+            return;
+        }
         if self.pointer_owner.step(pointer_inject::OwnershipEvent::Move(pointer_inject::InputSource::Native)).is_empty() {
             return;
         }
@@ -235,7 +238,7 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
             if panel.drag_window() {
-                self.position_owner.step(PositionEvent::DragMoved);
+                self.step_position_owner(PositionEvent::DragMoved);
                 self.sync_live_origin(app.rt_mut());
                 let scale = crate::window::backing_scale(window);
                 if let Some(live) = self.surface.live()
@@ -250,7 +253,7 @@ impl OverlayCore {
         #[cfg(not(target_os = "macos"))]
         let _ = app;
         if window.drag_window().is_ok() {
-            self.position_owner.step(PositionEvent::DragStarted);
+            self.step_position_owner(PositionEvent::DragStarted);
         }
     }
 
@@ -335,7 +338,7 @@ impl OverlayCore {
                     if app.release_off_plane(crate::PointerButton::Primary) {
                         self.dirty = true;
                     }
-                    self.position_owner.step(PositionEvent::LeftReleased);
+                    self.step_position_owner(PositionEvent::LeftReleased);
                 }
             }
             return;

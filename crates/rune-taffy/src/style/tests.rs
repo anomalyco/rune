@@ -656,3 +656,134 @@ fn f16_exact_packing_and_cold_spill_preserve_bit_exact_f32_round_trips() {
     assert_eq!(spilled.heap_bytes(), 0, "restoring f16-exact pad/min/max collapses inline");
     assert_eq!(spilled.inline_length_padding(), Some([12.0, 0.0, 0.0, 0.0]));
 }
+#[test]
+fn take_box_placement_preserves_basis_zero_for_definite_main_axis_and_auto_for_content_sized() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<CompactStyle>(), 48);
+
+    // Inline `.grow(1.0)` on a vertical scrollport preserves `MODE_BASIS_ZERO` on inner.
+    let mut grow_inline = CompactStyle::rune_base(FlexDirection::Column);
+    grow_inline.set_grow(1.0);
+    grow_inline.set_overflow(Overflow::Hidden, Overflow::Scroll);
+    assert_eq!(grow_inline.heap_bytes(), 0);
+    let grow_outer = grow_inline.take_box_placement();
+    assert_eq!(grow_outer.flex_basis(), Dimension::ZERO);
+    assert_eq!(grow_outer.flex_grow(), 1.0);
+    assert_eq!(grow_inline.flex_basis(), Dimension::ZERO);
+    assert_eq!(grow_inline.flex_grow(), 1.0);
+    assert_eq!(grow_inline.flex_shrink(), 1.0);
+    assert_eq!(grow_inline.size(), Size::auto());
+    assert_eq!(grow_inline.heap_bytes(), 0);
+
+    // Inline horizontal-only `.grow(1.0).scroll_x()` with `height: auto` must keep `AUTO` basis
+    // on inner so the Column wrapper does not collapse intrinsic height in a non-stretching row.
+    let mut grow_scroll_x = CompactStyle::rune_base(FlexDirection::Row);
+    grow_scroll_x.set_grow(1.0);
+    grow_scroll_x.set_overflow(Overflow::Scroll, Overflow::Hidden);
+    let grow_x_outer = grow_scroll_x.take_box_placement();
+    assert_eq!(grow_x_outer.flex_basis(), Dimension::ZERO);
+    assert_eq!(grow_scroll_x.flex_basis(), Dimension::auto());
+    assert_eq!(grow_scroll_x.heap_bytes(), 0);
+
+    // Inline `.h(300.0)` and `.h_full()` (definite main-axis height) set `flex_basis: 0px` on inner
+    // while keeping `outer.flex_basis()` at `AUTO`.
+    for definite_h in [length(300.0), percent(1.0)] {
+        let mut sized = CompactStyle::rune_base(FlexDirection::Column);
+        sized.set_height(definite_h);
+        sized.set_overflow(Overflow::Hidden, Overflow::Scroll);
+        assert_eq!(sized.heap_bytes(), 0);
+        let outer = sized.take_box_placement();
+        assert_eq!(outer.size().height, definite_h);
+        assert_eq!(outer.flex_basis(), Dimension::auto());
+        assert_eq!(sized.size().height, Dimension::auto());
+        assert_eq!(sized.flex_basis(), Dimension::ZERO);
+        assert_eq!(sized.heap_bytes(), 0);
+    }
+
+    // Inline content-sized popover (`flex_basis: auto && height: auto`, e.g. `.max_h(240.0)`) keeps
+    // `flex_basis: AUTO` on inner so the column wrapper still measures content height.
+    let mut popover = CompactStyle::rune_base(FlexDirection::Column);
+    popover.set_max_height(length(240.0));
+    popover.set_overflow(Overflow::Hidden, Overflow::Scroll);
+    let pop_outer = popover.take_box_placement();
+    assert_eq!(pop_outer.max_size().height, length(240.0));
+    assert_eq!(pop_outer.flex_basis(), Dimension::auto());
+    assert_eq!(popover.flex_basis(), Dimension::auto());
+    assert_eq!(popover.heap_bytes(), 0);
+
+    // Cold `BoxModel`: definite `height` or vertical-scroll definite `flex_basis` preserve
+    // `Dimension::ZERO`; horizontal-only `scroll_x` with auto height and content-sized popovers
+    // keep `Dimension::auto()`.
+    for (label, configure, expect_zero) in [
+        (
+            "boxmodel-grow-scroll-y",
+            (|s: &mut CompactStyle| {
+                s.set_grow(1.0);
+                s.set_overflow(Overflow::Hidden, Overflow::Scroll);
+                s.set_margin_x(8.0);
+            }) as fn(&mut CompactStyle),
+            true,
+        ),
+        (
+            "boxmodel-grow-scroll-x",
+            (|s: &mut CompactStyle| {
+                s.set_grow(1.0);
+                s.set_overflow(Overflow::Scroll, Overflow::Hidden);
+                s.set_margin_x(8.0);
+            }) as fn(&mut CompactStyle),
+            false,
+        ),
+        (
+            "boxmodel-height",
+            (|s: &mut CompactStyle| {
+                s.set_height(length(260.0));
+                s.set_margin_x(8.0);
+            }) as fn(&mut CompactStyle),
+            true,
+        ),
+        (
+            "boxmodel-pct-basis-scroll-y",
+            (|s: &mut CompactStyle| {
+                s.set_flex_basis(percent(0.5));
+                s.set_overflow(Overflow::Hidden, Overflow::Scroll);
+                s.set_margin_x(8.0);
+            }) as fn(&mut CompactStyle),
+            true,
+        ),
+        (
+            "boxmodel-popover-max-h",
+            (|s: &mut CompactStyle| {
+                s.set_max_height(length(200.0));
+                s.set_overflow(Overflow::Hidden, Overflow::Scroll);
+                s.set_margin_x(8.0);
+            }) as fn(&mut CompactStyle),
+            false,
+        ),
+    ] {
+        let mut inner = CompactStyle::rune_base(FlexDirection::Column);
+        configure(&mut inner);
+        assert_is_box_model(&inner, label);
+        let _outer = inner.take_box_placement();
+        let expected = if expect_zero {
+            Dimension::ZERO
+        } else {
+            Dimension::auto()
+        };
+        assert_eq!(inner.flex_basis(), expected, "{label}");
+    }
+
+    // Cold `Full` (grid container): definite height -> `Dimension::ZERO`; auto height -> `AUTO`.
+    let mut grid_fixed = CompactStyle::rune_base(FlexDirection::Row);
+    grid_fixed.set_equal_columns(2);
+    grid_fixed.set_height(length(320.0));
+    assert_is_full(&grid_fixed, "grid-fixed before");
+    let _ = grid_fixed.take_box_placement();
+    assert_eq!(grid_fixed.flex_basis(), Dimension::ZERO);
+
+    let mut grid_auto = CompactStyle::rune_base(FlexDirection::Row);
+    grid_auto.set_equal_columns(2);
+    grid_auto.set_max_height(length(320.0));
+    assert_is_full(&grid_auto, "grid-auto before");
+    let _ = grid_auto.take_box_placement();
+    assert_eq!(grid_auto.flex_basis(), Dimension::auto());
+}

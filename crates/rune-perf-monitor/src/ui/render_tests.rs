@@ -959,3 +959,6 @@ fn memo_format_keys_match_binary64_tie_rounding_and_seeded_sparklines() {
     }
     rt.state.panel.close();
 }
+
+#[path = "memo_key_tests.rs"]
+mod memo_key_tests;
