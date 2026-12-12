@@ -77,8 +77,16 @@ pub(crate) fn compose_help_with_shortcut(
     }
 }
 
-/// Shared sizing, state, ARIA, tooltip, shortcut, and press-handler fields for [`Button`] and
-/// [`IconButton`], delegating accessibility and activation to [`headless::Toggle`] (for plain
+/// Custom surface skin for a [`Button`] or [`IconButton`]: either a fixed [`ButtonSkin`]
+/// replacing the variant's tokens, or a closure transforming the variant's resolved
+/// [`ButtonSkin`].
+enum SkinOverride {
+    Fixed(ButtonSkin),
+    With(Box<dyn FnOnce(ButtonSkin) -> ButtonSkin>),
+}
+
+/// Shared sizing, state, ARIA, tooltip, shortcut, skin, and press-handler fields for [`Button`]
+/// and [`IconButton`], delegating accessibility and activation to [`headless::Toggle`] (for plain
 /// toggle buttons) and [`headless::Button`]. Styled buttons default `press_on_return(false)` so
 /// `Return` stays routed to `El::default_button` unless the window opts into `Cx::press_on_return`,
 /// the builder sets `.press_on_return(true)`, or the caller chains `.press_on_return()`.
@@ -91,6 +99,7 @@ struct ActionCommon {
     pressed: Option<bool>,
     help: Option<String>,
     shortcut: Option<String>,
+    skin: Option<SkinOverride>,
     acts: Acts,
 }
 
@@ -105,6 +114,7 @@ impl Default for ActionCommon {
             pressed: None,
             help: None,
             shortcut: None,
+            skin: None,
             acts: Acts::default(),
         }
     }
@@ -196,6 +206,21 @@ macro_rules! action_button_setters {
         /// [`MenuItem::shortcut`](crate::MenuItem::shortcut), and read by assistive technology.
         /// Accepts display strings (`"⌘L"`) or accelerator strings (`"cmd+l"`).
         pub fn shortcut(mut self, s: impl Into<String>) -> Self { self.common.shortcut = Some(s.into()); self }
+        /// Replaces the button's variant colours (fill, hover/press overlays, sheen, shadows,
+        /// inset ring, label/icon ink, and disabled opacity) with `skin` while keeping the kit's
+        /// sizing, padding, corner radius, typography, focus ring, and state handling. Replaces
+        /// any prior [`Self::skin`] or [`Self::skin_with`] override.
+        pub fn skin(mut self, skin: ButtonSkin) -> Self {
+            self.common.skin = Some(SkinOverride::Fixed(skin));
+            self
+        }
+        /// Customizes the button's resolved variant [`ButtonSkin`] via `f` at build time while
+        /// keeping the kit's sizing, padding, corner radius, typography, focus ring, and state
+        /// handling. Replaces any prior [`Self::skin`] or [`Self::skin_with`] override.
+        pub fn skin_with(mut self, f: impl FnOnce(ButtonSkin) -> ButtonSkin + 'static) -> Self {
+            self.common.skin = Some(SkinOverride::With(Box::new(f)));
+            self
+        }
         pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
             self.common.acts.press_handler(handler.into_tx_handler());
             self
@@ -303,7 +328,7 @@ impl Button {
     /// ```
     pub fn label_with(mut self, f: impl FnOnce(TextStyle, Color) -> El + 'static) -> Self { self.look = Label::Custom(Box::new(f)); self }
 
-    pub fn build(self, k: &Kit) -> El {
+    pub fn build(mut self, k: &Kit) -> El {
         #[allow(deprecated)]
         let (h, px, radius, icon_size, gap, control) = match self.common.size {
             Size::Legacy(ButtonSize::Small) => (k.text_size(24.0), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
@@ -314,18 +339,30 @@ impl Button {
                 (m.height, m.padding_x, m.radius, m.icon, if c == ControlSize::Mini { 4.0 } else { 6.0 }, Some(c))
             }
         };
-        let mut s = ButtonSkin::for_variant(k, self.variant);
-        let ghostly = matches!(self.variant, ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint);
-        if self.common.is_active()
-            && ghostly
-            && self.common.state != State::Disabled
-            && !self.common.aria_disabled
-        {
-            s.fill = s.pressed;
-            if self.variant == ButtonVariant::GhostMuted {
-                (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
+        let s = match self.common.skin.take() {
+            Some(SkinOverride::Fixed(custom)) => custom,
+            other => {
+                let mut s = ButtonSkin::for_variant(k, self.variant);
+                let ghostly = matches!(
+                    self.variant,
+                    ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint
+                );
+                if self.common.is_active()
+                    && ghostly
+                    && self.common.state != State::Disabled
+                    && !self.common.aria_disabled
+                {
+                    s.fill = s.pressed;
+                    if self.variant == ButtonVariant::GhostMuted {
+                        (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
+                    }
+                }
+                match other {
+                    Some(SkinOverride::With(f)) => f(s),
+                    _ => s,
+                }
             }
-        }
+        };
         let mut font = if self.variant == ButtonVariant::GhostMuted { k.ty.ui } else { k.ty.ui_medium };
         // AppKit sets small buttons in 11 points and mini ones in 9.
         let small = if self.variant == ButtonVariant::GhostMuted { k.ty.small } else { k.ty.small_medium };
@@ -393,3 +430,7 @@ mod ghost_hover_tests;
 #[cfg(test)]
 #[path = "actions_slot_tests.rs"]
 mod slot_tests;
+
+#[cfg(test)]
+#[path = "actions_skin_tests.rs"]
+mod skin_tests;
