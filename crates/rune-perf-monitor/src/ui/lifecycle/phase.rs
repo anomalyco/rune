@@ -100,7 +100,7 @@ impl PublishedPhase {
     }
 }
 
-pub(super) fn pick_frozen_process(
+pub(crate) fn pick_frozen_process(
     published: &PublishedPhase,
     fallback: Option<ProcessMetrics>,
 ) -> ProcessMetrics {

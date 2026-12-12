@@ -1,4 +1,5 @@
-//! Active soft-trim expiration, warm-cap policy, and high-slot compaction for [`Layers::spare`].
+//! Active soft-trim expiration, warm-cap policy, high-slot compaction for [`Layers::spare`],
+//! and per-renderer CPU-heap breakdown leases for [`Layers`] and [`rune_staging::Staging`].
 
 use super::super::*;
 
@@ -10,9 +11,18 @@ pub const WARM_SPARE_BYTES: u64 = 1024 * 1024;
 /// (`Renderer::trim_unused`), allowing `LayerSlabs` to shrink back to `INITIAL_CAPACITY`.
 pub const WARM_SPARE_TARGETS: usize = 4;
 
-/// Drawn frames an unused spare layer target stays warm before a periodic active soft trim
-/// (`Renderer::trim_unused`) evicts it.
+/// Drawn frames an unused spare layer target stays warm before frame-cadence expiry or a periodic
+/// active soft trim (`Renderer::trim_unused`) evicts it (`120` frames ≈ `0.73 s` at `165 Hz`,
+/// `2.0 s` at `60 Hz`; frame-cadence sweep on `(stamp & 15) == 0` reclaims within `120–135` frames).
 pub const SPARE_TRIM_GRACE_FRAMES: u64 = 120;
+
+/// Rust-heap breakdown gauge tracking CPU-side [`Layers`] plan/target/bind-group/hazard vectors
+/// (strictly separate from `GpuLogical` texture/slab residency).
+pub static LAYERS_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.layers_cpu");
+
+/// Rust-heap breakdown gauge tracking CPU-side [`rune_staging::Staging`] ring bookkeeping
+/// containers (strictly separate from `GpuLogical` staging buffer residency).
+pub static STAGING_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.staging_cpu");
 
 /// Scales [`WARM_SPARE_BYTES`] proportionally to `bpp` (`1 MiB` at 4 B/px SDR, `2 MiB` at 8 B/px HDR).
 #[inline]
@@ -20,7 +30,35 @@ pub const fn warm_spare_bytes(bpp: u64) -> u64 {
     (WARM_SPARE_BYTES / 4).saturating_mul(bpp)
 }
 
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline]
+fn target_cpu_heap_bytes(t: &Target) -> usize {
+    vec_cap_bytes(&t.images)
+        .saturating_add(vec_cap_bytes(&t.glyphs))
+        .saturating_add(vec_cap_bytes(&t.bound_images))
+        .saturating_add(vec_cap_bytes(&t.bound_glyphs))
+        .saturating_add(vec_cap_bytes(&t.needed_images))
+        .saturating_add(vec_cap_bytes(&t.needed_glyphs))
+        .saturating_add(vec_cap_bytes(&t.cached_images))
+}
+
 impl Layers {
+    /// Evicts spare layer targets untouched for at least `grace_frames` drawn frames
+    /// (`stamp.saturating_sub(t.last_used) >= grace_frames`), returning the number evicted.
+    /// Keeps younger `< grace_frames` spares warm for active animation burst reuse while
+    /// reclaiming stale post-transition spares on frame cadence instead of waiting for `30 s`
+    /// `RestEffect::TrimUnused`.
+    pub fn expire_aged_spares(&mut self, stamp: u64, grace_frames: u64) -> usize {
+        let before = self.spare.len();
+        self.spare
+            .retain(|t| stamp.saturating_sub(t.last_used) < grace_frames);
+        before - self.spare.len()
+    }
+
     /// Evicts spare layer targets untouched for at least `grace_frames` drawn frames
     /// (`stamp.saturating_sub(t.last_used) >= grace_frames`) or individually exceeding `max_bytes`,
     /// then evicts remaining spares least-recently-used first (breaking ties by highest slab slot
@@ -74,5 +112,277 @@ impl Layers {
             }
         }
         moved
+    }
+
+    /// Approximate Rust CPU-heap bytes owned by [`Layers`] planning, target, bind-group, and
+    /// hazard vectors. Strictly excludes GPU textures and GPU slab buffers (`GpuLogical`).
+    pub fn cpu_heap_bytes(&self) -> usize {
+        let mut bytes = vec_cap_bytes(&self.plan)
+            .saturating_add(vec_cap_bytes(&self.planner.dispositions))
+            .saturating_add(vec_cap_bytes(&self.planner.moves))
+            .saturating_add(vec_cap_bytes(&self.targets))
+            .saturating_add(vec_cap_bytes(&self.retained))
+            .saturating_add(vec_cap_bytes(&self.spare))
+            .saturating_add(vec_cap_bytes(&self.stack))
+            .saturating_add(vec_cap_bytes(&self.pipelines))
+            .saturating_add(vec_cap_bytes(&self.blend_pipelines))
+            .saturating_add(vec_cap_bytes(&self.inline_cutouts))
+            .saturating_add(vec_cap_bytes(&self.pending_shaders))
+            .saturating_add(vec_cap_bytes(&self.pending_masks))
+            .saturating_add(vec_cap_bytes(&self.pending_motion_blurs))
+            .saturating_add(vec_cap_bytes(&self.pending_scroll_fade_blurs))
+            .saturating_add(vec_cap_bytes(&self.pending_drop_shadows))
+            .saturating_add(vec_cap_bytes(&self.pending_backdrop_filters))
+            .saturating_add(vec_cap_bytes(&self.explicit_formats))
+            .saturating_add(vec_cap_bytes(&self.top_scopes))
+            .saturating_add(vec_cap_bytes(&self.hazards.entries))
+            .saturating_add(vec_cap_bytes(&self.hazards.scopes))
+            .saturating_add(vec_cap_bytes(&self.tiled.active))
+            .saturating_add(vec_cap_bytes(&self.tiled.retained))
+            .saturating_add(vec_cap_bytes(&self.tiled.by_layer));
+        for al in &self.tiled.active {
+            bytes = bytes.saturating_add(vec_cap_bytes(&al.tiles));
+            for tile in &al.tiles {
+                bytes = bytes.saturating_add(target_cpu_heap_bytes(&tile.target));
+            }
+        }
+        for t in self
+            .targets
+            .iter()
+            .flatten()
+            .chain(&self.retained)
+            .chain(&self.spare)
+            .chain(self.tiled.retained.iter().map(|rt| &rt.target))
+        {
+            bytes = bytes.saturating_add(target_cpu_heap_bytes(t));
+        }
+        bytes
+    }
+
+    /// Syncs this renderer's per-owner `rune.render.layers_cpu` lease.
+    #[inline]
+    pub fn sync_cpu_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = self.cpu_heap_bytes();
+            self.layers_cpu_gauge.set(bytes);
+        }
+    }
+}
+
+impl Renderer {
+    /// Sweeps aged spares (`>= SPARE_TRIM_GRACE_FRAMES`) on `(stamp & 15) == 0` cadence,
+    /// compacts any surviving high-slot spares, and clears empty `LayerSlabs`. Returns `true`
+    /// when at least one spare was evicted.
+    pub(crate) fn maybe_expire_aged_spares(&mut self, device: &wgpu::Device) -> bool {
+        let stamp = self.layers.frame_stamp;
+        if self.layers.spare.is_empty() || (stamp & 15) != 0 {
+            return false;
+        }
+        let evicted = self
+            .layers
+            .expire_aged_spares(stamp, SPARE_TRIM_GRACE_FRAMES);
+        if self.layers.compact_spare_slots() {
+            self.rebind_stale_slab_targets(device);
+        }
+        if evicted > 0 && !self.layers.has_any_targets() {
+            self.layers.slabs.clear();
+        }
+        evicted > 0
+    }
+
+    /// Advances retained/spare age on kept-layer and pose-only frames, running the same
+    /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
+    pub(crate) fn tick_retained_age_and_expire_spares(&mut self, device: &wgpu::Device) {
+        self.layers.tick_retained_age();
+        if self.maybe_expire_aged_spares(device) {
+            self.sync_layers_and_staging_gauges();
+        }
+    }
+
+    /// Syncs this renderer's per-owner `rune.render.staging_cpu` lease from `&self`.
+    #[inline]
+    pub fn sync_staging_cpu_gauge(&self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let staging_cpu = self
+            .uploads
+            .staging
+            .as_ref()
+            .map_or(0, rune_staging::Staging::cpu_heap_bytes)
+            .saturating_add(
+                self.uploads
+                    .frame_writes
+                    .as_ref()
+                    .map_or(0, rune_staging::Staging::cpu_heap_bytes),
+            );
+        self.layers
+            .staging_cpu_gauge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set(staging_cpu);
+    }
+
+    /// Syncs per-renderer `rune.render.layers_cpu` and `rune.render.staging_cpu` CPU-heap
+    /// breakdown leases (no-op when `procwatch::gauges_enabled()` is false).
+    #[inline]
+    pub fn sync_layers_and_staging_gauges(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        self.layers.sync_cpu_gauge();
+        self.sync_staging_cpu_gauge();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_gauges_are_heap_kind_and_per_owner_leases_sum_and_release_on_drop() {
+        assert_eq!(LAYERS_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
+        assert_eq!(STAGING_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
+        let mut a = Layers::default();
+        let mut b = Layers::default();
+        assert_eq!(a.cpu_heap_bytes(), 0);
+        assert_eq!(a.expire_aged_spares(200, SPARE_TRIM_GRACE_FRAMES), 0);
+
+        a.plan.reserve(32);
+        a.top_scopes.reserve(64);
+        a.hazards.scopes.reserve(16);
+        b.plan.reserve(16);
+        let min_a = a.plan.capacity() * std::mem::size_of::<Layer>()
+            + (a.top_scopes.capacity() + a.hazards.scopes.capacity())
+                * std::mem::size_of::<(u32, u32)>();
+        assert!(a.cpu_heap_bytes() >= min_a);
+
+        a.sync_cpu_gauge();
+        b.sync_cpu_gauge();
+        if procwatch::gauges_enabled() {
+            let leased_a = a.layers_cpu_gauge.bytes();
+            let leased_b = b.layers_cpu_gauge.bytes();
+            assert_eq!(leased_a, a.cpu_heap_bytes());
+            assert_eq!(leased_b, b.cpu_heap_bytes());
+            assert!(LAYERS_CPU_GAUGE.get() >= (leased_a + leased_b) as i64);
+            drop(a);
+            assert!(LAYERS_CPU_GAUGE.get() >= leased_b as i64);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        if let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            && let Ok(pair) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        {
+            return Some(pair);
+        }
+        #[cfg(feature = "test-gpu-noop")]
+        {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::NOOP;
+            descriptor.backend_options.noop.enable = true;
+            let instance = wgpu::Instance::new(descriptor);
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        }
+        #[cfg(not(feature = "test-gpu-noop"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn expire_aged_spares_runs_on_prepare_and_kept_layer_cadence() {
+        use bytemuck::Zeroable;
+
+        use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let rect = Instance {
+            rect: [0.0, 0.0, 24.0, 24.0],
+            fill: [0.2, 0.5, 0.8, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        };
+        let isolated = [
+            Instance::begin_layer(
+                [0.0, 0.0, 24.0, 24.0],
+                NO_CLIP,
+                LayerSpec {
+                    opacity: 0.5,
+                    ..Default::default()
+                },
+            ),
+            rect,
+            Instance::end_layer(),
+        ];
+
+        // 1. Full prepare_layers cadence keeps spares < 120 frames and evicts within 120-135.
+        renderer.prepare_layers(&device, &queue, &isolated, (128, 64));
+        renderer.prepare_layers(&device, &queue, &[], (128, 64));
+        assert_eq!(renderer.spare_layers(), 1);
+        let parked_stamp = renderer.layers.spare[0].last_used;
+        assert_eq!(parked_stamp, 1);
+        assert_eq!(
+            renderer.layers.expire_aged_spares(
+                parked_stamp + SPARE_TRIM_GRACE_FRAMES - 1,
+                SPARE_TRIM_GRACE_FRAMES,
+            ),
+            0,
+        );
+        while renderer.layers.frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES - 1 {
+            renderer.prepare_layers(&device, &queue, &[], (128, 64));
+        }
+        assert_eq!(renderer.spare_layers(), 1, "spare < 120 frames stays warm");
+        for _ in 0..16 {
+            renderer.prepare_layers(&device, &queue, &[], (128, 64));
+            if renderer.spare_layers() == 0 {
+                break;
+            }
+        }
+        assert_eq!(renderer.spare_layers(), 0);
+        assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+
+        // 2. Kept-layer / pose-only tick cadence also expires spares without full prepare_layers.
+        renderer.prepare_layers(&device, &queue, &isolated, (128, 64));
+        renderer.prepare_layers(&device, &queue, &[], (128, 64));
+        assert_eq!(renderer.spare_layers(), 1);
+        let parked2 = renderer.layers.spare[0].last_used;
+        while renderer.layers.frame_stamp < parked2 + SPARE_TRIM_GRACE_FRAMES - 1 {
+            renderer.tick_retained_age_and_expire_spares(&device);
+        }
+        assert_eq!(renderer.spare_layers(), 1);
+        for _ in 0..16 {
+            renderer.tick_retained_age_and_expire_spares(&device);
+            if renderer.spare_layers() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            renderer.spare_layers(),
+            0,
+            "kept/pose cadence must evict aged spares"
+        );
+        assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+        assert!(
+            renderer
+                .uploads
+                .staging
+                .as_ref()
+                .is_some_and(|s| s.cpu_heap_bytes() > 0),
+        );
+        renderer.sync_layers_and_staging_gauges();
     }
 }

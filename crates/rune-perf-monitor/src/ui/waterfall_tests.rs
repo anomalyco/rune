@@ -488,6 +488,7 @@ fn seeded_three_culprit_snapshot() -> Rc<PanelSnapshot> {
                 paint: CacheCounts::new(520, 480),
                 app: CacheCounts::new(660, 340),
             },
+            drawn_frame_count: 1,
             frames: vec![FramePoint {
                 seq: 1,
                 at_ms: 0.0,

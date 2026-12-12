@@ -130,6 +130,7 @@ impl Renderer {
             let ctx = self.descriptor_ctx(&staging);
             self.layers.slabs.flush_cached(&staging, ctx, &mut self.layers.descriptor_commit);
         }
+        let _ = self.maybe_expire_aged_spares(device);
         for t in &mut self.layers.retained {
             t.clear_page_bindings();
         }
@@ -252,6 +253,7 @@ impl Renderer {
         } else {
             Some(self.layer_plan_guard(instances.len(), viewport))
         };
+        self.sync_layers_and_staging_gauges();
     }
 
     /// Carries out the moves the plan decided, in its order: the one place a target changes pool.

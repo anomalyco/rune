@@ -1,5 +1,6 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
+mod closure_bytes;
 mod drag_drop;
 #[cfg(test)]
 mod erased_extra_tests;
