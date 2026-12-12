@@ -123,9 +123,9 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     rt_ref.set_paint_keep_strict(true);
 
     let mut fast = Renderer::new(device, OFFSCREEN_FORMAT);
-    fast.attach_gpu(gpu);
+    fast.attach_gpu(&gpu);
     let mut ref_r = Renderer::new(device, OFFSCREEN_FORMAT);
-    ref_r.attach_gpu(gpu);
+    ref_r.attach_gpu(&gpu);
     let fast_target = Offscreen::new(device, size.0, size.1);
     let ref_target = Offscreen::new(device, size.0, size.1);
 
@@ -250,5 +250,38 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
         ),
         (0, 1, 1),
         "atlas reset/eviction must reject stale prefix with AtlasEpochChanged",
+    );
+
+    // Recover warm prefix hit after reset.
+    rt_fast.state.tail.set("v6");
+    rt_fast.frame(dt);
+    let _ = render_fast(&mut rt_fast, &mut fast);
+    rt_fast.state.tail.set("v7");
+    rt_fast.frame(dt);
+    assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
+
+    // 4. External dirty-row overwrite (without bumping `atlas.clock()`) must still bump
+    //    `atlas_structural_gen` and fail closed with `RejectReason::AtlasEpochChanged`.
+    let clock_before_ext = rt_fast.text.atlas.clock();
+    let struct_before_ext = fast.layers.atlas_structural_gen;
+    rt_fast.state.tail.set("v8");
+    rt_fast.frame(dt);
+    rt_fast.text.atlas.data.resize((ATLAS_SIZE * 64) as usize, 0);
+    rt_fast.text.atlas.data[50 * ATLAS_SIZE as usize + 500] = 231;
+    rt_fast.text.atlas.dirty = Some((50, 51));
+    assert_eq!(rt_fast.text.atlas.clock(), clock_before_ext);
+    let ext_stats = render_fast(&mut rt_fast, &mut fast);
+    assert!(
+        fast.layers.atlas_structural_gen > struct_before_ext,
+        "external dirty-row overwrite must advance atlas_structural_gen",
+    );
+    assert_eq!(
+        (
+            ext_stats.prefix_hits,
+            ext_stats.prefix_fallbacks,
+            ext_stats.reject_reasons.atlas_epoch_changed,
+        ),
+        (0, 1, 1),
+        "external dirty-row overwrite must reject stale prefix with AtlasEpochChanged",
     );
 }

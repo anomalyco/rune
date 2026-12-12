@@ -344,7 +344,7 @@ impl Renderer {
         let mut copied = false;
 
         if let Some(&used0) = self.uploads.atlas_used_rows.first() {
-            let target0 = used0.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);
+            let target0 = used0.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             if self.atlas.height() >= target0.saturating_mul(4)
                 && self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
             {

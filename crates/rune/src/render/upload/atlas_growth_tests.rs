@@ -97,7 +97,7 @@ fn sparse_atlas_page_zero_growth_copies_gpu_rows_without_resending_prior_masks()
     assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
 
     let direct = now.direct > before.direct;
-    let new_only = staged_rect_bytes(grow_icon + 4, grow_icon + 4, direct);
+    let new_only = staged_rect_bytes(u64::from(grow_icon) + 4, u64::from(grow_icon) + 4, direct);
     let full_resend = staged_rect_bytes(96 + 4, 96 + 4, direct)
         + staged_rect_bytes(84 + 4, 84 + 4, direct)
         + new_only;
@@ -163,7 +163,7 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
     let direct = after_b.direct > before_b.direct;
     let full_resend = staged_rect_bytes(96 + 4, 96 + 4, direct)
         + staged_rect_bytes(84 + 4, 84 + 4, direct)
-        + staged_rect_bytes(step1_icon + 4, step1_icon + 4, direct);
+        + staged_rect_bytes(u64::from(step1_icon) + 4, u64::from(step1_icon) + 4, direct);
     assert_eq!(
         after_b.bytes - before_b.bytes,
         full_resend,
