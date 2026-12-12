@@ -992,3 +992,79 @@ fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
     let (all, why, _) = classify_changed(&full(0.2), &full(0.8), size, GlyphAtlas::default(), 0, &mut s);
     assert_eq!((all, why), (Area::All, "most of it changed"));
 }
+
+#[test]
+fn flat_rect_pairing_allows_balanced_unchanged_in_place_layers_and_fails_closed() {
+    let size = (1920u32, 1080u32);
+    let clear = [0.05, 0.05, 0.06, 1.0];
+    let fill = [0.14, 0.15, 0.19, 1.0];
+    let atlas = GlyphAtlas::default();
+    let solid = |x: f32, y: f32, w: f32, h: f32| Instance {
+        rect: [x, y, w, h],
+        radii: [10.0; 4],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let glyph = |x: f32, tag: f32| Instance {
+        rect: [x, 4.0, 8.0, 14.0],
+        fill: [tag, 0.85, 0.9, 1.0],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let old_panel = solid(252.0, 40.0, 1660.0, 1020.0);
+    let new_panel = solid(240.0, 40.0, 1672.0, 1020.0);
+    let close = Instance::end_layer();
+
+    // 1. Balanced unchanged in-place Kind::Layer..Kind::LayerEnd preserves flat_rect pairing
+    // with exact fast/general parity (same-length) and unequal-length gap pairing.
+    let safe_open = Instance::begin_layer([0.0, 0.0, 1920.0, 1080.0], NO_CLIP, LayerSpec::default());
+    let frame_a = vec![glyph(4.0, 1.0), safe_open, old_panel, close, glyph(1900.0, 2.0)];
+    let frame_b = vec![glyph(4.0, 3.0), safe_open, new_panel, close, glyph(1900.0, 4.0)];
+    let (mut s_fast, mut s_gen) = (Scratch::default(), Scratch::default());
+    let fast = changed(&frame_a, &frame_b, size, &mut s_fast);
+    let general = changed_general(&frame_a, &frame_b, size, &mut s_gen);
+    assert_eq!(fast, general, "balanced unchanged in-place layer must match between fast and general diff");
+    assert_eq!(s_fast.counts_capacity(), 0, "same-length fast path must stay HashMap-free");
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false);
+    let Plan::Part { present, .. } = dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, atlas, [0.0; 2], true, false) else {
+        panic!("resizing panel inside balanced unchanged in-place layer must stay Plan::Part");
+    };
+    let interior = [264u32, 42, 1900, 1058];
+    let dirty_px: u64 = present.iter().map(|r| area_u64([r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32])).sum();
+    assert!((dirty_px as f32) < 0.08 * (1920.0 * 1080.0), "expected thin strips, got {dirty_px} px ({present:?})");
+    for r in &present {
+        let u = [r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32];
+        assert!(!(u[0] < interior[2] && interior[0] < u[2] && u[1] < interior[3] && interior[1] < u[3]), "interior overlapped: {u:?}");
+    }
+    let frame_uneq = vec![glyph(4.0, 3.0), glyph(20.0, 9.0), safe_open, new_panel, close, glyph(1900.0, 4.0)];
+    let mut dmg_uneq = Damage::default();
+    let _ = dmg_uneq.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(matches!(dmg_uneq.plan_with(Some(&frame_a), &frame_uneq, size, clear, 1, atlas, [0.0; 2], true, false), Plan::Part { .. }));
+
+    // 2. Fail closed on opacity < 1.0, blur > 0.0, clip_radius > 0.0, and changed layer clip rect.
+    let fail_cases = [
+        ("opacity < 1.0", Instance::begin_layer([0.0, 0.0, 1920.0, 1080.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }), None),
+        ("blur > 0.0", Instance::begin_layer([0.0, 0.0, 1920.0, 1080.0], NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() }), None),
+        ("clip_radius > 0.0", Instance::begin_layer([0.0, 0.0, 1920.0, 1080.0], [0.0, 0.0, 1920.0, 1080.0], LayerSpec { clip_radius: 12.0, ..Default::default() }), None),
+        (
+            "changed layer clip rect",
+            Instance::begin_layer([0.0, 0.0, 1920.0, 1080.0], [200.0, 0.0, 1920.0, 1080.0], LayerSpec::default()),
+            Some(Instance::begin_layer([0.0, 0.0, 1920.0, 1080.0], [180.0, 0.0, 1920.0, 1080.0], LayerSpec::default())),
+        ),
+    ];
+    for (label, open_a, open_b) in fail_cases {
+        let open_b = open_b.unwrap_or(open_a);
+        let a = vec![glyph(4.0, 1.0), open_a, old_panel, close, glyph(1900.0, 2.0)];
+        let b = vec![glyph(4.0, 3.0), open_b, new_panel, close, glyph(1900.0, 4.0)];
+        let (mut sf, mut sg) = (Scratch::default(), Scratch::default());
+        assert_eq!(changed(&a, &b, size, &mut sf), changed_general(&a, &b, size, &mut sg), "{label}: fast/general parity");
+        let mut d = Damage::default();
+        let _ = d.plan_with(None, &a, size, clear, 1, atlas, [0.0; 2], true, false);
+        let plan = d.plan_with(Some(&a), &b, size, clear, 1, atlas, [0.0; 2], true, false);
+        assert!(matches!(plan, Plan::All("most of it changed")), "{label}: must fail closed, got {plan:?}");
+    }
+}

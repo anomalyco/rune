@@ -16,7 +16,7 @@ mod layers;
 mod primitive_clusters;
 
 use fast::try_same_len_fast_diff;
-use flat_rect::{SymPair, finalize_with_holes_inline, prefix_layers_safe, push_sym_diff_strips};
+use flat_rect::{SymPair, finalize_with_holes_inline, middle_layers_safe, push_sym_diff_strips};
 use layers::{expand_changed_layers, middle_union_with_occlude, step_layer_stack};
 pub(super) use layers::layer_is_in_place;
 #[cfg(test)]
@@ -108,6 +108,21 @@ impl Scratch {
             self.small_peak = 0;
         }
     }
+}
+
+#[inline]
+fn layer_markers_unchanged(
+    old: &[Instance],
+    old_h: &[u64],
+    new: &[Instance],
+    new_h: &[u64],
+    counts: &Counts,
+) -> bool {
+    old.iter().zip(old_h).all(|(inst, h)| {
+        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].0 == 0
+    }) && new.iter().zip(new_h).all(|(inst, h)| {
+        !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) || counts[h].0 == 0
+    })
 }
 
 fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, matched: &mut usize, added: &mut usize) {
@@ -287,7 +302,7 @@ fn changed_inner_inline(
     s.each.clear();
     s.sym_holes.clear();
     s.sym_pairs.clear();
-    let mut prefix_safe: Option<bool> = None;
+    let mut layers_safe: Option<bool> = None;
     if !has_layer {
         let mut j = 0;
         let (mut old_gap, mut new_gap) = (0usize, 0usize);
@@ -296,7 +311,7 @@ fn changed_inner_inline(
             if j < s.new.len() && s.new[j] == h {
                 if old_gap < i
                     && new_gap < j
-                    && *prefix_safe.get_or_insert_with(|| prefix_layers_safe(&old_full[..start]))
+                    && *layers_safe.get_or_insert_with(|| middle_layers_safe(&old_full[..start], old, new, true))
                 {
                     flat_rect::collect_gap_pairs(
                         old, new, &s.old, &s.new, counts, old_gap..i, new_gap..j, size,
@@ -314,7 +329,7 @@ fn changed_inner_inline(
             }
             if old_gap < i
                 && new_gap < j
-                && *prefix_safe.get_or_insert_with(|| prefix_layers_safe(&old_full[..start]))
+                && *layers_safe.get_or_insert_with(|| middle_layers_safe(&old_full[..start], old, new, true))
             {
                 flat_rect::collect_gap_pairs(
                     old, new, &s.old, &s.new, counts, old_gap..i, new_gap..j, size,
@@ -330,7 +345,7 @@ fn changed_inner_inline(
         }
         if old_gap < s.old.len()
             && new_gap < s.new.len()
-            && *prefix_safe.get_or_insert_with(|| prefix_layers_safe(&old_full[..start]))
+            && *layers_safe.get_or_insert_with(|| middle_layers_safe(&old_full[..start], old, new, true))
         {
             flat_rect::collect_gap_pairs(
                 old, new, &s.old, &s.new, counts, old_gap..s.old.len(), new_gap..s.new.len(), size,
@@ -342,6 +357,7 @@ fn changed_inner_inline(
         s.new_layers.clear();
         let (mut old_base, mut new_base) = (0i32, 0i32);
         let mut j = 0;
+        let (mut old_gap, mut new_gap) = (0usize, 0usize);
         for (i, &h) in s.old.iter().enumerate() {
             if counts[&h].0 != 0 {
                 step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
@@ -355,6 +371,18 @@ fn changed_inner_inline(
                 let used = hash_used.max(s.each.len());
                 return (InlineArea::from_area(middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude)), false, used);
             }
+            if old_gap < i
+                && new_gap < j
+                && *layers_safe.get_or_insert_with(|| {
+                    let unchanged = layer_markers_unchanged(old, &s.old, new, &s.new, counts);
+                    middle_layers_safe(&old_full[..start], old, new, unchanged)
+                })
+            {
+                flat_rect::collect_gap_pairs(
+                    old, new, &s.old, &s.new, counts, old_gap..i, new_gap..j, size,
+                    &mut s.sym_pairs,
+                );
+            }
             if (old_base != new_base || s.old_layers != s.new_layers)
                 && let Some(r) = bounds(&old[i], size)
             {
@@ -363,6 +391,8 @@ fn changed_inner_inline(
             step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
             step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
             j += 1;
+            old_gap = i + 1;
+            new_gap = j;
         }
         for (k, &h) in s.new[j..].iter().enumerate() {
             if counts[&h].0 == 0 {
@@ -377,6 +407,18 @@ fn changed_inner_inline(
                 && s.new_layers.iter().all(|h| counts[h].0 == 0))
         {
             return (InlineArea::All, false, hash_used.max(s.each.len()));
+        }
+        if old_gap < s.old.len()
+            && new_gap < s.new.len()
+            && *layers_safe.get_or_insert_with(|| {
+                let unchanged = layer_markers_unchanged(old, &s.old, new, &s.new, counts);
+                middle_layers_safe(&old_full[..start], old, new, unchanged)
+            })
+        {
+            flat_rect::collect_gap_pairs(
+                old, new, &s.old, &s.new, counts, old_gap..s.old.len(), new_gap..s.new.len(), size,
+                &mut s.sym_pairs,
+            );
         }
     }
     // Emit thin exterior strips for paired resizing opaque `Kind::Rect`s before remaining diffs.

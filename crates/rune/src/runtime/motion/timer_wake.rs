@@ -71,6 +71,10 @@ pub(crate) struct FrameState {
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
+    /// One-shot latch set when `prepare_window_render` runs default-UI `prepare_ui` inside
+    /// `FrameStage::Upload`, consumed once by `draw_default_ui` so quiet compositors skip
+    /// duplicate uploads.
+    default_ui_prepared: DefaultUiPrepared,
     pub(in crate::runtime) queue: ActionQueue,
     pub(in crate::runtime) live: live_latch::LiveLane,
 }
@@ -91,6 +95,7 @@ impl FrameState {
             timer_wake: Default::default(),
             poll_capped: false,
             compositor_redraw: false,
+            default_ui_prepared: DefaultUiPrepared::None,
             cache_counts: crate::FrameCacheCounts::default(),
             last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
@@ -172,6 +177,44 @@ impl FrameState {
     #[inline]
     pub(crate) fn compositor_redraw_requested(&self) -> bool {
         self.compositor_redraw
+    }
+
+    /// Latches that default-UI `prepare_ui` already ran inside `FrameStage::Upload` for this
+    /// frame. When `has_shadow` is true, `take_default_ui_prepared` re-verifies that the
+    /// renderer still holds this paint's `Baseline::Shadow` before skipping `prepare_ui`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn set_default_ui_prepared(&mut self, prepared: bool, has_shadow: bool) {
+        self.default_ui_prepared = if !prepared {
+            DefaultUiPrepared::None
+        } else if has_shadow {
+            DefaultUiPrepared::Shadow
+        } else {
+            DefaultUiPrepared::Hashes
+        };
+    }
+
+    #[inline]
+    pub(crate) fn clear_default_ui_prepared(&mut self) {
+        self.default_ui_prepared = DefaultUiPrepared::None;
+    }
+
+    /// Consumes the one-shot pre-encode `prepare_ui` latch, returning `true` only when the latch
+    /// was armed and (for `Shadow` frames) `shadow_matches` confirms the renderer still holds
+    /// this paint's uploaded UI baseline.
+    #[inline]
+    pub(crate) fn take_default_ui_prepared(&mut self, shadow_matches: bool) -> bool {
+        match std::mem::take(&mut self.default_ui_prepared) {
+            DefaultUiPrepared::None => false,
+            DefaultUiPrepared::Shadow => shadow_matches,
+            DefaultUiPrepared::Hashes => true,
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn default_ui_prepared(&self) -> bool {
+        self.default_ui_prepared != DefaultUiPrepared::None
     }
 
     #[cfg(test)]
@@ -331,6 +374,18 @@ impl FrameState {
     pub(in crate::runtime) fn poll_capped(&self) -> bool {
         self.poll_capped
     }
+}
+
+/// One-shot pre-encode `prepare_ui` latch carried on [`FrameState`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DefaultUiPrepared {
+    #[default]
+    None,
+    /// Pre-encoded with `Baseline::Shadow` held for this paint; re-verified before skipping upload.
+    Shadow,
+    /// Pre-encoded while the renderer stayed on compact `Baseline::Hashes`.
+    Hashes,
 }
 
 /// A resting window's timer poll, and the frame it asked for.

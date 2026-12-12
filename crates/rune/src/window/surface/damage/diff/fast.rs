@@ -3,7 +3,7 @@ use crate::render::{Instance, Kind};
 use super::super::RectList;
 use super::super::trim::{FAST_BLOCK, same_block};
 use super::flat_rect::{
-    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, prefix_layers_safe,
+    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, middle_layers_safe,
     push_sym_diff_strips, shared_opaque_interior,
 };
 use super::{InlineArea, MANY, Scratch, bounds, hash};
@@ -159,12 +159,10 @@ pub(super) fn try_same_len_fast_diff(
     s.sym_pairs.clear();
     let has_flat_cand = s.diffs.iter().any(|&i| is_flat_opaque_rect(&old[i]))
         && s.diffs.iter().any(|&i| is_flat_opaque_rect(&new[i]));
-    // Match `diff.rs`'s `!has_layer && prefix_layers_safe` guard across the entire middle slice so
-    // unchanged layer markers (including non-in-place blurred/turned layers) disable pairing
-    // identically on both fast and general paths.
-    let allow_sym = has_flat_cand
-        && !old.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)))
-        && prefix_layers_safe(old_prefix);
+    // Lines 143-147 already rejected any mismatched `Kind::Layer | Kind::LayerEnd` index, so
+    // every layer marker in `old` and `new` is unchanged (`layer_markers_unchanged == true`).
+    // Mirror `diff.rs`'s `middle_layers_safe` guard for exact fast/general parity.
+    let allow_sym = has_flat_cand && middle_layers_safe(old_prefix, old, new, true);
     if m <= FAST_STACK_MAX {
         let mut old_h = [0u64; FAST_STACK_MAX];
         let mut new_h = [0u64; FAST_STACK_MAX];

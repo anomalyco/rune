@@ -25,6 +25,15 @@ pub(crate) fn draw_default_ui(
     clear: [f32; 4],
 ) {
     if try_consume_staged_pose_ui(renderer, device, queue, encoder, target, rt, size, clear) {
+        rt.frame.clear_default_ui_prepared();
+        return;
+    }
+    let shadow_matches = renderer
+        .core
+        .held_instances(rt.paint_count(), rt.instances.len())
+        .is_some();
+    if rt.frame.take_default_ui_prepared(shadow_matches) {
+        renderer.draw(encoder, target, clear);
         return;
     }
     {
@@ -159,6 +168,7 @@ impl<S: 'static> Frame<'_, S> {
     /// directly so only `f.rt` is borrowed.
     #[inline]
     pub fn prepare_ui(&mut self) {
+        self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         let (clock_before, outlines_before) = (
@@ -186,6 +196,7 @@ impl<S: 'static> Frame<'_, S> {
     /// [`Runtime::paint_buffers_mut`](crate::Runtime::paint_buffers_mut).
     #[inline]
     pub fn prepare_ui_lists(&mut self, lists: &[&[Instance]]) -> Vec<std::ops::Range<u32>> {
+        self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
         let (clock_before, outlines_before) = (
