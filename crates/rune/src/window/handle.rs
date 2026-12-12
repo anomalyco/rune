@@ -41,66 +41,44 @@ pub(super) const fn decode_minimized(raw: u8) -> Option<bool> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PlatformMinimized {
-    /// Live backend answer (`Some(bool)` or `None` when unsupported/unavailable).
-    Live(Option<bool>),
-    /// Backend cannot be queried live from this thread (macOS off-main-thread); read atomic cache.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    UseCache,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct MinimizedContext {
+pub(super) struct MinimizedFlags {
     pub(super) closed: bool,
     pub(super) shown: bool,
     pub(super) non_winit: bool,
-    pub(super) has_window: bool,
     pub(super) panel: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MinimizedStrategy {
+    /// Read the atomic cache directly without upgrading `Weak<Window>` (macOS off-main-thread).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    CachedOnly,
+    /// Query the live platform backend (Win32 HWND, macOS main thread, X11 on demand, or None).
+    Live,
+}
+
 pub(super) fn resolve_minimized_state(
-    ctx: MinimizedContext,
+    flags: MinimizedFlags,
+    strategy: MinimizedStrategy,
     cache: &std::sync::atomic::AtomicU8,
-    query: impl FnOnce() -> PlatformMinimized,
+    query_live: impl FnOnce() -> Option<bool>,
 ) -> Option<bool> {
-    if ctx.closed || !ctx.shown || ctx.non_winit || !ctx.has_window {
+    if flags.closed || !flags.shown || flags.non_winit {
         return None;
     }
-    if ctx.panel {
+    if flags.panel {
         return Some(false);
     }
-    match query() {
-        PlatformMinimized::Live(value) => {
+    match strategy {
+        MinimizedStrategy::CachedOnly => decode_minimized(cache.load(Ordering::Acquire)),
+        MinimizedStrategy::Live => {
+            let value = query_live();
             if let Some(minimized) = value {
                 cache.store(encode_minimized(Some(minimized)), Ordering::Release);
             }
             value
         }
-        PlatformMinimized::UseCache => decode_minimized(cache.load(Ordering::Acquire)),
-    }
-}
-
-fn query_platform_minimized(window: &Window) -> PlatformMinimized {
-    #[cfg(target_os = "windows")]
-    {
-        PlatformMinimized::Live(crate::platform::win32::is_minimized(window))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        match crate::platform::macos::is_minimized_on_main(window) {
-            Some(live) => PlatformMinimized::Live(live),
-            None => PlatformMinimized::UseCache,
-        }
-    }
-    #[cfg(x11)]
-    {
-        PlatformMinimized::Live(window.is_minimized())
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", x11)))]
-    {
-        let _ = window;
-        PlatformMinimized::Live(None)
     }
 }
 
@@ -138,6 +116,9 @@ pub(crate) struct NativeWindow {
     pub(super) tool_window: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) skip_taskbar: AtomicBool,
+    /// Raw Win32 `HWND` published on the UI thread for lock-free cross-thread `IsIconic` queries.
+    #[cfg(target_os = "windows")]
+    pub(super) hwnd: std::sync::atomic::AtomicIsize,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
     pub(super) residency: frame::ResidencyCell,
@@ -157,30 +138,45 @@ impl NativeWindow {
     }
 
     pub(crate) fn query_minimized(&self) -> Option<bool> {
-        let closed = self.closed.load(Ordering::Acquire);
-        let shown = self.shown.load(Ordering::Acquire);
-        let non_winit = self.non_winit.load(Ordering::Acquire);
-        if closed || !shown || non_winit {
-            return None;
+        let flags = MinimizedFlags {
+            closed: self.closed.load(Ordering::Acquire),
+            shown: self.shown.load(Ordering::Acquire),
+            non_winit: self.non_winit.load(Ordering::Acquire),
+            panel: self.panel.load(Ordering::Acquire),
+        };
+        #[cfg(target_os = "macos")]
+        let strategy = if crate::platform::macos::is_main_thread() {
+            MinimizedStrategy::Live
+        } else {
+            MinimizedStrategy::CachedOnly
+        };
+        #[cfg(not(target_os = "macos"))]
+        let strategy = MinimizedStrategy::Live;
+        resolve_minimized_state(flags, strategy, &self.minimized, || {
+            self.query_live_minimized()
+        })
+    }
+
+    fn query_live_minimized(&self) -> Option<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::platform::win32::is_hwnd_minimized(self.hwnd.load(Ordering::Acquire))
         }
-        let window = self.live_window();
-        let panel = self.panel.load(Ordering::Acquire);
-        resolve_minimized_state(
-            MinimizedContext {
-                closed,
-                shown,
-                non_winit,
-                has_window: window.is_some(),
-                panel,
-            },
-            &self.minimized,
-            || {
-                let Some(window) = window.as_deref() else {
-                    return PlatformMinimized::Live(None);
-                };
-                query_platform_minimized(window)
-            },
-        )
+        #[cfg(target_os = "macos")]
+        {
+            // Only reached on the AppKit main thread (`MinimizedStrategy::Live`), so upgrading
+            // and dropping `Arc<Window>` stays on the main thread and cannot deadlock `Drop`.
+            let window = self.live_window()?;
+            crate::platform::macos::is_minimized_on_main(&window)?
+        }
+        #[cfg(x11)]
+        {
+            self.live_window()?.is_minimized()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", x11)))]
+        {
+            None
+        }
     }
 }
 
@@ -389,10 +385,21 @@ impl WindowHandle {
         self.native.shown.store(shown, Ordering::Release);
     }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn clear_minimized_cache(&self) {
+        self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
+    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn clear_minimized_state(&self) {
         self.native.shown.store(false, Ordering::Release);
         self.native.panel.store(false, Ordering::Release);
         self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        self.native.hwnd.store(0, Ordering::Release);
+    }
+    #[cfg(target_os = "windows")]
+    pub(super) fn set_win32_hwnd(&self, window: &Window) {
+        let raw = crate::platform::win32::hwnd(window).map_or(0, |h| h as isize);
+        self.native.hwnd.store(raw, Ordering::Release);
     }
     #[cfg(target_os = "macos")]
     pub(super) fn attach_macos_minimized(

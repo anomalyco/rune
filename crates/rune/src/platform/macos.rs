@@ -210,6 +210,11 @@ pub(crate) fn is_panel(window: &winit::window::Window) -> bool {
     ns_window(window).is_some_and(|w| is_panel_object(&w))
 }
 
+/// Whether the caller is currently executing on the AppKit main thread.
+pub(crate) fn is_main_thread() -> bool {
+    MainThreadMarker::new().is_some()
+}
+
 /// Queries `NSWindow.isMiniaturized` directly when called on the AppKit main thread.
 ///
 /// Returns `Some(Some(minimized))` on the main thread when the window has a live `NSWindow`,

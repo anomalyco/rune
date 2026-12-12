@@ -106,6 +106,7 @@ impl Host {
                 w.native.native_views.detach_all();
                 self.menus.detach_window();
                 self.app.rt_mut().set_has_native_menubar(false);
+                self.native_handle.clear_minimized_state();
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }
@@ -318,7 +319,9 @@ impl Host {
         self.idle_inhibit.release();
         self.recover_wake.disconnect();
         self.life.hide(crate::platform::reopen::stamp);
+        self.shared.set_visible(false);
         self.native_handle.set_shown(false);
+        self.native_handle.clear_minimized_cache();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
         self.land_opacity();

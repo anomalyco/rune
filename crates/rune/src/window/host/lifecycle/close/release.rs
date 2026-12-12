@@ -44,6 +44,7 @@ impl Host {
             self.menus.detach_window();
             self.app.rt_mut().set_has_native_menubar(false);
         }
+        self.native_handle.clear_minimized_state();
         self.win = None;
         self.app.rt_mut().set_render_tier(None);
         #[cfg(target_os = "macos")]
@@ -166,6 +167,7 @@ impl Host {
                     self.menus.detach_window();
                     self.app.rt_mut().set_has_native_menubar(false);
                 }
+                self.native_handle.clear_minimized_state();
                 self.win = None;
                 self.clear_native_handle();
                 #[cfg(target_os = "windows")]
