@@ -12,7 +12,7 @@ use crate::present::{
 };
 use crate::runtime::scroll_mode::{self, Event as ModeEvent, ScrollMode};
 use crate::runtime::scroll_nudge::Nudge;
-use crate::runtime::scroll_touch::TouchScroll;
+use crate::runtime::scroll_touch::{TOUCH_END_COAST_VEL, TouchScroll};
 use crate::runtime::{AnimSource, RuntimeCore, SCROLL_DECAY, XMotion};
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -210,7 +210,7 @@ impl RuntimeCore {
             return Err(PoseRejectReason::UnsupportedSubtree);
         }
         let v = if horizontal { st.x.coast() } else { st.coast() };
-        if !v.is_finite() || v.abs() <= 1.0 {
+        if !v.is_finite() || v.abs() < TOUCH_END_COAST_VEL {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let other_axis_idle = if horizontal {
@@ -355,7 +355,7 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
-        if next_v.abs() <= 1.0 {
+        if next_v.abs() < TOUCH_END_COAST_VEL {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let (next_x, next_y) = if horizontal {

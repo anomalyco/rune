@@ -23,3 +23,5 @@ pub(super) mod x;
 
 #[cfg(test)]
 mod overscroll_tests;
+#[cfg(test)]
+mod touch_coast_tests;

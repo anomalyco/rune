@@ -16,6 +16,10 @@ pub(in crate::runtime) const CATCH_MOMENTUM_VEL: f32 = 120.0;
 /// Minimum distance past `[0.0, max]` (logical pt) that counts as actively overscrolled or
 /// rebounding when catching a viewport on touch-down.
 const CATCH_OVERSCROLL_EPS: f64 = 0.5;
+/// Minimum in-bounds coast velocity (logical pt/s) below which momentum scrolling stops,
+/// matching iOS `UIScrollView`'s ~10 pt/s cutoff and eliminating sub-pixel tail creep.
+/// Overscroll edge returns still settle flush to the edge (`< 0.1 pt` and `< 1.0 pt/s`).
+pub(in crate::runtime) const TOUCH_END_COAST_VEL: f32 = 10.0;
 
 /// A scroll viewport that was actively coasting or rebounding when a finger landed on it,
 /// captured before `TouchEvent::Down` halts its motion.
@@ -509,6 +513,9 @@ impl RuntimeCore {
                             } else {
                                 *offset = next;
                                 v *= decay;
+                                if *offset >= 0.0 && *offset <= max && v.abs() < TOUCH_END_COAST_VEL {
+                                    v = 0.0;
+                                }
                             }
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
