@@ -158,12 +158,16 @@ impl RuntimeCore {
         if in_vp {
             self.pointer.set_left(false);
         }
+        // Retained hit testing depends on `present_event_time_s()` and presenter frames
+        // independently of `commit_gen`, so never reuse a cached hit while retained layers
+        // are active.
+        let retained_active = self.paint.has_active_retained_layers();
         let known_top = if emit_move {
             let top = self.top_hit(x, y);
             if let Some(t) = top {
                 self.queue_pointer_move_hits(x, y, t);
             }
-            Some(top)
+            (!retained_active).then_some(top)
         } else {
             None
         };
@@ -239,7 +243,10 @@ impl RuntimeCore {
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);
         if claimed {
             self.pointer.long_press.disarm_mouse();
-            self.refresh_hover_with_top(x, y, known_top);
+            let claim_top = (!self.paint.has_active_retained_layers())
+                .then_some(known_top)
+                .flatten();
+            self.refresh_hover_with_top(x, y, claim_top);
         }
         let runtime_now = self.input_clock();
         let event_time = self.pointer.touch.event_time;
@@ -431,7 +438,10 @@ impl RuntimeCore {
         }
         let known_top = if self.pointer.left() || self.pointer.pos.is_none() {
             Some(None)
-        } else if self.pointer.pos == Some((x, y)) && self.commit.commit_gen() == prev_commit_gen {
+        } else if !self.paint.has_active_retained_layers()
+            && self.pointer.pos == Some((x, y))
+            && self.commit.commit_gen() == prev_commit_gen
+        {
             known_hover_top
         } else {
             None

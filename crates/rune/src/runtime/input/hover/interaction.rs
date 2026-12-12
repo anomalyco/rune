@@ -135,15 +135,30 @@ impl RuntimeCore {
             return false;
         }
         let top = known_top.unwrap_or_else(|| self.pos_top());
-        let mut candidates = std::mem::take(&mut self.pointer.hover_hold.candidates);
+        // Preserve pending precomputed `candidates` when `refresh_hover_for_build` has already
+        // armed `flips_ready` for the upcoming `update_interaction` pass.
+        let reuse_candidates = !self.pointer.hover_hold.flips_ready;
+        let mut candidates = if reuse_candidates {
+            std::mem::take(&mut self.pointer.hover_hold.candidates)
+        } else {
+            Vec::new()
+        };
         let mut shared = std::mem::take(&mut self.pointer.hover_hold.shared_hovered);
-        self.fill_candidates(top, None, &mut candidates);
-        self.fill_shared_hovered(top, &candidates, &mut shared);
-        let changed = self.interaction_changes_in(top, &candidates, &shared);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.fill_candidates(top, None, &mut candidates);
+            self.fill_shared_hovered(top, &candidates, &mut shared);
+            self.interaction_changes_in(top, &candidates, &shared)
+        }));
         shared.clear();
         self.pointer.hover_hold.shared_hovered = shared;
-        self.pointer.hover_hold.candidates = candidates;
-        changed
+        if reuse_candidates {
+            candidates.clear();
+            self.pointer.hover_hold.candidates = candidates;
+        }
+        match res {
+            Ok(changed) => changed,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     fn interaction_changes_in(
