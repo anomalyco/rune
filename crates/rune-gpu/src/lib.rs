@@ -420,3 +420,80 @@ pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTim
         None
     }
 }
+
+/// Rust-heap breakdown gauge tracking CPU-side `wgpu` device, pipeline, shader-module, layout,
+/// sampler, and pipeline-cache bookkeeping structures retained across `rune-gpu` and `rune-render`
+/// (strictly separate from `GpuLogical` VRAM/unified-memory allocations).
+pub static WGPU_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.gpu.wgpu_cpu");
+
+/// Conservative per-device CPU-side Rust-heap bytes for opaque `wgpu-core` / `wgpu-hal` device
+/// hub, tracker, and suballocator bookkeeping (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_DEVICE_BYTES: usize = 128 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes per retained `wgpu::RenderPipeline` (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_PIPELINE_BYTES: usize = 16 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes per distinct retained `wgpu::ShaderModule`
+/// (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_SHADER_MODULE_BYTES: usize = 32 * 1024;
+
+/// Conservative CPU-side Rust-heap bytes per retained `wgpu::BindGroupLayout` or
+/// `wgpu::PipelineLayout` (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_LAYOUT_BYTES: usize = 1024;
+
+/// Conservative CPU-side Rust-heap bytes per retained `wgpu::Sampler` (`rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_SAMPLER_BYTES: usize = 512;
+
+/// Conservative CPU-side Rust-heap bytes for an open `wgpu::PipelineCache` Rust wrapper and
+/// coordinator bookkeeping (excludes off-heap driver mmaps; `rune.gpu.wgpu_cpu`).
+#[doc(hidden)]
+pub const WGPU_CPU_PIPELINE_CACHE_BYTES: usize = 4 * 1024;
+
+/// Creates an empty [`procwatch::Lease`] bound to [`WGPU_CPU_GAUGE`].
+#[doc(hidden)]
+pub const fn wgpu_cpu_lease() -> procwatch::Lease {
+    procwatch::Lease::empty(&WGPU_CPU_GAUGE)
+}
+
+#[cfg(test)]
+mod wgpu_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn wgpu_cpu_gauge_is_heap_kind_and_leases_balance_without_underflow() {
+        assert_eq!(WGPU_CPU_GAUGE.name(), "rune.gpu.wgpu_cpu");
+        assert_eq!(WGPU_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+        let mut lease_a = wgpu_cpu_lease();
+        let mut lease_b = wgpu_cpu_lease();
+        assert_eq!((lease_a.bytes(), lease_b.bytes()), (0, 0));
+
+        let target_a = WGPU_CPU_DEVICE_BYTES + WGPU_CPU_PIPELINE_BYTES * 2;
+        let target_b = WGPU_CPU_SHADER_MODULE_BYTES + WGPU_CPU_LAYOUT_BYTES;
+        lease_a.set(target_a);
+        lease_b.set(target_b);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease_a.bytes(), target_a);
+            assert_eq!(lease_b.bytes(), target_b);
+            assert!(WGPU_CPU_GAUGE.get() >= (target_a + target_b) as i64);
+        }
+
+        lease_a.set(WGPU_CPU_DEVICE_BYTES);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease_a.bytes(), WGPU_CPU_DEVICE_BYTES);
+            assert!(WGPU_CPU_GAUGE.get() >= (WGPU_CPU_DEVICE_BYTES + target_b) as i64);
+        }
+
+        drop(lease_a);
+        if procwatch::gauges_enabled() {
+            assert!(WGPU_CPU_GAUGE.get() >= target_b as i64);
+        }
+        drop(lease_b);
+        assert!(WGPU_CPU_GAUGE.get() >= 0, "rune.gpu.wgpu_cpu must never underflow");
+    }
+}

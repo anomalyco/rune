@@ -47,3 +47,80 @@ fn dx12_trim_skips_in_flight_builds_and_excludes_new_ones_until_clear() {
     });
     assert!(cleared && cache.shader_builds.try_read().is_ok());
 }
+
+fn test_device_id(n: usize) -> super::DeviceId {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        super::DeviceId::Hal(n)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        super::DeviceId::WebGpu(n as u64)
+    }
+}
+
+#[test]
+fn wgpu_cpu_gauge_tracks_device_lifecycle_entries_and_eviction_without_drift() {
+    use super::{DevicePipelineCache, ElementShaderPipelineKey, Store};
+    use std::sync::Arc;
+
+    assert_eq!(rune_gpu::WGPU_CPU_GAUGE.name(), "rune.gpu.wgpu_cpu");
+    assert_eq!(rune_gpu::WGPU_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    assert_eq!(Store::default().wgpu_cpu_bytes(false), 0);
+    assert_eq!(Store::default().wgpu_cpu_bytes(true), rune_gpu::WGPU_CPU_DEVICE_BYTES);
+
+    let dummy = DevicePipelineCache::new(None);
+    assert_eq!(dummy.wgpu_cpu_leased_bytes(), 0);
+    drop(dummy);
+
+    let cache_a = DevicePipelineCache::new(Some(test_device_id(0xA1)));
+    let cache_b = DevicePipelineCache::new(Some(test_device_id(0xB2)));
+    if procwatch::gauges_enabled() {
+        assert_eq!(cache_a.wgpu_cpu_leased_bytes(), rune_gpu::WGPU_CPU_DEVICE_BYTES);
+        assert_eq!(cache_b.wgpu_cpu_leased_bytes(), rune_gpu::WGPU_CPU_DEVICE_BYTES);
+        assert!(
+            rune_gpu::WGPU_CPU_GAUGE.get()
+                >= (cache_a.wgpu_cpu_leased_bytes() + cache_b.wgpu_cpu_leased_bytes()) as i64
+        );
+    }
+
+    // Populating failed element-shader LRU entries and watchers grows the leased container bytes.
+    let wake = rune_core::live::Wake::new(Arc::new(|| {}));
+    for i in 0..8u64 {
+        cache_a.put_element_shader_failed(ElementShaderPipelineKey {
+            content_hash: i + 1,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        });
+    }
+    cache_a.sync_element_shader_watchers(
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        &[101, 102, 103, 104],
+        &wake,
+    );
+    let grown_a = cache_a.wgpu_cpu_leased_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(
+            grown_a > rune_gpu::WGPU_CPU_DEVICE_BYTES,
+            "cache mutations must grow rune.gpu.wgpu_cpu lease (got {grown_a})",
+        );
+        assert!(
+            rune_gpu::WGPU_CPU_GAUGE.get()
+                >= (grown_a + cache_b.wgpu_cpu_leased_bytes()) as i64
+        );
+    }
+
+    // Evicting releases cache_a's lease back to 0 without affecting cache_b, and repeat evict is
+    // idempotent.
+    cache_a.evict();
+    assert_eq!(cache_a.wgpu_cpu_leased_bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert!(rune_gpu::WGPU_CPU_GAUGE.get() >= cache_b.wgpu_cpu_leased_bytes() as i64);
+    }
+    cache_a.evict();
+    assert_eq!(cache_a.wgpu_cpu_leased_bytes(), 0);
+
+    // Dropping cache_b directly (without evict) also releases its lease cleanly with no underflow.
+    drop(cache_b);
+    drop(cache_a);
+    assert!(rune_gpu::WGPU_CPU_GAUGE.get() >= 0, "rune.gpu.wgpu_cpu must never underflow");
+}

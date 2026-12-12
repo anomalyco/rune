@@ -1,5 +1,6 @@
 //! Rust-heap gauge (`rune.text.shaper`) tracking live `parley_engine::Shaper` caches across
-//! `parley::LayoutContext` commit, reset, trim, rest, and drop with zero per-shape overhead.
+//! `parley::LayoutContext` active shaping, commit, reset, trim, rest, and drop with zero overhead
+//! on cache hits and when gauges are disabled.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
@@ -29,6 +30,20 @@ pub(crate) fn sync_shaper_gauge() {
     }
 }
 
+/// Lock-free change-checked refresh invoked when `TrackedLayoutCx` is mutably borrowed for active
+/// cold shaping: skips `SHAPER_GAUGE_LOCK` whenever `parley_engine::Shaper`'s live total already
+/// matches `SHAPER_GAUGE` (two relaxed atomic loads), and compiles out when gauges are disabled.
+#[inline]
+fn sync_shaper_gauge_if_changed() {
+    if !procwatch::gauges_enabled() {
+        return;
+    }
+    let bytes = parley_engine::Shaper::total_retained_bytes();
+    if i64::try_from(bytes).ok() != Some(SHAPER_GAUGE.get()) {
+        sync_shaper_gauge();
+    }
+}
+
 struct ShaperGaugeDrop;
 
 impl Drop for ShaperGaugeDrop {
@@ -37,8 +52,9 @@ impl Drop for ShaperGaugeDrop {
     }
 }
 
-/// `parley::LayoutContext` wrapper that refreshes `rune.text.shaper` on reset and drop (after
-/// the inner `Shaper`'s own `Drop` subtracts its retained bytes) with zero per-shape overhead.
+/// `parley::LayoutContext` wrapper that refreshes `rune.text.shaper` across active shaping,
+/// reset, and drop (after the inner `Shaper`'s own `Drop` subtracts its retained bytes) with zero
+/// overhead on layout cache hits and when gauges are disabled.
 pub(crate) struct TrackedLayoutCx {
     cx: parley::LayoutContext<Ink>,
     _sync_on_drop: ShaperGaugeDrop,
@@ -66,5 +82,58 @@ impl Deref for TrackedLayoutCx {
 
 impl DerefMut for TrackedLayoutCx {
     #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.cx }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        sync_shaper_gauge_if_changed();
+        &mut self.cx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TextStyle, TextSystem};
+
+    #[test]
+    fn shaper_gauge_syncs_during_active_shaping_and_balances_without_underflow() {
+        assert_eq!(SHAPER_GAUGE.name(), "rune.text.shaper");
+        assert_eq!(SHAPER_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+        let mut text = TextSystem::default();
+        let _ = text.layout_rich(
+            "Active shaper gauge warm-up alpha",
+            &[],
+            TextStyle::new(14.0, 400.0),
+            1.0,
+            None,
+        );
+        // Second cold shape enters `TrackedLayoutCx::deref_mut` without calling `end_commit()`,
+        // refreshing `SHAPER_GAUGE` live from `parley_engine::Shaper::total_retained_bytes()`.
+        let _ = text.layout_rich(
+            "Active shaper gauge probe beta",
+            &[],
+            TextStyle::new(16.0, 400.0),
+            1.0,
+            None,
+        );
+        if procwatch::gauges_enabled() {
+            assert!(
+                SHAPER_GAUGE.get() > 0,
+                "rune.text.shaper must update during active shaping before end_commit",
+            );
+        }
+
+        sync_shaper_gauge();
+        if procwatch::gauges_enabled() {
+            assert!(SHAPER_GAUGE.get() > 0);
+        }
+
+        text.rest();
+        drop(text);
+
+        let mut lcx = TrackedLayoutCx::new();
+        lcx.reset();
+        drop(lcx);
+        sync_shaper_gauge();
+        assert!(SHAPER_GAUGE.get() >= 0, "rune.text.shaper must never underflow");
+    }
 }

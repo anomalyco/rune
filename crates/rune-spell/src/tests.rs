@@ -834,3 +834,118 @@ fn hunspell_misspelled_with_matches_direct_spellbook_parity() {
     let bad: Vec<&str> = via_predicate.iter().map(|&(a, b)| &text[a..b]).collect();
     assert_eq!(bad, vec!["miss", "or", "teh", "wrld"]);
 }
+
+#[test]
+fn words_overflow_shrinks_backing_capacity_and_tracks_spell_caches_gauge() {
+    assert_eq!(SPELL_CACHES_GAUGE.name(), "rune.spell.caches");
+    assert_eq!(SPELL_CACHES_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+    let mut w = Words::default();
+    assert_eq!(w.backing_bytes(), 0);
+    assert_eq!(w.gauge.bytes(), 0);
+
+    for i in 0..=MAX_WORDS {
+        w.insert_line(i as u64, Box::from(&[(0u32, 3u32)][..]));
+        w.insert_known(format!("word{i}").into_boxed_str(), Box::from(&[(0u32, 4u32)][..]));
+    }
+    w.sync_gauge();
+
+    let peak_lines_cap = w.lines.capacity();
+    let peak_known_cap = w.known.capacity();
+    let peak_bytes = w.backing_bytes();
+    assert!(peak_lines_cap >= MAX_WORDS, "lines table grew past MAX_WORDS");
+    assert!(peak_known_cap >= MAX_WORDS, "known table grew past MAX_WORDS");
+    assert!(peak_bytes > 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(w.gauge.bytes(), peak_bytes);
+        assert!(SPELL_CACHES_GAUGE.get() >= peak_bytes as i64);
+    }
+
+    w.clear_lines_if_over();
+    w.clear_known_if_over(1);
+    w.sync_gauge();
+
+    assert!(w.lines.is_empty());
+    assert!(w.known.is_empty());
+    assert!(
+        w.lines.capacity() <= RESET_CAPACITY * 2,
+        "lines capacity must shrink after hitting MAX_WORDS (got {}, peak {})",
+        w.lines.capacity(),
+        peak_lines_cap,
+    );
+    assert!(
+        w.known.capacity() <= RESET_CAPACITY * 2,
+        "known capacity must shrink after hitting MAX_WORDS (got {}, peak {})",
+        w.known.capacity(),
+        peak_known_cap,
+    );
+    let shrunk_bytes = w.backing_bytes();
+    assert!(
+        shrunk_bytes < peak_bytes / 10,
+        "shrunk backing bytes ({shrunk_bytes}) must drop sharply from peak ({peak_bytes})",
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(w.gauge.bytes(), shrunk_bytes);
+        assert!(SPELL_CACHES_GAUGE.get() >= shrunk_bytes as i64);
+    }
+
+    // Large `asked` burst shrinks cleanly once pending words drain back.
+    for i in 0..(RESET_CAPACITY * 6) {
+        w.insert_asked(format!("pending{i}").into_boxed_str());
+    }
+    let peak_asked_cap = w.asked.capacity();
+    assert!(peak_asked_cap > RESET_CAPACITY * 2);
+    for i in 0..(RESET_CAPACITY * 6) {
+        w.remove_asked(&format!("pending{i}"));
+    }
+    w.shrink_asked();
+    w.sync_gauge();
+    assert_eq!(w.asked.capacity(), 0, "empty oversized asked set must drop its bucket table");
+
+    drop(w);
+    assert!(SPELL_CACHES_GAUGE.get() >= 0, "rune.spell.caches must never underflow");
+}
+
+#[test]
+fn checked_cache_and_worker_done_queue_balance_spell_caches_gauge() {
+    let mut checked = CheckedCache::default();
+    for i in 0..=256u64 {
+        checked.entries.insert(i, Rc::from(&[(0usize, 3usize)][..]));
+    }
+    checked.sync_gauge();
+    let checked_bytes = checked.backing_bytes();
+    assert!(checked_bytes > 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(checked.gauge.bytes(), checked_bytes);
+        assert!(SPELL_CACHES_GAUGE.get() >= checked_bytes as i64);
+    }
+
+    checked.clear_overflow();
+    assert!(checked.entries.is_empty());
+    assert_eq!(checked.entries.capacity(), 0, "overflowed CHECKED must release bucket table");
+    assert_eq!(checked.backing_bytes(), 0);
+    assert_eq!(checked.gauge.bytes(), 0);
+    drop(checked);
+
+    let mut done = worker::DoneQueue::new();
+    done.push_batch(
+        1,
+        vec![
+            (Box::<str>::from("teh"), Box::from(&[(0u32, 3u32)][..])),
+            (Box::<str>::from("wrld"), Box::from(&[(0u32, 4u32)][..])),
+        ],
+    );
+    let done_bytes = done.backing_bytes();
+    assert!(done_bytes > 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(done.gauge.bytes(), done_bytes);
+        assert!(SPELL_CACHES_GAUGE.get() >= done_bytes as i64);
+    }
+
+    let taken = done.take_all();
+    assert_eq!(taken.len(), 2);
+    assert_eq!(done.backing_bytes(), 0);
+    assert_eq!(done.gauge.bytes(), 0);
+    drop(done);
+    assert!(SPELL_CACHES_GAUGE.get() >= 0, "rune.spell.caches must never underflow");
+}
