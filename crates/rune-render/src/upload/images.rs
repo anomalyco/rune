@@ -24,6 +24,8 @@ impl Renderer {
     }
 
     fn upload_images_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
+        #[cfg(target_arch = "wasm32")]
+        crate::upload::head_control::drain_deferred_wasm_releases();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
         self.uploads.pinned_budget_atlases.pin(images.atlas_id());
         #[cfg(not(target_arch = "wasm32"))]
