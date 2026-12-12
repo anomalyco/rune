@@ -377,7 +377,7 @@ impl AnimationStore {
     }
 
     pub(super) fn free_track(&mut self, t: usize) {
-        if !self.t_meta[t].alive {
+        if !self.t_meta[t].is_alive() {
             return;
         }
         let l0 = self.t_lane0[t] as usize;
@@ -395,7 +395,7 @@ impl AnimationStore {
         self.lane_free[n].push(l0 as u32);
         // Removal cancels the animation: whoever waits on its completion hears so.
         self.take_token(t, false);
-        self.t_meta[t].alive = false;
+        self.t_meta[t].mark_dead();
         self.track_free.push(t as u32);
     }
 }

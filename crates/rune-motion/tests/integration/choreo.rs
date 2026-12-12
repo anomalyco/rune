@@ -292,11 +292,12 @@ fn choreography_first_use_syncs_scene_across_properties_and_follow_up_steps() {
 fn choreography_first_use_handles_completion_delay_impulse_and_frozen_clock() {
     let token_node = NodeId(10);
     let delayed_node = NodeId(11);
+    let op_delayed_node = NodeId(14);
     let impulse_node = NodeId(12);
     let frozen_node = NodeId(13);
 
     let mut scene = Scene::new();
-    for id in [token_node, delayed_node, impulse_node, frozen_node] {
+    for id in [token_node, delayed_node, op_delayed_node, impulse_node, frozen_node] {
         scene.insert(id, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
     }
     scene.set_time_scale(frozen_node, 0.0);
@@ -311,9 +312,15 @@ fn choreography_first_use_handles_completion_delay_impulse_and_frozen_clock() {
                 1.5,
                 Spring::new(0.2, 0.0).velocity(Velocity::Uniform(6.0)),
             )
+            .animate(
+                op_delayed_node,
+                prop::SCALE,
+                1.35,
+                Spring::new(0.2, 0.0).delay(0.5),
+            )
             .animate(frozen_node, prop::SCALE, 1.75, Spring::new(0.2, 0.0));
     });
-    ch.step(Cue::at(0.5), |ops| {
+    let delayed_step = ch.step(Cue::at(0.5), |ops| {
         ops.animate(delayed_node, prop::SCALE, 1.25, Spring::new(0.2, 0.0));
     });
 
@@ -338,18 +345,82 @@ fn choreography_first_use_handles_completion_delay_impulse_and_frozen_clock() {
         "first-use velocity impulse is touched once without duplicate set_touched entry"
     );
     assert_eq!(scene.presented(token_node).unwrap().transform.scale.x, 1.5);
-    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.25);
     assert_eq!(scene.presented(frozen_node).unwrap().transform.scale.x, 1.75);
 
-    // Impulse animates away from 1.5 before settling back to 1.5.
-    scene.frame_at(0.13);
+    // Delayed first-use cues scheduled for 0.6 s must NOT publish early at 0.1 s or 0.59 s.
+    assert!(ch.start_time(delayed_step).is_none());
+    assert_eq!(scene.store().get(delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.0);
+    assert_eq!(scene.store().get(op_delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.0);
+    assert!(!ch.is_done(scene.store()));
+
+    // Impulse animates away from 1.5 while delayed first-use cues remain untouched.
+    scene.set_time(0.13);
+    ch.tick(scene.store_mut());
+    scene.frame();
     assert!(
         scene.presented(impulse_node).unwrap().transform.scale.x > 1.54,
         "velocity impulse visibly overshoots: {}",
         scene.presented(impulse_node).unwrap().transform.scale.x
     );
-    scene.frame_at(2.0);
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.0);
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.0);
+
+    // Just before the 0.6 s deadline: still untouched in both store and scene.
+    scene.set_time(0.59);
+    ch.tick(scene.store_mut());
+    scene.frame();
+    assert_eq!(scene.store().get(delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.0);
+    assert_eq!(scene.store().get(op_delayed_node, prop::SCALE), None);
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.0);
+    assert!(!ch.is_done(scene.store()));
+
+    // At the 0.6 s deadline: both delayed first-use cues fire and sync to Scene immediately.
+    scene.set_time(0.6);
+    ch.tick(scene.store_mut());
+    scene.frame();
+    assert!(ch.start_time(delayed_step).is_some());
+    assert_eq!(scene.store().get(delayed_node, prop::SCALE), Some(1.25));
+    assert_eq!(scene.presented(delayed_node).unwrap().transform.scale.x, 1.25);
+    assert_eq!(scene.store().get(op_delayed_node, prop::SCALE), Some(1.35));
+    assert_eq!(scene.presented(op_delayed_node).unwrap().transform.scale.x, 1.35);
+
+    scene.set_time(2.0);
+    ch.tick(scene.store_mut());
+    scene.frame();
+    assert!(ch.is_done(scene.store()));
     assert!((scene.presented(impulse_node).unwrap().transform.scale.x - 1.5).abs() < 1e-3);
+}
+
+#[test]
+fn seeded_store_track_survives_idle_shrink_to_live_and_springs_mid_flight() {
+    let node = NodeId(30);
+    let mut scene = Scene::new();
+    scene.insert(node, NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 20.0)), Mount::Initial);
+    scene.store_mut().set(node, prop::SCALE, 1.0);
+    scene.frame_at(0.0);
+
+    // Idle compaction must not retire an explicitly seeded store track at base 1.0.
+    scene.shrink_to_live();
+    assert_eq!(scene.store().get(node, prop::SCALE), Some(1.0));
+
+    let mut ch = Choreography::new();
+    ch.step(Cue::now(), |ops| {
+        ops.animate(node, prop::SCALE, 1.5, Spring::new(0.2, 0.0));
+    });
+    scene.set_time(0.1);
+    ch.tick(scene.store_mut());
+    scene.frame();
+
+    scene.frame_at(0.15);
+    let mid = scene.presented(node).unwrap().transform.scale.x;
+    assert!(mid > 1.05 && mid < 1.45, "seeded scale must spring smoothly mid-flight, got {mid}");
+
+    scene.frame_at(2.0);
+    assert!(ch.is_done(scene.store()));
+    assert!((scene.presented(node).unwrap().transform.scale.x - 1.5).abs() < 1e-3);
 }
 
 #[test]

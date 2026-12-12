@@ -155,28 +155,80 @@ impl Ops {
         self
     }
 
+    fn has_missing_track(&self, store: &AnimationStore) -> bool {
+        self.ops.iter().any(|op| !store.has_raw(op.node, op.prop))
+    }
+
     fn apply(&self, store: &mut AnimationStore, delay: f32, set: bool, out: &mut Vec<(TrackId, u32)>) {
         out.reserve(self.ops.len());
-        for op in &self.ops {
-            let tg = &self.targets[op.first as usize..op.first as usize + op.lanes as usize];
-            let (t, created) = store.ensure(op.node, op.prop, op.class, tg);
-            let t = t as usize;
-            if set {
-                store.set_raw(t as u32, tg);
-            } else {
-                // `delay` is store time; the op's node may run on a scaled clock.
-                let k = store.node_time_scale(op.node);
-                let delay = if k > 0.0 { delay * k } else { delay };
-                let anim = Anim { delay: op.anim.delay + delay, ..op.anim };
-                let changed = store.animate_raw(t, tg, anim, None);
-                if created && !changed {
-                    store.mark_set_touched(t);
-                }
-            }
-            let id = store.id_of(t);
-            out.push((id, store.epoch(id).unwrap_or(0)));
+        for op_idx in 0..self.ops.len() {
+            out.push(self.apply_one(store, op_idx, delay, set, false));
         }
     }
+
+    fn apply_scheduled(
+        &self,
+        store: &mut AnimationStore,
+        delay: f32,
+        step: u32,
+        now: f64,
+        out: &mut Vec<(TrackId, u32)>,
+        pending: &mut Vec<DeferredOp>,
+    ) {
+        out.reserve(self.ops.len());
+        for (op_idx, op) in self.ops.iter().enumerate() {
+            if op.anim.delay > 0.0 && !store.has_raw(op.node, op.prop) {
+                pending.push(DeferredOp {
+                    step,
+                    op: op_idx as u32,
+                    remaining: f64::from(op.anim.delay),
+                    last_time: now,
+                });
+                continue;
+            }
+            out.push(self.apply_one(store, op_idx, delay, false, false));
+        }
+    }
+
+    fn apply_one(
+        &self,
+        store: &mut AnimationStore,
+        op_idx: usize,
+        delay: f32,
+        set: bool,
+        ignore_op_delay: bool,
+    ) -> (TrackId, u32) {
+        let op = self.ops[op_idx];
+        let tg = &self.targets[op.first as usize..op.first as usize + op.lanes as usize];
+        let (t, created) = store.ensure(op.node, op.prop, op.class, tg);
+        let t = t as usize;
+        if set {
+            store.set_raw(t as u32, tg);
+        } else {
+            // `delay` is store time; the op's node may run on a scaled clock.
+            let k = store.node_time_scale(op.node);
+            let delay = if k > 0.0 { delay * k } else { delay };
+            let base_delay = if ignore_op_delay { 0.0 } else { op.anim.delay };
+            let anim = Anim { delay: base_delay + delay, ..op.anim };
+            let changed = store.animate_raw(t, tg, anim, None);
+            if created && !changed {
+                store.mark_set_touched(t);
+            }
+        }
+        let id = store.id_of(t);
+        store.set_scene_owned(id, false);
+        (id, store.epoch(id).unwrap_or(0))
+    }
+}
+
+/// A first-use op with an explicit `op.anim.delay > 0.0` whose track must not be created until
+/// its node-clock delay elapses.
+#[derive(Clone, Copy, Debug)]
+struct DeferredOp {
+    step: u32,
+    op: u32,
+    remaining: f64,
+    last_time: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,6 +251,8 @@ struct Step {
 pub struct Choreography {
     steps: Vec<Step>,
     tracks: Vec<(TrackId, u32)>,
+    pending: Vec<DeferredOp>,
+    deferred_tracks: Vec<(u32, TrackId, u32)>,
     t0: Option<f64>,
 }
 
@@ -242,14 +296,19 @@ impl Choreography {
 
     /// Every step started and every track it animated has settled.
     pub fn is_done(&self, store: &AnimationStore) -> bool {
-        self.steps.iter().all(|s| matches!(s.state, State::Running { .. }))
+        self.pending.is_empty()
+            && self.steps.iter().all(|s| matches!(s.state, State::Running { .. }))
             && all_settled(store, &self.tracks)
+            && self.deferred_tracks.iter().all(|&(_, t, epoch)| {
+                store.is_settled(t) || store.epoch(t) != Some(epoch)
+            })
     }
 
     /// Starts every step whose cue is due or now known. Cheap when nothing is waiting.
     pub fn tick(&mut self, store: &mut AnimationStore) {
         let now = store.now();
         let t0 = *self.t0.get_or_insert(now);
+        self.tick_pending(store, now);
         loop {
             let mut progressed = false;
             for k in 0..self.steps.len() {
@@ -263,9 +322,21 @@ impl Choreography {
                 };
                 let Some(base) = base else { continue };
                 let at = (base + cue.delay as f64).max(t0 + cue.not_before as f64);
+                // First-use ops create their track at the target; wait until the cue's time
+                // arrives rather than publishing the target value ahead of schedule.
+                if at > now && self.steps[k].ops.has_missing_track(store) {
+                    continue;
+                }
                 let delay = (at - now).max(0.0) as f32;
                 let first = self.tracks.len() as u32;
-                self.steps[k].ops.apply(store, delay, false, &mut self.tracks);
+                self.steps[k].ops.apply_scheduled(
+                    store,
+                    delay,
+                    k as u32,
+                    now,
+                    &mut self.tracks,
+                    &mut self.pending,
+                );
                 let count = self.tracks.len() as u32 - first;
                 self.steps[k].state = State::Running { start: now + delay as f64, first, count };
                 progressed = true;
@@ -276,14 +347,61 @@ impl Choreography {
         }
     }
 
+    fn tick_pending(&mut self, store: &mut AnimationStore, now: f64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.pending.len() {
+            let d = &mut self.pending[i];
+            let op = self.steps[d.step as usize].ops.ops[d.op as usize];
+            let dt = (now - d.last_time).max(0.0);
+            d.last_time = now;
+            let k = f64::from(store.node_time_scale(op.node));
+            d.remaining -= dt * k;
+            if d.remaining <= 1e-12 {
+                let d = self.pending.swap_remove(i);
+                let (id, epoch) = self.steps[d.step as usize]
+                    .ops
+                    .apply_one(store, d.op as usize, 0.0, false, true);
+                self.deferred_tracks.push((d.step, id, epoch));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn cue_time(&self, store: &AnimationStore, s: StepId, when: When, now: f64) -> Option<f64> {
         let State::Running { start, first, count } = self.steps.get(s.0 as usize)?.state else { return None };
         let tracks = &self.tracks[first as usize..(first + count) as usize];
         match when {
             When::Started => Some(start),
             // A frozen step hasn't a known arrival yet: keep waiting.
-            When::Arrived => Some(arrival(store, tracks, start)).filter(|t| t.is_finite()),
-            When::Settled => all_settled(store, tracks).then_some(now),
+            When::Arrived => {
+                let mut end = arrival(store, tracks, start);
+                for &(_, t, _) in self.deferred_tracks.iter().filter(|&&(step, _, _)| step == s.0) {
+                    if let Some(t_end) = store.logical_end(t) {
+                        end = end.max(t_end);
+                    }
+                }
+                for d in self.pending.iter().filter(|d| d.step == s.0) {
+                    let op = self.steps[d.step as usize].ops.ops[d.op as usize];
+                    let k = f64::from(store.node_time_scale(op.node));
+                    if k == 0.0 {
+                        return None;
+                    }
+                    end = end.max(now + d.remaining / k);
+                }
+                Some(end).filter(|t| t.is_finite())
+            }
+            When::Settled => {
+                let settled = all_settled(store, tracks)
+                    && !self.pending.iter().any(|d| d.step == s.0)
+                    && self.deferred_tracks.iter().filter(|&&(step, _, _)| step == s.0).all(|&(_, t, epoch)| {
+                        store.is_settled(t) || store.epoch(t) != Some(epoch)
+                    });
+                settled.then_some(now)
+            }
         }
     }
 }

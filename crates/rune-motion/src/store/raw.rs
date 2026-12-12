@@ -74,6 +74,23 @@ impl AnimationStore {
         (t, true)
     }
 
+    #[inline]
+    pub(crate) fn has_raw(&self, node: NodeId, prop: PropId) -> bool {
+        self.index.contains_key(&(node.0, prop.0))
+    }
+
+    #[inline]
+    pub(crate) fn set_scene_owned(&mut self, id: TrackId, owned: bool) {
+        if self.contains(id) {
+            self.t_meta[id.index as usize].set_scene_owned(owned);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_scene_owned(&self, id: TrackId) -> bool {
+        self.contains(id) && self.t_meta[id.index as usize].is_scene_owned()
+    }
+
     /// Marks a dormant track as touched so the next `tick` reports it to `Scene::frame`.
     #[inline]
     pub(crate) fn mark_set_touched(&mut self, t: usize) {

@@ -140,7 +140,9 @@ impl AnimationStore {
             if created && !changed {
                 self.mark_set_touched(t);
             }
-            return Some(self.id_of(t));
+            let id = self.id_of(t);
+            self.set_scene_owned(id, false);
+            return Some(id);
         }
         self.cancel_track_pending(t);
         let mut at = self.time_of(t) + kf.delay as f64;
@@ -180,6 +182,8 @@ impl AnimationStore {
         }
         // Final segment: a spring keyframe may not have arrived when its slot ends; let it finish.
         self.commit_scheduled(t, at, 0);
-        Some(self.id_of(t))
+        let id = self.id_of(t);
+        self.set_scene_owned(id, false);
+        Some(id)
     }
 }

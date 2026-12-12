@@ -58,11 +58,18 @@ fn active_lane_compaction_preserves_external_choreography_and_track_ids() {
     assert!(choreo.start_time(s2).is_none(), "s2 must still wait after active lane compaction");
     scene.frame();
 
-    // Once s1 settles, s2 fires cleanly and reaches its exact target.
+    // Once s1 settles, s2 springs smoothly from its seeded 1.0 pose toward 1.5.
     scene.set_time(2.5);
     scene.frame();
+    assert!(scene.store().has(b, prop::SCALE), "seeded scale track survives active compaction");
     choreo.tick(scene.store_mut());
     assert!(choreo.start_time(s2).is_some(), "s2 starts once s1 settles");
+    scene.frame_at(2.55);
+    let mid_scale = scene.presented(b).unwrap().transform.scale.x;
+    assert!(
+        mid_scale > 1.05 && mid_scale < 1.45,
+        "s2 must spring smoothly from seeded 1.0 toward 1.5, got {mid_scale}"
+    );
     scene.frame_at(5.0);
     assert!(choreo.is_done(scene.store()), "choreography completes cleanly");
     assert!((scene.presented(a).unwrap().opacity - 0.2).abs() < 1e-3);
