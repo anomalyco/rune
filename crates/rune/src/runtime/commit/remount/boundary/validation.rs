@@ -495,19 +495,6 @@ pub(super) fn validate_boundary_style_and_spine(
     Ok(())
 }
 
-/// Runtime-owned record of the scrollport whose interior subtree passed `validate_interior_subtree`
-/// on an accepted committing bounded remount. Stored on `MemoCache` (never thread-local or keyed by
-/// raw addresses) and published only after `apply_plan` accepts the remount (never on `Retry` or
-/// fallback).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CleanScrollport {
-    pub(crate) scroll_id: NodeId,
-    pub(crate) scroll_taffy: SlotId,
-    pub(crate) commit: u64,
-    pub(crate) scroll_idx: usize,
-    pub(crate) scroll_end: usize,
-}
-
 #[inline]
 fn validate_interior_node(
     taffy: &LayoutEngine,

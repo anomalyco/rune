@@ -337,8 +337,23 @@ impl RuntimeCore {
         } else {
             0.0
         };
-        let focus_ring = (n.focus.fill.is_some() || n.focus.border.is_some() || n.focus.ring.is_some())
+        let focus_ring = (n.focus.fill.is_some() || n.focus.border.is_some())
             && self.focus_ring_visible(i);
+        let default_ring_for_i = (self.kbd.focus.keyboard() && self.focused_index() == Some(i))
+            .then(|| self.default_ring_owner())
+            .flatten();
+        let active_focus_ring = self.node_focus_ring(i, default_ring_for_i);
+        let has_outline = active_focus_ring
+            .or(v.outline)
+            .is_some_and(|ol| {
+                let a = if active_focus_ring.is_some() {
+                    ol.color.a
+                } else {
+                    self.color(n.id, P_OUTLINE, ol.color).a
+                };
+                ol.width > 0.0 && a > 0.0
+            })
+            || store.is_animating(n.id, P_OUTLINE);
         let has_fill = v.fill.a > 0.0
             || n.material.is_some()
             || store.is_animating(n.id, P_FILL)
@@ -366,7 +381,7 @@ impl RuntimeCore {
         [
             has_fill,
             has_border,
-            v.outline.is_some() || store.is_animating(n.id, P_OUTLINE) || (focus_ring && n.focus.ring.is_some()),
+            has_outline,
             v.gradient.is_some() || v.radial.is_some() || v.has_surface(),
             v.has_shape(),
             v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),

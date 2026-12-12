@@ -18,7 +18,7 @@ mod reads;
 mod solve;
 mod validation;
 pub(super) use solve::dirty_boundary_ancestors_to_root;
-pub(super) use validation::{CleanScrollport, validate_interior_subtree};
+pub(super) use validation::validate_interior_subtree;
 
 /// Runtime-level cross-boundary state captured before `Measurement` borrows `RuntimeCore`.
 #[derive(Clone, Debug, Default)]

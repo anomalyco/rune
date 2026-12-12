@@ -25,7 +25,6 @@ mod emit;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use boundary::CleanScrollport;
 pub(in crate::runtime) use boundary::RemountBoundaryEnv;
 use emit::{ListPlan, Plan};
 

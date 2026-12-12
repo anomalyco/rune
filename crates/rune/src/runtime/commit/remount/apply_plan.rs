@@ -604,7 +604,7 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let mut solved_boundary: Option<(usize, boundary::CleanScrollport)> = None;
+        let mut solved_boundary: Option<(usize, crate::memo::CleanScrollport)> = None;
         let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
             let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(

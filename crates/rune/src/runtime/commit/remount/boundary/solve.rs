@@ -197,7 +197,7 @@ impl Measurement<'_> {
         reused: &[memo_reuse::ReusedSpan],
         emit_boundary: EmitBoundary,
         env: &RemountBoundaryEnv,
-    ) -> Result<(usize, super::CleanScrollport), (RemountBoundaryBlocker, Option<usize>)> {
+    ) -> Result<(usize, crate::memo::CleanScrollport), (RemountBoundaryBlocker, Option<usize>)> {
         #[cfg(not(test))]
         let _ = env;
         let new_scroll_idx = emit_boundary.new_scroll_idx;
@@ -446,7 +446,7 @@ impl Measurement<'_> {
         propagate_spine_first_baseline(taffy, nodes, new_scroll_idx);
 
         let _ = any_kept;
-        let clean = super::CleanScrollport {
+        let clean = crate::memo::CleanScrollport {
             scroll_id: nodes[new_scroll_idx].id,
             scroll_taffy,
             commit: self.commits,
