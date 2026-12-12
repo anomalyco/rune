@@ -40,11 +40,9 @@ pub(crate) const fn pack_signal(generation: u64, tag: u64) -> u64 {
 #[inline]
 pub(crate) fn read_signal(signal: &AtomicU64, generation: u64) -> u64 {
     let raw = signal.load(Ordering::Acquire);
-    if (raw >> 2) == generation {
-        raw & SIGNAL_MASK
-    } else {
-        SIGNAL_PENDING
-    }
+    ((raw >> 2) == generation)
+        .then_some(raw & SIGNAL_MASK)
+        .unwrap_or(SIGNAL_PENDING)
 }
 
 #[inline]
@@ -158,23 +156,19 @@ pub fn step_slot(phase: &mut SlotPhase, event: SlotEvent) -> Option<SlotEffect> 
 /// `0` (unwritten query slots). Saturates at `u32::MAX` for extreme durations.
 #[inline]
 pub fn ticks_to_gpu_us(begin: u64, end: u64, period_ns: f32) -> Option<u32> {
-    if !period_ns.is_finite() || period_ns <= 0.0 {
+    if !period_ns.is_finite() || period_ns <= 0.0 || end < begin || (begin == 0 && end == 0) {
         return None;
     }
-    if end < begin || (begin == 0 && end == 0) {
-        return None;
-    }
-    let delta = end - begin;
-    let us = (delta as f64) * f64::from(period_ns) / 1_000.0;
+    let us = ((end - begin) as f64) * f64::from(period_ns) / 1_000.0;
     if !us.is_finite() || us < 0.0 {
         return None;
     }
     let rounded = (us + 0.5).floor();
-    if rounded >= f64::from(u32::MAX) {
-        Some(u32::MAX)
+    Some(if rounded >= f64::from(u32::MAX) {
+        u32::MAX
     } else {
-        Some(rounded as u32)
-    }
+        rounded as u32
+    })
 }
 
 /// One completed asynchronous GPU timestamp sample.
@@ -182,6 +176,16 @@ pub fn ticks_to_gpu_us(begin: u64, end: u64, period_ns: f32) -> Option<u32> {
 pub struct GpuTimestampSample {
     pub frame_seq: u64,
     pub gpu_us: u32,
+}
+
+/// How [`GpuTimestampRing::poll_completed`] advances in-flight timestamp callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerPollMode {
+    /// Harvest slots whose atomic completion callbacks have already fired (e.g. driven by an
+    /// earlier `Queue::submit` `device.maintain(Poll)`) without calling `device.poll(Poll)`.
+    HarvestSignalsOnly,
+    /// Invoke non-blocking `device.poll(Poll)` before harvesting atomic completion signals.
+    PollDevice,
 }
 
 /// Fixed-capacity stack collection of completed GPU timestamps returned by a non-blocking poll.
@@ -242,11 +246,7 @@ impl TimerSlot {
         self.staging
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| {
-                let tag = if res.is_ok() {
-                    SIGNAL_MAP_OK
-                } else {
-                    SIGNAL_MAP_ERR
-                };
+                let tag = res.map_or(SIGNAL_MAP_ERR, |()| SIGNAL_MAP_OK);
                 signal.fetch_max(pack_signal(generation, tag), Ordering::AcqRel);
             });
     }
@@ -289,12 +289,13 @@ impl GpuTimestampRing {
             ty: wgpu::QueryType::Timestamp,
             count: (GPU_TIMER_SLOTS * 2) as u32,
         });
-        let resolve = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rune-gpu-timer-resolve"),
-            size: (GPU_TIMER_SLOTS as u64) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        }));
+        let resolve =
+            rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rune-gpu-timer-resolve"),
+                size: (GPU_TIMER_SLOTS as u64) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
         let slots = std::array::from_fn(|_| TimerSlot {
             phase: SlotPhase::Idle,
             generation: 0,
@@ -323,6 +324,12 @@ impl GpuTimestampRing {
         })
     }
 
+    /// Whether at least one slot in the ring is currently [`SlotPhase::Idle`].
+    #[inline]
+    pub(crate) fn has_idle_slot(&self) -> bool {
+        self.slots.iter().any(|slot| slot.phase == SlotPhase::Idle)
+    }
+
     fn encode_resolve_for_slot(&self, idx: usize, encoder: &mut wgpu::CommandEncoder) {
         let first = (idx * 2) as u32;
         let resolve_offset = (idx as u64) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
@@ -341,13 +348,31 @@ impl GpuTimestampRing {
         );
     }
 
-    /// Polls any in-flight `AwaitingGpu` / `Mapping` slots without blocking. Returns `Err(())`
-    /// when the device was reported lost so the caller can drop the ring.
+    /// Advances in-flight `AwaitingGpu` / `Mapping` slots without blocking, calling
+    /// `device.poll(Poll)` only for `TimerPollMode::PollDevice`. Returns `Err(())` on device loss.
     pub(crate) fn poll_completed(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         device_lost: bool,
+        mode: TimerPollMode,
+    ) -> Result<CompletedTimestamps, ()> {
+        self.poll_completed_with(
+            device,
+            queue,
+            device_lost,
+            mode,
+            &mut poll_device_nonblocking,
+        )
+    }
+
+    fn poll_completed_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        device_lost: bool,
+        mode: TimerPollMode,
+        poll_device: &mut dyn FnMut(&wgpu::Device) -> bool,
     ) -> Result<CompletedTimestamps, ()> {
         let mut out = CompletedTimestamps::default();
         if device_lost {
@@ -356,24 +381,17 @@ impl GpuTimestampRing {
         if !self.has_in_flight_work() {
             return Ok(out);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if matches!(
-            rune_gpu::health::poll(device, wgpu::PollType::Poll),
-            Err(rune_gpu::health::PollFailed::Lost)
-        ) {
+        if mode == TimerPollMode::PollDevice && !poll_device(device) {
             return Err(());
         }
 
         // 1. Advance Metal deferred-resolve slots whose render command buffer finished on GPU.
         for idx in 0..GPU_TIMER_SLOTS {
-            if !matches!(self.slots[idx].phase, SlotPhase::AwaitingGpu { .. }) {
-                continue;
-            }
-            if read_signal(&self.slots[idx].signal, self.slots[idx].generation) != SIGNAL_GPU_DONE {
-                continue;
-            }
-            if step_slot(&mut self.slots[idx].phase, SlotEvent::GpuWorkDone)
-                == Some(SlotEffect::ResolveAndMap)
+            if matches!(self.slots[idx].phase, SlotPhase::AwaitingGpu { .. })
+                && read_signal(&self.slots[idx].signal, self.slots[idx].generation)
+                    == SIGNAL_GPU_DONE
+                && step_slot(&mut self.slots[idx].phase, SlotEvent::GpuWorkDone)
+                    == Some(SlotEffect::ResolveAndMap)
             {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("rune-gpu-timer-resolve"),
@@ -396,24 +414,7 @@ impl GpuTimestampRing {
             };
             match step_slot(&mut slot.phase, event) {
                 Some(SlotEffect::ReadAndUnmap { frame_seq }) => {
-                    let ticks = {
-                        let slice = slot.staging.slice(..);
-                        slice.get_mapped_range().ok().and_then(|data| {
-                            if data.len() >= 16 {
-                                let begin = u64::from_le_bytes([
-                                    data[0], data[1], data[2], data[3], data[4], data[5], data[6],
-                                    data[7],
-                                ]);
-                                let end = u64::from_le_bytes([
-                                    data[8], data[9], data[10], data[11], data[12], data[13],
-                                    data[14], data[15],
-                                ]);
-                                Some((begin, end))
-                            } else {
-                                None
-                            }
-                        })
-                    };
+                    let ticks = read_mapped_ticks(&slot.staging);
                     slot.staging.unmap();
                     if let Some((begin, end)) = ticks
                         && let Some(gpu_us) = ticks_to_gpu_us(begin, end, self.period_ns)
@@ -421,9 +422,7 @@ impl GpuTimestampRing {
                         out.push(GpuTimestampSample { frame_seq, gpu_us });
                     }
                 }
-                Some(SlotEffect::RecoverStaging) => {
-                    slot.recover_staging(device);
-                }
+                Some(SlotEffect::RecoverStaging) => slot.recover_staging(device),
                 _ => {}
             }
         }
@@ -449,14 +448,25 @@ impl GpuTimestampRing {
         false
     }
 
+    #[inline]
+    fn active_recorded_first(&self) -> Option<u32> {
+        let idx = self.active_slot?;
+        matches!(self.slots[idx].phase, SlotPhase::Recorded { .. }).then_some((idx * 2) as u32)
+    }
+
+    #[inline]
+    fn end_only_writes(&self, first: u32) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(first + 1),
+        }
+    }
+
     /// Returns render-pass timestamp writes for the currently armed `Recorded` slot's UI passes.
     #[inline]
     pub(crate) fn active_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        let idx = self.active_slot?;
-        if !matches!(self.slots[idx].phase, SlotPhase::Recorded { .. }) {
-            return None;
-        }
-        let first = (idx * 2) as u32;
+        let first = self.active_recorded_first()?;
         Some(wgpu::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(first),
@@ -465,8 +475,7 @@ impl GpuTimestampRing {
     }
 
     /// Returns end-only timestamp writes for subsequent `draw()` calls in the same frame after
-    /// `begin` was already written (when `!self.defer_end_to_post_pass`), extending the closing
-    /// timestamp across multi-draw compositors without overwriting `begin`.
+    /// `begin` was already written (when `!self.defer_end_to_post_pass`).
     #[inline]
     pub(crate) fn active_continuation_end_writes(
         &self,
@@ -474,16 +483,8 @@ impl GpuTimestampRing {
         if self.defer_end_to_post_pass {
             return None;
         }
-        let idx = self.active_slot?;
-        if !matches!(self.slots[idx].phase, SlotPhase::Recorded { .. }) {
-            return None;
-        }
-        let first = (idx * 2) as u32;
-        Some(wgpu::RenderPassTimestampWrites {
-            query_set: &self.queries,
-            beginning_of_pass_write_index: None,
-            end_of_pass_write_index: Some(first + 1),
-        })
+        self.active_recorded_first()
+            .map(|f| self.end_only_writes(f))
     }
 
     /// Returns end-of-pass timestamp writes for the final host post-pass (CSD corners or
@@ -495,16 +496,8 @@ impl GpuTimestampRing {
         if !self.defer_end_to_post_pass {
             return None;
         }
-        let idx = self.active_slot?;
-        if !matches!(self.slots[idx].phase, SlotPhase::Recorded { .. }) {
-            return None;
-        }
-        let first = (idx * 2) as u32;
-        Some(wgpu::RenderPassTimestampWrites {
-            query_set: &self.queries,
-            beginning_of_pass_write_index: None,
-            end_of_pass_write_index: Some(first + 1),
-        })
+        self.active_recorded_first()
+            .map(|f| self.end_only_writes(f))
     }
 
     /// On non-Metal backends, encodes `resolve_query_set` + `copy_buffer_to_buffer` into the
@@ -549,6 +542,29 @@ impl GpuTimestampRing {
         if let Some(idx) = self.active_slot.take() {
             let _ = step_slot(&mut self.slots[idx].phase, SlotEvent::AbortEncode);
         }
+    }
+}
+
+fn read_mapped_ticks(staging: &rune_staging::OwnedBuffer) -> Option<(u64, u64)> {
+    let d = staging.slice(..).get_mapped_range().ok()?;
+    Some((
+        u64::from_le_bytes(d.get(0..8)?.try_into().ok()?),
+        u64::from_le_bytes(d.get(8..16)?.try_into().ok()?),
+    ))
+}
+
+fn poll_device_nonblocking(device: &wgpu::Device) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        !matches!(
+            rune_gpu::health::poll(device, wgpu::PollType::Poll),
+            Err(rune_gpu::health::PollFailed::Lost)
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = device;
+        true
     }
 }
 
@@ -635,9 +651,7 @@ impl FrameDrawCounters {
 }
 
 impl Renderer {
-    /// Non-blockingly polls any in-flight GPU timestamp slots and returns completed samples.
-    /// Zero-cost no-op when the timestamp ring has not been allocated; drops the ring if the
-    /// device is lost.
+    /// Non-blockingly polls in-flight GPU timestamp slots (`TimerPollMode::PollDevice`).
     #[inline]
     pub fn poll_gpu_timer(
         &mut self,
@@ -645,10 +659,22 @@ impl Renderer {
         queue: &wgpu::Queue,
         device_lost: bool,
     ) -> CompletedTimestamps {
+        self.poll_gpu_timer_with_mode(device, queue, device_lost, TimerPollMode::PollDevice)
+    }
+
+    /// Advances in-flight GPU timestamp slots according to `mode`, dropping the ring on loss.
+    #[inline]
+    pub fn poll_gpu_timer_with_mode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        device_lost: bool,
+        mode: TimerPollMode,
+    ) -> CompletedTimestamps {
         let Some(ring) = self.gpu_timer.as_deref_mut() else {
             return CompletedTimestamps::default();
         };
-        match ring.poll_completed(device, queue, device_lost) {
+        match ring.poll_completed(device, queue, device_lost, mode) {
             Ok(completed) => completed,
             Err(()) => {
                 self.release_gpu_timer();
@@ -657,16 +683,21 @@ impl Renderer {
         }
     }
 
+    /// Whether the timestamp ring has an `Idle` slot (also `true` when unallocated).
+    #[inline]
+    pub fn gpu_timer_has_idle_slot(&self) -> bool {
+        self.gpu_timer
+            .as_deref()
+            .is_none_or(GpuTimestampRing::has_idle_slot)
+    }
+
     /// Whether a GPU timestamp ring is currently allocated on this renderer.
     #[inline]
     pub fn has_gpu_timer(&self) -> bool {
         self.gpu_timer.is_some()
     }
 
-    /// Lazily allocates the timestamp ring (when `TIMESTAMP_QUERY` is supported) and arms an idle
-    /// slot for `frame_seq`. When `defer_end_to_post_pass` is `true`, UI passes emit only the
-    /// begin timestamp so the final host post-pass (CSD corners or straight alpha) records the
-    /// closing timestamp via [`Self::active_gpu_post_pass_end_writes`].
+    /// Lazily allocates the timestamp ring and arms an idle slot for `frame_seq`.
     pub fn begin_gpu_timer(
         &mut self,
         device: &wgpu::Device,
@@ -683,38 +714,29 @@ impl Renderer {
             .is_some_and(|ring| ring.arm_frame(frame_seq, defer_end_to_post_pass))
     }
 
-    /// Returns render-pass timestamp writes for the armed slot: full `(begin, end?)` on the first
-    /// draw of the frame, or end-only continuation writes on subsequent same-frame `draw()` calls
-    /// when `!defer_end_to_post_pass` so multi-draw compositors extend the measured interval.
+    /// Returns render-pass timestamp writes for the armed slot (full on first draw, end-only after).
     #[inline]
     pub(crate) fn claim_active_gpu_timestamp_writes(
         &self,
     ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let ring = self.gpu_timer.as_deref()?;
         if self.frame_draw_counters.timestamps_written() {
-            return self
-                .gpu_timer
-                .as_deref()
-                .and_then(GpuTimestampRing::active_continuation_end_writes);
+            ring.active_continuation_end_writes()
+        } else {
+            ring.active_writes()
         }
-        self.gpu_timer
-            .as_deref()
-            .and_then(GpuTimestampRing::active_writes)
     }
 
-    /// Returns end-of-pass timestamp writes for the final host post-pass (CSD corners or straight
-    /// alpha), strictly when `begin` was already written by an earlier UI pass in this frame.
+    /// Returns end-of-pass timestamp writes for the final host post-pass when `begin` was written.
     #[inline]
     pub fn active_gpu_post_pass_end_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        if !self.frame_draw_counters.timestamps_written() {
-            return None;
-        }
-        self.gpu_timer
-            .as_deref()
-            .and_then(GpuTimestampRing::active_post_pass_end_writes)
+        self.frame_draw_counters
+            .timestamps_written()
+            .then(|| self.gpu_timer.as_deref()?.active_post_pass_end_writes())
+            .flatten()
     }
 
-    /// Resolves and copies the active timestamp slot into its staging buffer if the ring's own
-    /// query indices were written during this frame; otherwise aborts the armed slot back to `Idle`.
+    /// Resolves and copies the active timestamp slot if written this frame; otherwise aborts it.
     pub fn resolve_gpu_timer(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if self.frame_draw_counters.take_timestamps_written() {
             if let Some(ring) = self.gpu_timer.as_deref() {
@@ -725,8 +747,7 @@ impl Renderer {
         }
     }
 
-    /// Transitions the active timestamp slot after `queue.submit(...)` (issues non-blocking
-    /// `map_async(Read)` on non-Metal or arms `on_submitted_work_done` deferred resolve on Metal).
+    /// Transitions the active timestamp slot after `queue.submit(...)`.
     #[inline]
     pub fn finish_gpu_timer_submit(&mut self, queue: &wgpu::Queue) {
         if let Some(ring) = self.gpu_timer.as_deref_mut() {
@@ -734,7 +755,7 @@ impl Renderer {
         }
     }
 
-    /// Aborts any unsubmitted timestamp slot back to `Idle` (e.g. device lost before submit).
+    /// Aborts any unsubmitted timestamp slot back to `Idle`.
     #[inline]
     pub fn abort_gpu_timer(&mut self) {
         self.frame_draw_counters.clear_timestamps_written();
@@ -743,8 +764,7 @@ impl Renderer {
         }
     }
 
-    /// Drops the lazily allocated GPU timestamp ring so zero query sets or staging buffers stay
-    /// resident while perf recording is inactive or the window rests.
+    /// Drops the lazily allocated GPU timestamp ring so zero query/staging resources stay resident.
     #[inline]
     pub fn release_gpu_timer(&mut self) {
         self.frame_draw_counters.clear_timestamps_written();
@@ -757,8 +777,7 @@ impl Renderer {
         self.frame_draw_counters.reset();
     }
 
-    /// Records auxiliary host-encoded render passes and draw calls (e.g. CSD corners or alpha
-    /// straight-conversion pass) alongside this frame's renderer counters.
+    /// Records auxiliary host-encoded render passes and draw calls alongside renderer counters.
     #[inline]
     pub fn note_extra_draw_pass(&self, passes: u32, draws: u32) {
         self.frame_draw_counters.add_passes(passes);
@@ -769,5 +788,202 @@ impl Renderer {
     #[inline]
     pub fn take_frame_draw_stats(&self) -> FrameDrawStats {
         self.frame_draw_counters.take()
+    }
+}
+
+#[cfg(test)]
+mod poll_mode_tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_timestamp_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        if let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+            && let Ok(pair) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::TIMESTAMP_QUERY,
+                ..Default::default()
+            }))
+        {
+            return Some(pair);
+        }
+        #[cfg(feature = "test-gpu-noop")]
+        {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::NOOP;
+            descriptor.backend_options.noop.enable = true;
+            let instance = wgpu::Instance::new(descriptor);
+            let adapter = pollster::block_on(
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::TIMESTAMP_QUERY,
+                ..Default::default()
+            }))
+            .ok()
+        }
+        #[cfg(not(feature = "test-gpu-noop"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn harvest_signals_only_harvests_mapping_and_advances_metal_without_polling() {
+        let Some((device, queue)) = test_timestamp_device_and_queue() else {
+            return;
+        };
+        let mut ring = GpuTimestampRing::try_new(&device, &queue).expect("timestamp ring");
+        ring.period_ns = 1_000.0;
+        ring.deferred_resolve = false;
+
+        // 1. Pre-populate slot 0 staging with [begin=10, end=260] ticks (250 us at 1000 ns/tick)
+        //    and complete its async map once so SIGNAL_MAP_OK is already landed.
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&10u64.to_le_bytes());
+        bytes[8..16].copy_from_slice(&260u64.to_le_bytes());
+        queue.write_buffer(&ring.slots[0].staging, 0, &bytes);
+        assert!(ring.arm_frame(42, false));
+        queue.submit([]);
+        ring.on_submitted(&queue);
+        assert_eq!(ring.slots[0].phase, SlotPhase::Mapping { frame_seq: 42 });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll staging map");
+        assert_eq!(
+            read_signal(&ring.slots[0].signal, ring.slots[0].generation),
+            SIGNAL_MAP_OK
+        );
+
+        let mut poll_calls = 0usize;
+        let completed = ring
+            .poll_completed_with(
+                &device,
+                &queue,
+                false,
+                TimerPollMode::HarvestSignalsOnly,
+                &mut |_| {
+                    poll_calls += 1;
+                    true
+                },
+            )
+            .expect("harvest mapping");
+        assert_eq!(
+            poll_calls, 0,
+            "HarvestSignalsOnly must never invoke device.poll"
+        );
+        assert_eq!(ring.slots[0].phase, SlotPhase::Idle);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            completed.iter().next(),
+            Some(GpuTimestampSample {
+                frame_seq: 42,
+                gpu_us: 250,
+            })
+        );
+
+        // 2. Pre-signaled Metal AwaitingGpu slot advances to Mapping (Step 1 ResolveAndMap)
+        //    under HarvestSignalsOnly without invoking device.poll.
+        ring.deferred_resolve = true;
+        assert!(ring.arm_frame(99, false));
+        ring.on_submitted(&queue);
+        assert_eq!(
+            ring.slots[1].phase,
+            SlotPhase::AwaitingGpu { frame_seq: 99 }
+        );
+        let generation = ring.slots[1].generation;
+        ring.slots[1]
+            .signal
+            .fetch_max(pack_signal(generation, SIGNAL_GPU_DONE), Ordering::AcqRel);
+
+        let metal_step = ring
+            .poll_completed_with(
+                &device,
+                &queue,
+                false,
+                TimerPollMode::HarvestSignalsOnly,
+                &mut |_| {
+                    poll_calls += 1;
+                    true
+                },
+            )
+            .expect("advance metal deferred resolve");
+        assert_eq!(
+            poll_calls, 0,
+            "HarvestSignalsOnly must advance pre-signaled AwaitingGpu without device.poll"
+        );
+        assert!(metal_step.is_empty());
+        assert_eq!(ring.slots[1].phase, SlotPhase::Mapping { frame_seq: 99 });
+
+        // 3. PollDevice invokes device.poll once when work is in flight and propagates loss.
+        let _polled = ring
+            .poll_completed_with(
+                &device,
+                &queue,
+                false,
+                TimerPollMode::PollDevice,
+                &mut |_| {
+                    poll_calls += 1;
+                    true
+                },
+            )
+            .expect("poll device ok");
+        assert_eq!(poll_calls, 1);
+
+        assert!(ring.arm_frame(100, false));
+        ring.on_submitted(&queue);
+        let lost = ring.poll_completed_with(
+            &device,
+            &queue,
+            false,
+            TimerPollMode::PollDevice,
+            &mut |_| false,
+        );
+        assert!(lost.is_err());
+
+        // Drain any pending map callback cleanly before dropping the ring.
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("drain pending map");
+        assert!(
+            ring.poll_completed(&device, &queue, false, TimerPollMode::HarvestSignalsOnly)
+                .is_ok()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn has_idle_slot_tracks_ring_occupancy_through_saturation() {
+        let Some((device, queue)) = test_timestamp_device_and_queue() else {
+            return;
+        };
+        let mut ring = GpuTimestampRing::try_new(&device, &queue).expect("timestamp ring");
+        ring.deferred_resolve = true;
+        assert!(ring.has_idle_slot());
+
+        for idx in 0..GPU_TIMER_SLOTS {
+            assert!(ring.has_idle_slot());
+            assert!(ring.arm_frame(10 + idx as u64, false));
+            ring.on_submitted(&queue);
+        }
+        assert!(
+            !ring.has_idle_slot(),
+            "all 4 slots occupied must report has_idle_slot() == false"
+        );
+        assert!(
+            !ring.arm_frame(999, false),
+            "saturated ring must reject new frame arm"
+        );
+
+        assert_eq!(step_slot(&mut ring.slots[0].phase, SlotEvent::Reset), None);
+        assert!(
+            ring.has_idle_slot(),
+            "freeing one slot must restore has_idle_slot() == true"
+        );
+        assert!(ring.arm_frame(1000, false));
     }
 }

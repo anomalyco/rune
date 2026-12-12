@@ -45,6 +45,8 @@ const INTERMEDIATE_BUF_RETAIN_CAPACITY: usize = 4;
 const FREE_BARRIER_BATCH_RETAIN: usize = 8;
 /// PCI vendor ID for NVIDIA GPUs (`0x10DE`).
 const NVIDIA_VENDOR_ID: u32 = 0x10de;
+/// PCI vendor ID for Intel GPUs (`0x8086`).
+const INTEL_VENDOR_ID: u32 = 0x8086;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AllocatorPeak {
@@ -93,7 +95,7 @@ impl SubmissionStats {
 /// `ID3D12CommandAllocator`.
 ///
 /// `ID3D12CommandAllocator::Reset` intentionally retains its high-water-mark
-/// allocation forever. On Intel/AMD/WARP, releasing all encoder-owned
+/// allocation forever. On AMD/WARP, releasing all encoder-owned
 /// command-list references and the allocator lets the driver return that memory
 /// (`Queue::submit` clears its `temp_lists` scratch slot right after
 /// `ExecuteCommandLists` returns).
@@ -103,9 +105,16 @@ impl SubmissionStats {
 /// 0 bytes, and creating the replacement before dropping the old allocator
 /// raises peak `WC32` commit (+5.6 MiB measured on RTX 5070 Ti), so
 /// `AllocatorTrimState::for_vendor(0x10DE)` starts in [`Self::Disabled`].
+///
+/// On Intel D3D12 (`vendor_id == 0x8086`), destroying and recreating
+/// `ID3D12CommandAllocator` and clearing `free_lists` mid-session triggers
+/// `9-31 ms` synchronous WDDM `D3DKMTCreateAllocation`/`D3DKMTDestroyAllocation`
+/// stalls on Intel Gen9.5+ UMA every 16 cooled frames after any 1 Hz spike, so
+/// `AllocatorTrimState::for_vendor(0x8086)` also starts in [`Self::Disabled`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AllocatorTrimState {
-    /// Adapter's command-allocator backing pool does not shrink on drop (NVIDIA `WC32`).
+    /// Adapter's command-allocator backing pool should not be recreated mid-session
+    /// (NVIDIA `WC32` monotonic ring, Intel UMA synchronous WDDM alloc/destroy stalls).
     Disabled,
     /// Normal steady-state or growing usage: reuse the current allocator.
     Steady { peak: AllocatorPeak },
@@ -140,7 +149,7 @@ enum AllocatorTrimEffect {
 
 impl AllocatorTrimState {
     pub(super) fn for_vendor(vendor_id: u32) -> Self {
-        if vendor_id == NVIDIA_VENDOR_ID {
+        if matches!(vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
             Self::Disabled
         } else {
             Self::default()
@@ -2988,8 +2997,8 @@ mod allocator_trim_tests {
         let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
             return;
         };
-        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
-        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
+        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
             return;
         }
 
@@ -3145,8 +3154,8 @@ mod allocator_trim_tests {
         let Some((_instance, open, mut encoder)) = open_test_encoder() else {
             return;
         };
-        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
-        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
+        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
             return;
         }
 
@@ -3234,27 +3243,54 @@ mod allocator_trim_tests {
     }
 
     #[test]
-    fn allocator_trim_disabled_on_nvidia_enabled_elsewhere() {
-        let mut nv = AllocatorTrimState::for_vendor(NVIDIA_VENDOR_ID);
-        assert_eq!(nv, AllocatorTrimState::Disabled);
-        assert_eq!(
-            nv.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
-            AllocatorTrimEffect::ResetInPlace
-        );
-        for _ in 0..(COOLDOWN_RESETS * 2) {
+    fn allocator_trim_disabled_on_nvidia_and_intel_enabled_elsewhere() {
+        for vendor in [NVIDIA_VENDOR_ID, INTEL_VENDOR_ID] {
+            let mut state = AllocatorTrimState::for_vendor(vendor);
             assert_eq!(
-                nv.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                state,
+                AllocatorTrimState::Disabled,
+                "vendor 0x{vendor:04x} should start with allocator trimming disabled"
+            );
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
                 AllocatorTrimEffect::ResetInPlace
             );
+            for _ in 0..(COOLDOWN_RESETS * 2) {
+                assert_eq!(
+                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                    AllocatorTrimEffect::ResetInPlace
+                );
+            }
+            assert_eq!(state, AllocatorTrimState::Disabled);
         }
-        assert_eq!(nv, AllocatorTrimState::Disabled);
 
-        for vendor in [0x8086_u32, 0x1002, 0x1414, 0x0000] {
+        for vendor in [0x1002_u32, 0x1414, 0x0000] {
+            let mut state = AllocatorTrimState::for_vendor(vendor);
             assert_eq!(
-                AllocatorTrimState::for_vendor(vendor),
+                state,
                 AllocatorTrimState::default(),
                 "vendor 0x{vendor:04x} should keep allocator trimming enabled"
             );
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+            assert!(matches!(state, AllocatorTrimState::Steady { .. }));
+            for cool in 1..COOLDOWN_RESETS {
+                assert_eq!(
+                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                    AllocatorTrimEffect::ResetInPlace
+                );
+                assert!(matches!(
+                    state,
+                    AllocatorTrimState::Cooling { cool_resets, .. } if cool_resets == cool
+                ));
+            }
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                AllocatorTrimEffect::RecreateAllocator
+            );
+            assert!(matches!(state, AllocatorTrimState::Recreating { .. }));
         }
     }
 
