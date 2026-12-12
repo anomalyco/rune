@@ -75,8 +75,12 @@ impl TextSystem {
                 e.layout = Rc::downgrade(layout);
                 e.inks.clear();
                 e.inks.extend_from_slice(inks);
-                (e.k, e.clock, e.color_epoch, e.used) =
-                    (k.to_bits(), self.atlas.clock, self.color_epoch, frame);
+                e.k = k.to_bits();
+                e.atlas_clock = self.atlas.clock;
+                e.global_clock = self.atlas.global_clock();
+                e.page_gens = self.atlas.page_gens();
+                e.color_epoch = self.color_epoch;
+                e.used = frame;
                 e.clear(layout.len());
                 (v.insert(e), 0)
             }
@@ -88,12 +92,12 @@ impl TextSystem {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
         if !fits || entry.glyphs.len() * size_of::<Glyph>() > ENTRY_BYTES {
-            (entry.k, entry.inks, entry.clock, entry.color_epoch) = (
-                k.to_bits(),
-                inks.to_vec(),
-                self.atlas.clock,
-                self.color_epoch,
-            );
+            entry.k = k.to_bits();
+            entry.inks = inks.to_vec();
+            entry.atlas_clock = self.atlas.clock;
+            entry.global_clock = self.atlas.global_clock();
+            entry.page_gens = self.atlas.page_gens();
+            entry.color_epoch = self.color_epoch;
             entry.clear(layout.len());
         }
         entry.used = frame;
@@ -153,17 +157,32 @@ impl TextSystem {
             }
         }
         let (start, end) = entry.lines[i];
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if self.glyph_effect.is_none() && start < end {
+            let mut gi = start as usize;
+            let end_u = end as usize;
+            while gi < end_u {
+                let g_face = entry.glyphs[gi].face();
+                let face_ref = &entry.faces[g_face as usize].0;
+                if crate::fonts::platform_face::is(&face_ref.font) {
+                    let mut reqs: Vec<(u32, f32)> = Vec::new();
+                    while gi < end_u && entry.glyphs[gi].face() == g_face {
+                        let g = entry.glyphs[gi];
+                        let x = if k == 1.0 { origin[0] + g.rel + g.x } else { origin[0] + (g.rel + g.x) * k };
+                        reqs.push((entry.glyph_id(gi), x));
+                        gi += 1;
+                    }
+                    self.prewarm_platform_glyphs(face_ref, k, &reqs);
+                } else {
+                    gi += 1;
+                }
+            }
+        }
         let (mut face, mut baseline, mut size) = (None, 0.0, 0.0);
         let quarters = self.quarter_pens();
         for gi in start as usize..end as usize {
-            if entry.clock != self.atlas.clock {
-                // A page went: every alpha-atlas mask is looked up again; colour glyphs live outside it.
-                entry.clock = self.atlas.clock;
-                for g in &mut entry.glyphs {
-                    if g.state() != COLOR {
-                        g.set_unknown();
-                    }
-                }
+            if entry.atlas_clock != self.atlas.clock {
+                invalidate_stale_pages(entry, &self.atlas);
             }
             let g = entry.glyphs[gi];
             let g_face = g.face();
@@ -230,22 +249,73 @@ impl TextSystem {
                 out_byte,
                 out,
             );
-            let g = &mut entry.glyphs[gi];
+            if entry.atlas_clock != self.atlas.clock {
+                invalidate_stale_pages(entry, &self.atlas);
+            }
             match placed {
                 Placed::Atlas(mask, sub) => match PackedMask::pack_atlas(mask, sub, bucket) {
-                    Some(packed) => g.set_state(PLACED, packed),
-                    None => g.set_unknown(),
+                    Some(packed) => {
+                        entry.glyphs[gi].set_state(PLACED, packed);
+                        let p = usize::from(mask.page);
+                        if p < MAX_OVERFLOW_PAGES {
+                            entry.page_gens[p] = self.atlas.page_gen(u16::from(mask.page));
+                            entry.page_mask |= 1u8 << p;
+                        }
+                    }
+                    None => entry.glyphs[gi].set_unknown(),
                 },
                 Placed::Empty(sub) => match PackedMask::pack_empty(sub, bucket) {
-                    Some(packed) => g.set_state(EMPTY, packed),
-                    None => g.set_unknown(),
+                    Some(packed) => entry.glyphs[gi].set_state(EMPTY, packed),
+                    None => entry.glyphs[gi].set_unknown(),
                 },
                 Placed::Color(c) => match color_as_mask(c) {
-                    Some(packed) => g.set_state(COLOR, packed),
-                    None => g.set_unknown(),
+                    Some(packed) => entry.glyphs[gi].set_state(COLOR, packed),
+                    None => entry.glyphs[gi].set_unknown(),
                 },
-                Placed::Other => g.set_unknown(),
+                Placed::Other => entry.glyphs[gi].set_unknown(),
             }
         }
     }
+}
+
+/// Invalidates only cached glyphs on evicted pages (preserving 100% of placements on surviving
+/// pages, blank glyphs, and colour glyphs), falling back to full monochrome invalidation only
+/// when `Atlas::global_clock()` advances (outline mask resets, full mask purge, or direct clock bump).
+#[cold]
+#[inline(never)]
+fn invalidate_stale_pages(entry: &mut Entry, atlas: &Atlas) {
+    entry.atlas_clock = atlas.clock;
+    let global = atlas.global_clock();
+    if entry.global_clock != global {
+        entry.global_clock = global;
+        entry.page_gens = atlas.page_gens();
+        entry.page_mask = 0;
+        for g in &mut entry.glyphs {
+            if g.state() != COLOR {
+                g.set_unknown();
+            }
+        }
+        return;
+    }
+    let current = atlas.page_gens();
+    let mut evicted_mask = 0u8;
+    for (p, &cur_gen) in current.iter().enumerate() {
+        let bit = 1u8 << p;
+        if (entry.page_mask & bit) != 0 && entry.page_gens[p] != cur_gen {
+            evicted_mask |= bit;
+        }
+    }
+    entry.page_gens = current;
+    if evicted_mask == 0 {
+        return;
+    }
+    for g in &mut entry.glyphs {
+        if g.state() == PLACED {
+            let p = g.mask.page();
+            if usize::from(p) < MAX_OVERFLOW_PAGES && (evicted_mask & (1u8 << p)) != 0 {
+                g.set_unknown();
+            }
+        }
+    }
+    entry.page_mask &= !evicted_mask;
 }

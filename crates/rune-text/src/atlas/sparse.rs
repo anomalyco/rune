@@ -132,11 +132,18 @@ impl SparsePage {
             .saturating_add(self.cpu_slots.len().saturating_mul(size_of::<CpuSlot>()))) as u64;
         let used = used.min(allocated);
         let evictable = if self.entries.is_empty() {
-            allocated.saturating_sub(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64)
+            if self.cpu_slots.is_empty() {
+                allocated
+            } else {
+                allocated.saturating_sub(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64)
+            }
         } else {
             let mut ev = 0u64;
             if self.pending.is_empty() {
                 ev = ev.saturating_add(self.pending.capacity().saturating_mul(size_of::<u32>()) as u64);
+            }
+            if self.cpu_slots.is_empty() {
+                ev = ev.saturating_add(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64);
             }
             let slab_keep = self.slab.len().saturating_mul(2).max(4096);
             if self.slab.capacity() > slab_keep {
@@ -171,6 +178,20 @@ impl SparsePage {
         self.pending = Vec::new();
         self.index = Default::default();
         self.cpu_slots = Vec::new();
+        self.full_resend = false;
+        self.resent_by_atlas = false;
+        self.external_data = false;
+    }
+
+    /// Clears all entries and staged masks while retaining `entries`, `slab`, `pending`, and
+    /// `index` capacities so active page evictions refill with zero heap reallocations.
+    /// [`Self::trim_unused`] still releases empty buffers at rest.
+    pub(super) fn clear_keeping_capacity(&mut self) {
+        self.entries.clear();
+        self.slab.clear();
+        self.pending.clear();
+        self.index.clear();
+        self.cpu_slots.clear();
         self.full_resend = false;
         self.resent_by_atlas = false;
         self.external_data = false;
@@ -285,8 +306,9 @@ impl SparsePage {
         self.push(x, y, px, px, true, cov);
     }
 
-    /// Drains pending or full-page uploads into `upload(x, y, w, h, bytes)`, releasing the
-    /// transient pending index queue immediately. Returns `true` when a full-page resend ran.
+    /// Drains pending or full-page uploads into `upload(x, y, w, h, bytes)`, coalescing
+    /// strictly adjacent same-shelf masks into `scratch` strips and releasing the transient
+    /// pending index queue immediately. Returns `true` when a full-page resend ran.
     pub(super) fn drain_uploads(
         &mut self,
         force_full: bool,
@@ -295,19 +317,38 @@ impl SparsePage {
     ) -> bool {
         let full = force_full || self.full_resend;
         self.full_resend = false;
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
         if full {
             for entry in &mut self.entries {
                 entry.pending = false;
-                pack_and_upload(*entry, &self.slab, scratch, &mut upload);
+            }
+            if self.entries.len() > 1 && !self.entries.is_sorted_by_key(|e| (e.y, e.x)) {
+                let mut order: Vec<u32> = (0..self.entries.len() as u32).collect();
+                order.sort_unstable_by_key(|&i| {
+                    let e = self.entries[i as usize];
+                    (e.y, e.x)
+                });
+                flush_coalesced_indices(&order, &self.entries, &self.slab, scratch, &mut upload);
+            } else {
+                flush_coalesced_slice(&self.entries, &self.slab, scratch, &mut upload);
             }
             return true;
         }
-        for idx in pending {
-            let Some(entry) = self.entries.get_mut(idx as usize) else { continue };
-            entry.pending = false;
-            pack_and_upload(*entry, &self.slab, scratch, &mut upload);
+        if pending.is_empty() {
+            return false;
         }
+        for &idx in &pending {
+            if let Some(entry) = self.entries.get_mut(idx as usize) {
+                entry.pending = false;
+            }
+        }
+        if pending.len() > 1 {
+            let entries = &self.entries;
+            pending.sort_unstable_by_key(|&i| {
+                entries.get(i as usize).map_or((u16::MAX, u16::MAX), |e| (e.y, e.x))
+            });
+        }
+        flush_coalesced_indices(&pending, &self.entries, &self.slab, scratch, &mut upload);
         false
     }
 
@@ -397,10 +438,16 @@ impl SparsePage {
             if self.slab.capacity() > 0 { self.slab = Vec::new(); }
             if self.pending.capacity() > 0 { self.pending = Vec::new(); }
             if self.index.capacity() > 0 { self.index = Default::default(); }
+            if self.cpu_slots.is_empty() && self.cpu_slots.capacity() > 0 {
+                self.cpu_slots = Vec::new();
+            }
             return;
         }
         if self.pending.is_empty() && self.pending.capacity() > 0 {
             self.pending = Vec::new();
+        }
+        if self.cpu_slots.is_empty() && self.cpu_slots.capacity() > 0 {
+            self.cpu_slots = Vec::new();
         }
         let slab_keep = self.slab.len().saturating_mul(2).max(4096);
         if self.slab.capacity() > slab_keep {
@@ -417,24 +464,146 @@ impl SparsePage {
     }
 }
 
-fn pack_and_upload(
-    entry: SparseEntry,
+/// Maximum byte size of a coalesced same-shelf sparse upload strip (`256 KiB`), keeping
+/// `scratch` well under `RECT_GATHER_MAX` while collapsing sequential shelf placements.
+const SPARSE_BATCH_MAX_BYTES: usize = 256 * 1024;
+
+#[inline]
+fn entry_upload_rect(entry: SparseEntry) -> (u32, u32, u32, u32) {
+    let pad: u32 = if entry.bordered { 2 } else { 1 };
+    let x0 = u32::from(entry.x) - 1;
+    let y0 = u32::from(entry.y) - 1;
+    let x1 = x0 + u32::from(entry.w) + pad * 2;
+    let y1 = y0 + u32::from(entry.h) + pad * 2;
+    (x0, y0, x1, y1)
+}
+
+#[inline]
+fn can_coalesce(batch: (u32, u32, u32, u32), next: (u32, u32, u32, u32)) -> bool {
+    next.1 == batch.1
+        && next.0 <= batch.2
+        && ((batch.2.max(next.2) - batch.0) as usize)
+            .saturating_mul((batch.3.max(next.3) - batch.1) as usize)
+            <= SPARSE_BATCH_MAX_BYTES
+}
+
+fn emit_batch(
+    batch: (u32, u32, u32, u32),
+    slab: &[u8],
+    scratch: &mut Vec<u8>,
+    upload: &mut impl FnMut(u32, u32, u32, u32, &[u8]),
+    mut entries: impl Iterator<Item = SparseEntry>,
+) {
+    let (bx0, by0, bx1, by1) = batch;
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let bw_u = bw as usize;
+    let total = bw_u * (bh as usize);
+    if total > SPARSE_BATCH_MAX_BYTES {
+        // Multi-entry batches are already bounded by `can_coalesce`; only a single oversized
+        // mask exceeds `SPARSE_BATCH_MAX_BYTES`. Split it into `<= 256 KiB` row bands so
+        // `scratch` never spikes above the cap.
+        let Some(entry) = entries.next() else { return };
+        debug_assert!(entries.next().is_none());
+        let (ix, iy) = entry.inner_origin();
+        let dx = (u32::from(ix) - bx0) as usize;
+        let iy_u32 = u32::from(iy);
+        let (w_u, h_u32) = (usize::from(entry.w), u32::from(entry.h));
+        let src = entry.slice(slab);
+        let band_rows = (SPARSE_BATCH_MAX_BYTES / bw_u.max(1)).max(1) as u32;
+        let mut band_y = 0u32;
+        while band_y < bh {
+            let rows = band_rows.min(bh - band_y);
+            let band_bytes = bw_u * (rows as usize);
+            scratch.clear();
+            scratch.resize(band_bytes, 0);
+            for r in 0..rows {
+                let gy = by0 + band_y + r;
+                if gy >= iy_u32 && gy < iy_u32 + h_u32 {
+                    let src_row = (gy - iy_u32) as usize;
+                    let dst = (r as usize) * bw_u + dx;
+                    scratch[dst..dst + w_u]
+                        .copy_from_slice(&src[src_row * w_u..(src_row + 1) * w_u]);
+                }
+            }
+            upload(bx0, by0 + band_y, bw, rows, &scratch[..band_bytes]);
+            band_y += rows;
+        }
+        return;
+    }
+    scratch.clear();
+    scratch.resize(total, 0);
+    for entry in entries {
+        let (ix, iy) = entry.inner_origin();
+        let dx = (u32::from(ix) - bx0) as usize;
+        let dy = (u32::from(iy) - by0) as usize;
+        let (w_u, h_u) = (usize::from(entry.w), usize::from(entry.h));
+        let src = entry.slice(slab);
+        for row in 0..h_u {
+            let dst = (dy + row) * bw_u + dx;
+            scratch[dst..dst + w_u].copy_from_slice(&src[row * w_u..(row + 1) * w_u]);
+        }
+    }
+    upload(bx0, by0, bw, bh, &scratch[..total]);
+}
+
+fn flush_coalesced_slice(
+    entries: &[SparseEntry],
     slab: &[u8],
     scratch: &mut Vec<u8>,
     upload: &mut impl FnMut(u32, u32, u32, u32, &[u8]),
 ) {
-    let pad: u32 = if entry.bordered { 2 } else { 1 };
-    let (x0, y0) = (u32::from(entry.x) - 1, u32::from(entry.y) - 1);
-    let (w, h) = (u32::from(entry.w), u32::from(entry.h));
-    let (rw, rh) = (w + pad * 2, h + pad * 2);
-    let total = (rw as usize) * (rh as usize);
-    scratch.clear();
-    scratch.resize(total, 0);
-    let src = entry.slice(slab);
-    let (rw_u, w_u, pad_u) = (rw as usize, w as usize, pad as usize);
-    for row in 0..h as usize {
-        let dst = (row + pad_u) * rw_u + pad_u;
-        scratch[dst..dst + w_u].copy_from_slice(&src[row * w_u..(row + 1) * w_u]);
+    let mut start = 0usize;
+    while start < entries.len() {
+        let mut batch = entry_upload_rect(entries[start]);
+        let mut end = start + 1;
+        while end < entries.len() {
+            let next = entry_upload_rect(entries[end]);
+            if !can_coalesce(batch, next) {
+                break;
+            }
+            batch.2 = batch.2.max(next.2);
+            batch.3 = batch.3.max(next.3);
+            end += 1;
+        }
+        emit_batch(batch, slab, scratch, upload, entries[start..end].iter().copied());
+        start = end;
     }
-    upload(x0, y0, rw, rh, &scratch[..total]);
+}
+
+fn flush_coalesced_indices(
+    indices: &[u32],
+    entries: &[SparseEntry],
+    slab: &[u8],
+    scratch: &mut Vec<u8>,
+    upload: &mut impl FnMut(u32, u32, u32, u32, &[u8]),
+) {
+    let mut start = 0usize;
+    while start < indices.len() {
+        let Some(&first) = entries.get(indices[start] as usize) else {
+            start += 1;
+            continue;
+        };
+        let mut batch = entry_upload_rect(first);
+        let mut end = start + 1;
+        while end < indices.len() {
+            let Some(&e) = entries.get(indices[end] as usize) else {
+                break;
+            };
+            let next = entry_upload_rect(e);
+            if !can_coalesce(batch, next) {
+                break;
+            }
+            batch.2 = batch.2.max(next.2);
+            batch.3 = batch.3.max(next.3);
+            end += 1;
+        }
+        emit_batch(
+            batch,
+            slab,
+            scratch,
+            upload,
+            indices[start..end].iter().filter_map(|&i| entries.get(i as usize).copied()),
+        );
+        start = end;
+    }
 }

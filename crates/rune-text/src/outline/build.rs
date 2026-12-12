@@ -53,6 +53,19 @@ pub(crate) struct BoundedBuilt {
 /// Builds `commands` (y up, `unit` font units each) leaning `skew` (tan of the oblique angle),
 /// or None for an empty outline.
 pub(crate) fn build(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Option<Built> {
+    let mut texels = Vec::new();
+    let bbox = build_into(commands, unit, skew, &mut texels)?;
+    Some(Built { texels, bbox, upem: 0.0 })
+}
+
+/// Like [`build`], writing the encoded texels directly into caller-provided `out_texels` so
+/// repeated extractions reuse one `Vec<[u32; 4]>` buffer without allocating or copying.
+pub(crate) fn build_into(
+    commands: impl Iterator<Item = Command>,
+    unit: f64,
+    skew: f64,
+    out_texels: &mut Vec<[u32; 4]>,
+) -> Option<[f32; 4]> {
     let contours = contours(commands, unit, skew);
     if contours.iter().all(|c| c.is_empty()) {
         return None;
@@ -65,7 +78,11 @@ pub(crate) fn build(commands: impl Iterator<Item = Command>, unit: f64, skew: f6
     let bbox = contours.iter().flatten().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| {
         [b[0].min(q[0]).min(q[2]).min(q[4]), b[1].min(q[1]).min(q[3]).min(q[5]), b[2].max(q[0]).max(q[2]).max(q[4]), b[3].max(q[1]).max(q[3]).max(q[5])]
     });
-    (bbox[2] >= bbox[0] && bbox[3] >= bbox[1]).then(|| Built { texels: bands(&elements, bbox[1], bbox[3]), bbox: bbox.map(|v| v as f32), upem: 0.0 })
+    if !(bbox[2] >= bbox[0] && bbox[3] >= bbox[1]) {
+        return None;
+    }
+    bands_into(&elements, bbox[1], bbox[3], out_texels);
+    Some(bbox.map(|v| v as f32))
 }
 
 /// One drawn element: a moved monotone piece, or a connector at `q[0..2]`.
@@ -276,10 +293,10 @@ fn monotone(q: &Quad, out: &mut Vec<Quad>) {
     out.push(rest);
 }
 
-/// The record's texels: a header `[band base, band count, y0, 1 / band height]`, one texel per
-/// band `[first element, count]`, then each band's elements, two texels each:
+/// Encodes the record's texels into `texels`: header `[band base, band count, y0, 1 / band height]`,
+/// one texel per band `[first element, count]`, then each band's elements, two texels each:
 /// `[p0, p1]`, `[p2, code, right edge]`. Element and band offsets are relative to the header.
-fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
+fn bands_into(elements: &[Element], y0: f64, y1: f64, texels: &mut Vec<[u32; 4]>) {
     let n = elements.len();
     let r = if n <= TARGET_PER_BAND { 1 } else { n.div_ceil(TARGET_PER_BAND).min(MAX_BANDS) };
     let inv_h = if r > 1 && y1 > y0 { r as f64 / (y1 - y0) } else { 0.0 };
@@ -298,7 +315,8 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
     }
     let f = |v: f64| (v as f32).to_bits();
     let total_texels = 1 + r + buckets.iter().map(Vec::len).sum::<usize>() * 2;
-    let mut texels = Vec::with_capacity(total_texels);
+    texels.clear();
+    texels.reserve(total_texels);
     texels.push([1, r as u32, f(y0), (inv_h as f32).to_bits()]);
     texels.resize(1 + r, [0; 4]);
     for (b, bucket) in buckets.iter_mut().enumerate() {
@@ -314,5 +332,4 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
             texels.push([f(e.q[4]), f(e.q[5]), e.code, f(e.x_max())]);
         }
     }
-    texels
 }
