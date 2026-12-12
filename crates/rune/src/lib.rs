@@ -431,7 +431,8 @@ pub use spotlight::{
 };
 pub use states::{StateAccess, StateRef};
 pub use system_material::{
-    MAX_NATIVE_MATERIALS, MaterialDraw, MaterialFrame, MaterialParams, SystemMaterial,
+    MAX_NATIVE_MATERIALS, MacVisualEffectMaterial, MaterialDraw, MaterialFrame, MaterialParams,
+    SystemMaterial,
 };
 pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{

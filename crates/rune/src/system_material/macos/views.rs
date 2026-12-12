@@ -1,7 +1,7 @@
 //! AppKit class lookups and material view construction for [`super::Materials`].
 
 use super::Slot;
-use crate::system_material::{Mode, SystemMaterial, visual_effect_config};
+use crate::system_material::{MaterialParams, Mode, SystemMaterial, visual_effect_config};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
@@ -35,23 +35,26 @@ pub(in crate::system_material) fn make_view(material: SystemMaterial, host: &Any
         let view: *mut AnyObject = msg_send![alloc, initWithFrame: rect(0.0, 0.0, 0.0, 0.0)];
         let view = Retained::from_raw(view)?;
         let _: () = msg_send![&*view, setWantsLayer: true];
-        if glass {
+        let ve_config = if glass {
             // NSGlassEffectViewStyleRegular.
             let _: () = msg_send![&*view, setStyle: 0isize];
+            None
         } else {
-            let (ve_material, blending, state) = visual_effect_config(material);
+            let config = visual_effect_config(material, MaterialParams::new());
+            let (ve_material, blending, state) = config;
             let _: () = msg_send![&*view, setMaterial: ve_material];
             let _: () = msg_send![&*view, setBlendingMode: blending];
             let _: () = msg_send![&*view, setState: state];
             let layer: *mut AnyObject = msg_send![&*view, layer];
             if let Some(layer) = layer.as_ref() { let _: () = msg_send![layer, setMasksToBounds: true]; }
-        }
+            Some(config)
+        };
         // Built visible at zero alpha: AppKit skips a hidden glass view's backdrop layers until
         // its first visible frame, which then shows unrefracted.
         let _: () = msg_send![&*view, setAlphaValue: 0.0f64];
         let _: () = msg_send![host, addSubview: &*view];
         let _: () = msg_send![&*view, displayIfNeeded];
-        Some(Slot { view, material, glass, owner: None, shape: None, shown: None })
+        Some(Slot { view, material, glass, owner: None, shape: None, shown: None, ve_config, fade: None })
     }
 }
 

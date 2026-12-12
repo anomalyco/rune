@@ -188,10 +188,12 @@ impl El {
     /// Like [`El::system_material`](Self::system_material), with per-element appearance overrides
     /// ([`MaterialParams`](crate::MaterialParams)).
     ///
-    /// Leaving a field unset in `params` keeps the platform preset's default. On Windows 11
+    /// Leaving a field unset in `params` keeps the platform preset's default. On macOS
+    /// (`NSVisualEffectView`), `macos_material` selects any semantic `NSVisualEffectMaterial` and
+    /// `fade_x`/`fade_y` linearly fade opacity via a 16-bit `maskImage`. On Windows 11
     /// (`windows-system-material`), `tint`, `tint_opacity`, `luminosity_opacity`, and `saturation`
-    /// (including `> 1.0` saturation boosts) tune the Acrylic `CompositionEffectBrush` recipe;
-    /// platforms that cannot honour a field ignore it.
+    /// (including `> 1.0` saturation boosts) tune the Acrylic `CompositionEffectBrush` recipe.
+    /// Platforms (and macOS Liquid Glass `NSGlassEffectView`) that cannot honour a field ignore it.
     ///
     /// ```no_run
     /// use rune::{El, MaterialParams, SystemMaterial, el};

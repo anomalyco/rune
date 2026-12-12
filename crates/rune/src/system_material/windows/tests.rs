@@ -953,7 +953,7 @@ fn native_view_keeps_handover_non_topmost_and_reactivates_on_unmount() {
     assert!(rt.instances.iter().any(|inst| inst.fill[3] > 0.5), "fallback fill must draw");
 
     // 2. Unmounting El::native_view activates Windows 11 system material cleanly.
-    rt.state.show_nv = false;
+    rt.update(|s, tx| { s.show_nv = false; tx.instant(); });
     assert!(sync(&mut rt, &mut ctrl, &mut seam));
     assert!(rt.native_views().is_empty() && ctrl.native() && seam.handover_topmost);
     assert_eq!(ctrl.state(), State::Active { hwnd });
@@ -964,7 +964,7 @@ fn native_view_keeps_handover_non_topmost_and_reactivates_on_unmount() {
     seam.clear();
 
     // 3. Dynamically mounting El::native_view tears down and demotes Handover to topmost = false.
-    rt.state.show_nv = true;
+    rt.update(|s, tx| { s.show_nv = true; tx.instant(); });
     assert!(sync(&mut rt, &mut ctrl, &mut seam));
     assert!(!ctrl.native() && !seam.handover_topmost && !seam.target_open);
     assert_eq!(ctrl.state(), State::Idle);
@@ -979,7 +979,7 @@ fn native_view_keeps_handover_non_topmost_and_reactivates_on_unmount() {
     seam.clear();
 
     // 4. Unmounting El::native_view again reactivates Windows 11 system material cleanly.
-    rt.state.show_nv = false;
+    rt.update(|s, tx| { s.show_nv = false; tx.instant(); });
     assert!(sync(&mut rt, &mut ctrl, &mut seam));
     assert!(ctrl.native() && seam.handover_topmost && ctrl.state() == State::Active { hwnd });
 }
