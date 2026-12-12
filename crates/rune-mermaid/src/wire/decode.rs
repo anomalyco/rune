@@ -8,7 +8,7 @@ use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
     MAX_LABELS, MAX_OPS, MAX_PATH_COMMANDS, MAX_PIECES, MAX_POINTS_PER_OP, MAX_STEADY_LAYOUTS,
     MAX_STEADY_NODES, MAX_STEADY_RANK, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS,
-    MAX_WIRE_BYTES, SceneWireResponse, StyleRequest, WIRE_MAGIC, WireError,
+    MAX_WIRE_BYTES, SceneWireResponse, StyleRequest, WIRE_MAGIC, WIRE_MAGIC_V2, WireError,
 };
 use crate::canvas::model::{Code, Hover, Kind, Label, LabelKey, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
@@ -35,6 +35,26 @@ impl<'a> Reader<'a> {
             return Err(WireError::BadKind);
         }
         Ok(Self { bytes, at: 5 })
+    }
+
+    fn new_style_req(bytes: &'a [u8], max_len: usize) -> Result<(Self, bool), WireError> {
+        if bytes.len() > max_len {
+            return Err(WireError::LimitExceeded);
+        }
+        if bytes.len() < 5 {
+            return Err(WireError::Truncated);
+        }
+        let is_v2 = if bytes[..4] == WIRE_MAGIC {
+            false
+        } else if bytes[..4] == WIRE_MAGIC_V2 {
+            true
+        } else {
+            return Err(WireError::BadMagic);
+        };
+        if bytes[4] != KIND_STYLE_REQ {
+            return Err(WireError::BadKind);
+        }
+        Ok((Self { bytes, at: 5 }, is_v2))
     }
 
     fn finish(self) -> Result<(), WireError> {
@@ -586,7 +606,7 @@ fn decode_align(tag: u8) -> Result<Align, WireError> {
 /// Decodes an `MD01` style + hover + optional previous streaming [`SteadyMemory`] request.
 #[allow(dead_code)]
 pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireError> {
-    let mut r = Reader::new(bytes, MAX_STYLE_BYTES, KIND_STYLE_REQ)?;
+    let (mut r, is_v2) = Reader::new_style_req(bytes, MAX_STYLE_BYTES)?;
     let text = r.read_color()?;
     let muted = r.read_color()?;
     let surface = r.read_color()?;
@@ -630,12 +650,6 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
     let max_items = (r.read_u32()? as usize).clamp(1, MAX_ITEMS_CEILING);
     let analytic_fills = r.read_bool()?;
     let path_budget = r.read_budget()?;
-    let flowchart = FlowchartGeometry::default()
-        .rect_min_size([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
-        .rect_padding([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
-        .rect_radius(r.read_nonneg_f32()?)
-        .node_spacing(r.read_nonneg_f32()?)
-        .rank_spacing(r.read_nonneg_f32()?);
 
     let hover = match r.read_u8()? {
         0 => None,
@@ -655,6 +669,16 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
         0 => None,
         1 => Some(r.read_steady()?),
         _ => return Err(WireError::InvalidTag),
+    };
+    let flowchart = if is_v2 {
+        FlowchartGeometry::default()
+            .rect_min_size([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
+            .rect_padding([r.read_nonneg_f32()?, r.read_nonneg_f32()?])
+            .rect_radius(r.read_nonneg_f32()?)
+            .node_spacing(r.read_nonneg_f32()?)
+            .rank_spacing(r.read_nonneg_f32()?)
+    } else {
+        FlowchartGeometry::default()
     };
     r.finish()?;
 

@@ -309,6 +309,25 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Right-most `x` on node `v`'s screen-space outline at screen coordinate `y`,
+    /// falling back to its bounding-box right edge if no segment crosses `y`.
+    pub(crate) fn right_outline_x(&self, v: usize, y: f32) -> f32 {
+        let poly = &self.outlines[v];
+        let mut best: Option<f32> = None;
+        for i in 0..poly.len() {
+            let a = self.screen(poly[i]);
+            let b = self.screen(poly[(i + 1) % poly.len()]);
+            if (a[1] - y) * (b[1] - y) > 0.0 || (a[1] - b[1]).abs() < 1e-4 {
+                continue;
+            }
+            let x = a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+            if best.is_none_or(|x0| x > x0) {
+                best = Some(x);
+            }
+        }
+        best.unwrap_or_else(|| self.screen(self.centers[v])[0] + self.sizes[v][0] / 2.0)
+    }
+
     /// Whether `p` keeps `gap` away from node `v`.
     fn clear_of(&self, v: usize, p: [f32; 2], gap: f32) -> bool {
         let (c, s) = (self.centers[v], self.size(v));

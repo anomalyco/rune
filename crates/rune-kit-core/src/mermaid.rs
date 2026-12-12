@@ -38,7 +38,7 @@ pub fn prepare(src: &str, style: &MarkdownStyle, max_width: f32) -> Option<Drawi
 /// Like [`prepare`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_prepare(src: &str, style: &MarkdownStyle, max_width: f32) -> Result<DrawingModel, MermaidError> {
     let paint = &style.diagram;
-    let mut full = self::style(paint);
+    let mut full = self::style(style);
     full.max_width = max_width;
     rune_mermaid::try_prepare_drawing(src, &full, hover(paint), paint.hover)
 }
@@ -52,7 +52,7 @@ pub fn render(src: &str, style: &MarkdownStyle) -> Option<El> {
 /// Like [`render`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_render(src: &str, style: &MarkdownStyle) -> Result<El, MermaidError> {
     let paint = &style.diagram;
-    let card = rune_mermaid::try_render_with_hover(src, &self::style(paint), hover(paint), paint.hover)?;
+    let card = rune_mermaid::try_render_with_hover(src, &self::style(style), hover(paint), paint.hover)?;
     Ok(card.role("figure").label(kind(src)).description(src.trim()))
 }
 
@@ -64,7 +64,7 @@ pub fn svg(src: &str, style: &MarkdownStyle) -> Option<String> {
 
 /// Like [`svg`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_svg(src: &str, style: &MarkdownStyle) -> Result<String, MermaidError> {
-    rune_mermaid::try_render_svg(src, &self::style(&style.diagram))
+    rune_mermaid::try_render_svg(src, &self::style(style))
 }
 
 /// Like [`svg`], without the surrounding card frame or card padding.
@@ -74,7 +74,7 @@ pub fn svg_bare(src: &str, style: &MarkdownStyle) -> Option<String> {
 
 /// Like [`svg_bare`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_svg_bare(src: &str, style: &MarkdownStyle) -> Result<String, MermaidError> {
-    rune_mermaid::try_render_svg_bare(src, &self::style(&style.diagram))
+    rune_mermaid::try_render_svg_bare(src, &self::style(style))
 }
 
 /// [`render`]'s title and drawing without the card, laid out for a card `max_width` points wide
@@ -88,7 +88,7 @@ pub fn drawing(src: &str, style: &MarkdownStyle, max_width: f32) -> Option<Drawi
 /// Like [`drawing`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_drawing(src: &str, style: &MarkdownStyle, max_width: f32) -> Result<Drawing, MermaidError> {
     let paint = &style.diagram;
-    let mut full = self::style(paint);
+    let mut full = self::style(style);
     full.max_width = max_width;
     let mut d = rune_mermaid::try_render_drawing(src, &full, hover(paint), paint.hover)?;
     d.el = std::mem::replace(&mut d.el, rune::el()).role("figure").label(kind(src)).description(src.trim());
@@ -122,27 +122,29 @@ fn hover(paint: &DiagramPaint) -> Hover {
 /// still grows line by line with it off.
 pub(crate) fn diagram(
     src: &str,
-    paint: &DiagramPaint,
+    md: &MarkdownStyle,
     state: FenceState,
     fence: Option<rune_mermaid::FenceId>,
 ) -> Option<El> {
+    let paint = &md.diagram;
+    let diag_style = style(md);
     let card = if state.streaming && state.open {
         match fence {
             Some(fence) => {
-                rune_mermaid::try_render_streaming_fence(src, &style(paint), hover(paint), paint.hover, fence)
+                rune_mermaid::try_render_streaming_fence(src, &diag_style, hover(paint), paint.hover, fence)
                     .ok()
                     .map(|d| d.el)
             }
-            None => rune_mermaid::render_streaming(src, &style(paint), hover(paint), paint.hover),
+            None => rune_mermaid::render_streaming(src, &diag_style, hover(paint), paint.hover),
         }
     } else {
         if let Some(fence) = fence {
             rune_mermaid::forget_fence(fence);
         }
         if state.streaming {
-            rune_mermaid::render_streamed(src, &style(paint), hover(paint), paint.hover)
+            rune_mermaid::render_streamed(src, &diag_style, hover(paint), paint.hover)
         } else {
-            rune_mermaid::render_with_hover(src, &style(paint), hover(paint), paint.hover)
+            rune_mermaid::render_with_hover(src, &diag_style, hover(paint), paint.hover)
         }
     }?;
     // A drawing says nothing to a screen reader: it reads the diagram's kind, then its source.
@@ -174,12 +176,13 @@ fn kind(src: &str) -> &'static str {
     }
 }
 
-/// `paint` as `rune_mermaid`'s style.
-fn style(paint: &DiagramPaint) -> DiagramStyle {
+/// `md`'s diagram paint and flowchart geometry as `rune_mermaid`'s style.
+fn style(md: &MarkdownStyle) -> DiagramStyle {
+    let paint = &md.diagram;
     let mut s = DiagramStyle::neutral(false)
         .min_scale(paint.min_scale)
         .max_items(paint.max_items)
-        .flowchart_geometry(paint.flowchart);
+        .flowchart_geometry(md.diagram_flowchart);
     s.text = paint.text;
     s.muted = paint.muted;
     s.surface = paint.surface;
@@ -258,8 +261,8 @@ mod tests {
         let md = MarkdownStyle::neutral(false);
         // Valid fence renders a diagram card; invalid fence returns None so Markdown falls back to code block.
         let final_fence = FenceState { streaming: false, open: false };
-        assert!(diagram("flowchart LR\n  A --> B", &md.diagram, final_fence, None).is_some());
-        assert!(diagram("kanban\n  todo", &md.diagram, final_fence, None).is_none());
+        assert!(diagram("flowchart LR\n  A --> B", &md, final_fence, None).is_some());
+        assert!(diagram("kanban\n  todo", &md, final_fence, None).is_none());
         let doc = "```mermaid\nflowchart LR\n  A --> B\n```\n\n```mermaid\nkanban\n  todo\n```\n".to_owned();
         let mut rt = rune::Runtime::new(
             doc,
@@ -294,7 +297,7 @@ mod tests {
             .node_spacing(16.0)
             .rank_spacing(24.0);
         let custom = base.clone().diagram_flowchart_geometry(geom);
-        assert_eq!(custom.diagram_paint().flowchart, geom);
+        assert_eq!(custom.diagram_flowchart(), geom);
         assert_ne!(hash_of(&base), hash_of(&custom));
 
         let flow_src = "flowchart LR\n  A[One] --> B[Two]\n";

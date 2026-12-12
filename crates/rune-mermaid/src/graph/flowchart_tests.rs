@@ -336,7 +336,8 @@ fn flowchart_geometry_default_matches_baseline_dimensions_radius_and_spacing() {
     assert_eq!(s0.labels, s1.labels);
 
     let f = flow(src);
-    let c = draw_canvas(&f, &base, None).expect("baseline canvas");
+    let hover = Some((Hover::Edges, base.text));
+    let c = draw_canvas(&f, &base, hover).expect("baseline canvas");
     let ab = region_bounds(&c.regions[0]);
     let bb = region_bounds(&c.regions[1]);
     let cb = region_bounds(&c.regions[2]);
@@ -363,8 +364,9 @@ fn flowchart_geometry_overrides_rect_size_padding_radius_and_independent_spacing
 
     let sizing_src = "flowchart TD\n  A[Hi] --> B[SuperLongUnbrokenNodeLabelIdentifier<br/>Second line]\n  A --> C(Round)\n  A --> D{Decide}";
     let f = flow(sizing_src);
-    let c_def = draw_canvas(&f, &base, None).expect("default canvas");
-    let c_custom = draw_canvas(&f, &style, None).expect("custom canvas");
+    let hover = Some((Hover::Edges, base.text));
+    let c_def = draw_canvas(&f, &base, hover).expect("default canvas");
+    let c_custom = draw_canvas(&f, &style, hover).expect("custom canvas");
 
     let a_box = region_bounds(&c_custom.regions[0]);
     let b_box = region_bounds(&c_custom.regions[1]);
@@ -387,11 +389,38 @@ fn flowchart_geometry_overrides_rect_size_padding_radius_and_independent_spacing
     assert!(((diam_custom[3] - diam_custom[1]) - (diam_def[3] - diam_def[1])).abs() < 1e-3);
 
     // Sharp corners (radius 0) and oversized radius clamped to min(w, h) / 2.
-    let sharp = draw_canvas(&f, &base.flowchart_geometry(custom.rect_radius(0.0)), None).expect("sharp");
+    let sharp = draw_canvas(&f, &base.flowchart_geometry(custom.rect_radius(0.0)), hover).expect("sharp");
     assert_eq!(sharp.regions[0].len(), 4, "zero radius produces sharp 4-vertex rectangle");
-    let pill = draw_canvas(&f, &base.flowchart_geometry(custom.rect_radius(999.0)), None).expect("pill");
+    let pill = draw_canvas(&f, &base.flowchart_geometry(custom.rect_radius(999.0)), hover).expect("pill");
     let p_box = region_bounds(&pill.regions[0]);
     assert!((p_box[2] - pill.regions[0][0][0] - 14.0).abs() < 1e-3, "radius clamped to min(120, 28) / 2");
+    // Self-loop anchors sit on the rounded rectangle outline rather than the sharp bounding box.
+    let loop_src = "flowchart TD\n  A[Hi] --> A";
+    let lf = flow(loop_src);
+    let pill_style = base.flowchart_geometry(custom.rect_radius(14.0));
+    let lc = draw_canvas(&lf, &pill_style, hover).expect("pill self-loop canvas");
+    let lbox = region_bounds(&lc.regions[0]);
+    let seg_dist = |p: [f32; 2], a: [f32; 2], b: [f32; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-9 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        dist(p, [a[0] + dx * t, a[1] + dy * t])
+    };
+    let poly_dist = |p: [f32; 2], poly: &[[f32; 2]]| {
+        (0..poly.len()).map(|i| seg_dist(p, poly[i], poly[(i + 1) % poly.len()])).fold(f32::MAX, f32::min)
+    };
+    let start_pt = match &lc.ops[0] {
+        crate::canvas::Op::Stroke { points, closed: false, .. } => points[0],
+        other => panic!("expected self-loop stroke op, got {other:?}"),
+    };
+    let end_tip = match &lc.ops[1] {
+        crate::canvas::Op::Fill(points, _) => points[0],
+        other => panic!("expected self-loop arrowhead fill op, got {other:?}"),
+    };
+    assert!(start_pt[0] < lbox[2] - 1.5, "self-loop start pulls onto rounded arc: {start_pt:?} vs {lbox:?}");
+    assert!(end_tip[0] < lbox[2] - 1.5, "self-loop tip pulls onto rounded arc: {end_tip:?} vs {lbox:?}");
+    assert!(poly_dist(start_pt, &lc.regions[0]) < 1e-2, "self-loop start sits on outline");
+    assert!(poly_dist(end_tip, &lc.regions[0]) < 1e-2, "self-loop tip sits on outline");
 
     // Analytic fills also succeed with custom rect radius.
     let analytic = crate::scene(sizing_src, &style.analytic_fills(true), None).expect("analytic scene");
@@ -401,7 +430,7 @@ fn flowchart_geometry_overrides_rect_size_padding_radius_and_independent_spacing
     let grid_src = "flowchart TD\n  A[Hi] --> B[Lo]\n  C[Hi] --> D[Lo]";
     let gf = flow(grid_src);
     let measure_gaps = |geom: FlowchartGeometry| -> (f32, f32) {
-        let c = draw_canvas(&gf, &base.flowchart_geometry(geom), None).expect("grid canvas");
+        let c = draw_canvas(&gf, &base.flowchart_geometry(geom), hover).expect("grid canvas");
         let (ab, bb, cb) = (region_bounds(&c.regions[0]), region_bounds(&c.regions[1]), region_bounds(&c.regions[2]));
         let (left, right) = if ab[0] <= cb[0] { (ab, cb) } else { (cb, ab) };
         (right[0] - left[2], bb[1] - ab[3])

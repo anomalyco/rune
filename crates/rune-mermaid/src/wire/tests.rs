@@ -183,9 +183,26 @@ fn style_request_round_trips_all_fields_and_steady_memory() {
     ));
     let steady = sample_steady();
 
+    // Default FlowchartGeometry stays on exact MD01 wire bytes for legacy guest compatibility.
+    let mut v1_buf = Vec::new();
+    let v1_style = style.flowchart_geometry(FlowchartGeometry::default());
+    encode_style_request(&v1_style, hover, Some(&steady), &mut v1_buf).expect("encode MD01");
+    assert_eq!(&v1_buf[..4], b"MD01");
+    assert_eq!(decode_style_request(&v1_buf).expect("decode MD01").style.flowchart, FlowchartGeometry::default());
+
+    // Custom FlowchartGeometry uses versioned MD02 framing with 28 trailing bytes.
     let mut buf = Vec::new();
-    encode_style_request(&style, hover, Some(&steady), &mut buf).expect("encode style");
-    let decoded = decode_style_request(&buf).expect("decode style");
+    encode_style_request(&style, hover, Some(&steady), &mut buf).expect("encode MD02");
+    assert_eq!(&buf[..4], b"MD02");
+    assert_eq!(buf.len(), v1_buf.len() + 28);
+    assert_eq!(decode_style_request(&buf[..buf.len() - 4]), Err(WireError::Truncated));
+    let mut bad_v2 = buf.clone();
+    let tail = bad_v2.len() - 4;
+    bad_v2[tail..].copy_from_slice(&(-1.0f32).to_le_bytes());
+    assert_eq!(decode_style_request(&bad_v2), Err(WireError::NegativeDimension));
+    bad_v2[tail..].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(decode_style_request(&bad_v2), Err(WireError::NonFiniteFloat));
+    let decoded = decode_style_request(&buf).expect("decode MD02");
 
     assert_eq!(
         decoded.family_name.as_deref(),
@@ -660,8 +677,8 @@ fn max_width_validation_and_steady_rank_cap_fail_closed() {
     encode_style_request(&style, None, Some(&valid_steady), &mut buf).expect("encode valid steady");
     // Patch the first rank entry (sample_steady has rank = [0, 1, 2]) to u32::MAX.
     let mut mutated_rank = buf.clone();
-    // After style request without hover: magic(4)+kind(1)+10*color(160)+font(19)+max_width(4)+min_scale(4)+max_items(4)+analytic(1)+budget(20)+flowchart(28)+hover_tag(1)+steady_tag(1)+layouts_len(4)+rank_len(4) = 255
-    let first_rank_off = mw_off + 4 + 4 + 4 + 1 + 20 + 28 + 1 + 1 + 4 + 4;
+    // After style request without hover: magic(4)+kind(1)+10*color(160)+font(19)+max_width(4)+min_scale(4)+max_items(4)+analytic(1)+budget(20)+hover_tag(1)+steady_tag(1)+layouts_len(4)+rank_len(4) = 227
+    let first_rank_off = mw_off + 4 + 4 + 4 + 1 + 20 + 1 + 1 + 4 + 4;
     assert_eq!(
         u32::from_le_bytes(
             mutated_rank[first_rank_off..first_rank_off + 4]

@@ -328,7 +328,7 @@ impl MarkdownStyle {
         mut self,
         geometry: rune_mermaid::FlowchartGeometry,
     ) -> Self {
-        self.diagram.flowchart = geometry;
+        self.diagram_flowchart = geometry;
         self
     }
 }
