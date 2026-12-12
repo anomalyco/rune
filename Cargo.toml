@@ -226,7 +226,7 @@ half = "2"
 image = { version = "0.25", default-features = false }
 jpeg-decoder = { version = "0.3", default-features = false }
 js-sys = "0.3"
-libc = "0.2"
+libc = "0.2.190"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 moxcms = "0.8"
 objc2 = "0.6"

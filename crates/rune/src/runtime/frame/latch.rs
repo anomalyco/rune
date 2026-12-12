@@ -474,6 +474,16 @@ impl RuntimeCore {
 
     pub fn tracing(&self) -> bool { self.frame.tracing_channels() || self.scene.tracing() }
 
+    /// Attaches or replaces the scene's motion-lint trace writer.
+    pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        self.scene.set_trace(trace);
+    }
+
+    /// Detaches and returns the scene's motion-lint trace writer, if any.
+    pub fn take_trace(&mut self) -> Option<rune_motion::MotionTrace> {
+        self.scene.take_trace()
+    }
+
     /// Refreshes the focus snapshot fields on `tx` together so [`Tx::focused`],
     /// [`Tx::focused_path`], [`Tx::text_focused`], and [`Tx::focus_within`] stay consistent.
     pub(in crate::runtime) fn refresh_tx_focus(&self, tx: &mut Tx) {

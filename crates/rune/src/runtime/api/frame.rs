@@ -288,6 +288,18 @@ impl<S: 'static> Runtime<S> {
         self.core().tracing()
     }
 
+    /// Attaches or replaces the scene's motion-lint trace writer.
+    #[inline(always)]
+    pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        self.core_mut().set_trace(trace);
+    }
+
+    /// Detaches and returns the scene's motion-lint trace writer, if any.
+    #[inline(always)]
+    pub fn take_trace(&mut self) -> Option<rune_motion::MotionTrace> {
+        self.core_mut().take_trace()
+    }
+
     /// A scalar from the actual draw path (e.g. `shell.width`).
     #[inline(always)]
     pub fn trace_channel(&mut self, name: &'static str, kind: &'static str, value: f32) {
