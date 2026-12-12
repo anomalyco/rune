@@ -7,6 +7,22 @@ use super::spans::{LineSurface, layer, tabbed};
 use super::*;
 use crate::tokens::legible::opaque_over;
 
+/// Maximum UTF-8 byte length shaped for a single diff line before truncating the visual text with
+/// a trailing ellipsis (`…`). Keeps multi-megabyte minified lines bounded during Parley shaping
+/// while preserving 100% of raw line text in [`DiffState`] for copy, selection, and search.
+pub(super) const MAX_SHAPED_LINE_BYTES: usize = 4096;
+
+/// Truncates `text` to at most [`MAX_SHAPED_LINE_BYTES`] on a clean UTF-8 character boundary.
+/// Returns `(prefix, truncated)`.
+#[inline]
+pub(super) fn truncate_shaped_line(text: &str) -> (&str, bool) {
+    if text.len() <= MAX_SHAPED_LINE_BYTES {
+        return (text, false);
+    }
+    let end = text.floor_char_boundary(MAX_SHAPED_LINE_BYTES);
+    (&text[..end], true)
+}
+
 impl View {
     pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>, hl: Vec<TextHighlight>, mk: bool) -> El {
         let l = &self.look;
@@ -205,10 +221,17 @@ impl View {
             (Side::New, _, Some(n)) => (Side::New, n),
             _ => c.source(),
         };
+        let (display_raw, truncated) = truncate_shaped_line(c.text);
         let syntax: Vec<(Range<usize>, Color)> = st
             .highlights_for(f, src, n, c.text)
             .into_iter()
-            .map(|(r, p)| (r, l.syntax.paint(p)))
+            .filter_map(|(r, p)| {
+                if r.start >= display_raw.len() {
+                    return None;
+                }
+                let end = r.end.min(display_raw.len());
+                (r.start < end).then(|| (r.start..end, l.syntax.paint(p)))
+            })
             .collect();
         let word = l.tints(c.kind).map(|t| t.word);
         let surface = LineSurface {
@@ -217,9 +240,36 @@ impl View {
             word_fill: word,
             contrast_floor: l.text_floor,
         };
-        let (line_ink, spans) = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), surface);
+        let clamped_words: Vec<Range<usize>>;
+        let words: &[Range<usize>] = match word {
+            None => &[],
+            Some(_) if !truncated => c.changes,
+            Some(_) => {
+                clamped_words = c
+                    .changes
+                    .iter()
+                    .filter_map(|r| {
+                        if r.start >= display_raw.len() {
+                            return None;
+                        }
+                        let end = r.end.min(display_raw.len());
+                        (r.start < end).then_some(r.start..end)
+                    })
+                    .collect();
+                &clamped_words
+            }
+        };
+        let (line_ink, spans) = layer(display_raw.len(), &syntax, words, surface);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
-        let (shown, spans, highlights, pads) = tabbed(c.text, spans, highlights, st.wraps());
+        let (mut shown, mut spans, highlights, mut pads) = tabbed(display_raw, spans, highlights, st.wraps());
+        if truncated {
+            let ellipsis_start = shown.len();
+            shown.push('…');
+            let mut sp = rune::Span::new(ellipsis_start, shown.len());
+            sp.color = Some(l.muted);
+            spans.push(sp);
+            pads.push(ellipsis_start..shown.len());
+        }
         let mut t = rich(shown, spans).font(l.font).color(line_ink).key("text");
         if !highlights.is_empty() {
             t = t.text_highlights(highlights);
@@ -272,3 +322,7 @@ impl<S: 'static> DiffView<S> {
         if w > 0.0 && !st.wrap() { el.w(w).sticky_left(0.0) } else { el }
     }
 }
+
+#[cfg(test)]
+#[path = "rows_tests.rs"]
+mod tests;

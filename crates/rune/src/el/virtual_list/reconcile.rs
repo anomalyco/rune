@@ -375,7 +375,20 @@ impl VirtualList {
             || self.heights_cache.estimates.has_stamp()
             || self.heights_cache.is_pending()
             || self.heights_cache.measured_count > 0;
-        let use_lazy = ctx.same_keys
+        let can_suffix_clean = !self.heights_cache.is_pending()
+            && !self.extents.has_stale()
+            && ctx.appended_from.is_some_and(|start| {
+                heights.is_none_or(|h| {
+                    self.heights_cache
+                        .known
+                        .try_skip(h.id(), heights_key, start, grid_cols, true, false)
+                }) && estimates.is_none_or(|e| {
+                    self.heights_cache
+                        .estimates
+                        .try_skip(e.id(), estimates_key, start, grid_cols, true, false)
+                })
+            });
+        let use_lazy = (ctx.same_keys || (ctx.appended_from.is_some() && !can_suffix_clean))
             && !ctx.force_eager
             && grid_cols == 0
             && rows > LAZY_RECONCILE_THRESHOLD

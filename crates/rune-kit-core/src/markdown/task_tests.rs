@@ -222,3 +222,70 @@ fn pressing_an_in_progress_box_checks_it() {
     let at = DOC.find("[~]").unwrap();
     assert_eq!(rt.state.toggled, [(at, true)]);
 }
+/// Read-only GFM task items (`on_task.is_none()` or `tasks_read_only(true)`) memoise across
+/// streaming token updates without rebuilding settled prefix task rows.
+#[test]
+fn readonly_task_items_memoise_across_streaming_updates() {
+    use super::memo::{block_builds, reset_block_builds};
+
+    struct StreamTasks {
+        src: String,
+        read_only_with_cb: bool,
+    }
+    fn stream_view(s: &StreamTasks, _: &mut Cx<StreamTasks>) -> El {
+        let style = MarkdownStyle::neutral(true);
+        let mut md = Markdown::new(&s.src).streaming(true).key("tasks-md");
+        if s.read_only_with_cb {
+            md = md.on_task(|_: &mut StreamTasks, _, _, _| {}).tasks_read_only();
+        }
+        col().w_full().child(md.render(&style))
+    }
+
+    for read_only_with_cb in [false, true] {
+        let mut src = String::new();
+        for i in 0..24 {
+            let box_str = match i % 3 {
+                0 => "[x]",
+                1 => "[~]",
+                _ => "[ ]",
+            };
+            src.push_str(&format!("- {box_str} Task item {i}\n"));
+        }
+        src.push_str("- [ ] Streaming tail");
+
+        let mut rt = Runtime::new(
+            StreamTasks { src, read_only_with_cb },
+            stream_view,
+            (640.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Appending tokens to the open tail item must keep all 24 settled read-only task items
+        // memoised (0 settled item builds).
+        reset_block_builds();
+        rt.update(|s, _| s.src.push_str(" more words"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            block_builds(),
+            0,
+            "settled read-only task items (read_only_with_cb={read_only_with_cb}) must hit memo on tail token",
+        );
+
+        // Starting a new tail item bumps `real_n` without rebuilding earlier settled task items,
+        // and updates `position_in_set` cleanly.
+        reset_block_builds();
+        rt.update(|s, _| s.src.push_str("\n- [ ] Brand new item"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            block_builds(),
+            1,
+            "only the newly settled prior tail item builds; earlier 24 task items stay memoised",
+        );
+        let els = rt.elements();
+        assert!(
+            els.iter().any(|e| e.text.as_deref() == Some("Brand new item")),
+            "newly appended task item must render",
+        );
+    }
+}

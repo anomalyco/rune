@@ -404,7 +404,7 @@ pub(super) fn extend_table_tail_owned(
     if m_blocks.is_empty()
         || m_blocks.len() != m_maps.len()
         || m_blocks.len() != m_starts.len()
-        || m_cuts.first() != Some(&Cut { at: 0, blocks: 0, sources: 0, tasks: 0 })
+        || m_cuts.first() != Some(&Cut { at: 0, blocks: 0, sources: 0, tasks: 0, list_items: None })
         || m_starts.first() != Some(&0)
     {
         return None;
@@ -459,6 +459,7 @@ pub(super) fn extend_table_tail_owned(
             blocks: c.blocks + last_idx,
             sources: c.sources + base_sources_len,
             tasks: c.tasks + base_tasks_len,
+            list_items: c.list_items,
         });
     }
 

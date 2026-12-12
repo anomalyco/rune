@@ -1,0 +1,1 @@
+- perf(markdown,text,diff,virtual_list): add streaming Markdown list item sub-cuts and read-only task-item memo reuse, recycle single-owner `parley::Layout` backing buffers with amortised `ShapeIndex` sweeping, cap single-row diff shaping at 4 KiB while preserving raw copy/search text, and preserve `O(appended)` `VirtualList` windowing across version-bumped tail appends.

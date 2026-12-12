@@ -1,6 +1,8 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
 mod maintenance;
+mod pool;
+use pool::LayoutPool;
 
 use std::rc::Rc;
 
@@ -34,6 +36,9 @@ impl CacheLease {
     }
 }
 
+/// Evicted-layout debt threshold before amortised `retain_shapes` sweeps `ShapeIndex`.
+pub(super) const SHAPES_RETAIN_DEBT: usize = 64;
+
 /// Shaped text by hash, tracking the running sum of [`Entry::cost`] across every mutation so
 /// [`evict_to`] can skip scanning buckets while the whole cache fits inside its byte budget.
 pub(crate) struct Cache<T> {
@@ -41,12 +46,14 @@ pub(crate) struct Cache<T> {
     bytes: u64,
     gauge: procwatch::Lease,
     hints: Option<Box<LayoutHints>>,
+    recycle: Option<Box<LayoutPool>>,
 }
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
         Self {
             hints: None,
+            recycle: None,
             map: HashMap::default(),
             bytes: 0,
             gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
@@ -77,6 +84,7 @@ pub(crate) fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
 pub(crate) struct ShapeIndex {
     map: HashMap<u64, u64>,
     lease: CacheLease,
+    evict_debt: usize,
 }
 
 pub(crate) struct ShapeEntry<'a> {
@@ -133,8 +141,22 @@ impl ShapeIndex {
     }
 
     #[inline]
+    pub(super) fn note_evicted(&mut self, shape: u64, key: u64) {
+        if self.map.get(&shape) == Some(&key) {
+            self.map.remove(&shape);
+        }
+        self.evict_debt = self.evict_debt.saturating_add(1);
+    }
+
+    #[inline]
+    pub(super) fn evict_debt(&self) -> usize {
+        self.evict_debt
+    }
+
+    #[inline]
     pub(crate) fn clear(&mut self) {
         self.map.clear();
+        self.evict_debt = 0;
         self.sync_gauge();
     }
 
@@ -248,6 +270,7 @@ impl<T> Cache<T> {
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.hints = None;
+        self.recycle = None;
         self.map.clear();
         self.bytes = 0;
         self.sync_gauge();
@@ -319,6 +342,7 @@ fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
             }
         }
     }
+    shapes.evict_debt = 0;
     shapes.sync_gauge();
 }
 
@@ -358,6 +382,60 @@ impl LayoutHints {
 impl Cache<Rc<Layout<Ink>>> {
     fn clear_hints(&mut self) {
         self.hints = None;
+    }
+
+    pub(super) fn clear_recycled(&mut self) {
+        self.recycle = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recycled_count(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recycled_gauge_bytes(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
+    }
+
+    pub(super) fn take_recycled(&mut self, text_len: usize) -> Layout<Ink> {
+        let want = text_len.saturating_mul(LAYOUT_PER_BYTE).saturating_add(LAYOUT_BASE);
+        self.recycle.as_mut().and_then(|p| p.take(want)).unwrap_or_default()
+    }
+
+    pub(super) fn remove_recycling(
+        &mut self,
+        k: &u64,
+        shapes: &mut ShapeIndex,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+    ) {
+        let Some(e) = self.map.remove(k) else {
+            return;
+        };
+        self.bytes -= e.cost as u64;
+        shapes.note_evicted(e.shape, *k);
+        layout_ids.forget(&e.value);
+        LayoutPool::push_rc(&mut self.recycle, e.value, e.cost as usize);
+        self.sync_gauge();
+    }
+
+    pub(super) fn retain_recycling(
+        &mut self,
+        shapes: &mut ShapeIndex,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+        mut keep: impl FnMut(&u64, &mut Entry<Rc<Layout<Ink>>>) -> bool,
+    ) {
+        let mut evicted = false;
+        for (k, e) in self.map.extract_if(|k, e| !keep(k, e)) {
+            self.bytes -= e.cost as u64;
+            evicted = true;
+            shapes.note_evicted(e.shape, k);
+            layout_ids.forget(&e.value);
+            LayoutPool::push_rc(&mut self.recycle, e.value, e.cost as usize);
+        }
+        if evicted {
+            self.sync_gauge();
+        }
     }
 
     #[cfg(test)]
@@ -652,7 +730,7 @@ const LAYOUT_BASE: usize = 1280;
 
 #[path = "cache_evict.rs"]
 mod evict;
-use evict::evict_to;
+use evict::{evict_to, evict_to_recycling};
 pub(crate) use evict::{
     LAYOUT_CX_RESET_TEXT_BYTES, LayoutCxScratch, LayoutCxScratchEffect, LayoutCxScratchEvent,
     STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES,
