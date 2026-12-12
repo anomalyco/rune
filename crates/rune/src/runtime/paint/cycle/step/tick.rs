@@ -16,8 +16,8 @@ use super::super::*;
 const MAX_LOOP_DUE_SLACK: f64 = 0.005;
 
 #[derive(Clone, Copy)]
-pub(in crate::runtime::paint::cycle) struct CaretPulsePlan {
-    pub(in crate::runtime::paint::cycle) fill: [f32; 4],
+pub(in super::super) struct CaretPulsePlan {
+    pub(in super::super) fill: [f32; 4],
 }
 
 impl RuntimeCore {
@@ -99,7 +99,7 @@ impl RuntimeCore {
         true
     }
 
-    pub(in crate::runtime::paint::cycle) fn plan_caret_pulse(
+    pub(in super::super) fn plan_caret_pulse(
         &self,
         wall: f64,
         has_caret_pulse: bool,
@@ -141,7 +141,7 @@ impl RuntimeCore {
         Ok(Some(CaretPulsePlan { fill: cp.fill_for(alpha) }))
     }
 
-    pub(in crate::runtime::paint::cycle) fn apply_caret_pulse(
+    pub(in super::super) fn apply_caret_pulse(
         &mut self,
         plan: CaretPulsePlan,
         wall: f64,
