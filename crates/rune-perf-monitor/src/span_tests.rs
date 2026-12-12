@@ -378,3 +378,87 @@ fn gate_disabled_and_monitor_drop_detach_perform_zero_clock_reads() {
     assert_eq!(after, 789);
     assert_eq!(clock_calls.get(), 1, "detached handle must not read clock after monitor drop");
 }
+
+#[test]
+fn nested_runtime_sub_stages_do_not_double_count_and_reduce_rt_uninstr_us() {
+    let table = HostSpanTable::new(&["poll.runtime"]).unwrap();
+    let s_poll = HostSpanId::new(0).unwrap();
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default())
+        .unwrap()
+        .with_host_span_table(table);
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+    let spans = mon.host_spans();
+    let base = rune::time::now();
+
+    // Frame 1: 1000 us Runtime with 200 us host poll span and 700 us unattributed runtime work
+    // -> exclusive Runtime = 1000 us, rtUninstrUs = 800 us.
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 0), FrameStage::Runtime, StageBoundary::Begin, Some(1));
+    spans.record_host_span_at(s_poll, t(base, 100), t(base, 300), || {});
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Runtime, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.0), None, None);
+
+    // Frame 2: same 1000 us Runtime, now bracketing nested Input (with inner Input),
+    // Commit (with inner Commit + View), Layout (with inner Layout), Motion, and Paint
+    // (with inner Paint), leaving only 100 us uninstrumented Runtime around the 200 us host poll.
+    let f2 = t(base, 2_000);
+    mon.observe_stage_parts(t(f2, 0), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 0), FrameStage::Runtime, StageBoundary::Begin, Some(2));
+    // 0..50: uninstrumented Runtime (50 us)
+    // 50..250: host poll span inside Runtime (200 us attributed to Runtime)
+    spans.record_host_span_at(s_poll, t(f2, 50), t(f2, 250), || {});
+    // 250..400: Input with nested Input (total 150 us, zero double-count)
+    mon.observe_stage_parts(t(f2, 250), FrameStage::Input, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 280), FrameStage::Input, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 360), FrameStage::Input, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(f2, 400), FrameStage::Input, StageBoundary::End, Some(2));
+    // 400..650: Commit with nested Commit + View (Commit excl = 150 us, View = 100 us)
+    mon.observe_stage_parts(t(f2, 400), FrameStage::Commit, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 430), FrameStage::Commit, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 450), FrameStage::View, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 550), FrameStage::View, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(f2, 600), FrameStage::Commit, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(f2, 650), FrameStage::Commit, StageBoundary::End, Some(2));
+    // 650..750: Layout with nested Layout (total 100 us, zero double-count)
+    mon.observe_stage_parts(t(f2, 650), FrameStage::Layout, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 670), FrameStage::Layout, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 720), FrameStage::Layout, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(f2, 750), FrameStage::Layout, StageBoundary::End, Some(2));
+    // 750..950: Motion containing nested Paint with inner Paint (Motion excl = 80 us, Paint = 120 us)
+    mon.observe_stage_parts(t(f2, 750), FrameStage::Motion, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 800), FrameStage::Paint, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 820), FrameStage::Paint, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(f2, 900), FrameStage::Paint, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(f2, 920), FrameStage::Paint, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(f2, 950), FrameStage::Motion, StageBoundary::End, Some(2));
+    // 950..1000: uninstrumented Runtime (50 us)
+    mon.observe_stage_parts(t(f2, 1_000), FrameStage::Runtime, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(f2, 1_000), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(t(f2, 1_000), 2, FrameOutcome::Drawn, Some(1.0), Some(0.0), None, None);
+
+    let snap = mon.snapshot(t(f2, 1_000));
+    let frames: Vec<_> = snap.frames().collect();
+    assert_eq!(frames.len(), 2);
+
+    let st1 = frames[0].stages.unwrap();
+    assert_eq!(st1.get(FrameStage::Runtime), Duration::from_micros(1_000));
+
+    let st2 = frames[1].stages.unwrap();
+    assert_eq!(st2.get(FrameStage::Runtime), Duration::from_micros(300));
+    assert_eq!(st2.get(FrameStage::Input), Duration::from_micros(150));
+    assert_eq!(st2.get(FrameStage::Commit), Duration::from_micros(150));
+    assert_eq!(st2.get(FrameStage::View), Duration::from_micros(100));
+    assert_eq!(st2.get(FrameStage::Layout), Duration::from_micros(100));
+    assert_eq!(st2.get(FrameStage::Motion), Duration::from_micros(80));
+    assert_eq!(st2.get(FrameStage::Paint), Duration::from_micros(120));
+    // Exact conservation: sum of all exclusive stages equals the 1000 us Redraw window (no double-count).
+    assert_eq!(st2.total_exclusive_nanos(), 1_000_000);
+
+    let export = mon.capture_export_at(t(f2, 1_000), ExportMeta::default(), None, "off");
+    assert_eq!(export.frames.len(), 2);
+    assert_eq!(export.frames[0].runtime_uninstrumented_us(), 800);
+    assert_eq!(export.frames[1].runtime_uninstrumented_us(), 100);
+}
