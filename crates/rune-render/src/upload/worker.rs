@@ -379,6 +379,20 @@ impl ImageUploadWorker {
             .publish_tail(device, queue, self.alive_weak(), payload)
     }
 
+    pub(super) fn ensure_tail_level(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        payload: &GpuUploadPayload,
+        level: usize,
+    ) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        self.tail_pool
+            .publish_tail_level(device, queue, self.alive_weak(), payload, Some(level))
+    }
+
     pub(super) fn record_resident(&self, slot: Weak<GpuResidentSlot>, bytes: u64) {
         let budgeted = rune_image::gpu_budget_active();
         if budgeted {

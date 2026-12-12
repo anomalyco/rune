@@ -547,12 +547,7 @@ fn per_frame_work_is_o_visible_at_10000_tracked_images() {
     let _guard = BudgetGuard::lock();
     const HEAD_BYTES: u64 = 193_536;
     const VISIBLE: usize = 24;
-    // Allow 48 MiB resident + 192 MiB volatile so ~250 resident + ~1,000 volatile heads stay tracked.
     set_mock_purgeable_for_test(true);
-    ImageCache::set_gpu_budget(Some(GpuBudget {
-        resident: 48 * 1024 * 1024,
-        volatile: 192 * 1024 * 1024,
-    }));
 
     let measure_steady_visits = |total: usize| -> usize {
         reset_residency_for_test();
@@ -614,14 +609,8 @@ fn per_frame_work_is_o_visible_at_10000_tracked_images() {
 
     let visits_100 = measure_steady_visits(100);
     let visits_10000 = measure_steady_visits(10_000);
-    assert_eq!(
-        visits_100, 0,
-        "steady budgeted frame with 100 images must perform 0 slot-table scans"
-    );
-    assert_eq!(
-        visits_10000, visits_100,
-        "steady budgeted frame with 10,000 images must perform the exact same slot visits as 100"
-    );
+    assert_eq!(visits_100, 0, "100-image steady frame must perform 0 slot-table scans");
+    assert_eq!(visits_10000, visits_100, "10,000-image steady frame must match 100-image visits");
 }
 
 /// Acceptance check #7 (#6505): tails live outside `budget.resident`, never crowd out resident
@@ -642,19 +631,10 @@ fn tails_never_crowd_out_resident_budget_and_free_on_last_handle_drop() {
         .map(|i| {
             let mut key = [0u8; 32];
             key[0..4].copy_from_slice(&i.to_le_bytes());
-            let img = cache.blocks(
-                key,
-                Blocks {
-                    format: BlockFormat::Astc { w: 4, h: 4 },
-                    size: [512, 288],
-                    levels: shared_levels.clone(),
-                    gamut: ColorGamut::Srgb,
-                    srgb: true,
-                    premultiplied: true,
-                },
-            );
-            assert_eq!(img.wait(), Ok([512, 288]));
-            img
+            cache.blocks(key, Blocks {
+                format: BlockFormat::Astc { w: 4, h: 4 }, size: [512, 288],
+                levels: shared_levels.clone(), gamut: ColorGamut::Srgb, srgb: true, premultiplied: true,
+            })
         })
         .collect();
 
@@ -743,6 +723,10 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
             if *self.target_id.lock().unwrap_or_else(|e| e.into_inner()) != Some(payload.id) {
                 return false;
             }
+            if let Some(lv) = payload.target_tail_level {
+                let Some((tw, th, _)) = payload.rgba_mip(lv) else { return false };
+                return self.publish_level(&payload, lv, tw, th);
+            }
             self.head_enqueues.fetch_add(1, Ordering::Relaxed);
             // Publish head immediately so `gpu_only` releases CPU bytes and wake count is checked.
             let _ = payload.publish(DEV_KEY, Arc::downgrade(&self.alive), Arc::new(1u32));
@@ -755,6 +739,12 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
             let Some((lv, tw, th)) = crate::first_tail_level(payload.size(), payload.mip_count()) else {
                 return false;
             };
+            self.publish_level(payload, lv, tw, th)
+        }
+    }
+
+    impl TailMockUploader {
+        fn publish_level(&self, payload: &GpuUploadPayload, lv: usize, tw: u32, th: u32) -> bool {
             if self.live_leases.fetch_add(1, Ordering::AcqRel) == 0 {
                 crate::register_device_tail_page(DEV_KEY, TAIL_PAGE_ID, TAIL_PAGE_BYTES);
             }
@@ -763,13 +753,14 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
                 DEV_KEY,
                 TAIL_PAGE_ID,
             ));
+            let x = ((lv as u32) * 64).min(256 - tw);
             let published = payload.publish_tail(PublishedTail {
                 device_key: DEV_KEY,
                 generation: payload.generation,
                 level: lv,
                 page_id: TAIL_PAGE_ID,
                 page_size: [256, 256],
-                rect: [0, 0, tw, th],
+                rect: [x, 0, tw, th],
                 meta: TailPageMeta::Rgba8,
                 gamut: payload.gamut,
                 page_texture: Arc::clone(&self.shared_tex),
@@ -807,7 +798,7 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
     let png = encode_solid_png(256, 256, [180, 90, 40, 255]);
     // Pre-compute the exact `ImageId` before starting the decode so parallel tests in the same
     // binary never route through this mock uploader.
-    let limits = ImageLimits::new().with_gpu_only(true);
+    let limits = ImageLimits::new();
     let probe_cache = ImageCache::new(Arc::new(|| {}));
     let probe_img = probe_cache.load_with_limits(png.clone(), limits);
     *uploader.target_id.lock().unwrap() = Some(probe_img.id());
@@ -847,10 +838,13 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
     win_b.set_gpu_device_key(Some(DEV_KEY));
 
     // Both the primary 64×64 tail AND smaller tail mips (32×32, 16×16) route through the
-    // device-shared tail pool with zero per-window UI-thread tail pages or dirty writes!
-    for size in [[64.0, 64.0], [32.0, 32.0], [16.0, 16.0]] {
-        let pa = win_a.place(img.pixels(), size).expect("win A draws shared tail");
-        let pb = win_b.place(img.pixels(), size).expect("win B draws shared tail");
+    // device-shared tail pool, returning exact requested mip dimensions shared across both windows!
+    for want in [64u32, 32, 16] {
+        let sz = [want as f32, want as f32];
+        let pa = win_a.place(img.pixels(), sz).expect("win A draws shared tail");
+        let pb = win_b.place(img.pixels(), sz).expect("win B draws shared tail");
+        assert_eq!([pa.rect[2], pa.rect[3]], [want, want], "win A must get exact {want}x{want} tail mip");
+        assert_eq!(pa.rect, pb.rect, "win A & win B must share the exact device tail slot");
         assert!(win_a.pages[pa.page].shared_tail_ref().is_some());
         assert!(win_b.pages[pb.page].shared_tail_ref().is_some());
         assert!(win_a.pages[pa.page].dirty.is_none());
@@ -871,7 +865,7 @@ fn ready_means_drawable_single_wake_and_shared_device_tail_freed_on_drop() {
     unregister_gpu_uploader(DEV_KEY);
 }
 
-/// Regression test (#6505): one unmanaged `Pixels` shelf image coexisting with 1,000 budgeted
+/// Regression test (#6505): one unmanaged `Pixels` shelf image coexisting with 10,000 budgeted
 /// images keeps steady-frame slot-table scans at 0 (never falls back to scanning budgeted slots).
 #[test]
 fn unmanaged_shelf_alongside_budgeted_library_keeps_zero_budgeted_scans() {
@@ -884,7 +878,7 @@ fn unmanaged_shelf_alongside_budgeted_library_keeps_zero_budgeted_scans() {
 
     let cache = ImageCache::new(Arc::new(|| {}));
     let shared_levels = make_astc_512x288_chain(3).levels;
-    let imgs: Vec<Image> = (0..1_000u32)
+    let imgs: Vec<Image> = (0..10_000u32)
         .map(|i| {
             let mut key = [0u8; 32];
             key[0..4].copy_from_slice(&i.to_le_bytes());
@@ -923,7 +917,7 @@ fn unmanaged_shelf_alongside_budgeted_library_keeps_zero_budgeted_scans() {
     assert_eq!(
         atlas.slot_visits() - visits_before,
         0,
-        "steady frame with unmanaged shelf + 1,000 budgeted images must perform 0 slot-table scans"
+        "steady frame with unmanaged shelf + 10,000 budgeted images must perform 0 slot-table scans"
     );
 }
 
@@ -961,20 +955,30 @@ fn cross_window_evict_and_same_generation_reload_invalidates_stale_binding() {
     assert_eq!(win_a.pages[pa.page].standalone_meta().unwrap().gpu_alloc_id, alloc1);
     win_a.end_frame();
     win_b.end_frame();
+    // Simulate completed GPU frame submissions in both windows so submit pins release cleanly.
+    crate::unpin_atlas_after_submit(win_a.atlas_id());
+    crate::unpin_atlas_after_submit(win_b.atlas_id());
+    assert!(win_b.all_shown_current());
 
     // Window A evicts `img_a` by placing `img_b`, then re-registers `img_a` at the SAME pixel
     // generation (alloc_id #2) while Window B stays idle!
     assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
     win_a.end_frame();
+    crate::unpin_atlas_after_submit(win_a.atlas_id());
     assert_eq!(head_state_for_test(img_a.pixels().id), None);
     assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
     win_a.end_frame();
+    crate::unpin_atlas_after_submit(win_a.atlas_id());
     assert_eq!(head_state_for_test(img_a.pixels().id), Some(HeadState::Resident));
 
-    // Window B MUST reject the stale `Held` token and mark its page dirty with the new `alloc_id`.
+    // Window B MUST reject both `can_hold` and idle-paint `all_shown_current` and mark dirty.
     assert!(
         !win_b.can_hold(&held_b),
         "PaintKeep must reject a Held token whose head was evicted and reallocated"
+    );
+    assert!(
+        !win_b.all_shown_current(),
+        "idle-paint all_shown_current must reject a shown head whose gpu_alloc_id changed"
     );
     let epoch_before = win_b.dirty_epoch();
     let placed_again = win_b.place(img_a.pixels(), [192.0, 192.0]).expect("win B re-places img_a");

@@ -259,3 +259,50 @@ pub(crate) fn dispatch_gpu_upload_for_pixels(
     };
     dispatch_gpu_upload(&state, Some(target_device))
 }
+
+/// Dispatches an off-UI-thread device-tail-pool upload for a specific `<= 64 px` mip `level` of
+/// `pixels` on `target_device` so smaller tail mips never upload on the UI thread (#6505).
+pub(crate) fn dispatch_gpu_tail_level_for_pixels(
+    pixels: &crate::Pixels,
+    target_device: u64,
+    level: usize,
+) -> bool {
+    let Some(state) = pixels.image_state() else {
+        return false;
+    };
+    let Some(Ok(slot)) = state.decoded.get() else {
+        return false;
+    };
+    let generation = state.pixels.inner.generation.load(Ordering::Acquire);
+    if state.gpu.has_live_tail_level(target_device, generation, level) {
+        return true;
+    }
+    let uploaders = live_uploaders(Some(target_device));
+    let Some(uploader) = uploaders.into_iter().next() else {
+        return false;
+    };
+    let (decoded, gpu_only) = match slot {
+        DecodedSlot::Retained(decoded) => {
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return false;
+            }
+            (Arc::clone(decoded), None)
+        }
+        DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
+            Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
+                (decoded, Some(Arc::clone(handle)))
+            }
+            _ => return false,
+        },
+    };
+    if !state.gpu.try_begin_tail_upload(target_device, generation, level) {
+        return true;
+    }
+    let payload = GpuUploadPayload::new_tail_level(&state, generation, decoded, gpu_only, level);
+    if uploader.enqueue(payload) {
+        true
+    } else {
+        state.gpu.cancel_tail_upload(target_device, generation, level);
+        false
+    }
+}

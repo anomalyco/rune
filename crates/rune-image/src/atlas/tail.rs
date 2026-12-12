@@ -18,7 +18,7 @@ use crate::slots::Slot;
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
 impl ImageAtlas {
-    /// Looks up a live device-shared published tail for `(pixels, generation)` in O(1).
+    /// Looks up the largest live device-shared published tail for `(pixels, generation)` in O(1).
     pub(super) fn lookup_published_tail(
         &self,
         pixels: &Pixels,
@@ -29,6 +29,59 @@ impl ImageAtlas {
             Some(dk) => gpu.get_tail(dk, generation),
             None => gpu.get_any_live_tail(generation),
         }
+    }
+
+    /// Looks up the exact live device-shared published tail mip `level` for `(pixels, generation)`.
+    pub(super) fn lookup_published_tail_level(
+        &self,
+        pixels: &Pixels,
+        generation: u64,
+        level: usize,
+    ) -> Option<PublishedTail> {
+        let gpu = pixels.gpu_slot()?;
+        match self.gpu_device_key {
+            Some(dk) => gpu.get_tail_level(dk, generation, level),
+            None => gpu.get_any_live_tail_level(generation, level),
+        }
+    }
+
+    /// Routes any `<= 64 px` tail mip `level` through the device-shared tail pool when a live
+    /// device uploader or published tail exists, returning `Some(result)` if handled (preventing
+    /// any UI-thread fallback tail upload) or `None` to use per-atlas CPU/`wasm32` fallback.
+    fn try_place_device_tail(
+        &mut self,
+        pixels: &Pixels,
+        level: usize,
+        limit: u32,
+        generation: u64,
+        mark_drawn: bool,
+    ) -> Option<Option<(Placed, Option<f64>, Option<Held>)>> {
+        if let Some(tail) = self.lookup_published_tail_level(pixels, generation, level) {
+            return Some(self.place_published_tail(pixels, tail, limit, mark_drawn));
+        }
+        if self.backing == Backing::Gpu
+            && let Some(device_key) = self.gpu_device_key
+            && crate::gpu_upload::has_live_uploader(device_key)
+        {
+            let _ = crate::gpu_upload::dispatch_gpu_tail_level_for_pixels(pixels, device_key, level);
+            if let Some(tail) = self.lookup_published_tail_level(pixels, generation, level) {
+                return Some(self.place_published_tail(pixels, tail, limit, mark_drawn));
+            }
+            if let Some(fallback) = self.lookup_published_tail(pixels, generation) {
+                return Some(
+                    self.place_published_tail(pixels, fallback, limit, mark_drawn)
+                        .map(|(p, _, _)| (p, None, None)),
+                );
+            }
+            return Some(None);
+        }
+        if let Some(fallback) = self.lookup_published_tail(pixels, generation) {
+            return Some(
+                self.place_published_tail(pixels, fallback, limit, mark_drawn)
+                    .map(|(p, _, _)| (p, None, None)),
+            );
+        }
+        None
     }
 
     /// Binds a device-shared GPU tail (`PublishedTail`) into this atlas in O(1) with zero CPU
@@ -191,6 +244,19 @@ impl ImageAtlas {
             .any(|&(p, ..)| p == page)
     }
 
+    fn drop_existing_tail_slot(&mut self, key: &(u64, usize)) {
+        if let Some(old) = self.remove_indexed_slot(key) {
+            if old.touched {
+                self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
+            } else {
+                self.pages[old.page].free_rect(old.x, old.y, old.w);
+                if self.pages[old.page].live_slots == 0 && !self.is_budget_page_deferred(old.page) {
+                    self.empty_page_at(old.page);
+                }
+            }
+        }
+    }
+
     /// Places a budgeted `<= 64 px` RGBA8 tail level, adopting a device-shared GPU tail in O(1)
     /// when available or falling back to a per-atlas `256 × 256` RGBA8 tail page.
     #[allow(clippy::too_many_arguments)]
@@ -211,21 +277,8 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        // Route EVERY `<= 64 px` tail mip level through the device-shared tail pool when
-        // available (or defer off-thread if a live device uploader is active), so smaller tail
-        // mips never fall back to per-window UI-thread tail uploads (#6505).
-        if let Some(tail) = self.lookup_published_tail(pixels, generation) {
-            return self.place_published_tail(pixels, tail, limit, mark_drawn);
-        }
-        if self.backing == Backing::Gpu
-            && let Some(device_key) = self.gpu_device_key
-            && crate::gpu_upload::has_live_uploader(device_key)
-        {
-            let _ = crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key);
-            if let Some(tail) = self.lookup_published_tail(pixels, generation) {
-                return self.place_published_tail(pixels, tail, limit, mark_drawn);
-            }
-            return None;
+        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, mark_drawn) {
+            return placed;
         }
         let key = (pixels.id, level);
         let hit = self
@@ -267,16 +320,7 @@ impl ImageAtlas {
                 .map(|p| (p, None, None));
         };
 
-        if let Some(old) = self.remove_indexed_slot(&key) {
-            if old.touched {
-                self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
-            } else {
-                self.pages[old.page].free_rect(old.x, old.y, old.w);
-                if self.pages[old.page].live_slots == 0 && !self.is_budget_page_deferred(old.page) {
-                    self.empty_page_at(old.page);
-                }
-            }
-        }
+        self.drop_existing_tail_slot(&key);
         let (page_idx, x, y) = self.allocate_tail_slot(TailPageMeta::Rgba8, w, h)?;
         self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
         let upload_rev = self.next_upload_rev;
@@ -361,21 +405,8 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        // Route EVERY `<= 64 px` tail mip level through the device-shared tail pool when
-        // available (or defer off-thread if a live device uploader is active), so smaller tail
-        // mips never fall back to per-window UI-thread tail uploads (#6505).
-        if let Some(tail) = self.lookup_published_tail(pixels, generation) {
-            return self.place_published_tail(pixels, tail, limit, mark_drawn);
-        }
-        if self.backing == Backing::Gpu
-            && let Some(device_key) = self.gpu_device_key
-            && crate::gpu_upload::has_live_uploader(device_key)
-        {
-            let _ = crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key);
-            if let Some(tail) = self.lookup_published_tail(pixels, generation) {
-                return self.place_published_tail(pixels, tail, limit, mark_drawn);
-            }
-            return None;
+        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, mark_drawn) {
+            return placed;
         }
         let meta = TailPageMeta::Block { format, srgb, premultiplied };
         let key = (pixels.id, level);
@@ -423,16 +454,7 @@ impl ImageAtlas {
                 .map(|p| (p, None, None));
         };
 
-        if let Some(old) = self.remove_indexed_slot(&key) {
-            if old.touched {
-                self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
-            } else {
-                self.pages[old.page].free_rect(old.x, old.y, old.w);
-                if self.pages[old.page].live_slots == 0 && !self.is_budget_page_deferred(old.page) {
-                    self.empty_page_at(old.page);
-                }
-            }
-        }
+        self.drop_existing_tail_slot(&key);
         let (page_idx, x, y) = self.allocate_tail_slot(meta, w, h)?;
         self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
         let upload_rev = self.next_upload_rev;

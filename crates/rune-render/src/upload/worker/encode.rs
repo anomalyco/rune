@@ -65,6 +65,14 @@ pub(super) fn upload_payload(
     payload: &GpuUploadPayload,
 ) {
     let device_key = worker.device_key();
+    if let Some(level) = payload.target_tail_level {
+        if worker.ensure_tail_level(device, queue, payload, level) {
+            payload.notify_tail_published();
+        } else {
+            payload.cancel(device_key);
+        }
+        return;
+    }
     let budgeted = rune_image::gpu_budget_active();
     if budgeted && !payload.has_live_tail(device_key) {
         let _ = worker.ensure_tail(device, queue, payload);

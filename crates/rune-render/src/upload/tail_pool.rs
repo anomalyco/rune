@@ -127,14 +127,31 @@ impl DeviceTailPool {
         alive: Weak<AtomicBool>,
         payload: &GpuUploadPayload,
     ) -> bool {
+        self.publish_tail_level(device, queue, alive, payload, None)
+    }
+
+    /// Allocates and writes a specific `<= 64 px` tail mip `requested_level` (or the primary
+    /// tail level when `None`) of `payload` into this device's shared tail pool off the UI thread.
+    pub(crate) fn publish_tail_level(
+        self: &Arc<Self>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        alive: Weak<AtomicBool>,
+        payload: &GpuUploadPayload,
+        requested_level: Option<usize>,
+    ) -> bool {
         if !payload.is_alive() {
             return false;
         }
-        if payload.has_live_tail(self.device_key) {
+        if let Some(lv) = requested_level {
+            if payload.has_live_tail_level(self.device_key, lv) {
+                return true;
+            }
+        } else if payload.has_live_tail(self.device_key) {
             return true;
         }
         let Some((tail_lv, tw, th, meta, native_block, target_format, owned_rgba)) =
-            extract_tail_plan(device, self.max_texture_dim, payload)
+            extract_tail_plan(device, self.max_texture_dim, payload, requested_level)
         else {
             return false;
         };
@@ -296,10 +313,20 @@ fn extract_tail_plan(
     device: &wgpu::Device,
     max_texture_dim: u32,
     payload: &GpuUploadPayload,
+    requested_level: Option<usize>,
 ) -> Option<(usize, u32, u32, TailPageMeta, bool, wgpu::TextureFormat, Option<Vec<u8>>)> {
     if payload.is_blocks() {
         let info = payload.block_info()?;
-        let (tail_lv, tw, th) = first_tail_level(info.base_size, info.mip_count as usize)?;
+        let (tail_lv, tw, th) = match requested_level {
+            Some(lv) => {
+                let (w, h, _) = payload.block_level(lv)?;
+                if w == 0 || h == 0 || !rune_image::is_budget_tail_level(w, h) {
+                    return None;
+                }
+                (lv, w, h)
+            }
+            None => first_tail_level(info.base_size, info.mip_count as usize)?,
+        };
         let meta = TailPageMeta::Block {
             format: info.format,
             srgb: info.srgb,
@@ -325,7 +352,16 @@ fn extract_tail_plan(
         }
     } else {
         let base = payload.size();
-        let (tail_lv, tw, th) = first_tail_level(base, payload.mip_count())?;
+        let (tail_lv, tw, th) = match requested_level {
+            Some(lv) => {
+                let (w, h, _) = payload.rgba_mip(lv)?;
+                if w == 0 || h == 0 || !rune_image::is_budget_tail_level(w, h) {
+                    return None;
+                }
+                (lv, w, h)
+            }
+            None => first_tail_level(base, payload.mip_count())?,
+        };
         Some((
             tail_lv,
             tw,

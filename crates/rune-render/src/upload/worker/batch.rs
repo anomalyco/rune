@@ -200,6 +200,14 @@ pub(super) fn upload_batch_shared_encoder(
             payload.cancel(device_key);
             continue;
         }
+        if let Some(level) = payload.target_tail_level {
+            if worker.ensure_tail_level(device, queue, payload, level) {
+                payload.notify_tail_published();
+            } else {
+                payload.cancel(device_key);
+            }
+            continue;
+        }
         if budgeted && !payload.has_live_tail(device_key) {
             let _ = worker.ensure_tail(device, queue, payload);
         }
