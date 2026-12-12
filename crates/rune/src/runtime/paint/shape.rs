@@ -442,13 +442,23 @@ fn ready_triangles(
 }
 
 const MAX_RETAINED_SOLID_VERTS: usize = 8192;
+const ACTIVE_TRIM_SOLID_VERTS: usize = 2048;
+
+pub(in crate::runtime) use stroke::{begin_stroke_frame, end_stroke_frame};
 
 pub(in crate::runtime) fn clear_stroke_cache() {
     stroke::clear_stroke_cache();
-    SOLID_VERTS_SCRATCH.with(|cell| {
-        if let Ok(mut v) = cell.try_borrow_mut() {
-            *v = Vec::new();
-        }
+    crate::shape::clear_stroke_scratch();
+    gradient::clear_gradient_scratch();
+    SOLID_VERTS_SCRATCH.with(|c| { if let Ok(mut v) = c.try_borrow_mut() { *v = Vec::new(); } });
+}
+
+pub(in crate::runtime) fn trim_stroke_cache() {
+    stroke::trim_stroke_cache();
+    crate::shape::trim_stroke_scratch();
+    gradient::clear_gradient_scratch();
+    SOLID_VERTS_SCRATCH.with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() && v.capacity() > ACTIVE_TRIM_SOLID_VERTS { *v = Vec::new(); }
     });
 }
 

@@ -35,7 +35,7 @@ pub use stroke::{
     StrokeStyle,
 };
 #[doc(hidden)]
-pub use stroke::{expand_stroke, expand_stroke_into};
+pub use stroke::{clear_stroke_scratch, expand_stroke, expand_stroke_into, trim_stroke_scratch};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]

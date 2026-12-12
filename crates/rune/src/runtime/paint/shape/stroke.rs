@@ -2,7 +2,11 @@
 //! via [`super::push_expanded_stroke`].
 //!
 //! Both the scratch buffers and the MRU cache are thread-local (shared across all windows/runtimes
-//! painting on the same thread) and are cleared on idle rest and hidden-window release via
+//! painting on the same thread). The MRU cache enforces hard entry, vertex, triangle, and heap-byte
+//! ceilings across all retained `Vec` capacities, ages unused entries out across continuous panning
+//! frames via [`begin_stroke_frame`] / [`end_stroke_frame`], bypasses thrashing frames whose working
+//! set exceeds cache capacity with zero reuse hits, shrinks during active soft trims via
+//! [`trim_stroke_cache`], and clears completely on idle rest or hidden-window release via
 //! [`clear_stroke_cache`].
 
 use std::cell::{RefCell, RefMut};
@@ -16,11 +20,60 @@ const MAX_RETAINED_PTS: usize = 4_096;
 const MAX_RETAINED_VERTS: usize = 16_384;
 const MAX_RETAINED_TRIS: usize = 24_576;
 
+const ACTIVE_TRIM_PTS: usize = 1_024;
+const ACTIVE_TRIM_VERTS: usize = 4_096;
+const ACTIVE_TRIM_TRIS: usize = 6_144;
+
 const MAX_CACHE_ENTRIES: usize = 16;
 const MAX_CACHE_VERTS_TOTAL: usize = 16_384;
+const MAX_CACHE_TRIS_TOTAL: usize = 24_576;
+/// Hard total heap-byte ceiling across all cached stroke `Vec` capacities (`points`, `verts`,
+/// `tris`, and `dash_array`), preventing 32 B/triangle capacity bloat during continuous panning.
+const MAX_CACHE_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_ENTRY_PTS: usize = 4_096;
 const MAX_CACHE_ENTRY_VERTS: usize = 8_192;
 const MAX_CACHE_ENTRY_TRIS: usize = 16_384;
+const MAX_CACHE_ENTRY_BYTES: usize = MAX_CACHE_BYTES / 2;
+
+/// Unused paint frames before an untouched cached stroke evicts at frame end during continuous
+/// panning without waiting for idle rest.
+const STROKE_CACHE_STALE_FRAMES: u64 = 16;
+/// Tighter stale-frame cutoff applied during active periodic soft trims (`trim_unused`).
+const STROKE_CACHE_TRIM_STALE_FRAMES: u64 = 4;
+/// Per-frame miss threshold with zero cache hits above which `STROKE_CACHE` bypasses insertion for
+/// the rest of the frame, avoiding wasted copies and evictions on 200+ panning strokes.
+const THRASH_MISS_THRESHOLD: usize = MAX_CACHE_ENTRIES * 2;
+/// Minimum retained capacities kept when recycling an evicted cache slot in place.
+const MIN_RETAINED_SLOT_PTS: usize = 64;
+const MIN_RETAINED_SLOT_MESH: usize = 128;
+
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline]
+fn entry_payload_bytes(dash_len: usize, pts_len: usize, verts_len: usize, tris_len: usize) -> usize {
+    dash_len
+        .saturating_mul(std::mem::size_of::<f32>())
+        .saturating_add(pts_len.saturating_mul(std::mem::size_of::<[f32; 2]>()))
+        .saturating_add(verts_len.saturating_mul(std::mem::size_of::<[f32; 2]>()))
+        .saturating_add(tris_len.saturating_mul(std::mem::size_of::<([usize; 3], u32)>()))
+}
+
+#[inline]
+fn copy_bounded_vec<T: Copy>(dst: &mut Vec<T>, src: &[T], min_keep: usize) {
+    let cap_ceiling = src.len().max(min_keep).saturating_mul(2);
+    if dst.capacity() > cap_ceiling {
+        *dst = src.to_vec();
+        return;
+    }
+    dst.clear();
+    if dst.capacity() < src.len() {
+        dst.reserve_exact(src.len());
+    }
+    dst.extend_from_slice(src);
+}
 
 struct PaintStrokeScratch {
     local_px: Vec<[f32; 2]>,
@@ -33,16 +86,31 @@ impl PaintStrokeScratch {
         Self { local_px: Vec::new(), verts: Vec::new(), tris: Vec::new() }
     }
 
+    fn trim_to(&mut self, max_pts: usize, max_verts: usize, max_tris: usize) {
+        trim_vec(&mut self.local_px, max_pts);
+        trim_vec(&mut self.verts, max_verts);
+        trim_vec(&mut self.tris, max_tris);
+    }
+
     fn trim_retained(&mut self) {
-        trim_vec(&mut self.local_px, MAX_RETAINED_PTS);
-        trim_vec(&mut self.verts, MAX_RETAINED_VERTS);
-        trim_vec(&mut self.tris, MAX_RETAINED_TRIS);
+        self.trim_to(MAX_RETAINED_PTS, MAX_RETAINED_VERTS, MAX_RETAINED_TRIS);
+    }
+
+    fn trim_active(&mut self) {
+        self.trim_to(ACTIVE_TRIM_PTS, ACTIVE_TRIM_VERTS, ACTIVE_TRIM_TRIS);
     }
 
     fn clear_all(&mut self) {
         self.local_px = Vec::new();
         self.verts = Vec::new();
         self.tris = Vec::new();
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        vec_cap_bytes(&self.local_px)
+            .saturating_add(vec_cap_bytes(&self.verts))
+            .saturating_add(vec_cap_bytes(&self.tris))
     }
 }
 
@@ -62,6 +130,7 @@ struct CachedStroke {
     join: LineJoin,
     miter_bits: u32,
     dash_offset_bits: u32,
+    last_frame: u64,
     dash_array: Vec<f32>,
     points: Vec<[f32; 2]>,
     verts: Vec<[f32; 2]>,
@@ -69,6 +138,14 @@ struct CachedStroke {
 }
 
 impl CachedStroke {
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        vec_cap_bytes(&self.dash_array)
+            .saturating_add(vec_cap_bytes(&self.points))
+            .saturating_add(vec_cap_bytes(&self.verts))
+            .saturating_add(vec_cap_bytes(&self.tris))
+    }
+
     fn matches(
         &self,
         hash: u64,
@@ -98,6 +175,7 @@ impl CachedStroke {
             .all(|(a, b)| a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn overwrite(
         &mut self,
         hash: u64,
@@ -107,6 +185,7 @@ impl CachedStroke {
         style: &StrokeStyle,
         verts: &[[f32; 2]],
         tris: &[([usize; 3], u32)],
+        frame_gen: u64,
     ) {
         self.hash = hash;
         self.closed = closed;
@@ -115,41 +194,111 @@ impl CachedStroke {
         self.join = style.join();
         self.miter_bits = style.miter_limit().to_bits();
         self.dash_offset_bits = style.dash_offset().to_bits();
-        self.dash_array.clear();
-        self.dash_array.extend_from_slice(style.dash_array());
-        if self.points.capacity() > MAX_CACHE_ENTRY_PTS * 2 {
-            self.points = Vec::new();
-        }
-        self.points.clear();
-        self.points.extend_from_slice(points);
-        if self.verts.capacity() > MAX_CACHE_ENTRY_VERTS * 2 {
-            self.verts = Vec::new();
-        }
-        self.verts.clear();
-        self.verts.extend_from_slice(verts);
-        if self.tris.capacity() > MAX_CACHE_ENTRY_TRIS * 2 {
-            self.tris = Vec::new();
-        }
-        self.tris.clear();
-        self.tris.extend_from_slice(tris);
+        self.last_frame = frame_gen;
+        copy_bounded_vec(&mut self.dash_array, style.dash_array(), 8);
+        copy_bounded_vec(&mut self.points, points, MIN_RETAINED_SLOT_PTS);
+        copy_bounded_vec(&mut self.verts, verts, MIN_RETAINED_SLOT_MESH);
+        copy_bounded_vec(&mut self.tris, tris, MIN_RETAINED_SLOT_MESH);
     }
 }
 
 struct StrokeCache {
     entries: Vec<CachedStroke>,
     total_verts: usize,
+    total_tris: usize,
+    total_bytes: usize,
+    frame_gen: u64,
+    frame_hits: usize,
+    frame_misses: usize,
+    in_frame: bool,
 }
 
 impl StrokeCache {
     const fn new() -> Self {
-        Self { entries: Vec::new(), total_verts: 0 }
+        Self {
+            entries: Vec::new(),
+            total_verts: 0,
+            total_tris: 0,
+            total_bytes: 0,
+            frame_gen: 0,
+            frame_hits: 0,
+            frame_misses: 0,
+            in_frame: false,
+        }
     }
 
     fn clear(&mut self) {
         self.entries = Vec::new();
         self.total_verts = 0;
+        self.total_tris = 0;
+        self.total_bytes = 0;
+        self.frame_hits = 0;
+        self.frame_misses = 0;
+        self.in_frame = false;
     }
 
+    fn begin_frame(&mut self) {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        self.frame_hits = 0;
+        self.frame_misses = 0;
+        self.in_frame = true;
+    }
+
+    fn evict_stale(&mut self, max_age: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let cur_frame = self.frame_gen;
+        let mut verts = 0usize;
+        let mut tris = 0usize;
+        let mut bytes = 0usize;
+        self.entries.retain(|e| {
+            let keep = cur_frame.wrapping_sub(e.last_frame) < max_age;
+            if keep {
+                verts = verts.saturating_add(e.verts.len());
+                tris = tris.saturating_add(e.tris.len());
+                bytes = bytes.saturating_add(e.heap_bytes());
+            }
+            keep
+        });
+        self.total_verts = verts;
+        self.total_tris = tris;
+        self.total_bytes = bytes;
+        if self.entries.is_empty() {
+            self.entries = Vec::new();
+        }
+    }
+
+    fn end_frame(&mut self) {
+        if !self.in_frame {
+            return;
+        }
+        self.in_frame = false;
+        if self.frame_hits == 0 && self.frame_misses > MAX_CACHE_ENTRIES {
+            self.clear();
+            return;
+        }
+        self.evict_stale(STROKE_CACHE_STALE_FRAMES);
+    }
+
+    fn trim_unused(&mut self) {
+        self.evict_stale(STROKE_CACHE_TRIM_STALE_FRAMES);
+    }
+
+    #[inline]
+    fn is_thrashing(&self) -> bool {
+        self.in_frame && self.frame_hits == 0 && self.frame_misses >= THRASH_MISS_THRESHOLD
+    }
+
+    fn evict_oldest(&mut self) -> CachedStroke {
+        let evicted = self.entries.remove(0);
+        self.total_verts = self.total_verts.saturating_sub(evicted.verts.len());
+        self.total_tris = self.total_tris.saturating_sub(evicted.tris.len());
+        self.total_bytes = self.total_bytes.saturating_sub(evicted.heap_bytes());
+        evicted
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         hash: u64,
@@ -160,31 +309,33 @@ impl StrokeCache {
         verts: &[[f32; 2]],
         tris: &[([usize; 3], u32)],
     ) {
+        if self.is_thrashing() {
+            return;
+        }
+        let min_bytes = entry_payload_bytes(style.dash_array().len(), points.len(), verts.len(), tris.len());
         if points.len() > MAX_CACHE_ENTRY_PTS
             || verts.len() > MAX_CACHE_ENTRY_VERTS
             || tris.len() > MAX_CACHE_ENTRY_TRIS
             || tris.is_empty()
+            || min_bytes > MAX_CACHE_ENTRY_BYTES
         {
             return;
         }
         let mut recycled: Option<CachedStroke> = None;
         while !self.entries.is_empty()
             && (self.entries.len() >= MAX_CACHE_ENTRIES
-                || self.total_verts + verts.len() > MAX_CACHE_VERTS_TOTAL)
+                || self.total_verts.saturating_add(verts.len()) > MAX_CACHE_VERTS_TOTAL
+                || self.total_tris.saturating_add(tris.len()) > MAX_CACHE_TRIS_TOTAL
+                || self.total_bytes.saturating_add(min_bytes) > MAX_CACHE_BYTES)
         {
-            let evicted = self.entries.remove(0);
-            self.total_verts = self.total_verts.saturating_sub(evicted.verts.len());
+            let evicted = self.evict_oldest();
             if recycled.is_none() {
                 recycled = Some(evicted);
             }
         }
-        if self.total_verts + verts.len() > MAX_CACHE_VERTS_TOTAL {
-            return;
-        }
-        self.total_verts += verts.len();
         let entry = match recycled {
             Some(mut slot) => {
-                slot.overwrite(hash, points, closed, width_bits, style, verts, tris);
+                slot.overwrite(hash, points, closed, width_bits, style, verts, tris, self.frame_gen);
                 slot
             }
             None => CachedStroke {
@@ -195,12 +346,26 @@ impl StrokeCache {
                 join: style.join(),
                 miter_bits: style.miter_limit().to_bits(),
                 dash_offset_bits: style.dash_offset().to_bits(),
+                last_frame: self.frame_gen,
                 dash_array: style.dash_array().to_vec(),
                 points: points.to_vec(),
                 verts: verts.to_vec(),
                 tris: tris.to_vec(),
             },
         };
+        let entry_bytes = entry.heap_bytes();
+        while !self.entries.is_empty() && self.total_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES {
+            let _ = self.evict_oldest();
+        }
+        if self.total_verts.saturating_add(entry.verts.len()) > MAX_CACHE_VERTS_TOTAL
+            || self.total_tris.saturating_add(entry.tris.len()) > MAX_CACHE_TRIS_TOTAL
+            || self.total_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES
+        {
+            return;
+        }
+        self.total_verts = self.total_verts.saturating_add(entry.verts.len());
+        self.total_tris = self.total_tris.saturating_add(entry.tris.len());
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.push(entry);
     }
 }
@@ -251,6 +416,41 @@ fn hash_stroke_key(
     h.finish()
 }
 
+/// Marks the start of a paint frame so `STROKE_CACHE` tracks per-frame reuse vs. thrashing and
+/// ages unused entries out during sustained continuous panning.
+pub(in crate::runtime) fn begin_stroke_frame() {
+    STROKE_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.begin_frame();
+        }
+    });
+}
+
+/// Ends the current paint frame, evicting stale or thrashed `STROKE_CACHE` entries promptly
+/// without waiting for idle rest.
+pub(in crate::runtime) fn end_stroke_frame() {
+    STROKE_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.end_frame();
+        }
+    });
+}
+
+/// Trims stale `STROKE_CACHE` entries and shrinks oversized paint scratch buffers during periodic
+/// active soft trims (`RuntimeCore::trim_unused`).
+pub(super) fn trim_stroke_cache() {
+    STROKE_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.trim_unused();
+        }
+    });
+    PAINT_STROKE_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.trim_active();
+        }
+    });
+}
+
 /// Drops cached expanded stroke meshes and retained paint scratch buffers on idle rest or hidden
 /// window release.
 pub(super) fn clear_stroke_cache() {
@@ -272,6 +472,19 @@ pub(super) fn stroke_cache_stats() -> (usize, usize) {
         let cache = cell.borrow();
         (cache.entries.len(), cache.total_verts)
     })
+}
+
+#[cfg(test)]
+pub(super) fn stroke_cache_detail_stats() -> (usize, usize, usize, usize) {
+    STROKE_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        (cache.entries.len(), cache.total_verts, cache.total_tris, cache.total_bytes)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn paint_stroke_scratch_bytes() -> usize {
+    PAINT_STROKE_SCRATCH.with(|cell| cell.borrow().heap_bytes())
 }
 
 /// Expands a styled or translucent stroke in origin-relative device pixels onto non-overlapping
@@ -370,10 +583,14 @@ pub(super) fn push_expanded_stroke(
                         let entry = cache.entries.remove(pos);
                         cache.entries.push(entry);
                     }
-                    let entry = &cache.entries[last];
+                    let frame_gen = cache.frame_gen;
+                    cache.frame_hits = cache.frame_hits.saturating_add(1);
+                    let entry = &mut cache.entries[last];
+                    entry.last_frame = frame_gen;
                     super::push_triangles(out, &entry.verts, &entry.tris, true, to_window, |_| eff_fill, clip, fade);
                     return true;
                 }
+                cache.frame_misses = cache.frame_misses.saturating_add(1);
                 false
             });
             if hit {

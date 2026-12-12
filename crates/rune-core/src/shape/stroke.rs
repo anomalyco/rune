@@ -281,6 +281,20 @@ pub fn expand_stroke_into(
     expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
 }
 
+/// Releases all retained thread-local stroke expansion scratch buffers on idle rest or hidden
+/// window release.
+#[doc(hidden)]
+pub fn clear_stroke_scratch() {
+    ribbon::clear_stroke_scratch();
+}
+
+/// Shrinks oversized thread-local stroke expansion scratch buffers during active periodic soft
+/// trims while keeping moderate warm capacity for steady-state strokes.
+#[doc(hidden)]
+pub fn trim_stroke_scratch() {
+    ribbon::trim_stroke_scratch();
+}
+
 #[cfg(test)]
 pub(crate) fn expand_stroke_with_mode(
     points: &[[f32; 2]],

@@ -1,13 +1,15 @@
 use super::{
-    MAX_CACHE_ENTRIES, MAX_CACHE_ENTRY_PTS, MAX_CACHE_VERTS_TOTAL, clear_stroke_cache,
-    push_expanded_stroke, stroke_cache_stats,
+    MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, MAX_CACHE_ENTRY_PTS, MAX_CACHE_TRIS_TOTAL,
+    MAX_CACHE_VERTS_TOTAL, STROKE_CACHE_STALE_FRAMES, begin_stroke_frame, clear_stroke_cache,
+    end_stroke_frame, paint_stroke_scratch_bytes, push_expanded_stroke, stroke_cache_detail_stats,
+    stroke_cache_stats, trim_stroke_cache,
 };
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, KIND_SEGMENT, KIND_TRIANGLE};
 use crate::runtime::paint::blend::premul;
 use crate::runtime::paint::pixel_snap::quantize_px;
 use super::super::push_triangles;
-use crate::{Color, Env, LineCap, LineJoin, Runtime, Shape, StrokeStyle, canvas, el};
+use crate::{Color, Env, LineCap, LineJoin, Path, Runtime, Shape, StrokeStyle, canvas, el};
 
 fn instance_bytes(instances: &[Instance]) -> &[u8] {
     bytemuck::cast_slice(instances)
@@ -268,5 +270,192 @@ fn translucent_1024_closed_miter_single_anchor_drag_has_no_double_blending_or_se
     // Center hole must stay black.
     let center_off = ((110 * 240 + 110) * 4) as usize;
     assert_eq!(buf[center_off + 2], 0, "closed loop interior must remain unfilled");
+    clear_stroke_cache();
+}
+
+fn cubic_bezier_points(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p3: [f32; 2], steps: usize) -> Vec<[f32; 2]> {
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let u = 1.0 - t;
+            let u2 = u * u;
+            let t2 = t * t;
+            [
+                u2 * u * p0[0] + 3.0 * u2 * t * c1[0] + 3.0 * u * t2 * c2[0] + t2 * t * p3[0],
+                u2 * u * p0[1] + 3.0 * u2 * t * c1[1] + 3.0 * u * t2 * c2[1] + t2 * t * p3[1],
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn stroke_cache_enforces_byte_budget_and_recycled_slot_capacity_ceiling() {
+    clear_stroke_cache();
+    assert_eq!(stroke_cache_detail_stats(), (0, 0, 0, 0));
+
+    let miter = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+    let fill = [0.4, 0.5, 0.8, 0.7];
+    let clip = [0.0, 0.0, 1280.0, 720.0];
+    let fade = [0.0; 4];
+    let mut out = Vec::new();
+
+    // Flood with large 1024-segment strokes whose combined payload exceeds MAX_CACHE_BYTES.
+    for i in 0..16 {
+        let pts = wave_points(1024, i as f32 * 0.23);
+        out.clear();
+        push_expanded_stroke(
+            &mut out, &pts, false, 4.0, &miter, [0.0, 0.0], [1.0, 1.0], 1.0, true, None, fill, clip, fade,
+        );
+        let (entries, verts, tris, bytes) = stroke_cache_detail_stats();
+        assert!(entries <= MAX_CACHE_ENTRIES, "entries {entries} exceeded {MAX_CACHE_ENTRIES}");
+        assert!(verts <= MAX_CACHE_VERTS_TOTAL, "verts {verts} exceeded {MAX_CACHE_VERTS_TOTAL}");
+        assert!(tris <= MAX_CACHE_TRIS_TOTAL, "tris {tris} exceeded {MAX_CACHE_TRIS_TOTAL}");
+        assert!(bytes <= MAX_CACHE_BYTES, "bytes {bytes} exceeded {MAX_CACHE_BYTES}");
+    }
+    let peak_bytes = stroke_cache_detail_stats().3;
+    assert!(peak_bytes > 256 * 1024, "expected populated large-stroke cache, got {peak_bytes} B");
+
+    // Overwrite every slot with small 8-segment strokes: recycled slots must shed bloated
+    // capacities instead of retaining large-stroke allocations.
+    for i in 0..(MAX_CACHE_ENTRIES + 4) {
+        let pts = wave_points(8, i as f32 * 0.31);
+        out.clear();
+        push_expanded_stroke(
+            &mut out, &pts, false, 4.0, &miter, [0.0, 0.0], [1.0, 1.0], 1.0, true, None, fill, clip, fade,
+        );
+        let (entries, verts, tris, bytes) = stroke_cache_detail_stats();
+        assert!(entries <= MAX_CACHE_ENTRIES);
+        assert!(verts <= MAX_CACHE_VERTS_TOTAL);
+        assert!(tris <= MAX_CACHE_TRIS_TOTAL);
+        assert!(bytes <= MAX_CACHE_BYTES);
+    }
+    let small_bytes = stroke_cache_detail_stats().3;
+    assert!(
+        small_bytes < peak_bytes / 4,
+        "recycled slots retained bloated capacity: peak={peak_bytes} B, after small={small_bytes} B"
+    );
+
+    clear_stroke_cache();
+    assert_eq!(stroke_cache_detail_stats(), (0, 0, 0, 0));
+    assert_eq!(paint_stroke_scratch_bytes(), 0);
+}
+
+#[test]
+fn continuous_pan_of_200_gradient_style_miter_strokes_keeps_cache_and_scratch_bounded() {
+    clear_stroke_cache();
+    let miter = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+    let fill = premul(Color { r: 0.42, g: 0.37, b: 0.85, a: 0.7 }, 1.0, false);
+    let clip = [0.0, 0.0, 1280.0, 720.0];
+    let fade = [0.0; 4];
+
+    // 200 distinct smooth cubic bezier paths laid out on a 20x10 grid.
+    let base_paths: Vec<Vec<[f32; 2]>> = (0..200)
+        .map(|idx| {
+            let col = (idx % 20) as f32;
+            let row = (idx / 20) as f32;
+            let ox = 16.0 + col * 58.0;
+            let oy = 16.0 + row * 62.0;
+            let skew = ((idx as f32) * 0.37).sin() * 6.0;
+            cubic_bezier_points(
+                [ox, oy + 20.0],
+                [ox + 16.0, oy + skew],
+                [ox + 32.0, oy + 40.0 - skew],
+                [ox + 48.0, oy + 20.0],
+                24,
+            )
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut shifted = Vec::with_capacity(25);
+    // 120 continuous pan frames (never idling): cache stays strictly within byte budget mid-frame
+    // and drops dead thrashed entries immediately at frame end.
+    for frame in 0..120usize {
+        let pan_x = 10.0 + (frame as f32 * 0.2).sin() * 40.0;
+        begin_stroke_frame();
+        for pts in &base_paths {
+            shifted.clear();
+            shifted.extend(pts.iter().map(|&[x, y]| [x + pan_x, y]));
+            out.clear();
+            push_expanded_stroke(
+                &mut out, &shifted, false, 4.0, &miter, [0.0, 0.0], [1.0, 1.0], 1.0, true, None, fill, clip, fade,
+            );
+            let (entries, verts, tris, bytes) = stroke_cache_detail_stats();
+            assert!(entries <= MAX_CACHE_ENTRIES);
+            assert!(verts <= MAX_CACHE_VERTS_TOTAL);
+            assert!(tris <= MAX_CACHE_TRIS_TOTAL);
+            assert!(bytes <= MAX_CACHE_BYTES);
+        }
+        end_stroke_frame();
+        assert_eq!(
+            stroke_cache_detail_stats(),
+            (0, 0, 0, 0),
+            "pure-thrash panning frame {frame} must release unhit stroke cache entries at frame end"
+        );
+        if frame % 30 == 29 {
+            trim_stroke_cache();
+            assert!(paint_stroke_scratch_bytes() <= 512 * 1024);
+        }
+    }
+
+    // Steady-state origin panning of 8 strokes stays warm in STROKE_CACHE and ages out cleanly
+    // once no longer drawn.
+    for frame in 0..24usize {
+        let pan_x = 10.0 + (frame as f32 * 0.2).sin() * 40.0;
+        begin_stroke_frame();
+        for pts in &base_paths[..8] {
+            out.clear();
+            push_expanded_stroke(
+                &mut out, pts, false, 4.0, &miter, [pan_x, 0.0], [1.0, 1.0], 1.0, true, None, fill, clip, fade,
+            );
+        }
+        end_stroke_frame();
+        assert_eq!(stroke_cache_stats().0, 8, "8 origin-panned strokes must remain cached");
+    }
+    for _ in 0..STROKE_CACHE_STALE_FRAMES {
+        begin_stroke_frame();
+        end_stroke_frame();
+    }
+    assert_eq!(
+        stroke_cache_detail_stats(),
+        (0, 0, 0, 0),
+        "unused stroke cache entries must evict after STROKE_CACHE_STALE_FRAMES continuous frames"
+    );
+
+    // End-to-end Runtime continuous pan of 200 miter-joined translucent bezier paths without rest.
+    let color = Color { r: 0.05, g: 0.6, b: 1.0, a: 0.7 };
+    let mut rt = Runtime::new(
+        0usize,
+        move |&frame, _| {
+            let pan_x = 10.0 + (frame as f32 * 0.2).sin() * 40.0;
+            let style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter);
+            let mut shape = Shape::new();
+            for idx in 0..200usize {
+                let col = (idx % 20) as f32;
+                let row = (idx / 20) as f32;
+                let ox = pan_x + col * 36.0;
+                let oy = 10.0 + row * 34.0;
+                let skew = ((idx as f32) * 0.37).sin() * 4.0;
+                let path = Path::new()
+                    .move_to([ox, oy + 14.0])
+                    .cubic_to([ox + 10.0, oy + skew], [ox + 20.0, oy + 28.0 - skew], [ox + 30.0, oy + 14.0]);
+                shape = shape.stroke_path_styled(&path, 4.0, &style, color);
+            }
+            el().w_full().h_full().child(canvas(shape).size(800.0, 400.0))
+        },
+        (800.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    for frame in 0..16usize {
+        rt.update(|s, _| *s = frame);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            stroke_cache_detail_stats(),
+            (0, 0, 0, 0),
+            "Runtime pan frame {frame} must not retain dead thrashed stroke cache entries"
+        );
+    }
+    rt.core_mut().trim_unused();
+    assert_eq!(stroke_cache_detail_stats(), (0, 0, 0, 0));
     clear_stroke_cache();
 }
