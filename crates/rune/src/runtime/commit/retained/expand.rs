@@ -100,13 +100,16 @@ impl Measurement<'_> {
 
             let state = self.app.states_ref();
             let cues = self.keyboard_cues;
-            let (mut child, child_cx) = crate::memo::in_retained_region(spec.id, || {
-                crate::runtime::with_provided(spec.provided.as_ref(), || {
-                    input::focus::access_keys::with_keyboard_cues(cues, || {
-                        (spec.builder)(state, sub_cx)
+            let ((mut child, child_cx), region_replayed) =
+                crate::memo::in_retained_region_window_reads(spec.id, || {
+                    crate::runtime::with_provided(spec.provided.as_ref(), || {
+                        input::focus::access_keys::with_keyboard_cues(cues, || {
+                            (spec.builder)(state, sub_cx)
+                        })
                     })
-                })
-            });
+                });
+            let window_size_read = child_cx.window_size_read.get().merge(region_replayed);
+            child_cx.window_size_read.set(cx::WindowSizeRead::NONE);
             let child_path = node_path(&path, child.key.as_deref(), el.children.len());
             repair_child_keys(&mut child, &child_path, self.key_diagnostics);
             #[cfg(debug_assertions)]
@@ -140,6 +143,7 @@ impl Measurement<'_> {
                 duplicate_in_pass: false,
                 had_static_children,
                 had_on_path,
+                window_size_read,
                 #[cfg(debug_assertions)]
                 snapshot,
             });

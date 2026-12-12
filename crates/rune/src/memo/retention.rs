@@ -147,6 +147,8 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
             | super::reads::Read::FieldSelection(k, _) => k.capacity(),
             super::reads::Read::Selection(_)
             | super::reads::Read::WindowSize(_)
+            | super::reads::Read::WindowWidth(_)
+            | super::reads::Read::WindowHeight(_)
             | super::reads::Read::VisibleViewport(_)
             | super::reads::Read::UnoccludedViewportSize(_)
             | super::reads::Read::KeyboardResizesViewport(_)
