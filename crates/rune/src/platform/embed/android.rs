@@ -242,6 +242,7 @@ impl<S: 'static> LayerHost<S> {
         let wide_color_depth = app.wide_color_depth;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
+        let observability = app.observability.take();
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
         let (core, size, scale, now) = unsafe {
             LayerHostCore::from_native_window_with(
@@ -269,6 +270,7 @@ impl<S: 'static> LayerHost<S> {
             now,
         );
         host.rt.core_mut().host.set_color_scheme(color_scheme);
+        host = host.with_observability(observability, None);
         if let Some(compositor) = compositor {
             host = host.with_boxed_compositor(compositor);
         }
@@ -337,7 +339,7 @@ impl<S: 'static> LayerHost<S> {
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
-        Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt }
+        Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), stage_seq: 0, wake: host_wake, rt }
     }
 
     /// Reattaches a fresh Android `ANativeWindow *` after [`Self::detach_surface`], keeping

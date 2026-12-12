@@ -308,6 +308,8 @@ impl LayerHostCore {
         if attached.config.width == 0 || attached.config.height == 0 {
             return Acquire::Missed(Missed::Occluded);
         }
+        let _acquire =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Acquire);
         let mut retries = 1u8;
         loop {
             match attached.surface.get_current_texture() {
@@ -389,6 +391,8 @@ pub struct LayerHost<S: 'static> {
     compositor: Option<Box<dyn Compositor<S>>>,
     clipboard: Option<crate::clipboard::Client>,
     frame_capture: crate::frame::capture::CaptureClient,
+    observability: crate::frame::stage::HostObservability,
+    stage_seq: u64,
     wake: Waker,
     rt: Runtime<S>,
 }
@@ -420,6 +424,15 @@ impl<S: 'static> LayerHost<S> {
     pub(crate) fn with_boxed_compositor(mut self, compositor: Box<dyn Compositor<S>>) -> Self {
         self.rt.track_marks = true;
         self.compositor = Some(compositor);
+        self
+    }
+
+    pub(crate) fn with_observability(
+        mut self,
+        obs: crate::frame::stage::WindowObservability,
+        window: Option<&str>,
+    ) -> Self {
+        self.observability = crate::frame::stage::new_host_observability(obs, window);
         self
     }
 
@@ -546,7 +559,22 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     type Drawable = wgpu::SurfaceTexture;
     type Prepared = PreparedEmbedFrame;
 
-    fn suspended(&self) -> bool { self.core.suspended || self.core.surface.is_none() }
+    fn suspended(&self) -> bool {
+        self.core.suspended
+            || self.core.surface.as_ref().is_none_or(|a| a.config.width == 0 || a.config.height == 0)
+    }
+    #[cfg(target_vendor = "apple")]
+    fn steps_before_acquire(&self) -> bool {
+        self.core.gpu.backend() == wgpu::Backend::Metal
+    }
+    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
+        let seq = (!self.suspended() && self.observability.wants_stages()).then(|| {
+            let seq = self.stage_seq;
+            self.stage_seq = self.stage_seq.wrapping_add(1);
+            seq
+        });
+        self.observability.scope_stages(seq)
+    }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.core.surface_health }
     fn renderer_srgb_blend(&self) -> bool { self.core.renderer.srgb_blend() }
     fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }

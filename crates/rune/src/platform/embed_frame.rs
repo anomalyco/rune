@@ -83,6 +83,10 @@ pub(crate) trait EmbedSurface {
     type Prepared;
 
     fn suspended(&self) -> bool;
+    /// Whether this surface steps the runtime before acquiring a drawable (`Gate::PreStepped`)
+    /// so CPU layout/paint overlaps drawable-pool backpressure and in-frame blend or `COPY_SRC`
+    /// switches reconfigure before a single acquisition.
+    fn steps_before_acquire(&self) -> bool { false }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth;
     fn renderer_srgb_blend(&self) -> bool;
     fn rt_srgb_blend(&self) -> bool;
@@ -95,6 +99,11 @@ pub(crate) trait EmbedSurface {
     fn submit_and_present(&mut self, prepared: Self::Prepared) -> Instant;
     fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore);
     fn with_driver<R>(&mut self, f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R) -> R;
+    /// Opens this embedded surface's stage scope for one frame, or masks any outer window's
+    /// stage sink when no embedded stage observer is registered.
+    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
+        crate::frame::stage::mask_outer_scope()
+    }
     /// Whether the embedding host drains `rt.shell_request` and `rt.host.user_close_request`
     /// itself after the frame (Android page stack) instead of discarding them in `flush_requests`.
     fn preserve_shell_requests(&self) -> bool { false }
@@ -116,6 +125,7 @@ struct EmbedFrameHost<'a, E: EmbedSurface> {
     surface: &'a mut E,
     target: Option<Instant>,
     t0: Option<Instant>,
+    acquire_us: u64,
     summary: FrameSummary,
 }
 
@@ -130,6 +140,11 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         }
         let (_, rt) = self.surface.clock_and_rt_mut();
         let _ = rt.follow_font_families();
+        if self.surface.steps_before_acquire()
+            && *self.surface.surface_health_mut() != EmbedSurfaceHealth::GaveUp
+        {
+            return Gate::PreStepped(self.step_runtime());
+        }
         Gate::Draw
     }
 
@@ -150,11 +165,22 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         if !self.surface.sync_copy_src_before_acquire() {
             return Acquire::Missed(Missed::Unconfigured);
         }
-        self.surface.acquire()
+        if self.t0.is_some() {
+            let acquire_start = crate::time::now();
+            let got = self.surface.acquire();
+            self.acquire_us = self
+                .acquire_us
+                .saturating_add(acquire_start.elapsed().as_micros() as u64);
+            got
+        } else {
+            self.surface.acquire()
+        }
     }
 
     #[inline]
     fn step_runtime(&mut self) -> StepInfo {
+        let _runtime =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
         let started = crate::time::now();
         self.t0 = Some(started);
         let frame_time = self.target.unwrap_or(started);
@@ -205,7 +231,9 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         let preserve_shell = self.surface.preserve_shell_requests();
         self.summary = if stepped {
             let (_, rt) = self.surface.clock_and_rt_mut();
-            missed_after_step(rt, t0, comp_animating, retry_now)
+            let mut summary = missed_after_step(rt, t0, comp_animating, retry_now);
+            summary.cpu_us = summary.cpu_us.saturating_sub(self.acquire_us);
+            summary
         } else {
             self.surface.with_driver(|_, rt, app| {
                 missed_step_with(rt, app, t0, comp_animating, retry_now, preserve_shell)
@@ -241,7 +269,9 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
         self.surface.settle_copy_src();
         let (_, rt) = self.surface.clock_and_rt_mut();
-        self.summary = frame_summary_presented(rt, submitted, t0, info.animating);
+        let mut summary = frame_summary_presented(rt, submitted, t0, info.animating);
+        summary.cpu_us = summary.cpu_us.saturating_sub(self.acquire_us);
+        self.summary = summary;
     }
 }
 
@@ -253,11 +283,12 @@ pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
     surface: &mut E,
     target: Option<Instant>,
 ) -> FrameSummary {
-    let _mask = crate::frame::stage::mask_outer_scope();
+    let _scope = surface.scope_frame_stages();
     let mut host = EmbedFrameHost {
         surface,
         target,
         t0: None,
+        acquire_us: 0,
         summary: FrameSummary::default(),
     };
     host_step::run(&mut host);
@@ -700,3 +731,7 @@ mod tests;
 #[cfg(test)]
 #[path = "embed_frame_timeout_tests.rs"]
 mod timeout_tests;
+
+#[cfg(test)]
+#[path = "embed_frame_prestep_tests.rs"]
+mod prestep_tests;
