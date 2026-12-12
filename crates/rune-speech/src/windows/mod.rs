@@ -369,7 +369,7 @@ fn sta_thread_main(
                     sink.on_voices_changed();
                 }
                 WinCmd::Shutdown => {
-                    active = None;
+                    drop(active.take());
                     let empty = [0u16];
                     // SAFETY: Purge active speech before releasing `voice`.
                     unsafe {

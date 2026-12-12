@@ -124,7 +124,8 @@ impl FakeSpeech {
                 return false;
             };
             active.started = true;
-            (g.sink.clone(), active.id)
+            let id = active.id;
+            (g.sink.clone(), id)
         };
         if let Some(sink) = sink {
             sink.on_started(id);
@@ -197,7 +198,8 @@ impl FakeSpeech {
             active.word_cursor = range.end;
             let emit_start = !active.started;
             active.started = true;
-            (g.sink.clone(), active.id, emit_start, range)
+            let id = active.id;
+            (g.sink.clone(), id, emit_start, range)
         };
         if let Some(sink) = sink {
             if emit_start {
