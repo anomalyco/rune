@@ -76,7 +76,7 @@ impl Host {
             self.ime_waits = false;
             self.pacing_waits = false;
             drew = self.meter.totals().presents > presents;
-            if drew { crate::platform::macos::flush_while_launching(); }
+            if drew { crate::platform::macos::flush_launch_transaction(); }
             if let Some(w) = self.win.as_mut() {
                 w.set_launch_transaction(false);
                 if drew { w.arm_launch_display(); }
@@ -100,6 +100,9 @@ impl Host {
                 w.native.pacing = crate::platform::display_link::DisplayLink::new(&w.window, self.frame_wake.clone())
                     .map(|p| self.pacing_config.apply(p));
             }
+            // Install deferred macOS accessibility adapter (when no screen reader was active at
+            // creation) and drag-and-drop registration after Frame 1 has flushed to WindowServer.
+            self.finish_macos_post_frame_setup();
         }
         if !drew && (visible || launcher) && let Some(w) = &self.win {
             w.request_redraw();
@@ -146,9 +149,11 @@ impl Host {
         }
     }
 
-    /// Runs right after `window.uncovered` on macOS: if no drawable has displayed yet (for
-    /// example because a pre-order-in drawable was skipped or has not landed), redraws
-    /// immediately with urgent display-link admission instead of waiting for the next tick.
+    /// Runs right after `window.uncovered` on macOS: if a pre-order-in drawable was already
+    /// reported skipped (`skipped == true`) or no `LayerHook` confirmation is attached
+    /// (`has_confirmation == false`), redraws immediately with urgent display-link admission
+    /// instead of waiting for the next tick. Leaves an unskipped confirmed launch drawable
+    /// awaiting Metal's `addPresentedHandler` callback without re-encoding a redundant Frame 2.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn on_macos_window_uncovered(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_macos_launch_display(event_loop);

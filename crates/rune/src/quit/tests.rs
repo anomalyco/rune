@@ -267,6 +267,27 @@ fn scoped_quit_reports_request_and_quitting_and_restores_on_drop_or_panic() {
     assert!(!session_ending());
 }
 
+#[test]
+fn fast_exit_sequence_hides_before_last_by_default_and_after_last_when_deferred() {
+    let normal = std::cell::RefCell::new(Vec::new());
+    process::run_fast_exit_sequence(
+        false,
+        || normal.borrow_mut().push("hide"),
+        || normal.borrow_mut().push("teardown"),
+        || normal.borrow_mut().push("last"),
+    );
+    assert_eq!(*normal.borrow(), vec!["hide", "teardown", "last"]);
+
+    let handoff = std::cell::RefCell::new(Vec::new());
+    process::run_fast_exit_sequence(
+        true,
+        || handoff.borrow_mut().push("hide"),
+        || handoff.borrow_mut().push("teardown"),
+        || handoff.borrow_mut().push("last"),
+    );
+    assert_eq!(*handoff.borrow(), vec!["teardown", "last", "hide"]);
+}
+
 #[cfg(target_os = "macos")]
 mod mac_fast_exit_tests {
     use objc2::MainThreadMarker;

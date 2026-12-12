@@ -289,6 +289,7 @@ pub use platform::macos::{appearance as macos_appearance, panel_bridge as macos_
 pub use platform::preferences::{
     Appearance, SystemContrast, last_appearance, leave_preferences_to_app,
 };
+pub use platform::promote_launch_qos;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;
 pub use platform::scroll_bars::{
@@ -333,8 +334,8 @@ pub use print::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 pub use quit::{
-    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, orderly_exit, quit_reason, quitting,
-    session_ending,
+    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
+    quit_reason, quitting, session_ending,
 };
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{

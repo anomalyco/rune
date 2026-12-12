@@ -8,6 +8,8 @@ mod exit;
 use cleanup::{
     CleanupStep, abort_quit_cleanup_hosts, begin_quit_cleanup_hosts, poll_quit_cleanup_hosts,
 };
+#[cfg(test)]
+use cleanup::{begin_quit_cleanup_hosts_with_hide, hide_early_for_quit_cleanup};
 pub(super) use cleanup::collect_quit_cleanup_hooks;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use exit::prepare_fast_exit_wayland;
@@ -195,8 +197,13 @@ impl Windows {
         event_loop: &ActiveEventLoop,
         terminate_open: bool,
     ) {
-        for host in self.hosts.iter_mut().flatten() {
-            host.vanish();
+        if exit::hide_before_quit_hooks(
+            crate::quit::fast_exit_hook().is_some(),
+            crate::quit::fast_exit_hides_after_last(),
+        ) {
+            for host in self.hosts.iter_mut().flatten() {
+                host.vanish();
+            }
         }
         if terminate_open {
             for host in self.hosts.iter_mut().flatten() {

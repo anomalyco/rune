@@ -46,7 +46,7 @@ pub(crate) use pointer::{FollowTrack, MouseMonitors, PointerState};
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
-pub(crate) use surface::{PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_while_launching, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
+pub(crate) use surface::{PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
 use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
 use presence::Presence;
 use surface::{apply_window_color_space, occlusion_hidden};

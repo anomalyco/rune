@@ -125,3 +125,16 @@ pub(crate) mod win32_popup {
 pub(crate) mod win32_winrt;
 #[cfg(any(test, x11))]
 pub(crate) mod x11;
+
+/// Promotes the launching process and main thread onto high-performance scheduling
+/// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE` on macOS) as early as line 1
+/// of `main()`, before storage, logging, or `EventLoop::build()` runs.
+///
+/// Safe to call multiple times (idempotent) and a no-op on non-macOS targets, bare executables,
+/// non-graphic sessions, or off the main thread. When the event loop starts, inactive launches
+/// (`open -g`, `open -j`, `App::open_inactive()`, or `App::accessory()`) automatically restore
+/// the prior task role and main-thread QoS after launch settles.
+pub fn promote_launch_qos() {
+    #[cfg(target_os = "macos")]
+    macos::launch::promote_launch_qos();
+}
