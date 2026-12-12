@@ -44,7 +44,12 @@ fn render_shape(shape: Shape, w: f32, h: f32, scale: f32) -> (Runtime<(Shape, f3
 }
 
 fn cpu_render_instances(instances: &[Instance], w: u32, h: u32) -> Vec<u8> {
-    let rt = Runtime::new((), |_, _| el().size(w as f32, h as f32), (w as f32, h as f32), Env::new(true, 1.0));
+    let rt = Runtime::new(
+        (w as f32, h as f32),
+        |&(w, h), _| el().size(w, h),
+        (w as f32, h as f32),
+        Env::new(true, 1.0),
+    );
     let scene = Scene::new(instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]);
     let mut buf = vec![0u8; (w * h * 4) as usize];
     let mut painter = CpuPainter::new(1);
@@ -72,7 +77,7 @@ fn opaque_straight_dashed_lines_emit_segments_matching_hand_rolled_segments() {
                     style,
                     Color::WHITE,
                 );
-                // 36 pt line with [8, 4] pattern -> dashes at [4..12], [16..24], [28..36], [40..40].
+                // 36 pt line with [8, 4] pattern -> dashes at [4..12], [16..24], [28..36].
                 let hand = Shape::new()
                     .segment([4.0, 12.0], [12.0, 12.0], 3.0, cap, Color::WHITE)
                     .segment([16.0, 12.0], [24.0, 12.0], 3.0, cap, Color::WHITE)
@@ -135,7 +140,7 @@ fn opaque_straight_dashed_lines_emit_segments_matching_hand_rolled_segments() {
 fn opaque_dashed_offset_odd_array_zero_gap_and_round_dots_emit_segments() {
     clear_stroke_cache();
 
-    // Positive & negative equivalent offsets modulo period 6 ([4, 2] on x=0..18).
+    // Positive & negative equivalent offsets modulo period 6 ([4, 2] on x=4..22).
     let s_pos = StrokeStyle::new()
         .with_cap(LineCap::Butt)
         .with_join(LineJoin::Miter)
@@ -234,7 +239,7 @@ fn opaque_dashed_offset_odd_array_zero_gap_and_round_dots_emit_segments() {
     assert_eq!(rt_empty.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
     assert_eq!(rt_empty.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
 
-    // Multi-edge dotted polyline with Miter join still emits ONLY KIND_SEGMENT dots.
+    // Multi-edge dotted polyline with Miter join emits ONLY KIND_SEGMENT dots.
     let (rt_poly_dots, _) = render_shape(
         Shape::new().stroke_styled(
             [[8.0, 8.0], [24.0, 8.0], [24.0, 24.0]],
@@ -266,7 +271,7 @@ fn opaque_dashed_offset_odd_array_zero_gap_and_round_dots_emit_segments() {
 }
 
 #[test]
-fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_only_non_round_corners() {
+fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_corner_dashes() {
     clear_stroke_cache();
 
     // 1. Collinear 3-point polyline with Butt+Miter emits ONLY KIND_SEGMENT.
@@ -289,21 +294,28 @@ fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_only_non_round_cor
     assert_eq!(rt_col.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 2);
     assert_eq!(rt_col.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
 
-    // 2. Round cap + Round join around corners (open & closed wrap-around) emits ONLY KIND_SEGMENT.
+    // 2. Round cap + Round join around corners keeps straight dashes on KIND_SEGMENT and expands
+    // corner-crossing dashes overlap-free into KIND_TRIANGLE (never splitting one dash into meeting segments).
     let round_style = StrokeStyle::new()
         .with_cap(LineCap::Round)
         .with_join(LineJoin::Round)
         .with_dash_array([10.0, 6.0])
         .with_dash_offset(3.0);
-    let sq = [[8.0, 8.0], [32.0, 8.0], [32.0, 32.0], [8.0, 32.0]];
+    let sq = [[8.0, 8.0], [40.0, 8.0], [40.0, 40.0], [8.0, 40.0]];
     let (rt_rr, _) = render_shape(
         Shape::new().stroke_styled(sq, true, 4.0, round_style, Color::WHITE),
-        40.0,
-        40.0,
+        48.0,
+        48.0,
         1.0,
     );
-    assert!(rt_rr.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count() >= 6);
-    assert_eq!(rt_rr.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
+    assert!(
+        rt_rr.instances.iter().any(|i| i.params[1] == KIND_SEGMENT),
+        "straight Round dashes on square edges emit KIND_SEGMENT"
+    );
+    assert!(
+        rt_rr.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE),
+        "corner-crossing Round dashes stay on overlap-free CPU expansion"
+    );
 
     // 3. L-corner with Butt+Miter where every dash lies strictly on a single straight edge -> ONLY KIND_SEGMENT.
     let no_corner_dash = StrokeStyle::new()
@@ -326,8 +338,7 @@ fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_only_non_round_cor
     assert_eq!(rt_clean_l.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
 
     // 4. L-corner with Butt+Miter vs Butt+Bevel where ONE dash crosses the corner at (28, 16)
-    // while the other dashes stay straight: straight dashes use KIND_SEGMENT, corner uses KIND_TRIANGLE,
-    // and rendered pixels match direct push_expanded_stroke (preserving Miter tip vs Bevel chamfer).
+    // while the other dashes stay straight: straight dashes use KIND_SEGMENT, corner uses KIND_TRIANGLE.
     let l_pts = [[4.0, 16.0], [28.0, 16.0], [28.0, 40.0]];
     let miter_style = StrokeStyle::new()
         .with_cap(LineCap::Butt)
@@ -342,7 +353,7 @@ fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_only_non_round_cor
         1.0,
     );
     let (rt_bevel, px_bevel) = render_shape(
-        Shape::new().stroke_styled(l_pts, false, 10.0, bevel_style.clone(), Color::WHITE),
+        Shape::new().stroke_styled(l_pts, false, 10.0, bevel_style, Color::WHITE),
         48.0,
         48.0,
         1.0,
@@ -362,6 +373,13 @@ fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_only_non_round_cor
     );
     assert_eq!(rgba_at(&px_miter, 48, 31, 12)[0], 255, "Miter outer tip lit");
     assert_eq!(rgba_at(&px_bevel, 48, 31, 12)[0], 0, "Bevel outer corner cut off");
+
+    // Check STROKE_CACHE stayed completely untouched BEFORE running the reference push_expanded_stroke.
+    assert_eq!(
+        stroke_cache_stats(),
+        (0, 0),
+        "opaque dashed fast path must not populate STROKE_CACHE"
+    );
 
     // Verify exact pixel parity with push_expanded_stroke on interior miter & straight dash probes.
     let mut exp_insts = Vec::new();
@@ -389,7 +407,8 @@ fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_only_non_round_cor
         );
     }
 
-    // 5. Closed square wrap-around miter join at vertex 0 (12, 12) preserved.
+    // 5. Closed square wrap-around miter join at vertex 0 (12, 12) preserved, still zero STROKE_CACHE use.
+    clear_stroke_cache();
     let wrap_sq = [[12.0, 12.0], [32.0, 12.0], [32.0, 32.0], [12.0, 32.0]];
     let wrap_style = StrokeStyle::new()
         .with_cap(LineCap::Butt)
@@ -405,18 +424,38 @@ fn opaque_multi_edge_dashed_polylines_use_segments_and_expand_only_non_round_cor
     assert!(rt_wrap.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
     assert_eq!(rgba_at(&px_wrap, 48, 9, 9)[0], 255, "closed wrap-around miter tip at vertex 0 lit");
     assert_eq!(rgba_at(&px_wrap, 48, 22, 12)[0], 0, "top edge midpoint (22, 12) stays inside gap");
-
-    assert_eq!(stroke_cache_stats(), (0, 0), "opaque dashed fast path must never populate STROKE_CACHE");
+    assert_eq!(stroke_cache_stats(), (0, 0), "closed wrap-around opaque dashed path must not touch STROKE_CACHE");
 }
 
 #[test]
-fn translucent_and_square_cap_dashed_strokes_stay_on_expanded_path_without_double_blend() {
+fn translucent_nearly_opaque_fade_overlapping_caps_hairlines_and_square_stay_expanded() {
     clear_stroke_cache();
-    let translucent = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 };
     let clip = [0.0, 0.0, 64.0, 64.0];
-    let fade = [0.0; 4];
+    let snap = RectSnap::Window { origin_pt: None, s: 1.0, rigid: [0.0, 0.0], shift: [0.0, 0.0] };
 
-    // Translucent 2-point dashed Round stroke (overlapping caps when gap < width) must expand to KIND_TRIANGLE.
+    // 1. Nearly-opaque color (`a = 0.9997 < 1.0`), nearly-opaque inherited opacity (`0.9997 < 1.0`),
+    // and active edge fade (`fade != [0.0; 4]`) must all stay on push_expanded_stroke.
+    let butt_dash = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([6.0, 4.0]);
+    let line_pts = vec![[4.0, 12.0], [44.0, 12.0]];
+    let nearly_opaque = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.9997 };
+    let cases = [
+        ("nearly_opaque_color", nearly_opaque, 1.0f32, [0.0; 4]),
+        ("nearly_opaque_opacity", Color::WHITE, 0.9997f32, [0.0; 4]),
+        ("active_fade", Color::WHITE, 1.0f32, [4.0, 0.0, 0.0, 0.0]),
+    ];
+    for (label, color, opacity, fade) in cases {
+        let s = Shape::new().stroke_styled(line_pts.clone(), false, 4.0, butt_dash.clone(), color);
+        let mut out = Vec::new();
+        let flags = push_shape(
+            &mut out, &s, [0.0, 0.0], [1.0, 1.0], 1.0, 1.0, snap, None, opacity, false, clip, fade, None,
+        );
+        assert!(flags.unshiftable && flags.unquantized_tri, "{label}: must be unshiftable/unquantized");
+        assert_eq!(out.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0, "{label}: must not emit KIND_SEGMENT");
+        assert!(out.iter().any(|i| i.params[1] == KIND_TRIANGLE), "{label}: must expand to KIND_TRIANGLE");
+    }
+
+    // 2. Translucent overlapping round caps must expand overlap-free without double-blending.
+    let translucent = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 };
     let overlap_round = StrokeStyle::new()
         .with_cap(LineCap::Round)
         .with_join(LineJoin::Round)
@@ -434,7 +473,59 @@ fn translucent_and_square_cap_dashed_strokes_stay_on_expanded_path_without_doubl
     assert!(center[0] > 50 && center[0] < 220, "expected translucent pixel, got {center:?}");
     assert_eq!(gap_overlap, center, "overlapping translucent round dash caps must not double-blend");
 
-    // Inherited element opacity < 1.0 on an opaque-color dashed stroke must also route to KIND_TRIANGLE.
+    // 3. Even an opaque Round stroke with overlapping caps (`gap = 2.0 < width = 10.0`) must fall back.
+    let (rt_ov, _) = render_shape(
+        Shape::new().stroke_styled([[8.0, 24.0], [48.0, 24.0]], false, 10.0, overlap_round, Color::WHITE),
+        56.0,
+        48.0,
+        1.0,
+    );
+    assert_eq!(rt_ov.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
+    assert!(rt_ov.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+
+    // 4. Sub-pixel hairlines (`raw_width_px = 0.5 < 1.0`): multi-edge and tight-gap hairlines fall
+    // back to overlap-free expansion, while wide-gap straight hairlines stay on KIND_SEGMENT.
+    let (rt_hl_multi, _) = render_shape(
+        Shape::new().stroke_styled(
+            [[4.0, 12.0], [24.0, 12.0], [24.0, 32.0]],
+            false,
+            0.5,
+            butt_dash.clone(),
+            Color::WHITE,
+        ),
+        40.0,
+        40.0,
+        1.0,
+    );
+    assert_eq!(rt_hl_multi.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
+    assert!(rt_hl_multi.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+
+    let tight_butt = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([4.0, 0.5]);
+    let tight_round = StrokeStyle::new().with_cap(LineCap::Round).with_dash_array([4.0, 1.5]);
+    for style in [tight_butt, tight_round] {
+        let (rt_tight, _) = render_shape(
+            Shape::new().stroke_styled([[4.0, 12.0], [44.0, 12.0]], false, 0.5, style, Color::WHITE),
+            48.0,
+            24.0,
+            1.0,
+        );
+        assert_eq!(rt_tight.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
+        assert!(rt_tight.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
+    }
+
+    let wide_round = StrokeStyle::new().with_cap(LineCap::Round).with_dash_array([4.0, 4.0]);
+    for style in [butt_dash, wide_round] {
+        let (rt_wide, _) = render_shape(
+            Shape::new().stroke_styled([[4.0, 12.0], [44.0, 12.0]], false, 0.5, style, Color::WHITE),
+            48.0,
+            24.0,
+            1.0,
+        );
+        assert!(rt_wide.instances.iter().any(|i| i.params[1] == KIND_SEGMENT));
+        assert_eq!(rt_wide.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
+    }
+
+    // 5. Inherited element opacity < 1.0 routes to KIND_TRIANGLE.
     let mut rt_op = Runtime::new(
         (),
         |_, _| {
@@ -449,17 +540,16 @@ fn translucent_and_square_cap_dashed_strokes_stay_on_expanded_path_without_doubl
     assert_eq!(rt_op.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
     assert!(rt_op.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
 
-    // Opaque LineCap::Square dashed stroke must stay on push_expanded_stroke (bit-identical bytes).
+    // 6. Opaque LineCap::Square dashed stroke stays bit-identical to push_expanded_stroke.
     let sq_style = StrokeStyle::new()
         .with_cap(LineCap::Square)
         .with_join(LineJoin::Miter)
         .with_dash_array([6.0, 6.0]);
     let pts = vec![[4.0, 12.0], [40.0, 12.0]];
     let sq_shape = Shape::new().stroke_styled(pts.clone(), false, 4.0, sq_style.clone(), Color::WHITE);
-    let snap = RectSnap::Window { origin_pt: None, s: 1.0, rigid: [0.0, 0.0], shift: [0.0, 0.0] };
     let mut actual = Vec::new();
     let flags = push_shape(
-        &mut actual, &sq_shape, [0.0, 0.0], [1.0, 1.0], 1.0, 1.0, snap, None, 1.0, false, clip, fade, None,
+        &mut actual, &sq_shape, [0.0, 0.0], [1.0, 1.0], 1.0, 1.0, snap, None, 1.0, false, clip, [0.0; 4], None,
     );
     let mut expected = Vec::new();
     push_expanded_stroke(
@@ -475,12 +565,142 @@ fn translucent_and_square_cap_dashed_strokes_stay_on_expanded_path_without_doubl
         None,
         premul(Color::WHITE, 1.0, false),
         clip,
-        fade,
+        [0.0; 4],
     );
     assert!(flags.unshiftable && flags.unquantized_tri);
     assert_eq!(actual.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 0);
     assert_eq!(instance_bytes(&actual), instance_bytes(&expected));
     clear_stroke_cache();
+}
+
+#[test]
+fn fractional_position_dashed_lines_match_segment_and_expanded_pixels() {
+    let clip = [0.0, 0.0, 56.0, 40.0];
+    let fade = [0.0; 4];
+
+    // 1. Fractional horizontal line & dash array: y = 12.3, width = 3.0 -> edges at y = 10.8..13.8.
+    // Compare mid-dash AA side-edge rows (y = 10..=14) and gap pixels against push_expanded_stroke
+    // under both quantized Window placement (1/64 px snap) and Exact placement.
+    let frac_pts = vec![[4.3, 12.3], [44.3, 12.3]];
+    let frac_style = StrokeStyle::new()
+        .with_cap(LineCap::Butt)
+        .with_join(LineJoin::Miter)
+        .with_dash_array([5.3, 3.7])
+        .with_dash_offset(1.1);
+    let frac_shape = Shape::new().stroke_styled(frac_pts.clone(), false, 3.0, frac_style.clone(), Color::WHITE);
+
+    for (label, rect_snap, quantize, max_edge_delta) in [
+        ("exact", RectSnap::Exact { origin: [0.0, 0.0] }, false, 1u8),
+        ("window_quantized", RectSnap::Window { origin_pt: None, s: 1.0, rigid: [0.0, 0.0], shift: [0.0, 0.0] }, true, 3u8),
+    ] {
+        clear_stroke_cache();
+        let mut fast_insts = Vec::new();
+        push_shape(
+            &mut fast_insts, &frac_shape, [0.0, 0.0], [1.0, 1.0], 1.0, 1.0, rect_snap, None, 1.0, false, clip, fade, None,
+        );
+        assert!(fast_insts.iter().all(|i| i.params[1] == KIND_SEGMENT), "{label}: must emit KIND_SEGMENT");
+        assert_eq!(stroke_cache_stats(), (0, 0), "{label}: fast path must not touch STROKE_CACHE");
+
+        let mut exp_insts = Vec::new();
+        push_expanded_stroke(
+            &mut exp_insts, &frac_pts, false, 3.0, &frac_style, [0.0, 0.0], [1.0, 1.0], 1.0, quantize,
+            None, premul(Color::WHITE, 1.0, false), clip, fade,
+        );
+        let fast_px = cpu_render_instances(&fast_insts, 56, 40);
+        let exp_px = cpu_render_instances(&exp_insts, 56, 40);
+
+        // Dash 0 spans x = 4.3..8.5 (probe x = 6), gap 0 spans 8.5..12.2 (probe x = 10),
+        // dash 1 spans 12.2..17.5 (probe x = 14).
+        for y in 10u32..=14 {
+            assert_eq!(rgba_at(&fast_px, 56, 10, y)[0], 0, "{label}: gap pixel (10, {y}) must be empty");
+            assert_eq!(rgba_at(&exp_px, 56, 10, y)[0], 0, "{label}: ref gap pixel (10, {y}) must be empty");
+            for x in [6u32, 14] {
+                let got = rgba_at(&fast_px, 56, x, y)[0];
+                let want = rgba_at(&exp_px, 56, x, y)[0];
+                assert!(
+                    got.abs_diff(want) <= max_edge_delta,
+                    "{label}: fractional AA mismatch at ({x}, {y}): got={got}, want={want} (max_delta={max_edge_delta})"
+                );
+            }
+        }
+        // Interior solid rows (y = 11, 12) match 255 identically; AA rows (y = 10, 13) are fractional.
+        assert_eq!(rgba_at(&fast_px, 56, 6, 11)[0], 255);
+        assert_eq!(rgba_at(&fast_px, 56, 6, 12)[0], 255);
+        assert!(rgba_at(&fast_px, 56, 6, 10)[0] > 0 && rgba_at(&fast_px, 56, 6, 10)[0] < 255);
+        assert!(rgba_at(&fast_px, 56, 6, 13)[0] > 0 && rgba_at(&fast_px, 56, 6, 13)[0] < 255);
+    }
+
+    // 2. Exact 3-4-5 diagonal ([4, 6] -> [36, 30], length = 40) across fractional HiDPI scales:
+    // matches hand-rolled Shape::segment dashes byte-for-byte in both instances and CPU pixels.
+    for cap in [LineCap::Butt, LineCap::Round] {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let styled = Shape::new().stroke_styled(
+                [[4.0, 6.0], [36.0, 30.0]],
+                false,
+                3.0,
+                StrokeStyle::new().with_cap(cap).with_dash_array([5.0, 5.0]),
+                Color::WHITE,
+            );
+            let hand = Shape::new()
+                .segment([4.0, 6.0], [8.0, 9.0], 3.0, cap, Color::WHITE)
+                .segment([12.0, 12.0], [16.0, 15.0], 3.0, cap, Color::WHITE)
+                .segment([20.0, 18.0], [24.0, 21.0], 3.0, cap, Color::WHITE)
+                .segment([28.0, 24.0], [32.0, 27.0], 3.0, cap, Color::WHITE);
+            let (rt_s, px_s) = render_shape(styled, 44.0, 38.0, scale);
+            let (rt_h, px_h) = render_shape(hand, 44.0, 38.0, scale);
+            assert_eq!(rt_s.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 4);
+            assert_eq!(rt_s.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 0);
+            assert_eq!(instance_bytes(&rt_s.instances), instance_bytes(&rt_h.instances));
+            assert_eq!(px_s, px_h, "diagonal cap={cap:?} scale={scale}: CPU pixels diverged from Shape::segment");
+        }
+    }
+    clear_stroke_cache();
+}
+
+#[test]
+fn many_distinct_opaque_dashed_strokes_leave_stroke_cache_empty() {
+    clear_stroke_cache();
+    let clip = [0.0, 0.0, 400.0, 400.0];
+    let fade = [0.0; 4];
+    let snap = RectSnap::Window { origin_pt: None, s: 1.0, rigid: [0.0, 0.0], shift: [0.0, 0.0] };
+    let mut out = Vec::new();
+
+    for idx in 0..64usize {
+        let f = idx as f32;
+        let straight = Shape::new().stroke_styled(
+            [[4.0 + f, 8.0], [120.0 + f, 12.0 + (f * 0.5)]],
+            false,
+            1.5,
+            StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Miter).with_dash_array([1.5, 3.0]),
+            Color::WHITE,
+        );
+        let dotted = Shape::new().stroke_styled(
+            [[4.0, 20.0 + f], [40.0, 20.0 + f], [40.0, 60.0 + f]],
+            false,
+            1.5,
+            StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Miter).with_dash_array([0.0, 3.0]),
+            Color::WHITE,
+        );
+        let corner = Shape::new().stroke_styled(
+            [[8.0, 8.0 + f], [48.0, 8.0 + f], [48.0, 48.0 + f]],
+            false,
+            2.0,
+            StrokeStyle::new()
+                .with_cap(LineCap::Butt)
+                .with_join(LineJoin::Miter)
+                .with_dash_array([6.0, 4.0])
+                .with_dash_offset(f * 0.25),
+            Color::WHITE,
+        );
+        for shape in [&straight, &dotted, &corner] {
+            out.clear();
+            push_shape(
+                &mut out, shape, [0.0, 0.0], [1.0, 1.0], 1.0, 1.0, snap, None, 1.0, false, clip, fade, None,
+            );
+            assert!(out.iter().any(|i| i.params[1] == KIND_SEGMENT));
+        }
+    }
+    assert_eq!(stroke_cache_stats(), (0, 0), "64 distinct opaque dashed strokes must leave STROKE_CACHE empty");
 }
 
 #[test]

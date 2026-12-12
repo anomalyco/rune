@@ -281,9 +281,14 @@ fn polyline_is_zero_length(pts: &[[f64; 2]], closed: bool) -> bool {
     true
 }
 
-/// Splits an opaque dashed `Butt`/`Round` stroke into straight `KIND_SEGMENT` endpoints via
-/// `on_segment` and expands only corner-crossing pieces requiring non-round joins into
-/// `out_verts` / `out_tris`.
+/// Splits an opaque dashed `Butt`/`Round` stroke into non-overlapping straight `KIND_SEGMENT`
+/// endpoints and single round dots via `on_segment`, and expands any corner-crossing or closed
+/// dash piece via overlap-free CPU expansion into `out_verts` / `out_tris`.
+///
+/// Open 2-point straight lines stream directly into `on_segment` with zero heap allocation and
+/// without touching TLS scratch. Multi-edge/closed polylines reuse TLS `StrokeScratch` for dashing
+/// and direct ribbon expansion; complex folding or self-crossing corner pieces may still allocate
+/// inside the hybrid/contour fallback.
 ///
 /// Returns `false` when an open 2-point segment fell back to solid (invalid pattern or
 /// `MAX_STROKE_DASH_SEGMENTS` cap), so the caller can truncate any segments emitted so far and
@@ -363,7 +368,6 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
     let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
     let hw = f64::from(width) * 0.5;
     let miter_limit = f64::from(miter_limit.clamp(1.0, MAX_MITER_LIMIT));
-    let round_join_ok = cap == LineCap::Round && join == LineJoin::Round;
 
     with_stroke_scratch(|scratch| {
         scratch.local.clear();
@@ -395,18 +399,6 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
                     let a = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
                     let b = [(e[0] + anchor[0]) as f32, (e[1] + anchor[1]) as f32];
                     on_segment(a, b);
-                    return;
-                }
-                if round_join_ok {
-                    let first = points[0];
-                    let mut prev = first;
-                    for &next in &points[1..] {
-                        on_segment(prev, next);
-                        prev = next;
-                    }
-                    if closed {
-                        on_segment(prev, first);
-                    }
                     return;
                 }
                 let _ = expand_single_piece_into(
@@ -447,19 +439,8 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
                         on_segment(a, b);
                         continue;
                     }
-                    if round_join_ok {
-                        let first = [(pts[0][0] + anchor[0]) as f32, (pts[0][1] + anchor[1]) as f32];
-                        let mut prev = first;
-                        for &[x, y] in &pts[1..] {
-                            let next = [(x + anchor[0]) as f32, (y + anchor[1]) as f32];
-                            on_segment(prev, next);
-                            prev = next;
-                        }
-                        if p.closed {
-                            on_segment(prev, first);
-                        }
-                        continue;
-                    }
+                    // Keep any corner-crossing or closed dash piece (including Round joins) on
+                    // overlap-free CPU expansion instead of splitting it into meeting KIND_SEGMENTs.
                     if expand_single_piece_into(
                         pts,
                         p.closed,

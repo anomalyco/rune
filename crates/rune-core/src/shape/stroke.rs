@@ -286,9 +286,9 @@ pub fn expand_stroke_into(
     expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
 }
 
-/// Splits an opaque dashed `Butt`/`Round` polyline into straight `KIND_SEGMENT` endpoints via
-/// `on_segment` and expands only corner-crossing pieces requiring non-round joins into
-/// `out_verts` / `out_tris`.
+/// Splits an opaque dashed `Butt`/`Round` polyline into straight `KIND_SEGMENT` endpoints and
+/// single round dots via `on_segment`, expanding any corner-crossing or closed dash piece via
+/// overlap-free CPU expansion into `out_verts` / `out_tris`.
 ///
 /// Returns `false` when an open 2-point segment fell back to solid so the caller can truncate any
 /// segments emitted so far and emit the single solid segment instead.

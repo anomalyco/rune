@@ -165,11 +165,14 @@ pub(in crate::runtime) fn push_shape(
                         push_stroke_segments(out, points, *closed, hw, style.cap() == LineCap::Round, quantize, &at, fill, clip, fade);
                     } else if style.is_dashed()
                         && style.cap() != LineCap::Square
-                        && fill[3] >= 0.9995
-                    {
-                        let flags = dashed::push_opaque_dashed_stroke(
+                        && color.a >= 1.0
+                        && opacity >= 1.0
+                        && fill[3] >= 1.0
+                        && fade == [0.0; 4]
+                        && let Some(flags) = dashed::try_push_opaque_dashed_stroke(
                             out, points, *closed, *width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade,
-                        );
+                        )
+                    {
                         if flags.emitted_triangles || !flags.all_on_grid {
                             unshiftable = true;
                             op_unquantized = true;

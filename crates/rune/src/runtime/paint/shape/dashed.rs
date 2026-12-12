@@ -1,6 +1,7 @@
-//! Fast plain-segment (`KIND_SEGMENT`) emission for opaque dashed `Butt`/`Round` `Op::StrokeStyled`
-//! strokes, falling back to per-piece triangulation only for corner-crossing dashes whose join
-//! style requires a `Miter`/`Bevel` (or `Butt`+`Round`) corner.
+//! Fast plain-segment (`KIND_SEGMENT`) emission for strictly opaque dashed `Butt`/`Round`
+//! `Op::StrokeStyled` strokes whose dashes cannot overlap, falling back to overlap-free CPU
+//! expansion for corner-crossing dashes, overlapping `Round` caps (`gap < width`), or multi-edge
+//! sub-pixel hairlines.
 
 use crate::render::{Instance, KIND_SEGMENT};
 use crate::runtime::paint::pixel_snap;
@@ -8,9 +9,9 @@ use crate::shape::{LineCap, StrokeStyle};
 
 use super::stroke::with_paint_stroke_scratch;
 
-/// Shift-safety facts returned by [`push_opaque_dashed_stroke`].
+/// Shift-safety facts returned by [`try_push_opaque_dashed_stroke`].
 pub(super) struct DashedEmitFlags {
-    /// At least one corner-crossing dash piece expanded into `KIND_TRIANGLE` instances.
+    /// At least one corner-crossing or closed dash piece expanded into `KIND_TRIANGLE` instances.
     pub(super) emitted_triangles: bool,
     /// Every emitted `KIND_SEGMENT` landed on the exact 1/64 px shiftable grid.
     pub(super) all_on_grid: bool,
@@ -49,12 +50,46 @@ fn scale_dash_pattern<'a>(
     }
 }
 
-/// Emits an opaque dashed `Butt`/`Round` stroke directly as analytical `KIND_SEGMENT` instances
-/// for every straight dash, round dot, and `Round`+`Round` piece, expanding only corner-crossing
-/// pieces that require `Miter`/`Bevel` (or `Butt`+`Round`) joins into `KIND_TRIANGLE`s without
-/// touching `STROKE_CACHE`.
+/// Returns `true` when adjacent dashes along a straight edge cannot overlap each other's end caps
+/// or (for sub-pixel hairlines, whose shader coverage is translucent) AA fringes.
+fn dash_gaps_non_overlapping(
+    dash_slice: &[f32],
+    cap: LineCap,
+    raw_width_px: f32,
+    width_px: f32,
+) -> bool {
+    let hairline = raw_width_px < 1.0;
+    match cap {
+        LineCap::Round => {
+            // Round caps extend `width_px / 2` past each endpoint (plus 0.5 px AA fringe per side
+            // on translucent hairlines). Requiring every gap `>= min_gap` also prevents zero-length
+            // gaps from stacking consecutive round dots at the same coordinate.
+            let min_gap = if hairline { width_px + 1.0 } else { width_px };
+            dash_slice.iter().skip(1).step_by(2).all(|&g| g >= min_gap)
+        }
+        LineCap::Butt => {
+            if !hairline {
+                return true;
+            }
+            // Sub-pixel hairlines draw at translucent `weight = raw_width_px < 1.0`, so consecutive
+            // emitted Butt dashes need >= 1 px separation to avoid double-blending 0.5 px end AA
+            // fringes. Zero-length gaps merge adjacent `on` intervals into one segment.
+            dash_slice.iter().skip(1).step_by(2).all(|&g| g == 0.0 || g >= 1.0)
+        }
+        LineCap::Square => false,
+    }
+}
+
+/// Attempts to emit a strictly opaque dashed `Butt`/`Round` stroke using analytical `KIND_SEGMENT`
+/// instances for straight dashes, collinear runs, and single round dots, expanding only
+/// corner-crossing or closed dash pieces into `KIND_TRIANGLE` instances without touching
+/// `STROKE_CACHE`.
+///
+/// Returns `None` when the stroke must fall back to full overlap-free [`super::push_expanded_stroke`]
+/// (e.g., overlapping `Round` caps where `gap < width`, or multi-edge/tight-gap sub-pixel hairlines
+/// whose reduced coverage would double-blend at overlaps).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn push_opaque_dashed_stroke(
+pub(super) fn try_push_opaque_dashed_stroke(
     out: &mut Vec<Instance>,
     points: &[[f32; 2]],
     closed: bool,
@@ -68,7 +103,7 @@ pub(super) fn push_opaque_dashed_stroke(
     fill: [f32; 4],
     clip: [f32; 4],
     fade: [f32; 4],
-) -> DashedEmitFlags {
+) -> Option<DashedEmitFlags> {
     let raw_width_px = width * stroke_k_px;
     if !raw_width_px.is_finite()
         || raw_width_px <= 0.0
@@ -77,13 +112,29 @@ pub(super) fn push_opaque_dashed_stroke(
         || !k[0].is_finite()
         || !k[1].is_finite()
     {
-        return DashedEmitFlags { emitted_triangles: false, all_on_grid: true };
+        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid: true });
     }
     let width_px = raw_width_px.max(1.0);
     let weight = raw_width_px.min(1.0);
     let eff_fill = [fill[0] * weight, fill[1] * weight, fill[2] * weight, fill[3] * weight];
     if eff_fill[3] <= 0.0005 {
-        return DashedEmitFlags { emitted_triangles: false, all_on_grid: true };
+        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid: true });
+    }
+
+    let single_open = !closed && points.len() == 2;
+    // Sub-pixel hairlines render with translucent coverage (`weight < 1.0`), so multi-edge or
+    // closed hairlines stay on full overlap-free CPU expansion to avoid double-blending.
+    if raw_width_px < 1.0 && !single_open {
+        return None;
+    }
+
+    let mut scaled_buf = [0.0f32; crate::shape::MAX_STROKE_DASH_ARRAY];
+    let (dash_slice, dash_offset) =
+        scale_dash_pattern(style.dash_array(), style.dash_offset(), stroke_k_px, &mut scaled_buf);
+    if !dash_slice.is_empty()
+        && !dash_gaps_non_overlapping(dash_slice, style.cap(), raw_width_px, width_px)
+    {
+        return None;
     }
 
     let hw = raw_width_px * 0.5;
@@ -97,10 +148,6 @@ pub(super) fn push_opaque_dashed_stroke(
     let round = style.cap() == LineCap::Round;
     let cap_flag = if round { 1.0 } else { 0.0 };
     let packed_fade = crate::render::pack_fade(fade, clip, clip);
-
-    let mut scaled_buf = [0.0f32; crate::shape::MAX_STROKE_DASH_ARRAY];
-    let (dash_slice, dash_offset) =
-        scale_dash_pattern(style.dash_array(), style.dash_offset(), stroke_k_px, &mut scaled_buf);
 
     let to_window = |p: [f32; 2]| {
         let q = [origin[0] + p[0], origin[1] + p[1]];
@@ -119,6 +166,9 @@ pub(super) fn push_opaque_dashed_stroke(
             [p[0] * k[0], p[1] * k[1]]
         }
     };
+    // When `quantize` is enabled, snap emitted `KIND_SEGMENT` endpoints onto the 1/64 px grid
+    // before adding `origin` (matching `Op::Stroke` / `Op::Segment` analytical SDF AA and ensuring
+    // bit-exact `PaintKeep` scroll-shift translation).
     let emit_seg =
         |out: &mut Vec<Instance>, all_on_grid: &mut bool, a_local: [f32; 2], b_local: [f32; 2]| {
             let (la, lb) = if quantize {
@@ -155,7 +205,7 @@ pub(super) fn push_opaque_dashed_stroke(
         };
 
     let mut all_on_grid = pad_on_grid;
-    if !closed && points.len() == 2 {
+    if single_open {
         let local = [to_local(points[0]), to_local(points[1])];
         let before = out.len();
         let mut empty_v = Vec::new();
@@ -180,7 +230,7 @@ pub(super) fn push_opaque_dashed_stroke(
                 emit_seg(out, &mut all_on_grid, local[0], local[1]);
             }
         }
-        return DashedEmitFlags { emitted_triangles: false, all_on_grid };
+        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid });
     }
 
     let mut emitted_triangles = false;
@@ -217,7 +267,7 @@ pub(super) fn push_opaque_dashed_stroke(
             );
         }
     });
-    DashedEmitFlags { emitted_triangles, all_on_grid }
+    Some(DashedEmitFlags { emitted_triangles, all_on_grid })
 }
 
 #[cfg(test)]
