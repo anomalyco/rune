@@ -29,6 +29,8 @@ struct PreStepState {
 struct MockPreStepSurface {
     rt: Runtime<PreStepState>,
     clock: FrameClock,
+    observability: crate::frame::stage::HostObservability,
+    stage_seq: u64,
     health: EmbedSurfaceHealth,
     suspended: bool,
     size: (u32, u32),
@@ -91,6 +93,8 @@ impl MockPreStepSurface {
         Self {
             rt,
             clock: FrameClock::new(start),
+            observability: Default::default(),
+            stage_seq: 0,
             health: EmbedSurfaceHealth::default(),
             suspended: false,
             size: (40, 20),
@@ -140,6 +144,15 @@ impl EmbedSurface for MockPreStepSurface {
 
     fn steps_before_acquire(&self) -> bool {
         true
+    }
+
+    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
+        let seq = (!self.suspended() && self.observability.wants_stages()).then(|| {
+            let seq = self.stage_seq;
+            self.stage_seq = self.stage_seq.wrapping_add(1);
+            seq
+        });
+        self.observability.scope_stages(seq)
     }
 
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth {
@@ -206,6 +219,7 @@ impl EmbedSurface for MockPreStepSurface {
     }
 
     fn acquire(&mut self) -> Acquire<u32> {
+        let _acquire = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Acquire);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(delay) = self.acquire_delay {
             let t = crate::time::now();
@@ -506,5 +520,48 @@ fn prestep_cpu_us_excludes_acquire_wait_on_presented_and_missed_frames() {
         "missed cpu_us ({}) must exclude acquire wait ({}) from wall ({wall_us})",
         missed.cpu_us,
         surface.last_acquire_us,
+    );
+}
+
+#[test]
+fn prestep_frame_scopes_embedded_stages_and_isolates_outer_observer() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::frame::stage::{FrameStage, StageBoundary, new_host_observability};
+    use crate::{App, AppSpec};
+
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    let inner_events: Rc<RefCell<Vec<(FrameStage, StageBoundary, Option<u64>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let outer_events: Rc<RefCell<Vec<FrameStage>>> = Rc::new(RefCell::new(Vec::new()));
+    let (in_cb, out_cb) = (Rc::clone(&inner_events), Rc::clone(&outer_events));
+    let mut inner_app = App::new(AppSpec::new("embed-inner", (40.0, 20.0), || (), |_, _| el()))
+        .on_frame_stage(move |e| in_cb.borrow_mut().push((e.stage(), e.boundary(), e.seq())));
+    let mut outer_app = App::new(AppSpec::new("embed-outer", (40.0, 20.0), || (), |_, _| el()))
+        .on_frame_stage(move |e| out_cb.borrow_mut().push(e.stage()));
+    surface.observability = new_host_observability(inner_app.observability.take(), Some("embed"));
+    let outer_obs = new_host_observability(outer_app.observability.take(), Some("outer"));
+
+    {
+        let _outer = outer_obs.scope_stages(Some(77));
+        assert!(run_embed_frame(&mut surface).drew);
+    }
+    assert!(outer_events.borrow().is_empty(), "embedded stages must never leak into an outer window");
+    let top: Vec<_> = inner_events
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|(s, _, _)| matches!(s, FrameStage::Runtime | FrameStage::Acquire))
+        .collect();
+    assert_eq!(
+        top,
+        [
+            (FrameStage::Runtime, StageBoundary::Begin, Some(0)),
+            (FrameStage::Runtime, StageBoundary::End, Some(0)),
+            (FrameStage::Acquire, StageBoundary::Begin, Some(0)),
+            (FrameStage::Acquire, StageBoundary::End, Some(0)),
+        ]
     );
 }

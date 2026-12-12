@@ -99,6 +99,11 @@ pub(crate) trait EmbedSurface {
     fn submit_and_present(&mut self, prepared: Self::Prepared) -> Instant;
     fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore);
     fn with_driver<R>(&mut self, f: impl FnOnce(&mut FrameClock, &mut RuntimeCore, &mut dyn AppDriver) -> R) -> R;
+    /// Opens this embedded surface's stage scope for one frame, or masks any outer window's
+    /// stage sink when no embedded stage observer is registered.
+    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
+        crate::frame::stage::mask_outer_scope()
+    }
     /// Whether the embedding host drains `rt.shell_request` and `rt.host.user_close_request`
     /// itself after the frame (Android page stack) instead of discarding them in `flush_requests`.
     fn preserve_shell_requests(&self) -> bool { false }
@@ -278,7 +283,7 @@ pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
     surface: &mut E,
     target: Option<Instant>,
 ) -> FrameSummary {
-    let _mask = crate::frame::stage::mask_outer_scope();
+    let _scope = surface.scope_frame_stages();
     let mut host = EmbedFrameHost {
         surface,
         target,
