@@ -968,4 +968,5 @@ fn waterfall_classifies_input_and_motion_stages_under_host() {
         super::waterfall::stage_name_to_waterfall_idx(Some("a11y")),
         Some(0)
     );
+    assert_eq!(super::format::stage_pretty_label(FrameStage::A11y), "A11y");
 }

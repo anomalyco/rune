@@ -693,5 +693,83 @@ fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_co
     assert_eq!(a11y_stages.get(FrameStage::Redraw), Duration::from_micros(250));
     assert_eq!(a11y_stages.group(StageGroup::Host), Duration::from_micros(1_000));
     assert_eq!(a11y_stages.largest_non_pacing_stage(), Some(FrameStage::A11y));
-    assert_eq!(crate::ui::format::stage_pretty_label(FrameStage::A11y), "A11y");
+}
+
+#[test]
+fn post_frame_a11y_stage_records_in_monitor_snapshots_and_export_ring() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    // Frame 1: Redraw + Layout closes and emits Encoded(1), THEN Host::a11y_turn emits
+    // FrameStage::A11y with seq = Some(1) (matching frame_reports.last_seq()).
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Layout, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 1_100), FrameStage::Layout, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_200), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(
+        t(base, 1_250),
+        1,
+        FrameOutcome::Drawn,
+        Some(4.0),
+        Some(2.0),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 1_300), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 4_800), FrameStage::A11y, StageBoundary::End, Some(1));
+
+    let snap1 = mon.snapshot(t(base, 5_000));
+    let latest1 = snap1.latest_frame().expect("frame 1 recorded");
+    let st1 = latest1.stages.expect("frame 1 has StageTimes");
+    assert_eq!(st1.get(FrameStage::A11y), Duration::from_micros(3_500));
+    assert_eq!(st1.get(FrameStage::Layout), Duration::from_micros(1_000));
+    assert_eq!(
+        snap1.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(3_500)
+    );
+    assert_eq!(snap1.dominant_breach_stage(), Some(FrameStage::A11y));
+
+    // Frame 2: post-frame A11y emitted with seq = None also attaches to the latest drawn frame.
+    mon.observe_stage_parts(t(base, 10_000), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(base, 10_500), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(
+        t(base, 10_550),
+        2,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 10_600), FrameStage::A11y, StageBoundary::Begin, None);
+    mon.observe_stage_parts(t(base, 12_100), FrameStage::A11y, StageBoundary::End, None);
+
+    let snap2 = mon.snapshot(t(base, 13_000));
+    let latest2 = snap2.latest_frame().expect("frame 2 recorded");
+    assert_eq!(
+        latest2.stages.expect("frame 2 stages").get(FrameStage::A11y),
+        Duration::from_micros(1_500)
+    );
+    assert_eq!(
+        snap2.mean_stages().expect("mean stages").get(FrameStage::A11y),
+        Duration::from_micros(2_500)
+    );
+
+    let export = mon.capture_export_at(
+        t(base, 13_000),
+        crate::ExportMeta::default(),
+        None,
+        "active",
+    );
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).expect("a11y index");
+    assert_eq!(export.frames.len(), 2);
+    assert_eq!(export.frames[0].stage_us(a11y_idx), 3_500);
+    assert_eq!(export.frames[1].stage_us(a11y_idx), 1_500);
 }

@@ -20,6 +20,7 @@ pub(super) struct Stamp {
     pub(super) focus: u64,
     pub(super) modal: u64,
     pub(super) caret_sel: u64,
+    pub(super) input_edit: u64,
     pub(super) urgent_props: u64,
     pub(super) animating: bool,
     pub(super) viewport: (u32, u32, u32),
@@ -132,6 +133,38 @@ fn urgent_a11y_props_hash_nodes(nodes: &[Node]) -> u64 {
 #[inline]
 pub(super) fn focus_hash(view: SemanticView<'_>) -> u64 {
     view.focus_path().map_or(0, hash_str) ^ view.link_focus().map_or(0, |k| k as u64 + 1) << 48
+}
+
+/// Compact O(1) hash of the focused editable input's text, caret, selection, affinity, and
+/// IME preedit so typing or moving the caret/selection inside a `TextInput` / `TextArea`
+/// flushes immediately (0 ms) even while layout or spring animations run.
+#[inline]
+pub(super) fn focused_input_hash(view: SemanticView<'_>) -> u64 {
+    let Some(i) = view.focused_index() else {
+        return 0;
+    };
+    let n = &view.nodes()[i];
+    let Some(input) = n.input.as_deref() else {
+        return 0;
+    };
+    let e = &input.edit;
+    let mut h = mix(mix(n.id.0, n.text_epoch()), e.anchor as u64);
+    h = mix(h, e.focus as u64);
+    h = mix(h, u64::from(e.affinity == parley::Affinity::Upstream));
+    h = mix(h, e.text.len() as u64);
+    if !e.is_secure() && e.text.len() <= 4096 {
+        h = mix(h, hash_str(&e.text));
+    }
+    if let Some((pre, cursor)) = e.preedit() {
+        h = mix(h, hash_str(pre));
+        if let Some((a, b)) = cursor {
+            h = mix(mix(h, a as u64), b as u64);
+        }
+    }
+    if let Some(tl) = n.text_layout() {
+        h = mix(h, tl.address() as u64);
+    }
+    h
 }
 
 #[inline]
@@ -326,6 +359,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
     let view = host.view();
     let focus = focus_hash(view);
     let caret_sel = caret_sel_hash(view);
+    let input_edit = focused_input_hash(view);
     let clip_geom = if has_clip {
         let ranges = view
             .a11y()
@@ -384,6 +418,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
         focus,
         modal: view.modal_signature(),
         caret_sel,
+        input_edit,
         urgent_props,
         animating: view.animating(),
         viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),

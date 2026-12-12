@@ -311,20 +311,27 @@ enum AttemptPhase {
 pub(crate) struct AttemptReducer {
     phase: AttemptPhase,
     stack: [Option<StackFrame>; MAX_STACK_DEPTH],
+    post_a11y_start: Option<(Instant, Option<u64>)>,
 }
 
 impl Default for AttemptReducer {
     fn default() -> Self {
-        Self { phase: AttemptPhase::Idle, stack: [None; MAX_STACK_DEPTH] }
+        Self {
+            phase: AttemptPhase::Idle,
+            stack: [None; MAX_STACK_DEPTH],
+            post_a11y_start: None,
+        }
     }
 }
 
 impl AttemptReducer {
     pub(crate) fn reset(&mut self) {
         self.phase = AttemptPhase::Idle;
+        self.post_a11y_start = None;
     }
 
     pub(crate) fn on_interrupted(&mut self) {
+        self.post_a11y_start = None;
         self.phase = match self.phase {
             AttemptPhase::Collecting { seq, .. } | AttemptPhase::Closed { seq, .. } => {
                 AttemptPhase::Invalid { seq }
@@ -333,8 +340,8 @@ impl AttemptReducer {
         };
     }
 
-    pub(crate) fn on_stage(&mut self, event: &FrameStageEvent) {
-        self.on_stage_parts(event.at(), event.stage(), event.boundary(), event.seq());
+    pub(crate) fn on_stage(&mut self, event: &FrameStageEvent) -> Option<(Option<u64>, Duration)> {
+        self.on_stage_parts(event.at(), event.stage(), event.boundary(), event.seq())
     }
 
     pub(crate) fn on_stage_parts(
@@ -343,12 +350,34 @@ impl AttemptReducer {
         stage: FrameStage,
         boundary: StageBoundary,
         seq: Option<u64>,
-    ) {
-        let Some(seq) = seq else {
-            return;
-        };
+    ) -> Option<(Option<u64>, Duration)> {
+        if stage == FrameStage::A11y && !matches!(self.phase, AttemptPhase::Collecting { .. }) {
+            match boundary {
+                StageBoundary::Begin => {
+                    self.post_a11y_start = Some((at, seq));
+                    return None;
+                }
+                StageBoundary::End => {
+                    let (start, start_seq) = self.post_a11y_start.take()?;
+                    if start_seq != seq || at < start {
+                        return None;
+                    }
+                    let dur = at.saturating_duration_since(start);
+                    if let AttemptPhase::Closed { seq: closed_seq, times, .. } = &mut self.phase
+                        && seq.is_none_or(|s| s == *closed_seq)
+                    {
+                        times.add_stage(FrameStage::A11y, dur);
+                        return None;
+                    }
+                    return Some((seq, dur));
+                }
+            }
+        }
+
+        let seq = seq?;
 
         if stage == FrameStage::Redraw && boundary == StageBoundary::Begin {
+            self.post_a11y_start = None;
             self.stack[0] = Some(StackFrame {
                 stage: FrameStage::Redraw,
                 start: at,
@@ -360,30 +389,30 @@ impl AttemptReducer {
                 times: StageTimes::default(),
                 alloc_start: procwatch::alloc::thread_traffic(),
             };
-            return;
+            return None;
         }
 
         let AttemptPhase::Collecting { seq: cur_seq, depth, times, alloc_start } = &mut self.phase
         else {
-            return;
+            return None;
         };
         if *cur_seq != seq {
             self.phase = AttemptPhase::Invalid { seq: *cur_seq };
-            return;
+            return None;
         }
 
         match boundary {
             StageBoundary::Begin => {
                 if *depth >= MAX_STACK_DEPTH {
                     self.phase = AttemptPhase::Invalid { seq: *cur_seq };
-                    return;
+                    return None;
                 }
                 if *depth > 0
                     && let Some(parent) = self.stack[*depth - 1]
                     && at < parent.start
                 {
                     self.phase = AttemptPhase::Invalid { seq: *cur_seq };
-                    return;
+                    return None;
                 }
                 self.stack[*depth] = Some(StackFrame {
                     stage,
@@ -395,21 +424,21 @@ impl AttemptReducer {
             StageBoundary::End => {
                 if *depth == 0 {
                     self.phase = AttemptPhase::Invalid { seq: *cur_seq };
-                    return;
+                    return None;
                 }
                 let Some(top) = self.stack[*depth - 1].take() else {
                     self.phase = AttemptPhase::Invalid { seq: *cur_seq };
-                    return;
+                    return None;
                 };
                 *depth -= 1;
                 if top.stage != stage || at < top.start {
                     self.phase = AttemptPhase::Invalid { seq: *cur_seq };
-                    return;
+                    return None;
                 }
                 let total = at.saturating_duration_since(top.start);
                 if top.child_elapsed > total {
                     self.phase = AttemptPhase::Invalid { seq: *cur_seq };
-                    return;
+                    return None;
                 }
                 let exclusive = total.saturating_sub(top.child_elapsed);
                 times.add_stage(top.stage, exclusive);
@@ -434,6 +463,7 @@ impl AttemptReducer {
                 }
             }
         }
+        None
     }
 
     pub(crate) fn take_for_encoded(

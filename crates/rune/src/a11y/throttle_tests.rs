@@ -829,16 +829,43 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
 
     // 3. Urgent accessibility events flush at 0 ms even during active spring animation:
-    //    focus move, live-text update, live-region update, Tx::announce, and modal toggle.
+    //    focus move, editable-field typing & caret/selection move, live-text update, live-region
+    //    update, Tx::announce, and modal toggle.
     let t1 = t0 + Duration::from_millis(24);
     let _ = rt.update_if(|_, tx| {
-        tx.focus("other-btn", true);
+        tx.focus("field", true);
         false
     });
     rt.frame(1.0 / 60.0);
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t1).is_some(),
         "focus change must flush at 0 ms during active spring animation"
+    );
+
+    // Editable-field text edit and caret/selection move inside focused TextInput flush at 0 ms.
+    let t1a = t1 + Duration::from_millis(4);
+    rt.update(|s, _| {
+        s.edit.text.push_str("hi");
+        s.edit.anchor = 2;
+        s.edit.focus = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_motion_active());
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t1a).is_some(),
+        "editable-field text edit must flush at 0 ms during active spring animation"
+    );
+
+    let t1b = t1a + Duration::from_millis(4);
+    rt.update(|s, _| {
+        s.edit.anchor = 0;
+        s.edit.focus = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_motion_active());
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t1b).is_some(),
+        "editable-field caret/selection move must flush at 0 ms during active spring animation"
     );
 
     let t2 = t1 + Duration::from_millis(12);
@@ -892,7 +919,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     // 4. `live_size_springs` arms `a11y_motion_active`.
     live_w.set(180.0);
     rt.frame(1.0 / 60.0);
-    assert!(rt.core().frame.live_size_springs);
+    assert!(rt.core().has_live_size_springs());
     assert!(rt.core().a11y_motion_active());
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);

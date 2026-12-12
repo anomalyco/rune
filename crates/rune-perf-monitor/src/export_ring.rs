@@ -252,6 +252,32 @@ impl ExportRing {
         false
     }
 
+    /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`)
+    /// onto the retained frame matching `seq` (or the newest frame when `seq` is `None`).
+    pub(crate) fn backfill_stage(
+        &mut self,
+        seq: Option<u64>,
+        stage: rune::FrameStage,
+        dur: std::time::Duration,
+    ) -> bool {
+        let Some(stage_idx) = crate::stages::stage_index(stage) else {
+            return false;
+        };
+        let count = self.items.len();
+        if self.len == 0 || count == 0 {
+            return false;
+        }
+        let add_us = nanos_to_us_round(dur.as_nanos());
+        for offset in (0..self.len).rev() {
+            let idx = (self.head + offset) % count;
+            if seq.is_none_or(|s| self.items[idx].seq == s) {
+                self.items[idx].add_stage_us(stage_idx, add_us);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn copy_to_vec(&self) -> Vec<ExportFrame> {
         let mut out = Vec::with_capacity(self.len);
         if self.len == 0 {

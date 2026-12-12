@@ -481,6 +481,7 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
         || last.focus != stamp::focus_hash(view)
         || last.modal != view.modal_signature()
         || last.caret_sel != stamp::caret_sel_hash(view)
+        || last.input_edit != stamp::focused_input_hash(view)
     {
         return true;
     }

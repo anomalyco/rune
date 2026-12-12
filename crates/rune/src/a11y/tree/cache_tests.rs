@@ -574,7 +574,7 @@ fn hidden_subtrees_skip_geom_hashing_and_preserve_unhide_parity() {
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let make_block = |prefix: &'static str, count: usize| {
-            let mut c = col().w_full().p(s.pad);
+            let mut c = col().w_full().padding(s.pad);
             for i in 0..count {
                 c = c.child(
                     el().key(format!("{prefix}-{i}"))

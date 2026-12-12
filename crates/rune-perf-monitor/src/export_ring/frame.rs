@@ -354,6 +354,19 @@ impl ExportFrame {
         self.stages_us_raw.get(idx).copied().map_or(0, unpack_u24)
     }
     #[inline]
+    pub(crate) fn add_stage_us(&mut self, idx: usize, add_us: u32) {
+        let Some(slot) = self.stages_us_raw.get_mut(idx) else {
+            return;
+        };
+        let next = unpack_u24(*slot).saturating_add(add_us);
+        let mut saturated = false;
+        *slot = pack_u24(next, &mut saturated);
+        self.flags |= EXPORT_FLAG_STAGE_VALID;
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
+    }
+    #[inline]
     pub fn stages_us(&self) -> [u32; EXPORT_STAGE_COUNT] {
         let mut out = [0u32; EXPORT_STAGE_COUNT];
         for (dst, &raw) in out.iter_mut().zip(self.stages_us_raw.iter()) {

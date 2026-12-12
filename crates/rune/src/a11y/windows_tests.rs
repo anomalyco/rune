@@ -918,6 +918,9 @@ fn notify_events_coalesces_location_change_during_animation_and_flushes_once_on_
     notify_events(changes(false, true), false, &pending_moved, |e| fired.push(e));
     assert_eq!(fired, vec![EVENT_OBJECT_LOCATIONCHANGE]);
     assert!(!pending_moved.get());
+    fired.clear();
+    notify_events(changes(false, false), false, &pending_moved, |e| fired.push(e));
+    assert!(fired.is_empty(), "settled follow-up must not fire duplicate LOCATIONCHANGE");
 }
 
 #[test]

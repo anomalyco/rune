@@ -62,6 +62,15 @@ impl<T: Copy> Ring<T> {
         self.items.get(idx)
     }
 
+    pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
+        let len = self.items.len();
+        if len == 0 {
+            return None;
+        }
+        let idx = (self.head + len - 1) % len;
+        self.items.get_mut(idx)
+    }
+
     pub(crate) fn iter(&self) -> RingIter<'_, T> {
         RingIter {
             ring: self,
@@ -129,10 +138,10 @@ fn encode_opt_ns(d: Option<Duration>) -> u32 {
 
 #[derive(Clone, Copy, Debug)]
 struct StatsWindowSlot {
-    ui_alloc_bytes: u64,
     stages: StageTimes,
     cache: FrameCacheCounts,
     input_to_frame_ns: u32,
+    ui_alloc_bytes: u32,
     flags: u8,
 }
 const _: () = assert!(std::mem::size_of::<StatsWindowSlot>() <= 112);
@@ -152,7 +161,7 @@ impl StatsWindowSlot {
     }
     #[inline]
     fn ui_alloc_bytes(self) -> Option<u64> {
-        ((self.flags & SLOT_HAS_ALLOC) != 0).then_some(self.ui_alloc_bytes)
+        ((self.flags & SLOT_HAS_ALLOC) != 0).then_some(u64::from(self.ui_alloc_bytes))
     }
 }
 
@@ -216,15 +225,15 @@ impl StatsWindow {
         let ui_alloc_bytes = match ui_alloc_bytes {
             Some(b) => {
                 flags |= SLOT_HAS_ALLOC;
-                b
+                b.min(u64::from(u32::MAX)) as u32
             }
             None => 0,
         };
         let next = StatsWindowSlot {
-            ui_alloc_bytes,
             stages,
             cache,
             input_to_frame_ns: encode_opt_ns(input_to_frame),
+            ui_alloc_bytes,
             flags,
         };
         if self.slots.len() < LATENCY_WINDOW {
@@ -377,6 +386,33 @@ impl StatsWindow {
             }
         }
         best.map(|(s, _)| s)
+    }
+
+    pub(crate) fn add_latest_stage(&mut self, stage: FrameStage, dur: Duration) {
+        let Some(idx) = crate::stages::stage_index(stage) else {
+            return;
+        };
+        let len = self.slots.len();
+        if len == 0 {
+            return;
+        }
+        let slot_idx = (self.head + len - 1) % len;
+        let slot = &mut self.slots[slot_idx];
+        let had_stages = (slot.flags & SLOT_HAS_STAGES) != 0;
+        let old_ns = if had_stages {
+            slot.stages.known_ns()[idx]
+        } else {
+            slot.flags |= SLOT_HAS_STAGES;
+            self.eligible_count += 1;
+            0
+        };
+        slot.stages.add_stage(stage, dur);
+        let new_ns = slot.stages.known_ns()[idx];
+        let delta = u128::from(new_ns.saturating_sub(old_ns));
+        self.sum_known_ns[idx] = self.sum_known_ns[idx].saturating_add(delta);
+        if slot.breached() {
+            self.breach_known_ns[idx] = self.breach_known_ns[idx].saturating_add(delta);
+        }
     }
 
     pub(crate) fn clear(&mut self) {

@@ -388,8 +388,11 @@ fn notify_events(
         if changes.moved {
             pending_moved.set(true);
         }
-    } else if changes.moved || pending_moved.replace(false) {
-        emit(EVENT_OBJECT_LOCATIONCHANGE);
+    } else {
+        let had_pending = pending_moved.replace(false);
+        if changes.moved || had_pending {
+            emit(EVENT_OBJECT_LOCATIONCHANGE);
+        }
     }
 }
 
