@@ -18,12 +18,10 @@ pub(super) struct MemoGauges {
     /// Separate lease on `MEMO_LIVE_GAUGE` for `MemoCache` map/scratch capacities so
     /// `live_bytes()` continues tracking exact live entry bytes across live/cold transitions.
     tables: procwatch::Lease,
-    /// Diagnostic leases for dynamic handler closure bytes beyond `seal_memo_el`'s `64 B`
-    /// estimate, cached once per `Built::id` on insertion so cold eviction stays 100% independent
-    /// of `procwatch::gauges_enabled()` and commits avoid per-frame subtree walks.
-    live_closures: procwatch::Lease,
-    cold_closures: procwatch::Lease,
-    closure_extra: crate::runtime::HashMap<u64, usize>,
+    /// Breakdown of dynamic handler closure excess already included in `live` / `cold`
+    /// (from `Built::closure_extra_bytes`, computed during sealing without double-leasing).
+    live_closures: usize,
+    cold_closures: usize,
 }
 
 impl Default for MemoGauges {
@@ -32,9 +30,8 @@ impl Default for MemoGauges {
             live: procwatch::Lease::empty(&MEMO_LIVE_GAUGE),
             cold: procwatch::Lease::empty(&MEMO_COLD_GAUGE),
             tables: procwatch::Lease::empty(&MEMO_LIVE_GAUGE),
-            live_closures: procwatch::Lease::empty(&MEMO_LIVE_GAUGE),
-            cold_closures: procwatch::Lease::empty(&MEMO_COLD_GAUGE),
-            closure_extra: crate::runtime::HashMap::default(),
+            live_closures: 0,
+            cold_closures: 0,
         }
     }
 }
@@ -53,32 +50,18 @@ impl MemoGauges {
 
     #[inline]
     pub(super) fn set_closures(&mut self, live: usize, cold: usize) {
-        self.live_closures.set(live);
-        self.cold_closures.set(cold);
+        self.live_closures = live;
+        self.cold_closures = cold;
     }
 
     #[inline]
-    pub(super) fn closure_extra_for(&self, built_id: u64) -> usize {
-        self.closure_extra.get(&built_id).copied().unwrap_or(0)
-    }
-
-    #[inline]
-    pub(super) fn record_closure_extra(&mut self, built_id: u64, extra: usize) {
-        if extra > 0 {
-            self.closure_extra.insert(built_id, extra);
-        }
-    }
-
-    #[inline]
-    pub(super) fn revive_cold(&mut self, bytes: u64, built_id: u64) {
+    pub(super) fn revive_cold(&mut self, bytes: u64, extra: usize) {
         let cold = (self.cold.bytes() as u64).saturating_sub(bytes);
         let live = (self.live.bytes() as u64).saturating_add(bytes);
         self.set(live, cold);
-        let extra = self.closure_extra_for(built_id);
         if extra > 0 {
-            let cold_c = self.cold_closures.bytes().saturating_sub(extra);
-            let live_c = self.live_closures.bytes().saturating_add(extra);
-            self.set_closures(live_c, cold_c);
+            self.cold_closures = self.cold_closures.saturating_sub(extra);
+            self.live_closures = self.live_closures.saturating_add(extra);
         }
     }
 
@@ -87,9 +70,8 @@ impl MemoGauges {
         self.live.set(0);
         self.cold.set(0);
         self.tables.set(0);
-        self.live_closures.set(0);
-        self.cold_closures.set(0);
-        self.closure_extra.clear();
+        self.live_closures = 0;
+        self.cold_closures = 0;
     }
 
     #[cfg(test)]
@@ -106,11 +88,11 @@ impl MemoGauges {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn live_closure_bytes(&self) -> usize { self.live_closures.bytes() }
+    pub(super) fn live_closure_bytes(&self) -> usize { self.live_closures }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn cold_closure_bytes(&self) -> usize { self.cold_closures.bytes() }
+    pub(super) fn cold_closure_bytes(&self) -> usize { self.cold_closures }
 }
 /// Number of consecutive unmounted commits an image-free, non-secure memo entry stays cached
 /// before age eviction drops it. Native desktop keeps 128 commits warm across multi-tab switching
@@ -127,10 +109,12 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 2048;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 
-/// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
-/// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
+/// Maximum approximate heap bytes retained by unmounted (cold) memo entries (including dynamic
+/// handler closure excess) across inactive tabs/subtrees before oldest-first LRU eviction drops
+/// them alongside `COLD_MAX_ENTRIES`. Paired with `ParkedSubtrees`'s `2 MiB` `MAX_PARKED_BYTES`
+/// so `rune.runtime.memo.cold` shares a strict `4 MiB` combined ceiling.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const COLD_MAX_BYTES: u64 = 6 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const COLD_MAX_BYTES: u64 = 2 << 20;
 
@@ -142,7 +126,7 @@ pub(super) fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
         e.cold_since = 0;
         super::cold_age::clear(e);
         if procwatch::gauges_enabled() {
-            gauges.revive_cold(entry_cold_bytes(e), e.built.id);
+            gauges.revive_cold(entry_cold_bytes(e), e.built.closure_extra_bytes);
         }
     }
 }
@@ -208,36 +192,6 @@ fn set_cap_bytes<T, S>(s: &std::collections::HashSet<T, S>) -> usize {
         .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
 }
 
-fn el_handler_closure_extra(el: &El, seen: &mut crate::runtime::HashSet<usize>) -> usize {
-    let mut extra = if let Some(h) = el.handlers.get()
-        && (el.memo_children().is_none() || el.handlers.strong_count() == 1)
-    {
-        let shared_rare = el.memo_children().is_some() && h.rare.strong_count() > 1;
-        h.memo_closure_extra_bytes(shared_rare, seen)
-    } else {
-        0
-    };
-    // Never descend into `el.memo_children()` (owned by the child memo's own `Entry` / `Built`).
-    for c in &el.children {
-        extra = extra.saturating_add(el_handler_closure_extra(c, seen));
-    }
-    extra
-}
-
-/// Computes dynamic handler closure attribution beyond `seal_memo_el`'s fixed `64 B` estimate
-/// once at entry insertion, respecting wrapped child-memo `Rc<Shared>` ownership boundaries
-/// (`memo/built.rs:407-413`) and deduplicating cloned `Rc` closure pointers across the subtree.
-fn built_handler_closure_extra(built: &Built) -> usize {
-    let mut seen = crate::runtime::HashSet::default();
-    let mut extra = el_handler_closure_extra(&built.root, &mut seen);
-    if std::rc::Rc::strong_count(&built.children) == 1 {
-        for c in &built.children.children {
-            extra = extra.saturating_add(el_handler_closure_extra(c, &mut seen));
-        }
-    }
-    extra
-}
-
 #[inline]
 fn entry_cold_bytes(e: &super::Entry) -> u64 {
     let (id_bytes, key_bytes) = match &e.id {
@@ -248,6 +202,7 @@ fn entry_cold_bytes(e: &super::Entry) -> u64 {
         super::EntryKey::Digest(_) => (0, e.key.as_deref().map_or(0, str::len)),
     };
     (e.built.own_bytes as u64)
+        .saturating_add(e.built.closure_extra_bytes as u64)
         .saturating_add(std::mem::size_of::<super::Entry>() as u64)
         .saturating_add(id_bytes as u64)
         .saturating_add(key_bytes as u64)
@@ -324,20 +279,11 @@ impl MemoCache {
         self.sync_tables_gauge();
     }
 
-    /// Recomputes both `rune.runtime.memo.live` and `rune.runtime.memo.cold` leases from
-    /// `self.entries` and `self.digest_entries` using `Built::own_bytes` + entry overhead,
-    /// plus `MemoCache` map/scratch capacities on `rune.runtime.memo.live`.
     fn sync_closure_gauges(&mut self) {
-        if self.gauges.closure_extra.is_empty() {
-            self.gauges.set_closures(0, 0);
-            return;
-        }
-        self.live_ids_scratch.clear();
         let (mut live_c, mut cold_c) = (0usize, 0usize);
         for e in self.entries.values().chain(self.digest_entries.values()) {
-            let extra = self.gauges.closure_extra_for(e.built.id);
+            let extra = e.built.closure_extra_bytes;
             if extra > 0 {
-                self.live_ids_scratch.insert(e.built.id);
                 if e.cold_since != 0 {
                     cold_c = cold_c.saturating_add(extra);
                 } else {
@@ -345,13 +291,12 @@ impl MemoCache {
                 }
             }
         }
-        self.gauges
-            .closure_extra
-            .retain(|id, _| self.live_ids_scratch.contains(id));
-        self.live_ids_scratch.clear();
         self.gauges.set_closures(live_c, cold_c);
     }
 
+    /// Recomputes both `rune.runtime.memo.live` and `rune.runtime.memo.cold` leases from
+    /// `self.entries` and `self.digest_entries` using `Built::own_bytes` + closure excess +
+    /// entry overhead, plus `MemoCache` map/scratch capacities on `rune.runtime.memo.live`.
     pub(super) fn sync_gauges(&mut self) {
         if !procwatch::gauges_enabled() {
             return;
@@ -371,7 +316,7 @@ impl MemoCache {
     }
 
     /// Inserts a live entry into `self.entries` or `self.digest_entries` and updates
-    /// `rune.runtime.memo.{live,cold}` (caching dynamic closure attribution once per `Built::id`).
+    /// `rune.runtime.memo.{live,cold}` when gauges are enabled.
     pub(super) fn insert_entry(&mut self, key: super::EntryKey, entry: super::Entry) {
         if !procwatch::gauges_enabled() {
             match key {
@@ -381,19 +326,18 @@ impl MemoCache {
             return;
         }
         let added = entry_cold_bytes(&entry);
-        let added_id = entry.built.id;
-        let added_extra = built_handler_closure_extra(&entry.built);
+        let added_extra = entry.built.closure_extra_bytes;
         let prev = match key {
             super::EntryKey::Named(id) => self.entries.insert(id, entry),
             super::EntryKey::Digest(dk) => self.digest_entries.insert(dk, entry),
         };
         let mut live = self.gauges.live.bytes() as u64;
         let mut cold = self.gauges.cold.bytes() as u64;
-        let mut live_c = self.gauges.live_closures.bytes();
-        let mut cold_c = self.gauges.cold_closures.bytes();
+        let mut live_c = self.gauges.live_closures;
+        let mut cold_c = self.gauges.cold_closures;
         if let Some(old) = prev {
             let pb = entry_cold_bytes(&old);
-            let old_extra = self.gauges.closure_extra.remove(&old.built.id).unwrap_or(0);
+            let old_extra = old.built.closure_extra_bytes;
             if old.cold_since != 0 {
                 cold = cold.saturating_sub(pb);
                 cold_c = cold_c.saturating_sub(old_extra);
@@ -402,7 +346,6 @@ impl MemoCache {
                 live_c = live_c.saturating_sub(old_extra);
             }
         }
-        self.gauges.record_closure_extra(added_id, added_extra);
         self.gauges.set(live.saturating_add(added), cold);
         self.gauges
             .set_closures(live_c.saturating_add(added_extra), cold_c);
@@ -709,7 +652,6 @@ impl MemoCache {
         if self.live_ids_scratch.capacity() > 64 { self.live_ids_scratch.shrink_to(64); }
         self.cold_evict_scratch.clear();
         shrink_vec(&mut self.cold_evict_scratch, 32);
-        shrink_map(&mut self.gauges.closure_extra, 32);
         self.sync_tables_gauge();
     }
 

@@ -103,8 +103,8 @@ impl TextSystem {
 
     /// A window at rest (`window::rest`): drops every layout not used by the last commit,
     /// shrinks sparse cache tables and scratch buffers, evicts cold glyph runs not painted on
-    /// the latest frame, and caps retained glyph cache storage. The two-commit grace stays in
-    /// `end_commit` for active view flips; at rest only what redraws the current screen stays cached.
+    /// the latest frame, and caps retained glyph cache storage. Active stale LRU retention stays
+    /// in `end_commit` within `STALE_BYTES`; at rest only what redraws the current screen stays cached.
     /// Marks cached glyph runs belonging to `layout` as used on the current frame so an upcoming
     /// [`Self::rest`] preserves them even when the last frame reused `PaintKeep` or `TextQuads`.
     #[doc(hidden)]
@@ -175,17 +175,9 @@ impl TextSystem {
         let idle_rest = mode == TrimMode::IdleRest;
         let keep_held = !idle_rest;
         let trim_measurer = mode != TrimMode::LocalMeasurer;
-        // Probe buffers live outside the display map. Release them even before
-        // the first commit and when every displayed layout survives the trim.
-        if mode != TrimMode::ActiveSoft
-            || cfg!(any(
-                target_arch = "wasm32",
-                target_os = "ios",
-                target_os = "android"
-            ))
-        {
-            self.layouts.clear_hints();
-        }
+        // Probe buffers live outside the display map. Release them on every trim (including
+        // desktop `ActiveSoft`) even before the first commit and when displayed layouts survive.
+        self.layouts.clear_hints();
         let layouts_before = self.layouts.len();
         if self.generation > 0 {
             // `end_commit` moved the generation on after the last commit.
@@ -284,7 +276,7 @@ impl TextSystem {
         shrink_cache(&mut self.paragraphs, 32);
         shrink_cache(&mut self.elisions, 32);
         shrink_cache(&mut self.runs, 32);
-        shrink_map(&mut self.shapes, 64);
+        self.shapes.shrink_to_floor(64);
         if self.ascii.len() > 64 {
             self.ascii.clear();
         }

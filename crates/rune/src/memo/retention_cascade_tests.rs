@@ -228,7 +228,7 @@ fn shared_digest_pinned_by_surviving_younger_parent_is_not_cascade_evicted() {
 }
 
 #[test]
-fn memo_gauges_track_tables_cached_closures_and_keep_eviction_telemetry_independent() {
+fn memo_gauges_track_tables_and_budget_cached_closures_in_cold_cap() {
     use super::{MEMO_LIVE_GAUGE, entry_cold_bytes};
 
     let mut cache = MemoCache::default();
@@ -256,7 +256,7 @@ fn memo_gauges_track_tables_cached_closures_and_keep_eviction_telemetry_independ
             std::hint::black_box(payload);
         })
     }));
-    // Outer wrapper sharing inner memo's `Rc<Shared>` must not double-count inner closures.
+    // Outer wrapper sharing inner memo's `Rc<Shared>` must not double-count child closures.
     drop(memo("memo-wrap", 0u32, || {
         memo("memo-inner", 0u32, || {
             col().child(el().on_press(move |_: &mut ()| {
@@ -264,46 +264,78 @@ fn memo_gauges_track_tables_cached_closures_and_keep_eviction_telemetry_independ
             }))
         })
     }));
+    // Directly wrapped root sharing inner root's `Rc<Handlers>` must not double-count either.
+    drop(memo("memo-wrap-root", 0u32, || {
+        memo("memo-inner-root", 0u32, || {
+            el().on_press(move |_: &mut ()| {
+                std::hint::black_box(payload);
+            })
+        })
+    }));
     cache = g.finish().0;
     cache.keep_since(since, f64::NAN);
 
-    // Cold-eviction structural byte accounting stays independent of diagnostic closure extras.
-    let small_struct = entry_cold_bytes(&cache.entries["memo-small"]);
-    let large_struct = entry_cold_bytes(&cache.entries["memo-large"]);
-    assert_eq!(small_struct, large_struct);
+    // Dynamic handler closure excess is computed during sealing and budgeted inside `entry_cold_bytes`.
+    let extra_large = cache.entries["memo-large"].built.closure_extra_bytes;
+    let extra_inner = cache.entries["memo-wrap/memo-inner"].built.closure_extra_bytes;
+    let extra_wrap = cache.entries["memo-wrap"].built.closure_extra_bytes;
+    let extra_inner_root = cache.entries["memo-wrap-root/memo-inner-root"]
+        .built
+        .closure_extra_bytes;
+    let extra_wrap_root = cache.entries["memo-wrap-root"].built.closure_extra_bytes;
+    assert!(
+        extra_large >= 448,
+        "512 B capture excess expected >= 448 (got {extra_large})",
+    );
+    assert!(extra_inner >= 448);
+    assert!(extra_inner_root >= 448);
+    assert_eq!(
+        extra_wrap, 0,
+        "wrapper sharing inner Rc<Shared> must not double-count",
+    );
+    assert_eq!(
+        extra_wrap_root, 0,
+        "directly wrapped root sharing inner Rc<Handlers> must not double-count",
+    );
+    let small_bytes = entry_cold_bytes(&cache.entries["memo-small"]);
+    let large_bytes = entry_cold_bytes(&cache.entries["memo-large"]);
+    assert_eq!(large_bytes, small_bytes + extra_large as u64);
 
+    let total_extra = extra_large + extra_inner + extra_inner_root;
     if procwatch::gauges_enabled() {
-        let extra_large = cache
-            .gauges
-            .closure_extra_for(cache.entries["memo-large"].built.id);
-        let extra_inner = cache
-            .gauges
-            .closure_extra_for(cache.entries["memo-wrap/memo-inner"].built.id);
-        let extra_wrap = cache
-            .gauges
-            .closure_extra_for(cache.entries["memo-wrap"].built.id);
-        assert!(
-            extra_large >= 448,
-            "512 B capture excess expected >= 448 (got {extra_large})",
-        );
-        assert!(extra_inner >= 448);
-        assert_eq!(
-            extra_wrap, 0,
-            "wrapper sharing inner Rc<Shared> must not double-count",
-        );
-        assert_eq!(cache.gauges.live_closure_bytes(), extra_large + extra_inner);
+        assert_eq!(cache.gauges.live_closure_bytes(), total_extra);
         assert_eq!(cache.gauges.cold_closure_bytes(), 0);
+    }
 
-        // Moving memos cold transfers cached closure attribution from live to cold without re-walking.
-        let since2 = cache.next_pass();
-        let g2 = enter_cache(cache);
-        drop(memo("memo-small", 0u32, || el().on_press(|_: &mut ()| {})));
-        cache = g2.finish().0;
-        cache.keep_since(since2, f64::NAN);
+    // Moving memos cold transfers cached closure attribution from live to cold without re-walking.
+    let since2 = cache.next_pass();
+    let g2 = enter_cache(cache);
+    drop(memo("memo-small", 0u32, || el().on_press(|_: &mut ()| {})));
+    cache = g2.finish().0;
+    cache.keep_since(since2, f64::NAN);
+    if procwatch::gauges_enabled() {
         assert_eq!(cache.gauges.live_closure_bytes(), 0);
-        assert_eq!(cache.gauges.cold_closure_bytes(), extra_large + extra_inner);
+        assert_eq!(cache.gauges.cold_closure_bytes(), total_extra);
         assert_eq!(cache.gauges.cold_bytes(), cache.cold_bytes() as usize);
     }
+
+    // Tight byte budget below `large_bytes` (but above `small_bytes`) evicts large-closure cold memos.
+    let budget = small_bytes + 64;
+    assert!(budget < large_bytes);
+    let since3 = cache.next_pass();
+    let g3 = enter_cache(cache);
+    drop(memo("memo-small", 0u32, || el().on_press(|_: &mut ()| {})));
+    cache = g3.finish().0;
+    cache.keep_since_with_byte_budget(since3, 32, 512, budget);
+    assert!(!cache.entries.contains_key("memo-large"), "closure-heavy cold memo evicted under byte cap");
+    assert!(!cache.entries.contains_key("memo-wrap-root"), "wrapper of oversized closure memo evicted");
+    assert!(cache.cold_bytes() <= budget);
+    assert_cold_gauge_exact(&cache);
+
+    // clear() releases backing tables and zeroes table_bytes() honestly.
+    cache.clear();
+    assert_eq!(cache.gauges.table_bytes(), 0);
+    assert_eq!(cache.entries.capacity(), 0);
 }
 
 fn gradient_stroke_pan_shape(paths: usize, pan_x: f32) -> crate::Shape {

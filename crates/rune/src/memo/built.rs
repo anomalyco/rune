@@ -401,9 +401,13 @@ pub(crate) struct Built {
     /// Approximate heap bytes owned directly by this `Built` (excluding nested memo entries so
     /// summing across `MemoCache::entries` does not double-count shared subtrees).
     pub(crate) own_bytes: usize,
-    /// Largest single `own_bytes` across this `Built` and every nested or directly wrapped `Built`
-    /// it holds an `Rc` to, so enclosing cold parents of an oversized memo evict with it instead
-    /// of pinning its allocation at zero counted bytes.
+    /// Dynamic handler closure heap bytes beyond `seal_memo_el`'s fixed `64 B` estimate, computed
+    /// during sealing with exact shared-handler deduplication so directly wrapped roots never
+    /// double-count inner closures and `COLD_MAX_BYTES` budgets them accurately.
+    pub(crate) closure_extra_bytes: usize,
+    /// Largest single `own_bytes + closure_extra_bytes` across this `Built` and every nested or
+    /// directly wrapped `Built` it holds an `Rc` to, so enclosing cold parents of an oversized
+    /// memo evict with it instead of pinning its allocation at zero counted bytes.
     pub(crate) max_subtree_bytes: usize,
     pub(crate) root: El,
     pub(crate) children: Rc<Shared>,
@@ -416,13 +420,14 @@ impl Built {
         let key = el.key.take_rc();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
         let mut hashes = Vec::new();
-        let (shared, shared_bytes, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
+        let mut closure_seen = crate::runtime::HashSet::default();
+        let (shared, shared_bytes, shared_closure_extra, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.cold.take_memo() {
             // Shares an inner memo's `Rc<Shared>` (and any unmodified root allocations); keep
             // `shared_bytes = 0` to avoid double-counting while propagating `max_subtree_bytes`
             // so the wrapper drops if the inner memo is oversized.
             let max_sub = built.max_subtree_bytes;
             let kids = built.children.clone();
-            (kids, 0, max_sub, Some(built))
+            (kids, 0, 0, max_sub, Some(built))
         } else {
             el.expand_memo();
             let mut children = std::mem::take(&mut el.children);
@@ -431,12 +436,14 @@ impl Built {
             let mut has_virtual = false;
             let mut kids_flags = SealFlags::EMPTY;
             let mut kids_bytes = 0usize;
+            let mut kids_closure_extra = 0usize;
             let mut kids_max_sub = 0usize;
             for child in &mut children {
                 has_virtual |= child.flags.has(ElFlags::HAS_VIRTUAL);
-                let cs = seal_memo_el(child, scale, None, &mut hashes);
+                let cs = seal_memo_el(child, scale, None, &mut hashes, &mut closure_seen);
                 kids_flags = kids_flags.union(cs.flags);
                 kids_bytes = kids_bytes.saturating_add(cs.own_bytes);
+                kids_closure_extra = kids_closure_extra.saturating_add(cs.closure_extra);
                 kids_max_sub = kids_max_sub.max(cs.max_sub);
             }
             duplicate_keys |= kids_flags.has(SealFlags::DUPLICATE_KEYS);
@@ -459,6 +466,7 @@ impl Built {
                     has_retained: kids_flags.has(SealFlags::HAS_RETAINED),
                 }),
                 own_bytes,
+                kids_closure_extra,
                 kids_max_sub,
                 None,
             )
@@ -469,7 +477,7 @@ impl Built {
             el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty())),
         );
         el.flags.set(ElFlags::HAS_RETAINED, own_has_retained(&el));
-        let root_seal = seal_memo_el(&mut el, scale, wrapped_built.as_deref().map(|b| &b.root), &mut hashes);
+        let root_seal = seal_memo_el(&mut el, scale, wrapped_built.as_deref().map(|b| &b.root), &mut hashes, &mut closure_seen);
         let reusable = shared.reusable && !shared.duplicate_keys && !root_seal.flags.has(SealFlags::NOT_REUSABLE);
         let has_path_bind = shared.has_path_bind || root_seal.flags.has(SealFlags::HAS_PATH_BIND);
         let has_pixels = shared.has_pixels || root_seal.flags.has(SealFlags::HAS_PIXELS);
@@ -480,14 +488,19 @@ impl Built {
             .saturating_add(root_seal.own_bytes)
             .saturating_add(shared_bytes)
             .saturating_add(opt_box_bytes(&retained_siblings));
-        let max_subtree_bytes = own_bytes.max(root_seal.max_sub).max(child_max_sub);
+        let closure_extra_bytes = root_seal.closure_extra.saturating_add(shared_closure_extra);
+        let max_subtree_bytes = own_bytes
+            .saturating_add(closure_extra_bytes)
+            .max(root_seal.max_sub)
+            .max(child_max_sub);
         let has_portal = shared.has_portal || root_seal.flags.has(SealFlags::HAS_PORTAL);
         let has_overlay_target = shared.has_overlay_target || root_seal.flags.has(SealFlags::HAS_OVERLAY_TARGET);
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
         (
             BuiltRc::new(Built {
                 id, identity, reusable, has_path_bind, has_pixels, has_surface, has_portal,
-                has_overlay_target, has_retained, retained_siblings, region, own_bytes, max_subtree_bytes, root: el, children: shared,
+                has_overlay_target, has_retained, retained_siblings, region, own_bytes,
+                closure_extra_bytes, max_subtree_bytes, root: el, children: shared,
             }),
             key,
         )
