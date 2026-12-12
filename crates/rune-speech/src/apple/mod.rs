@@ -5,11 +5,12 @@
 mod delegate;
 
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{class, msg_send};
 use objc2_foundation::NSString;
 
 use crate::machine::{SpeechBackend, SpeechSink};
@@ -21,6 +22,11 @@ use crate::utf16::Utf16Map;
 /// `AVSpeechBoundaryImmediate = 0`.
 const AV_SPEECH_BOUNDARY_IMMEDIATE: isize = 0;
 
+#[link(name = "System", kind = "dylib")]
+unsafe extern "C" {
+    fn pthread_main_np() -> std::ffi::c_int;
+}
+
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {
     static AVSpeechUtteranceMinimumSpeechRate: f32;
@@ -28,44 +34,65 @@ unsafe extern "C" {
     static AVSpeechUtteranceMaximumSpeechRate: f32;
 }
 
+/// Owns the Objective-C `AVSpeechSynthesizer` and `RuneSpeechDelegate` pair.
+///
+/// Created, messaged, and dropped strictly on Apple's main thread/queue.
 struct SynthPair {
     synth: Retained<AnyObject>,
     delegate: Retained<AnyObject>,
     delegate_ptr: usize,
 }
 
-// SAFETY: `AVSpeechSynthesizer` and `RuneSpeechDelegate` are Objective-C reference-counted
-// objects whose methods are dispatched on Apple's main dispatch queue.
+// SAFETY: Every creation, message send, and drop of `SynthPair` is routed through
+// `run_on_main_or_inline` (verified via `pthread_main_np() != 0`), so no Objective-C
+// pointer inside `SynthPair` is ever accessed or released off the main thread.
 unsafe impl Send for SynthPair {}
-// SAFETY: Objective-C messaging to `AVSpeechSynthesizer` is serialized on the main queue.
+// SAFETY: All access to `SynthPair` occurs strictly on the single main thread/queue.
 unsafe impl Sync for SynthPair {}
 
 struct SynthSlot {
     pair: Mutex<Option<Arc<SynthPair>>>,
+    delegate_ptr: AtomicUsize,
+    shut_down: AtomicBool,
 }
 
 pub(crate) struct AppleBackend {
     slot: Arc<SynthSlot>,
     sink: SpeechSink,
-    voices: Mutex<Arc<[SpeechVoice]>>,
+    voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
     available: bool,
 }
 
 impl AppleBackend {
     pub(crate) fn new(sink: SpeechSink) -> Arc<dyn SpeechBackend> {
-        let pair = create_synthesizer(&sink);
-        let available = pair.is_some();
-        let initial_voices = if available {
-            enumerate_voices()
-        } else {
-            Arc::from([])
-        };
-        Arc::new(Self {
-            slot: Arc::new(SynthSlot { pair: Mutex::new(pair.map(Arc::new)) }),
-            sink,
-            voices: Mutex::new(initial_voices),
-            available,
-        })
+        // `AnyClass::get` is a thread-safe read of the Objective-C runtime class table.
+        let available = AnyClass::get(c"AVSpeechSynthesizer").is_some();
+        let slot = Arc::new(SynthSlot {
+            pair: Mutex::new(None),
+            delegate_ptr: AtomicUsize::new(0),
+            shut_down: AtomicBool::new(false),
+        });
+        let voices = Arc::new(Mutex::new(Arc::from([])));
+
+        if available {
+            let init_slot = slot.clone();
+            let init_sink = sink.clone();
+            let init_voices = voices.clone();
+            let notify_on_init = !is_main_thread();
+            run_on_main_or_inline(move || {
+                if init_slot.shut_down.load(Ordering::Acquire) {
+                    return;
+                }
+                let _synth = ensure_synth_on_main(&init_slot, &init_sink);
+                let list = enumerate_voices_on_main();
+                *init_voices.lock().unwrap_or_else(|e| e.into_inner()) = list;
+                if notify_on_init && !init_slot.shut_down.load(Ordering::Acquire) {
+                    init_sink.on_voices_changed();
+                }
+            });
+        }
+
+        Arc::new(Self { slot, sink, voices, available })
     }
 }
 
@@ -82,9 +109,19 @@ impl SpeechBackend for AppleBackend {
         if !self.available {
             return;
         }
-        let refreshed = enumerate_voices();
-        *self.voices.lock().unwrap_or_else(|e| e.into_inner()) = refreshed;
-        self.sink.on_voices_changed();
+        let slot = self.slot.clone();
+        let voices = self.voices.clone();
+        let sink = self.sink.clone();
+        run_on_main_or_inline(move || {
+            if slot.shut_down.load(Ordering::Acquire) {
+                return;
+            }
+            let refreshed = enumerate_voices_on_main();
+            *voices.lock().unwrap_or_else(|e| e.into_inner()) = refreshed;
+            if !slot.shut_down.load(Ordering::Acquire) {
+                sink.on_voices_changed();
+            }
+        });
     }
 
     fn speak_utterance(
@@ -103,8 +140,14 @@ impl SpeechBackend for AppleBackend {
         let text_owned = text.to_owned();
         let opts = options.clone();
         run_on_main_or_inline(move || {
-            let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let Some(pair) = pair else {
+            if slot.shut_down.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(pair) = ensure_synth_on_main(&slot, &sink) else {
+                sink.on_failed(
+                    id,
+                    SpeechError::Unavailable("AVSpeechSynthesizer initialization failed".into()),
+                );
                 return;
             };
             if let Err(err) = speak_on_synth(&pair, id, &text_owned, &opts) {
@@ -127,7 +170,7 @@ impl SpeechBackend for AppleBackend {
                 return;
             };
             autoreleasepool(|_| {
-                // SAFETY: `pair.synth` is a live `AVSpeechSynthesizer`.
+                // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
                 let _: bool = unsafe {
                     msg_send![&*pair.synth, pauseSpeakingAtBoundary: AV_SPEECH_BOUNDARY_IMMEDIATE]
                 };
@@ -149,7 +192,7 @@ impl SpeechBackend for AppleBackend {
                 return;
             };
             autoreleasepool(|_| {
-                // SAFETY: `pair.synth` is a live `AVSpeechSynthesizer`.
+                // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
                 let _: bool = unsafe { msg_send![&*pair.synth, continueSpeaking] };
             });
         });
@@ -168,7 +211,7 @@ impl SpeechBackend for AppleBackend {
             };
             delegate::clear_utterances(pair.delegate_ptr);
             autoreleasepool(|_| {
-                // SAFETY: `pair.synth` is a live `AVSpeechSynthesizer`.
+                // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
                 let _: bool = unsafe {
                     msg_send![&*pair.synth, stopSpeakingAtBoundary: AV_SPEECH_BOUNDARY_IMMEDIATE]
                 };
@@ -177,16 +220,21 @@ impl SpeechBackend for AppleBackend {
     }
 
     fn shutdown(&self) {
-        let taken = self.slot.pair.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(pair) = taken else {
-            return;
-        };
-        // Immediately detach the Rust callback slot so no late delegate callback can fire.
-        delegate::unregister_delegate(pair.delegate_ptr);
+        self.slot.shut_down.store(true, Ordering::Release);
+        let dptr = self.slot.delegate_ptr.swap(0, Ordering::AcqRel);
+        if dptr != 0 {
+            delegate::unregister_delegate(dptr);
+        }
+        let slot = self.slot.clone();
         run_on_main_or_inline(move || {
+            let taken = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some(pair) = taken else {
+                return;
+            };
+            delegate::unregister_delegate(pair.delegate_ptr);
             autoreleasepool(|_| {
-                // SAFETY: `pair.synth` is a live `AVSpeechSynthesizer`; clearing its delegate
-                // and stopping speech immediately before releasing prevents dangling callbacks.
+                // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
+                // Detaching its delegate and stopping speech before release prevents late callbacks.
                 unsafe {
                     let _: () = msg_send![&*pair.synth, setDelegate: ptr::null_mut::<AnyObject>()];
                     let _: bool = msg_send![
@@ -201,8 +249,8 @@ impl SpeechBackend for AppleBackend {
 }
 
 fn is_main_thread() -> bool {
-    // SAFETY: `NSThread.isMainThread` is a thread-safe class method returning `BOOL`.
-    unsafe { msg_send![class!(NSThread), isMainThread] }
+    // SAFETY: `pthread_main_np` takes no arguments and is safe to call from any thread on Darwin.
+    unsafe { pthread_main_np() != 0 }
 }
 
 fn run_on_main_or_inline(f: impl FnOnce() + Send + 'static) {
@@ -213,11 +261,39 @@ fn run_on_main_or_inline(f: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn create_synthesizer(sink: &SpeechSink) -> Option<SynthPair> {
+/// Initializes `AVSpeechSynthesizer` and its delegate on the main thread if not yet created.
+fn ensure_synth_on_main(slot: &SynthSlot, sink: &SpeechSink) -> Option<Arc<SynthPair>> {
+    debug_assert!(is_main_thread());
+    if slot.shut_down.load(Ordering::Acquire) {
+        return None;
+    }
+    if let Some(existing) = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(existing);
+    }
+    let created = create_synthesizer_on_main(sink)?;
+    let dptr = created.delegate_ptr;
+    let arc = Arc::new(created);
+    let mut guard = slot.pair.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.shut_down.load(Ordering::Acquire) {
+        drop(guard);
+        delegate::unregister_delegate(dptr);
+        // SAFETY: Running on the main thread; detach delegate before dropping `arc`.
+        unsafe {
+            let _: () = msg_send![&*arc.synth, setDelegate: ptr::null_mut::<AnyObject>()];
+        }
+        return None;
+    }
+    slot.delegate_ptr.store(dptr, Ordering::Release);
+    *guard = Some(arc.clone());
+    Some(arc)
+}
+
+fn create_synthesizer_on_main(sink: &SpeechSink) -> Option<SynthPair> {
+    debug_assert!(is_main_thread());
     autoreleasepool(|_| {
         let synth_cls = AnyClass::get(c"AVSpeechSynthesizer")?;
-        // SAFETY: `AVSpeechSynthesizer` and `RuneSpeechDelegate` respond to `new`;
-        // `setDelegate:` stores a non-owning reference while `SynthPair` retains `delegate`.
+        // SAFETY: Running on the main thread; `AVSpeechSynthesizer` and `RuneSpeechDelegate`
+        // respond to `new`.
         let (synth, delegate): (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) = unsafe {
             (
                 msg_send![synth_cls, new],
@@ -227,7 +303,7 @@ fn create_synthesizer(sink: &SpeechSink) -> Option<SynthPair> {
         let (synth, delegate) = (synth?, delegate?);
         let delegate_ptr = Retained::as_ptr(&delegate) as usize;
         delegate::register_delegate(delegate_ptr, sink.clone());
-        // SAFETY: Both `synth` and `delegate` are live retained Objective-C objects.
+        // SAFETY: Both `synth` and `delegate` are live retained Objective-C objects on the main thread.
         unsafe {
             let _: () = msg_send![&*synth, setDelegate: Retained::as_ptr(&delegate) as *mut AnyObject];
         }
@@ -241,6 +317,7 @@ fn speak_on_synth(
     text: &str,
     options: &SpeechOptions,
 ) -> Result<(), SpeechError> {
+    debug_assert!(is_main_thread());
     autoreleasepool(|_| {
         let utt_cls = AnyClass::get(c"AVSpeechUtterance")
             .ok_or_else(|| SpeechError::Unavailable("AVSpeechUtterance unavailable".into()))?;
@@ -285,7 +362,8 @@ fn speak_on_synth(
         let utt_ptr = Retained::as_ptr(&utterance) as usize;
         delegate::register_utterance(pair.delegate_ptr, utt_ptr, id, Utf16Map::new(text));
 
-        // SAFETY: `pair.synth` and `utterance` are live; `AVSpeechSynthesizer` retains `utterance`.
+        // SAFETY: `pair.synth` and `utterance` are live on the main thread; `AVSpeechSynthesizer`
+        // retains `utterance`.
         unsafe {
             let _: () = msg_send![&*pair.synth, speakUtterance: &*utterance];
         }
@@ -293,7 +371,8 @@ fn speak_on_synth(
     })
 }
 
-fn enumerate_voices() -> Arc<[SpeechVoice]> {
+fn enumerate_voices_on_main() -> Arc<[SpeechVoice]> {
+    debug_assert!(is_main_thread());
     autoreleasepool(|_| {
         let Some(voice_cls) = AnyClass::get(c"AVSpeechSynthesisVoice") else {
             return Arc::from([]);
@@ -378,25 +457,36 @@ fn map_rate_to_apple(rate: f32) -> f32 {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::{Speech, SpeechState};
+    use crate::{Speech, SpeechEvent, SpeechOptions, SpeechState};
 
     #[test]
-    fn macos_avspeech_synthesizer_lifecycle_and_voices() {
+    fn macos_avspeech_synthesizer_silent_speak_stop_and_drop() {
         let speech = Speech::new();
         assert!(
             speech.is_available(),
             "AVSpeechSynthesizer should be available on macOS"
         );
-        let voices = speech.voices();
-        // Enumerates cleanly; macOS systems expose system voices (or empty in minimal sandboxes).
-        for v in voices.iter() {
+        for v in speech.voices().iter() {
             assert!(!v.id.is_empty() || !v.name.is_empty());
         }
         assert_eq!(speech.state(), SpeechState::Idle);
-        speech.refresh_voices();
-        let events = speech.take_events();
-        assert!(events.contains(&crate::SpeechEvent::VoicesChanged));
+
+        // Speak a short silent utterance (volume 0.0) and verify active state + stop/cancel.
+        let silent = SpeechOptions::new().volume(0.0).rate(1.0);
+        let id1 = speech.speak("hello macos", &silent);
+        assert!(speech.is_active());
+        assert_eq!(speech.state(), SpeechState::Speaking);
+        assert_eq!(speech.active_utterance(), Some(id1));
+
         speech.stop();
+        assert_eq!(speech.state(), SpeechState::Idle);
+        assert!(!speech.is_active());
+        let events = speech.take_events();
+        assert!(events.contains(&SpeechEvent::Cancelled { id: id1 }));
+
+        // Start a second silent utterance and drop `Speech` while active to verify clean teardown.
+        let id2 = speech.speak("teardown check", &silent);
+        assert_eq!(speech.active_utterance(), Some(id2));
         drop(speech);
     }
 

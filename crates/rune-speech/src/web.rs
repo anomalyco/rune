@@ -23,7 +23,7 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 /// V8/WebKit GC until completion, cancellation, or shutdown.
 struct ActiveUtterancePin {
     id: UtteranceId,
-    _utterance: JsValue,
+    utterance: JsValue,
     _onstart: Closure<dyn FnMut(JsValue)>,
     _onend: Closure<dyn FnMut(JsValue)>,
     _onerror: Closure<dyn FnMut(JsValue)>,
@@ -32,14 +32,20 @@ struct ActiveUtterancePin {
     _onboundary: Closure<dyn FnMut(JsValue)>,
 }
 
+struct VoicesListener {
+    closure: Closure<dyn FnMut(JsValue)>,
+    via_event_listener: bool,
+}
+
 struct WebInstance {
     synth: JsValue,
     active: Option<ActiveUtterancePin>,
-    voices_listener: Option<Closure<dyn FnMut(JsValue)>>,
+    voices_listener: Option<VoicesListener>,
 }
 
 thread_local! {
     static INSTANCES: RefCell<HashMap<u64, WebInstance>> = RefCell::new(HashMap::new());
+    static ACTIVE_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
     static CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
     static DEFERRED_DROPS: RefCell<Vec<ActiveUtterancePin>> = const { RefCell::new(Vec::new()) };
 }
@@ -69,8 +75,15 @@ impl Drop for CallbackGuard {
     }
 }
 
+fn detach_utterance_handlers(utt: &JsValue) {
+    for prop in ["onstart", "onend", "onerror", "onpause", "onresume", "onboundary"] {
+        let _ok = Reflect::set(utt, &JsValue::from_str(prop), &JsValue::NULL);
+    }
+}
+
 fn retire_pin(pin: Option<ActiveUtterancePin>) {
     let Some(pin) = pin else { return };
+    detach_utterance_handlers(&pin.utterance);
     let in_cb = CALLBACK_DEPTH.with(|d| d.get() > 0);
     if in_cb {
         DEFERRED_DROPS.with(|q| q.borrow_mut().push(pin));
@@ -249,7 +262,7 @@ impl SpeechBackend for WebBackend {
             map.borrow_mut().get_mut(&inst_id).and_then(|inst| {
                 inst.active.replace(ActiveUtterancePin {
                     id,
-                    _utterance: utt.clone(),
+                    utterance: utt.clone(),
                     _onstart: onstart,
                     _onend: onend,
                     _onerror: onerror,
@@ -260,6 +273,7 @@ impl SpeechBackend for WebBackend {
             })
         });
         retire_pin(old_pin);
+        ACTIVE_OWNER.with(|o| o.set(Some(inst_id)));
 
         call_method(&synth, "speak", &Array::of1(&utt))
             .map_err(|_| SpeechError::Backend("speechSynthesis.speak threw".into()))?;
@@ -290,24 +304,61 @@ impl SpeechBackend for WebBackend {
                 .get_mut(&self.instance_id)
                 .and_then(|inst| inst.active.take())
         });
-        retire_pin(old_pin);
-        if let Some(synth) = self.synth() {
-            let _ok = call_method(&synth, "cancel", &Array::new());
+        let owns_playback = old_pin.is_some()
+            || ACTIVE_OWNER.with(|o| o.get() == Some(self.instance_id));
+        if let Some(ref pin) = old_pin {
+            detach_utterance_handlers(&pin.utterance);
         }
+        if owns_playback {
+            ACTIVE_OWNER.with(|o| {
+                if o.get() == Some(self.instance_id) {
+                    o.set(None);
+                }
+            });
+            if let Some(synth) = self.synth() {
+                let _ok = call_method(&synth, "cancel", &Array::new());
+            }
+        }
+        // Drop/retire Rust closures strictly AFTER detaching JS handlers and cancelling synthesis.
+        retire_pin(old_pin);
     }
 
     fn shutdown(&self) {
         let taken = INSTANCES.with(|map| map.borrow_mut().remove(&self.instance_id));
         let Some(mut inst) = taken else { return };
+
         if let Some(listener) = inst.voices_listener.take() {
-            let _ok = call_method(
-                &inst.synth,
-                "removeEventListener",
-                &Array::of2(&JsValue::from_str("voiceschanged"), listener.as_ref()),
-            );
+            if listener.via_event_listener {
+                let _ok = call_method(
+                    &inst.synth,
+                    "removeEventListener",
+                    &Array::of2(&JsValue::from_str("voiceschanged"), listener.closure.as_ref()),
+                );
+            } else {
+                let _ok = Reflect::set(
+                    &inst.synth,
+                    &JsValue::from_str("onvoiceschanged"),
+                    &JsValue::NULL,
+                );
+            }
+            drop(listener);
         }
-        retire_pin(inst.active.take());
-        let _ok = call_method(&inst.synth, "cancel", &Array::new());
+
+        let old_pin = inst.active.take();
+        let owns_playback = old_pin.is_some()
+            || ACTIVE_OWNER.with(|o| o.get() == Some(self.instance_id));
+        if let Some(ref pin) = old_pin {
+            detach_utterance_handlers(&pin.utterance);
+        }
+        if owns_playback {
+            ACTIVE_OWNER.with(|o| {
+                if o.get() == Some(self.instance_id) {
+                    o.set(None);
+                }
+            });
+            let _ok = call_method(&inst.synth, "cancel", &Array::new());
+        }
+        retire_pin(old_pin);
     }
 }
 
@@ -321,6 +372,13 @@ fn clear_active_if_matches(inst_id: u64, id: UtteranceId) {
             }
         })
     });
+    if old.is_some() {
+        ACTIVE_OWNER.with(|o| {
+            if o.get() == Some(inst_id) {
+                o.set(None);
+            }
+        });
+    }
     retire_pin(old);
 }
 
@@ -397,7 +455,7 @@ fn install_voices_changed(
     synth: &JsValue,
     voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
     sink: SpeechSink,
-) -> Option<Closure<dyn FnMut(JsValue)>> {
+) -> Option<VoicesListener> {
     let synth_clone = synth.clone();
     let cb = Closure::<dyn FnMut(JsValue)>::new(move |_ev: JsValue| {
         let _guard = CallbackGuard::enter();
@@ -407,9 +465,9 @@ fn install_voices_changed(
     });
     let args = Array::of2(&JsValue::from_str("voiceschanged"), cb.as_ref());
     if call_method(synth, "addEventListener", &args).is_ok() {
-        Some(cb)
+        Some(VoicesListener { closure: cb, via_event_listener: true })
     } else if Reflect::set(synth, &JsValue::from_str("onvoiceschanged"), cb.as_ref()).is_ok() {
-        Some(cb)
+        Some(VoicesListener { closure: cb, via_event_listener: false })
     } else {
         None
     }

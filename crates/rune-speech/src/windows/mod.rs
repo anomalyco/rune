@@ -205,7 +205,9 @@ impl SpeechBackend for WindowsBackend {
             .push_back(WinCmd::Shutdown);
         handle.wake.signal();
         if let Some(thread) = handle.thread.take() {
-            let _ok = thread.join().is_ok();
+            if thread.thread().id() != thread::current().id() {
+                let _ok = thread.join().is_ok();
+            }
         }
     }
 }
@@ -280,9 +282,10 @@ fn sta_thread_main(
     // SAFETY: `SetNotifyWin32Event` succeeded; SAPI owns the returned handle for `voice`'s lifetime.
     let sapi_event = unsafe { (voice.vtbl().base.base.get_notify_event_handle)(voice.as_ptr()) };
 
+    let default_token = read_default_voice_token(&voice);
     let mut token_map = HashMap::<String, ComPtr<ISpObjectTokenVtbl>>::new();
-    let initial_voices = enumerate_all_voices(&voice, &mut token_map);
-    *voices_out.lock().unwrap_or_else(|e| e.into_inner()) = initial_voices;
+    let mut initial_voices = enumerate_all_voices(&voice, &mut token_map);
+    *voices_out.lock().unwrap_or_else(|e| e.into_inner()) = initial_voices.clone();
     let _ok = init_tx.send(true).is_ok();
 
     let mut active: Option<ActiveWinUtterance> = None;
@@ -315,7 +318,7 @@ fn sta_thread_main(
                         }
                         paused = false;
                     }
-                    match start_speak(&voice, &token_map, id, &text, &options) {
+                    match start_speak(&voice, default_token.as_ref(), &initial_voices, &token_map, id, &text, &options) {
                         Ok(act) => active = Some(act),
                         Err(err) => {
                             active = None;
@@ -364,8 +367,8 @@ fn sta_thread_main(
                     }
                 }
                 WinCmd::RefreshVoices => {
-                    let list = enumerate_all_voices(&voice, &mut token_map);
-                    *voices_out.lock().unwrap_or_else(|e| e.into_inner()) = list;
+                    initial_voices = enumerate_all_voices(&voice, &mut token_map);
+                    *voices_out.lock().unwrap_or_else(|e| e.into_inner()) = initial_voices.clone();
                     sink.on_voices_changed();
                 }
                 WinCmd::Shutdown => {
@@ -459,18 +462,26 @@ fn drain_sapi_events(
 
 fn start_speak(
     voice: &ComPtr<ISpVoiceVtbl>,
+    default_token: Option<&ComPtr<ISpObjectTokenVtbl>>,
+    voices: &[SpeechVoice],
     tokens: &HashMap<String, ComPtr<ISpObjectTokenVtbl>>,
     id: UtteranceId,
     text: &str,
     options: &SpeechOptions,
 ) -> Result<ActiveWinUtterance, SpeechError> {
-    if let Some(voice_id) = options.voice_id() {
-        if let Some(tok) = tokens.get(voice_id) {
-            // SAFETY: Both `voice` and `tok` belong to this STA apartment.
-            unsafe {
-                let _ok = (voice.vtbl().set_voice)(voice.as_ptr(), tok.as_ptr()).is_ok();
-            }
-        }
+    let chosen_tok = options
+        .voice_id()
+        .and_then(|vid| tokens.get(vid))
+        .or_else(|| {
+            let lang = options.language_tag()?;
+            find_voice_by_language(voices, lang).and_then(|vid| tokens.get(vid))
+        })
+        .or(default_token);
+    let tok_ptr = chosen_tok.map_or(ptr::null_mut(), ComPtr::as_ptr);
+    // SAFETY: `voice` and any non-null `tok_ptr` belong to this STA apartment; passing null
+    // resets SAPI 5 to the system default voice.
+    unsafe {
+        let _ok = (voice.vtbl().set_voice)(voice.as_ptr(), tok_ptr).is_ok();
     }
 
     let rate = map_rate_sapi(options.rate_value());
@@ -526,7 +537,7 @@ fn enumerate_all_voices(
     Arc::from(out)
 }
 
-fn read_default_voice_id(voice: &ComPtr<ISpVoiceVtbl>) -> Option<String> {
+fn read_default_voice_token(voice: &ComPtr<ISpVoiceVtbl>) -> Option<ComPtr<ISpObjectTokenVtbl>> {
     let mut raw_tok: *mut c_void = ptr::null_mut();
     // SAFETY: `voice` is live on this STA thread.
     let hr = unsafe { (voice.vtbl().get_voice)(voice.as_ptr(), &mut raw_tok) };
@@ -534,7 +545,27 @@ fn read_default_voice_id(voice: &ComPtr<ISpVoiceVtbl>) -> Option<String> {
         return None;
     }
     // SAFETY: `GetVoice` returns an AddRef'd `ISpObjectToken`.
-    let tok = unsafe { ComPtr::<ISpObjectTokenVtbl>::from_raw(raw_tok) }?;
+    unsafe { ComPtr::<ISpObjectTokenVtbl>::from_raw(raw_tok) }
+}
+
+fn find_voice_by_language<'a>(voices: &'a [SpeechVoice], tag: &str) -> Option<&'a str> {
+    if let Some(exact) = voices.iter().find(|v| v.language.eq_ignore_ascii_case(tag)) {
+        return Some(exact.id.as_str());
+    }
+    let primary = tag.split(['-', '_']).next().unwrap_or(tag);
+    voices
+        .iter()
+        .find(|v| {
+            v.language
+                .split(['-', '_'])
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case(primary))
+        })
+        .map(|v| v.id.as_str())
+}
+
+fn read_default_voice_id(voice: &ComPtr<ISpVoiceVtbl>) -> Option<String> {
+    let tok = read_default_voice_token(voice)?;
     let mut raw_id = PWSTR::null();
     // SAFETY: `tok` is a live `ISpObjectToken`.
     let hr_id = unsafe { (tok.vtbl().get_id)(tok.as_ptr(), &mut raw_id) };

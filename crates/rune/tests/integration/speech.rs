@@ -40,7 +40,7 @@ fn fake_speech_step_word_drives_text_highlight_in_runtime() {
                 TextHighlight::new(range, Color::srgb(0xFF_E6_40)).key("spoken-word"),
             );
         }
-        col().w_full().h_full().p(16.0).child(body)
+        col().w_full().h_full().padding(16.0).child(body)
     }
 
     let fake = FakeSpeech::new();

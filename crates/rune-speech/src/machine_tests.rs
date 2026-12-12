@@ -217,3 +217,60 @@ fn drop_of_last_clone_stops_and_shuts_down_backend() {
     // Late fake events after drop are safely ignored.
     assert!(!fake.finish_active());
 }
+
+#[test]
+fn deep_synchronously_failing_queue_advances_iteratively_without_stack_overflow() {
+    let fake = FakeSpeech::new();
+    let speech = Speech::fake(&fake);
+    let opts = SpeechOptions::new();
+
+    // Keep first utterance active while queuing 2,000 utterances, then mark backend unavailable.
+    let first = speech.enqueue("seed", &opts);
+    let count = 2_000usize;
+    let mut last_id = first;
+    for i in 0..count {
+        last_id = speech.enqueue(format!("item {i}"), &opts);
+    }
+    assert_eq!(speech.queued_count(), count);
+
+    fake.set_available(false);
+    assert!(fake.finish_active());
+    assert_eq!(speech.state(), SpeechState::Idle);
+    assert_eq!(speech.queued_count(), 0);
+    assert_eq!(speech.active_utterance(), None);
+
+    let events = speech.take_events();
+    assert_eq!(events.len(), MAX_EVENTS);
+    assert!(matches!(
+        events.last(),
+        Some(SpeechEvent::Failed { id, error: SpeechError::Unavailable(_) }) if *id == last_id
+    ));
+}
+
+#[test]
+fn concurrent_speak_and_stop_keep_backend_serialized_with_state() {
+    use std::thread;
+
+    let fake = FakeSpeech::new();
+    let speech = Speech::fake(&fake);
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let s = speech.clone();
+        handles.push(thread::spawn(move || {
+            let opts = SpeechOptions::new();
+            for i in 0..50 {
+                let id = s.speak(format!("t{t}-{i}"), &opts);
+                if i % 7 == 0 {
+                    s.cancel(id);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker join");
+    }
+    speech.stop();
+    assert_eq!(speech.state(), SpeechState::Idle);
+    assert_eq!(speech.active_utterance(), None);
+    assert_eq!(speech.queued_count(), 0);
+}

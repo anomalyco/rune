@@ -65,6 +65,17 @@ fn ssip_parser_handles_multiline_replies_and_async_events() {
 }
 
 #[test]
+fn ssip_parser_ignores_malformed_multibyte_lines_without_panicking() {
+    let mut p = SsipParser::new();
+    for bad in ["", "2", "200", "200é\r\n", "200😀\r\n", "😀200 OK\r\n", "200\tOK\r\n"] {
+        assert_eq!(p.feed_line(bad), None, "malformed line {bad:?} must return None");
+    }
+    // Valid reply immediately afterwards still parses cleanly.
+    let ok = p.feed_line("200 OK\r\n").expect("valid reply after malformed lines");
+    assert!(matches!(ok, SsipMessage::Reply(r) if r.code == 200));
+}
+
+#[test]
 fn dot_stuffing_ssml_marks_and_parameter_mapping() {
     let stuffed = dot_stuff_payload(".leading\nnormal\r\n..double");
     assert_eq!(stuffed, "..leading\r\nnormal\r\n...double\r\n.\r\n");

@@ -67,12 +67,15 @@ impl SsipParser {
     pub(crate) fn feed_line(&mut self, raw_line: &str) -> Option<SsipMessage> {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let bytes = line.as_bytes();
-        if bytes.len() < 4 || !bytes[0..3].iter().all(u8::is_ascii_digit) {
+        if bytes.len() < 4
+            || !bytes[0..3].iter().all(u8::is_ascii_digit)
+            || !matches!(bytes[3], b'-' | b' ')
+        {
             return None;
         }
-        let code: u16 = line[0..3].parse().ok()?;
+        let (head, payload) = line.split_at_checked(4)?;
+        let code: u16 = head.get(..3)?.parse().ok()?;
         let sep = bytes[3];
-        let payload = &line[4..];
         match sep {
             b'-' => {
                 if self.pending_code != Some(code) {

@@ -53,11 +53,23 @@ struct ActiveUtterance {
     sentence: Option<Range<usize>>,
 }
 
+/// Ordered backend command queued atomically alongside each state transition so concurrent
+/// callers can never dispatch a superseded utterance after its replacement.
+enum BackendOp {
+    Stop,
+    Speak(QueuedUtterance),
+    Pause,
+    Resume,
+    Shutdown,
+}
+
 struct MachineState {
     state: SpeechState,
     active: Option<ActiveUtterance>,
     queue: VecDeque<QueuedUtterance>,
     events: VecDeque<SpeechEvent>,
+    pending_ops: VecDeque<BackendOp>,
+    draining_ops: bool,
     waker: Option<Waker>,
     shut_down: bool,
 }
@@ -69,6 +81,8 @@ impl MachineState {
             active: None,
             queue: VecDeque::new(),
             events: VecDeque::new(),
+            pending_ops: VecDeque::new(),
+            draining_ops: false,
             waker,
             shut_down: false,
         }
@@ -121,6 +135,30 @@ impl MachineState {
         }
         self.state = SpeechState::Idle;
         None
+    }
+
+    fn enqueue_op(&mut self, op: BackendOp) -> bool {
+        self.pending_ops.push_back(op);
+        if self.draining_ops {
+            false
+        } else {
+            self.draining_ops = true;
+            true
+        }
+    }
+}
+
+/// Ensures `draining_ops` is always cleared even if a backend call unwinds.
+struct DrainGuard<'a> {
+    engine: &'a SpeechEngine,
+    armed: bool,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.engine.lock_state().draining_ops = false;
+        }
     }
 }
 
@@ -185,25 +223,32 @@ impl SpeechEngine {
     /// Replaces any active and queued utterances with `text`.
     pub(crate) fn speak(&self, text: String, options: &SpeechOptions) -> UtteranceId {
         let id = self.alloc_id();
-        let (need_stop, start_next, waker) = {
+        let (should_drain, waker) = {
             let mut st = self.lock_state();
             if st.shut_down {
                 return id;
             }
             let need_stop = st.cancel_active_and_queue();
             let start_next = self.begin_or_resolve_locked(&mut st, id, text, options);
-            (need_stop, start_next, st.waker.clone())
+            let mut drain = false;
+            if need_stop {
+                drain |= st.enqueue_op(BackendOp::Stop);
+            }
+            if let Some(next) = start_next {
+                drain |= st.enqueue_op(BackendOp::Speak(next));
+            }
+            (drain, st.waker.clone())
         };
 
-        self.run_backend_transition(need_stop, start_next);
-        invoke_waker(waker);
+        let extra_wake = if should_drain { self.drain_backend_ops() } else { None };
+        invoke_waker(waker.or(extra_wake));
         id
     }
 
     /// Appends `text` to the FIFO utterance queue, starting immediately if idle.
     pub(crate) fn enqueue(&self, text: String, options: &SpeechOptions) -> UtteranceId {
         let id = self.alloc_id();
-        let (start_next, waker) = {
+        let (should_drain, waker) = {
             let mut st = self.lock_state();
             if st.shut_down {
                 return id;
@@ -213,22 +258,23 @@ impl SpeechEngine {
                     id,
                     error: oversized_error(text.len()),
                 });
-                (None, st.waker.clone())
+                (false, st.waker.clone())
             } else if st.active.is_none() && st.queue.is_empty() {
                 let start_next = self.begin_or_resolve_locked(&mut st, id, text, options);
-                (start_next, st.waker.clone())
+                let drain = start_next.is_some_and(|next| st.enqueue_op(BackendOp::Speak(next)));
+                (drain, st.waker.clone())
             } else {
                 st.queue.push_back(QueuedUtterance {
                     id,
                     text,
                     options: options.clone(),
                 });
-                (None, None)
+                (false, None)
             }
         };
 
-        self.run_backend_transition(false, start_next);
-        invoke_waker(waker);
+        let extra_wake = if should_drain { self.drain_backend_ops() } else { None };
+        invoke_waker(waker.or(extra_wake));
         id
     }
 
@@ -265,81 +311,81 @@ impl SpeechEngine {
     }
 
     pub(crate) fn pause(&self) {
-        let active_id = {
-            let st = self.lock_state();
-            if st.shut_down || st.state != SpeechState::Speaking {
-                None
+        let should_drain = {
+            let mut st = self.lock_state();
+            if st.shut_down || st.state != SpeechState::Speaking || st.active.is_none() {
+                false
             } else {
-                st.active.as_ref().map(|a| a.id)
+                st.enqueue_op(BackendOp::Pause)
             }
         };
-        if active_id.is_some() {
-            if let Some(b) = self.backend() {
-                let _ok = b.pause().is_ok();
-            }
+        if should_drain {
+            let wake = self.drain_backend_ops();
+            invoke_waker(wake);
         }
     }
 
     pub(crate) fn resume(&self) {
-        let active_id = {
-            let st = self.lock_state();
-            if st.shut_down || st.state != SpeechState::Paused {
-                None
+        let should_drain = {
+            let mut st = self.lock_state();
+            if st.shut_down || st.state != SpeechState::Paused || st.active.is_none() {
+                false
             } else {
-                st.active.as_ref().map(|a| a.id)
+                st.enqueue_op(BackendOp::Resume)
             }
         };
-        if active_id.is_some() {
-            if let Some(b) = self.backend() {
-                let _ok = b.resume().is_ok();
-            }
+        if should_drain {
+            let wake = self.drain_backend_ops();
+            invoke_waker(wake);
         }
     }
 
     pub(crate) fn stop(&self) {
-        let (need_stop, had_events, waker) = {
+        let (should_drain, had_events, waker) = {
             let mut st = self.lock_state();
             let before = st.events.len();
             let need_stop = st.cancel_active_and_queue();
+            let drain = need_stop && st.enqueue_op(BackendOp::Stop);
             let had_events = st.events.len() > before || need_stop;
-            (need_stop, had_events, st.waker.clone())
+            (drain, had_events, st.waker.clone())
         };
-        if need_stop {
-            if let Some(b) = self.backend() {
-                b.stop();
-            }
-        }
+        let extra_wake = if should_drain { self.drain_backend_ops() } else { None };
         if had_events {
-            invoke_waker(waker);
+            invoke_waker(waker.or(extra_wake));
+        } else {
+            invoke_waker(extra_wake);
         }
     }
 
     pub(crate) fn cancel(&self, id: UtteranceId) -> bool {
-        let (found, need_stop, start_next, waker) = {
+        let (found, should_drain, waker) = {
             let mut st = self.lock_state();
             if st.active.as_ref().is_some_and(|a| a.id == id) {
                 st.active = None;
                 st.push_event(SpeechEvent::Cancelled { id });
-                let next = st.advance_queue();
-                (true, true, next, st.waker.clone())
+                let mut drain = st.enqueue_op(BackendOp::Stop);
+                if let Some(next) = st.advance_queue() {
+                    drain |= st.enqueue_op(BackendOp::Speak(next));
+                }
+                (true, drain, st.waker.clone())
             } else if let Some(pos) = st.queue.iter().position(|q| q.id == id) {
                 st.queue.remove(pos);
                 st.push_event(SpeechEvent::Cancelled { id });
-                (true, false, None, st.waker.clone())
+                (true, false, st.waker.clone())
             } else {
-                (false, false, None, None)
+                (false, false, None)
             }
         };
         if !found {
             return false;
         }
-        self.run_backend_transition(need_stop, start_next);
-        invoke_waker(waker);
+        let extra_wake = if should_drain { self.drain_backend_ops() } else { None };
+        invoke_waker(waker.or(extra_wake));
         true
     }
 
     pub(crate) fn shutdown(&self) {
-        {
+        let should_drain = {
             let mut st = self.lock_state();
             if st.shut_down {
                 return;
@@ -349,9 +395,11 @@ impl SpeechEngine {
             st.queue.clear();
             st.state = SpeechState::Idle;
             st.waker = None;
-        }
-        if let Some(b) = self.backend() {
-            b.shutdown();
+            st.pending_ops.clear();
+            st.enqueue_op(BackendOp::Shutdown)
+        };
+        if should_drain {
+            let _wake = self.drain_backend_ops();
         }
     }
 
@@ -384,18 +432,64 @@ impl SpeechEngine {
         st.events.drain(..).collect()
     }
 
-    fn run_backend_transition(&self, need_stop: bool, start_next: Option<QueuedUtterance>) {
-        let Some(backend) = self.backend() else {
-            return;
-        };
-        if need_stop {
-            backend.stop();
-        }
-        if let Some(next) = start_next {
-            if let Err(err) = backend.speak_utterance(next.id, &next.text, &next.options) {
-                self.handle_failed(next.id, err);
+    /// Iteratively drains serialized backend operations in exact state-transition order.
+    ///
+    /// Synchronous backend failures advance the FIFO queue iteratively inside this loop
+    /// rather than recursing, preventing stack overflow on long failing queues. Never holds
+    /// `self.state` while calling into the backend or returning the deferred `Waker`.
+    fn drain_backend_ops(&self) -> Option<Waker> {
+        let mut guard = DrainGuard { engine: self, armed: true };
+        let backend = self.backend();
+        let mut deferred_wake: Option<Waker> = None;
+
+        loop {
+            let op = {
+                let mut st = self.lock_state();
+                match st.pending_ops.pop_front() {
+                    Some(op) => op,
+                    None => {
+                        st.draining_ops = false;
+                        guard.armed = false;
+                        break;
+                    }
+                }
+            };
+
+            let Some(ref b) = backend else { continue };
+            match op {
+                BackendOp::Stop => b.stop(),
+                BackendOp::Pause => {
+                    let _ok = b.pause().is_ok();
+                }
+                BackendOp::Resume => {
+                    let _ok = b.resume().is_ok();
+                }
+                BackendOp::Shutdown => b.shutdown(),
+                BackendOp::Speak(next) => {
+                    let still_active = {
+                        let st = self.lock_state();
+                        !st.shut_down && st.active.as_ref().is_some_and(|a| a.id == next.id)
+                    };
+                    if !still_active {
+                        continue;
+                    }
+                    if let Err(err) = b.speak_utterance(next.id, &next.text, &next.options) {
+                        let mut st = self.lock_state();
+                        if !st.shut_down && st.active.as_ref().is_some_and(|a| a.id == next.id) {
+                            st.active = None;
+                            st.push_event(SpeechEvent::Failed { id: next.id, error: err });
+                            if let Some(following) = st.advance_queue() {
+                                st.pending_ops.push_back(BackendOp::Speak(following));
+                            }
+                            if deferred_wake.is_none() {
+                                deferred_wake = st.waker.clone();
+                            }
+                        }
+                    }
+                }
             }
         }
+        deferred_wake
     }
 
     fn handle_voices_changed(&self) {
@@ -507,7 +601,7 @@ impl SpeechEngine {
     }
 
     fn handle_terminal(&self, id: UtteranceId, event: SpeechEvent) {
-        let (start_next, waker) = {
+        let (should_drain, waker) = {
             let mut st = self.lock_state();
             if st.shut_down {
                 return;
@@ -517,11 +611,11 @@ impl SpeechEngine {
             }
             st.active = None;
             st.push_event(event);
-            let next = st.advance_queue();
-            (next, st.waker.clone())
+            let drain = st.advance_queue().is_some_and(|next| st.enqueue_op(BackendOp::Speak(next)));
+            (drain, st.waker.clone())
         };
-        self.run_backend_transition(false, start_next);
-        invoke_waker(waker);
+        let extra_wake = if should_drain { self.drain_backend_ops() } else { None };
+        invoke_waker(waker.or(extra_wake));
     }
 
     fn handle_failed(&self, id: UtteranceId, error: SpeechError) {

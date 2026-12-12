@@ -338,27 +338,31 @@ pub(super) struct IEnumSpObjectTokensVtbl {
     pub get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
 }
 
-// SAFETY: Every vtable struct below is `#[repr(C)]` with `IUnknownVtbl` at byte offset 0.
+// SAFETY: `ISpVoiceVtbl` is `#[repr(C)]` with `IUnknownVtbl` at byte offset 0.
 unsafe impl ComVtbl for ISpVoiceVtbl {
     fn iunknown(&self) -> &IUnknownVtbl {
         &self.base.base.base
     }
 }
+// SAFETY: `ISpDataKeyVtbl` is `#[repr(C)]` with `IUnknownVtbl` at byte offset 0.
 unsafe impl ComVtbl for ISpDataKeyVtbl {
     fn iunknown(&self) -> &IUnknownVtbl {
         &self.base
     }
 }
+// SAFETY: `ISpObjectTokenVtbl` is `#[repr(C)]` with `IUnknownVtbl` at byte offset 0.
 unsafe impl ComVtbl for ISpObjectTokenVtbl {
     fn iunknown(&self) -> &IUnknownVtbl {
         &self.base.base
     }
 }
+// SAFETY: `ISpObjectTokenCategoryVtbl` is `#[repr(C)]` with `IUnknownVtbl` at byte offset 0.
 unsafe impl ComVtbl for ISpObjectTokenCategoryVtbl {
     fn iunknown(&self) -> &IUnknownVtbl {
         &self.base.base
     }
 }
+// SAFETY: `IEnumSpObjectTokensVtbl` is `#[repr(C)]` with `IUnknownVtbl` at byte offset 0.
 unsafe impl ComVtbl for IEnumSpObjectTokensVtbl {
     fn iunknown(&self) -> &IUnknownVtbl {
         &self.base
