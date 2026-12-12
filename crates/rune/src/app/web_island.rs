@@ -174,6 +174,7 @@ pub struct WebIsland<S: 'static> {
     pub(crate) preserve_host_focus: bool,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_ready: Option<OnIslandReady>,
     pub(crate) on_frame_drawn: Option<OnIslandFrameDrawn<S>>,
 }
@@ -192,6 +193,7 @@ impl<S: 'static> WebIsland<S> {
             preserve_host_focus: false,
             on_key: None,
             on_focus: None,
+            on_focus_exit: None,
             on_ready: None,
             on_frame_drawn: None,
         }
@@ -245,6 +247,13 @@ impl<S: 'static> WebIsland<S> {
     /// Focus callback scoped to this island's canvas.
     pub fn on_focus(mut self, f: fn(&mut S, bool, &mut Tx)) -> Self {
         self.on_focus = Some(f);
+        self
+    }
+
+    /// Focus-exit callback scoped to this island's canvas under [`Self::preserve_host_focus`]
+    /// (see [`crate::App::on_focus_exit`]).
+    pub fn on_focus_exit(mut self, f: fn(&mut S, crate::FocusExit, &mut Tx)) -> Self {
+        self.on_focus_exit = Some(f);
         self
     }
 

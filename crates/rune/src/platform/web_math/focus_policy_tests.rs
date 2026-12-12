@@ -217,3 +217,87 @@ fn dom_event_activation_respects_preserve_host_focus() {
     assert!(should_activate_dom_event(false, true, rt.core(), true));
     assert!(should_activate_dom_event(true, false, rt.core(), true));
 }
+
+#[test]
+fn start_web_runtime_and_shared_island_wire_preserve_host_focus_and_on_focus_exit() {
+    use std::sync::Arc;
+    use crate::FocusExit;
+    use crate::platform::web_math::islands::{SharedIslandDefaults, SharedIslandRuntime};
+    use crate::platform::web_math::start_web_runtime;
+
+    #[derive(Default)]
+    struct State {
+        primary_exits: Vec<FocusExit>,
+        sibling_exits: Vec<FocusExit>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().size(240.0, 120.0).child(
+            el().key("only")
+                .size(100.0, 32.0)
+                .focusable(true)
+                .role("button"),
+        )
+    }
+
+    let wake: crate::Waker = Arc::new(|| {});
+
+    // Inline app with preserve_host_focus(true) enables boundary exit on RuntimeCore.
+    let app = App::new(AppSpec::new("Inline", (240.0, 120.0), State::default, view))
+        .canvas_id("inline")
+        .preserve_host_focus(true)
+        .on_focus_exit(|s: &mut State, exit, _| s.primary_exits.push(exit));
+    let (mut rt, shared, _, _, spec_fonts) =
+        start_web_runtime(app, (240.0, 120.0), Env::new(true, 1.0), wake.clone(), wake.clone());
+    assert!(rt.core().preserve_host_focus());
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.core().has_focus());
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(!rt.core().has_focus());
+    assert_eq!(rt.core_mut().take_tab_exit(), Some(FocusExit::Forward));
+    assert_eq!(rt.state.primary_exits, vec![FocusExit::Forward]);
+
+    // web_document() disables preserve_host_focus on RuntimeCore even when requested.
+    let doc_app = App::new(AppSpec::new("Doc", (240.0, 120.0), State::default, view))
+        .web_document()
+        .preserve_host_focus(true);
+    let (doc_rt, ..) =
+        start_web_runtime(doc_app, (240.0, 120.0), Env::new(true, 1.0), wake.clone(), wake.clone());
+    assert!(!doc_rt.core().preserve_host_focus());
+
+    // SharedIslandRuntime propagates WebIsland::preserve_host_focus and WebIsland::on_focus_exit per island.
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("Inter", "ui-monospace"),
+        srgb_blend: true,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+    };
+    let primary = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    let island = WebIsland::new("island-two", view)
+        .preserve_host_focus(true)
+        .on_focus_exit(|s: &mut State, exit, _| s.sibling_exits.push(exit));
+    let mut sibling = primary.spawn_sibling(&island, (240.0, 120.0), Env::new(true, 1.0), wake);
+    assert!(sibling.rt().preserve_host_focus());
+    sibling.with_driver(&mut |core, app| {
+        let _ = core.frame(app, 0.0);
+        assert!(core.web_tab_enter(app, true));
+        let _ = core.frame(app, 0.0);
+        assert!(core.has_focus());
+        core.key(KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } });
+        let _ = core.frame(app, 0.0);
+        assert!(!core.has_focus());
+        assert_eq!(core.take_tab_exit(), Some(FocusExit::Backward));
+    });
+    assert_eq!(sibling.state.borrow().sibling_exits, vec![FocusExit::Backward]);
+}

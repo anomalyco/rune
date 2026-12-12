@@ -5,7 +5,7 @@ use std::sync::Arc;
 use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
-use super::{hide_menu, sync_gesture, sync_key, sync_visual_viewport, sync_wheel};
+use super::{hide_menu, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
 use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
 use crate::platform::web_math::{self, platform_events::PrimaryPointer};
 
@@ -187,6 +187,9 @@ impl Running {
                 self.frame_touch.mark_full();
                 self.app.frame(0.0);
                 self.commit_requests(window);
+                if self.app.rt_mut().take_tab_exit().is_some() {
+                    sync_tab_exit(&self.input.handle);
+                }
                 let activate = is_tab_out
                     && self.app.rt().native_view_focus_owner() == KeyboardOwner::Rune
                     && (!self.input.preserve_host_focus || web_math::focus_policy::has_rune_focus(self.app.rt()));
@@ -225,7 +228,7 @@ impl Running {
             _ => {}
         }
         if event["kind"].as_str() != Some("wheel_page") { self.frame_touch.mark_full(); }
-        let (mut activate, mut a11y_press, mut flush_a11y) = (false, false, false);
+        let (mut activate, mut a11y_press, mut flush_a11y, mut escape_blur) = (false, false, false, false);
         let is_key = event["kind"].as_str() == Some("key");
         // What a person typed, scrolled, hovered, pasted or activated through the page's own
         // elements is live input too: stamp its arrival time (`Tx::input_time`) and `last_input`.
@@ -312,8 +315,21 @@ impl Running {
                 if kind == "edit" && self.sync_live_edit() { return true; }
             }
             Some("sync") => self.input.mirror.invalidate(), // Composition's final sync was deferred by the DOM.
-            Some("field_blur") => if !self.app.rt_mut().web_field_blur(event["key"].as_str().unwrap_or_default()) { return false; },
-            Some("canvas_blur") => if !self.app.rt_mut().web_canvas_blur() { return false; },
+            Some("field_blur") => {
+                let escape = event["escape"].as_bool().unwrap_or(false);
+                if !self.app.rt_mut().web_field_blur_with_escape(event["key"].as_str().unwrap_or_default(), escape) { return false; }
+                escape_blur = escape;
+            }
+            Some("canvas_blur") => {
+                let escape = event["escape"].as_bool().unwrap_or(false);
+                if !self.app.rt_mut().web_canvas_blur_with_escape(escape) { return false; }
+                escape_blur = escape;
+            }
+            Some("tab_enter") => {
+                let backward = event["backward"].as_bool().unwrap_or(false);
+                if !self.app.web_tab_enter(backward) { return false; }
+                activate = true;
+            }
             Some("file_drag_over" | "file_drag_leave" | "file_drop" | "text_drag_over" | "text_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
                 let text = match event["text"].take() {
@@ -343,7 +359,14 @@ impl Running {
                 }
             }
             Some("ime") => if !self.app.web_ime(event) { return false; },
-            Some("key") => { self.app.rt_mut().take_key_consumed(); activate = self.app.web_key(event); }
+            Some("key") => {
+                {
+                    let rt = self.app.rt_mut();
+                    rt.take_key_consumed();
+                    rt.take_tab_exit();
+                }
+                activate = self.app.web_key(event);
+            }
             Some("a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value") => {
                 let _ = self.app.rt_mut().web_a11y_action(event);
                 a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom" | "a11y_value"));
@@ -408,7 +431,16 @@ impl Running {
         }
         // Commit within the DOM event: clipboard, link and soft-keyboard APIs need activation.
         self.app.frame(0.0);
-        if is_key { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
+        if is_key {
+            let rt = self.app.rt_mut();
+            sync_key(&self.input.handle, rt.take_key_consumed());
+            if rt.take_tab_exit().is_some() {
+                sync_tab_exit(&self.input.handle);
+            }
+        } else if escape_blur && web_math::focus_policy::has_rune_focus(self.app.rt()) {
+            sync_key(&self.input.handle, true);
+            activate = true;
+        }
         self.commit_requests(window);
         let activate = web_math::focus_policy::should_activate_dom_event(activate, a11y_press, self.app.rt(), self.input.preserve_host_focus);
         self.sync_input(activate);

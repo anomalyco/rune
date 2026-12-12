@@ -180,11 +180,13 @@ impl<S: 'static> SharedIslandRuntime<S> {
         core.set_subtree_capture_hosted(true);
         core.set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
         core.transparent = island.transparent;
+        core.set_preserve_host_focus(island.preserve_host_focus);
         core.host.keep_awake = defaults.keep_awake;
         core.host.web_automation = defaults.web_automation;
         core.host.set_fit_height(island.fit_content_height);
         let mut hooks = RuntimeHooks::new(island.view);
         hooks.on_focus = island.on_focus;
+        hooks.on_focus_exit = island.on_focus_exit;
         let seen_version = state.version();
         Self {
             core: Some(core),

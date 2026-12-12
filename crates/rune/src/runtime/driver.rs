@@ -71,6 +71,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_focus(&self) -> bool;
     fn on_focus(&mut self, focused: bool, tx: &mut Tx);
+    fn has_on_focus_exit(&self) -> bool;
+    fn on_focus_exit(&mut self, exit: crate::FocusExit, tx: &mut Tx);
     fn has_on_mods(&self) -> bool;
     fn on_mods(&mut self, mods: crate::Mods, tx: &mut Tx) -> bool;
     fn has_on_visibility(&self) -> bool;
@@ -122,6 +124,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
     pub(crate) map_pointer: Option<PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
@@ -155,6 +158,7 @@ impl<S: 'static> RuntimeHooks<S> {
             view,
             map_pointer: None,
             on_focus: None,
+            on_focus_exit: None,
             on_key_capture: None,
             on_key_up_capture: None,
             on_mods: None,
@@ -341,6 +345,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_focus(&mut self, focused: bool, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_focus {
             app_call!(f, self.state, focused, tx);
+        }
+    }
+
+    fn has_on_focus_exit(&self) -> bool {
+        self.hooks.on_focus_exit.is_some()
+    }
+
+    fn on_focus_exit(&mut self, exit: crate::FocusExit, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_focus_exit {
+            app_call!(f, self.state, exit, tx);
         }
     }
 

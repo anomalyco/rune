@@ -267,7 +267,11 @@ impl RuntimeCore {
                 return Handled;
             }
         }
-        if self.focus_key(app, ev, shown, layer_scope, one) { return Handled; }
+        match self.focus_key(app, ev, shown, layer_scope, one) {
+            focus::FocusKeyOutcome::Handled => return Handled,
+            focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
+            focus::FocusKeyOutcome::Ignored => {}
+        }
         if ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
@@ -637,7 +641,11 @@ impl RuntimeCore {
             tx.copy(c);
         }
         if out.blur {
-            self.set_focus(app, None, self.kbd.focus.keyboard());
+            if self.kbd.preserve_host_focus {
+                let _ = self.exit_host_focus(app, crate::FocusExit::Escape, tx);
+            } else {
+                self.set_focus(app, None, self.kbd.focus.keyboard());
+            }
         }
         let mut delegated_default = false;
         if out.submit

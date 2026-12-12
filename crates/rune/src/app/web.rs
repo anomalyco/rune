@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Direction or cause when keyboard focus exits a Rune surface back to the host page under
+/// [`App::preserve_host_focus`] or [`crate::WebIsland::preserve_host_focus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FocusExit {
+    /// `Tab` reached the end of Rune's focusable controls and is advancing to the next host element.
+    Forward,
+    /// `Shift+Tab` reached the start of Rune's focusable controls and is returning to the previous host element.
+    Backward,
+    /// An unhandled `Escape` released Rune focus back to the host page.
+    Escape,
+}
+
 /// Which stage of a web app's GPU lifecycle permanently fell back off the GPU.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -266,6 +278,20 @@ impl<S: 'static> App<S> {
     /// Ignored in [`Self::web_document`] mode and on native platforms. Defaults to `false`.
     pub fn preserve_host_focus(mut self, enabled: bool) -> Self {
         self.preserve_host_focus = enabled;
+        self
+    }
+
+    /// On web, runs when keyboard focus exits this Rune surface back to the host page under
+    /// [`Self::preserve_host_focus`] (`Tab` past the last reachable control, `Shift+Tab` before
+    /// the first reachable control, or an unhandled `Escape`).
+    ///
+    /// Calling [`Tx::focus`](crate::Tx::focus) inside this callback (or inside a blurring element's
+    /// [`El::on_focus_change`](crate::El::on_focus_change) handler) redirects focus back inside
+    /// Rune, keeping keyboard focus on the canvas and consuming the key. Otherwise Rune completes
+    /// the blur and lets the browser move DOM focus natively to the adjacent host control. Ignored
+    /// on native platforms.
+    pub fn on_focus_exit(mut self, f: fn(&mut S, FocusExit, &mut Tx)) -> Self {
+        self.runtime.on_focus_exit = Some(f);
         self
     }
 
