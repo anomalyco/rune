@@ -18,18 +18,20 @@ use super::diff::flat_rect::{
     finalize_with_holes_inline, push_hole, push_rect_diff, shared_opaque_interior,
     shared_shifted_opaque_interior,
 };
-use super::diff::{add_inline, area_u64, bounds, intersect_rect, join};
+use super::diff::{add_inline, area_u64, bounds, clip_bounds, intersect_rect, join};
 use super::trim::trim_common_edges;
 use super::{InlineArea, RectList, SCRATCH_SHRINK_FRAMES};
 
 mod geom;
 mod match_order;
+mod occlude;
 
 use geom::{
     Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, clip_edges_compatible, disjoint_hazards_clear,
-    moved_by, safe_clip_rect, shift_rect_clamped, stationary_invariant, validate_stream,
-    visit_layer_scope_bounds, vote_key,
+    is_stationary_enclosing_scroll_layer, moved_by, safe_clip_rect, shift_rect_clamped,
+    stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
 };
+use occlude::{collect_stationary_occluders, subtract_later_occluders};
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -52,6 +54,49 @@ const MAX_DIRTY_PCT_DEN: u64 = 100;
 /// Minimum shifted blit share (`>= 1 / 6` of viewport area).
 const MIN_BLIT_PCT_NUM: u64 = 1;
 const MIN_BLIT_PCT_DEN: u64 = 6;
+
+/// Whether `now` covers enough of `size` (`InlineArea::All | Many`, or `InlineArea::Rects`
+/// totaling at least `MIN_BLIT_PCT_NUM / MIN_BLIT_PCT_DEN` of the viewport) to warrant trying
+/// [`plan_scroll`]. Skips tiny hover/caret partial updates (`< 16.7%`) in `O(1)`.
+#[inline]
+pub(super) fn worth_trying_scroll(now: &InlineArea, size: (u32, u32)) -> bool {
+    match now {
+        InlineArea::All | InlineArea::Many => true,
+        InlineArea::Rects(r) => {
+            let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
+            let rect_area: u64 = r.iter().map(|&x| area_u64(x)).sum();
+            viewport_area > 0
+                && rect_area.saturating_mul(MIN_BLIT_PCT_DEN)
+                    >= viewport_area.saturating_mul(MIN_BLIT_PCT_NUM)
+        }
+    }
+}
+
+/// Whether a validated [`ScrollPlan`] beats `now`: always true when normal diffing fell back to a
+/// whole frame (`All | Many`), and for `InlineArea::Rects` whenever the scroll blit's dirty strip
+/// area is less than half of the non-scroll dirty area OR the non-scroll dirty area exceeds the
+/// `20%` `MobileTbdr` retained-damage threshold.
+#[inline]
+pub(super) fn prefer_scroll_over_area(
+    now: &InlineArea,
+    sp: &ScrollPlan,
+    size: (u32, u32),
+) -> bool {
+    match now {
+        InlineArea::All | InlineArea::Many => true,
+        InlineArea::Rects(existing) => {
+            let existing_rect_area: u64 = existing.iter().map(|&x| area_u64(x)).sum();
+            let sp_dirty_area: u64 = sp
+                .draw
+                .iter()
+                .map(|&[_, _, w, h]| u64::from(w).saturating_mul(u64::from(h)))
+                .sum();
+            let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
+            sp_dirty_area.saturating_mul(2) < existing_rect_area
+                || existing_rect_area.saturating_mul(5) > viewport_area
+        }
+    }
+}
 
 /// Planned GPU scroll blit returned to [`super::Damage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,11 +301,14 @@ pub(super) fn plan_scroll(
     if has_layers {
         map_all_layer_ends(old, new, s);
     }
+    let mut occluders =
+        collect_stationary_occluders(old, &s.old_tags, &s.old_layer_end, size, has_layers);
 
     let dst_rect = carve_stationary_borders(
         old,
         &s.old_tags,
         &s.old_layer_end,
+        occluders.as_slice(),
         init_dst,
         dx,
         dy,
@@ -291,8 +339,14 @@ pub(super) fn plan_scroll(
 
     const MAX_SCROLL_DIRTY_RECTS: usize = 16_384;
     let mut layer_budget = MAX_LAYER_SCOPE_VISITS;
-    if has_layers && !verify_layer_matches(old, new, dst_rect, src_rect, size, &mut layer_budget, s) {
-        return None;
+    if has_layers {
+        if !verify_layer_matches(old, new, dst_rect, src_rect, size, &mut layer_budget, s) {
+            return None;
+        }
+        if !occluders.is_empty() {
+            occluders =
+                collect_stationary_occluders(old, &s.old_tags, &s.old_layer_end, size, true);
+        }
     }
     if has_hazards && !verify_stationary_hazards(old, new, s) {
         return None;
@@ -334,25 +388,110 @@ pub(super) fn plan_scroll(
                     }
                 }
             },
-            Tag::Stationary(_) => {
-                if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur)) {
-                    continue;
-                }
-                if let Some(ob) = bounds(inst, size)
-                    && (intersect_rect(ob, dst_rect).is_some()
-                        || intersect_rect(ob, src_rect).is_some())
-                    && !stationary_invariant(inst, both, dx, dy)
-                {
-                    if let Some(in_d) = intersect_rect(ob, dst_rect) {
-                        s.dirty.push(in_d);
+            Tag::Stationary(nj_u) => match inst.kind() {
+                Some(Kind::Layer) => {
+                    if !is_stationary_enclosing_scroll_layer(inst) {
+                        continue;
                     }
-                    if let Some(in_s) = intersect_rect(ob, src_rect)
-                        && let Some(shifted) = shift_rect_clamped(in_s, dx, dy, size)
+                    let nj = nj_u as usize;
+                    let new_inst = &new[nj];
+                    let layer_clip = clip_bounds(inst.clip, size);
+                    let in_d = intersect_rect(layer_clip, dst_rect);
+                    let in_s_shifted = intersect_rect(layer_clip, src_rect)
+                        .and_then(|in_s| shift_rect_clamped(in_s, dx, dy, size));
+                    if in_d.is_none() && in_s_shifted.is_none() {
+                        continue;
+                    }
+                    let sc = safe_clip_rect(inst, new_inst, dx, dy, size);
+                    let covers = |r: Option<[u32; 4]>| match (r, sc) {
+                        (None, _) => true,
+                        (Some(r), Some(c)) => intersect_rect(r, c) == Some(r),
+                        (Some(_), None) => false,
+                    };
+                    if covers(in_d) && covers(in_s_shifted) {
+                        continue;
+                    }
+                    let o_end = s.old_layer_end[i] as usize;
+                    let n_end = s.new_layer_end[nj] as usize;
+                    let needed = (o_end.saturating_sub(i) + 1)
+                        .saturating_add(n_end.saturating_sub(nj) + 1);
+                    if o_end < old.len() && n_end < new.len() && needed <= layer_budget {
+                        if !visit_layer_scope_bounds(
+                            old,
+                            i,
+                            o_end,
+                            size,
+                            &mut s.clip_stack,
+                            &mut layer_budget,
+                            |r| {
+                                if let Some(in_s) = intersect_rect(r, src_rect)
+                                    && let Some(ss) = shift_rect_clamped(in_s, dx, dy, size)
+                                {
+                                    match sc {
+                                        Some(c) => push_rect_diff(ss, c, &mut s.dirty),
+                                        None => s.dirty.push(ss),
+                                    }
+                                }
+                            },
+                        ) || !visit_layer_scope_bounds(
+                            new,
+                            nj,
+                            n_end,
+                            size,
+                            &mut s.clip_stack,
+                            &mut layer_budget,
+                            |r| {
+                                if let Some(id) = intersect_rect(r, dst_rect) {
+                                    match sc {
+                                        Some(c) => push_rect_diff(id, c, &mut s.dirty),
+                                        None => s.dirty.push(id),
+                                    }
+                                }
+                            },
+                        ) {
+                            return None;
+                        }
+                    } else {
+                        for r in [in_d, in_s_shifted].into_iter().flatten() {
+                            match sc {
+                                Some(c) => push_rect_diff(r, c, &mut s.dirty),
+                                None => s.dirty.push(r),
+                            }
+                        }
+                    }
+                }
+                Some(Kind::LayerEnd | Kind::BackdropBlur) => continue,
+                _ => {
+                    if let Some(ob) = bounds(inst, size)
+                        && (intersect_rect(ob, dst_rect).is_some()
+                            || intersect_rect(ob, src_rect).is_some())
+                        && !stationary_invariant(inst, both, dx, dy)
                     {
-                        s.dirty.push(shifted);
+                        if occluders.is_empty() {
+                            if let Some(in_d) = intersect_rect(ob, dst_rect) {
+                                s.dirty.push(in_d);
+                            }
+                            if let Some(in_s) = intersect_rect(ob, src_rect)
+                                && let Some(shifted) = shift_rect_clamped(in_s, dx, dy, size)
+                            {
+                                s.dirty.push(shifted);
+                            }
+                        } else if let Some(ob_near) = intersect_rect(ob, both) {
+                            let rem = subtract_later_occluders(ob_near, i, occluders.as_slice());
+                            for &piece in rem.as_slice() {
+                                if let Some(in_d) = intersect_rect(piece, dst_rect) {
+                                    s.dirty.push(in_d);
+                                }
+                                if let Some(in_s) = intersect_rect(piece, src_rect)
+                                    && let Some(shifted) = shift_rect_clamped(in_s, dx, dy, size)
+                                {
+                                    s.dirty.push(shifted);
+                                }
+                            }
+                        }
                     }
                 }
-            }
+            },
             Tag::Shifted(nj_u) => {
                 let nj = nj_u as usize;
                 let new_inst = &new[nj];
@@ -536,4 +675,21 @@ pub(super) fn plan_scroll(
     }
     let present = present_u.map(|r| r.map(|v| v as i32));
     Some(ScrollPlan { blit, draw, present })
+}
+
+#[cfg(test)]
+pub(super) fn stationary_occluder_rects(old: &[Instance], size: (u32, u32)) -> Vec<[u32; 4]> {
+    let tags: Vec<Tag> = (0..old.len()).map(|i| Tag::Stationary(i as u32)).collect();
+    let mut s = ScrollScratch::default();
+    let has_layers = old
+        .iter()
+        .any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)));
+    if has_layers {
+        map_all_layer_ends(old, old, &mut s);
+    }
+    collect_stationary_occluders(old, &tags, &s.old_layer_end, size, has_layers)
+        .as_slice()
+        .iter()
+        .map(|o| o.rect)
+        .collect()
 }
