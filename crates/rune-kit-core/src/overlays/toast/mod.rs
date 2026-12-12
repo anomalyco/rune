@@ -2,7 +2,7 @@
 
 pub mod stack;
 
-use rune::{Color, Edge, El, Icon, LiveRegion, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Color, Easing, Edge, El, Icon, LiveRegion, LoopSpec, TextStyle, Transition, Tx, col, el, icon, row, text};
 
 use crate::{Acts, Button, ButtonVariant, ControlSize, Kit};
 
@@ -20,6 +20,23 @@ fn clamp_unit_f32(v: f32) -> f32 {
 
 type ToastHook = Box<dyn FnOnce(crate::headless::Toast) -> crate::headless::Toast>;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ToastProgress {
+    /// Static progress fraction set by [`Toast::progress`].
+    Static(f32),
+    /// Paused or expired countdown bar held at a fixed fraction (`0.0..=1.0`).
+    Paused(f32),
+    /// Running countdown bar driven linearly on the render clock from `fraction` down to `0.0`
+    /// over `period` seconds (after optional `delay` when `remaining > total_secs`), keyed by
+    /// `due_bits` so a new deadline restarts the bar while unrelated view rebuilds keep it going.
+    Countdown {
+        fraction: f32,
+        period: f64,
+        delay: f64,
+        due_bits: u64,
+    },
+}
+
 pub struct Toast {
     title: String,
     description: Option<String>,
@@ -28,7 +45,7 @@ pub struct Toast {
     children: Vec<El>,
     actions: Vec<El>,
     close: Option<Acts>,
-    progress: Option<f32>,
+    progress: Option<ToastProgress>,
     progress_color: Option<Color>,
     progress_height: f32,
     width: f32,
@@ -174,7 +191,7 @@ impl Toast {
     /// Displays a decorative bottom-edge progress / countdown bar filled to `fraction`, clamped
     /// to `0.0..=1.0` (`NaN` maps to `0.0`). Off by default.
     pub fn progress(mut self, fraction: f32) -> Self {
-        self.progress = Some(clamp_unit_f32(fraction));
+        self.progress = Some(ToastProgress::Static(clamp_unit_f32(fraction)));
         self
     }
     /// Overrides the fill colour of the bottom-edge progress / countdown bar (`k.c.border_active`
@@ -219,9 +236,36 @@ impl Toast {
     }
     /// Displays an auto-dismiss countdown bar driven by a [`stack::ToastTimer`] (from
     /// [`stack::ToastStack`]), its total duration `total_secs`, and the app clock `now`.
+    ///
+    /// While running ([`stack::ToastTimer::Running`]), the fill animates linearly on the render
+    /// clock from its starting fraction to `0.0` over the remaining time with zero `view()`
+    /// rebuilds; callers only need to rebuild on state changes (shown, paused, resumed, dismissed).
+    /// [`stack::ToastTimer::Paused`] holds the bar still at its remaining fraction, and
     /// [`stack::ToastTimer::Forever`] clears the indicator.
     pub fn countdown(mut self, timer: stack::ToastTimer, total_secs: f64, now: f64) -> Self {
-        self.progress = Self::countdown_fraction(timer, total_secs, now);
+        let Some(fraction) = Self::countdown_fraction(timer, total_secs, now) else {
+            self.progress = None;
+            return self;
+        };
+        self.progress = Some(match timer {
+            stack::ToastTimer::Running { due } if fraction > 0.0 => {
+                let remaining = due - now;
+                let period = remaining.min(total_secs);
+                let delay = (remaining - total_secs).max(0.0);
+                if remaining.is_finite()
+                    && period.is_finite()
+                    && period > 0.0
+                    && delay.is_finite()
+                    && delay >= 0.0
+                {
+                    let due_bits = if due == 0.0 { 0.0_f64.to_bits() } else { due.to_bits() };
+                    ToastProgress::Countdown { fraction, period, delay, due_bits }
+                } else {
+                    ToastProgress::Paused(0.0)
+                }
+            }
+            _ => ToastProgress::Paused(fraction),
+        });
         self
     }
 
@@ -270,21 +314,67 @@ impl Toast {
             let indent = 16.0 + 12.0;
             surface = surface.child(row().key("actions").pl(indent).gap(8.0).flex_wrap().children(self.actions));
         }
-        if let Some(fraction) = self.progress {
+        if let Some(progress) = self.progress {
             let fill_color = self.progress_color.unwrap_or(c.border_active);
-            let track = row()
+            let mut track = row()
                 .key("progress")
                 .pin(Some(0.0), None, Some(0.0), Some(0.0))
                 .h(self.progress_height)
                 .fill(c.surface_base)
-                .a11y_hidden()
-                .child(
-                    el().key("progress-fill")
+                .clip_soft(0.0)
+                .a11y_hidden();
+            let fill_child = match progress {
+                ToastProgress::Static(fraction) => el()
+                    .key("progress-fill")
+                    .h_full()
+                    .w_frac(fraction)
+                    .fill(fill_color)
+                    .a11y_hidden(),
+                ToastProgress::Paused(fraction) => {
+                    track = track.instant_changes();
+                    row()
+                        .key("progress-paused")
+                        .w_full()
                         .h_full()
-                        .w_frac(fraction)
-                        .fill(fill_color)
-                        .a11y_hidden(),
-                );
+                        .transition(Transition::none())
+                        .a11y_hidden()
+                        .child(
+                            el().key("progress-fill")
+                                .h_full()
+                                .w_frac(fraction)
+                                .fill(fill_color)
+                                .transition(Transition::none())
+                                .a11y_hidden(),
+                        )
+                }
+                ToastProgress::Countdown { fraction, period, delay, due_bits } => {
+                    track = track.instant_changes();
+                    let spec = LoopSpec {
+                        delay,
+                        ..LoopSpec::slide(period, [0.0, 0.0], [-1.0, 0.0])
+                            .easing(Easing::LINEAR)
+                            .follow_clock(true)
+                    };
+                    row()
+                        .key(format!("progress-run-{due_bits:016x}"))
+                        .w_full()
+                        .h_full()
+                        .transition(Transition::none())
+                        .a11y_hidden()
+                        .child(
+                            el().key("progress-fill")
+                                .h_full()
+                                .w_frac(fraction)
+                                .fill(fill_color)
+                                .mirror_in_rtl()
+                                .transition(Transition::none())
+                                .looping(spec)
+                                .loop_times(1)
+                                .a11y_hidden(),
+                        )
+                }
+            };
+            track = track.child(fill_child);
             let clip = el()
                 .key("progress-clip")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

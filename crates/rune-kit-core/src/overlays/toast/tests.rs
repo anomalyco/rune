@@ -1,4 +1,6 @@
-use rune::{Color, Cx, El, Env, Runtime, Tx, col};
+use std::cell::Cell;
+
+use rune::{Color, Cx, Direction, El, Env, Runtime, Tx, col};
 
 use super::stack::{ToastEffect, ToastEvent, ToastStack, ToastTimer};
 use super::{Toast, ToastRegion};
@@ -233,4 +235,630 @@ fn toast_countdown_pauses_on_hover_resumes_on_leave_and_resets_on_reshow() {
     });
     settle(&mut rt);
     assert!(find_el(&rt, "progress").is_none());
+}
+
+#[test]
+fn toast_countdown_animates_linearly_with_zero_view_rebuilds_between_mount_and_dismiss() {
+    const TOTAL: f64 = 4.0;
+    const DT: f64 = 1.0 / 64.0;
+
+    struct App {
+        stack: ToastStack<&'static str>,
+        toast_clock: f64,
+        views: Cell<usize>,
+        closed: Vec<u64>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let mut region = ToastRegion::new();
+        for entry in s.stack.entries() {
+            let t = Toast::new(entry.key.clone(), entry.options)
+                .width(200.0)
+                .countdown(entry.timer, TOTAL, s.toast_clock)
+                .build(&k);
+            region = region.toast(t);
+        }
+        root(col(), [region.build(&k)])
+    }
+
+    let mut stack = ToastStack::default();
+    let initial_fx: Vec<_> = stack
+        .step(ToastEvent::Shown { key: "saved".into(), options: "Saved", secs: Some(TOTAL), now: 0.0 })
+        .into_iter()
+        .collect();
+    assert_eq!(initial_fx, vec![ToastEffect::WakeAt(TOTAL)]);
+
+    let mut rt = Runtime::new(
+        App { stack, toast_clock: 0.0, views: Cell::new(0), closed: Vec::new() },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+
+    // Mount frame (build #1): full 200 pt visible width, animating on render clock.
+    assert!(rt.frame(0.0), "running countdown must request frames");
+    assert_eq!(rt.state.views.get(), 1, "mount takes exactly 1 view() build");
+    let track = find_el(&rt, "progress").expect("track");
+    let fill0 = find_el(&rt, "progress-fill").expect("fill at t=0");
+    assert!((fill0.visible[0] - track.rect[0]).abs() < 0.5);
+    assert!((fill0.visible[2] - 200.0).abs() < 0.5);
+
+    // Advance 2.0 s (128 exact 1/64 s frames) with zero view() rebuilds -> ~50% (100 pt).
+    for _ in 0..128 {
+        assert!(rt.frame(DT), "countdown remains active through t=2.0 s");
+    }
+    assert_eq!(rt.state.views.get(), 1, "zero view() rebuilds while countdown runs to midpoint");
+    let fill_mid = find_el(&rt, "progress-fill").expect("fill at t=2");
+    assert!((fill_mid.visible[0] - track.rect[0]).abs() < 0.5, "stays anchored to left/start edge");
+    assert!(
+        (fill_mid.visible[2] - 100.0).abs() < 1.0,
+        "expected ~100 pt visible width at t=2.0 s, got {:?}",
+        fill_mid.visible
+    );
+
+    // Advance remaining 2.0 s (128 frames -> exact t=4.0 s) with zero view() rebuilds -> 0 pt and idle.
+    for step in 0..128 {
+        let active = rt.frame(DT);
+        if step < 127 {
+            assert!(active, "countdown stays active before t=4.0 s (step {step})");
+        } else {
+            assert!(!active, "countdown finishes and goes idle at t=4.0 s");
+        }
+    }
+    assert_eq!(rt.state.views.get(), 1, "zero view() rebuilds across entire 4 s countdown");
+    assert!(!rt.animating());
+    assert_eq!(rt.wake_deadline(), None);
+    let fill_end = find_el(&rt, "progress-fill").expect("fill at t=4");
+    assert!(fill_end.visible[2] < 0.5, "expected 0 pt visible width at t=4.0 s, got {:?}", fill_end.visible);
+
+    // Dismiss at t=4.0 s (build #2): only 2 view() builds total for mount + dismiss.
+    rt.update(|s, tx| {
+        let now = tx.clock();
+        s.toast_clock = now;
+        for eff in s.stack.step(ToastEvent::Tick { now }) {
+            if let ToastEffect::Closed(id) = eff {
+                s.closed.push(id);
+            }
+        }
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 2, "expected exactly 2 view() builds total (mount + dismiss)");
+    assert_eq!(rt.state.closed, vec![1]);
+}
+
+#[test]
+fn toast_countdown_unrelated_view_rebuild_does_not_restart_bar() {
+    const TOTAL: f64 = 4.0;
+    const DT: f64 = 1.0 / 64.0;
+
+    struct App {
+        timer: ToastTimer,
+        counter: usize,
+        views: Cell<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let t = Toast::new("saved", format!("Saved ({})", s.counter))
+            .width(200.0)
+            .countdown(s.timer, TOTAL, 0.0)
+            .build(&k);
+        root(col(), [ToastRegion::new().toast(t).build(&k)])
+    }
+
+    let mut rt = Runtime::new(
+        App { timer: ToastTimer::Running { due: TOTAL }, counter: 0, views: Cell::new(0) },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rt.frame(0.0));
+
+    // Advance 1.5 s (96 frames): 62.5% = 125 pt remaining.
+    for _ in 0..96 {
+        assert!(rt.frame(DT));
+    }
+    let before = find_el(&rt, "progress-fill").expect("fill before unrelated commit").visible[2];
+    assert!((before - 125.0).abs() < 1.0, "expected ~125 pt at t=1.5 s, got {before}");
+
+    // Unrelated view rebuild with unchanged timer + now must not restart the countdown.
+    rt.update(|s, _| s.counter += 1);
+    assert!(rt.frame(0.0));
+    assert_eq!(rt.state.views.get(), 2);
+    let after = find_el(&rt, "progress-fill").expect("fill after unrelated commit").visible[2];
+    assert!((after - 125.0).abs() < 1.0, "unrelated view rebuild restarted countdown: {after}");
+
+    // Remaining 2.5 s (160 frames) reaches 0.0 and settles cleanly.
+    for _ in 0..160 {
+        rt.frame(DT);
+    }
+    assert!(!rt.animating());
+    assert!(find_el(&rt, "progress-fill").expect("fill at t=4").visible[2] < 0.5);
+}
+
+#[test]
+fn toast_countdown_hover_pause_freezes_immediately_and_resume_continues_without_snap() {
+    const TOTAL: f64 = 4.0;
+    const DT: f64 = 1.0 / 64.0;
+
+    struct App {
+        stack: ToastStack<&'static str>,
+        toast_clock: f64,
+        views: Cell<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let mut region = ToastRegion::new();
+        for entry in s.stack.entries() {
+            let t = Toast::new(entry.key.clone(), entry.options)
+                .width(200.0)
+                .countdown(entry.timer, TOTAL, s.toast_clock)
+                .on_hover_change(|a: &mut App, over, tx| {
+                    let now = tx.clock();
+                    a.toast_clock = now;
+                    let ev = if over {
+                        ToastEvent::PointerOver { now }
+                    } else {
+                        ToastEvent::PointerLeft { now }
+                    };
+                    let _ = a.stack.step(ev);
+                })
+                .build(&k);
+            region = region.toast(t);
+        }
+        root(col(), [region.build(&k)])
+    }
+
+    let mut stack = ToastStack::default();
+    let _ = stack.step(ToastEvent::Shown {
+        key: "saved".into(),
+        options: "Saved",
+        secs: Some(TOTAL),
+        now: 0.0,
+    });
+
+    let mut rt = Runtime::new(
+        App { stack, toast_clock: 0.0, views: Cell::new(0) },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rt.frame(0.0));
+    assert_eq!(rt.state.views.get(), 1);
+
+    // Run 1.0 s (64 frames, 0 extra view() calls): 75% (150 pt) remaining.
+    for _ in 0..64 {
+        assert!(rt.frame(DT));
+    }
+    assert_eq!(rt.state.views.get(), 1);
+    let fill_1s = find_el(&rt, "progress-fill").expect("fill at 1s");
+    assert!((fill_1s.visible[2] - 150.0).abs() < 1.0, "got {:?}", fill_1s.visible);
+
+    // Hover at t=1.0 s -> pauses cleanly at exact 150 pt with no cooling spring or animation.
+    let card = find_el(&rt, "saved").expect("saved").rect;
+    rt.pointer_move(card[0] + 10.0, card[1] + 10.0);
+    assert!(!rt.frame(0.0), "paused countdown bar must stop animating immediately");
+    assert_eq!(rt.state.views.get(), 2);
+    assert_eq!(rt.state.stack.front().expect("front").timer, ToastTimer::Paused { left: 3.0 });
+    let fill_paused = find_el(&rt, "progress-fill").expect("paused fill");
+    assert!((fill_paused.visible[2] - 150.0).abs() < 0.5, "paused visible width: {:?}", fill_paused.visible);
+    assert!((fill_paused.rect[2] - 150.0).abs() < 0.5, "paused rect width: {:?}", fill_paused.rect);
+
+    // Advance 5.0 s while hovered: zero view() rebuilds, bar stays frozen at 150 pt.
+    for _ in 0..5 {
+        assert!(!rt.frame(1.0), "hovered countdown stays idle");
+    }
+    assert_eq!(rt.state.views.get(), 2);
+    let fill_still = find_el(&rt, "progress-fill").expect("still paused fill");
+    assert!((fill_still.visible[2] - 150.0).abs() < 0.5);
+
+    // Pointer leaves at t=6.0 s -> resumes with 3.0 s remaining (due at 9.0) from 150 pt (not 200 pt!).
+    rt.pointer_move(5.0, 5.0);
+    assert!(rt.frame(0.0), "resumed countdown starts animating again");
+    assert_eq!(rt.state.views.get(), 3);
+    assert_eq!(rt.state.stack.front().expect("front").timer, ToastTimer::Running { due: 9.0 });
+    let fill_resumed = find_el(&rt, "progress-fill").expect("resumed fill");
+    assert!(
+        (fill_resumed.visible[2] - 150.0).abs() < 0.5,
+        "resuming must start from paused 150 pt, not snap back to 200 pt: {:?}",
+        fill_resumed.visible
+    );
+
+    // Advance 1.5 s (96 frames, 0 extra view() calls) -> halfway through 3.0 s remaining = 75 pt.
+    for _ in 0..96 {
+        assert!(rt.frame(DT));
+    }
+    assert_eq!(rt.state.views.get(), 3);
+    let fill_half = find_el(&rt, "progress-fill").expect("half remaining fill");
+    assert!((fill_half.visible[2] - 75.0).abs() < 1.0, "got {:?}", fill_half.visible);
+
+    // Advance final 1.5 s (96 frames, 0 extra view() calls) -> 0 pt and idle.
+    for step in 0..96 {
+        let active = rt.frame(DT);
+        if step < 95 {
+            assert!(active);
+        } else {
+            assert!(!active);
+        }
+    }
+    assert_eq!(rt.state.views.get(), 3);
+    assert!(find_el(&rt, "progress-fill").expect("finished fill").visible[2] < 0.5);
+}
+
+#[test]
+fn toast_countdown_reshow_with_new_deadline_restarts_from_full_width() {
+    const TOTAL: f64 = 4.0;
+    const DT: f64 = 1.0 / 64.0;
+
+    struct App {
+        timer: ToastTimer,
+        now: f64,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let t = Toast::new("saved", "Saved")
+            .width(200.0)
+            .countdown(s.timer, TOTAL, s.now)
+            .build(&k);
+        root(col(), [ToastRegion::new().toast(t).build(&k)])
+    }
+
+    let mut rt = Runtime::new(
+        App { timer: ToastTimer::Running { due: 4.0 }, now: 0.0 },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rt.frame(0.0));
+    for _ in 0..128 {
+        assert!(rt.frame(DT));
+    }
+    assert!((find_el(&rt, "progress-fill").expect("mid").visible[2] - 100.0).abs() < 1.0);
+
+    // Re-showing the same toast key at t=2.0 with a new deadline due=6.0 (same 4.0 s remaining)
+    // must restart the countdown bar cleanly at 200 pt.
+    rt.update(|s, _| {
+        s.now = 2.0;
+        s.timer = ToastTimer::Running { due: 6.0 };
+    });
+    assert!(rt.frame(0.0));
+    let reset = find_el(&rt, "progress-fill").expect("reset fill").visible[2];
+    assert!((reset - 200.0).abs() < 0.5, "re-show must restart at 200 pt, got {reset}");
+
+    for _ in 0..128 {
+        assert!(rt.frame(DT));
+    }
+    let mid2 = find_el(&rt, "progress-fill").expect("second mid").visible[2];
+    assert!((mid2 - 100.0).abs() < 1.0, "expected ~100 pt 2 s after re-show, got {mid2}");
+}
+
+#[test]
+fn toast_countdown_rtl_shrinks_toward_start_edge() {
+    const TOTAL: f64 = 4.0;
+    const DT: f64 = 1.0 / 64.0;
+
+    struct App {
+        timer: ToastTimer,
+        views: Cell<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let t = Toast::new("rtl-saved", "Saved")
+            .width(200.0)
+            .countdown(s.timer, TOTAL, 0.0)
+            .build(&k);
+        root(col(), [ToastRegion::new().toast(t).build(&k)]).dir(Direction::Rtl)
+    }
+
+    let mut rt = Runtime::new(
+        App { timer: ToastTimer::Running { due: TOTAL }, views: Cell::new(0) },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rt.frame(0.0));
+    let track = find_el(&rt, "progress").expect("rtl track").rect;
+    let right_edge = track[0] + track[2];
+
+    let fill0 = find_el(&rt, "progress-fill").expect("rtl fill t=0").visible;
+    assert!((fill0[2] - 200.0).abs() < 0.5);
+    assert!(((fill0[0] + fill0[2]) - right_edge).abs() < 0.5);
+
+    // At t=2.0 s (0 extra view() builds): 100 pt visible, flush against the right/start edge.
+    for _ in 0..128 {
+        assert!(rt.frame(DT));
+    }
+    assert_eq!(rt.state.views.get(), 1);
+    let fill_mid = find_el(&rt, "progress-fill").expect("rtl fill t=2").visible;
+    assert!((fill_mid[2] - 100.0).abs() < 1.0, "RTL midpoint width: {fill_mid:?}");
+    assert!(
+        ((fill_mid[0] + fill_mid[2]) - right_edge).abs() < 0.5,
+        "RTL countdown must shrink toward right/start edge {right_edge}: {fill_mid:?}"
+    );
+    assert!(
+        (fill_mid[0] - (track[0] + 100.0)).abs() < 1.0,
+        "RTL left edge of remaining bar should sit at track_x + 100: {fill_mid:?}"
+    );
+
+    // At t=4.0 s: 0 pt visible and idle.
+    for _ in 0..128 {
+        rt.frame(DT);
+    }
+    assert!(!rt.animating());
+    assert!(find_el(&rt, "progress-fill").expect("rtl fill t=4").visible[2] < 0.5);
+}
+
+#[test]
+fn toast_countdown_reduced_motion_and_edge_cases_stay_quiet_and_finite() {
+    struct App {
+        timer: ToastTimer,
+        total: f64,
+        now: f64,
+        reduced: bool,
+    }
+
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        cx.reduced_motion(s.reduced);
+        let k = Kit::neutral(true);
+        let t = Toast::new("edge", "Notice")
+            .width(200.0)
+            .countdown(s.timer, s.total, s.now)
+            .build(&k);
+        root(col(), [ToastRegion::new().toast(t).build(&k)])
+    }
+
+    // 1. Reduced motion: running countdown lands quietly without animating frames; paused stays visible.
+    let mut reduced = Runtime::new(
+        App { timer: ToastTimer::Running { due: 4.0 }, total: 4.0, now: 0.0, reduced: true },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    assert!(!reduced.frame(0.0), "reduced motion must not animate running countdown");
+    assert_eq!(reduced.wake_deadline(), None);
+    let rm_fill = find_el(&reduced, "progress-fill").expect("rm fill");
+    assert!(rm_fill.visible.iter().all(|v| v.is_finite()));
+    assert!(rm_fill.visible[2] < 0.5);
+
+    reduced.update(|s, _| s.timer = ToastTimer::Paused { left: 2.0 });
+    assert!(!reduced.frame(0.0));
+    assert!((find_el(&reduced, "progress-fill").expect("rm paused").visible[2] - 100.0).abs() < 0.5);
+
+    // 2. Expired, zero/negative total, and non-finite inputs render safely at 0 width with no motion.
+    for (timer, total, now) in [
+        (ToastTimer::Running { due: 4.0 }, 4.0, 4.0),
+        (ToastTimer::Running { due: 4.0 }, 4.0, 9.0),
+        (ToastTimer::Running { due: 4.0 }, 0.0, 1.0),
+        (ToastTimer::Running { due: 4.0 }, -2.0, 1.0),
+        (ToastTimer::Running { due: 4.0 }, f64::NAN, 1.0),
+        (ToastTimer::Running { due: 4.0 }, 4.0, f64::NAN),
+        (ToastTimer::Running { due: f64::INFINITY }, 4.0, 0.0),
+        (ToastTimer::Running { due: f64::NEG_INFINITY }, 4.0, 0.0),
+        (ToastTimer::Paused { left: f64::NAN }, 4.0, 0.0),
+    ] {
+        let mut rt = Runtime::new(
+            App { timer, total, now, reduced: false },
+            view,
+            (600.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        assert!(!rt.frame(0.0), "edge case ({timer:?}, {total}, {now}) must not animate");
+        let fill = find_el(&rt, "progress-fill").expect("edge fill");
+        assert!(fill.visible.iter().all(|v| v.is_finite()));
+        assert!(fill.visible[2] < 0.5, "expected 0 width for ({timer:?}, {total}, {now}), got {:?}", fill.visible);
+    }
+
+    // 3. Remaining > total_secs holds full width until due - total_secs, then drains linearly to 0.
+    let mut delayed = Runtime::new(
+        App { timer: ToastTimer::Running { due: 6.0 }, total: 4.0, now: 0.0, reduced: false },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    delayed.frame(0.0);
+    assert!((find_el(&delayed, "progress-fill").expect("delayed t=0").visible[2] - 200.0).abs() < 0.5);
+    delayed.frame(1.5);
+    assert!((find_el(&delayed, "progress-fill").expect("delayed t=1.5").visible[2] - 200.0).abs() < 0.5);
+    delayed.frame(2.5); // t = 4.0 -> 2.0 s into the 4.0 s drain -> 50% (100 pt).
+    assert!((find_el(&delayed, "progress-fill").expect("delayed t=4.0").visible[2] - 100.0).abs() < 1.0);
+    assert!(!delayed.frame(2.0), "delayed countdown finishes at t=6.0 s");
+    assert!(find_el(&delayed, "progress-fill").expect("delayed t=6.0").visible[2] < 0.5);
+}
+
+#[test]
+fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advance() {
+    const TOTAL: f64 = 4.0;
+    const DT: f64 = 1.0 / 64.0;
+
+    struct App {
+        timer: ToastTimer,
+        now: f64,
+        counter: usize,
+        views: Cell<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let t = Toast::new("saved", format!("Saved ({})", s.counter))
+            .width(200.0)
+            .countdown(s.timer, TOTAL, s.now)
+            .build(&k);
+        root(col(), [ToastRegion::new().toast(t).build(&k)])
+    }
+
+    let mut rt = Runtime::new(
+        App { timer: ToastTimer::Running { due: TOTAL }, now: 0.0, counter: 0, views: Cell::new(0) },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rt.frame(0.0));
+    assert!((find_el(&rt, "progress-fill").expect("t=0").visible[2] - 200.0).abs() < 0.5);
+
+    // Run 1.0 s with zero rebuilds -> 75% (150 pt).
+    for _ in 0..64 {
+        assert!(rt.frame(DT));
+    }
+    assert_eq!(rt.state.views.get(), 1);
+    assert!((find_el(&rt, "progress-fill").expect("t=1").visible[2] - 150.0).abs() < 0.5);
+
+    // Trigger a same-deadline view rebuild with fresh `now = tx.clock()` across a large 0.5 s step.
+    // The bar must land at exact 62.5% (125 pt), NOT 50% (100 pt) from double-counting 0.5 s.
+    rt.update(|s, tx| {
+        s.now = tx.clock();
+        s.counter += 1;
+    });
+    assert!(rt.frame(0.5));
+    assert_eq!(rt.state.views.get(), 2);
+    let w_1_5 = find_el(&rt, "progress-fill").expect("t=1.5").visible[2];
+    assert!(
+        (w_1_5 - 125.0).abs() < 0.5,
+        "same-deadline rebuild with advancing now must not double-advance (expected ~125 pt at t=1.5, got {w_1_5})"
+    );
+
+    // Advance 0.5 s more with zero rebuilds -> exact 50% (100 pt) at t=2.0 s.
+    assert!(rt.frame(0.5));
+    assert_eq!(rt.state.views.get(), 2);
+    let w_2_0 = find_el(&rt, "progress-fill").expect("t=2.0").visible[2];
+    assert!((w_2_0 - 100.0).abs() < 0.5, "expected ~100 pt at t=2.0 s, got {w_2_0}");
+
+    // Rebuild with fresh `now = tx.clock()` on every frame for 1.0 s (16 frames of 1/16 s).
+    // Even legacy per-frame rebuilds stay exact without running at 2x speed.
+    for step in 0..16 {
+        rt.update(|s, tx| {
+            s.now = tx.clock();
+            s.counter += 1;
+        });
+        assert!(rt.frame(1.0 / 16.0));
+        let expected = ((TOTAL - rt.clock()) / TOTAL) as f32 * 200.0;
+        let got = find_el(&rt, "progress-fill").expect("per-frame rebuild").visible[2];
+        assert!(
+            (got - expected).abs() < 0.5,
+            "step {step} at clock={}: expected {expected} pt, got {got} pt",
+            rt.clock()
+        );
+    }
+
+    // Stop rebuilding and finish the final 1.0 s on the render clock with zero extra rebuilds.
+    let views_at_3 = rt.state.views.get();
+    for step in 0..64 {
+        let active = rt.frame(DT);
+        if step < 63 {
+            assert!(active);
+        } else {
+            assert!(!active, "countdown must finish at exact t=4.0 s");
+        }
+    }
+    assert_eq!(rt.state.views.get(), views_at_3);
+    assert!(find_el(&rt, "progress-fill").expect("t=4.0").visible[2] < 0.5);
+}
+
+#[test]
+fn toast_countdown_catches_up_after_one_second_stall_without_drifting_from_dismissal() {
+    const TOTAL: f64 = 4.0;
+    const DT: f64 = 1.0 / 64.0;
+
+    struct App {
+        stack: ToastStack<&'static str>,
+        toast_clock: f64,
+        views: Cell<usize>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let mut region = ToastRegion::new();
+        for entry in s.stack.entries() {
+            let t = Toast::new(entry.key.clone(), entry.options)
+                .width(200.0)
+                .countdown(entry.timer, TOTAL, s.toast_clock)
+                .on_hover_change(|a: &mut App, over, tx| {
+                    let now = tx.clock();
+                    a.toast_clock = now;
+                    let ev = if over {
+                        ToastEvent::PointerOver { now }
+                    } else {
+                        ToastEvent::PointerLeft { now }
+                    };
+                    let _ = a.stack.step(ev);
+                })
+                .build(&k);
+            region = region.toast(t);
+        }
+        root(col(), [region.build(&k)])
+    }
+
+    let make_rt = || {
+        let mut stack = ToastStack::default();
+        let _ = stack.step(ToastEvent::Shown {
+            key: "saved".into(),
+            options: "Saved",
+            secs: Some(TOTAL),
+            now: 0.0,
+        });
+        Runtime::new(
+            App { stack, toast_clock: 0.0, views: Cell::new(0) },
+            view,
+            (600.0, 400.0),
+            Env::new(true, 1.0),
+        )
+    };
+
+    // 1. After a 1.0 s host stall (animation dt capped at 250 ms while clock advances 1.0 s),
+    // the countdown catches up to 50% (100 pt) with zero view rebuilds and finishes at clock=4.0 s.
+    let mut rt = make_rt();
+    assert!(rt.frame(0.0));
+    for _ in 0..64 {
+        assert!(rt.frame(DT));
+    }
+    assert!((rt.clock() - 1.0).abs() < 1e-9);
+    assert!((find_el(&rt, "progress-fill").expect("pre-stall").visible[2] - 150.0).abs() < 0.5);
+
+    assert!(rt.frame_after_gap(1.0), "still has 2.0 s remaining after 1.0 s stall");
+    assert_eq!(rt.state.views.get(), 1, "stall catch-up requires zero view() rebuilds");
+    assert!((rt.clock() - 2.0).abs() < 1e-9);
+    let post_stall = find_el(&rt, "progress-fill").expect("post-stall").visible[2];
+    assert!(
+        (post_stall - 100.0).abs() < 1.0,
+        "1.0 s stall must catch countdown bar up to ~100 pt (50%), got {post_stall}"
+    );
+
+    // Remaining 2.0 s finishes cleanly at clock == 4.0 s (locked to dismissal deadline).
+    for step in 0..128 {
+        let active = rt.frame(DT);
+        if step < 127 {
+            assert!(active, "active before clock=4.0 (step {step})");
+        } else {
+            assert!(!active, "finishes right at clock=4.0");
+        }
+    }
+    assert_eq!(rt.state.views.get(), 1);
+    assert!((rt.clock() - 4.0).abs() < 1e-9);
+    assert!(find_el(&rt, "progress-fill").expect("post-stall end").visible[2] < 0.5);
+
+    // 2. Hovering right after a 1.0 s stall freezes at the exact caught-up width (no jump).
+    let mut hover_rt = make_rt();
+    assert!(hover_rt.frame(0.0));
+    for _ in 0..64 {
+        assert!(hover_rt.frame(DT));
+    }
+    assert!(hover_rt.frame_after_gap(1.0));
+    let before_hover = find_el(&hover_rt, "progress-fill").expect("before hover").visible[2];
+    let card = find_el(&hover_rt, "saved").expect("card").rect;
+    hover_rt.pointer_move(card[0] + 10.0, card[1] + 10.0);
+    assert!(!hover_rt.frame(0.0));
+    let after_hover = find_el(&hover_rt, "progress-fill").expect("after hover").visible[2];
+    assert!(
+        (after_hover - before_hover).abs() < 0.5 && (after_hover - 100.0).abs() < 0.5,
+        "hover after 1.0 s stall must not jump: before={before_hover}, after={after_hover}"
+    );
 }

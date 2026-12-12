@@ -33,6 +33,26 @@ impl<S: 'static> Runtime<S> {
         out
     }
 
+    /// Advances one frame `gap` seconds after the previous frame using the same
+    /// `FrameClock` cap (`250 ms`) that real window hosts apply across stalls, hitches, or
+    /// covered gaps: the logical app clock advances by the full `gap`, while animation time
+    /// advances by at most `250 ms` (charging `catch_up` to running motion before commits and
+    /// `dt` to all motion after).
+    #[inline(always)]
+    pub fn frame_after_gap(&mut self, gap: f64) -> bool {
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        self.drain_headless_handle_updates();
+        let out = self.with_scoped_driver(|core, app| {
+            let step = crate::frame::clock::split(gap, core.animating);
+            core.clock += (gap - step.total()).max(0.0);
+            core.frame_split(app, step.catch_up, step.dt)
+        });
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
+        out
+    }
+
     #[inline(always)]
     pub(crate) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.drain_headless_handle_updates();
