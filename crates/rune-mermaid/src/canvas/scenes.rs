@@ -64,7 +64,7 @@ impl<'a> Lookup<'a> {
         growing: bool,
         font_epoch: u64,
     ) -> Self {
-        let web_gen = crate::web_ready_generation();
+        let web_gen = crate::web_state::web_module_generation();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         src.hash(&mut h);
         style.hash(&mut h);
@@ -390,7 +390,7 @@ pub(super) fn cached(k: &Lookup<'_>) -> Option<Built> {
 /// Returns the epoch to tag a freshly built scene with, or `None` if `font_epoch()` changed
 /// mid-build (outside cold global font initialization `0 -> 1`, which runs in `ensure_fonts`
 /// before the first text measurement) so a potentially stale or torn build is not cached.
-pub(super) fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
+pub(crate) fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
     if post == pre || (pre == 0 && post == 1) {
         Some(post)
     } else {
@@ -410,7 +410,7 @@ pub(super) fn cache_built(pre: &Lookup<'_>, b: &Built) {
     let Some(epoch) = settled_epoch(pre.font_epoch, now) else {
         return;
     };
-    if epoch == pre.font_epoch && crate::web_ready_generation() == pre.web_gen {
+    if epoch == pre.font_epoch && crate::web_state::web_module_generation() == pre.web_gen {
         scenes_slot().borrow_mut().insert(pre, b.clone());
     } else {
         let post = Lookup::with_epoch(pre.src, pre.style, pre.hover, pre.growing, epoch);
@@ -425,6 +425,8 @@ pub(crate) fn built(
     hover: Option<(Hover, Color)>,
     prev: Option<Option<Rc<SteadyMemory>>>,
 ) -> Built {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::wasm_host::drain_worker_inbox();
     let key = Lookup::new(src, style, hover, prev.is_some());
     if let Some(b) = cached(&key) {
         return b;
@@ -474,7 +476,10 @@ pub(super) fn build(
     prev: Option<Option<Rc<SteadyMemory>>>,
 ) -> Built {
     use crate::header::{HeaderKind, classify_header};
-    match classify_header(src) {
+    use crate::wasm_host::SceneDispatch;
+    use crate::web_state::JobKey;
+
+    let diagram_hint = match classify_header(src) {
         HeaderKind::Empty => return (Err(MermaidError::Empty), prev.flatten()),
         HeaderKind::Unsupported(header) => {
             return (
@@ -484,13 +489,30 @@ pub(super) fn build(
                 prev.flatten(),
             );
         }
-        HeaderKind::Supported(_) => {}
-    }
+        HeaderKind::Supported(name) => name,
+    };
     let growing = prev.is_some();
+    let font_epoch = rune::text::font_epoch();
+    let module_gen = crate::web_state::web_module_generation();
+    let lookup = Lookup::with_epoch(src, style, hover, growing, font_epoch);
     let prev_mem = prev.as_ref().and_then(|p| p.as_deref());
     let held = prev_mem.map_or([0.0; 2], |m| m.size);
-    match crate::wasm_host::render_scene(src, style, hover, growing, prev_mem) {
-        Ok((res, next_mem)) => {
+    match crate::wasm_host::render_scene_or_enqueue(
+        JobKey::Scene(lookup.hash),
+        lookup.hash,
+        src,
+        style,
+        hover,
+        growing,
+        None,
+        false,
+        prev_mem,
+        font_epoch,
+        module_gen,
+        diagram_hint,
+    ) {
+        SceneDispatch::Pending => (Err(MermaidError::ModuleUnavailable), None),
+        SceneDispatch::Settled(res, next_mem) => {
             if growing {
                 let mut memory = next_mem.unwrap_or_default();
                 let res = res.map(|mut s| {
@@ -503,8 +525,34 @@ pub(super) fn build(
                 (res.map(Rc::new), None)
             }
         }
-        Err(err) => (Err(err), None),
     }
+}
+
+/// Inserts a settled off-thread Worker scene into the active runtime's scene cache when both
+/// `font_epoch` and `module_gen` remain valid.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn store_async_result(
+    src: &str,
+    style: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+    growing: bool,
+    font_epoch: u64,
+    module_gen: u64,
+    result: Result<Scene, MermaidError>,
+) {
+    if matches!(result, Err(MermaidError::ModuleUnavailable)) {
+        return;
+    }
+    if crate::web_state::web_module_generation() != module_gen {
+        return;
+    }
+    let Some(epoch) = settled_epoch(font_epoch, rune::text::font_epoch()) else {
+        return;
+    };
+    let key = Lookup::with_epoch(src, style, hover, growing, epoch);
+    scenes_slot()
+        .borrow_mut()
+        .insert(&key, (result.map(Rc::new), None));
 }
 
 /// How many uncached lines back a growing build replays synchronously to keep small diagrams and
@@ -530,14 +578,36 @@ pub(super) fn growing_built(
     style: &DiagramStyle,
     hover: Option<(Hover, Color)>,
 ) -> Built {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::wasm_host::drain_worker_inbox();
     let mut chain = vec![src.trim_end()];
     let mut prev = None;
     if let Some(b) = cached(&Lookup::new(chain[0], style, hover, true)) {
         return b;
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    if !crate::wasm_host::is_ready() {
-        return build(chain[0], style, hover, Some(None));
+    if !crate::wasm_host::is_ready() || crate::wasm_host::is_worker_mode() {
+        let mut cursor = chain[0];
+        let mut settled_prefix = None;
+        for _ in 0..MAX_HELD_LINES {
+            let Some(shorter) = cursor.rfind('\n').map(|i| cursor[..i].trim_end()) else {
+                break;
+            };
+            if let Some(b) = cached(&Lookup::new(shorter, style, hover, true))
+                && b.0.is_ok()
+            {
+                settled_prefix = Some(b);
+                break;
+            }
+            cursor = shorter;
+        }
+        let next = built(chain[0], style, hover, Some(None));
+        if matches!(next.0, Err(MermaidError::ModuleUnavailable))
+            && let Some(prev_scene) = settled_prefix
+        {
+            return prev_scene;
+        }
+        return next;
     }
     let mut truncated = false;
     while let Some(shorter) = chain

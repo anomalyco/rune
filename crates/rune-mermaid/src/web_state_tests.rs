@@ -258,3 +258,358 @@ fn native_web_hooks_are_safe_noops() {
     set_web_waker(|| {});
     assert_eq!(web_ready_generation(), 0);
 }
+
+use super::{
+    CompleteOutcome, INIT_DEADLINE_MS, JobKey, LatestCoalescer, MAX_COALESCER_SLOTS,
+    MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MermaidWorkerEffect, MermaidWorkerEvent,
+    MermaidWorkerMachine, MermaidWorkerState, ModuleAbi, REQUEST_DEADLINE_MS, SlotState,
+    SubmitOutcome, WORKER_EXPORT_BIT, WORKER_EXPORTS_MASK, classify_module_abi,
+    web_module_generation,
+};
+use crate::FenceId;
+
+#[test]
+fn module_abi_classification_supports_zero_import_worker_and_legacy_fallback() {
+    assert_eq!(
+        required_export_bit("handle_request", "function"),
+        WORKER_EXPORT_BIT
+    );
+    assert_eq!(required_export_bit("handle_request", "memory"), 0);
+
+    // Zero-import guest exports WORKER_EXPORTS_MASK (without legacy render_scene/render_svg) so
+    // older hosts cannot silently invoke direct rendering without measurement imports.
+    assert_eq!(
+        classify_module_abi(WORKER_EXPORTS_MASK, 0, true),
+        Some(ModuleAbi::ZeroImportWorker)
+    );
+    assert_eq!(
+        classify_module_abi(ALL_EXPORTS_MASK | WORKER_EXPORT_BIT, 0, true),
+        Some(ModuleAbi::ZeroImportWorker)
+    );
+    // Zero-import module missing handle_request -> rejected.
+    assert_eq!(classify_module_abi(ALL_EXPORTS_MASK, 0, true), None);
+
+    // Legacy mermaid.wasm declaring env.measure_text / env.measure_lines -> LegacyImports.
+    assert_eq!(
+        classify_module_abi(ALL_EXPORTS_MASK, 2, true),
+        Some(ModuleAbi::LegacyImports)
+    );
+    // Legacy imports missing render_scene/render_svg -> rejected.
+    assert_eq!(classify_module_abi(WORKER_EXPORTS_MASK, 2, true), None);
+
+    // Unexpected import or missing memory export -> rejected.
+    assert_eq!(classify_module_abi(ALL_EXPORTS_MASK, 1, false), None);
+    assert_eq!(
+        classify_module_abi(WORKER_EXPORTS_MASK & !(1 << 6), 0, true),
+        None
+    );
+    // Budget constants match design limits.
+    assert_eq!(MAX_WASM_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_INPUT_BYTES, 256 * 1024);
+    assert_eq!(MAX_OUTPUT_BYTES, 2 * 1024 * 1024);
+    assert_eq!(REQUEST_DEADLINE_MS, 500);
+    assert_eq!(INIT_DEADLINE_MS, 5_000);
+    assert_eq!(web_module_generation(), 0);
+}
+
+#[test]
+fn worker_machine_lifecycle_fault_recovery_and_bfcache_pagehide_pageshow() {
+    let mut m = MermaidWorkerMachine::default();
+    assert_eq!(m.state(), MermaidWorkerState::Idle);
+    assert!(!m.is_worker_active());
+
+    // Start with Worker + zero-import module -> Starting -> Ready -> FlushQueued.
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: true,
+        }),
+        Some(MermaidWorkerEffect::SpawnWorker { worker_id: 1 })
+    );
+    assert_eq!(m.state(), MermaidWorkerState::Starting { worker_id: 1 });
+    assert!(m.is_worker_active());
+
+    // Duplicate Start and stale Ready/InitFailed/Faulted are ignored.
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: true,
+        }),
+        None
+    );
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Ready {
+            worker_id: 99,
+            instance_gen: 7,
+        }),
+        None
+    );
+    assert_eq!(
+        m.step(MermaidWorkerEvent::InitFailed { worker_id: 99 }),
+        None
+    );
+    assert_eq!(m.step(MermaidWorkerEvent::Faulted { worker_id: 99 }), None);
+
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Ready {
+            worker_id: 1,
+            instance_gen: 10,
+        }),
+        Some(MermaidWorkerEffect::FlushQueued {
+            worker_id: 1,
+            instance_gen: 10,
+        })
+    );
+    assert_eq!(m.ready_gen(), Some(10));
+
+    // Deadline timeout or trap while Ready terminates Worker and returns to Idle for lazy respawn.
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Faulted { worker_id: 1 }),
+        Some(MermaidWorkerEffect::TerminateAndFault {
+            worker_id: 1,
+            instance_gen: 10,
+        })
+    );
+    assert_eq!(m.state(), MermaidWorkerState::Idle);
+    assert_eq!(m.ready_gen(), None);
+
+    // Respawn -> worker_id increments monotonically.
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: true,
+        }),
+        Some(MermaidWorkerEffect::SpawnWorker { worker_id: 2 })
+    );
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Ready {
+            worker_id: 2,
+            instance_gen: 11,
+        }),
+        Some(MermaidWorkerEffect::FlushQueued {
+            worker_id: 2,
+            instance_gen: 11,
+        })
+    );
+
+    // Synchronous pagehide terminates Worker and enters Suspended; Start while hidden is ignored.
+    assert_eq!(
+        m.step(MermaidWorkerEvent::PageHide),
+        Some(MermaidWorkerEffect::TerminateForPageHide { worker_id: 2 })
+    );
+    assert_eq!(m.state(), MermaidWorkerState::Suspended);
+    assert!(m.is_suspended());
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: true,
+        }),
+        None
+    );
+
+    // BFCache pageshow transitions Suspended -> Idle (lazy respawn on next Start).
+    assert_eq!(
+        m.step(MermaidWorkerEvent::PageShow),
+        Some(MermaidWorkerEffect::NotifyPageShow)
+    );
+    assert_eq!(m.state(), MermaidWorkerState::Idle);
+    assert_eq!(m.step(MermaidWorkerEvent::PageShow), None);
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: true,
+        }),
+        Some(MermaidWorkerEffect::SpawnWorker { worker_id: 3 })
+    );
+
+    // Dispose blocks Start until Reset.
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Dispose),
+        Some(MermaidWorkerEffect::TerminateAndDispose { worker_id: 3 })
+    );
+    assert!(m.is_disposed());
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: true,
+        }),
+        None
+    );
+    assert_eq!(
+        m.step(MermaidWorkerEvent::Reset),
+        Some(MermaidWorkerEffect::ClearPending)
+    );
+    assert_eq!(m.state(), MermaidWorkerState::Idle);
+}
+
+#[test]
+fn worker_machine_enters_fallback_when_csp_blocks_worker_or_module_is_legacy() {
+    // Missing Worker/Blob support -> immediate Fallback without spawning.
+    let mut no_worker = MermaidWorkerMachine::default();
+    assert_eq!(
+        no_worker.step(MermaidWorkerEvent::Start {
+            supports_worker: false,
+            zero_import: true,
+        }),
+        None
+    );
+    assert!(no_worker.is_fallback());
+
+    // Legacy env.measure_* module -> immediate Fallback without spawning.
+    let mut legacy = MermaidWorkerMachine::default();
+    assert_eq!(
+        legacy.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: false,
+        }),
+        None
+    );
+    assert!(legacy.is_fallback());
+
+    // CSP blocks Blob Worker during startup -> InitFailed transitions Starting -> Fallback.
+    let mut csp = MermaidWorkerMachine::default();
+    assert_eq!(
+        csp.step(MermaidWorkerEvent::Start {
+            supports_worker: true,
+            zero_import: true,
+        }),
+        Some(MermaidWorkerEffect::SpawnWorker { worker_id: 1 })
+    );
+    assert_eq!(
+        csp.step(MermaidWorkerEvent::InitFailed { worker_id: 1 }),
+        Some(MermaidWorkerEffect::TerminateAndFallback { worker_id: 1 })
+    );
+    assert!(csp.is_fallback());
+    assert_eq!(csp.step(MermaidWorkerEvent::PageHide), None);
+    assert_eq!(
+        csp.step(MermaidWorkerEvent::Reset),
+        Some(MermaidWorkerEffect::ClearPending)
+    );
+    assert_eq!(csp.state(), MermaidWorkerState::Idle);
+}
+
+#[test]
+fn latest_coalescer_enforces_one_in_flight_plus_one_latest_slot_per_key() {
+    let mut c: LatestCoalescer<&'static str> = LatestCoalescer::default();
+    let fence = JobKey::Fence(FenceId {
+        document: 7,
+        index: 1,
+        offset: 42,
+    });
+
+    // First submit dispatches immediately.
+    let req1 = match c.submit(fence, 100, "line1") {
+        SubmitOutcome::DispatchNow { req_id } => req_id,
+        other => panic!("expected DispatchNow, got {other:?}"),
+    };
+    assert_eq!(c.len(), 1);
+    assert_eq!(c.submit(fence, 100, "line1"), SubmitOutcome::AlreadyPending);
+
+    // Rapid streaming updates overwrite only the single latest slot (lines 2..4 coalesced away).
+    assert_eq!(
+        c.submit(fence, 200, "line2"),
+        SubmitOutcome::CoalescedLatest
+    );
+    assert_eq!(c.submit(fence, 200, "line2"), SubmitOutcome::AlreadyPending);
+    assert_eq!(
+        c.submit(fence, 300, "line3"),
+        SubmitOutcome::CoalescedLatest
+    );
+    assert_eq!(
+        c.submit(fence, 400, "line4"),
+        SubmitOutcome::CoalescedLatest
+    );
+    assert_eq!(
+        c.submit(fence, 500, "line5"),
+        SubmitOutcome::CoalescedLatest
+    );
+    assert_eq!(c.len(), 1);
+    assert_eq!(
+        c.slot(fence),
+        Some(&SlotState::InFlightWithLatest {
+            req_id: req1,
+            content_hash: 100,
+            payload: "line1",
+            next_hash: 500,
+            next_payload: "line5",
+        })
+    );
+
+    // Advancing req_id for REPLY_NEED_MEASURES -> OP_SUPPLY_AND_RENDER invalidates old req_id.
+    let req1_r2 = c.advance_req_id(req1).expect("advance active req_id");
+    assert_ne!(req1_r2, req1);
+    assert!(c.in_flight(req1).is_none());
+    assert_eq!(c.in_flight(req1_r2), Some((fence, &"line1")));
+
+    // Completing round 2 finishes line1 and promotes line5 immediately.
+    let done1 = c.complete(req1_r2).expect("complete line1");
+    let req2 = done1.next_dispatch.expect("promote latest line5");
+    assert_eq!(
+        done1,
+        CompleteOutcome {
+            key: fence,
+            finished: "line1",
+            next_dispatch: Some(req2),
+        }
+    );
+    assert_eq!(c.in_flight(req2), Some((fence, &"line5")));
+
+    // Reverting latest back to currently in-flight hash drops superseded next slot.
+    assert_eq!(
+        c.submit(fence, 600, "line6"),
+        SubmitOutcome::CoalescedLatest
+    );
+    assert_eq!(c.submit(fence, 500, "line5"), SubmitOutcome::AlreadyPending);
+    assert_eq!(
+        c.slot(fence),
+        Some(&SlotState::InFlight {
+            req_id: req2,
+            content_hash: 500,
+            payload: "line5",
+        })
+    );
+
+    // Completing line5 clears the slot completely.
+    let done2 = c.complete(req2).expect("complete line5");
+    assert_eq!(done2.next_dispatch, None);
+    assert!(c.is_empty());
+
+    // Forget cancels in-flight key; drain_in_flight_only drops unstarted latest replacements.
+    let s1 = JobKey::Scene(11);
+    let s2 = JobKey::Scene(22);
+    let r_s1 = match c.submit(s1, 1, "a") {
+        SubmitOutcome::DispatchNow { req_id } => req_id,
+        _ => panic!("dispatch s1"),
+    };
+    assert!(matches!(
+        c.submit(s2, 2, "b"),
+        SubmitOutcome::DispatchNow { .. }
+    ));
+    assert_eq!(c.submit(s2, 3, "b_newer"), SubmitOutcome::CoalescedLatest);
+    assert_eq!(c.forget(s1), Some(r_s1));
+    assert!(c.complete(r_s1).is_none());
+
+    let s3 = JobKey::Scene(33);
+    let r_s3 = match c.submit(s3, 4, "c") {
+        SubmitOutcome::DispatchNow { req_id } => req_id,
+        _ => panic!("dispatch s3"),
+    };
+    // Isolating faulting s3 removes only s3 and leaves sibling s2 intact for retry/drain.
+    assert_eq!(c.take_by_req_id(r_s3), Some((s3, "c")));
+    assert_eq!(c.len(), 1);
+    let drained = c.drain_in_flight_only();
+    assert_eq!(drained, vec![(s2, "b")]);
+    assert!(c.is_empty());
+
+    // Capacity cap MAX_COALESCER_SLOTS rejects slot MAX_COALESCER_SLOTS + 1 cleanly.
+    for i in 0..MAX_COALESCER_SLOTS {
+        assert!(matches!(
+            c.submit(JobKey::Scene(i as u64), i as u64, "x"),
+            SubmitOutcome::DispatchNow { .. }
+        ));
+    }
+    assert_eq!(
+        c.submit(JobKey::Scene(9999), 9999, "overflow"),
+        SubmitOutcome::RejectedFull
+    );
+}
