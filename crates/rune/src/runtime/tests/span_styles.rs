@@ -717,7 +717,7 @@ fn text_input_span_family_tracks_typing_deletion_ime_preedit_and_memo_invalidati
                 if let Some(f) = s.family.clone() {
                     e = e.span_family(3..7, f);
                 }
-                e
+                col().child(e)
             }))
             .child(unmemo_el)
     }
@@ -838,4 +838,110 @@ fn text_input_span_family_tracks_typing_deletion_ime_preedit_and_memo_invalidati
     assert_ne!(layout_addr(&rt, "unmemo"), unmemo_addr_1);
     assert_eq!(families_in(single_layout(&rt, "memo-field"), 3..7), vec!["Inter"]);
     assert_eq!(families_in(single_layout(&rt, "unmemo"), 3..7), vec!["Inter"]);
+}
+
+#[test]
+fn text_input_span_family_secure_clears_when_masked_and_preserves_when_revealed() {
+    struct State {
+        masked: TextEdit,
+        masked_builder: TextEdit,
+        revealed: TextEdit,
+        toggled: TextEdit,
+        reveal_toggled: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(15.0, 400.0).lh(20.0);
+        col().w(300.0).gap(8.0)
+            .child(
+                text_input(&s.masked, style)
+                    .single_line()
+                    .key("masked")
+                    .w(280.0)
+                    .span_family(7..11, "IBM Plex Mono"),
+            )
+            .child(
+                text_input(&s.masked_builder, style)
+                    .single_line()
+                    .key("masked-builder")
+                    .w(280.0)
+                    .span_family(7..11, "IBM Plex Mono")
+                    .secure(),
+            )
+            .child(
+                text_input(&s.revealed, style)
+                    .single_line()
+                    .key("revealed")
+                    .w(280.0)
+                    .span_style(
+                        SpanStyle::new(7, 11)
+                            .family("IBM Plex Mono")
+                            .baseline_offset(4.0),
+                    ),
+            )
+            .child(
+                text_input(&s.toggled, style)
+                    .single_line()
+                    .key("toggled")
+                    .w(280.0)
+                    .span_family(7..11, "IBM Plex Mono")
+                    .secure()
+                    .revealed(s.reveal_toggled),
+            )
+    }
+
+    let ts = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = Runtime::with_text(
+        State {
+            masked: TextEdit::new("secret code").secure(),
+            masked_builder: TextEdit::new("secret code"),
+            revealed: TextEdit::new("secret code").secure().revealed(true),
+            toggled: TextEdit::new("secret code"),
+            reveal_toggled: false,
+        },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    rt.frame(0.0);
+
+    let span_styles_of = |rt: &Runtime<State>, key: &str| {
+        rt.tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap()
+            .text()
+            .unwrap()
+            .cold
+            .span_styles
+            .clone()
+    };
+
+    // Masked secure inputs drop span_styles during flatten/commit regardless of builder order.
+    assert!(span_styles_of(&rt, "masked").is_empty());
+    assert!(span_styles_of(&rt, "masked-builder").is_empty());
+    assert!(span_styles_of(&rt, "toggled").is_empty());
+    assert!(!families_in(single_layout(&rt, "masked"), 0..100).iter().any(|f| f == "IBM Plex Mono"));
+    assert!(!families_in(single_layout(&rt, "masked-builder"), 0..100).iter().any(|f| f == "IBM Plex Mono"));
+
+    // Revealed secure input preserves input-safe span_styles through flatten into committed layout.
+    assert_eq!(span_styles_of(&rt, "revealed"), vec![SpanStyle::new(7, 11).family("IBM Plex Mono")]);
+    let revealed_l = single_layout(&rt, "revealed");
+    assert_eq!(families_in(revealed_l, 0..7), vec!["Inter"]);
+    assert_eq!(families_in(revealed_l, 7..11), vec!["IBM Plex Mono"]);
+
+    // Toggling .revealed(true) restores per-range font family in committed layout; false clears it.
+    rt.update(|s, _| s.reveal_toggled = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(span_styles_of(&rt, "toggled"), vec![SpanStyle::new(7, 11).family("IBM Plex Mono")]);
+    let toggled_l = single_layout(&rt, "toggled");
+    assert_eq!(families_in(toggled_l, 0..7), vec!["Inter"]);
+    assert_eq!(families_in(toggled_l, 7..11), vec!["IBM Plex Mono"]);
+
+    rt.update(|s, _| s.reveal_toggled = false);
+    rt.frame(2.0 / 60.0);
+    assert!(span_styles_of(&rt, "toggled").is_empty());
+    assert!(!families_in(single_layout(&rt, "toggled"), 0..100).iter().any(|f| f == "IBM Plex Mono"));
 }
