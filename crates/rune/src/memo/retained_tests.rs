@@ -926,7 +926,7 @@ fn retained_region_reading_a11y_active_splices_without_fallback_and_rebuilds_on_
     struct S { tick: u32, read_a11y: bool, region: RetainedRegion, root_views: Arc<AtomicUsize> }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         s.root_views.fetch_add(1, Ordering::Relaxed);
-        el().key("host").size(220.0, 40.0).retained(&s.region, |s, cx| {
+        el().key("host").size(220.0, 40.0).retained(&s.region, |s: &S, cx| {
             let label = if s.read_a11y { format!("{}:{}", s.tick, cx.a11y_active()) } else { format!("{}:skip", s.tick) };
             text(label).key("a11y-label")
         })
