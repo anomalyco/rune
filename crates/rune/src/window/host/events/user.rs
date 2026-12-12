@@ -129,7 +129,10 @@ impl Host {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
                 super::super::render::poll_subtree_captures(self);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(
+                    target_os = "macos",
+                    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+                ))]
                 let wake_redraw = self.drain_native_view_focus();
                 #[cfg(target_os = "windows")]
                 let wake_redraw = self.drain_native_view_focus()
@@ -137,7 +140,11 @@ impl Host {
                         .win
                         .as_mut()
                         .is_some_and(Win::take_cpu_present_failed_wake);
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+                ))]
                 if wake_redraw {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_mut() {
@@ -320,8 +327,16 @@ impl Host {
     /// Drains inbound focus events (`Entered`, `Refused`, `ClickedIn`, `TabbedOut`) emitted by
     /// hosted `El::native_view` containers, applies them to `RuntimeCore`, and immediately
     /// schedules any resulting deferred `Enter` / `Reclaim` responder command.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(super) fn drain_native_view_focus(&mut self) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    ))]
+    pub(in crate::window::host) fn drain_native_view_focus(&mut self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(w) = self.win.as_mut() {
+            w.native.native_views.poll();
+        }
         let events = self
             .win
             .as_ref()
@@ -339,5 +354,20 @@ impl Host {
             w.native.native_views.schedule_focus(cmd);
         }
         changed
+    }
+
+    /// Drains any pending Linux native-view focus commands/events and schedules a redraw if focus
+    /// or focus-ring visibility changed.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window::host) fn poll_native_view_focus_and_redraw(&mut self) {
+        if self.drain_native_view_focus() {
+            self.reset_frame_hold();
+            if let Some(w) = self.win.as_mut() {
+                crate::window::Presented::invalidate(&mut w.presented);
+                w.timer_frame.no_longer_quiet();
+                w.loop_frame.touched();
+                w.request_redraw();
+            }
+        }
     }
 }

@@ -175,7 +175,15 @@ impl Host {
             matches!(job, GpuJob::Failed),
             true,
         );
+        let native_views = {
+            let mut nv = crate::native_view::linux::NativeViews::default();
+            nv.set_owned_display(event_loop.owned_display_handle());
+            let handle = self.native_handle.clone();
+            nv.set_wake(std::rc::Rc::new(move || handle.send(crate::window::WakeEvent::App)));
+            nv
+        };
         let native = Native {
+            native_views,
             mode: SurfaceMode::Cpu { cpu, job },
             wayland_present: (self.wayland && self.frame_presented.wanted())
                 .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
@@ -346,6 +354,10 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let Some(l) = host.win.as_mut() else { return false };
         let size = (l.config.width, l.config.height);
         let visible = host.life.shown() && !l.minimized();
+        {
+            let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+            l.native.native_views.sync(&l.window, nv_draws, nv_scale);
+        }
         let Some(cpu) = l.native.mode.cpu() else { return false };
         // A frame that changed nothing looks again, having waited for the display, whether it
         // wants the window's pixels: the request that asked for this frame may be why. Also poll

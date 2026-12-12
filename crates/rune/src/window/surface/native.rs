@@ -123,6 +123,9 @@ pub(in crate::window) struct Native {
     #[cfg(x11)]
     #[allow(dead_code)]
     pub(in crate::window) x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
+    /// Hosted `El::native_view` containers (X11 child windows or Wayland subsurfaces), dropped
+    /// strictly before `window` and its `wl_surface`.
+    pub(in crate::window) native_views: crate::native_view::linux::NativeViews,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.

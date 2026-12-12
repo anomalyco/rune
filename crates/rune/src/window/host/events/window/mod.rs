@@ -282,7 +282,11 @@ impl Host {
                 ..
             }
         ) {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            ))]
             {
                 let _ = self.drain_native_view_focus();
                 if let Some(l) = &self.win

@@ -13,7 +13,7 @@ use objc2::runtime::AnyObject;
 use objc2::{ClassType, DefinedClass, MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{NSResponder, NSView, NSWindow};
 use objc2_foundation::NSObjectProtocol;
-use winit::raw_window_handle::{AppKitWindowHandle, HandleError, RawWindowHandle, WindowHandle};
+use winit::raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle, DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WindowHandle};
 
 use super::super::cutout::ClipMask;
 use super::super::focus::{FocusDir, FocusInbox};
@@ -208,6 +208,11 @@ impl Backend {
         self.container.as_ref().is_some_and(|c| c.subviews().count() > 0)
     }
 
+    #[inline]
+    pub(crate) fn supports_tab_focus(&self) -> bool {
+        true
+    }
+
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         if !self.is_backed() {
             return Err(HandleError::Unavailable);
@@ -221,6 +226,16 @@ impl Backend {
         // SAFETY: `self` owns a live retained `ContainerView` (`NSView`) on the main thread; the
         // returned `WindowHandle` borrows `&self`, and `alive` is cleared before teardown.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
+        // SAFETY: `AppKitDisplayHandle` carries no raw pointer and `is_backed()` verified main
+        // thread liveness; `DisplayHandle` borrows `&self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
     pub(super) fn apply_state(&self, prev: Option<&AppliedState>, next: &AppliedState) {

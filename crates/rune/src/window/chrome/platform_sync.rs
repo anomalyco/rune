@@ -80,6 +80,9 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
         } else {
             let _ = rt.take_drop_finishes();
         }
+        if let Some(cmd) = rt.take_native_view_focus_command() {
+            l.native.native_views.schedule_focus(cmd);
+        }
     }
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     let _ = rt.take_drop_finishes();

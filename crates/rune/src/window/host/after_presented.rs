@@ -285,3 +285,42 @@ impl Host {
         }
     }
 }
+
+impl Host {
+    /// Drains any landed presentation timestamps on the active platform without blocking.
+    pub(in crate::window) fn drain_frame_presented(&mut self) { self.drain_frame_presented_with(true); }
+
+    /// Drains landed presentation timestamps, optionally suppressing Wayland discard retries
+    /// during close, hide, surface replacement, or GPU device loss.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
+    pub(in crate::window) fn drain_frame_presented_with(&mut self, allow_wayland_retry: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            let mut comps = Vec::new();
+            self.frame_presented.drain_with(|seq, at| {
+                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+            });
+            self.apply_drawable_after_presented(&comps);
+            if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
+                self.drain_macos_after_presented_only();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        self.poll_dxgi_present();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.poll_wayland_present_with(allow_wayland_retry);
+        self.poll_window_after_presented_next_turn();
+    }
+
+    /// Drains landed completions, then drops orphaned in-flight presentation tracking after a
+    /// surface replacement, hide, release, or device loss.
+    pub(in crate::window) fn reset_frame_presented(&mut self) {
+        self.frame_reports.clear_input();
+        self.drain_frame_presented_with(false);
+        self.frame_presented.reset(); self.clear_retained_present_pending();
+        #[cfg(target_os = "windows")]
+        if let Some(w) = self.win.as_mut() { w.native.dxgi_present.reset(); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) { wp.reset(); }
+    }
+}
