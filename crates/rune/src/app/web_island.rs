@@ -164,7 +164,7 @@ impl IslandHandle {
 /// automatically marks every sibling island sharing `S` dirty and schedules its redraw.
 /// Ignored on native targets.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub struct WebIsland<S> {
+pub struct WebIsland<S: 'static> {
     pub(crate) canvas_id: String,
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
     pub(crate) size: (f32, f32),
