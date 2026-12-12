@@ -716,7 +716,8 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
     use crate::PrewarmEffects;
     use wgpu::{Backend, DeviceType};
 
-    // Unconfigured app defaults to PrewarmEffects::ALL on Android hardware Vulkan.
+    // Unconfigured app defaults to ALL | SECONDARY on Android hardware Vulkan.
+    let expected_android = PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY);
     for dt in [
         DeviceType::IntegratedGpu,
         DeviceType::DiscreteGpu,
@@ -725,8 +726,8 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
     ] {
         assert_eq!(
             resolve_android_prewarm_effects(PrewarmEffects::NONE, false, Backend::Vulkan, dt),
-            PrewarmEffects::ALL,
-            "unconfigured Android Vulkan ({dt:?}) must default to PrewarmEffects::ALL",
+            expected_android,
+            "unconfigured Android Vulkan ({dt:?}) must default to ALL | SECONDARY",
         );
     }
 

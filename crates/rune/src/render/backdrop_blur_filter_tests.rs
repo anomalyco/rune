@@ -384,6 +384,7 @@ fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop(
     let mut filter_a = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
         &gpu.device,
         &renderer_a.bind_layout,
+        renderer_a.uber_key,
     );
     filter_a.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
     assert!(
@@ -403,6 +404,7 @@ fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop(
     let mut filter_b = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
         &gpu.device,
         &renderer_b.bind_layout,
+        renderer_b.uber_key,
     );
     filter_b.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
     assert!(
@@ -410,4 +412,21 @@ fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop(
         "cache hit after idle shader drop must not recreate or compile ShaderModules",
     );
     assert_eq!(filter_b.composites.len(), 1);
+
+    // Cache-bypassed Classic renderer must compile WGSL against its Classic layout, never Windfoil DXBC.
+    crate::render::pipelines::cache::without_cache(|| {
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let classic = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
+        let mut classic_filter = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
+            &gpu.device,
+            &classic.bind_layout,
+            classic.uber_key,
+        );
+        classic_filter.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+        assert_eq!(classic_filter.composites.len(), 1);
+        assert!(
+            pollster::block_on(scope.pop()).is_none(),
+            "cache-bypassed Classic BackdropFilterGpu must emit zero validation errors",
+        );
+    });
 }

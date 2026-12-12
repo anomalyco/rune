@@ -634,31 +634,36 @@ impl Renderer {
         None
     }
 
-    /// Non-blockingly harvests pre-compiled affine layer pipelines delivered after primary
-    /// `PrewarmEffects::ISOLATION`, without blocking on an in-flight worker.
+    /// Harvests pre-compiled affine layer pipelines, atomically claiming `PrewarmEffects::AFFINE`
+    /// (or waiting for an in-flight `AFFINE` build) so the UI thread and worker never compile it twice.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn harvest_warmed_affine(&mut self) -> Option<layers::affine::AffinePipelines> {
-        let affine = self.effect_warm.peek_warmed()?.affine.take();
+        let affine = self.effect_warm.warmed_for(PrewarmEffects::AFFINE)?.affine.take();
         self.effect_warm.finish_if_empty();
         affine
     }
 
-    /// Non-blockingly harvests pre-compiled linear-mask layer pipelines delivered after primary
-    /// `PrewarmEffects::ISOLATION`, without blocking on an in-flight worker.
+    /// Harvests pre-compiled linear-mask layer pipelines, atomically claiming `PrewarmEffects::MASK`
+    /// (or waiting for an in-flight `MASK` build) so the UI thread and worker never compile it twice.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn harvest_warmed_mask(&mut self) -> Option<layers::mask::MaskPipelines> {
-        let mask = self.effect_warm.peek_warmed()?.mask.take();
+        let mask = self.effect_warm.warmed_for(PrewarmEffects::MASK)?.mask.take();
         self.effect_warm.finish_if_empty();
         mask
     }
 
-    /// Non-blockingly harvests pre-compiled `ScrollFade::blur` pipelines delivered after primary
-    /// `PrewarmEffects::LAYER_BLUR`, without blocking on or claiming `layer_blur::Pipeline`.
+    /// Harvests pre-compiled `ScrollFade::blur` pipelines, atomically claiming
+    /// `PrewarmEffects::SCROLL_FADE_BLUR` (or waiting for an in-flight build) without claiming
+    /// `PrewarmEffects::LAYER_BLUR`, so the UI thread and worker never compile it twice.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn harvest_warmed_scroll_fade_blur(
         &mut self,
     ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
-        let sfb = self.effect_warm.peek_warmed()?.scroll_fade_blur.take();
+        let sfb = self
+            .effect_warm
+            .warmed_for(PrewarmEffects::SCROLL_FADE_BLUR)?
+            .scroll_fade_blur
+            .take();
         self.effect_warm.finish_if_empty();
         sfb
     }

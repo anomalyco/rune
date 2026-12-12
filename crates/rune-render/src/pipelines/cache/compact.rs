@@ -149,16 +149,4 @@ compact_accessors! {
     backdrop_filter_pipelines: get_backdrop_filter_pipeline / put_backdrop_filter_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropFilterPipelines;
 }
 
-impl DevicePipelineCache {
-    /// Resolves the cached [`UberKey`] whose uber `BindGroupLayout` equals `bgl`.
-    pub fn uber_key_for_bind_layout(&self, bgl: &wgpu::BindGroupLayout) -> Option<UberKey> {
-        self.read(|s| {
-            s.ubers
-                .entries
-                .iter()
-                .find(|(_, u)| u.bind_layout == *bgl)
-                .map(|(k, _)| *k)
-        })
-        .flatten()
-    }
-}
+

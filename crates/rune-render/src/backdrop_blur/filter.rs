@@ -310,11 +310,11 @@ fn filter_from_wgsl(device: &wgpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
 
 fn make_filter_shaders(
     device: &wgpu::Device,
-    uber_key: Option<crate::pipelines::cache::UberKey>,
+    uber_key: crate::pipelines::cache::UberKey,
 ) -> (crate::dxbc::Shaders, bool) {
     let wgsl = filter_composite_wgsl();
     #[cfg(target_os = "windows")]
-    let precompiled = if uber_key.is_none_or(|k| matches!(k, crate::pipelines::cache::UberKey::Windfoil { precompiled: true })) {
+    let precompiled = if matches!(uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true }) {
         crate::dxbc::backdrop_filter_composite(device, &wgsl)
     } else {
         None
@@ -361,7 +361,7 @@ pub(crate) fn compile_wgsl_now(
 /// Lazily allocated GPU state for filtered `BackdropBlur` records (never allocated on frames that
 /// use only plain identity `BackdropBlur`).
 pub struct BackdropFilterGpu {
-    uber_key: Option<crate::pipelines::cache::UberKey>,
+    uber_key: crate::pipelines::cache::UberKey,
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub shaders: Option<crate::dxbc::Shaders>,
@@ -376,16 +376,17 @@ pub struct BackdropFilterGpu {
 }
 
 impl BackdropFilterGpu {
-    pub fn new(device: &wgpu::Device, uber: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        uber: &wgpu::BindGroupLayout,
+        uber_key: crate::pipelines::cache::UberKey,
+    ) -> Self {
         use crate::pipelines::cache;
         let device_cache = cache::for_device(device);
-        let uber_key = device_cache
-            .as_ref()
-            .and_then(|c| c.uber_key_for_bind_layout(uber));
         let precompiled_flag = cache::pass_precompiled();
-        let (bind_layout, pipeline_layout, shaders, shaders_precompiled) = if let (Some(c), Some(key)) =
-            (&device_cache, uber_key)
-            && let Some(base) = c.get_backdrop_filter_base(key, precompiled_flag)
+        let (bind_layout, pipeline_layout, shaders, shaders_precompiled) = if let Some(c) =
+            &device_cache
+            && let Some(base) = c.get_backdrop_filter_base(uber_key, precompiled_flag)
         {
             (base.bind_layout, base.pipeline_layout, base.shaders, base.shaders_precompiled)
         } else {
@@ -398,9 +399,9 @@ impl BackdropFilterGpu {
                 bind_group_layouts: &[Some(uber), Some(&bind_layout)],
                 immediate_size: 0,
             });
-            if let (Some(c), Some(key)) = (&device_cache, uber_key) {
+            if let Some(c) = &device_cache {
                 c.put_backdrop_filter_base(
-                    key,
+                    uber_key,
                     precompiled_flag,
                     cache::BackdropFilterBase {
                         bind_layout: bind_layout.clone(),
@@ -450,8 +451,8 @@ impl BackdropFilterGpu {
         if self.shaders.is_some() {
             return;
         }
-        if let (Some(c), Some(key)) = (device_cache, self.uber_key)
-            && let Some(mut base) = c.get_backdrop_filter_base(key, precompiled_flag)
+        if let Some(c) = device_cache
+            && let Some(mut base) = c.get_backdrop_filter_base(self.uber_key, precompiled_flag)
             && let Some(shaders) = base.shaders.take()
         {
             self.shaders = Some(shaders);
@@ -462,9 +463,9 @@ impl BackdropFilterGpu {
             return;
         }
         let (shaders, precompiled) = make_filter_shaders(device, self.uber_key);
-        if let (Some(c), Some(key)) = (device_cache, self.uber_key) {
+        if let Some(c) = device_cache {
             c.put_backdrop_filter_base(
-                key,
+                self.uber_key,
                 precompiled_flag,
                 crate::pipelines::cache::BackdropFilterBase {
                     bind_layout: self.bind_layout.clone(),
@@ -489,8 +490,8 @@ impl BackdropFilterGpu {
         }
         let device_cache = crate::pipelines::cache::for_device(device);
         let precompiled_flag = crate::pipelines::cache::pass_precompiled();
-        if let (Some(c), Some(key)) = (&device_cache, self.uber_key)
-            && let Some(cached) = c.get_backdrop_filter_pipeline(key, format, precompiled_flag)
+        if let Some(c) = &device_cache
+            && let Some(cached) = c.get_backdrop_filter_pipeline(self.uber_key, format, precompiled_flag)
         {
             self.composites.push((format, cached));
             return;
@@ -523,16 +524,16 @@ impl BackdropFilterGpu {
                 "compiling WGSL",
                 || make(shaders),
             ) {
-                if let (Some(c), Some(key)) = (&device_cache, self.uber_key) {
-                    c.put_backdrop_filter_pipeline(key, format, precompiled_flag, pipelines.clone());
+                if let Some(c) = &device_cache {
+                    c.put_backdrop_filter_pipeline(self.uber_key, format, precompiled_flag, pipelines.clone());
                 }
                 self.composites.push((format, pipelines));
                 return;
             }
             let wgsl = filter_from_wgsl(device, &filter_composite_wgsl());
-            if let (Some(c), Some(key)) = (&device_cache, self.uber_key) {
+            if let Some(c) = &device_cache {
                 c.put_backdrop_filter_base(
-                    key,
+                    self.uber_key,
                     precompiled_flag,
                     crate::pipelines::cache::BackdropFilterBase {
                         bind_layout: self.bind_layout.clone(),
@@ -546,8 +547,8 @@ impl BackdropFilterGpu {
             self.shaders_precompiled = false;
         }
         let pipelines = make(self.shaders.as_ref().expect("filter shaders ensured"));
-        if let (Some(c), Some(key)) = (&device_cache, self.uber_key) {
-            c.put_backdrop_filter_pipeline(key, format, precompiled_flag, pipelines.clone());
+        if let Some(c) = &device_cache {
+            c.put_backdrop_filter_pipeline(self.uber_key, format, precompiled_flag, pipelines.clone());
         }
         self.composites.push((format, pipelines));
     }

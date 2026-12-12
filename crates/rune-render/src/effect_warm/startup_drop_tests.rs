@@ -132,12 +132,15 @@ fn secondary_wgsl_effects_are_excluded_from_primary_all_and_independent_of_isola
     );
 
     // An early frame claiming primary ISOLATION or LAYER_BLUR must not prevent the worker from
-    // starting explicitly requested AFFINE, MASK, or SCROLL_FADE_BLUR bits.
+    // starting explicitly requested AFFINE, MASK, or SCROLL_FADE_BLUR bits; once the worker starts
+    // a secondary bit, a frame's `begun_or_claim` must observe it and wait rather than duplicating.
     let link = super::pace::Link::default();
     assert!(!link.begun_or_claim(PrewarmEffects::ISOLATION));
     assert!(!link.start(PrewarmEffects::ISOLATION));
     assert!(link.start(PrewarmEffects::AFFINE), "early ISOLATION claim must not skip AFFINE");
+    assert!(link.begun_or_claim(PrewarmEffects::AFFINE), "in-flight AFFINE must make frame wait instead of compiling twice");
     assert!(link.start(PrewarmEffects::MASK), "early ISOLATION claim must not skip MASK");
+    assert!(link.begun_or_claim(PrewarmEffects::MASK), "in-flight MASK must make frame wait instead of compiling twice");
 
     assert!(!link.begun_or_claim(PrewarmEffects::LAYER_BLUR));
     assert!(!link.start(PrewarmEffects::LAYER_BLUR));
@@ -145,4 +148,19 @@ fn secondary_wgsl_effects_are_excluded_from_primary_all_and_independent_of_isola
         link.start(PrewarmEffects::SCROLL_FADE_BLUR),
         "early LAYER_BLUR claim must not skip SCROLL_FADE_BLUR",
     );
+    assert!(
+        link.begun_or_claim(PrewarmEffects::SCROLL_FADE_BLUR),
+        "in-flight SCROLL_FADE_BLUR must make frame wait instead of compiling twice",
+    );
+
+    // Conversely, an early frame claiming any secondary bit via `warmed_for` / `begun_or_claim`
+    // must cause the background worker's `start(bit)` to return false (zero duplicate compile),
+    // while leaving sibling secondary and primary bits unaffected.
+    let claim_first = super::pace::Link::default();
+    for bit in secondary {
+        assert!(!claim_first.begun_or_claim(bit), "unstarted {bit:?} claimed by frame");
+        assert!(!claim_first.start(bit), "worker must skip frame-claimed {bit:?} (no duplicate compile)");
+    }
+    assert!(claim_first.start(PrewarmEffects::ISOLATION), "secondary claims must not block primary ISOLATION");
+    assert!(claim_first.start(PrewarmEffects::LAYER_BLUR), "secondary claims must not block primary LAYER_BLUR");
 }
