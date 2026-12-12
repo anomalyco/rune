@@ -107,8 +107,9 @@ fn clamp_pad_to_capture_limits(size: (u32, u32), mut pad: [u32; 4]) -> [u32; 4] 
             *b = (*b).min(spare - *a);
         }
     };
-    cap_axis(size.0, &mut pad[0], &mut pad[2]);
-    cap_axis(size.1, &mut pad[1], &mut pad[3]);
+    let [left, top, right, bottom] = &mut pad;
+    cap_axis(size.0, left, right);
+    cap_axis(size.1, top, bottom);
     let bytes = |p: [u32; 4]| -> u64 {
         let w = u64::from(size.0) + u64::from(p[0]) + u64::from(p[2]);
         let h = u64::from(size.1) + u64::from(p[1]) + u64::from(p[3]);
