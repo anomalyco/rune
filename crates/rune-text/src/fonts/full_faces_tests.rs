@@ -611,3 +611,18 @@ fn embedded_inter_demand_latches_for_explicit_inter_when_plex_covers_vietnamese(
         "explicit Family::Named(\"Geist\") covered by Geist must not demand Inter",
     );
 }
+
+#[test]
+fn decode_owned_face_to_blob_handles_woff2_sfnt_and_limits_one_by_one() {
+    let (woff2_hash, woff2_blob) =
+        super::decode_owned_face_to_blob(GEIST_WOFF2.to_vec(), MAX_FONT_BYTES)
+            .expect("valid WOFF2 decodes to SFNT blob");
+    let (sfnt_hash, sfnt_blob) =
+        super::decode_owned_face_to_blob(GEIST.to_vec(), MAX_FONT_BYTES)
+            .expect("valid SFNT wraps directly");
+    assert_eq!(woff2_hash, sfnt_hash);
+    assert_eq!(woff2_blob.data(), sfnt_blob.data());
+    assert!(super::decode_owned_face_to_blob(Vec::new(), MAX_FONT_BYTES).is_none());
+    assert!(super::decode_owned_face_to_blob(GEIST.to_vec(), GEIST.len() - 1).is_none());
+    assert!(super::decode_owned_face_to_blob(b"wOF2corrupt".to_vec(), MAX_FONT_BYTES).is_none());
+}

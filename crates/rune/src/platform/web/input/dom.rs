@@ -81,6 +81,8 @@ impl Running {
         // shut down `PresentBridge` before `rt.release_hidden()` so retained `base_instances` /
         // `contents` free immediately, hidden `InlinePresenter` momentum wakes stop, and no stale
         // retained hit target or property splice can reference dropped atlas/image handles.
+        self.frame_cap.reset_timing();
+        let _ = crate::window::rest::step(&mut self.rest, crate::window::RestEvent::Unseen);
         self.clear_retained_present_pending();
         self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
@@ -220,6 +222,7 @@ impl Running {
                     if !self.app.host_touch_hold(id) { return false; }
                     crate::input::time::record_last(now);
                     self.frame_reports.note_input_dispatch(now);
+                    let _ = self.frame_cap.note_input(now);
                 }
                 self.frame_touch.mark_full();
                 self.commit_dom_frame(window, false);
@@ -234,7 +237,12 @@ impl Running {
         // elements is live input too: stamp its arrival time (`Tx::input_time`) and `last_input`.
         let _input = event["kind"].as_str().is_some_and(crate::input::time::is_web_dom_input)
             .then(crate::input::time::arrived_now);
-        if _input.is_some() { self.frame_reports.note_input_now(); }
+        if _input.is_some() {
+            self.frame_reports.note_input_now();
+            if let Some(at) = crate::input::time::current() {
+                let _ = self.frame_cap.note_input(at);
+            }
+        }
         match event["kind"].as_str() {
             // Startup snapshot combining viewport, motion, primary pointer, contrast, focus and
             // visibility so cold boot runs at most one synchronous `app.frame(0.0)` pass.
@@ -242,6 +250,7 @@ impl Running {
                 let pointer_changed = self.apply_primary_pointer(event);
                 let viewport_changed = self.apply_viewport(event, window);
                 let init = self.app.apply_init(&self.shared, event, viewport_changed, pointer_changed);
+                let _ = self.frame_cap.set_focused(init.focus.focused);
                 self.finish_focus(init.focus, window);
                 if init.clear_presented { self.last_presented = None; }
                 match init.action {
@@ -257,7 +266,11 @@ impl Running {
             Some("dpr") => {
                 let size = window.inner_size();
                 let scale = event["scale"].as_f64().unwrap_or_else(|| window.scale_factor()).max(0.5) as f32;
+                if let Some(side) = self.draw.gpu_mut() { side.damage.reset(); }
                 self.resize_surface(window, size, scale);
+                self.frame_cap.arm_urgent();
+                self.resize_redraw.resized();
+                return false;
             }
             Some("motion") => if !pe::apply_motion(self.app.rt_mut(), event) { return false; },
             Some("transparency") => if !pe::apply_transparency(self.app.rt_mut(), event) { return false; },
@@ -274,17 +287,23 @@ impl Running {
             Some("text_scale") => if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; },
             Some("focus") => {
                 let focus = self.app.apply_focus(event);
+                let cap_wake = self.frame_cap.set_focused(focus.focused);
                 if focus.changed {
                     self.observability.report_focus(event["focused"].as_bool().unwrap_or(false));
                 }
                 self.finish_focus(focus, window);
-                if !focus.changed { return false; }
+                if !focus.changed { return cap_wake; }
             }
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,
                 VisibilityAction::Redraw => return true,
                 VisibilityAction::Hide => { self.frame_reports.clear_input(); self.last_presented = None; self.commit_hidden(window); return false; }
-                VisibilityAction::Show => { self.last_presented = None; return true; }
+                VisibilityAction::Show => {
+                    self.last_presented = None;
+                    self.frame_cap.reset_timing();
+                    self.frame_cap.arm_urgent();
+                    return true;
+                }
             },
             Some("leave") => {
                 if self.app.rt().touching() || self.app.rt().pointer_locked() { return false; }

@@ -19,10 +19,35 @@ extern "C" {
     fn add_font_face(family: &str, bytes: &[u8], weight: &str, style: &str);
 }
 
+/// A validated fetched font keeping its compact wire bytes (original WOFF2 when fetched as
+/// WOFF2) alongside the decoded SFNT payload so `FontFace` receives compact WOFF2 while
+/// `rune-text` registers the SFNT without a second WOFF2 decode.
+pub(super) struct DecodedFetchedFont {
+    wire: Option<Vec<u8>>,
+    pub(super) sfnt: Vec<u8>,
+}
+
+impl DecodedFetchedFont {
+    /// Original compact WOFF2 bytes when fetched as WOFF2, else the raw SFNT bytes.
+    pub(super) fn wire_bytes(&self) -> &[u8] {
+        self.wire.as_deref().unwrap_or(&self.sfnt)
+    }
+
+    /// Releases the compact wire buffer and returns the owned SFNT bytes for `rune-text`.
+    pub(super) fn into_sfnt(self) -> Vec<u8> {
+        drop(self.wire);
+        self.sfnt
+    }
+}
+
 /// Validates and decodes a fetched web font payload (TTF, OTF, TTC, or WOFF2) with strict size
-/// bounds, logging a console warning and returning `None` for empty, oversized, or corrupt WOFF2
-/// inputs.
-pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str>) -> Option<Vec<u8>> {
+/// bounds, keeping the compact WOFF2 wire bytes when the input was WOFF2 so `share_with_meta`
+/// passes WOFF2 to `FontFace` instead of multi-MB uncompressed SFNT.
+pub(super) fn decode_fetched_font_keep_wire(
+    url: &str,
+    bytes: Vec<u8>,
+    window: Option<&str>,
+) -> Option<DecodedFetchedFont> {
     if bytes.is_empty() || bytes.len() > crate::text::MAX_WOFF2_DECOMPRESSED_BYTES {
         let msg = format!(
             "font {url} rejected (size {} bytes exceeds limit {} bytes)",
@@ -41,7 +66,7 @@ pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str
     }
     if crate::text::is_woff2(&bytes) {
         match crate::text::decode_woff2(&bytes) {
-            Ok(sfnt) => Some(sfnt),
+            Ok(sfnt) => Some(DecodedFetchedFont { wire: Some(bytes), sfnt }),
             Err(err) => {
                 let msg = format!("font {url} failed to decode WOFF2: {err}");
                 web_sys::console::warn_1(&format!("rune: {msg}").into());
@@ -56,8 +81,15 @@ pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str
             }
         }
     } else {
-        Some(bytes)
+        Some(DecodedFetchedFont { wire: None, sfnt: bytes })
     }
+}
+
+/// Validates and decodes a fetched web font payload (TTF, OTF, TTC, or WOFF2) with strict size
+/// bounds, logging a console warning and returning `None` for empty, oversized, or corrupt WOFF2
+/// inputs.
+pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str>) -> Option<Vec<u8>> {
+    decode_fetched_font_keep_wire(url, bytes, window).map(DecodedFetchedFont::into_sfnt)
 }
 
 /// Guard keeping a `document.fonts` watcher active while a web app is running so browser/system
@@ -76,6 +108,11 @@ impl FontWatch {
         });
         let dispose = super::platform::watch_document_fonts(cb.as_ref().unchecked_ref());
         Self { dispose, _cb: cb }
+    }
+
+    /// Clones the JS dispose function for panic-time teardown without borrowing `Running`.
+    pub(super) fn panic_dispose(&self) -> js_sys::Function {
+        self.dispose.clone()
     }
 }
 
@@ -100,8 +137,20 @@ pub(super) fn share_later(fonts: &'static [&'static [u8]]) {
     });
 }
 
-/// Adds each font file's face 0 to the page under the family name Rune knows it by, inspecting
-/// SFNT tables directly without cloning the font bytes.
+/// Registers face 0 of a font with `document.fonts` using pre-decoded `sfnt` for metadata while
+/// passing compact `wire_bytes` (original WOFF2 when available) to `FontFace`.
+pub(super) fn share_with_meta(wire_bytes: &[u8], sfnt: &[u8]) {
+    let Some(meta) = extract_face0_meta(sfnt) else {
+        return;
+    };
+    let declared = crate::text::face_weights::declared(&meta.family, meta.weight);
+    let mut weight_buf = String::with_capacity(16);
+    write_weight_descriptor(&mut weight_buf, meta.weight, meta.wght_axis, declared);
+    add_font_face(&meta.family, wire_bytes, &weight_buf, meta.style.as_css());
+}
+
+/// Adds each font file's face 0 to the page under the family name Rune knows it by, dropping any
+/// temporary WOFF2 decode buffer before passing original WOFF2 bytes to `FontFace`.
 pub(super) fn share<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) {
     let mut weight_buf = String::with_capacity(16);
     for bytes in fonts {
@@ -119,6 +168,8 @@ pub(super) fn share<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) {
         };
         let declared = crate::text::face_weights::declared(&meta.family, meta.weight);
         write_weight_descriptor(&mut weight_buf, meta.weight, meta.wght_axis, declared);
+        // Drop the temporary uncompressed SFNT buffer before JS copies `bytes` for `FontFace`.
+        drop(sfnt);
         add_font_face(&meta.family, bytes, &weight_buf, meta.style.as_css());
     }
 }

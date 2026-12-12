@@ -1259,7 +1259,7 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     const props = [
         ['display', 'block'],
         ['width', '100%'],
-        ['touch-action', fitHeight ? 'pan-y pinch-zoom' : 'pinch-zoom'],
+        ['touch-action', fitHeight ? 'pan-y pinch-zoom' : 'none'],
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],

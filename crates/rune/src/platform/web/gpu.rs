@@ -5,6 +5,12 @@ use winit::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
 pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};
+mod restore;
+pub(super) use restore::{
+    acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
+    has_configure_retry_due, on_presented, on_resized, reblend,
+};
+
 use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};
 
 /// An acquired web GPU device and canvas surface, plus an optional prebuilt renderer (a Pass-2
@@ -247,9 +253,11 @@ pub(super) fn gpu_side(
     renderer.set_srgb_blend(!format.is_srgb());
     renderer.attach_text(&mut rt.text.atlas);
     rt.set_outline_gliding(gpu.outline_gliding());
-    // Re-upload every placed glyph row and outline record on a fresh renderer (for example after
-    // a WebGL2 context restore, where a previous renderer had already cleared `atlas.dirty`).
+    // Re-upload every placed glyph row, outline record, and image atlas page on a fresh renderer
+    // (for example after a WebGPU device or WebGL2 context restore, where the prior renderer had
+    // already cleared `atlas.dirty` and image page dirty rects).
     rt.invalidate_text_atlas();
+    rt.images.invalidate();
     let side = GpuSide {
         gpu,
         surface,
@@ -294,180 +302,12 @@ pub(super) fn canvas_config(
     Some((config, chosen.render, alpha.transparent))
 }
 
-/// Reconfigures the canvas surface and rebuilds the renderer when `rt.srgb_blend()` differs from
-/// the renderer's current blend mode.
-pub(super) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore) {
-    if side.renderer.srgb_blend() == rt.srgb_blend() { return; }
-    let caps = side.surface.get_capabilities(&side.gpu.adapter);
-    let backend = side.gpu.adapter.get_info().backend;
-    let chosen = super::web_math::select_surface_formats(side.config.format, &caps.formats, backend, rt.srgb_blend());
-    let mut reconfigure = side.config.format != chosen.surface;
-    side.config.format = chosen.surface;
-    if let Some(view) = chosen.view_format {
-        if !side.config.view_formats.contains(&view) {
-            side.config.view_formats.push(view);
-            reconfigure = true;
-        }
-    } else if !side.config.view_formats.is_empty() {
-        side.config.view_formats.clear();
-        reconfigure = true;
-    }
-    if reconfigure {
-        side.renderer.disarm_pose();
-        configure_surface(side);
-    }
-    if side.renderer.format() != chosen.render {
-        side.renderer.disarm_pose();
-        crate::window::rebuild_renderer_core(&side.gpu.device, &mut side.renderer, chosen.render, rt);
-    }
-    side.renderer.set_srgb_blend(chosen.srgb_blend());
-}
-
-/// Configures `side.surface` through the guarded web helper and updates `side.health` with its
-/// outcome (synchronously on WebGL2, asynchronously on WebGPU).
-pub(super) fn configure_surface(side: &GpuSide) {
-    use super::web_math::{CONFIGURE_MAX_FAILURES, SurfaceHealthEffect, SurfaceHealthEvent};
-    let attempt = {
-        let mut h = side.health.borrow_mut();
-        let (seq, state) = &mut *h;
-        let attempt = seq.next();
-        state.step(seq, SurfaceHealthEvent::Begin(attempt));
-        attempt
-    };
-    side.configure_gen.set(side.configure_gen.get().wrapping_add(1));
-    let configure_gen = side.configure_gen.clone();
-    let health = side.health.clone();
-    let retry_due = side.retry_due.clone();
-    let proxy = side.proxy.clone();
-    let window_key = side.window_key.clone();
-    crate::window::configure_then(&side.surface, &side.gpu, &side.config, move |res| {
-        let ok = res.is_ok();
-        if !ok {
-            configure_gen.set(configure_gen.get().wrapping_add(1));
-        }
-        let effects = {
-            let mut h = health.borrow_mut();
-            let (seq, state) = &mut *h;
-            state.step(seq, SurfaceHealthEvent::Outcome { attempt, error: res.err() })
-        };
-        if ok {
-            rune_core::diagnostic::reset_code_for_window(
-                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
-                window_key.as_deref(),
-            );
-        }
-        for effect in effects {
-            match effect {
-                SurfaceHealthEffect::ReportFirst(err) => {
-                    let msg = format!("web canvas surface refused configuration: {err}");
-                    web_sys::console::error_1(&format!("rune: {msg}").into());
-                    rune_core::diagnostic::emit(
-                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                        rune_core::diagnostic::DiagnosticSeverity::Error,
-                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
-                        window_key.as_deref(),
-                        &msg,
-                    );
-                }
-                SurfaceHealthEffect::ReportGaveUp(err) => {
-                    let msg = format!("web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures, waiting for resize: {err}");
-                    web_sys::console::error_1(&format!("rune: {msg}").into());
-                    rune_core::diagnostic::emit(
-                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                        rune_core::diagnostic::DiagnosticSeverity::Error,
-                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
-                        window_key.as_deref(),
-                        &msg,
-                    );
-                }
-                SurfaceHealthEffect::ScheduleRetry { attempt, delay } => {
-                    let retry_due = retry_due.clone();
-                    let proxy = proxy.clone();
-                    super::after(delay, move || {
-                        retry_due.set(Some(attempt));
-                        proxy.send_event(Wake::App).ok();
-                    });
-                }
-                SurfaceHealthEffect::Configure => {}
-            }
-        }
-    });
-}
-
-/// Runs a due configure retry if the surface is not suspended. Returns `true` when it
-/// reconfigured the surface (which clears the canvas and invalidates the last presented frame).
-pub(super) fn drain_configure_retry(side: &GpuSide, suspended: bool) -> bool {
-    let mut due = side.retry_due.take();
-    let should_configure = {
-        let mut h = side.health.borrow_mut();
-        let (seq, state) = &mut *h;
-        state.drain_retry(seq, &mut due, suspended)
-    };
-    side.retry_due.set(due);
-    if should_configure {
-        configure_surface(side);
-    }
-    should_configure
-}
-
-pub(super) fn can_draw(side: &GpuSide) -> bool {
-    side.health.borrow().1.can_draw()
-}
-
-pub(super) fn on_presented(side: &GpuSide) {
-    let mut h = side.health.borrow_mut();
-    let (seq, state) = &mut *h;
-    state.step(seq, super::web_math::SurfaceHealthEvent::Presented);
-}
-
-/// Wakes a surface that was retrying or had given up so a resize can reconfigure it.
-pub(super) fn on_resized(side: &GpuSide) -> bool {
-    let was_blocked = !can_draw(side);
-    let mut h = side.health.borrow_mut();
-    let (seq, state) = &mut *h;
-    state.step(seq, super::web_math::SurfaceHealthEvent::Resized);
-    was_blocked
-}
-
-/// Acquires the next canvas texture, reconfiguring and retrying once on `Outdated`/`Lost`.
-pub(super) fn acquire_texture(side: &mut GpuSide) -> Result<wgpu::SurfaceTexture, crate::window::Missed> {
-    if !can_draw(side) || side.config.width == 0 || side.config.height == 0 {
-        return Err(crate::window::Missed::Occluded);
-    }
-    use super::web_math::{WebAcquireAction, WebAcquireStatus, web_acquire_action};
-    let mut retries = 1u8;
-    loop {
-        let (frame, status) = match side.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                (Some(frame), WebAcquireStatus::Ready)
-            }
-            wgpu::CurrentSurfaceTexture::Timeout => (None, WebAcquireStatus::Timeout),
-            wgpu::CurrentSurfaceTexture::Occluded => (None, WebAcquireStatus::Occluded),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                (None, WebAcquireStatus::OutdatedOrLost)
-            }
-            wgpu::CurrentSurfaceTexture::Validation => (None, WebAcquireStatus::Validation),
-        };
-        match web_acquire_action(status, retries) {
-            WebAcquireAction::UseTexture => return Ok(frame.expect("ready acquisition carries texture")),
-            WebAcquireAction::ReconfigureAndRetry => {
-                configure_surface(side);
-                if !can_draw(side) {
-                    return Err(crate::window::Missed::Occluded);
-                }
-                retries -= 1;
-            }
-            WebAcquireAction::Miss(missed) => return Err(missed),
-        }
-    }
-}
-
 /// GPU frame resources prepared before encoding and submission.
 pub(super) struct PreparedGpu {
     frame: wgpu::SurfaceTexture,
     encoder: wgpu::CommandEncoder,
     size: (u32, u32),
-    armed_cycle: bool,
+    armed_loop: bool,
     pub(super) pose_only: bool,
     pub(super) encoded_present_frame_id: Option<crate::present::FrameId>,
     part: Option<Vec<[i32; 4]>>,
@@ -491,7 +331,7 @@ pub(super) fn prepare_gpu_pose_frame(
         frame,
         encoder,
         size,
-        armed_cycle: false,
+        armed_loop: false,
         pose_only: true,
         encoded_present_frame_id,
         part: None,
@@ -503,14 +343,14 @@ pub(super) fn prepare_gpu_pose_frame(
 }
 
 /// Uploads dirty images, registers the renderer's frame wake, plans retained partial damage (or a
-/// cycle-only frame when `tick` applies), and opens the command encoder.
+/// loop-only `Renderer::arm_loop` frame when `looped` applies), and opens the command encoder.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_gpu_frame(
     side: &mut GpuSide,
     rt: &mut RuntimeCore,
     frame: wgpu::SurfaceTexture,
     readback: bool,
-    tick: bool,
+    looped: Option<Vec<u32>>,
     compositor_draws_own: bool,
     encoded_present_frame_id: Option<crate::present::FrameId>,
     stage_pose_arm: impl FnOnce(&mut GpuSide, &mut RuntimeCore, (u32, u32), bool, bool) -> bool,
@@ -522,10 +362,17 @@ pub(super) fn prepare_gpu_frame(
     side.renderer.prepare_surfaces(&side.gpu.device, &side.gpu.queue, &rt.surfaces, size);
     side.renderer.set_frame_wake(rt.live_wake());
     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
-    // A loop-only step (`runtime/paint/cycle.rs`) writes only the dots it changed; any other frame
-    // diffs against the previous instance list (`Damage::plan`) and redraws only changed regions
-    // into the renderer's retained texture, then copies or blits it to the canvas.
-    let (paint, slots) = rt.cycle_paint();
+    // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so
+    // `Uploads::patched_loop_stream_matches` validates the stream generation (matching native
+    // `window/host/render.rs`).
+    let paint = rt.paint_count();
+    let is_loop = looped.is_some();
+    side.renderer.next_instances_with_prefix(
+        paint,
+        looped.clone(),
+        rt.upload_prefix_proof(is_loop),
+        &rt.instances,
+    );
     let copy_dst = side.config.usage.contains(wgpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
@@ -533,44 +380,65 @@ pub(super) fn prepare_gpu_frame(
     #[cfg(feature = "web-video")]
     let in_place = in_place && rt.surfaces.is_empty();
     let fade_stops = rt.fade_stops();
-    let pose_arming = stage_pose_arm(side, rt, size, images_changed, tick);
-    let (armed_cycle, part, whole_why) = if pose_arming {
+    let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+    let pose_arming = stage_pose_arm(side, rt, size, images_changed, is_loop);
+    let (armed_loop, part, whole_why) = if pose_arming {
         side.damage.reset();
         (false, None, Some("retained pose arm"))
     } else {
-        // A spliced versioned shape keeps its indices, so it goes through `Damage::plan`, which diffs
-        // the full list and unions old and new bounds; the CPU still skips view, commit, layout, paint.
-        let cycle_ok = tick
-            && in_place
-            && !rt.cycle_shape_spliced()
-            && side.renderer.core.held_instances(paint, rt.instances.len()).is_some()
-            && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops).is_ok();
-        let armed_cycle = cycle_ok
-            && side.renderer.arm_cycle(
-                &side.gpu.device,
-                &side.gpu.queue,
-                paint,
-                &rt.instances,
-                &slots,
-                rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                size,
-                side.config.format,
-                copy_dst,
-            ).is_ok();
-        let (part, whole_why) = if armed_cycle {
-            let rects = slots.iter().filter_map(|&slot| {
-                let [x, y, w, h] = rt.instances.get(slot as usize)?.rect;
-                (w > 0.0 && h > 0.0).then(|| [
-                    x.floor().max(0.0) as i32,
-                    y.floor().max(0.0) as i32,
-                    (x + w).ceil().min(size.0 as f32) as i32,
-                    (y + h).ceil().min(size.1 as f32) as i32,
-                ])
-            }).collect();
-            (Some(rects), None)
+        let loop_ok = looped.as_deref().is_some_and(|patched| {
+            in_place
+                && side
+                    .damage
+                    .can_patch_loop(
+                        side.renderer.last_instances(),
+                        &rt.instances,
+                        patched,
+                        size,
+                        clear,
+                        swap,
+                        atlas,
+                        fade_stops,
+                    )
+                    .is_ok()
+        });
+        let armed_rects = if loop_ok {
+            looped.as_deref().and_then(|patched| {
+                side.renderer
+                    .arm_loop(
+                        &side.gpu.device,
+                        &side.gpu.queue,
+                        paint,
+                        &rt.instances,
+                        patched,
+                        clear,
+                        size,
+                        side.config.format,
+                        copy_dst,
+                    )
+                    .ok()
+            })
         } else {
-            let skip_prefix = side.renderer.damage_skip_prefix(rt.upload_prefix_proof(false), &rt.instances);
-            match side.damage.plan_with_prefix(side.renderer.last_instances(), &rt.instances, size, rt.clear_color_for([size.0 as f32, size.1 as f32]), swap, atlas, fade_stops, in_place, skip_prefix, false) {
+            None
+        };
+        if let Some(rects) = armed_rects {
+            (true, Some(rects), None)
+        } else {
+            let skip_prefix = side
+                .renderer
+                .damage_skip_prefix(rt.upload_prefix_proof(is_loop), &rt.instances);
+            match side.damage.plan_with_prefix(
+                side.renderer.last_instances(),
+                &rt.instances,
+                size,
+                clear,
+                swap,
+                atlas,
+                fade_stops,
+                in_place,
+                skip_prefix,
+                false,
+            ) {
                 crate::window::damage::Plan::All(why) => {
                     let reason = if images_changed {
                         "image"
@@ -579,7 +447,7 @@ pub(super) fn prepare_gpu_frame(
                     } else {
                         why
                     };
-                    (None, Some(reason))
+                    (false, None, Some(reason))
                 }
                 crate::window::damage::Plan::Part { draw, present } => {
                     side.renderer.arm_damage_culled(
@@ -587,20 +455,18 @@ pub(super) fn prepare_gpu_frame(
                         &side.gpu.queue,
                         &rt.instances,
                         &draw,
-                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
+                        clear,
                         size,
                         side.config.format,
                         copy_dst,
                     );
-                    (Some(present), None)
+                    (false, Some(present), None)
                 }
             }
-        };
-        (armed_cycle, part, whole_why)
+        }
     };
-    side.renderer.next_instances_with_prefix(paint, armed_cycle.then_some(slots), rt.upload_prefix_proof(armed_cycle), &rt.instances);
     let encoder = side.gpu.device.create_command_encoder(&Default::default());
-    PreparedGpu { frame, encoder, size, armed_cycle, pose_only: false, encoded_present_frame_id, part, whole_why, readback, copy: None, capture: None }
+    PreparedGpu { frame, encoder, size, armed_loop, pose_only: false, encoded_present_frame_id, part, whole_why, readback, copy: None, capture: None }
 }
 
 /// Encodes the UI or custom compositor pass (plus optional hand-over drift readback copy) into
@@ -619,7 +485,7 @@ pub(super) fn encode_gpu_frame(
         format: (side.renderer.format() != side.config.format).then_some(side.renderer.format()),
         ..Default::default()
     });
-    let comp_animating = if app.has_compositor() && !prepared.armed_cycle && !prepared.pose_only {
+    let comp_animating = if app.has_compositor() && !prepared.armed_loop && !prepared.pose_only {
         app.render_compositor(CompositorFrame {
             device: &side.gpu.device,
             queue: &side.gpu.queue,
@@ -780,19 +646,4 @@ fn finish_capture(
     if let Some(device) = poll_device {
         poll_until_done(device, &done, Instant::now() + FINISH_LIMIT);
     }
-}
-
-/// Attaches an externally supplied [`Gpu`] (`App::with_gpu`) to `canvas`, verifying the device is
-/// live and its adapter can present to the canvas surface.
-pub(super) fn adopt_canvas_gpu(gpu: Gpu, canvas: &web_sys::HtmlCanvasElement) -> Result<ReadyGpu, String> {
-    if gpu.is_lost() {
-        return Err("the provided GPU device was lost before the canvas opened".into());
-    }
-    let surface = gpu.instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
-        .map_err(|e| format!("the provided GPU instance could not create a canvas surface: {e}"))?;
-    if !gpu.adapter.is_surface_supported(&surface) {
-        let info = gpu.adapter.get_info();
-        return Err(format!("the provided GPU adapter ({}, {:?}) cannot present to this canvas surface", info.name, info.backend));
-    }
-    Ok(ReadyGpu { gpu, surface, renderer: None })
 }

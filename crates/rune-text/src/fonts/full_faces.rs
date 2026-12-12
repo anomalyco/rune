@@ -326,30 +326,58 @@ fn commit_blob_into(
     (families, added)
 }
 
-/// Hands over a batch of faces atomically: measurement uses them from now on, and every text
-/// system from its next frame. Returns the deduplicated family names registered across the batch.
+/// Decodes a single owned font buffer (dropping the compressed WOFF2 input before returning the
+/// uncompressed SFNT `Vec<u8>`) and wraps it zero-copy in a `fontique::Blob`.
+fn decode_owned_face_to_blob(raw: Vec<u8>, max_bytes: usize) -> Option<(u64, Blob<u8>)> {
+    if raw.is_empty() || raw.len() > max_bytes {
+        return None;
+    }
+    let sfnt = if super::woff2::is_woff2(&raw) {
+        let decoded = super::woff2::decode_woff2_for_registration(&raw, max_bytes)?;
+        drop(raw);
+        decoded
+    } else {
+        raw
+    };
+    let hash = content_hash(&sfnt);
+    Some((hash, Blob::new(Arc::new(sfnt))))
+}
+
+/// Registers a single runtime-arrived face immediately (decoding WOFF2 in place and dropping any
+/// temporary buffer before returning), returning its family names and whether it was newly added.
+#[doc(hidden)]
+pub fn arrive_one(raw: Vec<u8>) -> (Vec<String>, bool) {
+    let Some((hash, blob)) = decode_owned_face_to_blob(raw, MAX_FONT_BYTES) else {
+        return (Vec::new(), false);
+    };
+    let existing = {
+        let arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
+        arrived.find(hash, blob.data()).map(<[String]>::to_vec)
+    };
+    if let Some(existing) = existing {
+        return (existing, false);
+    }
+    commit_blob_into(&ARRIVED, &COUNT, hash, blob, RegisterMode::Replace)
+}
+
+/// Hands over a batch of faces atomically: decodes and inserts each face one at a time (dropping
+/// each temporary compressed or duplicate buffer before decoding the next) and publishes the new
+/// count once so every text system sees the whole batch together on its next frame. Returns the
+/// deduplicated family names registered across the batch.
 #[doc(hidden)]
 pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
-    let mut prepared: Vec<(u64, Blob<u8>, Vec<String>)> = Vec::with_capacity(faces.len());
     let mut names: Vec<String> = Vec::new();
+    let mut any_added = false;
     for raw in faces {
-        let Some(raw) = super::woff2::decode_if_woff2(Arc::from(raw), MAX_FONT_BYTES) else {
+        let Some((hash, blob)) = decode_owned_face_to_blob(raw, MAX_FONT_BYTES) else {
             continue;
         };
-        let hash = content_hash(&raw);
-        if let Some((_, _, existing)) = prepared.iter().find(|(h, b, _)| *h == hash && b.data() == raw.as_ref()) {
-            for name in existing {
-                if !names.contains(name) {
-                    names.push(name.clone());
-                }
-            }
-            continue;
-        }
         let existing = {
-            let guard = ARRIVED.lock();
-            guard.ok().and_then(|arrived| arrived.find(hash, &raw).map(<[String]>::to_vec))
+            let Ok(arrived) = ARRIVED.lock() else { return Vec::new() };
+            arrived.find(hash, blob.data()).map(<[String]>::to_vec)
         };
         if let Some(existing) = existing {
+            drop(blob);
             for name in existing {
                 if !names.contains(&name) {
                     names.push(name);
@@ -357,28 +385,23 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
             }
             continue;
         }
-        let blob = Blob::new(Arc::new(raw));
         let families = extract_families(&blob);
         if families.is_empty() {
+            drop(blob);
             continue;
         }
-        for name in &families {
-            if !names.contains(name) {
-                names.push(name.clone());
+        let Ok(mut arrived) = ARRIVED.lock() else { return Vec::new() };
+        let (registered, added) = arrived.insert(hash, blob, families, RegisterMode::Replace);
+        any_added |= added;
+        drop(arrived);
+        for name in registered {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
-        prepared.push((hash, blob, families));
-    }
-    if prepared.is_empty() {
-        return names;
-    }
-    let Ok(mut arrived) = ARRIVED.lock() else { return Vec::new() };
-    let mut any_added = false;
-    for (hash, blob, families) in prepared {
-        let (_, added) = arrived.insert(hash, blob, families, RegisterMode::Replace);
-        any_added |= added;
     }
     if any_added {
+        let arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
         COUNT.store(arrived.faces.len(), Ordering::Release);
     }
     names

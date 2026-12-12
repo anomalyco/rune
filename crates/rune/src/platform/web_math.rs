@@ -771,6 +771,9 @@ pub(crate) fn step_resize_redraw(state: &mut ResizeRedraw, event: ResizeRedrawEv
 #[cfg(test)]
 #[path = "web_math_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "web_math_dpr_tests.rs"]
+mod dpr_tests;
 
 #[cfg(test)]
 #[path = "web_startup_tests.rs"]

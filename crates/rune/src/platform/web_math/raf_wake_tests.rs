@@ -256,3 +256,150 @@ fn occluded_canvas_app_wake_runs_covered_while_visible_and_triggers_catch_up_red
     assert!(web_canvas_wake_covered(WebRafState::Armed, true, false));
     assert!(web_canvas_wake_covered(WebRafState::Armed, false, true));
 }
+#[test]
+fn frame_cap_defers_unsteered_web_redraws_and_lifts_on_input_or_focus() {
+    use std::time::Duration;
+    use crate::app::ambient_period_from_fps;
+
+    let t0 = crate::time::now();
+    let p60 = ambient_period_from_fps(60.0);
+    let p30 = ambient_period_from_fps(30.0);
+    let mut cap = FrameCap::new(p60, p30, true);
+    let mut raf = WebRafState::Idle;
+
+    // First frame is allowed immediately.
+    assert_eq!(
+        request_web_redraw_capped(&mut raf, &mut cap, t0),
+        Effects::one(WebRafEffect::RequestRedraw),
+    );
+    assert_eq!(raf, WebRafState::Armed);
+
+    // Frame presents at t0 + 4 ms; 8 ms later (120 Hz) another unsteered frame is deferred under 60 Hz cap.
+    let _ = step_web_raf(&mut raf, WebRafEvent::RedrawDelivered);
+    cap.note_presented(t0, t0 + Duration::from_millis(4));
+    let t_early = t0 + Duration::from_millis(8);
+    assert!(request_web_redraw_capped(&mut raf, &mut cap, t_early).is_empty());
+    assert_eq!(raf, WebRafState::Idle);
+    assert!(cap.deferred());
+
+    // `plan_canvas_wake_with_cap` schedules `WaitUntil` at the cap deadline instead of spinning.
+    let cap_due_s = cap
+        .deadline(t_early)
+        .expect("deferred cap deadline")
+        .saturating_duration_since(t0)
+        .as_secs_f64();
+    let action = plan_canvas_wake_with_cap(
+        raf,
+        false,
+        false,
+        None,
+        Some(cap_due_s),
+        Some(10.0),
+        Some(cap_due_s),
+        0.008,
+        0.008,
+    );
+    assert_eq!(action, CanvasWakeAction::WaitUntil(cap_due_s));
+
+    // When unfocused, the 30 Hz unfocused cap supersedes 60 Hz ambient cap.
+    assert!(!cap.set_focused(false));
+    let unfocused_due = cap.next_allowed_at(t_early).expect("unfocused 30 Hz deferral");
+    assert!(unfocused_due.saturating_duration_since(t0) >= Duration::from_millis(32));
+
+    // Live user input lifts the cap immediately and releases the deferred redraw.
+    assert!(cap.note_input(t_early));
+    assert_eq!(
+        request_web_redraw_capped(&mut raf, &mut cap, t_early),
+        Effects::one(WebRafEffect::RequestRedraw),
+    );
+    assert_eq!(raf, WebRafState::Armed);
+}
+
+#[test]
+fn resting_timer_and_quiet_app_wake_plans_skip_noop_raf_and_invalidation() {
+    // Rest-only timer wake (neither cap_due nor runtime_due) never requests a redraw.
+    assert_eq!(decide_web_timer_wake(false, false, None), WebTimerWakeAction::NoRedraw);
+    // Deferred FrameCap due always requests uncapped redraw.
+    assert_eq!(
+        decide_web_timer_wake(true, false, None),
+        WebTimerWakeAction::RequestRedrawUncapped,
+    );
+    // Pre-rAF resting poll that reported no UI change skips rAF completely.
+    assert_eq!(decide_web_timer_wake(false, true, Some(false)), WebTimerWakeAction::NoRedraw);
+    // Pre-rAF resting poll that changed state requests a capped redraw.
+    assert_eq!(
+        decide_web_timer_wake(false, true, Some(true)),
+        WebTimerWakeAction::RequestRedrawCapped,
+    );
+    // Non-resting runtime timer wake (motion/loop) requests a capped redraw.
+    assert_eq!(
+        decide_web_timer_wake(false, true, None),
+        WebTimerWakeAction::RequestRedrawCapped,
+    );
+
+    // Plain visible Wake::App with no updates and no host change enters TryQuietAppPoll
+    // (avoiding unconditional commit.dirty = true).
+    assert_eq!(
+        plan_web_app_wake(WebAppWakeInput {
+            is_app_wake: true,
+            covered: false,
+            host_changed: false,
+            had_updates: false,
+            updates_changed: false,
+            compositor_animating: false,
+        }),
+        WebAppWakePlan::TryQuietAppPoll,
+    );
+
+    // No-op update_if batch stays completely quiet.
+    assert_eq!(
+        plan_web_app_wake(WebAppWakeInput {
+            is_app_wake: true,
+            covered: false,
+            host_changed: false,
+            had_updates: true,
+            updates_changed: false,
+            compositor_animating: false,
+        }),
+        WebAppWakePlan::QuietNoOp,
+    );
+
+    // Real update_if change redraws without extra invalidate().
+    assert_eq!(
+        plan_web_app_wake(WebAppWakeInput {
+            is_app_wake: true,
+            covered: false,
+            host_changed: false,
+            had_updates: true,
+            updates_changed: true,
+            compositor_animating: false,
+        }),
+        WebAppWakePlan::Redraw { invalidate: false },
+    );
+
+    // Host-side change (arrived font / color scheme) redraws with invalidate = true.
+    assert_eq!(
+        plan_web_app_wake(WebAppWakeInput {
+            is_app_wake: true,
+            covered: false,
+            host_changed: true,
+            had_updates: false,
+            updates_changed: false,
+            compositor_animating: false,
+        }),
+        WebAppWakePlan::Redraw { invalidate: true },
+    );
+
+    // Covered Wake::App runs covered_wake without unconditional invalidate().
+    assert_eq!(
+        plan_web_app_wake(WebAppWakeInput {
+            is_app_wake: true,
+            covered: true,
+            host_changed: false,
+            had_updates: false,
+            updates_changed: false,
+            compositor_animating: false,
+        }),
+        WebAppWakePlan::Redraw { invalidate: false },
+    );
+}

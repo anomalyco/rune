@@ -42,6 +42,8 @@ pub(super) struct PendingApp {
     pub(super) srgb_blend: bool,
     pub(super) keep_awake: bool,
     pub(super) confirm_leave: bool,
+    pub(super) ambient_period: Option<std::time::Duration>,
+    pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -122,6 +124,8 @@ pub(super) trait WebApp {
     fn install_state_notify(&mut self, _notify: Box<dyn Fn(u64)>) {}
     fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> { Vec::new() }
     fn run_on_quit(&mut self);
+    fn run_on_rest(&mut self) -> bool { false }
+    fn run_on_active_trim(&mut self) -> bool { false }
     #[cfg(debug_assertions)]
     fn save_dev_state(&mut self) -> Option<Vec<u8>>;
 }
@@ -146,6 +150,14 @@ impl dyn WebApp + '_ {
 
     pub(super) fn poll_hidden(&mut self) -> bool {
         self.driver(|rt, app| rt.poll_hidden(app))
+    }
+
+    pub(super) fn resting_wake(&mut self) -> Option<bool> {
+        self.driver(|rt, app| rt.resting_wake(app))
+    }
+
+    pub(super) fn app_wake(&mut self) -> Option<bool> {
+        self.driver(|rt, app| rt.app_wake(app))
     }
 
     pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
@@ -331,6 +343,8 @@ pub(super) struct TypedWebApp<S: 'static> {
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     on_quit: Option<fn(&mut S, &mut crate::Tx)>,
+    on_rest: Option<fn(&mut S, &mut crate::Tx) -> bool>,
+    on_active_trim: Option<fn(&mut S, &mut crate::Tx) -> bool>,
     unsupported_islands_reason: &'static str,
     #[cfg(debug_assertions)]
     dev_state: Option<crate::app::DevState<S>>,
@@ -352,6 +366,8 @@ impl<S: 'static> TypedWebApp<S> {
         let srgb_blend = app.runtime.srgb_blend;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
         let on_quit = app.on_quit;
+        let on_rest = app.on_rest;
+        let on_active_trim = app.on_active_trim;
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
             let observability = crate::frame::stage::new_host_observability(app.observability.take(), window_key.as_deref());
@@ -406,6 +422,8 @@ impl<S: 'static> TypedWebApp<S> {
                     compositor,
                     on_frame_drawn,
                     on_quit,
+                    on_rest,
+                    on_active_trim,
                     unsupported_islands_reason,
                     #[cfg(debug_assertions)]
                     dev_state,
@@ -461,6 +479,8 @@ impl<S: 'static> TypedWebApp<S> {
         let srgb_blend = app.runtime.srgb_blend;
         let keep_awake = app.keep_awake;
         let confirm_leave = app.confirm_leave;
+        let ambient_period = app.ambient_period;
+        let unfocused_period = app.unfocused_period;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -501,6 +521,8 @@ impl<S: 'static> TypedWebApp<S> {
             srgb_blend,
             keep_awake,
             confirm_leave,
+            ambient_period,
+            unfocused_period,
             cpu_first,
             gpu_loss_policy,
             font_urls,
@@ -602,6 +624,16 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
             self.rt.update(f);
         });
+    }
+
+    fn run_on_rest(&mut self) -> bool {
+        let Some(f) = self.on_rest else { return false };
+        self.rt.update_if(f)
+    }
+
+    fn run_on_active_trim(&mut self) -> bool {
+        let Some(f) = self.on_active_trim else { return false };
+        self.rt.update_if(f)
     }
 
     #[cfg(debug_assertions)]

@@ -18,45 +18,32 @@
 //! `wasm32` has no `TrimUnused` sweep, so there the stamp field doesn't exist and the helpers
 //! are no-ops.
 
-/// Seconds a proven-cold memo entry stays cached before the native `TrimUnused` sweep drops it.
+/// Seconds a proven-cold memo entry stays cached before the `TrimUnused` sweep drops it.
 /// Desktop keeps recently visited tabs warm for 360 s across active 30 s sweeps; `wasm32` and
 /// mobile (`ios`, `android`) keep the tighter 15 s ceiling.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const COLD_MAX_AGE_SECS: f64 = 360.0;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const COLD_MAX_AGE_SECS: f64 = 15.0;
 
 /// The unset stamp of a live (or never-stamped) entry.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) const UNSET: f64 = f64::NAN;
 
 /// Clears `e`'s cold stamp on a live, revive or insert path.
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(super) fn clear(e: &mut super::Entry) {
     e.cold_at_s = UNSET;
 }
 
-#[cfg(target_arch = "wasm32")]
-#[inline]
-pub(super) fn clear(_: &mut super::Entry) {}
-
 /// Stamps `e` on its first live -> cold transition. A non-finite reading leaves it unstamped,
 /// so the entry never age-expires (caps, the commit grace window and rest still bound it).
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(super) fn stamp(e: &mut super::Entry, now_s: f64) {
     e.cold_at_s = if now_s.is_finite() { now_s } else { UNSET };
 }
 
-#[cfg(target_arch = "wasm32")]
-#[inline]
-pub(super) fn stamp(_: &mut super::Entry, _: f64) {}
-
 /// Whether a stamp taken at `cold_at_s` is at least `max_age_s` old at `now_s`. Unset stamps,
 /// non-finite readings and a clock that reads earlier than the stamp are never aged.
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(super) fn aged(cold_at_s: f64, now_s: f64, max_age_s: f64) -> bool {
     if !now_s.is_finite() || !cold_at_s.is_finite() {
@@ -67,7 +54,6 @@ pub(super) fn aged(cold_at_s: f64, now_s: f64, max_age_s: f64) -> bool {
 }
 
 /// Unused by the last applied commit and already moved to the cold grace window.
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn proven_cold(e: &super::Entry, live_since: u64) -> bool {
     e.cold_since != 0 && e.pass < live_since
@@ -76,12 +62,7 @@ fn proven_cold(e: &super::Entry, live_since: u64) -> bool {
 impl super::MemoCache {
     /// Seconds an unmounted cold memo or parked virtual table stays cached before age expiry drops
     /// it (360 s on desktop; 15 s on `wasm32`, `ios`, and `android`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) const COLD_MAX_AGE_SECS: f64 = self::COLD_MAX_AGE_SECS;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl super::MemoCache {
 
     /// Whether a clock stamp `stamped_s` is at least `max_age_s` old at `now_s`.
     #[inline]

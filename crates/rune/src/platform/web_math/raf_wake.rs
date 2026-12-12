@@ -7,7 +7,10 @@
 //! `ControlFlow::WaitUntil` (`setTimeout` / `AbortController`) at 120 Hz, while arming
 //! `ControlFlow::WaitUntil` immediately on idle settle, tab hide, suspension, or occlusion.
 
+use rune_present::pacing::frame_cap::{FrameCap, FrameCapDecision};
+
 use crate::machine::Effects;
+use crate::time::Instant;
 
 /// Explicit rAF wake and occlusion state for one web canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,6 +180,158 @@ pub(crate) fn plan_canvas_wake(
         }
         WebRafState::Occluded { .. } => unreachable!("handled by web_timer_wake_covered"),
     }
+}
+
+/// Requests a browser rAF redraw gated by `cap` (`App::ambient_fps` / `App::unfocused_fps`).
+///
+/// While `raf` is `Idle`, `FrameCap::request_at(now)` either admits the redraw immediately
+/// (transitioning `Idle -> Armed` and returning `WebRafEffect::RequestRedraw`) or defers it
+/// (`cap.deferred() == true`, returning no effect so `about_to_wait` arms `ControlFlow::WaitUntil`).
+/// Duplicate asks while `Armed` or `Occluded` bypass the cap without overwriting deferral state.
+#[inline]
+pub(crate) fn request_web_redraw_capped(
+    raf: &mut WebRafState,
+    cap: &mut FrameCap,
+    now: Instant,
+) -> Effects<WebRafEffect> {
+    if *raf == WebRafState::Idle && matches!(cap.request_at(now), FrameCapDecision::Defer { .. }) {
+        return Effects::none();
+    }
+    step_web_raf(raf, WebRafEvent::RequestRedraw)
+}
+
+/// Evaluates how `about_to_wait` should schedule one canvas's wake deadline when `FrameCap`
+/// deferral and visible `Rest` idle-trim deadlines are present alongside runtime timers.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn plan_canvas_wake_with_cap(
+    raf: WebRafState,
+    hidden: bool,
+    suspended: bool,
+    runtime_deadline: Option<f64>,
+    cap_deadline: Option<f64>,
+    rest_deadline: Option<f64>,
+    cap_next_allowed: Option<f64>,
+    elapsed: f64,
+    polled_at: f64,
+) -> CanvasWakeAction {
+    if web_timer_wake_covered(raf, hidden, suspended) {
+        return match runtime_deadline {
+            Some(d) => CanvasWakeAction::WaitUntil(super::web_hidden_timer_target(d, polled_at)),
+            None => CanvasWakeAction::WaitOnly,
+        };
+    }
+    match raf {
+        WebRafState::Armed => CanvasWakeAction::WaitOnly,
+        WebRafState::Idle => {
+            if cap_deadline.is_some_and(|d| d <= elapsed) {
+                return CanvasWakeAction::RequestRedraw;
+            }
+            let clamped_runtime = runtime_deadline.map(|d| match cap_next_allowed {
+                Some(next) if next > d => next,
+                _ => d,
+            });
+            if clamped_runtime.is_some_and(|d| d <= elapsed) {
+                return CanvasWakeAction::RequestRedraw;
+            }
+            let earliest = [clamped_runtime, cap_deadline, rest_deadline]
+                .into_iter()
+                .flatten()
+                .min_by(f64::total_cmp);
+            match earliest {
+                Some(target) => CanvasWakeAction::WaitUntil(target),
+                None => CanvasWakeAction::WaitOnly,
+            }
+        }
+        WebRafState::Occluded { .. } => unreachable!("handled by web_timer_wake_covered"),
+    }
+}
+
+/// What `new_events(ResumeTimeReached)` should do for a visible, unoccluded canvas after stepping
+/// `Rest` and checking `FrameCap::take_due`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebTimerWakeAction {
+    /// Only `Rest` fired or a resting `poll_alone` reported no change: skip rAF completely.
+    NoRedraw,
+    /// A deferred `FrameCap` deadline arrived: request rAF immediately (uncapped).
+    RequestRedrawUncapped,
+    /// Runtime work or a non-quiet poll wants a frame: request rAF through `FrameCap`.
+    RequestRedrawCapped,
+}
+
+/// Decides whether a visible `ResumeTimeReached` timer wake needs a browser rAF redraw.
+///
+/// `resting_poll` is `Some(wants_frame)` when the canvas was resting and `RuntimeCore::resting_wake`
+/// ran pre-rAF `poll_alone`, or `None` when non-resting work (animation, loop, live value, input)
+/// or no due runtime timer was present.
+#[inline]
+pub(crate) const fn decide_web_timer_wake(
+    cap_due: bool,
+    runtime_due: bool,
+    resting_poll: Option<bool>,
+) -> WebTimerWakeAction {
+    if cap_due {
+        return WebTimerWakeAction::RequestRedrawUncapped;
+    }
+    if !runtime_due {
+        return WebTimerWakeAction::NoRedraw;
+    }
+    match resting_poll {
+        Some(false) => WebTimerWakeAction::NoRedraw,
+        Some(true) | None => WebTimerWakeAction::RequestRedrawCapped,
+    }
+}
+
+/// Inputs classifying a `Wake::App` / `Wake::Start` / `Wake::Ready` turn for `QuietOrigin::App`
+/// parity (avoiding unconditional `commit.dirty = true` and rAF churn when `app.poll()` has no diff).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebAppWakeInput {
+    /// True only for `Wake::App` (false for `Wake::Start` / `Wake::Ready`).
+    pub(crate) is_app_wake: bool,
+    /// Whether the canvas is hidden, suspended, or occluded.
+    pub(crate) covered: bool,
+    /// External host-side change arrived (subtree readback, clipboard, capture, share, in-canvas,
+    /// color scheme, arrived fonts, native-view focus, or configure retry).
+    pub(crate) host_changed: bool,
+    /// At least one `AppHandle::update` / `update_if` closure was drained.
+    pub(crate) had_updates: bool,
+    /// Drained updates dirtied view/patch/commit state (or runtime was already stale).
+    pub(crate) updates_changed: bool,
+    /// A custom compositor is actively animating.
+    pub(crate) compositor_animating: bool,
+}
+
+/// Execution plan for a `Wake::App` turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebAppWakePlan {
+    /// Only no-op `update_if` closures ran: no invalidation, no `frame_touch`, no redraw.
+    QuietNoOp,
+    /// Plain visible `Wake::App` with no host change or updates: run `RuntimeCore::app_wake`
+    /// (`poll_alone`) first and skip invalidation, `frame_touch`, and rAF when it returns `Some(false)`.
+    TryQuietAppPoll,
+    /// Real work arrived: mark `frame_touch` full, invalidate only when `invalidate` is true, and
+    /// schedule a redraw (or run `covered_wake` when covered).
+    Redraw { invalidate: bool },
+}
+
+/// Classifies a `Wake::App` turn without unconditionally setting `commit.dirty = true`.
+#[inline]
+pub(crate) const fn plan_web_app_wake(input: WebAppWakeInput) -> WebAppWakePlan {
+    if input.host_changed || input.compositor_animating || !input.is_app_wake {
+        return WebAppWakePlan::Redraw {
+            invalidate: input.host_changed && !input.had_updates,
+        };
+    }
+    if input.had_updates {
+        if input.updates_changed {
+            return WebAppWakePlan::Redraw { invalidate: false };
+        }
+        return WebAppWakePlan::QuietNoOp;
+    }
+    if input.covered {
+        return WebAppWakePlan::Redraw { invalidate: false };
+    }
+    WebAppWakePlan::TryQuietAppPoll
 }
 
 #[cfg(test)]

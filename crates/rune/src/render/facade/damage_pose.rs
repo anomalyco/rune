@@ -49,14 +49,13 @@ impl Renderer {
             blit: ScrollBlit, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32),
             format: wgpu::TextureFormat, copy_dst: bool
         ) -> bool;
-        #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+        #[cfg_attr(not(test), allow(dead_code))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_cycle(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64,
             instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32),
             format: wgpu::TextureFormat, copy_dst: bool
         ) -> Result<(), &'static str>;
-        #[cfg(not(target_arch = "wasm32"))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_loop(
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64,

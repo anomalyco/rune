@@ -1113,7 +1113,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('display'), 'block');
         assert.equal(props.get('width'), '100%');
         assert.equal(props.get('height'), '560px');
-        assert.equal(props.get('touch-action'), 'pinch-zoom');
+        assert.equal(props.get('touch-action'), 'none');
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');

@@ -327,7 +327,6 @@ impl CommitState {
         self.apply_scratch.prev_summary.invalidate();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         self.memo.trim_unused(now_s);
         self.retained.trim_unused();

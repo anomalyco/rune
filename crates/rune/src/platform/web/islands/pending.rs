@@ -24,6 +24,8 @@ pub(crate) struct PendingIsland {
     pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
     pub(super) confirm_leave: bool,
+    pub(super) ambient_period: Option<std::time::Duration>,
+    pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
@@ -93,6 +95,8 @@ pub(crate) fn pending_from_app<S: 'static>(
     let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
     let confirm_leave = app.confirm_leave;
+    let ambient_period = app.ambient_period;
+    let unfocused_period = app.unfocused_period;
     let gpu_loss_policy = app.gpu_loss_policy;
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
@@ -130,6 +134,8 @@ pub(crate) fn pending_from_app<S: 'static>(
         preserve_host_focus,
         keep_awake,
         confirm_leave,
+        ambient_period,
+        unfocused_period,
         gpu_loss_policy,
         font_urls,
         late_font_urls,
@@ -202,6 +208,8 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         preserve_host_focus,
         keep_awake,
         confirm_leave: false,
+        ambient_period: None,
+        unfocused_period: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),
