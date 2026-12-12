@@ -589,3 +589,262 @@ fn remount_falls_back_when_selection_frozen_text_or_anchor_is_inside_scrollport(
         }
     }
 }
+
+#[test]
+fn exterior_anchored_fit_popover_preserves_and_reindexes_style_on_resize_after_bounded_remount() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                400,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), i| {
+                    row()
+                        .w_full()
+                        .h(if i % 3 == 0 { 44.0 } else { 28.0 })
+                        .child(text(format!("Row {i}")).font(TextStyle::new(13.0, 400.0)))
+                },
+            );
+        let main = col()
+            .key("main-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(row().key("hdr").w_full().h(32.0).child(text("Main")))
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .h(220.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            );
+        let sibling = col()
+            .key("sibling-pane")
+            .w(220.0)
+            .h_full()
+            .child(el().key("sib-btn").size(80.0, 24.0).fill(Color::WHITE))
+            .child(
+                col()
+                    .key("sib-pop")
+                    .size(120.0, 400.0)
+                    .fill(Color::WHITE)
+                    .anchored_fit("sib-btn", Side::Bottom, Align::Start, 4.0)
+                    .child(text("Popover").key("sib-pop-lbl")),
+            );
+        row().w_full().h_full().children([main, sibling])
+    }
+
+    let make = || {
+        let mut rt = Runtime::new((), view, (640.0, 300.0), Env::new(true, 1.0));
+        rt.set_wheel_glide(false);
+        rt
+    };
+    let mut rt_cand = make();
+    let mut rt_ref = make();
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    let pop_idx = |rt: &Runtime<()>| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("sib-pop"))
+            .expect("sib-pop node")
+    };
+    let old_pop_idx = pop_idx(&rt_cand);
+    assert!(
+        rect_of(&rt_cand, "sib-pop")[3] < 300.0,
+        "popover must start clamped in 300pt viewport"
+    );
+    assert!(
+        rt_cand
+            .core()
+            .commit
+            .reuse
+            .above_fit_styles
+            .iter()
+            .any(|&(i, _)| i == old_pop_idx),
+        "initial clamp must record old_pop_idx in above_fit_styles"
+    );
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_cross_boundary_reasons = Default::default();
+    let mut index_shifted = false;
+
+    for step in 0..12 {
+        rt_cand.wheel(200.0, 140.0, -140.0);
+        rt_ref.wheel(200.0, 140.0, -140.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (640.0, 300.0),
+            1.0,
+            &format!("reindex-popover step {step}"),
+        );
+        let cur_pop_idx = pop_idx(&rt_cand);
+        if cur_pop_idx != old_pop_idx {
+            index_shifted = true;
+        }
+        if rt_cand.core().commit.layout.supports_subtree_layout() {
+            assert!(
+                rt_cand
+                    .core()
+                    .commit
+                    .reuse
+                    .above_fit_styles
+                    .iter()
+                    .any(|&(i, _)| i == cur_pop_idx),
+                "step {step}: above_fit_styles must preserve and reindex sib-pop ({old_pop_idx} -> {cur_pop_idx})"
+            );
+        }
+    }
+
+    assert!(index_shifted, "scrolling vp must shift trailing sib-pop node index");
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(rt_cand.stats.bounded_remounts > 0);
+        assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
+        assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_bounded"));
+
+        let relayouts0 = rt_cand.stats.relayouts;
+        let rebuilds0 = rt_cand.stats.rebuilds;
+        rt_cand.set_viewport((640.0, 520.0), 1.0);
+        rt_cand.frame(DT);
+        while rt_cand.frame(DT) {}
+
+        assert!(
+            rt_cand.stats.relayouts > relayouts0,
+            "resize must take CommitKind::Relayout"
+        );
+        assert_eq!(
+            rt_cand.stats.rebuilds, rebuilds0,
+            "fixed-height vp resize must not fall back to Rebuild"
+        );
+        let restored_h = rect_of(&rt_cand, "sib-pop")[3];
+        assert!(
+            (restored_h - 400.0).abs() <= 1e-3,
+            "resized popover must restore its original 400pt height, got {restored_h}"
+        );
+        assert!(
+            rt_cand.core().commit.reuse.above_fit_styles.is_empty(),
+            "unclamped popover at 520pt height should leave above_fit_styles empty"
+        );
+    }
+}
+
+#[test]
+fn unkeyed_scrollport_admits_bounded_remount_with_unrelated_frozen_text_sibling() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                360,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), i| {
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .child(text(format!("Unkeyed vp row {i}")).font(TextStyle::new(13.0, 400.0)))
+                },
+            );
+        let sibling = col().w(220.0).h_full().child(
+            text("Frozen Sibling Copy")
+                .key("sib-frozen")
+                .font(TextStyle::new(14.0, 400.0))
+                .selectable(true)
+                .freeze_while_selected(true),
+        );
+        // Intentionally unkeyed scrollport and unkeyed root so scroll_path consists solely of `#N`
+        // segments; unrelated frozen sibling text must not match it.
+        let unkeyed_vp = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list);
+        row().size(640.0, 300.0).children([sibling, unkeyed_vp])
+    }
+
+    let make = || {
+        let mut rt = Runtime::new((), view, (640.0, 300.0), Env::new(true, 1.0));
+        rt.set_wheel_glide(false);
+        rt
+    };
+    let mut rt_cand = make();
+    let mut rt_ref = make();
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    let scroll_node = rt_cand
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.scroll.is_some())
+        .expect("unkeyed scrollport node");
+    assert!(scroll_node.key.is_none(), "scrollport must be unkeyed");
+    assert!(
+        scroll_node
+            .path
+            .as_str()
+            .split('/')
+            .all(|seg| seg.starts_with('#')),
+        "expected purely unkeyed scroll_path, got {:?}",
+        scroll_node.path
+    );
+
+    drag_select(&mut rt_cand, &mut rt_ref, "sib-frozen", 0, 6);
+    assert_eq!(rt_cand.selected_text().as_deref(), Some("Frozen"));
+    assert!(
+        !rt_cand.core().edit.selectable.frozen_texts.is_empty(),
+        "sibling selection must populate frozen_texts"
+    );
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_cross_boundary_reasons = Default::default();
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..12 {
+        rt_cand.wheel(440.0, 180.0, -140.0);
+        rt_ref.wheel(440.0, 180.0, -140.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_eq!(rt_cand.selected_text().as_deref(), Some("Frozen"));
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (640.0, 300.0),
+            1.0,
+            &format!("unkeyed-scrollport-frozen-sibling step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0, "must take Remount");
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "unkeyed scrollport with unrelated frozen sibling must admit bounded remount: {:?}",
+            rt_cand.stats
+        );
+        assert_eq!(rt_cand.stats.remount_cross_boundary_reasons.scrollport_state, 0);
+        assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
+        assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_bounded"));
+    }
+}

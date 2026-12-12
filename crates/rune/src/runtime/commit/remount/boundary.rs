@@ -26,7 +26,7 @@ pub(in crate::runtime) struct RemountBoundaryEnv {
     pub(in crate::runtime) selection_paths: Vec<String>,
     pub(in crate::runtime) has_focus_or_ime_pending: bool,
     pub(in crate::runtime) has_active_flights: bool,
-    pub(in crate::runtime) above_fit_indices: Vec<usize>,
+    pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
     pub(in crate::runtime) spine_motion_scrolls: Vec<NodeId>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_solve: bool,
@@ -268,26 +268,6 @@ fn path_strictly_under(path: &str, ancestor: &str) -> bool {
 #[inline]
 fn path_eq_or_under(path: &str, ancestor: &str) -> bool {
     path == ancestor || path_strictly_under(path, ancestor)
-}
-
-/// Whether a `FrozenMap` key could match a node inside `scroll_path` directly or via
-/// `same_keyed_path` (which ignores unkeyed `#N` segments before the last keyed segment).
-fn frozen_key_touches_scroll(key: &str, scroll_path: &str) -> bool {
-    if path_eq_or_under(key, scroll_path) {
-        return true;
-    }
-    let mut k_keys = key
-        .split('/')
-        .filter(|s| !s.is_empty() && !element_path::is_unkeyed_segment(s));
-    for sk in scroll_path
-        .split('/')
-        .filter(|s| !s.is_empty() && !element_path::is_unkeyed_segment(s))
-    {
-        if k_keys.next() != Some(sk) {
-            return false;
-        }
-    }
-    true
 }
 
 #[inline]
@@ -569,9 +549,8 @@ impl Measurement<'_> {
                 .caret
                 .as_ref()
                 .is_some_and(|(p, _)| path_eq_or_under(p, scroll_path));
-        let frozen_touches_scroll = self
-            .frozen_texts
-            .is_some_and(|fm| fm.keys().any(|k| frozen_key_touches_scroll(k, scroll_path)));
+        let frozen_touches_scroll =
+            self.frozen_texts_touch_scroll(scroll_path, old_scroll_idx, old_scroll_end);
         let selection_touches_scroll = self.selection_touches_scroll(
             &env.selection_paths,
             scroll_path,
@@ -599,7 +578,7 @@ impl Measurement<'_> {
                 on_spine,
                 old_scroll_idx,
                 old_scroll_end,
-                &env.above_fit_indices,
+                &env.above_fit_styles,
             )
             .map_err(Some)?;
         let layout_reads = reads::validate_layout_reads(
@@ -638,6 +617,34 @@ impl Measurement<'_> {
             exterior_overlay_targets,
             deferred_above_keys,
             layout_reads,
+        })
+    }
+
+    /// Whether any active `frozen_texts` entry belongs to `old_scroll_idx..old_scroll_end`
+    /// (matched by full canonical path prefix including unkeyed `#N` segments or by live node
+    /// index inside `old_scroll_idx..old_scroll_end`).
+    fn frozen_texts_touch_scroll(
+        &self,
+        scroll_path: &str,
+        old_scroll_idx: usize,
+        old_scroll_end: usize,
+    ) -> bool {
+        let Some(fm) = self.frozen_texts else {
+            return false;
+        };
+        if fm.is_empty() {
+            return false;
+        }
+        fm.keys().any(|key| {
+            if path_eq_or_under(key, scroll_path) {
+                return true;
+            }
+            self.path_ids
+                .get(key.as_str())
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == key.as_str()))
+                .is_some_and(|idx| (old_scroll_idx..old_scroll_end).contains(&idx))
         })
     }
 
@@ -686,11 +693,11 @@ impl Measurement<'_> {
         on_spine: &[bool],
         old_scroll_idx: usize,
         old_scroll_end: usize,
-        above_fit_indices: &[usize],
+        above_fit_styles: &[(usize, CompactStyle)],
     ) -> Result<Vec<String>, RemountBoundaryBlocker> {
-        if above_fit_indices
+        if above_fit_styles
             .iter()
-            .any(|&i| (old_scroll_idx..old_scroll_end).contains(&i))
+            .any(|&(i, _)| (old_scroll_idx..old_scroll_end).contains(&i))
         {
             return Err(RemountBoundaryBlocker::CrossBoundary(
                 CrossBoundarySubreason::ScrollportState,
@@ -709,7 +716,7 @@ impl Measurement<'_> {
                     CrossBoundarySubreason::AncestorHazard,
                 ));
             }
-            let subreason = if above_fit_indices.contains(&idx) {
+            let subreason = if above_fit_styles.iter().any(|&(i, _)| i == idx) {
                 CrossBoundarySubreason::ScrollportState
             } else {
                 CrossBoundarySubreason::ExteriorHazard
