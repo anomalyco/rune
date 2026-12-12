@@ -1,0 +1,1 @@
+- `El::press` / `press_scale` / `press_offset`: press and release visual feedback now starts on the very first frame even when a tree-mutating commit runs in that frame (such as `Cx::hover_none()` rebuilding on first touch, `poll` updates, `press_on_down`, `on_pressing_change`, or `on_press` click mutations), matching the timing of a steady-tree press and release.
