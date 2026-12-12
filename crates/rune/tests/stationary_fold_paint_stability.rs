@@ -9,8 +9,8 @@
 //!    and vertical destination rects stay 0.00 px invariant with zero horizontal resampling across
 //!    every frame (#6620).
 
-use rune::render::{KIND_GLYPH, KIND_IMAGE};
-use rune::{Cx, El, Env, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, TextStyle, WheelEvent, col, el, row, text};
+use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_RECT, unpack_fade};
+use rune::{Color, Cx, El, Env, GesturePhase, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, TextStyle, WheelEvent, col, el, row, text};
 
 fn sticky_fold_view(open: &bool, _: &mut Cx<bool>) -> El {
     let header = row()
@@ -463,27 +463,30 @@ fn bottom_pinned_reversing_fold_and_empty_body_keep_zero_subpixel_drift() {
 
 #[test]
 fn shared_edge_fold_clip_never_bleeds_into_next_row() {
+    const FOLD_INK: Color = Color { r: 1.0, g: 0.2, b: 0.0, a: 1.0 };
+    const HELD_INK: Color = Color { r: 0.0, g: 0.4, b: 1.0, a: 1.0 };
+
     #[derive(Clone, Copy)]
     struct ClipFoldState {
         open: bool,
         hs: f32,
     }
-    fn line_el(label: &str) -> El {
+    fn line_el(label: &str, color: Color) -> El {
         row()
             .h(28.0)
             .center_y()
-            .child(text(label.to_owned()).font(TextStyle::new(13.0, 440.0).lh(16.0)))
+            .child(text(label.to_owned()).font(TextStyle::new(13.0, 440.0).lh(16.0)).color(color))
     }
     fn clip_fold_view(s: &ClipFoldState, _: &mut Cx<ClipFoldState>) -> El {
         let change = col()
             .w_full()
-            .child(line_el("Above"))
+            .child(line_el("Above", FOLD_INK))
             .children(s.open.then(|| {
                 col()
                     .key("detail")
                     .h(s.hs)
                     .child(el().h(s.hs - 28.0))
-                    .child(line_el("edit abcdefghijklmnopqrstuv").key("tool"))
+                    .child(line_el("edit abcdefghijklmnopqrstuv", FOLD_INK).key("tool"))
             }));
         let rows = col()
             .key("rows")
@@ -502,7 +505,7 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
                     .fold_feather(0.0)
                     .key("change"),
             )
-            .child(col().w_full().child(line_el("Held").key("title")).key("held"))
+            .child(col().w_full().child(line_el("Held", HELD_INK).key("title")).key("held"))
             .child(el().h(68.0));
         col()
             .key("v")
@@ -510,6 +513,13 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
             .scroll(ScrollSpec::stick_bottom())
             .child(rows)
     }
+
+    let is_fold_glyph = |i: &rune::render::Instance| {
+        i.params[1] == KIND_GLYPH && i.fill[0] > 0.5 && i.fill[2] < 0.1
+    };
+    let is_held_glyph = |i: &rune::render::Instance| {
+        i.params[1] == KIND_GLYPH && i.fill[2] > 0.5 && i.fill[0] < 0.1
+    };
 
     for (scale, hs, hz) in [(1.0_f32, 64.0_f32, 60.0_f64), (1.8125, 83.0, 120.0)] {
         let mut r = Runtime::new(
@@ -526,11 +536,7 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
         let held_y_pt = live_rect(&r, "held")[1];
         let next_top_px = (held_y_pt * scale + 0.5).floor();
         let held_glyphs = |rt: &Runtime<ClipFoldState>| -> Vec<[f32; 4]> {
-            rt.instances
-                .iter()
-                .filter(|i| i.params[1] == KIND_GLYPH && i.rect[1] + i.rect[3] * 0.5 >= next_top_px)
-                .map(|i| i.rect)
-                .collect()
+            rt.instances.iter().filter(|i| is_held_glyph(i)).map(|i| i.rect).collect()
         };
         let orig_held = held_glyphs(&r);
         assert_eq!(orig_held.len(), 4);
@@ -539,7 +545,7 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
             s.open = true;
             tx.animated();
         });
-        let mut saw_fold_glyphs = false;
+        let mut saw_clipped_detail_glyph = false;
         let mut saw_fractional_change_top = false;
         for f in 0..75 {
             r.frame(if f == 0 { 0.0 } else { 1.0 / hz });
@@ -553,20 +559,277 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
             if (change_r[1] * scale - (change_r[1] * scale).round()).abs() > 1e-3 {
                 saw_fractional_change_top = true;
             }
-            for inst in r.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
-                let mid_y = inst.rect[1] + inst.rect[3] * 0.5;
-                if mid_y < next_top_px - 1.0 && inst.clip[3] < 1e5 {
-                    saw_fold_glyphs = true;
+            for inst in r.instances.iter().filter(|i| is_fold_glyph(i)) {
+                if inst.clip[3] < 1e5 {
                     assert!(
                         inst.clip[3] <= next_top_px,
                         "scale={scale} frame {f}: fold glyph clip bottom {} bled past next row top {next_top_px} (change={change_r:?})",
                         inst.clip[3]
                     );
+                    if inst.rect[1] + inst.rect[3] > next_top_px {
+                        saw_clipped_detail_glyph = true;
+                    }
                 }
             }
         }
-        assert!(saw_fold_glyphs, "scale={scale}: expected fold body glyphs clipped by the fold bottom");
+        assert!(
+            saw_clipped_detail_glyph,
+            "scale={scale}: expected moving fold body glyphs crossing shared edge to be clipped at <= {next_top_px}"
+        );
         assert!(saw_fractional_change_top, "scale={scale}: expected fractional intermediate fold top");
+    }
+}
+
+#[test]
+fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() {
+    const FOLD_INK: Color = Color { r: 1.0, g: 0.2, b: 0.0, a: 1.0 };
+    const HELD_INK: Color = Color { r: 0.0, g: 0.4, b: 1.0, a: 1.0 };
+    const FOLD_BG: Color = Color { r: 0.1, g: 0.85, b: 0.2, a: 1.0 };
+
+    #[derive(Clone, Copy)]
+    struct StyledFoldState {
+        open: bool,
+        hs: f32,
+        feather: f32,
+        round_r: f32,
+    }
+    fn line_el(label: &str, color: Color) -> El {
+        row()
+            .h(28.0)
+            .center_y()
+            .child(text(label.to_owned()).font(TextStyle::new(13.0, 440.0).lh(16.0)).color(color))
+    }
+    fn view(s: &StyledFoldState, _: &mut Cx<StyledFoldState>) -> El {
+        let change = col()
+            .w_full()
+            .child(line_el("Above", FOLD_INK))
+            .children(s.open.then(|| {
+                col()
+                    .key("detail")
+                    .h(s.hs)
+                    .child(el().h(s.hs - 28.0))
+                    .child(line_el("edit abcdefghijklmnopqrstuv", FOLD_INK).key("tool"))
+            }));
+        let mut fold = col()
+            .w_full()
+            .fill(FOLD_BG)
+            .child(change)
+            .fold_glide(Spring::new(0.20, 0.0))
+            .fold_feather(s.feather)
+            .key("change");
+        if s.round_r > 0.0 {
+            fold = fold.clip_rounded(s.round_r);
+        }
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec {
+                spring: Spring::new(0.32, 0.0),
+                ..GrowthSpec::default()
+            })
+            .instant_entrances()
+            .child(el().h(1600.0))
+            .child(fold)
+            .child(col().w_full().child(line_el("Held", HELD_INK).key("title")).key("held"))
+            .child(el().h(68.0));
+        col()
+            .key("v")
+            .size(400.0, 600.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows)
+    }
+
+    let is_fold_glyph = |i: &rune::render::Instance| {
+        i.params[1] == KIND_GLYPH && i.fill[0] > 0.5 && i.fill[2] < 0.1
+    };
+    let is_held_glyph = |i: &rune::render::Instance| {
+        i.params[1] == KIND_GLYPH && i.fill[2] > 0.5 && i.fill[0] < 0.1
+    };
+    let is_fold_bg = |i: &rune::render::Instance| {
+        i.params[1] == KIND_RECT && i.fill[1] > 0.5 && i.fill[0] < 0.3
+    };
+
+    for (scale, hs, hz, feather, round_r) in [
+        (1.0_f32, 64.0_f32, 60.0_f64, 16.0_f32, 0.0_f32),
+        (1.8125, 83.0, 120.0, 16.0, 0.0),
+        (1.0, 64.0, 60.0, 0.0, 8.0),
+        (1.8125, 83.0, 120.0, 0.0, 8.0),
+    ] {
+        let mut r = Runtime::new(
+            StyledFoldState { open: false, hs, feather, round_r },
+            view,
+            (400.0, 600.0),
+            Env::new(true, scale),
+        );
+        r.frame(0.0);
+        for _ in 0..100 {
+            r.frame(1.0 / 60.0);
+        }
+        let next_top_px = (live_rect(&r, "held")[1] * scale + 0.5).floor();
+        let held_glyphs = |rt: &Runtime<StyledFoldState>| -> Vec<[f32; 4]> {
+            rt.instances.iter().filter(|i| is_held_glyph(i)).map(|i| i.rect).collect()
+        };
+        let orig_held = held_glyphs(&r);
+        assert_eq!(orig_held.len(), 4);
+
+        r.update(|s, tx| {
+            s.open = true;
+            tx.animated();
+        });
+        let mut saw_feather = false;
+        let mut saw_interior_above = false;
+        for f in 0..75 {
+            r.frame(if f == 0 { 0.0 } else { 1.0 / hz });
+            assert_eq!(r.scroll_pinned("v"), Some(true));
+            assert_eq!(
+                held_glyphs(&r),
+                orig_held,
+                "scale={scale} feather={feather} round_r={round_r} frame {f}: next-row glyphs drifted"
+            );
+            let change_r = live_rect(&r, "change");
+            let bg = r.instances.iter().find(|i| is_fold_bg(i)).expect("expected fold background rect");
+            assert!(
+                bg.rect[1] + bg.rect[3] <= next_top_px + 1e-4,
+                "scale={scale} feather={feather} round_r={round_r} frame {f}: fold bg bottom {} exceeded {next_top_px}",
+                bg.rect[1] + bg.rect[3]
+            );
+            assert!(
+                bg.rect[3] >= change_r[3] * scale - 1.5,
+                "scale={scale} feather={feather} round_r={round_r} frame {f}: fold bg height {} over-clipped vs {}",
+                bg.rect[3],
+                change_r[3] * scale
+            );
+            for layer in r.instances.iter().filter(|i| i.params[1] == KIND_LAYER) {
+                if layer.clip[3] < 1e5 && layer.clip[1] < next_top_px {
+                    assert!(
+                        layer.clip[3] <= next_top_px,
+                        "scale={scale} feather={feather} round_r={round_r} frame {f}: layer clip {} > {next_top_px}",
+                        layer.clip[3]
+                    );
+                }
+            }
+            for inst in r.instances.iter().filter(|i| is_fold_glyph(i)) {
+                if inst.clip[3] < 1e5 {
+                    assert!(
+                        inst.clip[3] <= next_top_px,
+                        "scale={scale} feather={feather} round_r={round_r} frame {f}: fold glyph clip {} > {next_top_px}",
+                        inst.clip[3]
+                    );
+                }
+                if inst.rect[1] + inst.rect[3] < change_r[1] * scale + 28.0 * scale + 2.0 {
+                    // Top header line ("Above") sits well above the bottom feather/corner and stays unclipped.
+                    assert!(inst.rect[1] + inst.rect[3] <= inst.clip[3]);
+                    saw_interior_above = true;
+                }
+                if feather > 0.0 && unpack_fade(inst.fade).0[3] > 0.0 {
+                    saw_feather = true;
+                }
+            }
+        }
+        assert!(saw_interior_above, "scale={scale} feather={feather} round_r={round_r}: missing interior fold text");
+        if feather > 0.0 {
+            assert!(saw_feather, "scale={scale}: expected active bottom feather during fold expansion");
+        }
+    }
+}
+
+#[test]
+fn detached_scrollport_fling_momentum_stays_identical_under_offscreen_growth() {
+    fn view(tail_h: &f32, _: &mut Cx<f32>) -> El {
+        let label = row().key("label").h(28.0).center_y().child(text("Held"));
+        let rows = col()
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("above").h(1600.0))
+            .child(label)
+            .child(el().key("gap").h(420.0))
+            .child(el().key("tail").h(*tail_h).streaming(true));
+        col()
+            .key("v")
+            .size(400.0, 600.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows)
+    }
+
+    let make = |scale: f32| {
+        let mut r = Runtime::new(20.0_f32, view, (400.0, 600.0), Env::new(true, scale));
+        r.set_trackpad_momentum(true);
+        r.frame(0.0);
+        for _ in 0..75 {
+            r.frame(1.0 / 60.0);
+        }
+        r
+    };
+
+    for scale in [1.75_f32, 1.8125] {
+        let (mut a, mut b) = (make(scale), make(scale));
+        // Phased trackpad flick upward to detach and engage ScrollMode::Momentum coasting.
+        for r in [&mut a, &mut b] {
+            r.wheel_event(
+                WheelEvent::new(0.0, 40.0)
+                    .precise(true)
+                    .phase(GesturePhase::Began)
+                    .at(165.0, 300.0),
+            );
+            r.frame(1.0 / 60.0);
+        }
+        for _ in 0..3 {
+            for r in [&mut a, &mut b] {
+                r.wheel_event(
+                    WheelEvent::new(0.0, 6.0)
+                        .precise(true)
+                        .phase(GesturePhase::Moved)
+                        .at(165.0, 300.0),
+                );
+                r.frame(1.0 / 60.0);
+            }
+        }
+        for r in [&mut a, &mut b] {
+            r.wheel_event(
+                WheelEvent::new(0.0, 0.0)
+                    .precise(true)
+                    .phase(GesturePhase::Ended)
+                    .at(165.0, 300.0),
+            );
+        }
+        let label_y_at_lift = live_rect(&a, "label")[1];
+        let mut saw_fractional_coast = false;
+        for n in 0..220 {
+            if n % 7 == 2 && n < 120 {
+                b.update(|h, tx| {
+                    *h += 34.0;
+                    tx.animated();
+                });
+                a.frame(0.0);
+                b.frame(0.0);
+            }
+            for r in [&mut a, &mut b] {
+                r.frame(1.0 / 120.0);
+                assert_eq!(r.scroll_pinned("v"), Some(false), "scale={scale} frame {n}: expected detached");
+                assert!(
+                    live_rect(r, "tail")[1] >= 600.0,
+                    "scale={scale} frame {n}: offscreen tail unexpectedly entered viewport"
+                );
+            }
+            let (ga, gb) = (kind_rects(&a, KIND_GLYPH), kind_rects(&b, KIND_GLYPH));
+            assert!(!ga.is_empty(), "scale={scale} frame {n}: expected visible label glyphs during fling");
+            assert_eq!(
+                ga, gb,
+                "scale={scale} frame {n}: offscreen streaming growth perturbed detached fling/momentum glyphs"
+            );
+            if (ga[0][1] - ga[0][1].round()).abs() > 1e-3 {
+                saw_fractional_coast = true;
+            }
+        }
+        let label_y_after = live_rect(&a, "label")[1];
+        assert!(
+            label_y_after > label_y_at_lift + 40.0,
+            "scale={scale}: expected momentum fling to coast label ({label_y_at_lift} -> {label_y_after})"
+        );
+        assert!(
+            saw_fractional_coast,
+            "scale={scale}: expected smooth subpixel momentum coasting"
+        );
     }
 }
 
