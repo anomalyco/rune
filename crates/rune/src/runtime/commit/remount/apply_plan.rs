@@ -40,7 +40,7 @@ impl Measurement<'_> {
         let mut can_skip_solve = old_len > 0
             && start_text_epoch == self.text_epoch
             && !self.content_sizing.fits_any()
-            && !boundary_env.has_above_fit_styles
+            && boundary_env.above_fit_styles.is_empty()
             && self.viewport.0.is_finite()
             && self.viewport.0 > 0.0
             && self.viewport.1.is_finite()
@@ -544,14 +544,13 @@ impl Measurement<'_> {
 
         on_spine.clear();
         self.memo.remount_spine = on_spine;
-        old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
         path_buf.clear();
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
         let mut solved_boundary_idx: Option<usize> = None;
         let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+            let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
                 text,
                 &mut taffy,
@@ -562,7 +561,19 @@ impl Measurement<'_> {
             ) {
                 Ok(b_idx) => {
                     solved_boundary_idx = Some(b_idx);
-                    (taffy, nodes, Vec::new())
+                    let mut preserved_above_fit = Vec::new();
+                    for (old_idx, orig_style) in boundary_env.above_fit_styles {
+                        if !(old_scroll_idx..old_scroll_end).contains(&old_idx)
+                            && let Some(&new_idx_u32) = old_to_new.get(old_idx)
+                            && new_idx_u32 != u32::MAX
+                        {
+                            let new_idx = new_idx_u32 as usize;
+                            if new_idx < nodes.len() {
+                                preserved_above_fit.push((new_idx, orig_style));
+                            }
+                        }
+                    }
+                    (taffy, nodes, preserved_above_fit)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
@@ -584,6 +595,8 @@ impl Measurement<'_> {
         } else {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
             if let Some(b_idx) = solved_boundary_idx {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);

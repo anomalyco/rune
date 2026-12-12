@@ -23,10 +23,10 @@ pub(super) use validation::validate_interior_subtree;
 /// Runtime-level cross-boundary state captured before `Measurement` borrows `RuntimeCore`.
 #[derive(Clone, Debug, Default)]
 pub(in crate::runtime) struct RemountBoundaryEnv {
-    pub(in crate::runtime) has_active_selection: bool,
+    pub(in crate::runtime) selection_paths: Vec<String>,
     pub(in crate::runtime) has_focus_or_ime_pending: bool,
     pub(in crate::runtime) has_active_flights: bool,
-    pub(in crate::runtime) has_above_fit_styles: bool,
+    pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
     pub(in crate::runtime) spine_motion_scrolls: Vec<NodeId>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_solve: bool,
@@ -106,6 +106,7 @@ pub(super) struct BoundaryCandidate {
     pub(super) start_text_epoch: u64,
     pub(super) scale_bits: u32,
     pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
+    deferred_above_keys: Vec<String>,
     layout_reads: reads::BoundaryReads,
 }
 
@@ -123,6 +124,7 @@ pub(super) struct EmitBoundary {
     pub(super) any_kept_exterior_text: bool,
     pub(super) exterior_relayout_text: Vec<usize>,
     pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
+    deferred_above_keys: Vec<String>,
     layout_reads: reads::BoundaryReads,
 }
 
@@ -142,8 +144,28 @@ impl EmitBoundary {
             any_kept_exterior_text: false,
             exterior_relayout_text: Vec::new(),
             exterior_overlay_targets: c.exterior_overlay_targets,
+            deferred_above_keys: c.deferred_above_keys,
             layout_reads: c.layout_reads,
         }
+    }
+
+    pub(super) fn interior_shadows_exterior_above(
+        &self,
+        nodes: &[Node],
+        new_scroll_idx: usize,
+        new_scroll_end: usize,
+    ) -> bool {
+        if self.deferred_above_keys.is_empty() {
+            return false;
+        }
+        nodes[(new_scroll_idx + 1)..new_scroll_end]
+            .iter()
+            .any(|n| {
+                !n.hidden()
+                    && n.key
+                        .as_deref()
+                        .is_some_and(|k| self.deferred_above_keys.iter().any(|dk| dk == k))
+            })
     }
 
     #[inline]
@@ -189,7 +211,7 @@ impl EmitBoundary {
             ));
             return;
         }
-        if n.is_secure() || node_has_boundary_hazard(n) {
+        if n.is_secure() || node_has_exterior_hazard(n) {
             self.set_blocker(RemountBoundaryBlocker::CrossBoundary(
                 CrossBoundarySubreason::ExteriorHazard,
             ));
@@ -238,11 +260,14 @@ impl EmitBoundary {
 }
 
 #[inline]
+fn path_strictly_under(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[inline]
 fn path_eq_or_under(path: &str, ancestor: &str) -> bool {
-    path == ancestor
-        || path
-            .strip_prefix(ancestor)
-            .is_some_and(|rest| rest.starts_with('/'))
+    path == ancestor || path_strictly_under(path, ancestor)
 }
 
 #[inline]
@@ -257,6 +282,13 @@ pub(super) fn node_has_boundary_hazard(n: &Node) -> bool {
             || r.span_y_of.is_some()
             || r.aspect_fit.is_some()
             || has_live_size(&r.live)
+    })
+}
+
+#[inline]
+fn node_has_exterior_hazard(n: &Node) -> bool {
+    n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
+        r.span_y_of.is_some() || r.aspect_fit.is_some() || has_live_size(&r.live)
     })
 }
 
@@ -511,23 +543,44 @@ impl Measurement<'_> {
         if scroll_node.has_portal_state() {
             return Err(Some(RemountBoundaryBlocker::InteriorHazard));
         }
-        if self.caret_read
-            || self.frozen_texts.is_some_and(|fm| !fm.is_empty())
+        let scroll_path = scroll_node.path.as_str();
+        let caret_touches_scroll = self.caret_read
+            && self
+                .caret
+                .as_ref()
+                .is_some_and(|(p, _)| path_eq_or_under(p, scroll_path));
+        let frozen_touches_scroll =
+            self.frozen_texts_touch_scroll(scroll_path, old_scroll_idx, old_scroll_end);
+        let selection_touches_scroll = self.selection_touches_scroll(
+            &env.selection_paths,
+            scroll_path,
+            old_scroll_idx,
+            old_scroll_end,
+        );
+        if caret_touches_scroll
+            || frozen_touches_scroll
             || !self.resize_proportions.is_empty()
-            || env.has_active_selection
+            || selection_touches_scroll
             || env.has_focus_or_ime_pending
             || env.has_active_flights
-            || env.has_above_fit_styles
             || env.has_spine_motion_for(scroll_id)
             || self
                 .focused
-                .is_some_and(|f| path_eq_or_under(f, scroll_node.path.as_str()))
+                .is_some_and(|f| path_strictly_under(f, scroll_path))
             || node_has_boundary_hazard(scroll_node)
         {
             return Err(Some(RemountBoundaryBlocker::CrossBoundary(
                 CrossBoundarySubreason::ScrollportState,
             )));
         }
+        let deferred_above_keys = self
+            .validate_exterior_above_nodes(
+                on_spine,
+                old_scroll_idx,
+                old_scroll_end,
+                &env.above_fit_styles,
+            )
+            .map_err(Some)?;
         let layout_reads = reads::validate_layout_reads(
             self.nodes,
             &self.layout_reads,
@@ -562,7 +615,132 @@ impl Measurement<'_> {
             start_text_epoch,
             scale_bits: self.env.scale.to_bits(),
             exterior_overlay_targets,
+            deferred_above_keys,
             layout_reads,
         })
+    }
+
+    /// Whether any active `frozen_texts` entry belongs to `old_scroll_idx..old_scroll_end`
+    /// (matched by full canonical path prefix including unkeyed `#N` segments or by live node
+    /// index inside `old_scroll_idx..old_scroll_end`).
+    fn frozen_texts_touch_scroll(
+        &self,
+        scroll_path: &str,
+        old_scroll_idx: usize,
+        old_scroll_end: usize,
+    ) -> bool {
+        let Some(fm) = self.frozen_texts else {
+            return false;
+        };
+        if fm.is_empty() {
+            return false;
+        }
+        fm.keys().any(|key| {
+            if path_eq_or_under(key, scroll_path) {
+                return true;
+            }
+            self.path_ids
+                .get(key.as_str())
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == key.as_str()))
+                .is_some_and(|idx| (old_scroll_idx..old_scroll_end).contains(&idx))
+        })
+    }
+
+    fn selection_touches_scroll(
+        &self,
+        selection_paths: &[String],
+        scroll_path: &str,
+        old_scroll_idx: usize,
+        old_scroll_end: usize,
+    ) -> bool {
+        if selection_paths.is_empty() {
+            return false;
+        }
+        let mut seen_before = false;
+        let mut seen_after = false;
+        for p in selection_paths {
+            if path_eq_or_under(p, scroll_path) {
+                return true;
+            }
+            if let Some(idx) = self
+                .path_ids
+                .get(p.as_str())
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == p.as_str()))
+            {
+                if (old_scroll_idx..old_scroll_end).contains(&idx) {
+                    return true;
+                }
+                if idx < old_scroll_idx {
+                    seen_before = true;
+                } else {
+                    seen_after = true;
+                }
+            }
+        }
+        seen_before && seen_after
+    }
+
+    /// Proves every exterior `El::above` / `El::anchored` / `El::anchored_fit` overlay stays
+    /// independent of `old_scroll_idx..old_scroll_end` and keeps bit-exact placement without
+    /// refitting, returning anchor/boundary keys whose target resolved at/after `old_scroll_end`
+    /// (or was unresolved) so post-emit shadow checks verify no entering interior node steals them.
+    fn validate_exterior_above_nodes(
+        &self,
+        on_spine: &[bool],
+        old_scroll_idx: usize,
+        old_scroll_end: usize,
+        above_fit_styles: &[(usize, CompactStyle)],
+    ) -> Result<Vec<String>, RemountBoundaryBlocker> {
+        if above_fit_styles
+            .iter()
+            .any(|&(i, _)| (old_scroll_idx..old_scroll_end).contains(&i))
+        {
+            return Err(RemountBoundaryBlocker::CrossBoundary(
+                CrossBoundarySubreason::ScrollportState,
+            ));
+        }
+        let mut deferred_keys: Vec<String> = Vec::new();
+        for (idx, n) in self.nodes.iter().enumerate() {
+            if (old_scroll_idx..old_scroll_end).contains(&idx) {
+                continue;
+            }
+            let Some(a) = n.above.as_ref() else {
+                continue;
+            };
+            if idx == 0 || on_spine.get(idx).copied().unwrap_or(true) {
+                return Err(RemountBoundaryBlocker::CrossBoundary(
+                    CrossBoundarySubreason::AncestorHazard,
+                ));
+            }
+            let subreason = if above_fit_styles.iter().any(|&(i, _)| i == idx) {
+                CrossBoundarySubreason::ScrollportState
+            } else {
+                CrossBoundarySubreason::ExteriorHazard
+            };
+            let j = anchor::anchor_index(self.nodes, idx, a);
+            let b = anchor::boundary_index(self.nodes, idx);
+            if j.is_some_and(|j| (old_scroll_idx..old_scroll_end).contains(&j))
+                || b.is_some_and(|b| (old_scroll_idx..old_scroll_end).contains(&b))
+                || !self.above_placement_and_fit_unchanged(self.nodes, idx, a, j, b)
+            {
+                return Err(RemountBoundaryBlocker::CrossBoundary(subreason));
+            }
+            if (j.is_none() || j.is_some_and(|j| j >= old_scroll_end))
+                && !deferred_keys.iter().any(|k| k == &a.key)
+            {
+                deferred_keys.push(a.key.clone());
+            }
+            if let Some(bkey) = n.above_boundary.as_deref()
+                && (b.is_none() || b.is_some_and(|b| b >= old_scroll_end))
+                && !deferred_keys.iter().any(|k| k == bkey)
+            {
+                deferred_keys.push(bkey.to_owned());
+            }
+        }
+        Ok(deferred_keys)
     }
 }

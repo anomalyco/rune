@@ -192,14 +192,18 @@ impl RuntimeCore {
         self.commit_kind_with_blocker(tx).0
     }
 
+    /// Scrollports whose ancestor spine currently runs a **layout-coupled** motion (`P_LIVE_W`,
+    /// `P_LIVE_H`, or an active `growth` spring). Pure exterior visual `Scene` springs
+    /// (`prop::FRAME`, `prop::OFFSET`, `prop::OPACITY`, colours, etc.) interpolate presentation
+    /// without altering committed target layout boxes, so `LayoutBoundary` stays bit-exact while
+    /// `apply` preserves their running tracks on `ReusedSpan` nodes.
     fn remount_spine_motion_scrolls(&self) -> Vec<NodeId> {
-        if self.scene.store().active_len() == 0 {
+        let store = self.scene.store();
+        if store.active_len() == 0 && self.motion.grows.is_empty() {
             return Vec::new();
         }
         let mut animating = Vec::new();
-        for v in self.commit.virtuals.values() {
-            let Some(&scroll_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
-            let Some(&scroll_idx) = self.tree.node_index.get(&scroll_id) else { continue };
+        let mut check_scroll_spine = |scroll_id: NodeId, scroll_idx: usize| {
             let (mut cur, mut steps) = (Some(scroll_idx), 0usize);
             while let Some(idx) = cur {
                 let Some(n) = self.tree.nodes.get(idx) else {
@@ -208,7 +212,10 @@ impl RuntimeCore {
                     }
                     break;
                 };
-                if self.scene.store().is_node_animating(n.id) {
+                let layout_coupled = store.is_animating(n.id, P_LIVE_W)
+                    || store.is_animating(n.id, P_LIVE_H)
+                    || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
+                if layout_coupled {
                     if !animating.contains(&scroll_id) {
                         animating.push(scroll_id);
                     }
@@ -223,8 +230,71 @@ impl RuntimeCore {
                 }
                 cur = n.parent();
             }
+        };
+        for v in self.commit.virtuals.values() {
+            let Some(&scroll_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
+            let Some(&scroll_idx) = self.tree.node_index.get(&scroll_id) else { continue };
+            check_scroll_spine(scroll_id, scroll_idx);
+        }
+        for path in self.commit.virtual_items.keys() {
+            let Some(&item_id) = self.tree.path_ids.get(path.as_str()) else { continue };
+            let Some(&item_idx) = self.tree.node_index.get(&item_id) else { continue };
+            let mut cur = self.tree.nodes.get(item_idx).and_then(Node::parent);
+            let mut steps = 0usize;
+            while let Some(p) = cur {
+                let Some(pn) = self.tree.nodes.get(p) else { break };
+                if pn.scroll.is_some() {
+                    check_scroll_spine(pn.id, p);
+                    break;
+                }
+                steps += 1;
+                if steps > self.tree.nodes.len() {
+                    break;
+                }
+                cur = pn.parent();
+            }
         }
         animating
+    }
+
+    /// Node and virtual-list paths currently referenced by an active, armed, dragging, or
+    /// collapsed caret-browsing text selection so `LayoutBoundary` only blocks when selection
+    /// touches or spans the remounting scrollport.
+    fn remount_selection_paths(&self, selection: &[layout_read::SelectedRange]) -> Vec<String> {
+        fn push_unique(paths: &mut Vec<String>, p: &str) {
+            if !p.is_empty() && !paths.iter().any(|existing| existing == p) {
+                paths.push(p.to_owned());
+            }
+        }
+        fn push_sel(paths: &mut Vec<String>, sel: &selectable::phase::Selection) {
+            push_unique(paths, &sel.path);
+            if let Some(end) = &sel.anchor_end {
+                push_unique(paths, &end.list_path);
+            }
+            if let Some(far) = &sel.far {
+                push_unique(paths, &far.path);
+                if let Some(end) = &far.end {
+                    push_unique(paths, &end.list_path);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        for (path, _, _) in selection {
+            push_unique(&mut paths, path);
+        }
+        match &self.edit.selectable.phase {
+            selectable::phase::Phase::Empty => {}
+            selectable::phase::Phase::Placed(s)
+            | selectable::phase::Phase::Keyboard(s)
+            | selectable::phase::Phase::Dragging { selection: s, .. } => push_sel(&mut paths, s),
+            selectable::phase::Phase::Armed { selection: s, prior, .. } => {
+                push_sel(&mut paths, s);
+                if let Some(p) = prior {
+                    push_sel(&mut paths, p);
+                }
+            }
+        }
+        paths
     }
 
 
@@ -284,14 +354,14 @@ impl RuntimeCore {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
                 let boundary_env = commit::remount::RemountBoundaryEnv {
-                    has_active_selection: !selection.is_empty(),
+                    selection_paths: this.remount_selection_paths(&selection),
                     has_focus_or_ime_pending: this.kbd.focus_request.is_some()
                         || this.kbd.pending_virtual_focus.is_some()
                         || this.edit.caret_follow
                         || this.edit.caret_follow_check.is_some()
                         || this.edit.app_ime_owner.is_some(),
                     has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
-                    has_above_fit_styles: !this.commit.reuse.above_fit_styles.is_empty(),
+                    above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
                     spine_motion_scrolls: this.remount_spine_motion_scrolls(),
                     #[cfg(test)]
                     force_full_solve: this.commit.reuse.force_full_remount_solve,

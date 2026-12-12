@@ -18,6 +18,8 @@ mod boundary_multi_tests;
 mod boundary_overlay_tests;
 #[cfg(test)]
 mod boundary_parity_tests;
+#[cfg(test)]
+mod boundary_scoping_tests;
 pub(super) mod eligibility;
 mod emit;
 #[cfg(test)]

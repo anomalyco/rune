@@ -439,4 +439,137 @@ impl Measurement<'_> {
         }
         changed
     }
+
+    /// Whether anchored overlay `i`'s current `local` / `target` / `resolved_anchor` match what
+    /// `place` would compute from `nodes`, and (when `a.fit` is set) `fit_anchored` would not
+    /// clamp `i` further. Used by `LayoutBoundary` remounts to prove an exterior overlay is
+    /// invariant without re-running full-root `place` / `fit_anchored`.
+    pub(in crate::runtime) fn above_placement_and_fit_unchanged(
+        &self,
+        nodes: &[Node],
+        i: usize,
+        a: &Anchor,
+        j: Option<usize>,
+        b: Option<usize>,
+    ) -> bool {
+        let n = &nodes[i];
+        let Some(j) = j else {
+            return n.local.x.to_bits() == 0.0_f32.to_bits()
+                && n.local.y.to_bits() == 0.0_f32.to_bits()
+                && n.target.map(f32::to_bits) == [0.0_f32.to_bits(); 4]
+                && n.cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .is_none_or(|r| r.resolved_anchor.is_none());
+        };
+        let inset_win = self.anchor_window_bounds(false);
+        let win = if a.backdrop {
+            [0.0, 0.0, self.viewport.0, self.viewport.1]
+        } else {
+            inset_win
+        };
+        let target = sticky::anchored_target(
+            nodes,
+            self.tables,
+            self.scrolls,
+            self.virtuals,
+            j,
+            self.viewport,
+            inset_win,
+        );
+        let bounds = anchor_bounds(
+            nodes,
+            self.tables,
+            self.scrolls,
+            self.virtuals,
+            b,
+            self.viewport,
+            win,
+        );
+        let (w, h) = (n.local.w, n.local.h);
+        let (ax, ay, mut side, mut align) = anchor_position(a, target, (w, h), bounds);
+        let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
+        if (k - 1.0).abs() > 1e-5 {
+            let zt = zoomed_rect(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                j,
+                target,
+                self.viewport,
+                inset_win,
+            );
+            let zb = anchor_bounds_zoomed(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                b,
+                self.viewport,
+                win,
+            );
+            let za = zoomed_gap(a, k);
+            (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
+        }
+        let (px, py) = n
+            .parent()
+            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+        let lx = ax - px;
+        let ly = ay - py;
+        let resolved_ok = n.local.x.to_bits() == lx.to_bits()
+            && n.local.y.to_bits() == ly.to_bits()
+            && n.target[0].to_bits() == ax.to_bits()
+            && n.target[1].to_bits() == ay.to_bits()
+            && n.target[2].to_bits() == (ax + w).to_bits()
+            && n.target[3].to_bits() == (ay + h).to_bits()
+            && n.cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.resolved_anchor)
+                == Some((side, align));
+        if !resolved_ok {
+            return false;
+        }
+        if a.fit {
+            let fit_target = if k == 1.0 {
+                target
+            } else {
+                zoomed_rect(
+                    nodes,
+                    self.tables,
+                    self.scrolls,
+                    self.virtuals,
+                    j,
+                    target,
+                    self.viewport,
+                    inset_win,
+                )
+            };
+            let fit_bounds = anchor_bounds_zoomed(
+                nodes,
+                self.tables,
+                self.scrolls,
+                self.virtuals,
+                b,
+                self.viewport,
+                win,
+            );
+            let zoomed;
+            let fa = if k == 1.0 {
+                a
+            } else {
+                zoomed = zoomed_gap(a, k);
+                &zoomed
+            };
+            let vertical = matches!(fa.side, Side::Top | Side::Bottom);
+            let (main_len, cross_len) = if vertical { (h, w) } else { (w, h) };
+            if fit_bound(fa, fit_target, main_len * k, fit_bounds).is_some()
+                || cross_fit_bound(fa, cross_len * k, fit_bounds).is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
