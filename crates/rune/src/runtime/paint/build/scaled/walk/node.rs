@@ -234,7 +234,31 @@ impl RuntimeCore {
         } else {
             None
         };
-        let m = filter_margin + 2.0;
+        let scale_ratio = mode.ratio().unwrap_or(1.0);
+        let target_s = s * scale_ratio;
+        let stroke_user_sc = if screen_units.non_scaling_strokes && sc > 1e-6 * scale_ratio {
+            1.0
+        } else if scale_ratio == 1.0 {
+            sc
+        } else {
+            sc / scale_ratio
+        };
+        let outline_margin = self
+            .node_focus_ring(i, pass.default_ring)
+            .or(n.vis.outline)
+            .filter(|ol| ol.width > 0.0)
+            .map_or(0.0, |ol| {
+                let ow = pixel_snap::line_width(ol.width * target_s) * stroke_user_sc;
+                let g = (pixel_snap::line_width(ol.offset * target_s) * stroke_user_sc + ow).max(0.0);
+                let slant = n.vis.slant;
+                if slant != 0.0 && h > 0.0 {
+                    let t = slant.clamp(-(w / h), w / h);
+                    (g * ((1.0 + t * t).sqrt() + t.abs())).max(g)
+                } else {
+                    g
+                }
+            });
+        let m = filter_margin + outline_margin + 2.0;
         let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
         let visible = match node_turn {
             None => clip[2] > clip[0] && clip[3] > clip[1] && target.visible(vis_r, clip, m),

@@ -34,14 +34,14 @@ struct CaptureTarget {
 impl CaptureTarget {
     fn new(scope: &WalkScope<'_>) -> Self {
         match *scope {
-            WalkScope::Window { origin_px, size } => Self {
+            WalkScope::Window { origin_px, size, cull_pad_px } => Self {
                 origin_px,
                 size,
                 viewport: [
-                    origin_px[0],
-                    origin_px[1],
-                    origin_px[0] + size.0 as f32,
-                    origin_px[1] + size.1 as f32,
+                    origin_px[0] - cull_pad_px[0] as f32,
+                    origin_px[1] - cull_pad_px[1] as f32,
+                    origin_px[0] + size.0 as f32 + cull_pad_px[2] as f32,
+                    origin_px[1] + size.1 as f32 + cull_pad_px[3] as f32,
                 ],
             },
             WalkScope::Subtree { .. } => Self { origin_px: [0.0; 2], size: (0, 0), viewport: NO_CLIP },

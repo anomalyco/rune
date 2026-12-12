@@ -22,6 +22,8 @@ use super::*;
 /// Minimum target pixel dimension accepted by `paint_at_scale` / `paint_rect_at_scale` /
 /// `paint_subtree_at_scale`.
 const MIN_SCALE_DIM: f32 = 1.0;
+/// Maximum backdrop-blur standard deviation supported by `rune_render::backdrop_blur::SIGMAS`.
+const MAX_BACKDROP_SIGMA: f32 = 156.2;
 
 pub use rune_render::ScaledPaint;
 
@@ -66,9 +68,10 @@ fn validate_dims(w_f: f32, h_f: f32, label: fmt::Arguments<'_>) -> Result<(u32, 
     Ok((w_px, h_px))
 }
 
-/// Validates a window-point capture `rect` (`[x, y, width, height]`) at `scale` and returns
-/// its scaled device-pixel origin and validated target dimensions.
-fn validate_rect(rect: [f32; 4], scale: f32) -> Result<([f32; 2], (u32, u32)), String> {
+/// Validates a window-point capture `rect` (`[x, y, width, height]`) at `scale` (device pixels
+/// per view point) under UI `zoom`, returning its scaled device-pixel origin and validated target
+/// dimensions. Window points convert to view points via `rect / zoom` (matching `Runtime::to_window`).
+fn validate_rect(rect: [f32; 4], scale: f32, zoom: f32) -> Result<([f32; 2], (u32, u32)), String> {
     let [x, y, w, h] = rect;
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
         return Err(format!("scaled rect must have finite coordinates, got {rect:?}"));
@@ -76,19 +79,88 @@ fn validate_rect(rect: [f32; 4], scale: f32) -> Result<([f32; 2], (u32, u32)), S
     if w <= 0.0 || h <= 0.0 {
         return Err(format!("scaled rect must have positive width and height, got {rect:?}"));
     }
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    let (vx, vy, vw, vh) = (x / zoom, y / zoom, w / zoom, h / zoom);
     let size = validate_dims(
-        (w * scale).round(),
-        (h * scale).round(),
+        (vw * scale).round(),
+        (vh * scale).round(),
         format_args!("scaled rect target"),
     )?;
-    let ox = if x == 0.0 { 0.0 } else { x * scale };
-    let oy = if y == 0.0 { 0.0 } else { y * scale };
+    let ox = if vx == 0.0 { 0.0 } else { vx * scale };
+    let oy = if vy == 0.0 { 0.0 } else { vy * scale };
     let x1 = ox + size.0 as f32;
     let y1 = oy + size.1 as f32;
     if !ox.is_finite() || !oy.is_finite() || !x1.is_finite() || !y1.is_finite() {
         return Err(format!("scaled rect {rect:?} at scale {scale} exceeds finite pixel bounds"));
     }
     Ok(([ox, oy], size))
+}
+
+/// Clamps per-edge backdrop-blur halo padding so the padded offscreen target stays within
+/// `MAX_CAPTURE_DIM` and `MAX_CAPTURE_BYTES`.
+fn clamp_pad_to_capture_limits(size: (u32, u32), mut pad: [u32; 4]) -> [u32; 4] {
+    let cap_axis = |dim: u32, a: &mut u32, b: &mut u32| {
+        let spare = MAX_CAPTURE_DIM.saturating_sub(dim);
+        if a.saturating_add(*b) > spare {
+            let half = spare / 2;
+            *a = (*a).min(half);
+            *b = (*b).min(spare - *a);
+        }
+    };
+    cap_axis(size.0, &mut pad[0], &mut pad[2]);
+    cap_axis(size.1, &mut pad[1], &mut pad[3]);
+    let bytes = |p: [u32; 4]| -> u64 {
+        let w = u64::from(size.0) + u64::from(p[0]) + u64::from(p[2]);
+        let h = u64::from(size.1) + u64::from(p[1]) + u64::from(p[3]);
+        w.saturating_mul(h).saturating_mul(4)
+    };
+    if bytes(pad) > MAX_CAPTURE_BYTES {
+        let mut lo = 0u32;
+        let mut hi = pad.into_iter().max().unwrap_or(0);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if bytes(pad.map(|v| v.min(mid))) <= MAX_CAPTURE_BYTES {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        pad = pad.map(|v| v.min(lo));
+    }
+    pad
+}
+
+/// Computes the tight per-edge backdrop-blur halo required by emitted `Kind::BackdropBlur` records
+/// that touch `[0..size.0, 0..size.1]`, bounded by the `max_pad` walked around the crop.
+fn tight_backdrop_pad(instances: &[Instance], size: (u32, u32), max_pad: [u32; 4]) -> [u32; 4] {
+    if max_pad == [0; 4] {
+        return [0; 4];
+    }
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let mut pad = [0u32; 4];
+    for inst in instances {
+        if inst.kind() != Some(crate::render::Kind::BackdropBlur) {
+            continue;
+        }
+        let rx0 = inst.rect[0].max(inst.clip[0]);
+        let ry0 = inst.rect[1].max(inst.clip[1]);
+        let rx1 = (inst.rect[0] + inst.rect[2]).min(inst.clip[2]);
+        let ry1 = (inst.rect[1] + inst.rect[3]).min(inst.clip[3]);
+        if !(rx1 > rx0 && ry1 > ry0 && rx1 > 0.0 && rx0 < w && ry1 > 0.0 && ry0 < h) {
+            continue;
+        }
+        let reach = inst.params[0].clamp(0.0, MAX_BACKDROP_SIGMA) * 3.0 + 2.0;
+        let need = [
+            (-(inst.rect[0] - reach)).max(0.0).ceil() as u32,
+            (-(inst.rect[1] - reach)).max(0.0).ceil() as u32,
+            ((inst.rect[0] + inst.rect[2] + reach) - w).max(0.0).ceil() as u32,
+            ((inst.rect[1] + inst.rect[3] + reach) - h).max(0.0).ceil() as u32,
+        ];
+        for k in 0..4 {
+            pad[k] = pad[k].max(need[k].min(max_pad[k]));
+        }
+    }
+    pad
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +239,7 @@ impl IsolatedScaleMode {
 }
 
 pub(super) enum WalkScope<'a> {
-    Window { origin_px: [f32; 2], size: (u32, u32) },
+    Window { origin_px: [f32; 2], size: (u32, u32), cull_pad_px: [u32; 4] },
     Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pcold: InhCold },
 }
 
@@ -292,6 +364,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
+            backdrop_pad: [0; 4],
         }
     }
 
@@ -331,7 +404,7 @@ impl RuntimeCore {
             }));
         }
 
-        self.paint_window_region_at_scale([0.0; 2], size, scale, ratio)
+        self.paint_window_region_at_scale([0.0; 2], size, [0; 4], scale, ratio)
     }
 
     /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the last-built
@@ -346,14 +419,50 @@ impl RuntimeCore {
             return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
         }
         let ratio = validate_scale(scale, self.env.scale)?;
-        let (origin_px, size) = validate_rect(rect, scale)?;
-        self.paint_window_region_at_scale(origin_px, size, scale, ratio)
+        let (origin_px, size) = validate_rect(rect, scale, self.zoom())?;
+        let cull_pad_px = self.backdrop_blur_crop_pad(origin_px, size, scale);
+        self.paint_window_region_at_scale(origin_px, size, cull_pad_px, scale, ratio)
+    }
+
+    /// Computes a bounded window-clamped halo around `(origin_px, size)` when the tree contains
+    /// active `El::backdrop_blur` nodes so outside-crop background contributors survive culling
+    /// and blur seamlessly into crop edges.
+    fn backdrop_blur_crop_pad(&self, origin_px: [f32; 2], size: (u32, u32), scale: f32) -> [u32; 4] {
+        if self.host.system_reduced_transparency {
+            return [0; 4];
+        }
+        let mut max_sigma_pt = 0.0_f32;
+        for n in &self.tree.nodes {
+            if !n.hidden() && n.vis.backdrop_blur > 0.0 {
+                max_sigma_pt = max_sigma_pt.max(n.vis.backdrop_blur);
+            }
+        }
+        if max_sigma_pt <= 0.0 {
+            return [0; 4];
+        }
+        let reach = ((max_sigma_pt * scale).min(MAX_BACKDROP_SIGMA) * 3.0 + 2.0).ceil() as u32;
+        let win_w = self.viewport.0 * scale;
+        let win_h = self.viewport.1 * scale;
+        let avail_l = origin_px[0].max(0.0).floor() as u32;
+        let avail_t = origin_px[1].max(0.0).floor() as u32;
+        let avail_r = (win_w - (origin_px[0] + size.0 as f32)).max(0.0).ceil() as u32;
+        let avail_b = (win_h - (origin_px[1] + size.1 as f32)).max(0.0).ceil() as u32;
+        clamp_pad_to_capture_limits(
+            size,
+            [
+                reach.min(avail_l),
+                reach.min(avail_t),
+                reach.min(avail_r),
+                reach.min(avail_b),
+            ],
+        )
     }
 
     fn paint_window_region_at_scale(
         &mut self,
         origin_px: [f32; 2],
         size: (u32, u32),
+        cull_pad_px: [u32; 4],
         scale: f32,
         ratio: f32,
     ) -> Result<ScaledPaint, String> {
@@ -366,7 +475,7 @@ impl RuntimeCore {
             return Ok(self.empty_scaled_paint(size, scale));
         }
 
-        self.run_scaled_walk(&order, scale, ratio, WalkScope::Window { origin_px, size })
+        self.run_scaled_walk(&order, scale, ratio, WalkScope::Window { origin_px, size, cull_pad_px })
     }
 
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
@@ -391,6 +500,10 @@ impl RuntimeCore {
         ratio: f32,
         scope: WalkScope<'_>,
     ) -> Result<ScaledPaint, String> {
+        let max_pad = match scope {
+            WalkScope::Window { cull_pad_px, .. } => cull_pad_px,
+            WalkScope::Subtree { .. } => [0; 4],
+        };
         let (srgb_blend, fade_stops) = (self.paint.srgb_blend(), self.fade_stops());
         let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
         let guard = ScaledGuard::enter(self, order);
@@ -402,6 +515,7 @@ impl RuntimeCore {
 
         let mut out = walk_res?;
         out.translate_to_origin(&mut instances, &mut surfaces);
+        let backdrop_pad = tight_backdrop_pad(&instances, out.size, max_pad);
 
         Ok(ScaledPaint::from_parts(rune_render::ScaledPaintParts {
             instances,
@@ -418,6 +532,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
             layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
+            backdrop_pad,
         }))
     }
 }
@@ -446,8 +561,10 @@ impl<S: 'static> Runtime<S> {
     /// view point without modifying the window's scale or live-frame state.
     ///
     /// Unlike [`Self::paint_at_scale`], capture size limits are checked against the cropped
-    /// region's pixel size (`(rect[2] * scale, rect[3] * scale)`) rather than the full window,
-    /// allowing high-scale macro shots of small regions of large windows. Unlike
+    /// region's pixel size (`(rect[2] / self.zoom() * scale, rect[3] / self.zoom() * scale)`)
+    /// rather than the full window, allowing high-scale macro shots of small regions of large
+    /// windows. Under non-unit UI zoom (`Cx::zoom`), `rect` is converted from window points to
+    /// view points (matching [`Runtime::to_window`] and [`Runtime::window_viewport`]). Unlike
     /// [`Self::paint_subtree_at_scale`], ancestor clips, rounded masks, surrounding siblings,
     /// anchored overlays, and backdrop effects are preserved while geometry completely outside
     /// `rect` is culled. The painted stream is translated so `rect`'s top-left sits at `(0, 0)`
@@ -477,6 +594,10 @@ impl<S: 'static> Runtime<S> {
 #[cfg(test)]
 #[path = "scaled_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "scaled_rect_tests.rs"]
+mod rect_tests;
 
 #[cfg(test)]
 #[path = "scaled_screen_scale_tests.rs"]
