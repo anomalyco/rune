@@ -302,10 +302,10 @@ pub(super) fn pinned_tail_jitter(rec: &Recording, loops: &HashSet<usize>, out: &
                 }
                 let len = sub_end - sub + 1;
                 if len >= 3 {
-                    let mut ys = Vec::with_capacity(len);
-                    let mut tv = Vec::with_capacity(len);
-                    let mut vis_ok = Vec::with_capacity(len);
-                    let mut scroll_count = Vec::with_capacity(len);
+                    let mut ys: Vec<f32> = Vec::with_capacity(len);
+                    let mut tv: Vec<f32> = Vec::with_capacity(len);
+                    let mut vis_ok: Vec<bool> = Vec::with_capacity(len);
+                    let mut scroll_count: Vec<usize> = Vec::with_capacity(len);
                     let mut acc_tv = 0.0f32;
                     let mut acc_sc = 0usize;
                     for u in 0..len {
@@ -405,6 +405,11 @@ pub(super) fn fold_header_overlap(rec: &Recording, out: &mut Vec<Finding>) {
                 }
                 let h_paint = ht.paint_at(k);
                 let h_opaque = h_paint.is_some_and(Paint::opaque);
+                let dpi_scale = h_paint
+                    .and_then(|p| p.exact_px)
+                    .filter(|_| hs.rect[2] > 1.0)
+                    .map_or(1.0f32, |ex| ((ex[2] - ex[0]) / hs.rect[2]).max(1.0));
+                let pt_thresh = thresh / dpi_scale;
                 for (b, bt) in tracks.iter().enumerate() {
                     if b == h || b == r || !is_ancestor(tracks, r, b) || is_ancestor(tracks, h, b) || is_ancestor(tracks, b, h) {
                         continue;
@@ -421,15 +426,15 @@ pub(super) fn fold_header_overlap(rec: &Recording, out: &mut Vec<Finding>) {
                     if horiz <= 1.0 {
                         continue;
                     }
-                    let detail = if b > h && b_rect[3] > 0.25 && b_rect[1] < h_rect[1] - thresh {
+                    let detail = if b > h && b_rect[3] >= pt_thresh && b_rect[1] <= h_rect[1] - pt_thresh {
                         Some(format!(
-                            "lifted body peeked {:.1} pt above sticky header {}",
-                            h_rect[1] - b_rect[1],
+                            "lifted body peeked {:.2} px above sticky header {}",
+                            (h_rect[1] - b_rect[1]) * dpi_scale,
                             short(&ht.path),
                         ))
                     } else if !h_opaque && (h_paint.is_some() || (hs.flags & TEXT) != 0) {
                         let inter = meet(&h_rect, &b_rect);
-                        (inter[2] > 1.0 && inter[3] > thresh).then(|| {
+                        (inter[2] > 1.0 && inter[3] >= pt_thresh).then(|| {
                             format!(
                                 "lifted body overlapped sticky header {} by {:.1}x{:.1} pt",
                                 short(&ht.path),

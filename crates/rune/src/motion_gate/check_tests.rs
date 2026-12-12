@@ -712,7 +712,20 @@ fn fold_header_overlap_catches_sliver_peek_and_transparent_collision() {
     }
     assert!(kinds(&r_sliver).contains(&"fold-header-overlap"), "{:?}", check(&r_sliver));
 
-    // 2. Body text sliding behind an opaque sticky header cleanly clipped at hdr top: clean.
+    // 2. 1.0 px (0.5 pt) sliver at 2x DPI above an opaque sticky header: caught (no 2x blind spot).
+    let mut r_sliver_2x = make_fold(27.5, true);
+    for k in 0..12 {
+        if let Some(Some(p)) = r_sliver_2x.tracks[1].paint.get_mut(k) {
+            p.exact_px = Some([0.0, 56.0, 800.0, 112.0]);
+        }
+        if k >= 4 {
+            r_sliver_2x.tracks[2].frames[k].1.vis = [0.0, 27.5, 400.0, 0.5];
+            r_sliver_2x.tracks[2].frames[k].1.text_rect = Some([0.0, 27.5, 400.0, 0.5]);
+        }
+    }
+    assert!(kinds(&r_sliver_2x).contains(&"fold-header-overlap"), "{:?}", check(&r_sliver_2x));
+
+    // 3. Body text sliding behind an opaque sticky header cleanly clipped at hdr top: clean.
     let mut r_clean = make_fold(28.0, true);
     for k in 4..12 {
         r_clean.tracks[2].frames[k].1.vis = [0.0, 28.0, 400.0, 18.0];

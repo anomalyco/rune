@@ -68,6 +68,30 @@ impl RuntimeCore {
         while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
         let header = (j + 1..end).find(|&i| nodes[i].path == hold.path)?;
         if to > nodes[header].target[3] - nodes[j].target[1] + 0.5 { return None; }
+        // Only the innermost shutting fold owns `header`: when a nested fold is the last child
+        // of an outer fold, both satisfy `to <= header_bottom + 0.5`, so defer to the inner
+        // shutting fold here and let `cut_enclosing_shutting_folds` propagate its single cut up.
+        let inner_fold_owns_header = std::iter::successors(nodes[header].parent(), |&p| nodes[p].parent())
+            .take_while(|&p| p > j)
+            .any(|anc| {
+                nodes[anc].glide.is_some()
+                    && nodes[anc].parent().is_some_and(|stack| {
+                        stack > j
+                            && nodes[stack].growth.is_some()
+                            && !nodes[stack].instant_changes()
+                            && self.commit.virtuals.get(nodes[stack].path.as_str()).is_none_or(|v| v.uses_growth_rows())
+                    })
+                    && {
+                        let anc_to = nodes[anc].target[3] - nodes[anc].target[1];
+                        anc_to <= nodes[header].target[3] - nodes[anc].target[1] + 0.5
+                            && self.motion.grows.get(&nodes[anc].id).is_some_and(|g| {
+                                anc_to < g.target - 1e-4 && g.h > anc_to + 0.01
+                            })
+                    }
+            });
+        if inner_fold_owns_header {
+            return None;
+        }
         let header_id = nodes[header].id;
         let was = self.tree.nodes.iter().position(|n| n.id == header_id)
             .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?;
