@@ -566,8 +566,8 @@ impl TextSystem {
         } else {
             Vec::new()
         };
-        let mut layout = if keep == Keep::Secret {
-            Layout::default()
+        let (mut layout, recycled_cap) = if keep == Keep::Secret {
+            (Layout::default(), 0)
         } else {
             self.layouts.take_recycled(text.len())
         };
@@ -780,6 +780,7 @@ impl TextSystem {
             self.layouts.insert(
                 key,
                 Entry::new(l.clone(), g, text.len(), shape_key)
+                    .with_min_cost(recycled_cap)
                     .with_single_line_adv(adv)
                     .with_unconstrained(max_width.is_none()),
             );

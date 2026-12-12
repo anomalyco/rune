@@ -164,6 +164,8 @@ impl Measurement<'_> {
         { v.append_source = el.cold.virtual_append_source; }
         let version = el.cold.virtual_rows_version.filter(|_| source.is_some());
         let prev_version = v.keys_version;
+        let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());
+        let prev_prefix_version = v.keys_prefix_version;
         let same = match source {
             Some(rows) => rows.count == v.keys.len()
                 && ((!restored && self.state_unchanged)
@@ -172,22 +174,14 @@ impl Measurement<'_> {
             None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
         };
         v.keys_version = version;
+        v.keys_prefix_version = prefix_version;
         let mut renamed_children = Vec::new();
         let prev_len = v.keys.len();
-        let appended = source.filter(|_| el.cold.virtual_rows_append_only).and_then(|rows| {
-            let anchor_offset = (!pinned && !v.passed()).then_some(offset);
-            if version == prev_version {
-                v.try_append_rows(path, rows, state, self.commits, anchor_offset)
-            } else if !v.keys.is_empty()
-                && rows.count > prev_len
-                && v.mismatch_before_append(rows, state).is_none()
-            {
-                let new = rows.collect_keys_range(state, prev_len..rows.count);
-                v.append_row_keys(new, self.commits, anchor_offset)
-            } else {
-                None
-            }
-        });
+        let prefix_invariant = version == prev_version
+            || (prefix_version.is_some() && prefix_version == prev_prefix_version);
+        let appended = source
+            .filter(|_| el.cold.virtual_rows_append_only && prefix_invariant)
+            .and_then(|rows| v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset)));
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {
             if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }

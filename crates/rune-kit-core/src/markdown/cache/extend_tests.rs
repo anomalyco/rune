@@ -118,3 +118,68 @@ fn list_subcuts_match_whole_parse_across_ordered_tasks_markers_and_ref_defs() {
     assert!(matches!(&d1.0[1], Block::List { items, .. } if items.len() == 3));
     assert!(matches!(&d2.0[1], Block::List { items, .. } if items.len() == 3));
 }
+
+#[test]
+fn tight_to_loose_and_loose_to_tight_tail_list_transitions_match_whole_parse() {
+    let dialect = Dialect::default();
+
+    // Tight-to-loose transition: appending `\n- gamma\n` converts the enclosing list from tight
+    // to loose so `list_interrupts` now splits `2. nested` in item 0 into a nested ordered list.
+    let tight_base = "- alpha
+  2. nested
+- beta
+";
+    let loose_full = "- alpha
+  2. nested
+- beta
+
+- gamma
+";
+    for streaming in [false, true] {
+        assert_list_prefix_matches_whole(tight_base, dialect, streaming);
+        assert_list_prefix_matches_whole(loose_full, dialect, streaming);
+        let (got, _) = if streaming {
+            stream_cached_with_meta(loose_full, dialect)
+        } else {
+            doc_cached_with_meta(loose_full, dialect)
+        };
+        let Block::List { items, .. } = &got.0[0] else {
+            panic!("expected top-level list");
+        };
+        assert_eq!(items.len(), 3);
+        assert!(
+            items[0].iter().any(|b| matches!(b, Block::List { start: Some(2), .. })),
+            "tight-to-loose transition must reparse item 0 with nested ordered list (streaming={streaming})",
+        );
+    }
+
+    // Reverse: an already-loose list receiving a tight-looking tail item containing `2. nested`
+    // must also match whole-document loose parsing.
+    let loose_base = "- alpha
+
+- beta
+";
+    let loose_tail = "- alpha
+
+- beta
+- gamma
+  2. nested
+";
+    for streaming in [false, true] {
+        assert_list_prefix_matches_whole(loose_base, dialect, streaming);
+        assert_list_prefix_matches_whole(loose_tail, dialect, streaming);
+        let (got, _) = if streaming {
+            stream_cached_with_meta(loose_tail, dialect)
+        } else {
+            doc_cached_with_meta(loose_tail, dialect)
+        };
+        let Block::List { items, .. } = &got.0[0] else {
+            panic!("expected top-level list");
+        };
+        assert_eq!(items.len(), 3);
+        assert!(
+            items[2].iter().any(|b| matches!(b, Block::List { start: Some(2), .. })),
+            "loose list tail item must preserve loose nested ordered list parsing (streaming={streaming})",
+        );
+    }
+}

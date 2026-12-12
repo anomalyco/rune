@@ -299,6 +299,7 @@ pub(super) fn extend_owned(
         sources: c.sources + cut.sources,
         tasks: c.tasks + cut.tasks,
         list_items: c.list_items,
+        list_tight: c.list_tight,
     }));
 
     let mut chunks = rc_into_inner(chunks_rc);
@@ -372,10 +373,28 @@ fn extend_list_cut_owned(
     };
     if tail_start.is_some() != base_start.is_some()
         || !matches!(shifted_maps.first(), Some(BlockMap::List(_)))
-        || tail_cuts.first() != Some(&Cut { at: cut.at, blocks: 0, sources: 0, tasks: 0, list_items: None })
+        || tail_cuts.first()
+            != Some(&Cut {
+                at: cut.at,
+                blocks: 0,
+                sources: 0,
+                tasks: 0,
+                list_items: None,
+                list_tight: cut.list_tight,
+            })
         || base.meta.get(cut.blocks).is_none_or(|pb| pb.items().len() < settled_items)
     {
         return None;
+    }
+    if cut.list_tight {
+        let list_end = tail_starts
+            .get(1)
+            .and_then(|&st| st.checked_sub(cut.at))
+            .unwrap_or(tail_src.len())
+            .min(tail_src.len());
+        if has_blank_line_before_content(&tail_src[..list_end]) {
+            return None;
+        }
     }
 
     let mut tail_iter = tail.into_iter();
@@ -525,6 +544,7 @@ fn extend_list_cut_owned(
                 sources: c.sources + cut.sources,
                 tasks: c.tasks + cut.tasks,
                 list_items,
+                list_tight: c.list_tight,
             }
         }),
     );
@@ -565,6 +585,21 @@ fn extend_list_cut_owned(
         eof_deep_tail,
         table_tail,
     })
+}
+
+/// True when `slice` contains a blank line (spaces/tabs/CR only) followed by any non-blank line.
+/// A tight list that gains an internal blank line transitions to loose across its entire enclosing
+/// list, which can change how earlier items parse (e.g. `list_interrupts` or display math).
+fn has_blank_line_before_content(slice: &str) -> bool {
+    let mut saw_blank = false;
+    for line in slice.split('\n') {
+        if line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+            saw_blank = true;
+        } else if saw_blank {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

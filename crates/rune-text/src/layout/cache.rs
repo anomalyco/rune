@@ -325,8 +325,9 @@ fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
     let before = shapes.map.len();
     shapes.map.retain(|_, key| layouts.contains_key(key));
-    // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe).
-    if shapes.map.len() < before && layouts.len() > 0 {
+    // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe),
+    // including entries already removed in O(1) via `ShapeIndex::note_evicted` (`evict_debt > 0`).
+    if (shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
         for (&key, entry) in layouts.iter() {
             match shapes.map.entry(entry.shape) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -398,9 +399,12 @@ impl Cache<Rc<Layout<Ink>>> {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
 
-    pub(super) fn take_recycled(&mut self, text_len: usize) -> Layout<Ink> {
+    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Layout<Ink>, usize) {
         let want = text_len.saturating_mul(LAYOUT_PER_BYTE).saturating_add(LAYOUT_BASE);
-        self.recycle.as_mut().and_then(|p| p.take(want)).unwrap_or_default()
+        self.recycle
+            .as_mut()
+            .and_then(|p| p.take(want))
+            .unwrap_or_else(|| (Layout::default(), 0))
     }
 
     pub(super) fn remove_recycling(
@@ -413,10 +417,13 @@ impl Cache<Rc<Layout<Ink>>> {
             return;
         };
         self.bytes -= e.cost as u64;
+        self.sync_gauge();
         shapes.note_evicted(e.shape, *k);
         layout_ids.forget(&e.value);
-        LayoutPool::push_rc(&mut self.recycle, e.value, e.cost as usize);
-        self.sync_gauge();
+        LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
+        if let Some(pool) = self.recycle.as_mut() {
+            pool.sync_gauge();
+        }
     }
 
     pub(super) fn retain_recycling(
@@ -431,10 +438,13 @@ impl Cache<Rc<Layout<Ink>>> {
             evicted = true;
             shapes.note_evicted(e.shape, k);
             layout_ids.forget(&e.value);
-            LayoutPool::push_rc(&mut self.recycle, e.value, e.cost as usize);
+            LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
         }
         if evicted {
             self.sync_gauge();
+            if let Some(pool) = self.recycle.as_mut() {
+                pool.sync_gauge();
+            }
         }
     }
 
@@ -591,6 +601,15 @@ impl<T> Entry<T> {
             prepared: 0,
             single_line_adv: f32::NAN,
         }
+    }
+
+    #[inline]
+    pub(crate) fn with_min_cost(mut self, min_cost: usize) -> Self {
+        let min_u32 = min_cost.min(u32::MAX as usize) as u32;
+        if min_u32 > self.cost {
+            self.cost = min_u32;
+        }
+        self
     }
 
     #[inline]

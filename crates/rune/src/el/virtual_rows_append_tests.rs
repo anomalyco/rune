@@ -426,7 +426,7 @@ fn append_only_inside_memo_region_expands_and_mounts_new_rows() {
     assert!(rt.find("r1000").is_some(), "appended row inside a memo region must mount");
 }
 #[test]
-fn append_only_with_version_bump_preserves_prefix_and_avoids_full_key_and_height_scans() {
+fn append_only_prefix_version_stays_incremental_and_unverified_version_bump_fails_closed() {
     thread_local! {
         static HEIGHT_CALLS: Cell<usize> = const { Cell::new(0) };
     }
@@ -434,38 +434,46 @@ fn append_only_with_version_bump_preserves_prefix_and_avoids_full_key_and_height
         keys: Vec<String>,
         heights: Vec<f32>,
         rows_ver: u64,
+        prefix_ver: Option<u64>,
         heights_ver: u64,
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
-        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(
-            col()
-                .key("rows")
-                .w_full()
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    s.keys.len(),
-                    24.0,
-                    |s: &S, i| {
-                        KEY_CALLS.set(KEY_CALLS.get() + 1);
-                        Cow::Borrowed(s.keys[i].as_str())
-                    },
-                    |s: &S, i| text(s.keys[i].clone()).h(s.heights[i]),
-                )
-                .virtual_row_heights(|s: &S, i| {
-                    HEIGHT_CALLS.set(HEIGHT_CALLS.get() + 1);
-                    s.heights[i]
-                })
-                .virtual_rows_version(s.rows_ver)
-                .virtual_row_heights_version(s.heights_ver)
-                .virtual_rows_append_only(),
-        )
+        let mut list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.keys.len(),
+                24.0,
+                |s: &S, i| {
+                    KEY_CALLS.set(KEY_CALLS.get() + 1);
+                    Cow::Borrowed(s.keys[i].as_str())
+                },
+                |s: &S, i| text(s.keys[i].clone()).h(s.heights[i]),
+            )
+            .virtual_row_heights(|s: &S, i| {
+                HEIGHT_CALLS.set(HEIGHT_CALLS.get() + 1);
+                s.heights[i]
+            })
+            .virtual_rows_version(s.rows_ver)
+            .virtual_row_heights_version(s.heights_ver)
+            .virtual_rows_append_only();
+        if let Some(pv) = s.prefix_ver {
+            list = list.virtual_rows_prefix_version(pv);
+        }
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(list)
     }
 
     const INITIAL: usize = 2_000;
     let keys = (0..INITIAL).map(|i| format!("r{i}")).collect();
     let heights = (0..INITIAL).map(|i| 20.0 + (i % 4) as f32 * 4.0).collect();
     let mut rt = Runtime::new(
-        S { keys, heights, rows_ver: 0, heights_ver: 0 },
+        S { keys, heights, rows_ver: 0, prefix_ver: Some(0), heights_ver: 0 },
         view,
         (300.0, 400.0),
         Env::default(),
@@ -475,8 +483,8 @@ fn append_only_with_version_bump_preserves_prefix_and_avoids_full_key_and_height
         rt.frame(1.0 / 60.0);
     }
 
-    // 1. Append 2 rows while bumping `virtual_rows_version` (leaving `virtual_row_heights_version`
-    //    invariant): must read only O(appended) keys and O(appended) suffix heights.
+    // 1. Explicit unchanged `virtual_rows_prefix_version` with bumped `virtual_rows_version` and
+    //    unchanged `virtual_row_heights_version`: O(appended) keys and O(appended) suffix heights.
     KEY_CALLS.set(0);
     HEIGHT_CALLS.set(0);
     rt.update(|s, _| {
@@ -491,7 +499,7 @@ fn append_only_with_version_bump_preserves_prefix_and_avoids_full_key_and_height
     let height_calls = HEIGHT_CALLS.get();
     assert!(
         key_calls < 200,
-        "bumping virtual_rows_version on append must stay O(appended), got {key_calls} key calls",
+        "explicit prefix_version on append must stay O(appended), got {key_calls} key calls",
     );
     assert_eq!(
         height_calls, 2,
@@ -499,31 +507,51 @@ fn append_only_with_version_bump_preserves_prefix_and_avoids_full_key_and_height
     );
     assert!(rt.find("r2001").is_some(), "appended tail row must mount");
 
-    // 2. Append 2 more rows while bumping BOTH `virtual_rows_version` AND `virtual_row_heights_version`:
-    //    keys stay O(appended) and heights stay on lazy viewport-first reconciliation instead of
-    //    scanning all 2,004 rows eagerly.
+    // 2. Bumping `virtual_row_heights_version` on append (mutating an offscreen prefix row's height)
+    //    must fail closed to full height reconciliation so prefix heights never stay stale.
     KEY_CALLS.set(0);
     HEIGHT_CALLS.set(0);
     rt.update(|s, _| {
         s.rows_ver += 1;
         s.heights_ver += 1;
-        for i in INITIAL + 2..INITIAL + 4 {
-            s.keys.push(format!("r{i}"));
-            s.heights.push(28.0);
-        }
+        s.heights[333] = 96.0;
+        s.keys.push(format!("r{}", INITIAL + 2));
+        s.heights.push(28.0);
     });
     rt.frame(1.0 / 60.0);
-    let key_calls_2 = KEY_CALLS.get();
-    let height_calls_2 = HEIGHT_CALLS.get();
-    assert!(
-        key_calls_2 < 200,
-        "keys must stay O(appended) on dual version bump, got {key_calls_2}",
+    assert!(KEY_CALLS.get() < 200, "prefix_version still holds so keys stay O(appended)");
+    assert_eq!(
+        HEIGHT_CALLS.get(),
+        INITIAL + 3,
+        "bumped heights version on append must fail closed to full height reconciliation",
     );
-    assert!(
-        height_calls_2 < 400,
-        "bumped heights version on >256-row append must reconcile lazily, not scan all 2,004 rows (got {height_calls_2})",
+    assert_eq!(rt.commit.virtuals()["scroll/rows"].height("r333"), 96.0);
+
+    // 3. Bumping `virtual_rows_version` WITHOUT an unchanged `virtual_rows_prefix_version` (even
+    //    when mutating an unprobed offscreen row 333 alongside an append) must fail closed to full
+    //    rekey so offscreen prefix key mutations are never silently missed.
+    rt.update(|s, _| {
+        s.prefix_ver = None;
+    });
+    rt.frame(1.0 / 60.0);
+    KEY_CALLS.set(0);
+    rt.update(|s, _| {
+        s.rows_ver += 1;
+        s.keys[333] = "mutated-333".into();
+        s.keys.push(format!("r{}", INITIAL + 3));
+        s.heights.push(28.0);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        KEY_CALLS.get(),
+        INITIAL + 4,
+        "bumped virtual_rows_version without prefix_version must fail closed to full rekey",
     );
-    assert!(rt.find("r2003").is_some(), "appended tail row must mount under lazy append");
+    assert_eq!(
+        rt.commit.virtuals()["scroll/rows"].index_of("mutated-333"),
+        Some(333),
+        "mutated offscreen prefix key must be observed on unverified version bump",
+    );
 }
 
 

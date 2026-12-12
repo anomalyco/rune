@@ -257,6 +257,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         virtual_grid_full_rows,
         virtual_rows: _,
         virtual_rows_version,
+        virtual_rows_prefix_version,
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
@@ -326,6 +327,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_grid == *virtual_grid
         && a.virtual_grid_full_rows == *virtual_grid_full_rows
         && a.virtual_rows_version == *virtual_rows_version
+        && a.virtual_rows_prefix_version == *virtual_rows_prefix_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan

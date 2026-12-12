@@ -224,6 +224,18 @@ impl El {
         self
     }
 
+    /// Explicitly versions the existing prefix `[0..prev_len)` of a
+    /// [`El::virtual_rows_append_only`] list separately from [`El::virtual_rows_version`].
+    ///
+    /// When `count` grows and `virtual_rows_version` bumps on append, layout still fails closed to
+    /// full key reconciliation unless `virtual_rows_prefix_version` is set and unchanged (proving
+    /// `[0..prev_len)` keys remained invariant while only tail rows were appended). Bump this
+    /// version whenever existing prefix keys are filtered, sorted, replaced, or reset.
+    pub fn virtual_rows_prefix_version(mut self, version: impl std::hash::Hash) -> Self {
+        self.cold_mut().virtual_rows_prefix_version = Some(crate::memo::hash_of(&version));
+        self
+    }
+
     /// Promises [`El::virtual_rows`] that when `count` grows (and [`El::virtual_rows_version`],
     /// if set, is unchanged), the existing rows keep their keys in order and the extra rows are
     /// appended at the end. Layout then reads only the new keys and updates row bookkeeping in

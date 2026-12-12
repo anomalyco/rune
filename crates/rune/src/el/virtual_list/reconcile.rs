@@ -375,20 +375,33 @@ impl VirtualList {
             || self.heights_cache.estimates.has_stamp()
             || self.heights_cache.is_pending()
             || self.heights_cache.measured_count > 0;
-        let can_suffix_clean = !self.heights_cache.is_pending()
-            && !self.extents.has_stale()
-            && ctx.appended_from.is_some_and(|start| {
+        let pending_prefix_matches = match &self.heights_cache.reconcile {
+            ReconcileState::Pending(p) => {
                 heights.is_none_or(|h| {
-                    self.heights_cache
-                        .known
-                        .try_skip(h.id(), heights_key, start, grid_cols, true, false)
+                    p.known_mode == LayerSyncMode::Deferred
+                        && PendingReconcile::layer_matches(
+                            p.known_key,
+                            p.known_id,
+                            &p.known_reads,
+                            h.id(),
+                            heights_key,
+                            ctx.allow_unchanged_skip,
+                        )
                 }) && estimates.is_none_or(|e| {
-                    self.heights_cache
-                        .estimates
-                        .try_skip(e.id(), estimates_key, start, grid_cols, true, false)
+                    p.estimates_mode == LayerSyncMode::Deferred
+                        && PendingReconcile::layer_matches(
+                            p.estimates_key,
+                            p.estimates_id,
+                            &p.estimates_reads,
+                            e.id(),
+                            estimates_key,
+                            ctx.allow_unchanged_skip,
+                        )
                 })
-            });
-        let use_lazy = (ctx.same_keys || (ctx.appended_from.is_some() && !can_suffix_clean))
+            }
+            ReconcileState::Clean => false,
+        };
+        let use_lazy = (ctx.same_keys || (ctx.appended_from.is_some() && pending_prefix_matches))
             && !ctx.force_eager
             && grid_cols == 0
             && rows > LAZY_RECONCILE_THRESHOLD

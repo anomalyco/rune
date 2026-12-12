@@ -1,6 +1,6 @@
 use rune::{Cx, El, Env, Runtime, col};
 
-use super::{MAX_SHAPED_LINE_BYTES, truncate_shaped_line};
+use super::{MAX_SHAPED_LINE_BYTES, shaped_unwrapped_line, truncate_shaped_line};
 use crate::Kit;
 use crate::diff::{DiffState, DiffView, FileDiff, LineRange, LineRef, Side};
 
@@ -91,5 +91,66 @@ fn diff_view_caps_visual_shaping_at_4kib_while_preserving_raw_copy_and_search() 
             shown.len(),
         );
         assert!(!shown.contains("END_NEW_SENTINEL") && !shown.contains("END_OLD_SENTINEL"));
+    }
+}
+
+#[test]
+fn post_expansion_4kib_cap_bounds_tabbed_and_wrapped_lines_and_unwrapped_width_measurement() {
+    // 2,000 tabs = 2,000 raw bytes (< 4096), expanding to 8,000 bytes after 4-col tab padding:
+    // post-expansion cap must still enforce <= MAX_SHAPED_LINE_BYTES + ellipsis.
+    let tabbed_line = "	".repeat(2_000);
+    let shown = shaped_unwrapped_line(&tabbed_line);
+    assert!(shown.ends_with('…'), "tab-expanded overflow must append ellipsis");
+    assert!(
+        shown.len() <= MAX_SHAPED_LINE_BYTES + '…'.len_utf8(),
+        "post-expansion shaped line must stay <= MAX_SHAPED_LINE_BYTES + ellipsis, got {}",
+        shown.len(),
+    );
+
+    // Unwrapped width measurement via DiffState::file_code_width shares the exact cap so a 64 KiB
+    // minified line produces the same horizontal scroll width as a 4 KiB + ellipsis line.
+    let huge = "x".repeat(64 * 1024);
+    let capped_plus_one = "x".repeat(MAX_SHAPED_LINE_BYTES + 1);
+    let st_huge = DiffState::new(vec![FileDiff::from_texts("min.js", "", &format!("{huge}
+"))]);
+    let st_cap = DiffState::new(vec![FileDiff::from_texts("cap.js", "", &format!("{capped_plus_one}
+"))]);
+    let kit = Kit::neutral(true);
+    let font = rune::TextStyle { size: 13.0, line_height: 20.0, ..kit.ty.mono };
+    let w_huge = st_huge.file_code_width(0, font);
+    let w_cap = st_cap.file_code_width(0, font);
+    assert!(
+        (w_huge - w_cap).abs() < 0.01,
+        "64 KiB minified line width ({w_huge}) must match capped 4 KiB + ellipsis width ({w_cap})",
+    );
+
+    // Wrapped DiffView::code with 2,000 dots (which insert 3-byte ZWSPs after each '.') also caps
+    // post-expansion visual text at <= MAX_SHAPED_LINE_BYTES + ellipsis.
+    struct App {
+        diff: DiffState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        col().w_full().h_full().child(
+            DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff).build(s, &kit),
+        )
+    }
+    let dotted = "a.".repeat(1_500);
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("chain.js", "", &format!("{dotted}
+"))]);
+    diff.set_wrap(true);
+    let mut rt = Runtime::new(App { diff }, view, (600.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.ends_with("/code/text"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(!texts.is_empty());
+    for s in &texts {
+        assert!(s.ends_with('…'));
+        assert!(s.len() <= MAX_SHAPED_LINE_BYTES + '…'.len_utf8());
     }
 }

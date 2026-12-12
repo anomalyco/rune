@@ -452,3 +452,75 @@ fn retain_shapes_is_amortised_below_threshold_and_flushes_at_threshold_or_trim()
     assert_eq!(take_shapes_retains(), 1, "trim_unused must flush pending shapes evict debt");
     assert_eq!(text.shapes.evict_debt(), 0);
 }
+
+#[test]
+fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversized_mismatch() {
+    use parley::Alignment;
+
+    // 1. Definite layout evicted via O(1) note_evicted while repeat MaxContent probe survives:
+    //    flushing evict_debt must repoint shapes[shape] to the surviving repeat probe even though
+    //    shapes.map.retain removes 0 dangling entries.
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Definite layout evicted while repeat MaxContent probe survives across amortised debt flush.";
+    let spec = crate::TextInput::plain(sample, &[], style);
+    let sk = crate::shape_key(sample, &[], style, 1.0, false, &[]);
+
+    // Commit 0: definite width layout (drop Rc so strong_count == 1).
+    drop(text.layout_for_spec(&spec, 1.0, Some(220.0), Alignment::Start));
+    text.end_commit();
+
+    // Commit 1: repeat MaxContent probe (kept alive this commit), supersede definite width via
+    // end_commit -> only the prior-commit definite layout evicts while the commit-1 probe survives.
+    let probe = text.layout_for_spec(&spec, 1.0, None, Alignment::Start);
+    assert_eq!(text.cached_layout_count(), 2);
+    text.supersede(sk);
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 1, "definite layout evicted, repeat probe survives");
+    assert!(text.shapes.evict_debt() > 0);
+    drop(probe);
+
+    // Flushing debt via trim_unused repoints shapes[sk] to the surviving repeat probe.
+    text.trim_unused();
+    assert_eq!(text.shapes.evict_debt(), 0);
+    assert!(
+        text.shapes.contains_key(&sk),
+        "flushing evict_debt must repoint surviving repeat probe even when retain removes 0 entries",
+    );
+    let shaped_before = text.shaped;
+    let rebroken = text.layout_for_spec(&spec, 1.0, Some(160.0), Alignment::Start);
+    assert_eq!(text.shaped, shaped_before, "repointed repeat probe must re-break with 0 reshapes");
+    assert!(rebroken.len() > 1);
+    drop(rebroken);
+
+    // 2. Disproportionate buffer rejection (cap > 4 * est.max(4096)) and retained capacity carryover.
+    let mut ts = TextSystem::default();
+    let big = "Long streaming paragraph content ".repeat(100); // ~3,300 B -> ~133 KB est
+    let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
+    drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
+    ts.end_commit();
+    ts.supersede(big_shape);
+    ts.end_commit();
+    assert_eq!(ts.layouts.recycled_count(), 1);
+    let big_cap = ts.layouts.recycled_gauge_bytes();
+    assert!(big_cap > 64 * 1024);
+
+    // A tiny 12-byte label (4 * max(est, 4096) = 16 KiB << 133 KiB) must NOT hijack the big buffer.
+    drop(ts.layout_rich("tiny label!!", &[], style, 1.0, None));
+    assert_eq!(
+        ts.layouts.recycled_count(),
+        1,
+        "tiny label must reject disproportionate pooled buffer and leave it for big paragraphs",
+    );
+
+    // A moderately sized paragraph (~45 KB est, so 4 * 45 KB = 180 KB >= 133 KB) DOES reuse the
+    // big buffer and carries forward its true retained capacity estimate (>= big_cap).
+    let med = "Medium streaming paragraph content ".repeat(32);
+    let med_layout = ts.layout_rich(&med, &[], style, 1.0, Some(400.0));
+    assert_eq!(ts.layouts.recycled_count(), 0, "proportionate paragraph must reuse pooled buffer");
+    assert!(
+        ts.layouts.total_bytes() as usize >= big_cap,
+        "cached entry must carry forward the recycled buffer's retained capacity estimate",
+    );
+    drop(med_layout);
+}

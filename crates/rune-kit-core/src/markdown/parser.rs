@@ -58,6 +58,9 @@ pub(super) struct Cut {
     pub(super) sources: usize,
     pub(super) tasks: usize,
     pub(super) list_items: Option<usize>,
+    /// True when this cut belongs to a tight top-level `Block::List` (no `Tag::Paragraph`
+    /// emitted directly inside its items); false for loose lists and non-list blocks.
+    pub(super) list_tight: bool,
 }
 
 /// What colours a [`Block::Code`] and which lines of a [`Block::Mermaid`] draw, one per block in
@@ -206,6 +209,8 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
     let has_ref_def = parser.reference_definitions().iter().next().is_some();
     let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
     let mut skip: Option<SkipMode> = None;
+    let mut top_list_cut: Option<usize> = None;
+    let mut top_list_loose = false;
     while let Some((ev, range)) = events.next() {
         if let Some(mode) = &mut skip {
             if mode.advance(&ev) {
@@ -241,14 +246,35 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
             b.root_start = at;
             let hold_cut = math.holds_cut(at);
+            top_list_cut = None;
+            top_list_loose = false;
             if !events.made() && !hold_cut {
+                let is_list = matches!(ev, Event::Start(Tag::List(_)));
+                if is_list {
+                    top_list_cut = Some(b.cuts.len());
+                }
                 b.cuts.push(Cut {
                     at,
                     blocks: b.stack[0].1.len(),
                     sources: b.sources.len(),
                     tasks: b.tasks.len(),
                     list_items: None,
+                    list_tight: is_list,
                 });
+            }
+        }
+        if matches!(ev, Event::Start(Tag::Paragraph))
+            && b.stack.len() == 3
+            && b.code.is_none()
+            && matches!(b.stack[1].0, Container::List { .. })
+            && matches!(b.stack[2].0, Container::Item(_))
+            && !top_list_loose
+        {
+            top_list_loose = true;
+            if let Some(first) = top_list_cut {
+                for c in &mut b.cuts[first..] {
+                    c.list_tight = false;
+                }
             }
         }
         if matches!(ev, Event::Start(Tag::Item))
@@ -271,6 +297,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     sources: b.sources.len(),
                     tasks: b.tasks.len(),
                     list_items: Some(items.len()),
+                    list_tight: !top_list_loose,
                 });
             }
         }

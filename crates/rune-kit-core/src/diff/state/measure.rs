@@ -6,7 +6,7 @@ use rune::{Family, TextStyle};
 
 use super::DiffState;
 use crate::diff::FileDiff;
-use crate::diff::view::expand_tabs;
+use crate::diff::view::{MAX_SHAPED_LINE_BYTES, shaped_unwrapped_line};
 
 /// Cap on exact fallback shaping calls per file for pathological inputs (e.g. thousands of lines
 /// of zero-width characters whose conservative upper bound exceeds their laid-out width).
@@ -77,31 +77,34 @@ fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f
     let mut best_tabbed: Option<(u32, &str)> = None;
     let mut candidates: Vec<(f32, &str)> = Vec::new();
 
-    file.for_each_line(editing, |line| {
-        if line.is_empty() {
+    file.for_each_line(editing, |raw_line| {
+        if raw_line.is_empty() {
             return;
         }
-        let bytes = line.as_bytes();
+        let raw_limit = raw_line.floor_char_boundary(MAX_SHAPED_LINE_BYTES.min(raw_line.len()));
+        let prefix = &raw_line[..raw_limit];
+        let over = raw_limit < raw_line.len();
+        let bytes = prefix.as_bytes();
         if let Some(&(ref advance, widest, true)) = ascii {
             if is_printable_ascii(bytes) {
-                let cols = bytes.len() as u32;
+                let cols = (bytes.len() + usize::from(over)) as u32;
                 if best_ascii.is_none_or(|(c, _)| cols > c) {
-                    best_ascii = Some((cols, line));
+                    best_ascii = Some((cols, raw_line));
                 }
                 return;
             }
             if is_printable_ascii_or_tab(bytes) {
-                let cols = tabbed_columns(bytes, mono_family);
+                let cols = capped_tabbed_columns(bytes, over, mono_family);
                 if best_tabbed.is_none_or(|(c, _)| cols > c) {
-                    best_tabbed = Some((cols, line));
+                    best_tabbed = Some((cols, raw_line));
                 }
                 return;
             }
-            let ub = line_upper_bound(line, Some((advance, widest)), font.size, mono_family);
-            candidates.push((ub, line));
+            let ub = line_upper_bound(prefix, over, Some((advance, widest)), font.size, mono_family);
+            candidates.push((ub, raw_line));
         } else {
-            let ub = line_upper_bound(line, ascii.map(|(a, w, _)| (a, *w)), font.size, mono_family);
-            candidates.push((ub, line));
+            let ub = line_upper_bound(prefix, over, ascii.map(|(a, w, _)| (a, *w)), font.size, mono_family);
+            candidates.push((ub, raw_line));
         }
     });
 
@@ -125,10 +128,10 @@ fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f
     best_w
 }
 
-/// Measures one unwrapped line exactly as `View::code` lays it out (tabs expanded with
-/// `expand_tabs`, then shaped with `rune::text::measure`).
+/// Measures one unwrapped line exactly as `View::code` lays it out (tabs expanded and capped at
+/// `MAX_SHAPED_LINE_BYTES` via `shaped_unwrapped_line`, then shaped with `rune::text::measure`).
 fn measure_line(line: &str, font: TextStyle) -> f32 {
-    let shown = expand_tabs(line);
+    let shown = shaped_unwrapped_line(line);
     rune::text::measure(&shown, &[], font, None).0
 }
 
@@ -150,31 +153,44 @@ fn is_printable_ascii_or_tab(s: &[u8]) -> bool {
     s.iter().all(|&b| (0x20..0x7f).contains(&b) || b == b'\t')
 }
 
-/// Exact rendered column count of a printable-ASCII-or-tab line in a fixed-pitch font after
-/// `expand_tabs` (and `rune-text`'s 4-column `mono_tab_stops` when `mono_family` is true).
-fn tabbed_columns(bytes: &[u8], mono_family: bool) -> u32 {
-    let mut col = 0u32;
+/// Rendered column count of a printable-ASCII-or-tab prefix in a fixed-pitch font after
+/// `shaped_unwrapped_line`'s post-expansion `MAX_SHAPED_LINE_BYTES` cap (and `rune-text`'s
+/// 4-column `mono_tab_stops` when `mono_family` is true).
+fn capped_tabbed_columns(bytes: &[u8], raw_over: bool, mono_family: bool) -> u32 {
+    let limit = MAX_SHAPED_LINE_BYTES as u32;
+    let mut expanded = 0u32;
     let mut mcol = 0u32;
+    let mut truncated = raw_over;
     for &b in bytes {
         if b == b'\t' {
-            let pad = 3 - (col % 4);
-            col += 1 + pad;
-            if mono_family {
-                mcol += (4 - (mcol % 4)) + pad;
-            } else {
-                mcol += 1 + pad;
+            let pad = 3 - (expanded % 4);
+            let step = 1 + pad;
+            if expanded + step > limit {
+                let rem = limit.saturating_sub(expanded);
+                if rem > 0 {
+                    let rem_pad = rem - 1;
+                    mcol += if mono_family { (4 - (mcol % 4)) + rem_pad } else { rem };
+                }
+                truncated = true;
+                break;
             }
+            expanded += step;
+            mcol += if mono_family { (4 - (mcol % 4)) + pad } else { step };
         } else {
-            col += 1;
+            if expanded >= limit {
+                truncated = true;
+                break;
+            }
+            expanded += 1;
             mcol += 1;
         }
     }
-    mcol
+    mcol + u32::from(truncated)
 }
 
 /// Conservative upper bound in points for a line's unwrapped rendered width, used to prune exact
 /// `rune::text::measure` calls via branch-and-bound.
-fn line_upper_bound(line: &str, ascii: Option<(&[f32; 95], f32)>, font_size: f32, mono_family: bool) -> f32 {
+fn line_upper_bound(line: &str, raw_over: bool, ascii: Option<(&[f32; 95], f32)>, font_size: f32, mono_family: bool) -> f32 {
     let tab_mult = if mono_family { 7.0 } else { 4.0 };
     match ascii {
         Some((advance, widest)) => {
@@ -191,6 +207,9 @@ fn line_upper_bound(line: &str, ascii: Option<(&[f32; 95], f32)>, font_size: f32
                     sum += non_ascii_ub;
                 }
             }
+            if raw_over {
+                sum += non_ascii_ub;
+            }
             sum * 1.05 + 2.0
         }
         None => {
@@ -204,6 +223,9 @@ fn line_upper_bound(line: &str, ascii: Option<(&[f32; 95], f32)>, font_size: f32
                 } else {
                     sum += char_ub * 3.0;
                 }
+            }
+            if raw_over {
+                sum += char_ub * 3.0;
             }
             sum + 2.0
         }
