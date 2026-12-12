@@ -4,7 +4,7 @@
 use super::{ALPHA_EPS, ResolvedPaint, ShapeSink, VectorMatteMode, VectorSink, clamp_alpha};
 use crate::color::Color;
 use crate::shape::{
-    Area, FillRule, LineCap, LineJoin, Op, Path, StrokeStyle, rounded_rect_points,
+    Area, FillRule, LineCap, LineJoin, Op, Path, StrokeStyle, StyledStrokeOp, rounded_rect_points,
 };
 use crate::vector::clip::extract_convex_clip;
 use crate::vector::transform::Affine2;
@@ -140,7 +140,7 @@ impl VectorSink for ShapeSink<'_> {
                 if !transformed_grad.is_empty() {
                     self.out.ops.push(Op::FillAreaGradient {
                         area: transformed_area,
-                        gradient: transformed_grad,
+                        gradient: Box::new(transformed_grad),
                     });
                 }
             }
@@ -184,7 +184,7 @@ impl VectorSink for ShapeSink<'_> {
             let world_radii = clean_radii.map(|r| r * r_scale);
             match paint {
                 ResolvedPaint::Solid(color) => {
-                    self.out.ops.push(Op::Rect { rect: world_rect, radii: world_radii, color });
+                    self.out.ops.push(Op::rect_with_radii(world_rect, world_radii, color));
                 }
                 ResolvedPaint::Gradient(gradient) => {
                     let transformed = gradient.transformed(world_transform.0);
@@ -192,7 +192,7 @@ impl VectorSink for ShapeSink<'_> {
                         self.out.ops.push(Op::RectGradient {
                             rect: world_rect,
                             radii: world_radii,
-                            gradient: transformed,
+                            gradient: Box::new(transformed),
                         });
                     }
                 }
@@ -219,7 +219,7 @@ impl VectorSink for ShapeSink<'_> {
             ResolvedPaint::Gradient(gradient) => {
                 let transformed = gradient.transformed(world_transform.0);
                 if !transformed.is_empty() {
-                    self.out.ops.push(Op::FillGradient { points, gradient: transformed });
+                    self.out.ops.push(Op::FillGradient { points, gradient: Box::new(transformed) });
                 }
             }
         }
@@ -342,22 +342,22 @@ impl VectorSink for ShapeSink<'_> {
             };
             if clipped {
                 for piece in self.clip_polyline(&points, sub.closed) {
-                    self.out.ops.push(Op::StrokeStyled {
+                    self.out.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp {
                         points: piece,
                         closed: false,
                         width: eff_width,
-                        style: Box::new(scaled_style.clone()),
+                        style: scaled_style.clone(),
                         color: eff_color,
-                    });
+                    })));
                 }
             } else {
-                self.out.ops.push(Op::StrokeStyled {
+                self.out.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp {
                     points,
                     closed: sub.closed,
                     width: eff_width,
-                    style: Box::new(scaled_style.clone()),
+                    style: scaled_style.clone(),
                     color: eff_color,
-                });
+                })));
             }
         }
     }

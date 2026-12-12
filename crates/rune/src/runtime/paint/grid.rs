@@ -165,7 +165,12 @@ impl state::PaintState {
                 let rect_snap = paint::shape::RectSnap::Window { origin_pt: None, s, rigid: [0.0; 2], shift: [0.0; 2] };
                 has_unquantized = push_shape(instances, shape, at, [s, s], s, s, rect_snap, None, o, srgb, clip, fade, None).unquantized_tri;
                 for op in &shape.ops {
-                    if let Op::Rect { rect: [_, ry, _, rh], .. } | Op::RectGradient { rect: [_, ry, _, rh], .. } = *op {
+                    let rect = match op {
+                        Op::Rect { rect, .. } | Op::RectGradient { rect, .. } => Some(*rect),
+                        Op::RectCorners(rc) => Some(rc.rect),
+                        _ => None,
+                    };
+                    if let Some([_, ry, _, rh]) = rect {
                         bounds.include_rel(ry * s);
                         bounds.include_rel((ry + rh) * s);
                     }

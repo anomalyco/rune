@@ -12,7 +12,7 @@ use crate::shape::{Op, Shape};
 pub(crate) fn shape_has_unshiftable_ops(shape: &Shape) -> bool {
     shape.ops.iter().any(|op| match op {
         Op::Hidden => false,
-        Op::Rect { .. } => shape.view_box.is_none(),
+        Op::Rect { .. } | Op::RectCorners(..) => shape.view_box.is_none(),
         Op::RectGradient { gradient, .. } => {
             shape.view_box.is_none()
                 || !match gradient.kind() {
@@ -26,15 +26,15 @@ pub(crate) fn shape_has_unshiftable_ops(shape: &Shape) -> bool {
             *cap == crate::LineCap::Square || (color.a < 0.9995 && count > 1)
         }
         Op::Segment { cap, .. } => *cap == crate::LineCap::Square,
-        Op::StrokeStyled { points, closed, style, color, .. } => {
-            let single_open = !*closed && points.len() == 2;
-            let round_solid = style.cap() == crate::LineCap::Round
-                && style.join() == crate::shape::LineJoin::Round;
-            style.is_dashed()
-                || style.cap() == crate::LineCap::Square
-                || !(single_open || (color.a >= 0.9995 && round_solid))
+        Op::StrokeStyled(styled) => {
+            let single_open = !styled.closed && styled.points.len() == 2;
+            let round_solid = styled.style.cap() == crate::LineCap::Round
+                && styled.style.join() == crate::shape::LineJoin::Round;
+            styled.style.is_dashed()
+                || styled.style.cap() == crate::LineCap::Square
+                || !(single_open || (styled.color.a >= 0.9995 && round_solid))
         }
-        Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Tris { .. } => false,
+        Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Tris(..) => false,
         Op::FillDiagram { .. }
         | Op::FillGradient { .. }
         | Op::FillCompoundGradient { .. }
@@ -51,8 +51,11 @@ pub(crate) fn shape_has_unquantized_op(shape: &Shape) -> bool {
             *cap == LineCap::Square || *closed || points.len() > 2
         }
         Op::Segment { cap, .. } => *cap == LineCap::Square,
-        Op::StrokeStyled { points, closed, style, .. } => {
-            style.is_dashed() || style.cap() == LineCap::Square || *closed || points.len() != 2
+        Op::StrokeStyled(styled) => {
+            styled.style.is_dashed()
+                || styled.style.cap() == LineCap::Square
+                || styled.closed
+                || styled.points.len() != 2
         }
         Op::FillGradient { .. }
         | Op::FillCompoundGradient { .. }

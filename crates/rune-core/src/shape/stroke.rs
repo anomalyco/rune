@@ -23,7 +23,7 @@ use expand::expand_stroke_into_impl;
 
 use crate::color::Color;
 
-use super::{LineCap, Op, Path, Shape};
+use super::{LineCap, Op, Path, Shape, StyledStrokeOp};
 
 /// Default SVG 2 / Canvas 2D miter ratio limit (`miter_length / stroke_width`).
 pub const DEFAULT_MITER_LIMIT: f32 = 4.0;
@@ -238,7 +238,7 @@ impl Shape {
     ) -> Shape {
         let points = points.into();
         if points.len() >= 2 && width.is_finite() && width > 0.0 {
-            self.ops.push(Op::StrokeStyled { points, closed, width, style: Box::new(style), color });
+            self.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp { points, closed, width, style, color })));
         }
         self
     }
