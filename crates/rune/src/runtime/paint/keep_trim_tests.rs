@@ -818,3 +818,94 @@ fn bitpacked_scan_flags_preserve_fits_stamp_and_match_fresh_paint() {
         );
     }
 }
+
+#[test]
+fn large_instance_twins_settle_in_one_power_of_two_bucket_during_pan_and_trim() {
+    assert_eq!(std::mem::size_of::<Instance>(), 128);
+    assert_eq!(LARGE_ALLOC_BYTES, 128 * 1024);
+
+    // 1. Small/medium allocations (< 128 KiB) keep tight 1.125x headroom; large allocations
+    //    (>= 128 KiB) snap to coarse power-of-two buckets and remain monotonically non-decreasing.
+    assert_eq!(headroom_for::<Instance>(500, 64), headroom_1_125(500, 64));
+    assert_eq!(headroom_for::<u32>(4_500, 64), headroom_1_125(4_500, 64));
+    assert_eq!(headroom_for::<Instance>(1_024, 64), 2_048);
+    for len in [140_000usize, 170_000, 195_000, 198_848] {
+        assert_eq!(
+            headroom_for::<Instance>(len, 64),
+            262_144,
+            "large Instance working set ({len}) must map to the 262,144 bucket"
+        );
+    }
+    let mut prev_target = 0usize;
+    for len in 800..=1_200usize {
+        let target = headroom_for::<Instance>(len, 64);
+        let low_water = len + (len >> 5).max(16);
+        assert!(target >= prev_target, "headroom_for dipped at len={len}: {target} < {prev_target}");
+        assert!(target >= low_water, "headroom_for({len})={target} fell below low_water={low_water}");
+        prev_target = target;
+    }
+
+    // 2. Simulate a 120-frame pan whose emitted Instance count sweeps and oscillates across
+    //    140k -> 170k -> 195k -> 198,848 -> 150k -> 195k. Both twin buffers must settle in ONE
+    //    coarse 262,144 bucket with <= 1 allocation each (0 reallocations once warmed), never
+    //    stepping through exact 1.125x sizes (157,504 -> 191,296 -> 198,848 -> 229,376).
+    let mut cur: Vec<Instance> = Vec::new();
+    let mut prev: Vec<Instance> = Vec::new();
+    let mut prev_len = 140_000usize;
+    let mut cur_allocs = 0usize;
+    let mut prev_allocs = 0usize;
+    let mut last_cur_cap = 0usize;
+    let mut last_prev_cap = 0usize;
+
+    for frame in 0..120usize {
+        let frame_len = if frame < 60 {
+            140_000 + (58_848 * frame) / 59
+        } else {
+            let phase = (frame - 60) % 20;
+            let tri = if phase <= 10 { phase } else { 20 - phase };
+            145_000 + tri * 5_000
+        };
+        std::mem::swap(&mut cur, &mut prev);
+        std::mem::swap(&mut cur_allocs, &mut prev_allocs);
+        std::mem::swap(&mut last_cur_cap, &mut last_prev_cap);
+        cur.clear();
+        reserve_twin_headroom(&mut cur, prev_len, 64);
+        if cur.capacity() < frame_len {
+            cur.reserve(frame_len - cur.len());
+        }
+        if cur.capacity() != last_cur_cap {
+            cur_allocs += 1;
+            last_cur_cap = cur.capacity();
+        }
+        prev_len = frame_len;
+    }
+    assert_eq!(cur.capacity(), 262_144, "active twin must stay in 262,144 bucket");
+    assert_eq!(prev.capacity(), 262_144, "previous twin must stay in 262,144 bucket");
+    assert!(cur_allocs <= 1, "active twin must allocate at most once across 120-frame pan, got {cur_allocs}");
+    assert!(prev_allocs <= 1, "previous twin must allocate at most once across 120-frame pan, got {prev_allocs}");
+
+    // 3. Active trim_unused (idle_rest = false) agrees with reserve_twin_headroom (zero ping-pong),
+    //    reclaims post-spike overshoot (524,288 -> 262,144), and idle rest (idle_rest = true)
+    //    still shrinks live instances to 1.0x and drops the cleared twin down to <= 64.
+    let zero: Instance = bytemuck::Zeroable::zeroed();
+    cur.resize(170_000, zero);
+    shrink_live_vec(&mut cur, 64, false);
+    assert_eq!(cur.capacity(), 262_144, "active trim must not shrink settled 262,144 live twin");
+
+    let mut k = PaintKeep::default();
+    k.instances = prev;
+    k.rest(64, 170_000, (0, 0), 0, false);
+    assert_eq!(k.instances.capacity(), 262_144, "active trim must not fight reserve_twin_headroom");
+
+    cur.reserve_exact(524_288 - cur.len());
+    k.instances.reserve_exact(524_288);
+    shrink_live_vec(&mut cur, 64, false);
+    k.rest(64, 170_000, (0, 0), 0, false);
+    assert_eq!(cur.capacity(), 262_144, "active trim reclaims post-spike live overshoot to 262,144");
+    assert_eq!(k.instances.capacity(), 262_144, "active trim reclaims post-spike spare overshoot to 262,144");
+
+    shrink_live_vec(&mut cur, 64, true);
+    k.rest(64, 170_000, (0, 0), 0, true);
+    assert_eq!(cur.capacity(), 170_000, "idle rest shrinks live instances to exact 1.0x");
+    assert!(k.instances.capacity() <= 64, "idle rest drops cleared twin to <= 64, got {}", k.instances.capacity());
+}
