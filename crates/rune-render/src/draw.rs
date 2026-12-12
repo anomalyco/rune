@@ -306,8 +306,7 @@ impl Renderer {
         };
         let renderer_id = self.layers.descriptor_commit.renderer_id();
         let wide_buf_addr = std::ptr::from_ref(self.instances.buffer()).addr();
-        let mut fallback_state = pass::PassRenderState::default();
-        let (raw_pass, state) = pass.pass_and_state(&mut fallback_state);
+        let (raw_pass, state) = pass.pass_and_state();
         let mut local_draws: u32 = 0;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {

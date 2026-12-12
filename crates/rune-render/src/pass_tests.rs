@@ -219,18 +219,16 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
     assert_eq!(active.scissor(), Some([4, 8, 24, 16]));
     assert_eq!(owned_state(&active).applied_scissor, Some([4, 8, 24, 16]));
 
-    // pass_and_state returns Owned's internal PassRenderState, leaving _fallback untouched.
-    let mut fallback = PassRenderState::default();
+    // pass_and_state returns Owned's internal PassRenderState and persists across calls.
     {
-        let (_raw, state) = active.pass_and_state(&mut fallback);
+        let (_raw, state) = active.pass_and_state();
         assert!(state.set_pipeline(1, 0x1000));
         assert!(state.set_group0(1, 0x2000));
         assert!(state.set_vertex(1, 0x3000));
         assert!(state.set_style_block(1, 0x4000, 2));
     }
-    assert_eq!(fallback, PassRenderState::default());
     {
-        let (_raw, state) = active.pass_and_state(&mut fallback);
+        let (_raw, state) = active.pass_and_state();
         assert!(!state.set_pipeline(1, 0x1000));
         assert!(!state.set_group0(1, 0x2000));
         assert!(!state.set_vertex(1, 0x3000));
@@ -250,7 +248,7 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
     // Explicit reset_render_state clears Owned's tracked render state as well.
     active.set_scissor(Some([2, 2, 20, 20]), [64, 64]);
     {
-        let (_raw, state) = active.pass_and_state(&mut fallback);
+        let (_raw, state) = active.pass_and_state();
         assert!(state.set_pipeline(1, 0x2000));
     }
     active.reset_render_state();
@@ -260,7 +258,7 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
     // scissor rect finish_split applied (explicit scope scissor).
     active.set_scissor(Some([6, 10, 30, 20]), [64, 64]);
     {
-        let (_raw, state) = active.pass_and_state(&mut fallback);
+        let (_raw, state) = active.pass_and_state();
         assert!(state.set_pipeline(1, 0x3000));
         assert!(state.set_group0(1, 0x3100));
         assert!(state.set_vertex(1, 0x3200));

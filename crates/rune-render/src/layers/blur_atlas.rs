@@ -481,7 +481,6 @@ impl BlurAtlasScratch {
         *self = Self::default();
     }
 
-    #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         let by_depth_inner: usize = self
             .by_depth
@@ -740,4 +739,4 @@ impl BlurAtlasState {
 
 #[cfg(test)]
 #[path = "blur_atlas_tests.rs"]
-mod blur_atlas_tests;
+mod tests;

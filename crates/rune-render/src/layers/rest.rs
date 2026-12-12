@@ -510,6 +510,7 @@ impl Renderer {
         } else {
             self.prune_images(images);
             self.uploads.shrink_idle();
+            self.layers.blur_atlas.scratch.clear_and_shrink();
             #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
         }

@@ -180,7 +180,7 @@ pub enum ActivePass<'a, 'p> {
 
 /// An owned pass, with everything a re-opened pass restores.
 pub struct OpenPass<'a, 'p> {
-    pub pass: wgpu::RenderPass<'p>,
+    pass: wgpu::RenderPass<'p>,
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub view: &'a wgpu::TextureView,
     /// The scissor a scope set (`None`: the whole target), restored when the pass re-opens.
@@ -350,7 +350,6 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     #[inline]
     pub(crate) fn pass_and_state<'s>(
         &'s mut self,
-        _fallback: &'s mut PassRenderState,
     ) -> (&'s mut wgpu::RenderPass<'p>, &'s mut PassRenderState) {
         match self {
             ActivePass::Borrowed { state } => (&mut *state.pass, &mut state.render_state),
