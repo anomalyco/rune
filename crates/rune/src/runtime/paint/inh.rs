@@ -458,8 +458,8 @@ pub(in crate::runtime::paint) fn quantize_px_f64(v: f64) -> f32 {
 }
 
 /// Quantizes `(rigid_y + err) * scale + snap_phase + snap_phase_err` onto the 1/64 px grid,
-/// keeping the exact legacy `f32` expression when both residuals are zero so `PaintKeep`
-/// scroll-shift agrees bit-for-bit.
+/// keeping the exact legacy `f32` expression when all phase and error terms are zero so
+/// `PaintKeep` scroll-shift agrees bit-for-bit.
 #[inline]
 pub(in crate::runtime::paint) fn quantize_rigid_y(
     rigid_y: f32,
@@ -468,8 +468,8 @@ pub(in crate::runtime::paint) fn quantize_rigid_y(
     snap_phase_err: f64,
     scale: f32,
 ) -> f32 {
-    if err == 0.0 && snap_phase_err == 0.0 {
-        pixel_snap::quantize_px(rigid_y * scale + snap_phase)
+    if err == 0.0 && snap_phase == 0.0 && snap_phase_err == 0.0 {
+        pixel_snap::quantize_px(rigid_y * scale)
     } else {
         quantize_px_f64(
             (f64::from(rigid_y) + err) * f64::from(scale)

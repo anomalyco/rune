@@ -99,6 +99,9 @@ fn inks_key_their_own_entries() {
 /// Entries go with their layouts, and many paragraphs stay inside the byte budget.
 #[test]
 fn entries_are_bounded() {
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(MAX_BYTES, 1280 << 10);
+
     let mut ts = TextSystem::default();
     ts.set_glyph_inks(Color::WHITE, &[]);
     let all = f32::NEG_INFINITY..f32::INFINITY;

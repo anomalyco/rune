@@ -166,20 +166,34 @@ impl RuntimeCore {
             })
     }
 
-    /// Whether `header_path` belongs to a fold row that last retargeted shut (`GrowTrack::shut`).
+    /// Whether `header_path` belongs to a fold row actively collapsing (`GrowTrack::shut` and
+    /// still `GrowTrack::moving`), excluding post-landing frames where exiting descendants keep
+    /// `shut()` true after collapse motion has finished.
     #[inline]
     pub(in crate::runtime) fn fold_header_shut(&self, header_path: &str) -> bool {
         !self.motion.fold_headers.is_empty()
             && self.motion.fold_headers.iter().any(|(id, path)| {
                 path == header_path
-                    && self.motion.grows.get(id).is_some_and(GrowTrack::shut)
+                    && self.motion.grows.get(id).is_some_and(|g| g.shut() && g.moving())
             })
+    }
+
+    /// Marks any `Hold` whose shutting fold just landed (`GrowTrack::moving()` flipped
+    /// `true -> false`) so `scroll_pose` and `follow_keeps` recognize that single final landing
+    /// step without suppressing subsequent post-landing compensations while descendants exit.
+    pub(in crate::runtime) fn finish_shut_hold(&mut self, row: NodeId) {
+        let Some(header) = self.motion.fold_headers.get(&row) else { return };
+        for k in self.scroll.requests.keeps_mut().filter(|k| k.hold.as_ref().is_some_and(|h| h.path == *header)) {
+            if let Some(h) = &mut k.hold {
+                h.just_finished_shut = true;
+            }
+        }
     }
 
     /// Resting vertical scroll offset for a fold header held on viewport `i` when `RigidGlide`
     /// should target-lock onto that offset during the collapse: `st.laid().unwrap_or(st.max)` for
     /// `give_way` descent, or `(hdr_doc_y - h.inset)` clamped to `[0.0, end]` while a shutting
-    /// fold's shrinking bottom edge clamps its held header (`hdr_doc_y - st.offset < h.inset`).
+    /// fold's shrinking bottom edge clamps its held header (`hdr_doc_y - st.offset <= h.inset - 1/64`).
     #[inline]
     pub(in crate::runtime) fn viewport_fold_hold_target_y(&self, i: usize, st: &ScrollState) -> Option<f64> {
         if !self.scroll.requests.has_keeps() {
@@ -202,7 +216,7 @@ impl RuntimeCore {
             let Some(g) = self.motion.grows.get(&self.tree.nodes[fi].id) else { continue };
             let hdr_doc_y = f64::from(self.tree.nodes[hi].target[1] - self.tree.nodes[i].target[1])
                 + self.virtual_layout_origin_between(hi, i);
-            if hdr_doc_y - st.offset >= f64::from(h.inset) - 1.0 / 64.0 {
+            if hdr_doc_y - st.offset > f64::from(h.inset) - 1.0 / 64.0 {
                 continue;
             }
             let fold_doc_y = f64::from(self.tree.nodes[fi].target[1] - self.tree.nodes[i].target[1])

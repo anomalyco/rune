@@ -1,10 +1,12 @@
 //! Partial-frame run culling: for each damage rectangle, the ascending unit ranges that reach it
 //! (a pixel wider still), bridging short gaps of plain instances into one draw.
 
+use super::bounds::is_plain_inline_layer;
 use super::{
     Cull, Instance, Kind, MAX_RECTS, Runs, UNIT_BLOCK, UnitBlock, Units, hash_block_geom,
     hash_block_layers, layer_scope_bounds, rect_empty, rect_to_u32, unit_bounds,
 };
+use crate::NO_CLIP;
 
 const GAP_BRIDGE_MAX: u32 = 16;
 
@@ -19,7 +21,59 @@ pub fn rect_reaches(b: &[i32; 4], r: &[i32; 4]) -> bool {
 
 #[inline(always)]
 fn kind_is_gap_barrier(kind: Option<Kind>) -> bool {
-    matches!(kind, Some(Kind::Layer | Kind::BackdropBlur | Kind::Effect))
+    matches!(kind, Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect))
+}
+
+#[inline(always)]
+fn rect_intersect(a: &[i32; 4], b: &[i32; 4]) -> [i32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+#[inline]
+fn inline_clip_i32(clip: [f32; 4]) -> [i32; 4] {
+    if clip == NO_CLIP {
+        [i32::MIN, i32::MIN, i32::MAX, i32::MAX]
+    } else {
+        const LIM: f32 = 1_073_741_824.0;
+        [
+            clip[0].floor().clamp(-LIM, LIM) as i32,
+            clip[1].floor().clamp(-LIM, LIM) as i32,
+            clip[2].ceil().clamp(-LIM, LIM) as i32,
+            clip[3].ceil().clamp(-LIM, LIM) as i32,
+        ]
+    }
+}
+
+/// Updates the enclosing plain-inline clip stack when `unit` is a single-instance `Kind::Layer`
+/// or `Kind::LayerEnd` marker. Returns `true` when `unit` was a plain-inline marker (which must
+/// act as a gap barrier and never be emitted as an unmatched run).
+#[inline]
+fn step_inline_marker(
+    instances: &[Instance],
+    unit: &std::ops::Range<u32>,
+    b: &[i32; 4],
+    inline_clips: &mut Vec<[i32; 4]>,
+) -> bool {
+    if !rect_empty(b) || unit.end - unit.start != 1 {
+        return false;
+    }
+    let inst = &instances[unit.start as usize];
+    match inst.kind() {
+        Some(Kind::Layer) => {
+            let clip = inline_clip_i32(inst.clip);
+            let eff = match inline_clips.last() {
+                Some(outer) => rect_intersect(outer, &clip),
+                None => clip,
+            };
+            inline_clips.push(eff);
+            true
+        }
+        Some(Kind::LayerEnd) => {
+            inline_clips.pop();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Monotonic `O(1)`-amortized equivalent of
@@ -49,9 +103,18 @@ fn cull_runs_single(
     let mut can_bridge = false;
     let mut bridge_until = 0u32;
     let mut has_layer = false;
+    let mut inline_clips: Vec<[i32; 4]> = Vec::new();
     for (unit, b) in units {
         let in_always = advance_always(always, &mut always_idx, unit);
-        let reaches = !rect_empty(b) && rect_reaches(b, &r);
+        if step_inline_marker(instances, unit, b, &mut inline_clips) {
+            can_bridge = false;
+            continue;
+        }
+        let eff_b = match inline_clips.last() {
+            Some(c) if !rect_empty(b) => rect_intersect(b, c),
+            _ => *b,
+        };
+        let reaches = !rect_empty(&eff_b) && rect_reaches(&eff_b, &r);
         if !reaches && !in_always {
             if can_bridge
                 && (unit.start > bridge_until || kind_is_gap_barrier(instances[unit.start as usize].kind()))
@@ -60,8 +123,11 @@ fn cull_runs_single(
             }
             continue;
         }
-        if !has_layer && instances[unit.start as usize].kind() == Some(Kind::Layer) {
-            has_layer = true;
+        if !has_layer {
+            let inst = &instances[unit.start as usize];
+            if inst.kind() == Some(Kind::Layer) && !is_plain_inline_layer(inst) {
+                has_layer = true;
+            }
         }
         // A short gap of plain instances is drawn through: what's in it doesn't reach the
         // rectangle, and one draw costs less than two. Never bridge across a skipped layer,
@@ -107,10 +173,19 @@ fn cull_runs_chunk(
     let mut max_bridge_until = 0u32;
     let mut always_idx = 0usize;
     let mut has_layer = false;
+    let mut inline_clips: Vec<[i32; 4]> = Vec::new();
 
     for (unit, b) in units {
         let in_always = advance_always(always, &mut always_idx, unit);
-        let in_union = !rect_empty(b) && rect_reaches(b, &union);
+        if step_inline_marker(instances, unit, b, &mut inline_clips) {
+            bridge_mask = 0;
+            continue;
+        }
+        let eff_b = match inline_clips.last() {
+            Some(c) if !rect_empty(b) => rect_intersect(b, c),
+            _ => *b,
+        };
+        let in_union = !rect_empty(&eff_b) && rect_reaches(&eff_b, &union);
         if !in_union && !in_always {
             if bridge_mask != 0
                 && (unit.start > max_bridge_until || kind_is_gap_barrier(instances[unit.start as usize].kind()))
@@ -123,7 +198,7 @@ fn cull_runs_chunk(
         let mut kind_cached: Option<Option<Kind>> = None;
         for (k, (r, rect_runs)) in rects.iter().zip(runs.iter_mut()).enumerate() {
             let bit = 1u64 << k;
-            if in_always || rect_reaches(b, r) {
+            if in_always || (!rect_empty(&eff_b) && rect_reaches(&eff_b, r)) {
                 any_hit = true;
                 if (bridge_mask & bit) != 0 && unit.start <= bridge_until[k] {
                     if let Some(run) = rect_runs.last_mut() {
@@ -150,8 +225,9 @@ fn cull_runs_chunk(
             }
         }
         if any_hit && !has_layer {
-            let kind = kind_cached.unwrap_or_else(|| instances[unit.start as usize].kind());
-            if kind == Some(Kind::Layer) {
+            let inst = &instances[unit.start as usize];
+            let kind = kind_cached.unwrap_or_else(|| inst.kind());
+            if kind == Some(Kind::Layer) && !is_plain_inline_layer(inst) {
                 has_layer = true;
             }
         }
@@ -274,7 +350,12 @@ pub(super) fn patch_cached_unit_blocks(
                         last_layer_unit = Some(u_idx);
                     }
                 } else {
-                    *bounds = unit_bounds(&instances[range.start as usize], w, h);
+                    let inst = &instances[range.start as usize];
+                    *bounds = if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
+                        [0; 4]
+                    } else {
+                        unit_bounds(inst, w, h)
+                    };
                 }
                 u_idx += 1;
             }
@@ -283,3 +364,7 @@ pub(super) fn patch_cached_unit_blocks(
     }
     Some((dirty, skip))
 }
+
+#[cfg(test)]
+#[path = "runs_tests.rs"]
+mod tests;

@@ -57,6 +57,72 @@ fn pack((w, h): (u32, u32)) -> u64 {
     u64::from(w) << 32 | u64::from(h)
 }
 
+/// How dirty `Globals` fields are uploaded to the GPU uniform buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlobalsWritePlan {
+    None,
+    ViewportOnly,
+    ModeOnly,
+    /// Single 32-byte write (`viewport` + `pad` + `flags`) cutting one JS/WebIDL
+    /// `GPUQueue.writeBuffer` crossing on `wasm32` when both halves change together.
+    Combined,
+    /// Separate `viewport` (`8 B`) and `pad`/`flags` (`24 B`) writes into a mapped native chunk.
+    Separate,
+}
+
+#[inline]
+pub(crate) const fn plan_globals_write(
+    viewport_changed: bool,
+    mode_changed: bool,
+    coalesce_combined: bool,
+) -> GlobalsWritePlan {
+    match (viewport_changed, mode_changed) {
+        (false, false) => GlobalsWritePlan::None,
+        (true, false) => GlobalsWritePlan::ViewportOnly,
+        (false, true) => GlobalsWritePlan::ModeOnly,
+        (true, true) if coalesce_combined => GlobalsWritePlan::Combined,
+        (true, true) => GlobalsWritePlan::Separate,
+    }
+}
+
+/// Maximum single skipped compact-glyph hole (in instances) bridged between adjacent dirty wide
+/// sub-spans on `wasm32` (`64 * 128 B = 8 KiB`) to cut `GPUQueue.writeBuffer` WebIDL crossings.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const WASM_WIDE_HOLE_COALESCE_MAX: usize = 64;
+
+/// Maximum cumulative skipped compact-glyph slots bridged across one dirty wide span on `wasm32`
+/// (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const WASM_WIDE_COALESCE_MAX_SKIPPED: usize = 256;
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn for_each_excluding_coalesced(
+    span: std::ops::Range<usize>,
+    excluded: &[std::ops::Range<u32>],
+    max_hole: usize,
+    mut emit: impl FnMut(std::ops::Range<usize>),
+) {
+    let max_total_skipped = WASM_WIDE_COALESCE_MAX_SKIPPED.min(span.len() / 4);
+    let mut total_skipped = 0usize;
+    let mut open: Option<std::ops::Range<usize>> = None;
+    draw::compact_glyph::for_each_excluding(span, excluded, |sub| match &mut open {
+        Some(prev) => {
+            let hole = sub.start.saturating_sub(prev.end);
+            if hole <= max_hole && total_skipped.saturating_add(hole) <= max_total_skipped {
+                total_skipped += hole;
+                prev.end = sub.end;
+            } else {
+                let finished = std::mem::replace(prev, sub);
+                emit(finished);
+            }
+        }
+        None => open = Some(sub),
+    });
+    if let Some(prev) = open {
+        emit(prev);
+    }
+}
+
 impl Renderer {
     /// Test-only: forces `Globals.pad.x = 0.0` so shaders stay on the non-plain-view fallback path
     /// (matching `wgpu::Backend::Gl` / WebGL2 where `DownlevelFlags::VIEW_FORMATS` is absent).
@@ -145,7 +211,10 @@ impl Renderer {
             .frame_writes
             .get_or_insert_with(|| Staging::new(device, queue));
         staging.write_buffer(buffer, offset, data);
+        #[cfg(not(target_arch = "wasm32"))]
         staging.record(encoder);
+        #[cfg(target_arch = "wasm32")]
+        let _ = encoder;
     }
 
     /// Uploads several instance lists back to back (one buffer, one glyph upload) and returns
@@ -491,50 +560,90 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
-        if self
+        let viewport_changed = self
             .uploads
             .viewport
             .swap(pack(viewport), Ordering::Relaxed)
-            != pack(viewport)
-        {
-            staging.write_buffer(
-                &self.globals,
-                std::mem::offset_of!(Globals, viewport) as u64,
-                bytemuck::cast_slice(&[viewport.0 as f32, viewport.1 as f32]),
-            );
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.uploads.globals_writes += 1;
-            }
-        }
-        if self.uploads.srgb.replace(mode) != Some(mode) {
-            #[cfg(any(test, feature = "test-hooks"))]
-            let plain_enabled = !self.uploads.disable_plain_image_view
-                && crate::pipelines::descriptors::supports_plain_image_view(device);
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            != pack(viewport);
+        let mode_changed = self.uploads.srgb.replace(mode) != Some(mode);
+        let globals_plan =
+            plan_globals_write(viewport_changed, mode_changed, cfg!(target_arch = "wasm32"));
+        if globals_plan != GlobalsWritePlan::None {
             const _: () = {
-                assert!(
-                    std::mem::offset_of!(Globals, pad) + 8
-                        == std::mem::offset_of!(Globals, flags)
-                );
+                assert!(std::mem::size_of::<Globals>() == 32);
+                assert!(std::mem::offset_of!(Globals, viewport) == 0);
+                assert!(std::mem::offset_of!(Globals, pad) == 8);
+                assert!(std::mem::offset_of!(Globals, flags) == 16);
             };
-            let tail: [f32; 6] = [
-                plain_enabled as u8 as f32,
-                0.0,
-                self.srgb_blend as u8 as f32,
-                byte_source as u8 as f32,
-                self.fade_stops[0],
-                self.fade_stops[1],
-            ];
-            staging.write_buffer(
-                &self.globals,
-                std::mem::offset_of!(Globals, pad) as u64,
-                bytemuck::cast_slice(&tail),
-            );
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                self.uploads.globals_writes += 1;
+            let vp = [viewport.0 as f32, viewport.1 as f32];
+            let build_tail = || -> [f32; 6] {
+                #[cfg(any(test, feature = "test-hooks"))]
+                let plain_enabled = !self.uploads.disable_plain_image_view
+                    && crate::pipelines::descriptors::supports_plain_image_view(device);
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                let plain_enabled =
+                    crate::pipelines::descriptors::supports_plain_image_view(device);
+                [
+                    plain_enabled as u8 as f32,
+                    0.0,
+                    self.srgb_blend as u8 as f32,
+                    byte_source as u8 as f32,
+                    self.fade_stops[0],
+                    self.fade_stops[1],
+                ]
+            };
+            match globals_plan {
+                GlobalsWritePlan::None => {}
+                GlobalsWritePlan::ViewportOnly => {
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, viewport) as u64,
+                        bytemuck::cast_slice(&vp),
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 1;
+                    }
+                }
+                GlobalsWritePlan::ModeOnly => {
+                    let tail = build_tail();
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, pad) as u64,
+                        bytemuck::cast_slice(&tail),
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 1;
+                    }
+                }
+                GlobalsWritePlan::Combined => {
+                    let tail = build_tail();
+                    let all: [f32; 8] =
+                        [vp[0], vp[1], tail[0], tail[1], tail[2], tail[3], tail[4], tail[5]];
+                    staging.write_buffer(&self.globals, 0, bytemuck::cast_slice(&all));
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 1;
+                    }
+                }
+                GlobalsWritePlan::Separate => {
+                    let tail = build_tail();
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, viewport) as u64,
+                        bytemuck::cast_slice(&vp),
+                    );
+                    staging.write_buffer(
+                        &self.globals,
+                        std::mem::offset_of!(Globals, pad) as u64,
+                        bytemuck::cast_slice(&tail),
+                    );
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.uploads.globals_writes += 2;
+                    }
+                }
             }
         }
         self.count = instances.len() as u32;

@@ -31,6 +31,7 @@ fn shrink_cache_uses_1_25x_hysteresis_and_keeps_layouts_gauge_exact() {
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let age_commits = 1;
     for _ in 0..age_commits {
+        text.touch_kept_layouts();
         text.end_commit();
     }
     text.trim_unused();
@@ -57,7 +58,12 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: keep one mounted layout Rc alive and drop 300 others.
+    // Commit 0: keep one mounted layout Rc alive and drop enough stale paragraphs to fit cleanly
+    // inside each target's STALE_BYTES (desktop 2 MiB / mobile+wasm 384 KiB).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let stale_count = 300usize;
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    let stale_count = 80usize;
     let held = text.layout_rich(
         "Mounted memoized label from earlier commit",
         &[],
@@ -65,17 +71,17 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
         1.0,
         Some(400.0),
     );
-    for i in 0..300 {
+    for i in 0..stale_count {
         let s = format!("Stale paragraph {i} from an unmounted view");
         drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
     }
     text.end_commit();
-    assert_eq!(text.cached_layout_count(), 301);
+    assert_eq!(text.cached_layout_count(), stale_count + 1);
 
-    // Commit 1: small active view label (does not re-touch `held`).
+    // Commit 1: small active view label (does not re-touch `held`, testing `strong_count > 1`).
     drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
     text.end_commit();
-    assert_eq!(text.cached_layout_count(), 302);
+    assert_eq!(text.cached_layout_count(), stale_count + 2);
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
@@ -84,12 +90,12 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
         text.trim_unused();
         assert_eq!(
             text.cached_layout_count(),
-            302,
+            stale_count + 2,
             "desktop trim_unused keeps recent stale layouts warm inside STALE_BYTES",
         );
         assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
 
-        // Aging past TRIM_MAX_AGE_COMMITS evicts the 300 unreferenced layouts while preserving
+        // Aging past TRIM_MAX_AGE_COMMITS evicts the unreferenced layouts while preserving
         // the held Rc layout and the latest commit's layout, and shrinks the table.
         for _ in 0..super::super::evict::TRIM_MAX_AGE_COMMITS {
             drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
@@ -150,12 +156,12 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
     }
 }
 #[test]
-fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_preserving_mounted() {
+fn trim_after_view_close_reclaims_sub_2mib_stale_layouts_and_oversized_scratch_preserving_mounted() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: keep one mounted layout Rc alive and populate ~3.85 MiB of unreferenced stale
-    // layouts on desktop (strictly below the 4 MiB STALE_BYTES ceiling).
+    // Commit 0: keep one mounted layout Rc alive and populate ~1.7 MiB of unreferenced stale
+    // layouts on desktop (strictly below the 2 MiB STALE_BYTES ceiling including map_bytes).
     let held = text.layout_rich(
         "Mounted memoized label that must survive cold trim",
         &[],
@@ -165,7 +171,7 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
     );
     let body = "fn render_code_line(idx: usize, payload: &str) -> usize { payload.len() + idx } ";
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    let target_stale_bytes: u64 = 3_850_000;
+    let target_stale_bytes: u64 = 1_700_000;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let target_stale_bytes: u64 = 128 << 10;
     let mut i = 0usize;
@@ -176,8 +182,9 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
     }
     text.end_commit();
 
-    // Commit 1: small active view caption.
+    // Commit 1: small active view caption; keep mounted `held` touched across commits.
     let current = text.layout_rich("Current mounted caption", &[], style, 1.0, Some(400.0));
+    text.touch_kept_layouts();
     text.end_commit();
 
     let before_bytes = text.cached_layout_bytes();
@@ -189,15 +196,16 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
         assert!(
-            before_bytes <= super::super::STALE_BYTES as u64,
-            "fixture must stay below desktop 4 MiB STALE_BYTES ({before_bytes})",
+            text.layouts.heap_bytes() <= super::super::STALE_BYTES,
+            "fixture must stay below desktop 2 MiB STALE_BYTES ({})",
+            text.layouts.heap_bytes(),
         );
-        // Active soft trim_unused keeps sub-4 MiB recent stale layouts warm.
+        // Active soft trim_unused keeps sub-2 MiB recent stale layouts warm.
         text.trim_unused();
         assert_eq!(
             text.cached_layout_bytes(),
             before_bytes,
-            "desktop trim_unused must retain sub-4 MiB stale layouts inside STALE_BYTES",
+            "desktop trim_unused must retain sub-2 MiB stale layouts inside STALE_BYTES",
         );
     }
 
@@ -205,8 +213,10 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
     // only the current caption so the oversized layout is stale and scratch is still Oversized.
     let huge = "x".repeat(super::super::evict::LAYOUT_CX_RESET_TEXT_BYTES + 256);
     drop(text.layout_rich(&huge, &[], style, 1.0, Some(600.0)));
+    text.touch_kept_layouts();
     text.end_commit();
     drop(text.layout_rich("Current mounted caption", &[], style, 1.0, Some(400.0)));
+    text.touch_kept_layouts();
     text.end_commit();
     assert_ne!(
         text.layout_cx_scratch,
@@ -237,4 +247,86 @@ fn trim_after_view_close_reclaims_sub_4mib_stale_layouts_and_oversized_scratch_p
         "last-commit layout must survive trim_after_view_close",
     );
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+}
+
+#[test]
+fn active_soft_clears_layout_hints_and_aux_caches_attribute_to_caches_gauge() {
+    assert_eq!(super::super::PROBE_BYTES, 128 << 10);
+
+    let mut text = TextSystem::default();
+    let style = TextStyle {
+        features: "'tnum' 1",
+        ..TextStyle::new(14.0, 400.0)
+    };
+    assert_eq!(text.shapes.gauge_bytes(), 0);
+    assert_eq!(text.family_stacks.gauge_bytes(), 0);
+    assert_eq!(text.feature_cache.gauge_bytes(), 0);
+
+    let _ = text.content_widths("Probe hint text for active soft trim", &[], style);
+    assert!(text.layouts.has_hints(), "content_widths populates LayoutHints");
+    let _ = text.layout_rich("0123456789 shaped label", &[], style, 1.0, Some(240.0));
+    text.end_commit();
+
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.shapes.gauge_bytes(), text.shapes.map_bytes());
+        assert!(text.shapes.gauge_bytes() > 0);
+        assert_eq!(text.family_stacks.gauge_bytes(), text.family_stacks.heap_bytes());
+        assert!(text.family_stacks.gauge_bytes() > 0);
+        assert_eq!(text.feature_cache.gauge_bytes(), text.feature_cache.heap_bytes());
+        assert!(text.feature_cache.gauge_bytes() > 0);
+        let aux_sum = text.shapes.gauge_bytes()
+            + text.family_stacks.gauge_bytes()
+            + text.feature_cache.gauge_bytes();
+        assert!(super::super::CACHES_GAUGE.get() >= aux_sum as i64);
+    }
+
+    // ActiveSoft clears LayoutHints and family_stacks on desktop as well as mobile/web.
+    text.trim_unused();
+    assert!(!text.layouts.has_hints(), "ActiveSoft must clear LayoutHints on desktop");
+    assert_eq!(text.family_stacks.gauge_bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert!(text.feature_cache.gauge_bytes() > 0, "soft trim keeps feature cache warm");
+    }
+
+    // Idle rest drops feature_cache; release_hidden drops shapes to 0 B.
+    text.rest();
+    assert_eq!(text.feature_cache.gauge_bytes(), 0);
+    text.release_hidden();
+    assert_eq!(text.shapes.gauge_bytes(), 0);
+}
+
+#[test]
+fn evict_to_shrinks_oversized_sparse_table_after_large_to_small_transition() {
+    use super::super::{Cache, Entry, evict_to};
+
+    let mut cache: Cache<u32> = Cache::default();
+    let budget: usize = 8 << 10;
+    // Grow table until `map_bytes()` alone exceeds `budget` (512 buckets > 20 KiB > 8 KiB).
+    for i in 0..400u64 {
+        cache.insert(i, Entry::new(i as u32, 0, 16, i));
+    }
+    assert!(
+        cache.map_bytes() > budget,
+        "large tab must grow map_bytes ({}) above budget ({budget})",
+        cache.map_bytes(),
+    );
+
+    // Transition to a small 1-entry view on commit 1: stale entries evict AND the sparse table
+    // shrinks below `budget` so future commits do not starve at a 0-byte entry budget.
+    cache.insert(10_000, Entry::new(1, 1, 16, 10_000));
+    evict_to(&mut cache, 1, budget);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains_key(&10_000));
+    assert!(
+        cache.map_bytes() < budget,
+        "sparse table must shrink below budget after large-to-small eviction: {}",
+        cache.map_bytes(),
+    );
+
+    // Next commit keeps commit 1's small entry warm inside `budget`.
+    cache.insert(10_001, Entry::new(2, 2, 16, 10_001));
+    evict_to(&mut cache, 2, budget);
+    assert_eq!(cache.len(), 2, "previous small entry must stay warm once table shrunk");
+    assert!(cache.contains_key(&10_000));
+    assert!(cache.contains_key(&10_001));
 }

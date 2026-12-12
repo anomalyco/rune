@@ -227,17 +227,30 @@ pub(crate) struct MemoCache {
 
 impl MemoCache {
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.digest_entries.clear();
-        self.flattened.clear();
-        self.flattened_lists.clear();
-        self.flattened_siblings.clear();
+        self.entries = HashMap::default();
+        self.digest_entries = HashMap::default();
+        self.flattened = crate::runtime::HashMap::default();
+        self.flattened_lists = crate::runtime::HashMap::default();
+        self.flattened_siblings = crate::runtime::HashMap::default();
+        self.pure_counts = HashMap::default();
         self.parked.clear();
-        self.park_staging.clear();
+        self.park_staging = Vec::new();
         self.park_staging_commit = None;
+        self.pending_scratch = Vec::new();
+        self.reused_scratch = Vec::new();
+        self.skip_scratch = Vec::new();
+        self.split_scratch = Vec::new();
+        self.remount_spine = Vec::new();
+        self.remount_old_to_new = Vec::new();
+        self.path_scratch = String::new();
+        self.id_scratch = String::new();
+        self.nested_scratch = Vec::new();
+        self.live_ids_scratch = crate::runtime::HashSet::default();
+        self.cold_evict_scratch = Vec::new();
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();
+        self.sync_tables_gauge();
     }
 
     /// Flushes all parked flattened subtrees and staged snapshots (called on rest/hide).

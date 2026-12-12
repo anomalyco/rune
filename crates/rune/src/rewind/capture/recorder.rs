@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::input::window_event::WindowEvent;
+use crate::rewind::StableKey;
 use crate::runtime::{HashMap, HashSet, Runtime, RuntimeCore};
 
 use super::ingest::snapshot_semantic_core;
@@ -21,7 +22,7 @@ use super::{
 #[derive(Clone, Debug, Default)]
 pub struct CaptureIdTable {
     next_id: u32,
-    node_to_local: HashMap<u64, u32>,
+    node_to_local: HashMap<StableKey, u32>,
 }
 
 impl CaptureIdTable {
@@ -30,20 +31,32 @@ impl CaptureIdTable {
     /// Caps live map entries at [`MAX_ID_TABLE_ENTRIES`] so long-running sessions never grow
     /// without bound even before pruning runs.
     pub fn intern(&mut self, node_id: u64) -> u32 {
-        if let Some(&id) = self.node_to_local.get(&node_id) {
+        self.intern_key(StableKey::from_raw_node(node_id))
+    }
+
+    /// Looks up the capture-local ID for `node_id` without inserting.
+    pub fn get(&self, node_id: u64) -> Option<u32> {
+        self.get_key(StableKey::from_raw_node(node_id))
+    }
+
+    /// Returns the existing capture-local ID for stable element identity `key`, or allocates the
+    /// next `1..=N` ID so semantic snapshots, historical semantic deltas, and rewind timeline
+    /// elements keep the same capture-local ID even across remounts that mint fresh `NodeId`s.
+    pub(crate) fn intern_key(&mut self, key: StableKey) -> u32 {
+        if let Some(&id) = self.node_to_local.get(&key) {
             return id;
         }
         self.next_id = self.next_id.saturating_add(1).max(1);
         let id = self.next_id;
         if self.node_to_local.len() < MAX_ID_TABLE_ENTRIES {
-            self.node_to_local.insert(node_id, id);
+            self.node_to_local.insert(key, id);
         }
         id
     }
 
-    /// Looks up the capture-local ID for `node_id` without inserting.
-    pub fn get(&self, node_id: u64) -> Option<u32> {
-        self.node_to_local.get(&node_id).copied()
+    /// Looks up the capture-local ID for stable element identity `key` without inserting.
+    pub(crate) fn get_key(&self, key: StableKey) -> Option<u32> {
+        self.node_to_local.get(&key).copied()
     }
 
     /// Retains only mappings whose capture-local ID is present in `keep_local_ids`, shrinking the
@@ -73,7 +86,7 @@ impl CaptureIdTable {
     pub(crate) fn approx_bytes(&self) -> usize {
         self.node_to_local
             .capacity()
-            .saturating_mul(std::mem::size_of::<(u64, u32)>() + 4)
+            .saturating_mul(std::mem::size_of::<(StableKey, u32)>() + 4)
     }
 
     /// Clears the table and shrinks backing storage when it grew large.

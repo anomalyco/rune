@@ -311,13 +311,23 @@ impl Renderer {
         let Some(device) = self.live_device_for_trim() else { return false };
         let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
+        let fill_shrunk = if matches!(self.uber, crate::variant::Uber::Windfoil { .. }) {
+            self.submit_fills();
+            if let crate::variant::Uber::Windfoil { fill, .. } = &mut self.uber {
+                fill.shrink_if_oversized(&device)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if wide_shrunk || compact_shrunk {
             self.forget_instances();
             #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
             self.disarm_pose();
         }
-        wide_shrunk || compact_shrunk
+        wide_shrunk || compact_shrunk || fill_shrunk
     }
 
     /// Zeroes drawn instance counts and per-frame batch/effect lists, resets the compact glyph
@@ -328,6 +338,9 @@ impl Renderer {
     pub(crate) fn reset_drawn_frame_buffers_for_give_back(&mut self) -> bool {
         self.count = 0;
         self.reset_compact_glyphs_to_inactive();
+        if let crate::variant::Uber::Windfoil { fill, .. } = &mut self.uber {
+            fill.clear_last_fill_instances();
+        }
         self.image_batches.clear();
         self.effects.clear();
         self.uploads.batched = false;

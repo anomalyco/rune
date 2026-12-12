@@ -88,23 +88,56 @@ pub fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Re
     Ok(cull_runs(instances, &units, &rects, &[]))
 }
 
+/// Whether a `Kind::Layer` marker is guaranteed to flatten as an in-place rectangular hardware
+/// scissor (`Disposition::Inline`) with no offscreen target, blur, transform, shader, mask, cache,
+/// drop shadow, scroll-fade blur, fade stops, edge fade, rounded clip, or circular cutout hole.
+///
+/// Ancestor-additive soundness invariant: any `Blend::PlusLighter` ancestor fails this predicate,
+/// so `units_into` collapses that ancestor and all of its descendants into one indivisible unit
+/// without ever descending into children (whose `Planner::decide` disposition becomes isolated
+/// under `additive_parent`).
+#[inline]
+pub fn is_plain_inline_layer(inst: &Instance) -> bool {
+    if inst.kind() != Some(Kind::Layer) {
+        return false;
+    }
+    let clip = inst.clip;
+    let valid_scissor = clip == NO_CLIP
+        || (clip.iter().all(|v| v.is_finite() && (v - v.round()).abs() < 1e-3)
+            && clip[2] > clip[0]
+            && clip[3] > clip[1]);
+    inst.params[3] == 0.0
+        && inst.fill[3] == 1.0
+        && inst.layer_blend() == crate::Blend::SourceOver
+        && inst.layer_blend_mode().is_normal()
+        && crate::layer_blur::sigma(inst.params[2]) == 0.0
+        && inst.layer_transform().is_none()
+        && inst.fade == [0; 4]
+        && valid_scissor
+        && inst.radii[3] == 0.0
+}
+
 /// Populates `out` with the culling units of `instances` at target `size`, reusing `out`'s
-/// capacity across partial-damage frames. Clears `out` on `Err("open layer")` while retaining its
-/// allocation.
+/// capacity across partial-damage frames. Plain in-place rectangular scissor `Kind::Layer` scopes
+/// emit fine-grained interior units while non-inline scopes stay collapsed into one indivisible
+/// unit. Clears `out` on `Err("open layer")` while retaining its allocation.
 pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> Result<(), &'static str> {
     out.clear();
     let (w, h) = (size.0 as i32, size.1 as i32);
     let mut n = 0;
+    let mut plain_depth = 0u32;
     while n < instances.len() {
         let start = n;
         let inst = &instances[n];
         let kind = inst.kind();
-        let mut b = match kind {
-            Some(Kind::Effect | Kind::BackdropBlur) => effect_pixel_bounds(inst, w, h),
-            Some(Kind::LayerEnd) => [0; 4],
-            _ => inst.pixel_bounds(w, h),
-        };
         if kind == Some(Kind::Layer) {
+            if is_plain_inline_layer(inst) {
+                plain_depth += 1;
+                n += 1;
+                out.push((start as u32..n as u32, [0; 4]));
+                continue;
+            }
+            let mut b = inst.pixel_bounds(w, h);
             let mut depth = 1u32;
             while depth > 0 {
                 n += 1;
@@ -122,9 +155,26 @@ pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> 
                     _ => b = rect_union(b, i.pixel_bounds(w, h)),
                 }
             }
+            n += 1;
+            out.push((start as u32..n as u32, b));
+            continue;
         }
+        if kind == Some(Kind::LayerEnd) {
+            plain_depth = plain_depth.saturating_sub(1);
+            n += 1;
+            out.push((start as u32..n as u32, [0; 4]));
+            continue;
+        }
+        let b = match kind {
+            Some(Kind::Effect | Kind::BackdropBlur) => effect_pixel_bounds(inst, w, h),
+            _ => inst.pixel_bounds(w, h),
+        };
         n += 1;
         out.push((start as u32..n as u32, b));
+    }
+    if plain_depth != 0 {
+        out.clear();
+        return Err("open layer");
     }
     Ok(())
 }

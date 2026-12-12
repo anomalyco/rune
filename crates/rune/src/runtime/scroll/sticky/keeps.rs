@@ -52,8 +52,8 @@ pub(in crate::runtime) struct Hold {
     /// `follow_keeps` consumes that step so subsequent stationary compensations still record
     /// `SnapPhase::AnchorShift`.
     pub just_finished_give: bool,
-    /// Set for the single frame where a shutting fold lands and `place_growth_rows` calls
-    /// `forget_folded` before `scroll_pose` and `follow_keeps` consume its final bottom-clamped
+    /// Set for the single frame where a shutting fold lands (`GrowTrack::moving()` flips
+    /// `true -> false`) before `scroll_pose` and `follow_keeps` consume its final bottom-clamped
     /// step; cleared immediately after `follow_keeps` consumes that pass.
     pub just_finished_shut: bool,
 }
@@ -263,7 +263,7 @@ impl RuntimeCore {
                 && k.hold.as_ref().is_some_and(|h| {
                     (h.just_finished_shut || self.fold_header_shut(&h.path))
                         && self.live_index(&h.path).is_some_and(|hi| {
-                            keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) < h.inset - 1.0 / 64.0
+                            keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
                         })
                 });
             if delta.abs() < 1.0 / 64.0 {

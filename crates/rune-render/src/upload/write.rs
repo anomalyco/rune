@@ -105,20 +105,16 @@ impl Renderer {
         }
 
         let inst_buf = self.instances.buffer();
+        let promoted = &mut self.uploads.promoted;
         for (span, scan) in dirty_spans {
             if new_skipped.is_empty()
                 || draw::compact_glyph::should_coalesce_wide_span(span, &new_skipped)
             {
                 image_fast::write_promoted_classified(
-                    inst_buf,
-                    staging,
-                    &mut self.uploads.promoted,
-                    span.start,
-                    &instances[span.clone()],
-                    *scan,
+                    inst_buf, staging, promoted, span.start, &instances[span.clone()], *scan,
                 );
             } else {
-                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, |sub| {
+                let flush_sub = |sub: Range<usize>| {
                     let sub_scan = if sub == *span {
                         *scan
                     } else if matches!(scan, SpanImageScan::ProvenNone) {
@@ -127,14 +123,15 @@ impl Renderer {
                         SpanImageScan::Unknown
                     };
                     image_fast::write_promoted_classified(
-                        inst_buf,
-                        staging,
-                        &mut self.uploads.promoted,
-                        sub.start,
-                        &instances[sub],
-                        sub_scan,
+                        inst_buf, staging, promoted, sub.start, &instances[sub], sub_scan,
                     );
-                });
+                };
+                #[cfg(target_arch = "wasm32")]
+                for_each_excluding_coalesced(
+                    span.clone(), &new_skipped, WASM_WIDE_HOLE_COALESCE_MAX, flush_sub,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, flush_sub);
             }
         }
 
@@ -781,3 +778,7 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "write_tests.rs"]
+mod write_tests;
