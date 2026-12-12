@@ -531,24 +531,38 @@ mod tests {
             "kept/pose cadence must also trim iGPU excess spares after 16 drawn frames",
         );
 
-        // 5. Byte cap on iGPU SDR (4 B/px): 6 x 512x256 (512 KiB each = 3 MiB) trims to <= 2 MiB (4 targets).
+        // 5. Byte cap on iGPU SDR (4 B/px): 6 x 500x240 rects (+1 px pad -> 502x242 -> exact
+        //    512x256 64-px bucket = 512 KiB each = 3 MiB total) trims to <= 2 MiB (4 targets).
         let mut renderer2 = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         renderer2.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
         let medium: Vec<Instance> = (0..6)
-            .flat_map(|i| mk_group((i % 3) as f32 * 512.0, (i / 3) as f32 * 256.0, 512.0, 256.0))
+            .flat_map(|i| {
+                mk_group(
+                    (i % 3) as f32 * 512.0 + 4.0,
+                    (i / 3) as f32 * 256.0 + 4.0,
+                    500.0,
+                    240.0,
+                )
+            })
             .collect();
         renderer2.prepare_layers(&device, &queue, &medium, (2048, 512));
         renderer2.prepare_layers(&device, &queue, &[], (2048, 512));
+        assert_eq!(renderer2.spare_layers(), 4);
+        assert_eq!(
+            Renderer::target_bytes(&renderer2.layers.spare[0]),
+            512 * 256 * 4,
+            "500x240 rect + 1 px AA pad must land in the 512x256 (512 KiB) bucket",
+        );
         let spare_bytes: u64 = renderer2
             .layers
             .spare
             .iter()
             .map(Renderer::target_bytes)
             .sum();
-        assert!(
-            spare_bytes <= SparePolicy::INTEGRATED_GPU.max_bytes_for_bpp(4),
-            "iGPU SDR spare pool must stay <= 2 MiB, got {spare_bytes}",
+        assert_eq!(
+            spare_bytes,
+            SparePolicy::INTEGRATED_GPU.max_bytes_for_bpp(4),
+            "iGPU SDR spare pool must cap 3 MiB down to exact 2 MiB (4 x 512 KiB)",
         );
-        assert_eq!(renderer2.spare_layers(), 4);
     }
 }

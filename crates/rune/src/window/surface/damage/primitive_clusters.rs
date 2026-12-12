@@ -250,47 +250,59 @@ fn collapse_overlaps(rects: &mut Vec<[u32; 4]>) {
     }
 }
 
-/// Attempts to cluster the differing middle slices `old_mid` and `new_mid` into at most `RECTS`
-/// strictly non-overlapping dirty rectangles whose total area stays within `max_area`.
+/// Validated target geometry and open prefix layer state passed into [`try_cluster_middle`].
+#[derive(Clone, Copy)]
+pub(super) struct ClusterCtx {
+    pub size: (u32, u32),
+    pub prefix_clip: Option<[u32; 4]>,
+    pub prefix_depth: usize,
+    pub max_area: f32,
+}
+
+/// Attempts to cluster the differing middle slices `old_mid` and `new_mid` (plus any matching
+/// closing tail in `suffix`) into at most `RECTS` strictly non-overlapping dirty rectangles whose
+/// total area stays within `ctx.max_area`.
 ///
 /// Caller must have already verified `fallback == Area::Many` and validated any open enclosing
-/// prefix `Kind::Layer` scopes via `prefix_layer_clip`, passing their intersected `prefix_clip`.
+/// prefix `Kind::Layer` scopes via `prefix_layer_clip`, passing their intersected
+/// `ctx.prefix_clip` and nesting count `ctx.prefix_depth`.
 pub(super) fn try_cluster_middle(
     old_mid: &[Instance],
     new_mid: &[Instance],
-    size: (u32, u32),
-    prefix_clip: Option<[u32; 4]>,
-    max_area: f32,
+    suffix: &[Instance],
+    ctx: ClusterCtx,
     suffix_occluders: &[[u32; 4]],
     sub_scratch: &mut Vec<[u32; 4]>,
 ) -> ClusterOutcome {
-    if size.0 == 0 || size.1 == 0 {
+    if ctx.size.0 == 0 || ctx.size.1 == 0 {
         return ClusterOutcome::Fallback;
     }
-    if old_mid.len().saturating_add(new_mid.len()) > MAX_CLUSTER_INSTANCES {
+    let mut scanned = old_mid.len().saturating_add(new_mid.len());
+    if scanned > MAX_CLUSTER_INSTANCES {
         return ClusterOutcome::Fallback;
     }
 
     let check_max = suffix_occluders.is_empty();
     let bin = BinCtx {
-        w2: u64::from(size.0) * 2,
-        h2: u64::from(size.1) * 2,
-        max_area,
+        w2: u64::from(ctx.size.0) * 2,
+        h2: u64::from(ctx.size.1) * 2,
+        max_area: ctx.max_area,
         check_max,
     };
     let mut buckets: [Option<[u32; 4]>; GRID * GRID] = [None; GRID * GRID];
     let (mut geom_count, mut other_count) = (0usize, 0usize);
+    let mut old_stack = ClipStack::new(ctx.prefix_clip);
+    let mut new_stack = ClipStack::new(ctx.prefix_clip);
+    let mut synced_depth = 0usize;
+    let same_len = old_mid.len() == new_mid.len();
 
-    if old_mid.len() == new_mid.len() {
-        let mut old_stack = ClipStack::new(prefix_clip);
-        let mut new_stack = ClipStack::new(prefix_clip);
-        let mut synced_depth = 0usize;
+    if same_len {
         for (o, n) in old_mid.iter().zip(new_mid) {
             if old_stack.depth == synced_depth
                 && new_stack.depth == synced_depth
                 && bytemuck::bytes_of(o) == bytemuck::bytes_of(n)
             {
-                match step_instance(o, size, &mut old_stack) {
+                match step_instance(o, ctx.size, &mut old_stack) {
                     Step::Layer(_) => {
                         new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
                         new_stack.depth += 1;
@@ -306,32 +318,102 @@ pub(super) fn try_cluster_middle(
                 }
                 continue;
             }
-            let o_step = step_instance(o, size, &mut old_stack);
+            let o_step = step_instance(o, ctx.size, &mut old_stack);
             synced_depth = synced_depth.min(old_stack.depth);
             if let Some(stop) = apply_step(o_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
                 return stop;
             }
-            let n_step = step_instance(n, size, &mut new_stack);
+            let n_step = step_instance(n, ctx.size, &mut new_stack);
             synced_depth = synced_depth.min(new_stack.depth);
             if let Some(stop) = apply_step(n_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
                 return stop;
             }
         }
-        if old_stack.depth != 0 || new_stack.depth != 0 {
+    } else {
+        for inst in old_mid {
+            let step = step_instance(inst, ctx.size, &mut old_stack);
+            if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
+            }
+        }
+        for inst in new_mid {
+            let step = step_instance(inst, ctx.size, &mut new_stack);
+            if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
+            }
+        }
+    }
+
+    if old_stack.depth != new_stack.depth {
+        return ClusterOutcome::Unsafe;
+    }
+
+    // Phase 1: walk any shared suffix tail needed to close layers opened inside the middle slice
+    // (for example a panel whose `Kind::Layer` sits in `old_mid`/`new_mid` while its matching
+    // `Kind::LayerEnd` was trimmed into the common suffix).
+    let mut suffix_idx = 0usize;
+    while old_stack.depth > 0 {
+        let Some(inst) = suffix.get(suffix_idx) else {
+            return ClusterOutcome::Unsafe;
+        };
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_CLUSTER_INSTANCES {
             return ClusterOutcome::Fallback;
         }
-    } else {
-        for slice in [old_mid, new_mid] {
-            let mut stack = ClipStack::new(prefix_clip);
-            for inst in slice {
-                let step = step_instance(inst, size, &mut stack);
-                if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
-                    return stop;
+        if same_len && old_stack.depth == synced_depth && new_stack.depth == synced_depth {
+            match step_instance(inst, ctx.size, &mut old_stack) {
+                Step::Layer(_) => {
+                    new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
+                    new_stack.depth += 1;
+                    synced_depth += 1;
                 }
+                Step::LayerEnd => {
+                    new_stack.pop();
+                    synced_depth -= 1;
+                }
+                Step::Plain { .. } => {}
+                Step::Fallback => return ClusterOutcome::Fallback,
+                Step::Unsafe => return ClusterOutcome::Unsafe,
             }
-            if stack.depth != 0 {
-                return ClusterOutcome::Fallback;
+        } else {
+            let o_step = step_instance(inst, ctx.size, &mut old_stack);
+            synced_depth = synced_depth.min(old_stack.depth);
+            if let Some(stop) = apply_step(o_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
             }
+            let n_step = step_instance(inst, ctx.size, &mut new_stack);
+            synced_depth = synced_depth.min(new_stack.depth);
+            if let Some(stop) = apply_step(n_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+                return stop;
+            }
+        }
+        suffix_idx += 1;
+    }
+
+    // Phase 2: verify every layer still open from the common prefix closes cleanly in the remaining
+    // suffix so an unbalanced opening prefix layer always fails closed.
+    if ctx.prefix_depth > 0 {
+        let mut open = ctx.prefix_depth;
+        for inst in &suffix[suffix_idx..] {
+            match inst.kind() {
+                Some(Kind::Layer) => {
+                    let Some(next) = open.checked_add(1) else {
+                        return ClusterOutcome::Unsafe;
+                    };
+                    open = next;
+                }
+                Some(Kind::LayerEnd) => {
+                    let Some(next) = open.checked_sub(1) else {
+                        return ClusterOutcome::Unsafe;
+                    };
+                    open = next;
+                }
+                None => return ClusterOutcome::Unsafe,
+                Some(_) => {}
+            }
+        }
+        if open != 0 {
+            return ClusterOutcome::Unsafe;
         }
     }
 
@@ -350,7 +432,7 @@ pub(super) fn try_cluster_middle(
     while rects.len() > RECTS {
         if check_max {
             let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-            if total as f32 > max_area {
+            if total as f32 > ctx.max_area {
                 return ClusterOutcome::Many;
             }
         }
@@ -381,7 +463,7 @@ pub(super) fn try_cluster_middle(
     }
 
     let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-    if total as f32 > max_area {
+    if total as f32 > ctx.max_area {
         return ClusterOutcome::Many;
     }
     rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));

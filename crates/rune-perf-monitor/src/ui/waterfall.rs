@@ -266,7 +266,8 @@ pub(crate) fn resolve_waterfall(
     }
 }
 
-/// Draws a rounded rectangle filled with `bg` and analytically clipped 45-degree diagonal stripes.
+/// Draws a rounded rectangle filled with `bg` and analytically clipped 45-degree diagonal stripes
+/// inset by stroke half-thickness against all four edges and rounded corners so strokes never bleed.
 pub(crate) fn push_hatch_rect(
     mut shape: Shape,
     rect: [f32; 4],
@@ -275,26 +276,83 @@ pub(crate) fn push_hatch_rect(
     stroke: Color,
     step: f32,
 ) -> Shape {
+    const STROKE_W: f32 = 0.9;
+    const HALF_W: f32 = STROKE_W * 0.5;
     let [x0, y0, w, h] = rect;
     if !(x0.is_finite() && y0.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return shape;
     }
-    shape = shape.rounded_rect(rect, radius, bg);
+    let r = if radius.is_finite() {
+        radius.clamp(0.0, 0.5 * w.min(h))
+    } else {
+        0.0
+    };
+    shape = shape.rounded_rect(rect, r, bg);
+    let (iw, ih) = (w - 2.0 * HALF_W, h - 2.0 * HALF_W);
+    if iw <= 0.0 || ih <= 0.0 {
+        return shape;
+    }
+    let rc = (r - HALF_W).max(0.0);
+    let rc2 = rc * rc;
     let step = step.max(2.0);
-    let mut d = -h;
-    while d < w + h {
-        let t0 = (-d).max(0.0);
-        let t1 = (w - d).min(h);
-        if t1 > t0 + 0.1 {
+    let mut s = -ih;
+    while s < iw + ih {
+        let mut t0 = (-s).max(0.0);
+        let mut t1 = (iw - s).min(ih);
+        let mut skip = false;
+        if rc > 0.0 {
+            if s.abs() < rc {
+                let disc = 0.5 * (rc2 - 0.5 * s * s);
+                if disc <= 0.0 {
+                    skip = true;
+                } else {
+                    t0 = t0.max(rc - 0.5 * s - disc.sqrt());
+                }
+            }
+            let s_tr = (iw - ih) - s;
+            if !skip && s_tr.abs() < rc {
+                let disc = 0.5 * (rc2 - 0.5 * s_tr * s_tr);
+                if disc <= 0.0 {
+                    skip = true;
+                } else {
+                    t1 = t1.min((ih - rc) + 0.5 * s_tr + disc.sqrt());
+                }
+            }
+            if !skip && s < rc - ih {
+                let p = s + ih - 2.0 * rc;
+                let disc = 0.5 * (rc2 - 0.5 * p * p);
+                if disc <= 0.0 {
+                    skip = true;
+                } else {
+                    let mid = 0.5 * (ih - s);
+                    let delta = disc.sqrt();
+                    t0 = t0.max(mid - delta);
+                    t1 = t1.min(mid + delta);
+                }
+            }
+            if !skip && s > iw - rc {
+                let q = s - (iw - 2.0 * rc);
+                let disc = 0.5 * (rc2 - 0.5 * q * q);
+                if disc <= 0.0 {
+                    skip = true;
+                } else {
+                    let mid = 0.5 * (iw - s);
+                    let delta = disc.sqrt();
+                    t0 = t0.max(mid - delta);
+                    t1 = t1.min(mid + delta);
+                }
+            }
+        }
+        if !skip && t1 > t0 + 0.1 {
             shape = shape.segment(
-                [x0 + d + t0, y0 + h - t0],
-                [x0 + d + t1, y0 + h - t1],
-                0.9,
+                [x0 + HALF_W + s + t0, y0 + h - HALF_W - t0],
+                [x0 + HALF_W + s + t1, y0 + h - HALF_W - t1],
+                STROKE_W,
                 LineCap::Butt,
                 stroke,
             );
         }
-        d += step;
+        s += step;
     }
     shape
 }

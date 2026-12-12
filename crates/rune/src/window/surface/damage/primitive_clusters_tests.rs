@@ -774,25 +774,14 @@ fn layer_aware_clusters_perf_panel_and_timeline_under_prefix_clip_and_mixed_glyp
         prefix_clip,
         LayerSpec { opacity: 0.96, clip_radius: 10.0, ..Default::default() },
     );
-    let static_workspace: Vec<Instance> = {
-        let mut v = Vec::with_capacity(72);
-        v.push(Instance::begin_layer(
-            [40.0, 140.0, 1520.0, 600.0],
-            [40.0, 140.0, 1560.0, 740.0],
-            LayerSpec { clip_radius: 8.0, ..Default::default() },
-        ));
-        for i in 0..64usize {
-            v.push(mk_rect(
-                60.0 + (i % 16) as f32 * 90.0,
-                160.0 + (i / 16) as f32 * 140.0,
-                70.0,
-                100.0,
-                30.0 + i as f32,
-            ));
-        }
-        v.push(Instance::end_layer());
-        v
-    };
+    let mut static_workspace = vec![Instance::begin_layer(
+        [40.0, 140.0, 1520.0, 600.0], [40.0, 140.0, 1560.0, 740.0],
+        LayerSpec { clip_radius: 8.0, ..Default::default() },
+    )];
+    static_workspace.extend((0..64usize).map(|i| {
+        mk_rect(60.0 + (i % 16) as f32 * 90.0, 160.0 + (i / 16) as f32 * 140.0, 70.0, 100.0, 30.0 + i as f32)
+    }));
+    static_workspace.push(Instance::end_layer());
     let panel_clip = [80.0, 820.0, 1520.0, 976.0];
     let build_frame = |phase: f32, extra_tris: usize, panel_opacity: f32| -> Vec<Instance> {
         let mut out = Vec::with_capacity(1400);
@@ -862,26 +851,12 @@ fn layer_aware_clusters_perf_panel_and_timeline_under_prefix_clip_and_mixed_glyp
 
     // Changing a nested layer's own opacity in an equal-length middle slice MUST still cover
     // byte-identical children inside that layer (even outside the layer's nominal rect).
-    let mut op_a = build_frame(0.0, 0, 1.0);
-    let mut op_b = build_frame(1.0, 0, 1.0);
+    let (mut op_a, mut op_b) = (build_frame(0.0, 0, 1.0), build_frame(1.0, 0, 1.0));
     let steady_child = mk_rect(1460.0, 400.0, 40.0, 20.0, 0.42);
-    let insert_at = op_a.len() - 1;
-    op_a.splice(
-        insert_at..insert_at,
-        [
-            Instance::begin_layer([80.0, 820.0, 100.0, 40.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }),
-            steady_child,
-            Instance::end_layer(),
-        ],
-    );
-    op_b.splice(
-        insert_at..insert_at,
-        [
-            Instance::begin_layer([80.0, 820.0, 100.0, 40.0], NO_CLIP, LayerSpec { opacity: 0.9, ..Default::default() }),
-            steady_child,
-            Instance::end_layer(),
-        ],
-    );
+    let at = op_a.len() - 1;
+    let mk_op = |op| Instance::begin_layer([80.0, 820.0, 100.0, 40.0], NO_CLIP, LayerSpec { opacity: op, ..Default::default() });
+    op_a.splice(at..at, [mk_op(0.8), steady_child, Instance::end_layer()]);
+    op_b.splice(at..at, [mk_op(0.9), steady_child, Instance::end_layer()]);
     let Area::Rects(op_rects) = changed(&op_a, &op_b, size, &mut s) else {
         panic!("opacity-changing nested layer must remain partial while covering its children");
     };
@@ -966,7 +941,7 @@ fn layer_aware_clusters_fail_closed_on_non_pointwise_and_unbalanced_layers() {
     bd_new.extend(band(860.0, 5700.0));
     assert_eq!(changed(&bd_old, &bd_new, size, &mut s), Area::All, "BackdropBlur inside nested layer must fail closed");
 
-    // 4. Unbalanced LayerEnd closing an open prefix layer inside the middle slice -> Area::All.
+    // 4. Unbalanced LayerEnd closing prefix inside middle AND unclosed opening prefix layer -> Area::All.
     let prefix_ok = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec { opacity: 0.9, ..Default::default() });
     let mut unbal_old = vec![prefix_ok];
     unbal_old.extend(band(32.0, 1.0));
@@ -978,19 +953,29 @@ fn layer_aware_clusters_fail_closed_on_non_pointwise_and_unbalanced_layers() {
     unbal_new.extend(band(860.0, 5700.0));
     assert_eq!(changed(&unbal_old, &unbal_new, size, &mut s), Area::All, "unbalanced LayerEnd closing prefix must fail closed");
 
-    // 5. Overflowing balanced layer depth (> 8 inline stack) delegates to middle_union -> Area::All (> MOST).
+    let mut unclosed_pre_old = vec![prefix_ok];
+    unclosed_pre_old.extend_from_slice(&disjoint_a);
+    let mut unclosed_pre_new = vec![prefix_ok];
+    unclosed_pre_new.extend_from_slice(&disjoint_b);
+    assert_eq!(changed(&unclosed_pre_old, &unclosed_pre_new, size, &mut s), Area::All, "unclosed prefix layer must fail closed");
+
+    // 5. Mismatched middle open depth entering suffix & overflowing balanced depth (> 8) -> Area::All.
+    let mut mis_old = vec![prefix_ok, ok_layer];
+    mis_old.extend_from_slice(&disjoint_a);
+    mis_old.extend([Instance::end_layer(), Instance::end_layer()]);
+    let mut mis_new = vec![prefix_ok];
+    mis_new.extend_from_slice(&disjoint_b);
+    mis_new.extend([Instance::end_layer(), Instance::end_layer()]);
+    assert_eq!(changed(&mis_old, &mis_new, size, &mut s), Area::All, "mismatched suffix layer depth must fail closed");
+
     let mut deep_old = band(32.0, 1.0);
     let mut deep_new = band(32.0, 5001.0);
-    for _ in 0..9 {
-        deep_old.push(ok_layer);
-        deep_new.push(ok_layer);
-    }
+    deep_old.extend(std::iter::repeat_n(ok_layer, 9));
+    deep_new.extend(std::iter::repeat_n(ok_layer, 9));
     deep_old.push(mk_rect(50.0, 410.0, 30.0, 20.0, 1.0));
     deep_new.push(mk_rect(50.0, 410.0, 30.0, 20.0, 2.0));
-    for _ in 0..9 {
-        deep_old.push(Instance::end_layer());
-        deep_new.push(Instance::end_layer());
-    }
+    deep_old.extend(std::iter::repeat_n(Instance::end_layer(), 9));
+    deep_new.extend(std::iter::repeat_n(Instance::end_layer(), 9));
     deep_old.extend(band(860.0, 700.0));
     deep_new.extend(band(860.0, 5700.0));
     assert_eq!(classify_changed(&deep_old, &deep_new, size, GlyphAtlas::default(), 0, &mut s).0, Area::All);
