@@ -450,6 +450,14 @@ impl Staging {
 
     pub fn stats(&self) -> Stats { self.lock().stats }
 
+    /// Records a direct in-place write performed outside `Staging` (such as a disjoint or
+    /// ring-rotated Apple Silicon `Shared` texture `replaceRegion`) so `Staging::stats()`
+    /// accurately reflects direct GPU write counts and bytes.
+    #[doc(hidden)]
+    pub fn record_direct_write(&self, bytes: u64) {
+        self.lock().stats.record_direct(bytes);
+    }
+
     /// Approximate Rust CPU-heap bytes owned by this staging ring's bookkeeping containers
     /// (`StagingShared`, `StagingAtomics`, `ReturnedQueue`, and chunk/pending vector capacities).
     /// Strictly excludes GPU backing buffer sizes (`wgpu::Buffer::size()`, tracked in `GpuLogical`).

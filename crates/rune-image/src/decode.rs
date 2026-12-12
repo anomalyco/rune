@@ -61,14 +61,31 @@ pub(crate) const INLINE_RGBA_PIXELS: u64 = 64 * 64;
 /// pages for the process's life). Task threads reserve the stack `MAX_SVG_DEPTH` needs
 /// (`rune_core::task`'s `STACK`).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-static DECODING: Mutex<(std::collections::VecDeque<Job>, usize)> = Mutex::new((std::collections::VecDeque::new(), 0));
+enum DecodeWork {
+    Job(Job),
+    PublishTail(Weak<State>),
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static DECODING: Mutex<(std::collections::VecDeque<DecodeWork>, usize)> =
+    Mutex::new((std::collections::VecDeque::new(), 0));
 
 /// Queues `job`, and starts a decoder for it while fewer than one per core (at most
 /// [`DECODERS`]) run. False when no decoder runs and none could start.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn decode_later(job: Job) -> bool {
+    enqueue_work(DecodeWork::Job(job))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn publish_tail_later(state: Weak<State>) -> bool {
+    enqueue_work(DecodeWork::PublishTail(state))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn enqueue_work(work: DecodeWork) -> bool {
     let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-    d.0.push_back(job);
+    d.0.push_back(work);
     let most = DECODERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     if d.1 >= most {
         return true;
@@ -142,14 +159,23 @@ fn decode_jobs() {
     }
     let mut guard = DecodeGuard { active: true };
     loop {
-        let job = {
+        let work = {
             let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(job) = d.0.pop_front() else {
+            let Some(work) = d.0.pop_front() else {
                 d.1 -= 1;
                 guard.active = false;
                 return;
             };
-            job
+            work
+        };
+        let job = match work {
+            DecodeWork::PublishTail(weak) => {
+                if let Some(state) = weak.upgrade() {
+                    crate::gpu_upload::run_publish_tail_job(state);
+                }
+                continue;
+            }
+            DecodeWork::Job(job) => job,
         };
         match job.target {
             JobTarget::Image(state) => {
@@ -162,25 +188,64 @@ fn decode_jobs() {
                 let on_ktx2 = |header: crate::ktx2::Ktx2FileHeader, start_level: usize| {
                     if let Some(reg) = &ktx2_reg
                         && let Some(cache) = reg.cache.upgrade()
+                        && let Some(my_state) = state_ref.upgrade()
                     {
                         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        entries.register_ktx2_level(
+                        if let Some(canonical) = entries.claim_or_follow_ktx2_level(
                             &reg.path,
                             reg.limits,
                             header,
                             start_level,
-                            state_ref.clone(),
-                        );
+                            &my_state,
+                        ) {
+                            return crate::ktx2::Ktx2PreBodyDecision::Follow(canonical);
+                        }
                     }
+                    crate::ktx2::Ktx2PreBodyDecision::DecodeBody
                 };
-                let Some(decoded) = job.input.decode_caught_with_ktx2_hook(&alive, &on_ktx2) else {
+                let Some(outcome) = job.input.decode_caught_with_ktx2_hook(&alive, &on_ktx2) else {
                     continue;
                 };
                 let Some(state) = state.upgrade() else {
                     continue;
                 };
-                Image::new(state).finish_from_worker(decoded);
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                match outcome {
+                    crate::image::DecodeOutcome::Decoded(decoded) => {
+                        if Image::new(state).finish_from_worker(decoded) {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                        }
+                    }
+                    crate::image::DecodeOutcome::Followed(canonical) => {
+                        enum AttachState { Decoding, AwaitingTail, Done }
+                        let attach = {
+                            let mut followers = canonical.followers.lock().unwrap_or_else(|e| e.into_inner());
+                            match &mut *followers {
+                                crate::Followers::Decoding(list) => {
+                                    state.set_following(Some(Arc::clone(&canonical)));
+                                    list.push((Arc::downgrade(&state), job.waker.clone()));
+                                    AttachState::Decoding
+                                }
+                                crate::Followers::AwaitingTail(list) => {
+                                    state.set_following(Some(Arc::clone(&canonical)));
+                                    list.push((Arc::downgrade(&state), job.waker.clone()));
+                                    AttachState::AwaitingTail
+                                }
+                                crate::Followers::Done => AttachState::Done,
+                            }
+                        };
+                        match attach {
+                            AttachState::Decoding => {}
+                            AttachState::AwaitingTail => {
+                                Image::new(state).populate_decoded_from_canonical(&canonical);
+                            }
+                            AttachState::Done => {
+                                if Image::new(state).finish_from_canonical(&canonical) {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                                }
+                            }
+                        }
+                    }
+                }
             }
             JobTarget::Pixels { target, ticket } => {
                 let alive = || target.is_current(ticket);
@@ -315,6 +380,8 @@ pub(crate) fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_regular_file_checked_max(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
     use std::io::Read;
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::ktx2::note_fs_op_on_current_thread();
     let err = |e: std::io::Error| {
         let msg = format!("{}: {e}", path.display());
         if e.kind() == std::io::ErrorKind::NotFound { DecodeFailure::not_found(msg) } else { DecodeFailure::from(ImageError(msg)) }

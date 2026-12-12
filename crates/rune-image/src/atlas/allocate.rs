@@ -34,7 +34,7 @@ impl ImageAtlas {
         }
         if !reclaim_stale { return None; }
         // At or past the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
-        let budget_active = crate::residency::gpu_budget_active();
+        let budget_active = self.gpu_budget_active();
         if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
             !p.shown
                 && !p.touched

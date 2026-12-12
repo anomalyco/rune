@@ -349,14 +349,16 @@ mod first_frame_tests {
         let anim_gif = cache.load(gif.clone());
         assert_eq!(anim_gif.wait(), Ok([16, 8]));
         assert!(anim_gif.is_animated());
-        // encode_test_gif has transparent pixels (alpha < 255), so mip 0 + straight-alpha mip 1
-        // are built eagerly (512 + 128 = 640 B/frame) while mip 2.. stay lazy until sampled.
-        let gif_initial = 16 * 8 * 4 + 8 * 4 * 4;
-        assert_eq!(anim_gif.decoded_bytes(), gif_initial * 3);
+        // Frame 0 has transparent pixels (alpha < 255), so mip 0 + straight-alpha mip 1 are built
+        // eagerly (512 + 128 = 640 B); frames 1 and 2 are opaque so they keep mip 0 only (512 B
+        // each) while sub-mips stay lazy until sampled.
+        let gif_opaque = 16 * 8 * 4;
+        let gif_initial = gif_opaque + 8 * 4 * 4;
+        assert_eq!(anim_gif.decoded_bytes(), gif_initial + gif_opaque * 2);
         let gif_mip_sum: usize = (0..anim_gif.mip_count())
             .map(|l| anim_gif.with_mip(l, |_, _, b| b.len()).unwrap())
             .sum();
-        assert_eq!(anim_gif.decoded_bytes(), gif_mip_sum + gif_initial * 2);
+        assert_eq!(anim_gif.decoded_bytes(), gif_mip_sum + gif_opaque * 2);
 
         let still_gif = cache.load_with_limits(gif.clone(), first_only);
         assert_ne!(still_gif.id(), anim_gif.id());

@@ -309,14 +309,23 @@ impl Pixels {
 
     /// Stores initial `with_gpu_only(true)` decoded pixels without notifying subscribers.
     pub(crate) fn store_gpu_only(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
-        let [width, height] = decoded.size().unwrap_or([0, 0]);
+        self.store_gpu_only_opt(handle, Some(decoded));
+    }
+
+    /// Stores a `with_gpu_only(true)` handle whose CPU pixels may already have been released.
+    pub(crate) fn store_gpu_only_opt(
+        &self,
+        handle: Arc<crate::GpuOnlyImage>,
+        decoded: Option<Arc<crate::Decoded>>,
+    ) {
+        let [width, height] = handle.meta.size;
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
-            std::mem::replace(&mut frame.data, FrameData::GpuOnly { handle, decoded: Some(decoded) })
+            std::mem::replace(&mut frame.data, FrameData::GpuOnly { handle, decoded })
         };
         drop(replaced);
     }

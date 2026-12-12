@@ -177,7 +177,7 @@ impl ImageAtlas {
                     page.queue_pending(crate::shelf::PendingWrite {
                         x: sx + rx, y: sy + ry, w: rw, h: rh,
                         slot_x: sx, slot_y: sy, slot_w: sw, slot_h: sh,
-                        level: 0, frame: 0, data: crate::shelf::PendingData::Patch(patch),
+                        level: 0, frame: 0, disjoint: false, data: crate::shelf::PendingData::Patch(patch),
                     });
                     page.mark_dirty_rows(sy + ry, sy + ry + rh);
                 }
@@ -185,7 +185,7 @@ impl ImageAtlas {
                 page.queue_pending(crate::shelf::PendingWrite {
                     x: sx, y: sy, w: sw, h: sh,
                     slot_x: sx, slot_y: sy, slot_w: sw, slot_h: sh,
-                    level: 0, frame: 0, data: crate::shelf::PendingData::Frame(data),
+                    level: 0, frame: 0, disjoint: false, data: crate::shelf::PendingData::Frame(data),
                 });
                 page.mark_dirty_rows(sy, sy + sh);
             }

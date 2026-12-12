@@ -45,6 +45,20 @@ impl ImageAtlas {
             }
             return;
         }
+        if self.gpu_budget_active() && !p.is_tail_page() {
+            for &key @ (id, _level) in &self.unmanaged_slots {
+                if let Some(slot) = self.slots.get(&key)
+                    && slot.page == page
+                    && slot.generation != 0
+                    && slot.upload_rev != 0
+                    && slot.x + slot.w <= p.width
+                    && slot.y + slot.h <= p.height
+                {
+                    out.push((id, slot.upload_rev));
+                }
+            }
+            return;
+        }
         for (&(id, _level), slot) in self.slots.iter() {
             if slot.page == page
                 && slot.generation != 0
@@ -161,6 +175,75 @@ impl ImageAtlas {
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         had
+    }
+
+    /// Whether active page `index` currently has any pending or dirty texels requiring GPU upload.
+    #[doc(hidden)]
+    pub fn page_needs_upload(&self, index: usize) -> bool {
+        self.pages.get(index).is_some_and(|p| {
+            p.is_active()
+                && (p.dirty.is_some() || p.full_upload || p.resized || !p.pending.is_empty())
+        })
+    }
+
+    /// Whether active GPU-backed page `index` has only freshly allocated virgin pending writes
+    /// (allowing direct `write_shared_texture_disjoint` with zero waits and zero ring rotation).
+    #[doc(hidden)]
+    pub fn page_writes_all_disjoint(&self, index: usize) -> bool {
+        self.pages.get(index).is_some_and(|p| {
+            p.is_active()
+                && p.data().is_empty()
+                && !p.full_upload
+                && !p.resized
+                && !p.pending.is_empty()
+                && p.pending.iter().all(|w| w.disjoint)
+        })
+    }
+
+    /// Collects the atlas-texel rectangles of pending writes on active GPU-backed page `index`
+    /// without draining them, returning `false` when a full-page upload is required.
+    #[doc(hidden)]
+    pub fn peek_pending_write_rects(&self, index: usize, out: &mut Vec<[u32; 4]>) -> bool {
+        out.clear();
+        let Some(p) = self.pages.get(index) else { return false };
+        if !p.is_active() || !p.data().is_empty() || p.full_upload || p.resized {
+            return false;
+        }
+        for w in &p.pending {
+            out.push([w.x, w.y, w.w, w.h]);
+        }
+        !out.is_empty()
+    }
+
+    /// Whether every live in-bounds slot on active page `index` is completely covered by `rects`.
+    #[doc(hidden)]
+    pub fn page_slots_covered_by(&self, index: usize, rects: &[[u32; 4]]) -> bool {
+        let Some(p) = self.pages.get(index) else { return false };
+        if !p.is_active() || rects.is_empty() {
+            return false;
+        }
+        let check = |slot: &crate::slots::Slot| {
+            if slot.page != index || slot.x + slot.w > p.width || slot.y + slot.h > p.height {
+                return true;
+            }
+            let sr = [slot.x, slot.y, slot.w, slot.h];
+            rects.iter().any(|&r| crate::pixels::rect_contains(r, sr))
+        };
+        if self.gpu_budget_active() && !p.is_tail_page() && !p.is_standalone_image() {
+            self.unmanaged_slots
+                .iter()
+                .all(|k| self.slots.get(k).is_none_or(check))
+        } else {
+            self.slots.values().all(check)
+        }
+    }
+
+    /// Used shelf rows on active page `index` (clamped to `page.height`).
+    #[doc(hidden)]
+    pub fn page_used_rows(&self, index: usize) -> u32 {
+        self.pages
+            .get(index)
+            .map_or(0, |p| p.shelves.used_rows().min(p.height))
     }
 
     /// Process-unique identifier for this `ImageAtlas` (used to pin drawn heads through GPU submit).

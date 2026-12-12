@@ -25,7 +25,7 @@ impl ImageAtlas {
     /// device or atlas scope when a budget is active, or total logical atlas page bytes when no
     /// budget is configured).
     pub fn resident_bytes(&self) -> u64 {
-        if residency::gpu_budget_active() {
+        if self.gpu_budget_active() {
             residency::resident_bytes_for_atlas(self.atlas_id, self.budget_scope())
         } else {
             self.total_bytes() as u64
@@ -48,7 +48,7 @@ impl ImageAtlas {
         control: Arc<dyn GpuHeadControl>,
         supports_purgeable: bool,
     ) {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             return;
         }
         residency::attach_head_control(
@@ -65,7 +65,7 @@ impl ImageAtlas {
     /// the process-wide [`crate::GpuStats`] ledger. Skips in O(1) when unchanged; device-shared
     /// tail pages are accounted globally by the device tail pool.
     pub(super) fn sync_budget_pages(&mut self) {
-        if !residency::gpu_budget_active() || !self.budget_pages_dirty {
+        if !self.gpu_budget_active() || !self.budget_pages_dirty {
             return;
         }
         self.budget_pages_dirty = false;
@@ -116,7 +116,7 @@ impl ImageAtlas {
         generation: u64,
         gpu_alloc_id: u64,
     ) -> bool {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             return true;
         }
         if !self.pages.get(page).is_some_and(ImagePage::is_standalone_image) {
@@ -128,7 +128,7 @@ impl ImageAtlas {
     /// Refreshes global LRU recency and `drawn_this_frame` pinning when `PaintKeep::hold` reuses a
     /// head slot without going through `place_at_inner`.
     pub(super) fn touch_held_budget_head(&self, source_id: u64, page: usize, generation: u64) {
-        if !residency::gpu_budget_active() {
+        if !self.gpu_budget_active() {
             return;
         }
         if self.pages.get(page).is_some_and(ImagePage::is_standalone_image) {

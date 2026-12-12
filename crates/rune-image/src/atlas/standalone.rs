@@ -229,6 +229,7 @@ impl ImageAtlas {
                     slot_h: mh,
                     level,
                     frame: 0,
+                    disjoint: false,
                     data: PendingData::Frame(data),
                 });
                 page.mark_dirty_rows(0, mh);

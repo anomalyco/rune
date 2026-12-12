@@ -251,6 +251,7 @@ impl ImagePage {
             shared_tail,
             source_live: None,
             source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 }

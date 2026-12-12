@@ -182,6 +182,7 @@ pub(crate) struct GpuOnlyImage {
     current: Mutex<GpuOnlyState>,
     reload: ReloadSpec,
     state: Weak<State>,
+    extra_states: Mutex<Vec<Weak<State>>>,
 }
 
 impl GpuOnlyImage {
@@ -192,7 +193,17 @@ impl GpuOnlyImage {
             current: Mutex::new(GpuOnlyState { decoded: Some(decoded), reloading: false }),
             reload,
             state,
+            extra_states: Mutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn attach_follower_state(&self, state: Weak<State>) {
+        let mut extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
+        extras.retain(|w| w.strong_count() > 0);
+        if !extras.iter().any(|w| Weak::ptr_eq(w, &state)) {
+            extras.push(state);
+        }
     }
 
     /// Returns a snapshot of the currently resident CPU pixels, or `None` once released.
@@ -212,7 +223,12 @@ impl GpuOnlyImage {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn is_wanted(&self) -> bool {
-        crate::decode::wanted(&self.state)
+        if crate::decode::wanted(&self.state) {
+            return true;
+        }
+        let mut extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
+        extras.retain(|w| w.strong_count() > 0);
+        !extras.is_empty()
     }
 
     /// Releases the CPU pixel buffer matching `uploaded` from both `Pixels` and `GpuOnlyImage`,
@@ -220,6 +236,14 @@ impl GpuOnlyImage {
     pub(crate) fn release_cpu(&self, uploaded: &Arc<Decoded>) {
         if let Some(state) = self.state.upgrade() {
             state.pixels.release_gpu_only_decoded(uploaded);
+        }
+        let extras: Vec<Arc<State>> = {
+            let mut list = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        for extra in extras {
+            extra.pixels.release_gpu_only_decoded(uploaded);
         }
         let dropped = {
             let mut st = self.current.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,22 +265,30 @@ impl GpuOnlyImage {
     /// Publishes re-decoded CPU pixels back into `GpuOnlyImage` and `Pixels`, waking subscribed
     /// windows without invalidating existing valid GPU slots in other atlases.
     pub(crate) fn finish_reload(self: &Arc<Self>, decoded: Arc<Decoded>) {
-        let Some(state) = self.state.upgrade() else {
+        let primary = self.state.upgrade();
+        let extras: Vec<Arc<State>> = {
+            let mut list = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        if primary.is_none() && extras.is_empty() {
             self.clear_reloading();
             return;
-        };
+        }
         let replaced = {
             let mut st = self.current.lock().unwrap_or_else(|e| e.into_inner());
             st.reloading = false;
             st.decoded.replace(Arc::clone(&decoded))
         };
         drop(replaced);
-        state.pixels.restore_gpu_only(Arc::clone(self), decoded);
-        state.pixels.notify_all();
-        if let Some(target_device) = state.gpu.take_pending_reload_device() {
-            let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, target_device);
-        } else if state.gpu.warm_requested() && !state.gpu.is_resident() {
-            let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, None);
+        for state in primary.into_iter().chain(extras) {
+            state.pixels.restore_gpu_only(Arc::clone(self), Arc::clone(&decoded));
+            state.pixels.notify_all();
+            if let Some(target_device) = state.gpu.take_pending_reload_device() {
+                let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, target_device);
+            } else if state.gpu.warm_requested() && !state.gpu.is_resident() {
+                let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, None);
+            }
         }
     }
 

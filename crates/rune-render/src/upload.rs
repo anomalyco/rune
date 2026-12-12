@@ -18,6 +18,7 @@ mod head_control;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
+mod page_ring;
 mod pages;
 pub mod prefix;
 mod state;

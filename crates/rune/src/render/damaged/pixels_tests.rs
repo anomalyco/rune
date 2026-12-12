@@ -149,16 +149,21 @@ fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_dis
     let (tex, view) = render_target(&gpu, size);
     let readback = rune_staging::Readback::new(&gpu.device, "blur-px-rb", size.0, size.1, 4);
 
-    // Seed retained frame whole (frame 1).
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
-    renderer.next_instances(1, None, &instances);
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
-    assert!(matches!(damage.plan_with_images_and_whole(None, &instances, size, clear, 1, GlyphAtlas::of(&atlas), [0.0; 2], true, false, &[]).plan, Plan::All(_)));
-    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    assert!(renderer.draw_armed(&mut enc, &view));
-    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
-    renderer.submit(&gpu.queue, enc);
+    // Seed retained frame whole across the 2-frame Retained priming sequence
+    // (frame 1: Cold -> Primed via PrimeDirect; frame 2: Allocate -> Current).
+    for seed in 0..2u32 {
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+        renderer.next_instances(1, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+        if seed == 0 {
+            assert!(matches!(damage.plan_with_images_and_whole(None, &instances, size, clear, 1, GlyphAtlas::of(&atlas), [0.0; 2], true, false, &[]).plan, Plan::All(_)));
+        }
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc, &view));
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&gpu.queue, enc);
+    }
 
     // Frame 2: update ONLY `far_px` (disjoint from blur) -> MUST take `KeptDraw::Partial`!
     far_px.set(16, 16, solid_rgba(16, 16, [0, 255, 0, 255]));

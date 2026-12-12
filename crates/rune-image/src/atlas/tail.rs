@@ -345,8 +345,7 @@ impl ImageAtlas {
                 slot_y: y,
                 slot_w: w,
                 slot_h: h,
-                level,
-                frame: 0,
+                level, frame: 0, disjoint: false,
                 data: PendingData::Frame(frame_data),
             });
             page.mark_dirty_rows(y, y + h);
@@ -472,8 +471,7 @@ impl ImageAtlas {
             slot_y: y,
             slot_w: w,
             slot_h: h,
-            level,
-            frame: 0,
+            level, frame: 0, disjoint: false,
             data: PendingData::Frame(frame_data),
         });
         page.mark_dirty_rows(y, y + h);

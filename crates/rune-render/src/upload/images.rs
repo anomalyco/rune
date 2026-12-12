@@ -52,6 +52,7 @@ impl Renderer {
             self.uploads.block_images.standalone_textures.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.page_kinds.clear();
+            self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.retry_pages.clear();
             self.uploads.block_images.needs_full_sync = true;
             images.invalidate();
@@ -94,6 +95,7 @@ impl Renderer {
             self.uploads.block_images.mip_levels.resize(new_len, 0);
             self.uploads.block_images.keys.resize(new_len, None);
             self.uploads.block_images.page_kinds.resize(new_len, None);
+            self.uploads.block_images.page_rings.resize_with(new_len, || None);
             self.layers.resize_image_versions(new_len);
         }
 
@@ -215,6 +217,7 @@ impl Renderer {
             });
             let mut force_full = recreated;
             if recreated {
+                self.uploads.block_images.page_rings[index] = None;
                 let prev = self.images[index].take();
                 dropped_or_replaced |= prev.is_some();
                 let texture = Self::image_texture(device, width, height);
@@ -236,14 +239,29 @@ impl Renderer {
                 self.uploads.block_images.page_kinds[index] = None;
                 self.layers.bump_image_version(index);
             }
-            let texture = &self.images[index].as_ref().unwrap().0;
-            let mut uploaded = false;
-            images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
-                uploaded = true;
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::upload::worker::note_texture_write();
-                staging.write_texture_rect(texture, x, y, w, h, bytes);
-            });
+            let uploaded = if rune_gpu::uses_shared_textures(device) {
+                self.upload_shared_shelf_page(
+                    device,
+                    &staging,
+                    images,
+                    index,
+                    width,
+                    height,
+                    recreated,
+                    force_full,
+                    &mut dropped_or_replaced,
+                )
+            } else {
+                let texture = &self.images[index].as_ref().unwrap().0;
+                let mut wrote = false;
+                images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
+                    wrote = true;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::upload::worker::note_texture_write();
+                    staging.write_texture_rect(texture, x, y, w, h, bytes);
+                });
+                wrote
+            };
             if recreated || uploaded {
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
@@ -326,12 +344,14 @@ impl Renderer {
         let shrunk = self.reset_drawn_frame_buffers_for_give_back();
         let had_slots = !self.images.is_empty()
             || !self.uploads.block_images.textures.is_empty()
-            || !self.uploads.block_images.standalone_textures.is_empty();
+            || !self.uploads.block_images.standalone_textures.is_empty()
+            || !self.uploads.block_images.page_rings.is_empty();
         if had_slots || had {
             self.images.clear();
             self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.keys.clear();
             self.uploads.block_images.page_kinds.clear();
+            self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
             self.uploads.block_images.retry_pages.clear();
@@ -368,6 +388,7 @@ impl Renderer {
             self.uploads.block_images.mip_levels.truncate(images.pages.len());
             self.uploads.block_images.keys.truncate(images.pages.len());
             self.uploads.block_images.page_kinds.truncate(images.pages.len());
+            self.uploads.block_images.page_rings.truncate(images.pages.len());
             self.layers.resize_image_versions(images.pages.len());
         }
         for index in 0..self.images.len() {
@@ -408,6 +429,19 @@ impl Renderer {
                 self.layers.clear_image_version(index);
                 dropped = true;
                 changed = true;
+            }
+        }
+        if let Some(device) = self.live_device_for_trim() {
+            rune_gpu::reap_shared_device(&device);
+        }
+        for slot in &mut self.uploads.block_images.page_rings {
+            if let Some(ring) = slot {
+                if ring.trim_idle_spares() {
+                    dropped = true;
+                }
+                if ring.is_empty() {
+                    *slot = None;
+                }
             }
         }
         if changed {
