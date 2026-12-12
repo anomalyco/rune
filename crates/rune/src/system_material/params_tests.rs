@@ -426,6 +426,12 @@ mod macos_live {
 
     #[test]
     fn macos_visual_effect_updates_material_and_mask_in_place_preserving_corners() {
+        crate::testing::on_main();
+    }
+
+    fn macos_visual_effect_updates_material_and_mask_in_place_preserving_corners_body(
+        _mtm: objc2::MainThreadMarker,
+    ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Legacy);
         assert!(materials.update_cpu_for_view(true, true, &view, &layer));
@@ -437,12 +443,13 @@ mod macos_live {
         )];
         materials.present(&d0, 2.0, || ());
         assert!(materials.matches_for_test(&d0, 2.0));
-        let ve_ptr = materials.slot_view(0).expect("slot 0") as *const AnyObject;
-        // SAFETY: reads AppKit NSVisualEffectView and CALayer getters on slot 0 owned by `materials`.
+        let initial_ptr = materials.slot_view(0).expect("slot 0") as *const AnyObject as usize;
+        let live0 = materials.slot_view(0).expect("slot 0");
+        // SAFETY: reads AppKit NSVisualEffectView and CALayer getters on live slot 0 on the main thread.
         unsafe {
-            let mat: isize = msg_send![ve_ptr, material];
-            let mask: *mut AnyObject = msg_send![ve_ptr, maskImage];
-            let l: *mut AnyObject = msg_send![ve_ptr, layer];
+            let mat: isize = msg_send![live0, material];
+            let mask: *mut AnyObject = msg_send![live0, maskImage];
+            let l: *mut AnyObject = msg_send![live0, layer];
             let radius: f64 = msg_send![l.as_ref().unwrap(), cornerRadius];
             assert_eq!(mat, MacVisualEffectMaterial::FullScreenUi.to_raw());
             assert!(mask.is_null(), "unmasked view starts with nil maskImage");
@@ -459,12 +466,13 @@ mod macos_live {
         assert!(!materials.matches_for_test(&d1, 2.0), "material/fade change must invalidate static match");
         materials.present(&d1, 2.0, || ());
         assert!(materials.matches_for_test(&d1, 2.0));
-        assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject, ve_ptr, "in-place pointer stability");
-        // SAFETY: reads AppKit NSVisualEffectView and CALayer getters on live slot 0.
+        let live1 = materials.slot_view(0).expect("slot 0");
+        assert_eq!(live1 as *const AnyObject as usize, initial_ptr, "in-place pointer stability");
+        // SAFETY: reads AppKit NSVisualEffectView and CALayer getters on live slot 0 on the main thread.
         let mask1 = unsafe {
-            let mat: isize = msg_send![ve_ptr, material];
-            let mask: *mut AnyObject = msg_send![ve_ptr, maskImage];
-            let l: *mut AnyObject = msg_send![ve_ptr, layer];
+            let mat: isize = msg_send![live1, material];
+            let mask: *mut AnyObject = msg_send![live1, maskImage];
+            let l: *mut AnyObject = msg_send![live1, layer];
             let radius: f64 = msg_send![l.as_ref().unwrap(), cornerRadius];
             assert_eq!(mat, MacVisualEffectMaterial::HudWindow.to_raw());
             assert!(!mask.is_null(), "fade_x must set non-nil maskImage");
@@ -480,10 +488,11 @@ mod macos_live {
                 .fade_y(0.0, 1.0),
         )];
         materials.present(&d2, 2.0, || ());
-        assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject, ve_ptr);
-        // SAFETY: reads `maskImage` on live slot 0.
+        let live2 = materials.slot_view(0).expect("slot 0");
+        assert_eq!(live2 as *const AnyObject as usize, initial_ptr);
+        // SAFETY: reads `maskImage` on live slot 0 on the main thread.
         let mask2 = unsafe {
-            let mask: *mut AnyObject = msg_send![ve_ptr, maskImage];
+            let mask: *mut AnyObject = msg_send![live2, maskImage];
             mask as usize
         };
         assert!(mask2 != 0 && mask2 != mask1, "changing fade updates maskImage in place");
@@ -496,20 +505,23 @@ mod macos_live {
                 .fade_x(1.0, 1.0),
         )];
         materials.present(&d3, 2.0, || ());
-        assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject, ve_ptr);
-        // SAFETY: reads `maskImage` on live slot 0.
+        let live3 = materials.slot_view(0).expect("slot 0");
+        assert_eq!(live3 as *const AnyObject as usize, initial_ptr);
+        // SAFETY: reads `maskImage` on live slot 0 on the main thread.
         unsafe {
-            let mask: *mut AnyObject = msg_send![ve_ptr, maskImage];
+            let mask: *mut AnyObject = msg_send![live3, maskImage];
             assert!(mask.is_null(), "fade_x(1.0, 1.0) must restore maskImage = nil");
         }
 
         // 5. Re-apply fade then unmount: hidden slot clears maskImage to nil.
         materials.present(&d1, 2.0, || ());
         materials.present(&[], 2.0, || ());
-        // SAFETY: reads `alphaValue` and `maskImage` on the hidden spare slot.
+        let spare = materials.slot_view(0).expect("spare slot 0");
+        assert_eq!(spare as *const AnyObject as usize, initial_ptr);
+        // SAFETY: reads `alphaValue` and `maskImage` on the live hidden spare slot on the main thread.
         unsafe {
-            let alpha: f64 = msg_send![ve_ptr, alphaValue];
-            let mask: *mut AnyObject = msg_send![ve_ptr, maskImage];
+            let alpha: f64 = msg_send![spare, alphaValue];
+            let mask: *mut AnyObject = msg_send![spare, maskImage];
             assert_eq!(alpha, 0.0);
             assert!(mask.is_null(), "hiding an unused slot must clear maskImage");
         }
@@ -517,13 +529,19 @@ mod macos_live {
 
     #[test]
     fn macos_glass_slot_ignores_visual_effect_material_and_fade_safely() {
+        crate::testing::on_main();
+    }
+
+    fn macos_glass_slot_ignores_visual_effect_material_and_fade_safely_body(
+        _mtm: objc2::MainThreadMarker,
+    ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
         assert!(materials.update_cpu_for_view(true, true, &view, &layer));
 
         let plain = [draw(SystemMaterial::Glass, MaterialParams::new())];
         materials.present(&plain, 2.0, || ());
-        let ptr = materials.slot_view(0).expect("glass slot") as *const AnyObject;
+        let initial_ptr = materials.slot_view(0).expect("glass slot") as *const AnyObject as usize;
         let is_glass = materials.slot_is_glass(0).expect("slot glass flag");
 
         let customized = [draw(
@@ -537,19 +555,27 @@ mod macos_live {
             // break static matching or send NSVisualEffectView selectors to NSGlassEffectView.
             assert!(materials.matches_for_test(&customized, 2.0));
             materials.present(&customized, 2.0, || ());
-            assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject, ptr);
+            assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject as usize, initial_ptr);
         } else {
             // Pre-macOS 26 fallback uses NSVisualEffectView so both overrides apply in place.
             assert!(!materials.matches_for_test(&customized, 2.0));
             materials.present(&customized, 2.0, || ());
-            assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject, ptr);
-            // SAFETY: fallback slot is an NSVisualEffectView.
+            let live = materials.slot_view(0).expect("fallback slot");
+            assert_eq!(live as *const AnyObject as usize, initial_ptr);
+            // SAFETY: live fallback slot is an NSVisualEffectView on the main thread.
             unsafe {
-                let mat: isize = msg_send![ptr, material];
-                let mask: *mut AnyObject = msg_send![ptr, maskImage];
+                let mat: isize = msg_send![live, material];
+                let mask: *mut AnyObject = msg_send![live, maskImage];
                 assert_eq!(mat, MacVisualEffectMaterial::HudWindow.to_raw());
                 assert!(!mask.is_null());
             }
         }
+    }
+
+    crate::testing::register_main_thread_tests! {
+        macos_visual_effect_updates_material_and_mask_in_place_preserving_corners
+            => macos_visual_effect_updates_material_and_mask_in_place_preserving_corners_body,
+        macos_glass_slot_ignores_visual_effect_material_and_fade_safely
+            => macos_glass_slot_ignores_visual_effect_material_and_fade_safely_body,
     }
 }

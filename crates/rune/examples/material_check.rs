@@ -91,16 +91,34 @@ mod mac {
         materials(window).into_iter().filter(|m| m.0.contains(class) && m.2 > 0.0).map(|m| m.1).collect()
     }
 
-    /// Reads `(material, maskImage ptr, width, height)` from a live `NSVisualEffectView`.
-    fn visual_effect_props(ptr: usize) -> Option<(isize, usize, f64, f64)> {
-        if ptr == 0 { return None; }
-        let view = ptr as *const NSView;
-        // SAFETY: `ptr` is non-null, returned by `shown(..., "VisualEffect")` on the main thread, and stays live in the window.
+    /// Currently shown `NSVisualEffectView`s under `window`'s content view as live retained views.
+    fn shown_visual_effect_views(window: &NSWindow) -> Vec<Retained<NSView>> {
+        fn walk(v: &Retained<NSView>, out: &mut Vec<Retained<NSView>>) {
+            let name = class_name(v);
+            if name.contains("GlassEffect") {
+                return;
+            }
+            if name.contains("VisualEffect") {
+                if v.alphaValue() > 0.0 {
+                    out.push(Retained::clone(v));
+                }
+                return;
+            }
+            for s in v.subviews().iter() { walk(&s, out); }
+        }
+        let mut out = Vec::new();
+        if let Some(v) = window.contentView() { walk(&v, &mut out); }
+        out
+    }
+
+    /// Reads `(material, maskImage ptr, width, height)` from a live `NSVisualEffectView` reference.
+    fn visual_effect_props(view: &NSView) -> (isize, usize, f64, f64) {
+        // SAFETY: `view` is a live retained `NSVisualEffectView` from `window.contentView()` on the main thread.
         unsafe {
             let mat: isize = msg_send![view, material];
             let mask: *mut AnyObject = msg_send![view, maskImage];
-            let frame = (&*view).frame();
-            Some((mat, mask as usize, frame.size.width, frame.size.height))
+            let frame = view.frame();
+            (mat, mask as usize, frame.size.width, frame.size.height)
         }
     }
 
@@ -169,40 +187,44 @@ mod mac {
                 sleep(300);
                 on_main(&handle, |s, _| {
                     let w = window(None).unwrap();
-                    let ve = shown(&w, "VisualEffect");
-                    let props = visual_effect_props(s.popover_view);
+                    let live = shown_visual_effect_views(&w);
+                    let ve: Vec<usize> = live.iter().map(|v| &**v as *const NSView as usize).collect();
+                    let props = (ve == [s.popover_view]).then(|| visual_effect_props(&live[0]));
                     let ok_mat = props.is_some_and(|(mat, mask, _, _)| mat == MacVisualEffectMaterial::HudWindow.to_raw() && mask == 0);
                     let ok_size = props.is_some_and(|(_, _, fw, fh)| (fw - 120.0).abs() < 0.5 && (fh - 80.0).abs() < 0.5);
-                    check("in-place macos_material keeps same NSVisualEffectView", ve == [s.popover_view] && ok_mat, format!("ve={ve:?} props={props:?}"));
+                    check("in-place macos_material keeps same NSVisualEffectView", ok_mat, format!("ve={ve:?} expected={:#x} props={props:?}", s.popover_view));
                     check("in-place macos_material keeps frame size", ok_size, format!("{props:?}"));
                     s.popover_params = s.popover_params.fade_x(1.0, 0.0);
                 });
                 sleep(300);
                 on_main(&handle, |s, _| {
                     let w = window(None).unwrap();
-                    let ve = shown(&w, "VisualEffect");
-                    let props = visual_effect_props(s.popover_view);
+                    let live = shown_visual_effect_views(&w);
+                    let ve: Vec<usize> = live.iter().map(|v| &**v as *const NSView as usize).collect();
+                    let props = (ve == [s.popover_view]).then(|| visual_effect_props(&live[0]));
                     s.popover_mask = props.map_or(0, |(_, mask, _, _)| mask);
                     let ok = props.is_some_and(|(_, mask, fw, fh)| mask != 0 && (fw - 120.0).abs() < 0.5 && (fh - 80.0).abs() < 0.5);
-                    check("fade_x sets maskImage in place without resizing", ve == [s.popover_view] && ok, format!("ve={ve:?} props={props:?}"));
+                    check("fade_x sets maskImage in place without resizing", ok, format!("ve={ve:?} expected={:#x} props={props:?}", s.popover_view));
                     s.popover_params = s.popover_params.fade_x(0.2, 0.8);
                 });
                 sleep(300);
                 on_main(&handle, |s, _| {
                     let w = window(None).unwrap();
-                    let ve = shown(&w, "VisualEffect");
-                    let props = visual_effect_props(s.popover_view);
+                    let live = shown_visual_effect_views(&w);
+                    let ve: Vec<usize> = live.iter().map(|v| &**v as *const NSView as usize).collect();
+                    let props = (ve == [s.popover_view]).then(|| visual_effect_props(&live[0]));
                     let ok = props.is_some_and(|(_, mask, _, _)| mask != 0 && mask != s.popover_mask);
-                    check("updating fade_x replaces maskImage in place", ve == [s.popover_view] && ok, format!("ve={ve:?} props={props:?} prev={:#x}", s.popover_mask));
+                    check("updating fade_x replaces maskImage in place", ok, format!("ve={ve:?} expected={:#x} props={props:?} prev={:#x}", s.popover_view, s.popover_mask));
                     s.popover_params = s.popover_params.fade_x(1.0, 1.0);
                 });
                 sleep(300);
                 on_main(&handle, |s, _| {
                     let w = window(None).unwrap();
-                    let ve = shown(&w, "VisualEffect");
-                    let props = visual_effect_props(s.popover_view);
+                    let live = shown_visual_effect_views(&w);
+                    let ve: Vec<usize> = live.iter().map(|v| &**v as *const NSView as usize).collect();
+                    let props = (ve == [s.popover_view]).then(|| visual_effect_props(&live[0]));
                     let ok = props.is_some_and(|(_, mask, _, _)| mask == 0);
-                    check("clearing fade_x restores nil maskImage in place", ve == [s.popover_view] && ok, format!("ve={ve:?} props={props:?}"));
+                    check("clearing fade_x restores nil maskImage in place", ok, format!("ve={ve:?} expected={:#x} props={props:?}", s.popover_view));
                 });
                 on_main(&handle, |s, _| (s.popover, s.glass) = (false, false));
                 sleep(500);
