@@ -866,3 +866,85 @@ fn press_release_with_on_press_commit_begins_springing_back_on_release_frame() {
         assert!(mut_rt.animating, "touch={touch}: release spring must keep animating");
     }
 }
+
+#[test]
+fn disabling_pressed_control_during_commit_releases_press_visuals_on_same_frame() {
+    use crate::runtime::motion::props::{P_PRESS, P_PRESS_OX, P_PRESS_OY, P_PRESS_SCALE};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    #[derive(Default)]
+    struct S {
+        disabled: bool,
+    }
+
+    fn view(s: &S, _: &mut crate::Cx<S>) -> El {
+        let mut root = col().size(240.0, 120.0).child(
+            el().key("btn")
+                .size(100.0, 40.0)
+                .fill(crate::Color::BLACK)
+                .press(crate::Color::WHITE.alpha(0.5))
+                .press_scale(0.95)
+                .press_offset(2.0, 4.0)
+                .disabled(s.disabled)
+                .on_press(|_: &mut S| {}),
+        );
+        if s.disabled {
+            root = root.child(el().key("disabled-badge").size(100.0, 20.0));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.pointer_move(50.0, 20.0);
+    rt.pointer_down(50.0, 20.0);
+    for _ in 0..10 {
+        rt.frame(DT);
+    }
+
+    let down_info = elem_info(&rt, "btn");
+    let id = key_node_id(&rt, "btn");
+    let down_ox = rt.scene.get(id, P_PRESS_OX).unwrap_or(0.0);
+    let down_oy = rt.scene.get(id, P_PRESS_OY).unwrap_or(0.0);
+    assert!(down_info.rect[2] < 95.5, "press should settle near 95pt, got {}", down_info.rect[2]);
+    assert!(down_info.press > 0.99, "P_PRESS should settle near 1.0, got {}", down_info.press);
+
+    // Disable the held button during a tree-mutating commit without releasing the pointer button.
+    let commits_before = rt.stats.commits;
+    rt.update(|s, _| s.disabled = true);
+    rt.frame(DT);
+
+    let after_info = elem_info(&rt, "btn");
+    let after_ox = rt.scene.get(id, P_PRESS_OX).unwrap_or(0.0);
+    let after_oy = rt.scene.get(id, P_PRESS_OY).unwrap_or(0.0);
+    assert!(rt.stats.commits > commits_before, "disabling commit must run");
+    assert_eq!(rt.scene.store().target(id, P_PRESS), Some(0.0), "disabled button retargets P_PRESS to 0");
+    assert_eq!(rt.scene.store().target(id, P_PRESS_SCALE), Some(1.0), "disabled button retargets P_PRESS_SCALE to 1");
+    assert_eq!(rt.scene.store().target(id, P_PRESS_OX), Some(0.0), "disabled button retargets P_PRESS_OX to 0");
+    assert_eq!(rt.scene.store().target(id, P_PRESS_OY), Some(0.0), "disabled button retargets P_PRESS_OY to 0");
+    assert!(
+        after_info.rect[2] > down_info.rect[2] + 0.1,
+        "disable frame must begin springing width back from {} (got {})",
+        down_info.rect[2],
+        after_info.rect[2],
+    );
+    assert!(
+        after_info.press < down_info.press - 0.01,
+        "disable frame must begin easing P_PRESS back from {} (got {})",
+        down_info.press,
+        after_info.press,
+    );
+    assert!(after_ox < down_ox - 0.05 && after_oy < down_oy - 0.1, "disable frame must spring press_offset back");
+
+    // Staying held on subsequent steady frames must settle at rest, not re-press.
+    for _ in 0..40 {
+        rt.frame(DT);
+    }
+    let rest_info = elem_info(&rt, "btn");
+    assert!(rest_info.press < 1e-3, "disabled button must rest unpressed, got {}", rest_info.press);
+    assert!((rest_info.rect[2] - 100.0).abs() < 0.05, "disabled button width must rest at 100pt, got {}", rest_info.rect[2]);
+    assert!(rt.scene.get(id, P_PRESS_OX).unwrap_or(0.0).abs() < 1e-2);
+    assert!(rt.scene.get(id, P_PRESS_OY).unwrap_or(0.0).abs() < 1e-2);
+}

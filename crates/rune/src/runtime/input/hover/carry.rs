@@ -245,7 +245,10 @@ impl RuntimeCore {
     }
 
     fn carried_press_down(&self, i: usize) -> bool {
-        if self.subtree_exiting(i) || !self.allowed(i) {
+        if self.subtree_exiting(i)
+            || !self.allowed(i)
+            || (self.tree.has_disabled && self.node_disabled(i))
+        {
             return false;
         }
         let n = &self.tree.nodes[i];

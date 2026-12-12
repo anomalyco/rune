@@ -84,6 +84,9 @@ impl RuntimeCore {
     }
 
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
+        if !self.allowed(i) || (self.tree.has_disabled && self.node_disabled(i)) {
+            return false;
+        }
         let n = &self.tree.nodes[i];
         let capture_inside = if self.pointer.pressing() {
             self.pointer.press_inside()
@@ -94,7 +97,7 @@ impl RuntimeCore {
             false
         };
         let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y));
-        self.allowed(i) && ((captured == Some(n.path.as_str()) && capture_inside) || tinted)
+        (captured == Some(n.path.as_str()) && capture_inside) || tinted
     }
 
     /// Whether `update_interaction` would retarget any hover, press or press-scale track from
