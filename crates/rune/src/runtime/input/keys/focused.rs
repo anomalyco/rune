@@ -149,7 +149,13 @@ impl RuntimeCore {
     }
 
     pub fn key(&mut self, ev: KeyEvent) {
-        self.queue_key(ev, false);
+        self.queue_key_with_host_code(ev, false, None);
+    }
+
+    /// Queue a key press carrying a host key code fallback (`Tx::host_key_code`), without a
+    /// `PhysicalInput::Key` event.
+    pub fn key_with_host_code(&mut self, ev: KeyEvent, host_code: crate::HostKeyCode) {
+        self.queue_key_with_host_code(ev, false, Some(host_code));
     }
 
     /// Opt into hardware media transport keys (`Key::Media`). Off by default.
@@ -166,6 +172,16 @@ impl RuntimeCore {
 
     /// [`Runtime::key`]; `stage` routes it to the open playground's stage, for `Play::press`.
     pub(in crate::runtime) fn queue_key(&mut self, ev: KeyEvent, stage: bool) {
+        self.queue_key_with_host_code(ev, stage, None);
+    }
+
+    /// [`Self::queue_key`], also carrying an optional host key code fallback (`Tx::host_key_code`).
+    pub(crate) fn queue_key_with_host_code(
+        &mut self,
+        ev: KeyEvent,
+        stage: bool,
+        host_code: Option<crate::HostKeyCode>,
+    ) {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
             return;
         }
@@ -184,12 +200,22 @@ impl RuntimeCore {
             ev,
             repeat: false,
             stage,
+            host_code,
         });
     }
 
     /// Queue an auto-repeat of a held key, as the OS sends after the first press. Handlers see
     /// `Tx::key_repeat` true for it.
     pub fn repeat_key(&mut self, ev: KeyEvent) {
+        self.repeat_key_inner(ev, None);
+    }
+
+    /// Queue an auto-repeat of a held key carrying a host key code fallback (`Tx::host_key_code`).
+    pub fn repeat_key_with_host_code(&mut self, ev: KeyEvent, host_code: crate::HostKeyCode) {
+        self.repeat_key_inner(ev, Some(host_code));
+    }
+
+    pub(crate) fn repeat_key_inner(&mut self, ev: KeyEvent, host_code: Option<crate::HostKeyCode>) {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
             return;
         }
@@ -197,6 +223,7 @@ impl RuntimeCore {
             ev,
             repeat: true,
             stage: false,
+            host_code,
         });
     }
 

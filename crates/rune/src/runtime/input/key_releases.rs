@@ -278,6 +278,26 @@ impl RuntimeCore {
     /// is there to hear it, and a frame is needed. A host with physical keys passes the release's
     /// logical key to `physical_then` instead, so the focused `on_physical_input` hears it first.
     pub(crate) fn key_up(&mut self, app: &mut dyn AppDriver, ev: KeyEvent) -> bool {
+        self.key_up_inner(app, ev, None)
+    }
+
+    /// [`Self::key_up`], carrying a host key code fallback (`Tx::host_key_code`).
+    pub(crate) fn key_up_with_host_code(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: KeyEvent,
+        host_code: crate::HostKeyCode,
+    ) -> bool {
+        self.key_up_inner(app, ev, Some(host_code))
+    }
+
+    /// [`Self::key_up`], also carrying an optional host key code fallback (`Tx::host_key_code`).
+    pub(crate) fn key_up_inner(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: KeyEvent,
+        host_code: Option<crate::HostKeyCode>,
+    ) -> bool {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
             return false;
         }
@@ -290,7 +310,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        self.frame.queue.push(Action::KeyUp(ev));
+        self.frame.queue.push(Action::KeyUp(ev, host_code));
         true
     }
 

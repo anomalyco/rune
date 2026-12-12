@@ -228,7 +228,7 @@ impl PasteQueue {
             matches!(
                 action,
                 Action::Key { .. }
-                    | Action::KeyUp(_)
+                    | Action::KeyUp(..)
                     | Action::Keymap(_)
                     | Action::Ime(_)
                     | Action::EditCommands(_)

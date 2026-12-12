@@ -205,6 +205,9 @@ impl<S: 'static> Runtime<S> {
         driver pub fn button_down(&mut self, x: f32, y: f32, button: PointerButton);
         driver pub fn button_up(&mut self, x: f32, y: f32, button: PointerButton);
         driver pub fn key_up(&mut self, ev: KeyEvent) -> bool;
+        /// Queue a key release carrying a host key code fallback
+        /// ([`Tx::host_key_code`](crate::Tx::host_key_code)).
+        driver pub fn key_up_with_host_code(&mut self, ev: KeyEvent, host_code: crate::HostKeyCode) -> bool;
         core pub(crate) fn hears_wheel(&self) -> bool;
     }
 
@@ -301,7 +304,13 @@ impl<S: 'static> Runtime<S> {
         // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
 
         core_mut pub fn key(&mut self, ev: KeyEvent);
+        /// Queue a key press carrying a host key code fallback
+        /// ([`Tx::host_key_code`](crate::Tx::host_key_code)) without a [`PhysicalInput::Key`].
+        core_mut pub fn key_with_host_code(&mut self, ev: KeyEvent, host_code: crate::HostKeyCode);
         core_mut pub fn repeat_key(&mut self, ev: KeyEvent);
+        /// Queue an auto-repeat of a held key carrying a host key code fallback
+        /// ([`Tx::host_key_code`](crate::Tx::host_key_code)).
+        core_mut pub fn repeat_key_with_host_code(&mut self, ev: KeyEvent, host_code: crate::HostKeyCode);
         core_mut pub fn ime(&mut self, ev: Ime);
         core_mut pub fn finish_composition(&mut self);
     }

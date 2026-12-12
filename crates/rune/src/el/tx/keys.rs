@@ -81,6 +81,55 @@ impl Tx {
     /// [`Runtime::physical_key_input`](crate::Runtime::physical_key_input).
     pub fn physical_key(&self) -> Option<crate::PhysicalKeyCode> { self.physical_key }
 
+    /// In a key handler, a host-supplied fallback key code ([`HostKeyCode`](crate::HostKeyCode))
+    /// populated by web and native backends when available: either a canonical W3C UI Events
+    /// `KeyboardEvent.code` (for example `"Digit1"`, `"Numpad1"`, `"Backquote"`, `"Minus"`,
+    /// `"Equal"`) or a platform-specific [`NativeKeyCode`](crate::NativeKeyCode) scancode when no
+    /// standard W3C code was reported.
+    ///
+    /// Use this as a fallback when [`KeyEvent::key`](crate::KeyEvent::key) is layout-dependent or
+    /// [`Tx::physical_key`] is `None`. Returns `None` when the backend supplies no code (such as
+    /// plain [`Runtime::key`](crate::Runtime::key), soft keyboards, or unknown DOM codes) and
+    /// outside key handlers.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, HostKeyCode, Key, KeyEvent, Mods, Runtime, el};
+    /// # fn view(_: &Option<u8>, _: &mut Cx<Option<u8>>) -> El { el().size(100.0, 100.0) }
+    /// let mut rt = Runtime::new(None, view, (100.0, 100.0), Env::default());
+    /// rt.on_key = Some(|slot, _, tx| {
+    ///     *slot = tx.host_key_code().and_then(HostKeyCode::digit);
+    ///     true
+    /// });
+    /// rt.frame(0.0);
+    /// let code = HostKeyCode::from_dom_code("Digit1").unwrap();
+    /// rt.key_with_host_code(
+    ///     KeyEvent { key: Key::Command('&'), mods: Mods { cmd: true, ..Mods::default() } },
+    ///     code,
+    /// );
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, Some(1));
+    /// ```
+    pub fn host_key_code(&self) -> Option<crate::HostKeyCode> {
+        self.physical_key
+            .and_then(crate::HostKeyCode::from_physical_key)
+            .or_else(|| self.cold().and_then(|cold| cold.host_key_code))
+    }
+
+    pub(crate) fn host_key_code_override(&self) -> Option<crate::HostKeyCode> {
+        self.cold().and_then(|cold| cold.host_key_code)
+    }
+
+    pub(crate) fn replace_host_key_code(
+        &mut self,
+        code: Option<crate::HostKeyCode>,
+    ) -> Option<crate::HostKeyCode> {
+        match (self.cold.as_deref_mut(), code) {
+            (Some(cold), next) => std::mem::replace(&mut cold.host_key_code, next),
+            (None, Some(next)) => self.cold_mut().host_key_code.replace(next),
+            (None, None) => None,
+        }
+    }
+
     /// In a key handler, the character the key types under the current keyboard layout with
     /// no modifiers held: `'a'` for ⌥A (which arrives as `Key::Text("å")` on a US Mac layout)
     /// and ⇧A, and `'a'` for AZERTY's A key, which sits where QWERTY's Q does. A binding by

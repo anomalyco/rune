@@ -86,6 +86,7 @@ impl RuntimeCore {
                 clock: one.clock,
                 ..self.transaction(app)
             };
+            sub.replace_host_key_code(one.host_key_code_override());
             if Tx::took(f(app.states(), &mut sub), &mut sub) {
                 if self.is_node_local_only(j) {
                     sub.local_only = true;
@@ -289,6 +290,7 @@ impl RuntimeCore {
             clock: one.clock,
             ..self.transaction(app)
         };
+        sub.replace_host_key_code(one.host_key_code_override());
         let fresh_layer = self.active_layer_scope();
         let prev_visual = sub.replace_input_visual(self.focused_input_visual_for(None));
         let mut tried_actions = TriedKeymapHandlers::new();

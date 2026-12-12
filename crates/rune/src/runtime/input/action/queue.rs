@@ -227,7 +227,7 @@ impl Action {
             | Action::Files(_)
             | Action::AppDrag(_)
             | Action::Key { .. }
-            | Action::KeyUp(_)
+            | Action::KeyUp(..)
             | Action::Keymap(_)
             | Action::Wheel(_)
             | Action::ScrimWheelDismiss(_)
@@ -485,7 +485,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Key { .. }
         | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
         Action::Keymap(crate::runtime::input::keymap::KeymapAction::Dispatch(_)) => "on_action",
-        Action::KeyUp(_) => "on_key_up",
+        Action::KeyUp(..) => "on_key_up",
         Action::Wheel(_)
         | Action::WheelRepost(_)
         | Action::Gesture(_, gesture_dispatch::Gesture::TouchWheel(_)) => "on_wheel",
@@ -624,7 +624,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::LongPressDrag(..)
         | Action::EdgeDrag(..)
         | Action::Key { .. }
-        | Action::KeyUp(_)
+        | Action::KeyUp(..)
         | Action::Keymap(_)
         | Action::Wheel(_)
         | Action::WheelRepost(_)

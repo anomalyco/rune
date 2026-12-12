@@ -290,7 +290,7 @@ impl RuntimeCore {
     /// to the front can hide the window, and its result still has to reach the app.
     pub(crate) fn keys_queued(&self) -> bool {
         self.has_share_answers()
-            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..)))
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(..) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..)))
     }
 
     /// Host time on the logical clock.

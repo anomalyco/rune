@@ -211,6 +211,7 @@ pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
 };
 pub use input::chord::{Chord, ChordError, ChordKey, ChordMod, KeyPlatform, Keybind};
+pub use input::host_key_code::HostKeyCode;
 pub use input::key_table::{dom_code, dom_key, key_from_dom, physical_key_from_dom};
 pub use input::keymap::{
     Action, ActionScope, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine,

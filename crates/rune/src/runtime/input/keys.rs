@@ -225,10 +225,13 @@ impl RuntimeCore {
     ) -> input::KeyOutcome {
         use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
+        let host_key_code = one.host_key_code_override();
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = None;
+        one.replace_host_key_code(None);
         if self.default_button_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = physical_key;
+        one.replace_host_key_code(host_key_code);
         if self.playground_nav(app, ev, one) { return Handled; }
         if self.focused_input().is_some() {
             self.edit.input_click.clear_last();
@@ -247,6 +250,7 @@ impl RuntimeCore {
             if self.run_key_layer(app, layer, ev, one) { return Handled; }
         }
         one.physical_key = None;
+        one.replace_host_key_code(None);
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
         let mac = key_platform == crate::KeyPlatform::Mac;
@@ -344,6 +348,7 @@ impl RuntimeCore {
             return Handled;
         }
         one.physical_key = physical_key;
+        one.replace_host_key_code(host_key_code);
         if let Some(layer) = layer_scope && !layer_tried && self.run_key_layer(app, layer, ev, one) {
             return Handled;
         }
@@ -375,6 +380,7 @@ impl RuntimeCore {
         }
         if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, true) { return Handled; }
         one.physical_key = None;
+        one.replace_host_key_code(None);
         if ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;

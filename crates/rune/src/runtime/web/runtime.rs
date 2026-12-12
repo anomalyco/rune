@@ -260,7 +260,7 @@ impl RuntimeCore {
         matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
             | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
             | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
-            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
+            | Action::KeyUp(..) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
     }
 
@@ -493,7 +493,8 @@ impl RuntimeCore {
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
         let name = event["key"].as_str().unwrap_or_default();
-        let code = event["code"].as_str().and_then(crate::input::key_table::physical_key_from_dom);
+        let raw_code = event["code"].as_str();
+        let code = raw_code.and_then(crate::input::key_table::physical_key_from_dom);
         let key = match crate::input::key_table::named_key_from_str(name) {
             Some(crate::Key::Media(_)) if !self.kbd.media_keys => return false,
             Some(key) => key,
@@ -527,10 +528,13 @@ impl RuntimeCore {
             let text = match &event_key.key { crate::Key::Text(t) => Some(t.clone()), _ => None };
             let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), base.map(String::from).as_deref());
             self.physical_then_with_modifier(app, crate::PhysicalInput::Key { key, mods, pressed: true, repeat, text, consumed_mods }, Some(event_key), base, None, None);
-        } else if repeat {
-            self.repeat_key(event_key);
         } else {
-            self.key(event_key);
+            let host_code = raw_code.and_then(crate::HostKeyCode::from_dom_code);
+            if repeat {
+                self.repeat_key_inner(event_key, host_code);
+            } else {
+                self.queue_key_with_host_code(event_key, false, host_code);
+            }
         }
         activate
     }

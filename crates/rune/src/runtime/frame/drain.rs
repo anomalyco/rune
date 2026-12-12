@@ -217,7 +217,7 @@ impl RuntimeCore {
             let routed = matches!(
                 &action,
                 Action::Key { .. }
-                    | Action::KeyUp(_)
+                    | Action::KeyUp(..)
                     | Action::Keymap(_)
                     | Action::Physical(..)
                     | Action::Ime(_)

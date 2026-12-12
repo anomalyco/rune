@@ -226,12 +226,27 @@ pub(crate) fn keyboard_core_with_modifier(
 
 /// [`keyboard_core_with_modifier`] carrying platform text-editing selector commands (such as
 /// macOS AppKit `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyboard_core_with_commands(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
     input: KeyInput,
     logical_modifier: Option<crate::Modifier>,
     commands: crate::edit::KeyCommands,
+) -> bool {
+    let host_code = input.physical.and_then(crate::HostKeyCode::from_physical_key);
+    keyboard_core_with_host_code(rt, app, input, logical_modifier, commands, host_code)
+}
+
+/// [`keyboard_core_with_commands`] also carrying an optional host key code fallback for
+/// backends that supply a native scancode or W3C code without a standard `PhysicalKeyCode`.
+pub(crate) fn keyboard_core_with_host_code(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    input: KeyInput,
+    logical_modifier: Option<crate::Modifier>,
+    commands: crate::edit::KeyCommands,
+    host_code: Option<crate::HostKeyCode>,
 ) -> bool {
     let logical = input.logical.filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
     if let Some(key) = input.physical {
@@ -253,12 +268,12 @@ pub(crate) fn keyboard_core_with_commands(
         )
     } else if let Some(ev) = logical {
         if !input.pressed {
-            rt.key_up(app, ev)
+            rt.key_up_inner(app, ev, host_code)
         } else {
             if input.repeat {
-                rt.repeat_key(ev);
+                rt.repeat_key_inner(ev, host_code);
             } else {
-                rt.key(ev);
+                rt.queue_key_with_host_code(ev, false, host_code);
             }
             true
         }
@@ -310,10 +325,11 @@ pub(crate) fn keyboard_with_commands(
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,
     };
+    let host_code = crate::HostKeyCode::from_winit_physical(event.physical_key);
     let text = (!suppress_logical).then(|| platform_text(event)).flatten();
     let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
     let commands = if pressed && !suppress_logical { commands } else { crate::edit::KeyCommands::default() };
-    keyboard_core_with_commands(
+    keyboard_core_with_host_code(
         rt,
         app,
         KeyInput {
@@ -329,6 +345,7 @@ pub(crate) fn keyboard_with_commands(
         },
         logical_modifier,
         commands,
+        host_code,
     )
 }
 

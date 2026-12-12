@@ -425,7 +425,7 @@ impl RuntimeCore {
             }
             Action::Files(event) => self.run_files(app, event, one),
             Action::AppDrag(event) => self.run_app_drag(app, *event, one),
-            Action::Key { ev, repeat, stage } => {
+            Action::Key { ev, repeat, stage, host_code } => {
                 if self.kbd.held_gate(None, Some(&ev.key), repeat) {
                     self.kbd.note_key_consumed(false);
                     return false;
@@ -433,15 +433,22 @@ impl RuntimeCore {
                 if !matches!(ev.key, crate::Key::Modifier { .. }) {
                     self.note_key_down(app, None, Some(&ev.key), repeat);
                 }
+                let prev_host = one.replace_host_key_code(host_code);
                 let outcome = if stage {
                     self.route_stage_key(app, &ev, one)
                 } else {
                     self.route_key(app, &ev, repeat, one)
                 };
+                one.replace_host_key_code(prev_host);
                 self.kbd.note_key_consumed(outcome.consumed());
                 outcome.commits()
             }
-            Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
+            Action::KeyUp(ev, host_code) => {
+                let prev_host = one.replace_host_key_code(host_code);
+                let ran = self.route_key_up(app, &ev, one);
+                one.replace_host_key_code(prev_host);
+                ran
+            }
             Action::Keymap(act) => self.run_keymap_action(app, act, one),
             Action::Wheel(wheel) => {
                 let WheelAction {

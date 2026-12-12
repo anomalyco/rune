@@ -378,6 +378,8 @@ tx_cold_fields! {
             virtual_selection: Option<Rc<crate::runtime::selectable::LazyVirtualSelection>>,
             /// Active focus chain's keymap snapshot during handler execution.
             keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
+            /// Fallback host key code when `Tx::physical_key` is `None` (`Tx::host_key_code`).
+            host_key_code: Option<crate::HostKeyCode>,
             /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
             retained_only: bool,
         }

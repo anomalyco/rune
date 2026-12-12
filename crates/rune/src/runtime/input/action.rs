@@ -105,8 +105,9 @@ pub(in crate::runtime) enum Action {
         ev: KeyEvent,
         repeat: bool,
         stage: bool,
+        host_code: Option<crate::HostKeyCode>,
     },
-    KeyUp(KeyEvent),
+    KeyUp(KeyEvent, Option<crate::HostKeyCode>),
     Keymap(keymap::KeymapAction),
     /// A wheel delta at window point (x, y) for the `on_wheel` handlers at the pointer,
     /// innermost first, with the gesture's own axis policy: whether the platform reported its
