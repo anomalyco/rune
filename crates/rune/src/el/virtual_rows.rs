@@ -227,7 +227,13 @@ impl EagerSetItems {
 }
 
 pub(crate) type KeyFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>;
+pub(crate) type KeyWithFn = dyn Fn(crate::states::StatesRef<'_>, usize, &mut dyn FnMut(&str));
 pub(crate) type BuildFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> El;
+
+pub(crate) enum RowKeyFn {
+    Cow(Box<KeyFn>),
+    With(Box<KeyWithFn>),
+}
 
 static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -235,7 +241,7 @@ static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub(crate) struct RowSource {
     pub(crate) id: std::num::NonZeroU64,
     pub(crate) count: usize,
-    pub(crate) key: Box<KeyFn>,
+    key: RowKeyFn,
     pub(crate) build: Box<BuildFn>,
     pub(crate) deps: Option<crate::memo::deferred::Deferred>,
     pub(crate) provided: Option<Rc<crate::runtime::ScopeNode>>,
@@ -293,12 +299,108 @@ impl RowSource {
     ) -> Self {
         Self::from_parts(
             count,
-            Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
+            RowKeyFn::Cow(Box::new(key_fn(move |s, i| key(state::<S>(s), i)))),
             Box::new(move |s, i| build(state::<S>(s), i)),
         )
     }
 
-    fn from_parts(count: usize, key: Box<KeyFn>, build: Box<BuildFn>) -> Self {
+    pub(crate) fn new_with_key<S: 'static>(
+        count: usize,
+        key: impl Fn(&S, usize, &mut dyn FnMut(&str)) + 'static,
+        build: impl Fn(&S, usize) -> El + 'static,
+    ) -> Self {
+        Self::from_parts(
+            count,
+            RowKeyFn::With(Box::new(move |s, i, emit| key(state::<S>(s), i, emit))),
+            Box::new(move |s, i| build(state::<S>(s), i)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn cow_key<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
+        match &self.key {
+            RowKeyFn::Cow(f) => f(state, index),
+            RowKeyFn::With(_) => panic!("expected Cow key source"),
+        }
+    }
+
+    pub(crate) fn all_keys_match(
+        &self,
+        state: crate::states::StatesRef<'_>,
+        existing: &[crate::el::virtual_list::RowKey],
+    ) -> bool {
+        if self.count != existing.len() {
+            return false;
+        }
+        match &self.key {
+            RowKeyFn::Cow(f) => (0..self.count).all(|i| f(state, i).as_ref() == existing[i].as_str()),
+            RowKeyFn::With(f) => (0..self.count).all(|i| {
+                let expected = existing[i].as_str();
+                let mut matched = expected.is_empty();
+                f(state, i, &mut |k| matched = k == expected);
+                matched
+            }),
+        }
+    }
+
+    pub(crate) fn key_mismatch(
+        &self,
+        state: crate::states::StatesRef<'_>,
+        index: usize,
+        expected: &str,
+    ) -> Option<String> {
+        match &self.key {
+            RowKeyFn::Cow(f) => {
+                let got = f(state, index);
+                (got.as_ref() != expected).then(|| got.into_owned())
+            }
+            RowKeyFn::With(f) => {
+                let mut mismatch: Option<String> = None;
+                let mut called = false;
+                f(state, index, &mut |k| {
+                    called = true;
+                    mismatch = (k != expected).then(|| k.to_owned());
+                });
+                if called {
+                    mismatch
+                } else {
+                    (!expected.is_empty()).then(String::new)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_keys(
+        &self,
+        state: crate::states::StatesRef<'_>,
+    ) -> Vec<crate::el::virtual_list::RowKey> {
+        self.collect_keys_range(state, 0..self.count)
+    }
+
+    pub(crate) fn collect_keys_range(
+        &self,
+        state: crate::states::StatesRef<'_>,
+        range: std::ops::Range<usize>,
+    ) -> Vec<crate::el::virtual_list::RowKey> {
+        let mut out = Vec::with_capacity(range.len());
+        match &self.key {
+            RowKeyFn::Cow(f) => {
+                for i in range {
+                    out.push(crate::el::virtual_list::RowKey::from(f(state, i)));
+                }
+            }
+            RowKeyFn::With(f) => {
+                for i in range {
+                    let mut key: Option<crate::el::virtual_list::RowKey> = None;
+                    f(state, i, &mut |k| key = Some(crate::el::virtual_list::RowKey::new(k)));
+                    out.push(key.unwrap_or_default());
+                }
+            }
+        }
+        out
+    }
+
+    fn from_parts(count: usize, key: RowKeyFn, build: Box<BuildFn>) -> Self {
         let id = std::num::NonZeroU64::new(
             NEXT_ROW_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
@@ -396,3 +498,7 @@ mod heights_tests;
 #[cfg(test)]
 #[path = "erased_virtual_tests.rs"]
 mod erased_virtual_tests;
+
+#[cfg(test)]
+#[path = "virtual_rows_key_with_tests.rs"]
+mod key_with_tests;

@@ -108,6 +108,22 @@ impl El {
         self.set_virtual_rows(RowSource::new(count, key, build), estimated_row_height)
     }
 
+    /// Like [`El::virtual_rows`], except `key` passes each row's key as a short-lived `&str`
+    /// to `emit` instead of returning `Cow<'_, str>`.
+    ///
+    /// Use this when keys are formatted on the fly into a stack buffer: layout copies keys up to
+    /// 22 UTF-8 bytes directly into inline row-key storage with zero heap allocation per row.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn virtual_rows_key_with<S: 'static>(
+        self,
+        count: usize,
+        estimated_row_height: f32,
+        key: impl Fn(&S, usize, &mut dyn FnMut(&str)) + 'static,
+        build: impl Fn(&S, usize) -> El + 'static,
+    ) -> Self {
+        self.set_virtual_rows(RowSource::new_with_key(count, key, build), estimated_row_height)
+    }
+
     /// Horizontal counterpart to [`El::virtual_rows`]: windows `count` items along the X axis
     /// inside a [`scroll_x`](El::scroll_x) or [`scroll_xy`](El::scroll_xy) viewport.
     ///

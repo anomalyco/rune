@@ -347,7 +347,7 @@ impl Measurement<'_> {
                             let key = &v.keys[row_i];
                             if !plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
                                 #[cfg(debug_assertions)]
-                                v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
+                                v.check_append_row_key(&plan.path, row_i, self.commits, &plan.rows, state);
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
                                 let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
