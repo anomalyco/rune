@@ -162,6 +162,19 @@ impl Tx {
         self.cold_mut().release_damage_copy = true;
     }
 
+    /// Requests a single post-frame cold-cache trim after closing a heavy view (such as a code
+    /// viewer, diff review, or tab) without waiting for the idle rest timeout (`REST_AFTER`) or
+    /// hitting the active stale text-layout ceiling (`STALE_BYTES`).
+    ///
+    /// Once the frame finishes committing and presenting, the host evicts unreferenced stale text
+    /// layouts down to `512 KiB` and shrinks oversized `LayoutContext` scratch, flushes cold memo
+    /// and parked virtual-list entries, runs registered companion `trim_unused` hooks, and trims
+    /// spare GPU layer targets down to the warm floor—without disturbing mounted views or active
+    /// animations.
+    pub fn request_cold_trim(&mut self) {
+        self.cold_mut().cold_trim = true;
+    }
+
     /// Schedules a custom [`ShaderSpec`](crate::ShaderSpec) for immediate off-thread pipeline
     /// compilation on this window's or overlay's GPU renderer so it is ready in the shared device
     /// cache before first display.

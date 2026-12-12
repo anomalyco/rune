@@ -378,6 +378,9 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.release_damage_copy) {
             self.host.companion.request_release_damage_copy();
         }
+        if tx.take_cold(|cold| &mut cold.cold_trim) {
+            self.host.companion.request_cold_trim();
+        }
         let gpu_reads = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
         if !gpu_reads.is_empty() {
             self.host.companion.push_gpu_resource_reads(gpu_reads);

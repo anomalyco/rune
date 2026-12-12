@@ -367,6 +367,8 @@ mod upload_suite {
     mod occlude_skip_tests;
     mod occlude_tests;
     mod pixels_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod prefix_atlas_tests;
     mod prefix_tests;
     mod span_scan_tests;
     mod tests;

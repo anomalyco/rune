@@ -105,7 +105,7 @@ pub struct ShadowPrefixStamp {
     pub atlas_resets: u64,
     pub atlas_binding_gen: u64,
     pub atlas_page_count: usize,
-    pub atlas_content_gen: u64,
+    pub atlas_structural_gen: u64,
     pub lcd_frame: bool,
     pub text_emit_key: u64,
     pub image_epoch: u64,
@@ -127,7 +127,7 @@ pub struct UploadPrefixRejectReasons {
     pub stream_or_paint_mismatch: u64,
     /// Device, buffer gen/capacity, reallocation, staging loss, or unsubmitted flush invalidated buffer.
     pub device_or_buffer_changed: u64,
-    /// Glyph atlas reset, page count/rebind, LCD mode, `text_emit_key`, or `atlas_content_gen` changed.
+    /// Glyph atlas reset, page count/rebind, LCD mode, `text_emit_key`, or `atlas_structural_gen` changed.
     pub atlas_epoch_changed: u64,
     /// Image atlas `image_content_gen` changed (upload, refresh, resize, or prune).
     pub image_epoch_changed: u64,
@@ -220,7 +220,7 @@ pub struct PrefixEnv {
     pub unsubmitted_flush: bool,
     pub host_lost: bool,
     pub atlas_reset_or_rebound: bool,
-    pub atlas_gen_before: u64,
+    pub atlas_structural_gen_before: u64,
     pub atlas_resets: u64,
     pub atlas_binding_gen: u64,
     pub atlas_page_count: usize,
@@ -345,7 +345,7 @@ pub fn validate_prefix_proof_with_mode(
         return rej(RejectReason::SurfaceOrEnvChanged);
     }
     if env.atlas_reset_or_rebound
-        || env.atlas_gen_before != stamp.atlas_content_gen
+        || env.atlas_structural_gen_before != stamp.atlas_structural_gen
         || env.atlas_resets != stamp.atlas_resets
         || env.atlas_binding_gen != stamp.atlas_binding_gen
         || env.atlas_page_count != stamp.atlas_page_count
@@ -587,7 +587,7 @@ impl Renderer {
         unsubmitted_flush: bool,
         host_lost: bool,
         atlas_reset_or_rebound: bool,
-        atlas_gen_before: u64,
+        atlas_structural_gen_before: u64,
     ) -> PrefixEnv {
         let has_surfaces = self.has_any_surfaces();
         let mut first_custom_layer_draw = usize::MAX;
@@ -640,7 +640,7 @@ impl Renderer {
             unsubmitted_flush,
             host_lost,
             atlas_reset_or_rebound,
-            atlas_gen_before,
+            atlas_structural_gen_before,
             atlas_resets: self.uploads.atlas_resets,
             atlas_binding_gen: self.layers.binding_generation(),
             atlas_page_count: self.atlas_pages.len(),
@@ -691,7 +691,7 @@ impl Renderer {
             atlas_resets: self.uploads.atlas_resets,
             atlas_binding_gen: self.layers.binding_generation(),
             atlas_page_count: self.atlas_pages.len(),
-            atlas_content_gen: self.layers.atlas_content_gen,
+            atlas_structural_gen: self.layers.atlas_structural_gen,
             lcd_frame: self.lcd_frame,
             text_emit_key: proof.text_emit_key,
             image_epoch: self.layers.image_content_gen,

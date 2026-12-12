@@ -8,8 +8,8 @@ use super::plan::Disposition;
 use super::*;
 use crate::pipelines::cache::ShaderEffect;
 pub use spare::{
-    LAYERS_CPU_GAUGE, SPARE_TRIM_GRACE_FRAMES, STAGING_CPU_GAUGE, WARM_SPARE_BYTES,
-    WARM_SPARE_TARGETS, warm_spare_bytes,
+    IGPU_WARM_SPARE_TARGETS, LAYERS_CPU_GAUGE, SPARE_TRIM_GRACE_FRAMES, STAGING_CPU_GAUGE,
+    WARM_SPARE_BYTES, WARM_SPARE_TARGETS, warm_spare_bytes,
 };
 
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.

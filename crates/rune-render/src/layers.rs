@@ -71,6 +71,10 @@ pub struct Layers {
     /// Monotonic counters bumped when glyph/outline or image atlas texels mutate, invalidating
     /// implicit frame-to-frame reuse of unchanged isolated layer targets.
     pub atlas_content_gen: u64,
+    /// Monotonic counter bumped only on structural glyph/outline atlas changes (page growth,
+    /// shrink, reset, rebind, or eviction) that invalidate existing UVs or bind groups; append-only
+    /// glyph/outline uploads advance `atlas_content_gen` without bumping this counter.
+    pub atlas_structural_gen: u64,
     pub image_content_gen: u64,
     /// Per-encoder layer encode tracker confirming only targets encoded into the
     /// exact `CommandEncoder` passed to `Renderer::before_submit`.
@@ -310,6 +314,7 @@ impl Default for Layers {
             allocations: 0,
             bindings: 0,
             atlas_content_gen: 1,
+            atlas_structural_gen: 1,
             image_content_gen: 1,
             encode_tracker: encode::EncodeTracker::default(),
             cache_budget: DEFAULT_CACHE_BUDGET,

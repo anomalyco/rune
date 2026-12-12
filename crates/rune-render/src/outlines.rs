@@ -228,7 +228,7 @@ impl Renderer {
             self.rebind_spare_targets_for_shrink(&device);
             self.rebind_active_composites(&device);
             self.refresh_layer_bindings(&device);
-            self.layers.bump_atlas_content_gen();
+            self.layers.bump_atlas_structural_gen();
             if let Some(s) = staging {
                 s.submit();
             }

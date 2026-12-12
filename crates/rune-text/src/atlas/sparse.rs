@@ -104,6 +104,9 @@ pub(super) struct SparsePage {
     /// True when an external caller populated `page.data` directly outside `Atlas`'s shelf APIs,
     /// so GPU upload keeps `page.data` intact instead of dropping it.
     pub(super) external_data: bool,
+    /// True when an existing sparse slot was overwritten in place (`update_bordered`) since the
+    /// last GPU drain, so the upload is not strictly append-only.
+    pub(super) in_place_overwrite: bool,
     /// Slot metadata recorded in [`AtlasBacking::Cpu`] so migrating to [`AtlasBacking::Gpu`]
     /// preserves every `put`, `put_bordered`, animated slot, and `write_cpu_fill` mask.
     cpu_slots: Vec<CpuSlot>,
@@ -181,6 +184,7 @@ impl SparsePage {
         self.full_resend = false;
         self.resent_by_atlas = false;
         self.external_data = false;
+        self.in_place_overwrite = false;
     }
 
     /// Clears all entries and staged masks while retaining `entries`, `slab`, `pending`, and
@@ -195,6 +199,7 @@ impl SparsePage {
         self.full_resend = false;
         self.resent_by_atlas = false;
         self.external_data = false;
+        self.in_place_overwrite = false;
     }
 
     pub(super) fn record_cpu_slot(&mut self, x: u32, y: u32, w: u32, h: u32, bordered: bool) {
@@ -296,6 +301,7 @@ impl SparsePage {
             if e.bordered && u32::from(e.x) == x && u32::from(e.y) == y && u32::from(e.w) == px && u32::from(e.h) == px {
                 let off = e.off as usize;
                 self.slab[off..off + len].copy_from_slice(&cov[..len]);
+                self.in_place_overwrite = true;
                 if !e.pending {
                     e.pending = true;
                     self.pending.push(idx);
@@ -308,15 +314,16 @@ impl SparsePage {
 
     /// Drains pending or full-page uploads into `upload(x, y, w, h, bytes)`, coalescing
     /// strictly adjacent same-shelf masks into `scratch` strips and releasing the transient
-    /// pending index queue immediately. Returns `true` when a full-page resend ran.
+    /// pending index queue immediately. Returns `(did_full, non_append_overwrite)`.
     pub(super) fn drain_uploads(
         &mut self,
         force_full: bool,
         scratch: &mut Vec<u8>,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
-    ) -> bool {
+    ) -> (bool, bool) {
         let full = force_full || self.full_resend;
         self.full_resend = false;
+        let had_in_place = std::mem::take(&mut self.in_place_overwrite);
         let mut pending = std::mem::take(&mut self.pending);
         if full {
             for entry in &mut self.entries {
@@ -332,10 +339,10 @@ impl SparsePage {
             } else {
                 flush_coalesced_slice(&self.entries, &self.slab, scratch, &mut upload);
             }
-            return true;
+            return (true, true);
         }
         if pending.is_empty() {
-            return false;
+            return (false, had_in_place);
         }
         for &idx in &pending {
             if let Some(entry) = self.entries.get_mut(idx as usize) {
@@ -349,7 +356,7 @@ impl SparsePage {
             });
         }
         flush_coalesced_indices(&pending, &self.entries, &self.slab, scratch, &mut upload);
-        false
+        (false, had_in_place)
     }
 
     pub(super) fn find_mask(&self, x: u32, y: u32, w: u32, h: u32) -> Option<&[u8]> {
@@ -368,6 +375,7 @@ impl SparsePage {
         skip_rows: Option<(u32, u32)>,
     ) -> Option<(u32, u32)> {
         self.full_resend = false;
+        self.in_place_overwrite = false;
         self.pending = Vec::new();
         self.index = Default::default();
         let entries = std::mem::take(&mut self.entries);

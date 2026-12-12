@@ -379,8 +379,9 @@ impl Renderer {
         } else {
             rune_present::timing::stage::StageGuard::default()
         };
-        let atlas_gen_before = self.layers.atlas_content_gen;
+        let atlas_structural_gen_before = self.layers.atlas_structural_gen;
         let bindings_before = self.layers.binding_generation();
+        let prev_atlas_clock = self.uploads.atlas_clock;
         let atlas_reset = self.uploads.atlas_resets != atlas.resets();
         if atlas_reset {
             self.uploads.atlas_resets = atlas.resets();
@@ -393,6 +394,7 @@ impl Renderer {
             self.adopt_windfoil_for_atlas(device, atlas);
         let pages::GlyphPageSync {
             atlas_mutated,
+            atlas_overwrote,
             glyph_dropped_or_replaced,
             atlas_changed,
             pre_pages,
@@ -418,7 +420,22 @@ impl Renderer {
         let fills_mutated =
             atlas.has_pending_fills() && self.fill_atlas(device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
-        if atlas_mutated || atlas_changed || atlas_reset || outlines_mutated || fills_mutated {
+        // Sample and persist `atlas.clock()` strictly AFTER uploads and fills complete because
+        // `rows_uploaded()` can evict overlapping `GpuMask` entries mid-frame.
+        let atlas_clock_after = atlas.clock();
+        let atlas_evicted = atlas_clock_after != prev_atlas_clock;
+        if atlas_evicted {
+            self.uploads.atlas_clock = atlas_clock_after;
+        }
+        let atlas_rebound = atlas_reset
+            || atlas_evicted
+            || atlas_changed
+            || glyph_dropped_or_replaced
+            || atlas_overwrote
+            || self.layers.binding_generation() != bindings_before;
+        if atlas_rebound {
+            self.layers.bump_atlas_structural_gen();
+        } else if atlas_mutated || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
         Self::release_cpu_outlines(atlas, retain_cpu);
@@ -435,10 +452,6 @@ impl Renderer {
             byte_source,
             [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()],
         );
-        let atlas_rebound = atlas_reset
-            || atlas_changed
-            || glyph_dropped_or_replaced
-            || self.layers.binding_generation() != bindings_before;
         let id = (instances.as_ptr().addr(), instances.len());
         let has_prefix_candidate = !self
             .uploads
@@ -459,7 +472,7 @@ impl Renderer {
                 unsubmitted_flush,
                 host_lost,
                 atlas_rebound,
-                atlas_gen_before,
+                atlas_structural_gen_before,
             )
         });
         let write_out = self.write_instances(

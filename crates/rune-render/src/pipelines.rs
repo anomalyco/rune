@@ -8,7 +8,7 @@ pub mod fullscreen;
 pub mod vulkan_cache;
 
 use super::{
-    ATLAS_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
+    ATLAS_PAGE0_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
     shader_check::{self, ShaderError, UberCheck},
     variant,
     warm::WarmRenderer,
@@ -185,7 +185,7 @@ impl Renderer {
         cache::flush_pipeline_cache_async(device);
         #[cfg(not(target_arch = "wasm32"))]
         crate::host::maybe_trim_heap_post_compile();
-        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS));
+        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_PAGE0_START_ROWS));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let adapter_info = device.adapter_info();
         let instances = rune_staging::GrowBuffer::new(

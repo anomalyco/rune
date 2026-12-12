@@ -2,7 +2,7 @@
 
 use rune_staging::Staging;
 
-use crate::{ATLAS_SIZE, ATLAS_START_ROWS, Atlas, Renderer};
+use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS, Atlas, Renderer};
 
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
@@ -11,6 +11,7 @@ pub(super) const RECT_GATHER_MAX: usize = 1 << 20;
 /// Outcome of syncing glyph atlas page textures and sparse/CPU uploads for one `prepare` pass.
 pub(super) struct GlyphPageSync {
     pub(super) atlas_mutated: bool,
+    pub(super) atlas_overwrote: bool,
     pub(super) glyph_dropped_or_replaced: bool,
     pub(super) atlas_changed: bool,
     pub(super) pre_pages: [(u64, u64, bool); 8],
@@ -70,7 +71,9 @@ impl Renderer {
 
     /// Uploads pending writes for glyph atlas `page` into `texture`, draining flat `page.data`
     /// when present (CPU-backed / external callers) or coalesced sparse strips in GPU-backed mode.
-    /// Returns `true` when any texels were uploaded.
+    /// Returns `(wrote, non_append_overwrite)` where `non_append_overwrite` is `true` whenever
+    /// existing texels may have been overwritten (flat CPU / external `dirty` writes, in-place
+    /// bordered icon updates, or full-page resends).
     pub(super) fn upload_atlas_page(
         staging: &Staging,
         texture: &wgpu::Texture,
@@ -78,9 +81,9 @@ impl Renderer {
         page: usize,
         force_full: bool,
         scratch: &mut Vec<u8>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let mut wrote = false;
-        if atlas.page_data(page).is_some_and(|d| !d.is_empty()) {
+        let overwrote = if atlas.page_data(page).is_some_and(|d| !d.is_empty()) {
             atlas.merge_sparse_into_cpu_page(page);
             if force_full {
                 atlas.resend_page(page);
@@ -90,17 +93,20 @@ impl Renderer {
                 let data = atlas.page_data(page).unwrap_or(&[]);
                 Self::write_rect(staging, texture, data, rect, scratch);
                 wrote = true;
+                true
+            } else {
+                false
             }
         } else {
             atlas.drain_sparse_uploads(page, force_full, scratch, |x, y, w, h, bytes| {
                 wrote = true;
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
-            });
-        }
+            })
+        };
         if scratch.capacity() > RECT_GATHER_MAX {
             *scratch = Vec::new();
         }
-        wrote
+        (wrote, overwrote)
     }
 
     /// Synchronizes page 0 and secondary/overflow glyph atlas GPU textures (growing via
@@ -124,7 +130,7 @@ impl Renderer {
         let filled = self.uber.outlines().is_some();
         if rows > self.atlas.height() {
             self.submit_fills();
-            let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let height = rows.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);
             let grown = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, height));
             let old = std::mem::replace(&mut self.atlas, grown);
             if self.can_copy_grown_atlas_page(atlas, 0, &old, staging_lost) {
@@ -137,11 +143,11 @@ impl Renderer {
             atlas_mutated = true;
         } else if rows == 0
             && self.uploads.external_atlas_rows(0) == 0
-            && self.atlas.height() > ATLAS_START_ROWS
+            && self.atlas.height() > ATLAS_PAGE0_START_ROWS
         {
-            // Emptied shelf-managed page 0: shrink straight back to `ATLAS_START_ROWS` on all backends (zero `COPY_SRC`).
+            // Emptied shelf-managed page 0: shrink straight back to `ATLAS_PAGE0_START_ROWS` on all backends (zero `COPY_SRC`).
             self.submit_fills();
-            self.atlas = Self::atlas_texture(device, filled, ATLAS_START_ROWS).into();
+            self.atlas = Self::atlas_texture(device, filled, ATLAS_PAGE0_START_ROWS).into();
             self.uploads.set_atlas_page_state(0, (0, 0));
             self.rebind_all(device);
             atlas_mutated = true;
@@ -149,7 +155,8 @@ impl Renderer {
         atlas.outlines.set_support(self.effective_outline_support(retain_cpu));
         let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted);
         self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd;
-        let wrote0 = Self::upload_atlas_page(
+        let mut atlas_overwrote = false;
+        let (wrote0, overwrote0) = Self::upload_atlas_page(
             staging,
             &self.atlas,
             atlas,
@@ -161,6 +168,7 @@ impl Renderer {
             self.uploads.note_external_atlas_rows(0, rows);
         }
         atlas_mutated |= wrote0;
+        atlas_overwrote |= overwrote0;
         if self.atlas_pages.len() > atlas.pages.len() {
             self.atlas_pages.truncate(atlas.pages.len());
             self.uploads
@@ -246,7 +254,7 @@ impl Renderer {
                 atlas_changed = true;
                 glyph_dropped_or_replaced = true;
             }
-            let wrote = Self::upload_atlas_page(
+            let (wrote, overwrote) = Self::upload_atlas_page(
                 staging,
                 &self.atlas_pages[index].0,
                 atlas,
@@ -258,9 +266,11 @@ impl Renderer {
                 self.uploads.note_external_atlas_rows(index + 1, page_rows);
             }
             atlas_mutated |= wrote;
+            atlas_overwrote |= overwrote;
         }
         GlyphPageSync {
             atlas_mutated,
+            atlas_overwrote,
             glyph_dropped_or_replaced,
             atlas_changed,
             pre_pages,

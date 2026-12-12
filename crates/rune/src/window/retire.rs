@@ -305,6 +305,41 @@ impl Retire<Weak<Gpu>> {
         republish_residency(renderer, rt, detail, Some(after))
     }
 
+    /// Post-close spare layer trim (`Tx::request_cold_trim`): trims `Layers::spare` down to the
+    /// warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets discrete or `<= 2` on iGPUs),
+    /// polls once non-blockingly on Intel DX12 if GPU targets dropped, and republishes residency.
+    pub(crate) fn trim_spare_to_warm(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+        detail: ResidencyDetail,
+    ) -> Option<LayerSurfacePools> {
+        let wid = rt.residency_window_id();
+        let watch_resource_drop = !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                true,
+            );
+        let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
+        renderer.trim_spare_to_warm();
+        let after = renderer.gpu_resource_usage_for(wid);
+        let dropped_resources = before
+            .as_ref()
+            .is_some_and(|b| gpu_resources_dropped(b, &after));
+        if !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                dropped_resources,
+            )
+        {
+            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        }
+        republish_residency(renderer, rt, detail, Some(after))
+    }
+
     /// Upgrades and clears any pending shared device for one last non-blocking poll on drop.
     pub(crate) fn take_gpu(&mut self) -> Option<Arc<Gpu>> {
         match std::mem::take(self) {

@@ -653,6 +653,16 @@ impl MemoCache {
         self.shrink_sparse();
     }
 
+    /// Immediately flushes cold (unmounted) memo entries and parked subtrees and shrinks
+    /// table/scratch capacities to live bounds (`Tx::request_cold_trim`), keeping mounted live
+    /// entries intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn flush_cold_after_view_close(&mut self) {
+        self.flush_cold();
+        self.clear_parked();
+        self.shrink_sparse();
+    }
+
     /// Flushes all cold (unmounted) entries and shrinks table/scratch capacities to live bounds.
     pub(crate) fn rest(&mut self) {
         self.flush_cold();

@@ -666,6 +666,11 @@ impl FrameHost for WebFrameHost<'_> {
             let rt = self.r.app.rt_mut();
             for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
         }
+        if self.r.app.rt_mut().apply_pending_cold_trim()
+            && let Some(side) = self.r.draw.gpu_mut()
+        {
+            side.renderer.trim_spare_to_warm();
+        }
         let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.handover_completed || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented();
         if urgent_redraw {
             self.r.request_redraw_uncapped(self.window);

@@ -395,7 +395,7 @@ impl Renderer {
         }
         if rebind_page0 || page_replaced {
             self.refresh_layer_bindings(&device);
-            self.layers.bump_atlas_content_gen();
+            self.layers.bump_atlas_structural_gen();
             if copied {
                 staging.submit();
             }
@@ -448,7 +448,7 @@ impl Renderer {
             self.uploads.atlas_external_rows.clear();
         }
         self.refresh_layer_bindings(&device);
-        self.layers.bump_atlas_content_gen();
+        self.layers.bump_atlas_structural_gen();
         self.uploads.atlas_used_rows.clear();
         self.uploads.atlas_used_rows.push(0);
         true

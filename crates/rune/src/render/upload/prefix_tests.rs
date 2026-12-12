@@ -677,9 +677,9 @@ fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
     rig.step_tail(dt, "v1");
     assert_eq!(rig.render_and_check("warm").1.prefix_hits, 1);
 
-    // 1. Glyph atlas epoch bump after build.
+    // 1. Structural glyph atlas epoch bump after build.
     rig.step_tail(dt, "v2");
-    rig.fast.layers.bump_atlas_content_gen();
+    rig.fast.layers.bump_atlas_structural_gen();
     let (_, atlas_stats) = rig.render_and_check("atlas bump");
     assert_eq!(
         (

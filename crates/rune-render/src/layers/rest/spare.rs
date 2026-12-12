@@ -11,6 +11,10 @@ pub const WARM_SPARE_BYTES: u64 = 1024 * 1024;
 /// (`Renderer::trim_unused`), allowing `LayerSlabs` to shrink back to `INITIAL_CAPACITY`.
 pub const WARM_SPARE_TARGETS: usize = 4;
 
+/// Tighter warm spare target cap kept on integrated GPUs (`SparePolicy::INTEGRATED_GPU`) during
+/// explicit post-close cold trims (`Renderer::trim_spare_to_warm`).
+pub const IGPU_WARM_SPARE_TARGETS: usize = 2;
+
 /// Drawn frames an unused spare layer target stays warm before frame-cadence expiry or a periodic
 /// active soft trim (`Renderer::trim_unused`) evicts it (`120` frames ≈ `0.73 s` at `165 Hz`,
 /// `2.0 s` at `60 Hz`; frame-cadence sweep on `(stamp & 15) == 0` reclaims within `120–135` frames).
@@ -104,6 +108,32 @@ impl Layers {
             if stamp.saturating_sub(t.last_used) >= grace_frames {
                 return false;
             }
+            let b = Renderer::target_bytes(t);
+            let keep = b <= max_bytes;
+            if keep {
+                bytes += b;
+            }
+            keep
+        });
+        while bytes > max_bytes || self.spare.len() > max_targets {
+            let oldest = self
+                .spare
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, t)| (t.last_used, std::cmp::Reverse(t.slab_slot.index())))
+                .expect("non-empty spare pool while over cap")
+                .0;
+            bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
+        }
+    }
+
+    /// Immediately evicts spare layer targets individually exceeding `max_bytes` and then drops
+    /// least-recently-used spares (breaking ties by highest slab slot index) until
+    /// `spare.len() <= max_targets` and total spare bytes `<= max_bytes`, without waiting for
+    /// `SPARE_TRIM_GRACE_FRAMES`.
+    pub fn trim_spare_to(&mut self, max_targets: usize, max_bytes: u64) {
+        let mut bytes: u64 = 0;
+        self.spare.retain(|t| {
             let b = Renderer::target_bytes(t);
             let keep = b <= max_bytes;
             if keep {
@@ -236,6 +266,24 @@ impl Renderer {
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();
         }
+    }
+
+    /// Post-close cold trim (`Tx::request_cold_trim`): immediately trims parked `Layers::spare`
+    /// targets down to the warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets on discrete
+    /// GPUs or `<= 2` targets on integrated GPUs) without waiting for `SPARE_TRIM_GRACE_FRAMES` or
+    /// `REST_AFTER`, compacts surviving slab slots, and updates layer/staging CPU gauges.
+    pub fn trim_spare_to_warm(&mut self) {
+        let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
+        let max_targets = if self.layers.spare_policy == SparePolicy::INTEGRATED_GPU {
+            IGPU_WARM_SPARE_TARGETS
+        } else {
+            WARM_SPARE_TARGETS
+        };
+        let max_bytes = warm_spare_bytes(bpp);
+        self.layers.trim_spare_to(max_targets, max_bytes);
+        self.trim_layer_slabs();
+        self.layers.forget_descriptors();
+        self.sync_layers_and_staging_gauges();
     }
 
     /// Syncs this renderer's per-owner `rune.render.staging_cpu` lease from `&self`.
@@ -563,6 +611,96 @@ mod tests {
             spare_bytes,
             SparePolicy::INTEGRATED_GPU.max_bytes_for_bpp(4),
             "iGPU SDR spare pool must cap 3 MiB down to exact 2 MiB (4 x 512 KiB)",
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn trim_spare_to_warm_enforces_discrete_and_igpu_floors_immediately() {
+        use bytemuck::Zeroable;
+
+        use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let mk_group = |x: f32, y: f32, w: f32, h: f32| -> [Instance; 3] {
+            let rect = Instance {
+                rect: [x, y, w, h],
+                fill: [0.2, 0.5, 0.8, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            };
+            [
+                Instance::begin_layer(
+                    [x, y, w, h],
+                    NO_CLIP,
+                    LayerSpec {
+                        opacity: 0.5,
+                        ..Default::default()
+                    },
+                ),
+                rect,
+                Instance::end_layer(),
+            ]
+        };
+
+        // 1. Discrete GPU policy: 6 parked small spares trim immediately to WARM_SPARE_TARGETS (4).
+        let mut discrete = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        discrete.layers.spare_policy = SparePolicy::STANDARD;
+        let six_small: Vec<Instance> = (0..6)
+            .flat_map(|i| mk_group(i as f32 * 140.0 + 4.0, 4.0, 120.0, 60.0))
+            .collect();
+        discrete.prepare_layers(&device, &queue, &six_small, (1024, 128));
+        discrete.prepare_layers(&device, &queue, &[], (1024, 128));
+        assert_eq!(discrete.spare_layers(), 6);
+        discrete.trim_spare_to_warm();
+        assert_eq!(
+            discrete.spare_layers(),
+            WARM_SPARE_TARGETS,
+            "discrete trim_spare_to_warm must trim immediately to WARM_SPARE_TARGETS",
+        );
+
+        // 2. Integrated GPU policy: 6 small spares trim immediately to IGPU_WARM_SPARE_TARGETS (2).
+        let mut igpu = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        igpu.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
+        igpu.prepare_layers(&device, &queue, &six_small, (1024, 128));
+        igpu.prepare_layers(&device, &queue, &[], (1024, 128));
+        assert_eq!(igpu.spare_layers(), 6);
+        igpu.trim_spare_to_warm();
+        assert_eq!(
+            igpu.spare_layers(),
+            IGPU_WARM_SPARE_TARGETS,
+            "iGPU trim_spare_to_warm must trim immediately to <= 2 targets",
+        );
+
+        // 3. Integrated GPU SDR byte cap: 4 x 512 KiB spares (2 MiB) trim to <= 1 MiB / <= 2 targets.
+        let mut igpu_bytes = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        igpu_bytes.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
+        let four_med: Vec<Instance> = (0..4)
+            .flat_map(|i| {
+                mk_group(
+                    (i % 2) as f32 * 512.0 + 4.0,
+                    (i / 2) as f32 * 256.0 + 4.0,
+                    500.0,
+                    240.0,
+                )
+            })
+            .collect();
+        igpu_bytes.prepare_layers(&device, &queue, &four_med, (1024, 512));
+        igpu_bytes.prepare_layers(&device, &queue, &[], (1024, 512));
+        assert_eq!(igpu_bytes.spare_layers(), 4);
+        igpu_bytes.trim_spare_to_warm();
+        let bytes_after: u64 = igpu_bytes
+            .layers
+            .spare
+            .iter()
+            .map(Renderer::target_bytes)
+            .sum();
+        assert!(igpu_bytes.spare_layers() <= IGPU_WARM_SPARE_TARGETS);
+        assert!(
+            bytes_after <= warm_spare_bytes(4),
+            "iGPU SDR trim_spare_to_warm must cap spares at <= 1 MiB (got {bytes_after})",
         );
     }
 }
