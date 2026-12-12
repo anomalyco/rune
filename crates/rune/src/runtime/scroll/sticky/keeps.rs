@@ -52,6 +52,10 @@ pub(in crate::runtime) struct Hold {
     /// `follow_keeps` consumes that step so subsequent stationary compensations still record
     /// `SnapPhase::AnchorShift`.
     pub just_finished_give: bool,
+    /// Set for the single frame where a shutting fold lands and `place_growth_rows` calls
+    /// `forget_folded` before `scroll_pose` and `follow_keeps` consume its final bottom-clamped
+    /// step; cleared immediately after `follow_keeps` consumes that pass.
+    pub just_finished_shut: bool,
 }
 
 /// One `Tx::scroll_into_view` or `Tx::scroll_center` request that follows its target while the
@@ -109,6 +113,7 @@ impl RuntimeCore {
             path: self.tree.nodes[h].path.to_string(),
             inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
             just_finished_give: false,
+            just_finished_shut: false,
         });
         Keep {
             path: self.tree.nodes[i].path.to_string(),
@@ -254,6 +259,13 @@ impl RuntimeCore {
             if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
             let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
+            let hold_clamped = delta < 0.0
+                && k.hold.as_ref().is_some_and(|h| {
+                    (h.just_finished_shut || self.fold_header_shut(&h.path))
+                        && self.live_index(&h.path).is_some_and(|hi| {
+                            keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) < h.inset - 1.0 / 64.0
+                        })
+                });
             if delta.abs() < 1.0 / 64.0 {
                 // An explicit `Tx::keep_on_screen` whose fold gave way has exhausted all slack
                 // below the viewport; re-arm `stick_bottom` if `step_scroll` already clamped
@@ -286,7 +298,7 @@ impl RuntimeCore {
                 continue;
             }
             st.offset = to;
-            if !giving {
+            if !giving && !hold_clamped {
                 st.note_anchor_shift(actual);
             }
             st.keep_land(stick && (!growing || end_clamped) && (delta >= 0.0 || (k.explicit && giving)));
@@ -294,11 +306,12 @@ impl RuntimeCore {
             st.note_source(crate::ScrollSource::Programmatic);
             moved = true;
         }
-        // Clear one-shot final give_way descent markers once this pass has consumed them so any
-        // subsequent stationary anchor shifts while another animation holds the keep stay anchored.
+        // Clear one-shot final give_way / shutting-fold markers once this pass has consumed them
+        // so subsequent stationary anchor shifts while another animation holds the keep stay anchored.
         for k in self.scroll.requests.keeps_mut() {
             if let Some(h) = &mut k.hold {
                 h.just_finished_give = false;
+                h.just_finished_shut = false;
             }
         }
         for r in self.scroll.requests.reveals() {

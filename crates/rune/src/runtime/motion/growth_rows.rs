@@ -211,6 +211,13 @@ impl RuntimeCore {
             }
         }
         for id in emptied {
+            if let Some(header) = self.motion.fold_headers.get(&id) {
+                for k in self.scroll.requests.keeps_mut() {
+                    if let Some(h) = &mut k.hold && h.path == *header {
+                        h.just_finished_shut = true;
+                    }
+                }
+            }
             if let Some(g) = self.motion.grows.get_mut(&id) { g.forget_folded(); }
         }
         self.scroll.fold_sections.retain(|(row, section), _| {

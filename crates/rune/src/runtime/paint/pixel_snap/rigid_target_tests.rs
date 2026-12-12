@@ -446,3 +446,322 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
         "matching-phase direct wheel interrupting held collapse must keep RigidGlide active"
     );
 }
+
+#[test]
+fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle() {
+    #[derive(Clone, Copy)]
+    struct State {
+        open: bool,
+        before_h: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut fold = col()
+            .key("fold")
+            .w_full()
+            .fold_glide(rune_motion::Spring::new(0.20, 0.0))
+            .child(
+                row()
+                    .key("hdr")
+                    .w_full()
+                    .h(28.0)
+                    .fill(Color::WHITE)
+                    .sticky_top(0.0)
+                    .child(text("Header").color(Color::BLACK)),
+            );
+        if s.open {
+            fold = fold.child(el().key("body").w_full().h(600.0));
+        }
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(fold)
+            .child(el().key("after").w_full().h(800.0));
+        let content = col()
+            .w_full()
+            .child(el().key("before").w_full().h(s.before_h))
+            .child(stack);
+        col()
+            .key("scroll")
+            .size(300.0, 320.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(content)
+    }
+
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        let mut rt = Runtime::new(
+            State { open: true, before_h: 500.0 },
+            view,
+            (300.0, 320.0),
+            Env::new(true, scale),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        // 160 pt into the fold (integer px at every scale) so `hide_above` cuts 160 pt and
+        // `scroll_by_cut` lands on 500.0 with zero phase residual; `after = 800` keeps `give = None`.
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 660.0));
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+        let scroll_id = rt.tree.nodes[scroll_idx].id;
+        assert!(!rt.core().scroll.scrolls[&scroll_id].pinned());
+        assert_eq!(rt.core().scroll.scrolls[&scroll_id].snap_phase.current_phase(), 0.0);
+
+        // Close the fold while placing `fold.top` -11.0 pt above `Hold.inset` so `fold.bottom`
+        // clamps the held header over the last 11.0 pt of collapse without `give_way`.
+        rt.update(|s, tx| {
+            s.open = false;
+            s.before_h = 489.0;
+            tx.keep_on_screen("hdr");
+            tx.animated();
+        });
+
+        let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
+        let mut saw_clamped_move = false;
+        let mut saw_target_lock = false;
+        let mut settled = false;
+        for f in 0..90 {
+            rt.frame(if f == 0 { 0.0 } else { 1.0 / 60.0 });
+            if f == 0 {
+                let g = rt.core().motion.grows.get(&fold_id).unwrap();
+                assert!(g.give.is_none(), "scale={scale}: test must exercise non-give_way path");
+                assert!(g.shut(), "scale={scale}: fold must be shutting");
+            }
+            let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
+            assert_eq!(
+                st.snap_phase.current_phase(),
+                0.0,
+                "scale={scale} frame={f}: bottom-clamped shutting fold hold must not inject SnapPhase"
+            );
+            if st.offset < 500.0 - 0.1 {
+                saw_clamped_move = true;
+            }
+            let (_, _, hold_corr_y, target_y_end) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
+            if hold_corr_y && target_y_end {
+                saw_target_lock = true;
+            }
+            if !rt.animating && f > 5 {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "scale={scale}: fold collapse settled");
+        assert!(saw_clamped_move, "scale={scale}: bottom-clamped collapse must shift offset down to 489");
+        assert!(saw_target_lock, "scale={scale}: bottom-clamped collapse must target-lock RigidGlide");
+        let final_offset = rt.core().scroll.scrolls[&scroll_id].offset;
+        assert!((final_offset - 489.0).abs() < 0.05, "scale={scale}: landed at {final_offset}");
+        assert!(
+            !rt.core().paint.pixel_snap.easing(),
+            "scale={scale}: target-locked bottom-clamped settle must not schedule RIGID_SETTLE easing"
+        );
+    }
+}
+
+#[test]
+fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
+    use crate::render::{KIND_GLYPH, KIND_RECT};
+
+    #[derive(Clone, Copy)]
+    struct State {
+        open: bool,
+        before_h: f32,
+    }
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let hdr = row()
+            .key("hdr")
+            .w_full()
+            .h(28.0)
+            .center_y()
+            .fill(Color::WHITE)
+            .sticky_top(0.0)
+            .child(text("Header").color(Color::BLACK));
+        let steps = col().key("steps").w_full().children([
+            el().w_full().h(572.0),
+            row()
+                .key("lifted-last")
+                .w_full()
+                .h(28.0)
+                .center_y()
+                .fill(BLUE)
+                .child(text("Lifted line").color(GREEN)),
+        ]);
+        let body = col()
+            .key("steps-box")
+            .w_full()
+            .h(if s.open { 600.0 } else { 0.0 })
+            .child(steps);
+        let fold = col()
+            .key("fold")
+            .w_full()
+            .fold_glide(rune_motion::Spring::new(0.20, 0.0))
+            .child(hdr)
+            .child(body);
+        let after = col().key("after").w_full().h(800.0).child(
+            row()
+                .key("after-row")
+                .w_full()
+                .h(28.0)
+                .center_y()
+                .fill(RED)
+                .child(text("Following row").color(RED)),
+        );
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(fold)
+            .child(after);
+        let content = col()
+            .w_full()
+            .child(el().key("before").w_full().h(s.before_h))
+            .child(stack);
+        col()
+            .key("scroll")
+            .size(300.0, 320.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(content)
+    }
+
+    let is_red = |f: [f32; 4]| f[0] > 0.99 && f[1] < 0.01 && f[2] < 0.01;
+    let is_blue = |f: [f32; 4]| f[2] > 0.99 && f[0] < 0.01 && f[1] < 0.01;
+    let is_green = |f: [f32; 4]| f[1] > 0.99 && f[0] < 0.01 && f[2] < 0.01;
+
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 1.8125, 2.0] {
+        for hz in [60.0_f64, 120.0] {
+            let dt = 1.0 / hz;
+            let mut rt = Runtime::new(
+                State { open: true, before_h: 500.0 },
+                view,
+                (300.0, 320.0),
+                Env::new(true, scale),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 660.0));
+            for _ in 0..6 {
+                rt.frame(dt);
+            }
+
+            let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+            let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
+
+            rt.update(|s, tx| {
+                s.open = false;
+                s.before_h = 489.0;
+                tx.keep_on_screen("hdr");
+                tx.animated();
+            });
+
+            let max_frames = (hz * 1.5).round() as usize;
+            let mut lifted_rect_base: Option<Vec<f32>> = None;
+            let mut lifted_glyph_base: Option<Vec<f32>> = None;
+            let mut lifted_samples = 0usize;
+            let mut after_rect_base: Option<Vec<f32>> = None;
+            let mut after_glyph_base: Option<Vec<f32>> = None;
+            let mut after_samples = 0usize;
+            let mut settle_frame = None;
+
+            for f in 0..max_frames {
+                rt.frame(if f == 0 { 0.0 } else { dt });
+                if f == 0 {
+                    assert!(rt.core().motion.grows[&fold_id].give.is_none());
+                }
+                let st = &rt.core().scroll.scrolls[&scroll_id];
+                assert_eq!(
+                    st.snap_phase.current_phase(),
+                    0.0,
+                    "scale={scale} hz={hz} frame={f}: spurious SnapPhase"
+                );
+                // Once bottom-clamping has moved past the 1 px RigidGlide alignment release
+                // (`offset <= 497.0`), both lifted interior and following rows are mathematically
+                // stationary and must stay 0.00 px bit-exact through settle and trailing frames.
+                if st.offset <= 497.0 {
+                    let lifted_rects: Vec<f32> = rt
+                        .instances
+                        .iter()
+                        .filter(|i| i.params[1] == KIND_RECT && is_blue(i.fill))
+                        .map(|i| i.rect[1])
+                        .collect();
+                    let lifted_glyphs: Vec<f32> = rt
+                        .instances
+                        .iter()
+                        .filter(|i| i.params[1] == KIND_GLYPH && is_green(i.fill))
+                        .map(|i| i.rect[1])
+                        .collect();
+                    if rt.core().motion.grows[&fold_id].moving()
+                        && !lifted_rects.is_empty()
+                        && !lifted_glyphs.is_empty()
+                    {
+                        lifted_samples += 1;
+                        if let Some(base) = &lifted_rect_base {
+                            assert_eq!(lifted_rects.len(), base.len(), "scale={scale} hz={hz} f={f}: lifted rect count");
+                            for (a, b) in lifted_rects.iter().zip(base) {
+                                assert!((a - b).abs() < 1e-3, "scale={scale} hz={hz} f={f}: lifted rect drifted {b} -> {a}");
+                            }
+                        } else {
+                            lifted_rect_base = Some(lifted_rects);
+                        }
+                        if let Some(base) = &lifted_glyph_base {
+                            assert_eq!(lifted_glyphs.len(), base.len(), "scale={scale} hz={hz} f={f}: lifted glyph count");
+                            for (a, b) in lifted_glyphs.iter().zip(base) {
+                                assert!((a - b).abs() < 1e-3, "scale={scale} hz={hz} f={f}: lifted glyph drifted {b} -> {a}");
+                            }
+                        } else {
+                            lifted_glyph_base = Some(lifted_glyphs);
+                        }
+                    }
+
+                    let after_rects: Vec<f32> = rt
+                        .instances
+                        .iter()
+                        .filter(|i| i.params[1] == KIND_RECT && is_red(i.fill))
+                        .map(|i| i.rect[1])
+                        .collect();
+                    let after_glyphs: Vec<f32> = rt
+                        .instances
+                        .iter()
+                        .filter(|i| i.params[1] == KIND_GLYPH && is_red(i.fill))
+                        .map(|i| i.rect[1])
+                        .collect();
+                    assert!(!after_rects.is_empty() && !after_glyphs.is_empty(), "scale={scale} hz={hz} f={f}: missing after instances");
+                    after_samples += 1;
+                    if let Some(base) = &after_rect_base {
+                        assert_eq!(after_rects.len(), base.len(), "scale={scale} hz={hz} f={f}: after rect count");
+                        for (a, b) in after_rects.iter().zip(base) {
+                            assert!((a - b).abs() < 1e-3, "scale={scale} hz={hz} f={f}: after rect drifted {b} -> {a}");
+                        }
+                    } else {
+                        after_rect_base = Some(after_rects);
+                    }
+                    if let Some(base) = &after_glyph_base {
+                        assert_eq!(after_glyphs.len(), base.len(), "scale={scale} hz={hz} f={f}: after glyph count");
+                        for (a, b) in after_glyphs.iter().zip(base) {
+                            assert!((a - b).abs() < 1e-3, "scale={scale} hz={hz} f={f}: after glyph drifted {b} -> {a}");
+                        }
+                    } else {
+                        after_glyph_base = Some(after_glyphs);
+                    }
+                }
+                if settle_frame.is_none() && !rt.animating && f > 5 {
+                    settle_frame = Some(f);
+                    assert!(
+                        !rt.core().paint.pixel_snap.easing(),
+                        "scale={scale} hz={hz} f={f}: settle must not schedule RIGID_SETTLE"
+                    );
+                }
+                if let Some(sf) = settle_frame && f >= sf + 30 {
+                    break;
+                }
+            }
+            assert!(settle_frame.is_some(), "scale={scale} hz={hz}: collapse did not settle");
+            assert!(lifted_samples >= 3, "scale={scale} hz={hz}: expected >= 3 lifted samples, got {lifted_samples}");
+            assert!(after_samples >= 30, "scale={scale} hz={hz}: expected >= 30 after samples, got {after_samples}");
+        }
+    }
+}
