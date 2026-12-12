@@ -17,6 +17,7 @@ use super::touch_machine::{
     Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
 mod hold;
+mod press_delay;
 mod raw;
 #[cfg(test)]
 use hold::{HOST_HOLD_FALLBACK, compensated_hold_due, hold_duration};
@@ -375,7 +376,10 @@ impl RuntimeCore {
                     }
                 }
                 TouchEffect::PointerMove((x, y)) => self.pointer_move(app, x, y),
-                TouchEffect::PointerUp((x, y)) => self.pointer_up(app, x, y),
+                TouchEffect::PointerUp((x, y)) => {
+                    self.flash_delayed_touch_press(x, y);
+                    self.pointer_up(app, x, y);
+                }
                 TouchEffect::PointerLeave => self.pointer_leave(),
                 TouchEffect::ReleaseWithoutClick => {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
@@ -499,6 +503,7 @@ impl RuntimeCore {
         let pending = matches!(mode, Mode::Pending { .. });
         let holds_scroll = pending || matches!(mode, Mode::Caught { .. });
         if !holds_scroll { self.touch_scroll_end(scroll, 0.0); }
+        self.arm_touch_press_delay(pending, now);
         let hold_event = self.prepare_touch_hold(start_hold, pending, (x, y), now, time, policy);
         let _ = self.step_touch_hold(hold_event);
         self.pointer.touch.hold_selected_text = false;

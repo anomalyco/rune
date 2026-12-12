@@ -24,6 +24,19 @@ impl RuntimeCore {
         }
         let press_motion = n.vis.cold.get().and_then(|c| c.press_motion.as_deref()).copied();
         let id = n.id;
+        // A touch press cancelled by a scroll pan drops its visual pressed state immediately
+        // instead of playing a release spring while the list scrolls.
+        if !down && self.is_cancelled_touch_press(n.path.as_str()) {
+            let mut changed = snap_track_to_rest(&mut self.scene, id, P_PRESS, 0.0);
+            if press_scale.is_some() {
+                changed |= snap_track_to_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0);
+            }
+            if press_offset.is_some() {
+                changed |= snap_track_to_rest(&mut self.scene, id, P_PRESS_OX, 0.0);
+                changed |= snap_track_to_rest(&mut self.scene, id, P_PRESS_OY, 0.0);
+            }
+            return changed;
+        }
         let pick_anim = |m: Option<(Anim, Anim)>, active: bool, up: rune_motion::Spring| match m {
             Some((d, u)) => if active { d } else { u },
             None => if active { crate::tok::motion::INSTANT.into() } else { up.into() },
@@ -83,13 +96,19 @@ impl RuntimeCore {
         changed
     }
 
+    fn is_cancelled_touch_press(&self, path: &str) -> bool {
+        self.pointer.press_held().is_some_and(|h| {
+            h.touch && h.hit == capture::Hit::Cancelled && h.path == path
+        })
+    }
+
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
         if !self.allowed(i) || (self.tree.has_disabled && self.node_disabled(i)) {
             return false;
         }
         let n = &self.tree.nodes[i];
         let capture_inside = if self.pointer.pressing() {
-            self.pointer.press_inside()
+            self.pointer.press_visual_active()
                 && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
         } else if self.pointer.secondary_held() {
             !self.pointer.left() && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y))
@@ -240,4 +259,15 @@ impl RuntimeCore {
         self.pointer.last_interaction = Some(self.interaction_stamp());
         changed
     }
+}
+
+/// Snaps track `prop` of node `id` back to `rest` immediately when it is away from rest.
+fn snap_track_to_rest(scene: &mut Scene, id: NodeId, prop: Prop<f32>, rest: f32) -> bool {
+    if !scene.store().has(id, prop)
+        || (scene.store().target(id, prop) == Some(rest) && scene.get(id, prop) == Some(rest))
+    {
+        return false;
+    }
+    scene.set(id, prop, rest);
+    true
 }
