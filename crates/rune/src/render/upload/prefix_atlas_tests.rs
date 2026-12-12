@@ -433,11 +433,11 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
         interior_max_lsb, 0,
         "non-fade interior pixels must match isolated layer render at exact 0 LSB",
     );
-    // Soft-fade ramp edges match single-primitive fade folding: eliminating the intermediate 8-bit
-    // SDR offscreen texture removes the extra `round(ch * 255) / 255` step (<= 1 LSB in 8-bit SDR).
+    // Soft-fade ramp edges match single-primitive fade folding: eliminating the intermediate
+    // `Rgba8Unorm` offscreen texture removes the extra `round(ch * 255) / 255` step (<= 1 LSB on `Rgba8Unorm`).
     assert!(
         max_lsb <= 1,
-        "folded pairwise-disjoint scroll-faded row must stay within <= 1 LSB on 8-bit SDR, got {max_lsb}",
+        "folded pairwise-disjoint scroll-faded row must stay within <= 1 LSB on Rgba8Unorm, got {max_lsb}",
     );
 
     // On unquantized Rgba16Float targets, verify algebraic parity across the entire fade ramp.

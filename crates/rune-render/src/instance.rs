@@ -120,7 +120,7 @@ fn compose_hard_clip(child_clip: [f32; 4], scope_clip: [f32; 4]) -> Option<[f32;
         child_clip[3].min(scope_clip[3]),
     ];
     // Whole device-pixel hard clips evaluate to exact `{0, 1}` at every half-integer pixel centre,
-    // so `clip_alpha(child) * clip_alpha(scope) == clip_alpha(intersect(child, scope))` at 0 LSB.
+    // so `clip_alpha(child) * clip_alpha(scope) == clip_alpha(intersect(child, scope))`.
     if is_whole_clip(child_clip) && is_whole_clip(scope_clip) {
         return Some(out);
     }
@@ -373,8 +373,10 @@ pub fn end_layer(
         && (2..=MAX_DISJOINT_FOLD_PRIMITIVES).contains(&primitives)
         && try_fold_disjoint_layer(instances, marks, start, primitives, scope)
     {
-        // Folded inline onto pairwise-disjoint direct non-LCD leaf primitives (algebraically exact;
-        // matches single-primitive fade folding by skipping the intermediate 8-bit SDR quantization).
+        // Folded inline onto pairwise-disjoint direct non-LCD leaf primitives: avoids intermediate
+        // layer quantization (same behavior as existing `primitives == 1` folding; verified to
+        // 0 LSB on `Rgba8Unorm` non-fade interior pixels, <= 1 LSB on `Rgba8Unorm` soft-fade
+        // ramps, and <= 1e-3 on `Rgba16Float`).
     } else {
         instances.push(Instance::end_layer());
         if let Some(&mark) = marks.get(start) {
