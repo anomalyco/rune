@@ -149,16 +149,28 @@ impl Materials {
             if let Some(host_layer) = host_layer.as_ref() {
                 let _: () = msg_send![host_layer, setZPosition: 0.0f64];
             }
-            if let (Some(root), Some(host_layer), Some(layer)) =
-                (root.as_ref(), host_layer.as_ref(), self.content_layer.as_deref())
-            {
+            if let (Some(root), Some(layer)) = (root.as_ref(), self.content_layer.as_deref()) {
                 let layers: *mut AnyObject = msg_send![root, sublayers];
                 let missing = layers.as_ref().is_none_or(|layers| {
                     let idx: usize = msg_send![layers, indexOfObjectIdenticalTo: layer];
                     idx == usize::MAX
                 });
                 if missing {
-                    let _: () = msg_send![root, insertSublayer: layer, above: host_layer];
+                    // QuartzCore's `insertSublayer:above:` silently does nothing if the sibling
+                    // layer is not yet in `root.sublayers` (for example before AppKit runs a
+                    // layer-layout pass after `addSubview:`). Fall back to `addSublayer:` so
+                    // the content layer always attaches and composites above via `zPosition`.
+                    let host_in_root = host_layer.as_ref().filter(|&hl| {
+                        layers.as_ref().is_some_and(|layers| {
+                            let idx: usize = msg_send![layers, indexOfObjectIdenticalTo: hl];
+                            idx != usize::MAX
+                        })
+                    });
+                    if let Some(hl) = host_in_root {
+                        let _: () = msg_send![root, insertSublayer: layer, above: hl];
+                    } else {
+                        let _: () = msg_send![root, addSublayer: layer];
+                    }
                 }
                 // AppKit re-sorts the sublayers to its subviews' order whenever it updates
                 // the layer tree, such as when a hidden window is shown, which would leave
