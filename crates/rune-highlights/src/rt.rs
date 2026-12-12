@@ -171,9 +171,6 @@ mod native_rt {
         }
 
         #[inline(always)]
-        pub(crate) fn set_mid_line(&mut self, _mid_line: bool) {}
-
-        #[inline(always)]
         pub(crate) fn write_staged(&mut self, ptr: usize, bytes: &[u8]) {
             let end = ptr.checked_add(bytes.len()).unwrap_or_else(|| trap());
             self.mem

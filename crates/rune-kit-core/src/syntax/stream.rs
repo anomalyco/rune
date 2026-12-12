@@ -492,9 +492,8 @@ impl CachedStream {
         ok
     }
 
-    /// Freezes this settled streaming session into compact storage, releasing its live
-    /// `WebAssembly.Instance` back to the shared idle recycle slot while keeping future edits
-    /// transparently re-hydratable.
+    /// Freezes this settled streaming session into compact storage, immediately dropping its live
+    /// `WebAssembly.Instance` while keeping future edits transparently re-hydratable.
     pub(super) fn freeze_if_ready(&mut self) -> bool {
         self.session.freeze_if_ready()
     }

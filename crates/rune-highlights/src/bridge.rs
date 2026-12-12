@@ -3,12 +3,12 @@
 //!
 //! Runs `highlights.wasm` inside one dedicated, terminable Blob `Worker` whose JS import shim
 //! (`src/web.js`) supplies `env.is_id_start` and `env.is_id_continue` with exact `env.rs` parity
-//! (zero changes to `vendor/highlights.wasm`). Re-instantiates from the compiled
-//! `WebAssembly.Module` inside the Worker whenever linear memory exceeds `2 MiB` after job
-//! settlement, enforces an `8 MiB` linear-memory hard cap and `250 ms` per-job watchdog, routes
-//! browser `pagehide` / BFCache `pageshow` synchronously through [`HighlightsWorkerMachine`], and
-//! falls back automatically to the pooled main-thread `IDLE_INSTANCE` when `Worker`/`Blob` is
-//! blocked by CSP or unavailable.
+//! (zero changes to `vendor/highlights.wasm`). Dispatches one job at a time so each job's `250 ms`
+//! watchdog begins when that job actually runs and serializes cleanly across `> 2 MiB` / `8 MiB`
+//! instance re-instantiation. Routes browser `pagehide` / BFCache `pageshow` synchronously through
+//! [`HighlightsWorkerMachine`], bumps [`crate::web_ready_generation`] when results settle so all
+//! downstream caches replace provisional `Lang::AUTO` tokens, and falls back automatically to
+//! isolated main-thread execution when `Worker`/`Blob` is blocked by CSP or unavailable.
 
 #![forbid(unsafe_code)]
 
@@ -17,14 +17,14 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use js_sys::{Uint8Array, WebAssembly};
-use rustc_hash::FxHashMap;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 
 use crate::web_state::{
-    ERR_OVER_MEMORY, ERR_REJECTED, ERR_TRAPPED, HighlightsWorkerEffect, HighlightsWorkerEvent,
-    HighlightsWorkerMachine, MAX_WORKER_REPLY_BYTES, WIRE_KIND_REPLY_ERR, WIRE_KIND_REPLY_OK,
-    WORKER_JOB_WATCHDOG_MS, WorkerCacheKey, WorkerResultCache, decode_highlight_reply,
-    decode_rw01_reply, encode_highlight_payload, encode_rw01_request,
+    CacheInsert, ERR_OVER_MEMORY, ERR_REJECTED, ERR_TRAPPED, HighlightsWorkerEffect,
+    HighlightsWorkerEvent, HighlightsWorkerMachine, MAX_WORKER_REPLY_BYTES, WIRE_KIND_REPLY_ERR,
+    WIRE_KIND_REPLY_OK, WORKER_JOB_WATCHDOG_MS, WorkerCacheKey, WorkerResultCache,
+    bump_ready_generation, decode_highlight_reply, decode_rw01_reply, encode_highlight_payload,
+    encode_rw01_request,
 };
 use crate::{Lang, Token};
 
@@ -72,7 +72,7 @@ pub(crate) enum WorkerHighlightOutcome {
     /// [`crate::Lang::AUTO`] provisionally and upgrade when the waker fires.
     Pending,
     /// Worker is unavailable/CSP-blocked, disposed, headless (no waker), or this snippet declined
-    /// off-thread execution; caller should run on the pooled main-thread `IDLE_INSTANCE`.
+    /// off-thread execution; caller should run synchronously on an isolated main-thread instance.
     UseMainThread,
 }
 
@@ -141,6 +141,7 @@ struct QueuedJob {
 }
 
 struct InFlightJob {
+    req_id: u32,
     epoch: u64,
     key: WorkerCacheKey,
     src: Box<str>,
@@ -156,7 +157,8 @@ struct BridgeState {
     lifecycle_cbs: Option<(Closure<dyn FnMut()>, Closure<dyn FnMut(bool)>)>,
     next_req_id: u32,
     queued: VecDeque<QueuedJob>,
-    in_flight: FxHashMap<u32, InFlightJob>,
+    /// Single active job so every job's `250 ms` watchdog starts only when it actually executes.
+    in_flight: Option<InFlightJob>,
     cache: WorkerResultCache,
 }
 
@@ -169,17 +171,16 @@ impl BridgeState {
         self.next_req_id
     }
 
-    fn clear_pending_jobs(&mut self, mark_failed: bool) -> Vec<ActiveTimer> {
-        let mut timers = Vec::with_capacity(self.in_flight.len());
+    fn clear_pending_jobs(&mut self, mark_in_flight_failed: bool) -> Option<ActiveTimer> {
         self.queued.clear();
-        for (_, job) in self.in_flight.drain() {
-            if mark_failed {
+        let timer = self.in_flight.take().map(|job| {
+            if mark_in_flight_failed {
                 self.cache.mark_failed(job.epoch, job.key);
             }
-            timers.push(job._watchdog);
-        }
+            job._watchdog
+        });
         self.cache.clear_in_flight();
-        timers
+        timer
     }
 }
 
@@ -212,7 +213,6 @@ fn ensure_page_lifecycle_registered() {
 fn on_page_hide() {
     let effect = BRIDGE.with(|cell| cell.borrow_mut().machine.step(HighlightsWorkerEvent::PageHide));
     apply_effect(effect);
-    crate::wasm_host::clear_idle_instance();
 }
 
 fn on_page_show(persisted: bool) {
@@ -305,45 +305,50 @@ pub(crate) fn try_highlight_off_thread(lang: Lang, src: &str) -> WorkerHighlight
 }
 
 fn take_live_and_clear(
-    mark_failed: bool,
-) -> (Option<LiveWorker>, Option<ActiveTimer>, Vec<ActiveTimer>) {
+    mark_in_flight_failed: bool,
+) -> (Option<LiveWorker>, Option<ActiveTimer>, Option<ActiveTimer>) {
     BRIDGE.with(|cell| {
         let mut st = cell.borrow_mut();
         let live = st.live.take();
         let init_timer = st.init_timer.take();
-        let timers = st.clear_pending_jobs(mark_failed);
-        (live, init_timer, timers)
+        let job_timer = st.clear_pending_jobs(mark_in_flight_failed);
+        (live, init_timer, job_timer)
     })
+}
+
+fn wake_with_generation_bump() {
+    bump_ready_generation();
+    crate::wasm_host::notify_waker();
 }
 
 fn apply_effect(effect: Option<HighlightsWorkerEffect>) {
     match effect {
         None => {}
         Some(HighlightsWorkerEffect::SpawnWorker { worker_id }) => spawn_worker(worker_id),
-        Some(HighlightsWorkerEffect::FlushQueued { worker_id }) => flush_queued(worker_id),
+        Some(HighlightsWorkerEffect::FlushQueued { worker_id }) => dispatch_next(worker_id),
         Some(HighlightsWorkerEffect::TerminateAndFallback { .. }) => {
-            let (old_live, old_init, old_timers) = take_live_and_clear(false);
-            drop(old_timers);
+            let (old_live, old_init, old_job) = take_live_and_clear(false);
+            drop(old_job);
             drop(old_init);
             drop(old_live);
-            crate::wasm_host::notify_waker();
+            wake_with_generation_bump();
         }
         Some(HighlightsWorkerEffect::TerminateForRestart { .. }) => {
-            let (old_live, old_init, old_timers) = take_live_and_clear(true);
-            drop(old_timers);
+            let (old_live, old_init, old_job) = take_live_and_clear(true);
+            drop(old_job);
             drop(old_init);
             drop(old_live);
-            crate::wasm_host::notify_waker();
+            wake_with_generation_bump();
         }
         Some(HighlightsWorkerEffect::TerminateForPageHide { .. }) => {
-            let (old_live, old_init, old_timers) = take_live_and_clear(false);
-            drop(old_timers);
+            let (old_live, old_init, old_job) = take_live_and_clear(false);
+            drop(old_job);
             drop(old_init);
             drop(old_live);
         }
         Some(HighlightsWorkerEffect::TerminateAndDispose { .. }) => {
-            let (old_live, old_init, old_timers) = take_live_and_clear(false);
-            drop(old_timers);
+            let (old_live, old_init, old_job) = take_live_and_clear(false);
+            drop(old_job);
             drop(old_init);
             drop(old_live);
         }
@@ -351,11 +356,11 @@ fn apply_effect(effect: Option<HighlightsWorkerEffect>) {
             crate::wasm_host::notify_waker();
         }
         Some(HighlightsWorkerEffect::RejectPending) => {
-            let (old_init, old_timers) = BRIDGE.with(|cell| {
+            let (old_init, old_job) = BRIDGE.with(|cell| {
                 let mut st = cell.borrow_mut();
                 (st.init_timer.take(), st.clear_pending_jobs(false))
             });
-            drop(old_timers);
+            drop(old_job);
             drop(old_init);
         }
     }
@@ -465,11 +470,16 @@ fn spawn_worker(worker_id: u64) {
     drop(old_live);
 }
 
-fn flush_queued(worker_id: u64) {
+/// Dispatches at most one queued job to `worker_id`, arming its `250 ms` watchdog only when it
+/// actually begins executing.
+fn dispatch_next(worker_id: u64) {
     loop {
         let next = BRIDGE.with(|cell| {
             let mut st = cell.borrow_mut();
-            if !st.machine.is_ready() || st.machine.active_worker_id() != Some(worker_id) {
+            if st.in_flight.is_some()
+                || !st.machine.is_ready()
+                || st.machine.active_worker_id() != Some(worker_id)
+            {
                 return None;
             }
             let handle = st
@@ -488,6 +498,7 @@ fn flush_queued(worker_id: u64) {
             BRIDGE.with(|cell| {
                 cell.borrow_mut().cache.mark_failed(job.epoch, job.key);
             });
+            wake_with_generation_bump();
             continue;
         };
         let watchdog = ActiveTimer::arm(WORKER_JOB_WATCHDOG_MS, move || {
@@ -500,18 +511,19 @@ fn flush_queued(worker_id: u64) {
         });
         let installed = BRIDGE.with(|cell| {
             let mut st = cell.borrow_mut();
-            if !st.machine.is_ready() || st.machine.active_worker_id() != Some(worker_id) {
+            if st.in_flight.is_some()
+                || !st.machine.is_ready()
+                || st.machine.active_worker_id() != Some(worker_id)
+            {
                 return Err(watchdog);
             }
-            st.in_flight.insert(
+            st.in_flight = Some(InFlightJob {
                 req_id,
-                InFlightJob {
-                    epoch: job.epoch,
-                    key: job.key,
-                    src: job.src,
-                    _watchdog: watchdog,
-                },
-            );
+                epoch: job.epoch,
+                key: job.key,
+                src: job.src,
+                _watchdog: watchdog,
+            });
             Ok(())
         });
         if let Err(unused_timer) = installed {
@@ -525,8 +537,8 @@ fn flush_queued(worker_id: u64) {
                     .step(HighlightsWorkerEvent::Faulted { worker_id })
             });
             apply_effect(eff);
-            return;
         }
+        return;
     }
 }
 
@@ -547,7 +559,11 @@ fn handle_reply(worker_id: u64, frame: Uint8Array, fatal: bool) {
         if st.machine.active_worker_id() != Some(worker_id) {
             return None;
         }
-        st.in_flight.remove(&req_id)
+        if st.in_flight.as_ref().is_some_and(|j| j.req_id == req_id) {
+            st.in_flight.take()
+        } else {
+            None
+        }
     });
     let Some(job) = job else {
         if fatal {
@@ -560,7 +576,7 @@ fn handle_reply(worker_id: u64, frame: Uint8Array, fatal: bool) {
         }
         return;
     };
-    let InFlightJob { epoch, key, src, _watchdog } = job;
+    let InFlightJob { epoch, key, src, _watchdog, .. } = job;
     drop(_watchdog);
 
     if kind == WIRE_KIND_REPLY_OK
@@ -568,16 +584,17 @@ fn handle_reply(worker_id: u64, frame: Uint8Array, fatal: bool) {
     {
         let mut runs = Vec::new();
         crate::push_runs_bytes(&mut runs, &src, record_bytes);
-        let stored = BRIDGE.with(|cell| {
+        let outcome = BRIDGE.with(|cell| {
             let mut st = cell.borrow_mut();
             let _ = st
                 .machine
                 .step(HighlightsWorkerEvent::JobCompleted { worker_id });
             st.cache.insert(epoch, key, src, runs)
         });
-        if stored {
-            crate::wasm_host::notify_waker();
+        if matches!(outcome, CacheInsert::Stored | CacheInsert::TooLargeMarkedFallback) {
+            wake_with_generation_bump();
         }
+        dispatch_next(worker_id);
         return;
     }
 
@@ -600,6 +617,7 @@ fn handle_reply(worker_id: u64, frame: Uint8Array, fatal: bool) {
     if eff.is_some() {
         apply_effect(eff);
     } else {
-        crate::wasm_host::notify_waker();
+        wake_with_generation_bump();
+        dispatch_next(worker_id);
     }
 }

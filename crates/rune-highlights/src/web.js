@@ -3,9 +3,16 @@
 // `crates/rune/src/platform/web/wasm_worker.js`).
 //
 // Zero changes to `vendor/highlights.wasm`: supplies `env.is_id_start` and `env.is_id_continue`
-// inside the Worker's JS import shim via `TextDecoder('utf-8', { fatal: true })`, Unicode regexes
-// `/^\p{ID_Start}/u` and `/^[\u200C\u200D\p{ID_Continue}]/u`, and the exact 23 / 19 supplemental
-// codepoints from `crates/rune-highlights/src/env.rs`.
+// inside the Worker's JS import shim via `TextDecoder('utf-8', { fatal: true, ignoreBOM: true })`,
+// Unicode regexes `/^\p{ID_Start}/u` and `/^[\u200C\u200D\p{ID_Continue}]/u`, and the exact
+// 23 / 19 supplemental codepoints from `crates/rune-highlights/src/env.rs`.
+//
+// Allocator isolation: `OP_HIGHLIGHT` reuses one dedicated one-shot `WebAssembly.Instance` (never
+// touched by `liveStage`/`liveInitDoc`, which track allocator init in global 83) and re-instantiates
+// from the compiled `WebAssembly.Module` when linear memory exceeds `2 MiB` after settlement (or
+// `8 MiB` post-execution threshold). `OP_HIGHLIGHT_LINES` instantiates a fresh isolated instance
+// per job and drops it immediately after encoding the reply. Incoming Worker messages are strictly
+// serialized through a single promise chain so async re-instantiation never overlaps a live job.
 
 export const WIRE_MAGIC_0 = 0x52; // 'R'
 export const WIRE_MAGIC_1 = 0x57; // 'W'
@@ -49,7 +56,7 @@ const ID_START_ONLY_SET = new Set(ID_START_ONLY);
 const ID_CONTINUE_ONLY_SET = new Set(ID_CONTINUE_ONLY);
 const RE_ID_START = /^\p{ID_Start}/u;
 const RE_ID_CONTINUE = /^[\u200C\u200D\p{ID_Continue}]/u;
-const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function decodeGuestChar(bytes, ptr, len) {
     const uptr = ptr >>> 0;
@@ -129,14 +136,16 @@ const ID_START_ONLY = new Set([${startList}]);
 const ID_CONTINUE_ONLY = new Set([${contList}]);
 const RE_ID_START = /^\\p{ID_Start}/u;
 const RE_ID_CONTINUE = /^[\\u200C\\u200D\\p{ID_Continue}]/u;
-const DEC = new TextDecoder('utf-8', { fatal: true });
+const DEC = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 let compiledModule = null;
-let ex = null;
-let memRef = null;
+// Dedicated one-shot instance for OP_HIGHLIGHT only (never touched by liveStage/liveInitDoc,
+// whose allocator init lives in global 83). OP_HIGHLIGHT_LINES uses a fresh isolated instance.
+let oneShotEx = null;
 let poisoned = false;
+let msgChain = Promise.resolve();
 
-function decodeChar(ptr, len) {
+function decodeChar(memRef, ptr, len) {
   if (!memRef) return '';
   const uptr = ptr >>> 0;
   const ulen = len >>> 0;
@@ -147,25 +156,6 @@ function decodeChar(ptr, len) {
   } catch (_) {
     return '';
   }
-}
-
-function makeImports() {
-  return {
-    env: {
-      is_id_start(ptr, len) {
-        const s = decodeChar(ptr, len);
-        if (!s) return 0;
-        const cp = s.codePointAt(0);
-        return (RE_ID_START.test(s) || ID_START_ONLY.has(cp)) ? 1 : 0;
-      },
-      is_id_continue(ptr, len) {
-        const s = decodeChar(ptr, len);
-        if (!s) return 0;
-        const cp = s.codePointAt(0);
-        return (RE_ID_CONTINUE.test(s) || ID_CONTINUE_ONLY.has(cp)) ? 1 : 0;
-      },
-    },
-  };
 }
 
 function validateExports(e) {
@@ -190,29 +180,47 @@ function validateExports(e) {
   );
 }
 
-async function instantiateFresh() {
-  if (!compiledModule) return false;
-  const imports = makeImports();
+async function instantiateIsolated() {
+  if (!compiledModule) return null;
+  let memRef = null;
+  const imports = {
+    env: {
+      is_id_start(ptr, len) {
+        const s = decodeChar(memRef, ptr, len);
+        if (!s) return 0;
+        const cp = s.codePointAt(0);
+        return (RE_ID_START.test(s) || ID_START_ONLY.has(cp)) ? 1 : 0;
+      },
+      is_id_continue(ptr, len) {
+        const s = decodeChar(memRef, ptr, len);
+        if (!s) return 0;
+        const cp = s.codePointAt(0);
+        return (RE_ID_CONTINUE.test(s) || ID_CONTINUE_ONLY.has(cp)) ? 1 : 0;
+      },
+    },
+  };
   const instantiated = await WebAssembly.instantiate(compiledModule, imports);
   const instance = instantiated && instantiated.exports ? instantiated : instantiated.instance;
   const e = instance && instance.exports;
-  if (!validateExports(e)) return false;
-  ex = e;
+  if (!validateExports(e)) return null;
   memRef = e.memory;
-  poisoned = false;
-  return true;
+  return e;
 }
 
-async function maybeRecycleAfterJob(force) {
+async function maybeRecycleOneShot(force) {
   if (!compiledModule) return;
-  if (force || !ex || ex.memory.buffer.byteLength > RECYCLE_MEMORY_BYTES) {
-    ex = null;
-    memRef = null;
+  if (force || !oneShotEx || oneShotEx.memory.buffer.byteLength > RECYCLE_MEMORY_BYTES) {
+    oneShotEx = null;
     try {
-      await instantiateFresh();
+      const fresh = await instantiateIsolated();
+      if (!fresh) {
+        poisoned = true;
+        return;
+      }
+      oneShotEx = fresh;
+      poisoned = false;
     } catch (_) {
-      ex = null;
-      memRef = null;
+      oneShotEx = null;
       poisoned = true;
     }
   }
@@ -241,7 +249,7 @@ function sendErr(id, code, fatal) {
   self.postMessage({ kind: 'res', frame: frame.buffer, fatal: Boolean(fatal) }, [frame.buffer]);
 }
 
-function ensureCapacityCapped(need) {
+function ensureCapacityCapped(ex, need) {
   if (need > MAX_MEMORY_BYTES) return false;
   const cur = ex.memory.buffer.byteLength;
   if (cur >= need) return true;
@@ -266,9 +274,14 @@ async function handleHighlight(id, body) {
   if (body.byteLength - 8 !== srcLen) return sendErr(id, ERR_REJECTED, false);
   if (srcLen === 0) return sendOk(id, null);
 
+  if (!oneShotEx) {
+    await maybeRecycleOneShot(true);
+    if (!oneShotEx || poisoned) return sendErr(id, ERR_TRAPPED, true);
+  }
+  const ex = oneShotEx;
   const need = (1 + Math.ceil((srcLen + SLACK) / PAGE)) * PAGE;
-  if (!ensureCapacityCapped(need)) {
-    await maybeRecycleAfterJob(true);
+  if (!ensureCapacityCapped(ex, need)) {
+    await maybeRecycleOneShot(true);
     return sendErr(id, ERR_OVER_MEMORY, false);
   }
   const u8 = new Uint8Array(ex.memory.buffer);
@@ -282,21 +295,21 @@ async function handleHighlight(id, body) {
 
   const memBytes = ex.memory.buffer.byteLength;
   if (memBytes > MAX_MEMORY_BYTES) {
-    await maybeRecycleAfterJob(true);
+    await maybeRecycleOneShot(true);
     return sendErr(id, ERR_OVER_MEMORY, false);
   }
   const outDv = new DataView(ex.memory.buffer);
   const outPtr = outDv.getUint32(6, true);
   const outLen = outDv.getUint32(10, true);
   if (outLen > MAX_REPLY_BYTES || (outLen & 7) !== 0 || outPtr + outLen > memBytes) {
-    await maybeRecycleAfterJob(true);
+    await maybeRecycleOneShot(true);
     return sendErr(id, ERR_REJECTED, false);
   }
   const payload = outLen > 0
     ? new Uint8Array(ex.memory.buffer, outPtr, outLen)
     : null;
   sendOk(id, payload);
-  await maybeRecycleAfterJob(false);
+  await maybeRecycleOneShot(false);
 }
 
 async function handleHighlightLines(id, body) {
@@ -311,9 +324,13 @@ async function handleHighlightLines(id, body) {
     return sendErr(id, srcLen > MAX_MEMORY_BYTES / 2 ? ERR_OVER_MEMORY : ERR_REJECTED, false);
   }
 
+  // Fresh isolated instance per live line-table job so global 83 allocator state never collides
+  // across documents or with OP_HIGHLIGHT's one-shot instance.
+  const ex = await instantiateIsolated();
+  if (!ex) return sendErr(id, ERR_TRAPPED, true);
+
   const ptr = ex.liveStage(srcLen | 0) >>> 0;
   if (ex.memory.buffer.byteLength > MAX_MEMORY_BYTES || ptr + srcLen > ex.memory.buffer.byteLength) {
-    await maybeRecycleAfterJob(true);
     return sendErr(id, ERR_OVER_MEMORY, false);
   }
   if (srcLen > 0) {
@@ -323,7 +340,6 @@ async function handleHighlightLines(id, body) {
   while ((ex.liveStats(STAT_PENDING) | 0) !== 0) {
     ex.liveRun(256, 0, 0);
     if (ex.memory.buffer.byteLength > MAX_MEMORY_BYTES) {
-      await maybeRecycleAfterJob(true);
       return sendErr(id, ERR_OVER_MEMORY, false);
     }
   }
@@ -339,12 +355,10 @@ async function handleHighlightLines(id, body) {
     const wide = (flags & FLAG_WIDE32) !== 0;
     const byteLen = tokCount * (wide ? 8 : 4);
     if (tokPtr + byteLen > memBytes) {
-      await maybeRecycleAfterJob(true);
       return sendErr(id, ERR_REJECTED, false);
     }
     total += 5 + byteLen;
     if (total > MAX_REPLY_BYTES) {
-      await maybeRecycleAfterJob(true);
       return sendErr(id, ERR_OVER_MEMORY, false);
     }
     meta[i] = { flags, tokCount, tokPtr, byteLen };
@@ -365,26 +379,25 @@ async function handleHighlightLines(id, body) {
     }
   }
   sendOk(id, out);
-  await maybeRecycleAfterJob(false);
 }
 
-self.onmessage = async (ev) => {
+async function processMessage(ev) {
   const msg = ev && ev.data;
   if (!msg || typeof msg !== 'object') return;
   if (msg.kind === 'init') {
     compiledModule = msg.module || null;
+    oneShotEx = null;
+    poisoned = false;
     try {
-      const ok = await instantiateFresh();
-      if (!ok) {
-        ex = null;
-        memRef = null;
+      const fresh = await instantiateIsolated();
+      if (!fresh) {
         self.postMessage({ kind: 'init_err' });
         return;
       }
+      oneShotEx = fresh;
       self.postMessage({ kind: 'ready' });
     } catch (_) {
-      ex = null;
-      memRef = null;
+      oneShotEx = null;
       self.postMessage({ kind: 'init_err' });
     }
     return;
@@ -406,7 +419,7 @@ self.onmessage = async (ev) => {
       if (id !== 0) sendErr(id, ERR_REJECTED, false);
       return;
     }
-    if (!ex || poisoned) {
+    if (!compiledModule || poisoned) {
       sendErr(id, ERR_TRAPPED, true);
       return;
     }
@@ -417,12 +430,15 @@ self.onmessage = async (ev) => {
       else if (op === OP_HIGHLIGHT_LINES) await handleHighlightLines(id, body);
       else sendErr(id, ERR_REJECTED, false);
     } catch (_) {
-      ex = null;
-      memRef = null;
+      oneShotEx = null;
       poisoned = true;
       sendErr(id, ERR_TRAPPED, true);
     }
   }
+}
+
+self.onmessage = (ev) => {
+  msgChain = msgChain.then(() => processMessage(ev)).catch(() => {});
 };
 `;
 }

@@ -68,7 +68,6 @@ pub use session::SessionStamp;
 pub use session::StepBudget;
 pub use session::StepResult;
 pub use session::Utf16Pos;
-pub use web_state::release_web_idle_instance;
 pub use web_state::set_web_highlights_url;
 pub use web_state::set_web_waker;
 pub use web_state::web_ready_generation;
@@ -204,13 +203,10 @@ impl Highlighter {
         self.wasm.as_ref().map_or(0, Wasm::memory_bytes)
     }
 
-    /// Releases the backing WebAssembly linear memory while idle (and drops any parked browser
-    /// `IDLE_INSTANCE` on `wasm32` so resting apps hold zero resident Wasm instances). The next
-    /// non-empty [`highlight`](Self::highlight) call re-initializes lazily.
+    /// Releases the backing WebAssembly linear memory while idle. The next non-empty
+    /// [`highlight`](Self::highlight) call re-initializes lazily.
     pub fn shrink_idle(&mut self) {
         self.wasm = None;
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        wasm_host::clear_idle_instance();
     }
 
     /// `src`'s tokens as `lang` lexes them: byte ranges in order, not overlapping, without the
@@ -243,8 +239,8 @@ impl Highlighter {
                 bridge::WorkerHighlightOutcome::Pending => return (auto::highlight(src), true),
                 bridge::WorkerHighlightOutcome::UseMainThread => {}
             }
-            // Borrow the single pooled `IDLE_INSTANCE` for this call and return it immediately on
-            // drop so one-shot fallback calls and `HighlightSession`s share one Wasm instance.
+            // Instantiate a fresh isolated `WebAssembly.Instance` for this synchronous fallback
+            // call and drop it immediately on return (`0` resident main-thread Wasm instances).
             let Some(mut wasm) = self.wasm.take().or_else(Wasm::try_new) else {
                 return (auto::highlight(src), false);
             };

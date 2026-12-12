@@ -1,18 +1,18 @@
 use crate::web_state::{
-    ALL_EXPORTS_MASK, DEFAULT_WEB_HIGHLIGHTS_URL, ERR_OVER_MEMORY, ERR_REJECTED, ERR_TRAPPED,
-    HighlightsWorkerEffect, HighlightsWorkerEvent, HighlightsWorkerMachine, HighlightsWorkerState,
-    MAX_WASM_BYTES, MAX_WORKER_CACHE_BYTES, MAX_WORKER_CACHE_ENTRIES, MAX_WORKER_CONSECUTIVE_FAULTS,
-    MAX_WORKER_IN_FLIGHT, MAX_WORKER_REPLY_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent,
-    ModuleMachine, ModuleState, OP_HIGHLIGHT, OP_HIGHLIGHT_LINES, WIRE_HEADER_BYTES,
-    WIRE_KIND_REPLY_ERR, WIRE_KIND_REPLY_OK, WIRE_KIND_REQUEST, WIRE_MAGIC, WIRE_VERSION,
-    WORKER_JOB_WATCHDOG_MS, WORKER_MAX_MEMORY_BYTES, WORKER_RECYCLE_MEMORY_BYTES, WorkerCacheKey,
-    WorkerResultCache, decode_highlight_reply, decode_rw01_reply, encode_highlight_lines_payload,
-    encode_highlight_payload, encode_rw01_request, is_supported_import, is_valid_wasm_header,
-    required_export_bit,
+    ALL_EXPORTS_MASK, CacheInsert, DEFAULT_WEB_HIGHLIGHTS_URL, ERR_OVER_MEMORY, ERR_REJECTED,
+    ERR_TRAPPED, HighlightsWorkerEffect, HighlightsWorkerEvent, HighlightsWorkerMachine,
+    HighlightsWorkerState, MAX_WASM_BYTES, MAX_WORKER_CACHE_BYTES, MAX_WORKER_CACHE_ENTRIES,
+    MAX_WORKER_CONSECUTIVE_FAULTS, MAX_WORKER_IN_FLIGHT, MAX_WORKER_REPLY_BYTES, MIN_WASM_BYTES,
+    ModuleEffect, ModuleEvent, ModuleMachine, ModuleState, OP_HIGHLIGHT, OP_HIGHLIGHT_LINES,
+    WIRE_HEADER_BYTES, WIRE_KIND_REPLY_ERR, WIRE_KIND_REPLY_OK, WIRE_KIND_REQUEST, WIRE_MAGIC,
+    WIRE_VERSION, WORKER_JOB_WATCHDOG_MS, WORKER_MAX_MEMORY_BYTES, WORKER_RECYCLE_MEMORY_BYTES,
+    WorkerCacheKey, WorkerResultCache, decode_highlight_reply, decode_rw01_reply,
+    encode_highlight_lines_payload, encode_highlight_payload, encode_rw01_request,
+    is_supported_import, is_valid_wasm_header, required_export_bit,
 };
 use crate::{
-    HighlightSession, LEXER_DIGEST, Lang, Token, release_web_idle_instance, set_web_highlights_url,
-    set_web_waker, web_ready_generation,
+    HighlightSession, LEXER_DIGEST, Lang, Token, set_web_highlights_url, set_web_waker,
+    web_ready_generation,
 };
 
 #[test]
@@ -365,7 +365,6 @@ fn fallback_auto_stamp_differs_from_live_and_explicit_auto_sessions() {
 fn public_web_hooks_are_safe_noops_on_non_browser_targets() {
     set_web_highlights_url("/custom/highlights.wasm");
     set_web_waker(|| {});
-    release_web_idle_instance();
     let generation = web_ready_generation();
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     assert_eq!(generation, 0);
@@ -505,9 +504,9 @@ fn worker_machine_lifecycle_pagehide_bfcache_watchdog_and_csp_fallback() {
 #[test]
 fn rw01_framing_and_highlight_payload_codecs_validate_boundaries() {
     assert_eq!(encode_rw01_request(0, b"x"), None);
-    let payload = encode_highlight_payload(58, "fn main() {}").unwrap();
+    let payload = encode_highlight_payload(62, "fn main() {}").unwrap();
     assert_eq!(payload[0], OP_HIGHLIGHT);
-    assert_eq!(payload[1], 58);
+    assert_eq!(payload[1], 62);
     assert_eq!(&payload[2..4], &[0, 0]);
     assert_eq!(u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]), 12);
     assert_eq!(&payload[8..], b"fn main() {}");
@@ -517,7 +516,7 @@ fn rw01_framing_and_highlight_payload_codecs_validate_boundaries() {
     assert_eq!(encode_highlight_payload(u8::MAX, "x"), None);
     assert_eq!(encode_highlight_lines_payload(0, "x"), None);
     assert_eq!(encode_highlight_lines_payload(u8::MAX, "x"), None);
-    let lines_payload = encode_highlight_lines_payload(58, "let x = 1;\n").unwrap();
+    let lines_payload = encode_highlight_lines_payload(62, "let x = 1;\n").unwrap();
     assert_eq!(lines_payload[0], OP_HIGHLIGHT_LINES);
 
     // Encode RW01 request and verify exact 16-byte little-endian header.
@@ -586,47 +585,77 @@ fn rw01_framing_and_highlight_payload_codecs_validate_boundaries() {
 }
 
 #[test]
-fn worker_result_cache_enforces_bounds_in_flight_dedup_and_epoch_invalidation() {
+fn worker_result_cache_enforces_bounds_in_flight_dedup_oversized_fallback_and_epoch_invalidation() {
     let mut cache = WorkerResultCache::default();
     let epoch0 = cache.epoch();
     let src = "fn main() {}";
-    let key = WorkerCacheKey::new(58, src);
-    let runs = vec![(0..2, Token::from_name("keyword").unwrap())];
+    let key = WorkerCacheKey::new(62, src);
+    let kw = Token::from_name("keyword").unwrap();
+    let runs = vec![(0..2, kw)];
 
     assert!(cache.mark_in_flight(key));
     assert!(cache.is_in_flight(key));
     assert!(!cache.mark_in_flight(key));
 
     // Stale epoch insert is rejected without clearing current state.
-    assert!(!cache.insert(epoch0 + 1, key, src.into(), runs.clone()));
+    assert_eq!(
+        cache.insert(epoch0 + 1, key, src.into(), runs.clone()),
+        CacheInsert::StaleEpoch
+    );
     assert!(cache.get(key, src).is_none());
 
-    // Matching epoch stores result and clears in-flight mark.
-    assert!(cache.insert(epoch0, key, src.into(), runs.clone()));
+    // Matching epoch shrinks excess Vec capacity, charges retained capacity, and stores result.
+    let mut slack_runs = Vec::with_capacity(128);
+    slack_runs.push((0..2, kw));
+    assert_eq!(
+        cache.insert(epoch0, key, src.into(), slack_runs),
+        CacheInsert::Stored
+    );
     assert!(!cache.is_in_flight(key));
     assert_eq!(cache.get(key, src), Some(runs.as_slice()));
+    assert_eq!(
+        cache.total_bytes(),
+        src.len() + size_of::<(std::ops::Range<usize>, Token)>()
+    );
     // Source text verification rejects hash collisions.
     assert_eq!(cache.get(key, "fn other() {}"), None);
+
+    // Oversized (> MAX_WORKER_CACHE_BYTES) successful result marks the key in `failed` for
+    // synchronous fallback instead of dropping in-flight state into an infinite retry loop.
+    let huge_src = "let big = 1;";
+    let huge_key = WorkerCacheKey::new(62, huge_src);
+    let huge_count = (MAX_WORKER_CACHE_BYTES / size_of::<(std::ops::Range<usize>, Token)>()) + 1;
+    let huge_runs = vec![(0..1, kw); huge_count];
+    assert!(cache.mark_in_flight(huge_key));
+    assert_eq!(
+        cache.insert(epoch0, huge_key, huge_src.into(), huge_runs),
+        CacheInsert::TooLargeMarkedFallback
+    );
+    assert!(!cache.is_in_flight(huge_key));
+    assert!(cache.is_failed(huge_key));
 
     // In-flight cap stops unbounded queueing.
     for i in 0..MAX_WORKER_IN_FLIGHT {
         let s = format!("let v_{i} = {i};");
-        assert!(cache.mark_in_flight(WorkerCacheKey::new(58, &s)));
+        assert!(cache.mark_in_flight(WorkerCacheKey::new(62, &s)));
     }
-    assert!(!cache.mark_in_flight(WorkerCacheKey::new(58, "overflow")));
+    assert!(!cache.mark_in_flight(WorkerCacheKey::new(62, "overflow")));
     cache.clear_in_flight();
 
     // Evicts oldest entries beyond MAX_WORKER_CACHE_ENTRIES.
     for i in 0..(MAX_WORKER_CACHE_ENTRIES + 8) {
         let s = format!("let x_{i} = {i};");
-        let k = WorkerCacheKey::new(58, &s);
-        assert!(cache.insert(epoch0, k, s.into_boxed_str(), runs.clone()));
+        let k = WorkerCacheKey::new(62, &s);
+        assert_eq!(
+            cache.insert(epoch0, k, s.into_boxed_str(), runs.clone()),
+            CacheInsert::Stored
+        );
     }
     assert!(cache.len() <= MAX_WORKER_CACHE_ENTRIES);
     assert!(cache.total_bytes() <= MAX_WORKER_CACHE_BYTES);
 
     // Failed keys are remembered until epoch invalidation.
-    let bad_key = WorkerCacheKey::new(58, "timeout_doc");
+    let bad_key = WorkerCacheKey::new(62, "timeout_doc");
     cache.mark_failed(epoch0, bad_key);
     assert!(cache.is_failed(bad_key));
 
@@ -635,4 +664,5 @@ fn worker_result_cache_enforces_bounds_in_flight_dedup_and_epoch_invalidation() 
     assert_eq!(cache.len(), 0);
     assert_eq!(cache.total_bytes(), 0);
     assert!(!cache.is_failed(bad_key));
+    assert!(!cache.is_failed(huge_key));
 }

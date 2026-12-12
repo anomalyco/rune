@@ -260,7 +260,13 @@ impl DiffState {
             }
             starts.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
             let chunk = Rc::new(Chunk::build(starts.into_boxed_slice(), lang, &text, &self.highlighter));
-            self.chunks.borrow_mut().insert(key, chunk.clone());
+            // Do not pin temporary browser `Lang::AUTO` chunks into `self.chunks` while
+            // `highlights.wasm` or its off-thread Web Worker job is still in flight.
+            let provisional = self.highlighter.is_builtin()
+                && crate::syntax::Highlighter::last_builtin_provisional();
+            if !provisional {
+                self.chunks.borrow_mut().insert(key, chunk.clone());
+            }
             chunk
         });
         chunk.line_highlights(((n - 1) % CHUNK) as usize)

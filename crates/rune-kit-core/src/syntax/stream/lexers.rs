@@ -169,7 +169,7 @@ impl Lexers {
 
     fn evict_streams(&mut self) {
         // On browser `wasm32`, freeze settled non-MRU streams immediately so concurrent streams
-        // recycle their single `WebAssembly.Instance` instead of holding multiple live instances.
+        // drop inactive `WebAssembly.Instance`s instead of holding multiple live instances.
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if self.streams.len() > 1 {
             let last = self.streams.len() - 1;
@@ -400,13 +400,12 @@ impl Lexers {
         }
         let last = self.streams.len().saturating_sub(1);
         for (idx, s) in self.streams.iter_mut().enumerate() {
-            if idx < last || s.idle_trims > 0 || cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            // Freeze settled non-MRU or idle streams while keeping an active live MRU stream warm.
+            if idx < last || s.idle_trims > 0 {
                 let _ = s.freeze_if_ready();
             }
             s.trim_scratch();
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        rune_highlights::release_web_idle_instance();
         for (_, code) in &mut self.last {
             shrink_string_hysteresis(code, STREAM_BUFFER_MIN_CAP);
         }
@@ -427,8 +426,6 @@ impl Lexers {
             self.last.shrink_to_fit();
         }
         self.single_line = None;
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        rune_highlights::release_web_idle_instance();
         self.sync_gauge();
     }
 }
@@ -439,7 +436,13 @@ impl Lexers {
 pub(crate) fn lex_uncached(lang: Lang, code: &str) -> Vec<(Range<usize>, Token)> {
     LEXERS.with_borrow_mut(|l| {
         l.sync_web_generation();
-        let tokens = l.whole.highlight(lang, code);
+        let (tokens, provisional) = l.whole.highlight_checked(lang, code);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            l.last_provisional = provisional;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let _ = provisional;
         l.sync_gauge();
         tokens
     })

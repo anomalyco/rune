@@ -277,9 +277,9 @@ impl HighlightSession {
 
     /// Freezes a settled ([`SessionPhase::Ready`]) live session into a compact flat token table,
     /// releasing its `Box<Wasm>` linear-memory arena (and on browser `wasm32`, immediately
-    /// returning its `WebAssembly.Instance` to the shared idle recycle slot) while keeping
-    /// [`revision`](Self::revision) and all line queries bit-exact. Subsequent edits transparently
-    /// re-hydrate the live lexer. Returns `true` when the session transitioned from live to compact.
+    /// dropping its isolated `WebAssembly.Instance`) while keeping [`revision`](Self::revision)
+    /// and all line queries bit-exact. Subsequent edits transparently re-hydrate the live lexer.
+    /// Returns `true` when the session transitioned from live to compact.
     pub fn freeze_if_ready(&mut self) -> bool {
         let Engine::Live { wasm, line_count, byte_len, pending: None, compact_floor } =
             &mut self.engine

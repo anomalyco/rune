@@ -46,7 +46,11 @@ impl Highlighter {
         (src, out)
     }
 
-    fn highlight_with_src_checked(&self, lang: Option<&str>, code: &str) -> (Rc<SharedSource>, Rc<[Highlight]>, bool) {
+    pub(crate) fn highlight_with_src_checked(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+    ) -> (Rc<SharedSource>, Rc<[Highlight]>, bool) {
         let code = coloured_prefix(code);
         let cache_id = cache_id_with_web_gen(self.id);
         let key = hash_of((cache_id, lang, code));
@@ -259,6 +263,14 @@ impl Highlighter {
     /// Whether this is [`Highlighter::builtin`], which leaves languages [`known`] doesn't list plain.
     pub fn is_builtin(&self) -> bool {
         self.f.is_none()
+    }
+
+    /// Whether the most recent built-in lex call on this thread returned temporary browser
+    /// `Lang::AUTO` fallback tokens while `highlights.wasm` or its off-thread Web Worker job is
+    /// still in flight (always `false` on native targets).
+    #[inline]
+    pub(crate) fn last_builtin_provisional() -> bool {
+        last_builtin_provisional()
     }
 
     #[cfg(feature = "code-editor")]

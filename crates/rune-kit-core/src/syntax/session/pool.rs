@@ -105,7 +105,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
             session.reset_with_lang(lang, src);
         } else {
             // On browser `wasm32`, freeze settled older sessions before opening a new one so their
-            // live `WebAssembly.Instance` recycles immediately into `IDLE_INSTANCE` for reuse.
+            // live `WebAssembly.Instance`s drop immediately and stay within the 3 MiB budget.
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             for (_, existing) in &mut self.entries {
                 let _ = existing.freeze_if_ready();
@@ -250,13 +250,10 @@ impl<K: Eq> SyntaxSessionPool<K> {
         if self.entries.is_empty() { None } else { Some(self.entries.remove(0)) }
     }
 
-    /// Drops every pooled session and shrinks the backing vector (also releasing any idle
-    /// recycled browser `WebAssembly.Instance` on `wasm32` so resting apps hold zero instances).
+    /// Drops every pooled session and shrinks the backing vector.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to_fit();
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        rune_highlights::release_web_idle_instance();
     }
 
     /// Moves every pooled `(key, session)` pair in LRU-to-MRU order into `evicted`, shrinks the
@@ -282,18 +279,12 @@ impl<K: Eq> SyntaxSessionPool<K> {
                     session.compact_if_bloated();
                 }
             } else {
-                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-                let froze = session.freeze_if_ready();
-                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-                let froze = false;
-                if !froze {
-                    session.shrink_scratch();
-                    session.compact_if_bloated();
-                }
+                // Keep the active MRU session warm during soft trim so the next keystroke in an
+                // editable buffer never pays a synchronous full re-lex.
+                session.shrink_scratch();
+                session.compact_if_bloated();
             }
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        rune_highlights::release_web_idle_instance();
         self.compact_capacity();
     }
 

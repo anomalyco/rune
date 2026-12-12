@@ -29,6 +29,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV_RS_PATH = path.join(HERE, 'env.rs');
+const LANGS_RS_PATH = path.join(HERE, 'langs.rs');
 const HIGHLIGHTS_WASM_PATH = path.join(HERE, '..', 'vendor', 'highlights.wasm');
 
 function parseRustHexArray(src, constName) {
@@ -36,6 +37,12 @@ function parseRustHexArray(src, constName) {
     const m = src.match(re);
     assert.ok(m, `could not locate ${constName} in env.rs`);
     return [...m[1].matchAll(/0x([0-9a-fA-F]+)/g)].map((hit) => Number.parseInt(hit[1], 16));
+}
+
+function parseLangId(langsRs, alias) {
+    const m = langsRs.match(new RegExp(`\\("${alias}",\\s*(\\d+)\\)`));
+    assert.ok(m, `could not locate lang alias "${alias}" in langs.rs`);
+    return Number.parseInt(m[1], 10);
 }
 
 function makeRw01Request(id, payload) {
@@ -86,7 +93,7 @@ function withGlobals(overrides, fn) {
         });
 }
 
-test('is_id_start and is_id_continue match env.rs including all 23 supplemental codepoints', () => {
+test('is_id_start and is_id_continue match env.rs including all 23 supplemental codepoints and BOM preservation', () => {
     const envRs = fs.readFileSync(ENV_RS_PATH, 'utf8');
     const rustStartOnly = parseRustHexArray(envRs, 'ID_START_ONLY');
     const rustContinueOnly = parseRustHexArray(envRs, 'ID_CONTINUE_ONLY');
@@ -131,6 +138,12 @@ test('is_id_start and is_id_continue match env.rs including all 23 supplemental 
     assert.equal(checkCont('\u200C'), 1);
     assert.equal(checkCont('\u200D'), 1);
 
+    // UTF-8 BOM (U+FEFF) followed by an ASCII identifier char must NOT be stripped by TextDecoder
+    // (ignoreBOM: true): the first scalar is U+FEFF (not ID_Start / ID_Continue), returning 0.
+    const bomPlusA = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
+    assert.equal(isIdStartBytes(bomPlusA, 0, bomPlusA.byteLength), 0, 'BOM must not be stripped');
+    assert.equal(isIdContinueBytes(bomPlusA, 0, bomPlusA.byteLength), 0, 'BOM must not be stripped');
+
     // ASCII, Unicode letters, digits, punctuation, emoji.
     for (const ok of ['a', 'Z', 'λ', 'Ж', '漢']) {
         assert.equal(checkStart(ok), 1, `start ${ok}`);
@@ -154,31 +167,38 @@ test('is_id_start and is_id_continue match env.rs including all 23 supplemental 
     assert.equal(isIdContinueBytes(sample, 0, 0), 0);
     assert.equal(isIdStartBytes(sample, 3, 10), 0);
     assert.equal(isIdContinueBytes(sample, 100, 1), 0);
-    // Offset slice inside larger buffer reads only the first char at `ptr..ptr+len`.
     assert.equal(isIdStartBytes(enc.encode('0a'), 1, 1), 1);
     assert.equal(isIdStartBytes(enc.encode('0a'), 0, 1), 0);
 });
 
-test('RW01 Blob Web Worker executes real vendor/highlights.wasm, recycles > 2 MiB, enforces 8 MiB cap, and handles pagehide/pageshow/CSP', async () => {
+test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 62, serialized > 2 MiB recycle, isolated live lines, 8 MiB threshold, and pagehide/pageshow/CSP', async () => {
+    const langsRs = fs.readFileSync(LANGS_RS_PATH, 'utf8');
+    const RUST_LANG_ID = parseLangId(langsRs, 'rust');
+    const PYTHON_LANG_ID = parseLangId(langsRs, 'python');
+    assert.equal(RUST_LANG_ID, 62, 'Rust language id in langs.rs must be 62');
+
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const compiledModule = await WebAssembly.compile(wasmBytes);
 
-    // Direct reference instance for bit-exact output comparison.
-    let refMem = null;
-    const refInst = new WebAssembly.Instance(compiledModule, {
-        env: {
-            is_id_start(ptr, len) {
-                return refMem ? isIdStartBytes(new Uint8Array(refMem.buffer), ptr, len) : 0;
+    // Direct reference instances for bit-exact output comparison.
+    function makeRefInstance() {
+        let refMem = null;
+        const inst = new WebAssembly.Instance(compiledModule, {
+            env: {
+                is_id_start(ptr, len) {
+                    return refMem ? isIdStartBytes(new Uint8Array(refMem.buffer), ptr, len) : 0;
+                },
+                is_id_continue(ptr, len) {
+                    return refMem ? isIdContinueBytes(new Uint8Array(refMem.buffer), ptr, len) : 0;
+                },
             },
-            is_id_continue(ptr, len) {
-                return refMem ? isIdContinueBytes(new Uint8Array(refMem.buffer), ptr, len) : 0;
-            },
-        },
-    });
-    refMem = refInst.exports.memory;
+        });
+        refMem = inst.exports.memory;
+        return inst.exports;
+    }
 
     function runDirectOneShot(langId, src) {
-        const ex = refInst.exports;
+        const ex = makeRefInstance();
         const bytes = new TextEncoder().encode(src);
         const need = (1 + Math.ceil((bytes.byteLength + 96) / 65536)) * 65536;
         if (ex.memory.buffer.byteLength < need) {
@@ -228,7 +248,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm, recycles > 2 Mi
             constructor(url) {
                 this.terminated = false;
                 const src = blobs.get(url);
-                assert.ok(src && src.includes('ID_START_ONLY') && src.includes('OP_HIGHLIGHT'));
+                assert.ok(src && src.includes('ID_START_ONLY') && src.includes('ignoreBOM: true'));
                 const selfObj = {
                     postMessage: (data) => {
                         if (this.terminated) return;
@@ -304,68 +324,75 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm, recycles > 2 Mi
 
             assert.equal(await readyP, true, 'Worker must instantiate real highlights.wasm');
             assert.equal(revoked.length, 1, 'Blob URL must be revoked immediately once Worker is ready');
-            assert.equal(instantiateCount, 1, 'Initial startup instantiates once');
+            assert.equal(instantiateCount, 1, 'Initial startup instantiates dedicated one-shot instance once');
 
-            // 1. OP_HIGHLIGHT matches direct WebAssembly execution bit-for-bit, including
-            //    Unicode identifiers using supplemental codepoints (U+037A, U+200C, U+309B).
+            // 1. OP_HIGHLIGHT with real Rust lang id (62) matches direct WebAssembly bit-for-bit,
+            //    including Unicode identifiers using supplemental codepoints (U+037A, U+200C).
             const rustSrc = 'pub fn greet() -> usize { let \u037aalpha\u200c = 42; \u037aalpha\u200c }\n';
-            const res1 = await send(1, makeHighlightPayload(OP_HIGHLIGHT, 58, rustSrc));
+            const wantRust = runDirectOneShot(RUST_LANG_ID, rustSrc);
+            assert.ok(wantRust.byteLength >= 32, 'Rust snippet must produce multiple tokens');
+            const res1 = await send(1, makeHighlightPayload(OP_HIGHLIGHT, RUST_LANG_ID, rustSrc));
             assert.equal(res1.kind, WIRE_KIND_REPLY_OK);
             assert.equal(res1.fatal, false);
-            assert.deepEqual(res1.body, runDirectOneShot(58, rustSrc));
-            assert.equal(instantiateCount, 1, 'Small job reuses the single Worker instance');
+            assert.deepEqual(res1.body, wantRust);
+            assert.equal(instantiateCount, 1, 'Small one-shot job reuses dedicated one-shot instance');
 
-            // 2. OP_HIGHLIGHT_LINES runs liveStage/liveInitDoc/liveRun and returns per-line tokens.
+            // 2. OP_HIGHLIGHT_LINES uses a fresh isolated instance (no global-83 collision with
+            //    one-shot offset 65536), then subsequent OP_HIGHLIGHT stays bit-exact.
             const multiRust = '/* block\ncomment */\nfn ok() { let v = 1; }\n';
-            const resLines = await send(2, makeHighlightPayload(OP_HIGHLIGHT_LINES, 58, multiRust));
+            const resLines = await send(2, makeHighlightPayload(OP_HIGHLIGHT_LINES, RUST_LANG_ID, multiRust));
             assert.equal(resLines.kind, WIRE_KIND_REPLY_OK);
             const ldv = new DataView(resLines.body.buffer, resLines.body.byteOffset, resLines.body.byteLength);
             assert.equal(ldv.getUint32(0, true), 4, '3 lines + trailing empty line');
+            assert.equal(instantiateCount, 2, 'OP_HIGHLIGHT_LINES allocates its own isolated instance');
 
-            // 3. Oversized dense job pushing linear memory > 2 MiB succeeds AND triggers automatic
-            //    re-instantiation from the compiled WebAssembly.Module on settlement.
+            const pySrc = 'def add(a, b):\n    return a + b\n';
+            const resPy = await send(3, makeHighlightPayload(OP_HIGHLIGHT, PYTHON_LANG_ID, pySrc));
+            assert.equal(resPy.kind, WIRE_KIND_REPLY_OK);
+            assert.deepEqual(resPy.body, runDirectOneShot(PYTHON_LANG_ID, pySrc));
+            assert.equal(instantiateCount, 2, 'One-shot instance remained clean after isolated live job');
+
+            // 3. Back-to-back concurrent posts across a > 2 MiB async re-instantiation must
+            //    serialize cleanly through msgChain without ever seeing oneShotEx === null!
             const denseLine = 'a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+\n';
-            const denseBig = denseLine.repeat(12_000); // > 2 MiB output arena, < 8 MiB hard cap
-            const resBig = await send(3, makeHighlightPayload(OP_HIGHLIGHT, 58, denseBig));
+            const denseBig = denseLine.repeat(12_000); // > 2 MiB output arena, < 8 MiB threshold
+            const pBig = send(4, makeHighlightPayload(OP_HIGHLIGHT, RUST_LANG_ID, denseBig));
+            const pFollowup = send(5, makeHighlightPayload(OP_HIGHLIGHT, RUST_LANG_ID, rustSrc));
+            const [resBig, resFollowup] = await Promise.all([pBig, pFollowup]);
             assert.equal(resBig.kind, WIRE_KIND_REPLY_OK);
             assert.ok(resBig.body.byteLength > 0);
-            // Allow post-send microtask re-instantiation to settle.
-            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(resFollowup.kind, WIRE_KIND_REPLY_OK, 'Concurrent queued job must not trap during re-instantiation');
+            assert.equal(resFollowup.fatal, false);
+            assert.deepEqual(resFollowup.body, wantRust);
             assert.equal(
                 instantiateCount,
-                2,
-                'Worker must re-instantiate from compiled module when linear memory exceeds 2 MiB',
+                3,
+                'Worker must re-instantiate one-shot instance once after linear memory exceeded 2 MiB',
             );
 
-            // 4. Subsequent normal job still matches bit-exact on the recycled fresh instance.
-            const resAfter = await send(4, makeHighlightPayload(OP_HIGHLIGHT, 58, rustSrc));
-            assert.equal(resAfter.kind, WIRE_KIND_REPLY_OK);
-            assert.deepEqual(resAfter.body, runDirectOneShot(58, rustSrc));
-            assert.equal(instantiateCount, 2);
-
-            // 5. Input exceeding the 8 MiB hard linear-memory cap returns ERR_OVER_MEMORY (non-fatal).
+            // 4. Input exceeding the 8 MiB memory threshold returns ERR_OVER_MEMORY (non-fatal).
             const hugeSrc = 'x'.repeat(WORKER_MAX_MEMORY_BYTES);
-            const resOom = await send(5, makeHighlightPayload(OP_HIGHLIGHT, 58, hugeSrc));
+            const resOom = await send(6, makeHighlightPayload(OP_HIGHLIGHT, RUST_LANG_ID, hugeSrc));
             assert.equal(resOom.kind, WIRE_KIND_REPLY_ERR);
             assert.equal(resOom.fatal, false);
             assert.equal(resOom.body[0], ERR_OVER_MEMORY);
 
-            // 6. Malformed payloads (plain lang 0, unknown opcode) return ERR_REJECTED non-fatally.
-            const resPlain = await send(6, makeHighlightPayload(OP_HIGHLIGHT, 0, 'x'));
+            // 5. Malformed payloads (plain lang 0, unknown opcode) return ERR_REJECTED non-fatally.
+            const resPlain = await send(7, makeHighlightPayload(OP_HIGHLIGHT, 0, 'x'));
             assert.equal(resPlain.kind, WIRE_KIND_REPLY_ERR);
             assert.equal(resPlain.fatal, false);
             assert.equal(resPlain.body[0], ERR_REJECTED);
 
-            const badOp = new Uint8Array([99, 58, 0, 0, 0, 0, 0, 0]);
-            const resBadOp = await send(7, badOp);
+            const badOp = new Uint8Array([99, RUST_LANG_ID, 0, 0, 0, 0, 0, 0]);
+            const resBadOp = await send(8, badOp);
             assert.equal(resBadOp.kind, WIRE_KIND_REPLY_ERR);
             assert.equal(resBadOp.body[0], ERR_REJECTED);
 
-            // 7. Terminate stops subsequent posts cleanly.
+            // 6. Terminate stops subsequent posts cleanly.
             terminateHighlightsWorker(handle);
             assert.equal(terminated, true);
             assert.equal(
-                postHighlightsWorkerRequest(handle, makeRw01Request(8, makeHighlightPayload(OP_HIGHLIGHT, 58, 'x'))),
+                postHighlightsWorkerRequest(handle, makeRw01Request(9, makeHighlightPayload(OP_HIGHLIGHT, RUST_LANG_ID, 'x'))),
                 false,
             );
         } finally {
@@ -374,7 +401,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm, recycles > 2 Mi
         }
     });
 
-    // 8. CSP-blocked Worker constructor revokes Blob URL and invokes onInitErr without throwing.
+    // 7. CSP-blocked Worker constructor revokes Blob URL and invokes onInitErr without throwing.
     const cspRevoked = [];
     await withGlobals({
         Blob: class MockBlob { constructor(parts) { this.text = parts.join(''); } },
@@ -401,7 +428,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm, recycles > 2 Mi
         assert.deepEqual(cspRevoked, ['blob:csp-test']);
     });
 
-    // 9. Missing Worker global falls back cleanly.
+    // 8. Missing Worker global falls back cleanly.
     await withGlobals({ Worker: undefined }, async () => {
         assert.equal(supportsHighlightsWorker(), false);
         let initErrCalled = false;
@@ -410,6 +437,5 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm, recycles > 2 Mi
         assert.equal(initErrCalled, true);
     });
 
-    // 10. Verify ERR_TRAPPED constant matches protocol spec.
     assert.equal(ERR_TRAPPED, 2);
 });
