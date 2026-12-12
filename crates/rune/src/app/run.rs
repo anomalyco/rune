@@ -189,11 +189,26 @@ impl<S: 'static> App<S> {
         }
     }
 
-    /// On web: the canvas sits inline in the page (`canvas_id` without `full_viewport`, or with
-    /// `fit_content_height`) rather than covering the viewport.
+    /// On web: whether the app targets a host-owned `<canvas>` via [`Self::canvas_id`] or
+    /// [`Self::canvas`].
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) fn has_web_canvas(&self) -> bool {
+        if self.canvas_id.is_some() {
+            return true;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return self.canvas.is_some();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        false
+    }
+
+    /// On web: the canvas sits inline in the page (`canvas_id` / `canvas` without `full_viewport`,
+    /// or with `fit_content_height`) rather than covering the viewport.
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     pub(crate) fn web_inline(&self) -> bool {
-        self.canvas_id.is_some() && (self.fit_content_height || !self.full_viewport)
+        self.has_web_canvas() && (self.fit_content_height || !self.full_viewport)
     }
 
     /// The state is boxed as soon as `init` returns it, and passed on as a pointer

@@ -3,12 +3,13 @@
 //! document title. An app started while the running one is quitting starts once it has gone,
 //! so a route can unmount Rune and mount it again in the same tick. Additional inline islands
 //! attach onto the running page event loop without restarting it.
-use std::cell::RefCell;
+use std::{cell::RefCell, time::Duration};
+use wasm_bindgen::JsCast;
 
 type Quitting = Box<dyn Fn() -> bool>;
 type Start = Box<dyn FnOnce() -> Result<(), String>>;
 type AttachIsland = Box<dyn FnMut(super::islands::PendingIsland) -> Result<(), String>>;
-type CanAttachInline = Box<dyn Fn(Option<&str>, bool, bool) -> Result<bool, String>>;
+type CanAttachInline = Box<dyn Fn(Option<&str>, Option<&web_sys::HtmlCanvasElement>, bool, bool) -> Result<bool, String>>;
 
 struct ActiveHost {
     attach: AttachIsland,
@@ -63,13 +64,18 @@ pub(super) fn set_host(attach: AttachIsland, can_attach_inline: CanAttachInline)
 
 /// Checks whether an incoming `App::try_run()` can attach as an inline island on the currently
 /// running non-quitting page host.
-pub(super) fn can_attach_inline(canvas_id: Option<&str>, embedded: bool, document: bool) -> Result<bool, String> {
+pub(super) fn can_attach_inline(
+    canvas_id: Option<&str>,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+    embedded: bool,
+    document: bool,
+) -> Result<bool, String> {
     PAGE.with_borrow(|page| {
         if page.live.as_ref().is_none_or(|quitting| quitting()) {
             return Ok(false);
         }
         match page.host.as_ref() {
-            Some(host) => (host.can_attach_inline)(canvas_id, embedded, document),
+            Some(host) => (host.can_attach_inline)(canvas_id, canvas, embedded, document),
             None => Ok(false),
         }
     })
@@ -278,4 +284,37 @@ impl Borrowed {
             }
         }
     }
+}
+
+/// Runs `f` once `delay` has passed, from the page's timer.
+pub(super) fn after(delay: Duration, f: impl FnOnce() + 'static) {
+    let callback = wasm_bindgen::closure::Closure::once_into_js(f);
+    if let Some(window) = web_sys::window() {
+        window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), delay.as_millis().min(i32::MAX as u128) as i32).ok();
+    }
+}
+
+/// Yields one browser macrotask (`setTimeout(0)`), letting the browser paint and handle input
+/// before the next synchronous step runs.
+pub(super) async fn yield_turn() {
+    sleep_turn(Duration::ZERO).await;
+}
+
+/// Waits `delay` on the browser's timer queue before resuming the async task.
+pub(super) async fn sleep_turn(delay: Duration) {
+    let ms = delay.as_millis().min(i32::MAX as u128) as i32;
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let Some(window) = web_sys::window() else {
+            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            return;
+        };
+        let done = resolve.clone();
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+        });
+        if window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms).is_err() {
+            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+        }
+    });
+    wasm_bindgen_futures::JsFuture::from(promise).await.ok();
 }

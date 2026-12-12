@@ -216,6 +216,8 @@ pub struct App<S: 'static> {
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
     pub(crate) canvas_id: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(crate) full_viewport: bool,
     pub(crate) fit_content_height: bool,
     pub(crate) resize_anchor: crate::ResizeAnchor,
@@ -359,6 +361,8 @@ impl<S: 'static> App<S> {
             compositor: None,
             window_options: crate::WindowOptions::default(),
             canvas_id: None,
+            #[cfg(target_arch = "wasm32")]
+            canvas: None,
             full_viewport: false,
             fit_content_height: false,
             resize_anchor: crate::ResizeAnchor::TopLeft,

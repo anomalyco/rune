@@ -1,7 +1,6 @@
 //! Single-threaded browser shell. GPU initialization yields to the browser; winit owns
 //! demand-driven rAF and its device-pixel-content-box ResizeObserver (with DPR fallback).
-use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
-use wasm_bindgen::JsCast;
+use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}};
 use winit::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::web::{EventLoopExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
 use crate::{App, Env, app::SharedCore, time::Instant};
@@ -10,6 +9,7 @@ use app::{PendingApp, TypedWebApp, WebApp};
 use gpu::Draw;
 
 mod app;
+mod canvas;
 mod cpu_canvas;
 #[cfg(debug_assertions)]
 mod dev_state;
@@ -48,12 +48,17 @@ pub(crate) use rune_text::segmenter;
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
-pub use islands::mount_island;
+pub use islands::{mount_canvas, mount_island};
+pub use location::{current_url, open_url, open_url_same_tab, push_url, replace_url};
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
 pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
+pub(crate) use canvas::CanvasTarget;
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
+pub(crate) use location::{push_url_resolved, replace_url_resolved};
+use canvas::{error, error_with_options};
+use page::{after, sleep_turn, yield_turn};
 
 thread_local! {
     static INSETS: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
@@ -83,76 +88,6 @@ pub fn font_url_now(url: &str) {
 }
 
 pub use full_faces::{register_lazy_font, register_lazy_font_for, register_lazy_font_with};
-
-/// Open an HTTP(S) or mail link in a new browser tab. Call from a user input handler;
-/// browser popup policy applies. The new page receives no opener or referrer. An error when
-/// no click or key press is active, as browsers block the tab then; a tab blocked otherwise
-/// can't be seen, since the browser never hands back a tab opened without an opener.
-pub fn open_url(url: &str) -> Result<(), String> {
-    let url = crate::open_url::check(url).map_err(|e| e.to_string())?;
-    match platform::open_link(&url) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("the browser blocks new tabs outside a click or key press".into()),
-        Err(e) => Err(format!("{e:?}")),
-    }
-}
-
-/// Open a link in this tab, as `Tx::open_url_same_tab` does: a link on the page's origin goes
-/// to the app's `App::same_tab_router` first, and the browser loads it with `location.assign`
-/// unless the router handled it. A link without a scheme (`/notes/42`) is relative to the page.
-pub fn open_url_same_tab(url: &str) -> Result<(), String> {
-    let url = crate::open_url::check_same_tab(url).map_err(|e| e.to_string())?;
-    let resolved = platform::resolve_link(&url).map_err(|e| format!("{e:?}"))?;
-    let href = resolved.get(0).as_string().unwrap_or_default();
-    if resolved.get(1).is_truthy() && page::route(&href) {
-        let synced = platform::sync_location();
-        if !synced.is_empty() {
-            page::sync_url(&synced);
-        }
-        return Ok(());
-    }
-    platform::assign_link(&href).map_err(|e| format!("{e:?}"))
-}
-
-/// The browser page's current URL (`window.location.href`), or `None` when unavailable.
-///
-/// Safe to call at startup (for example inside `App::init` for deep links) or outside a view.
-/// Inside a view, prefer [`Cx::current_url`](crate::Cx::current_url), which stays synchronized
-/// across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url` and rebuilds views and
-/// memos automatically.
-pub fn current_url() -> Option<String> {
-    let href = platform::current_url();
-    (!href.is_empty()).then_some(href)
-}
-
-pub(crate) fn push_url_resolved(url: &str) -> Result<String, String> {
-    let url = crate::open_url::check_history_url(url).map_err(|e| e.to_string())?;
-    let href = platform::push_url(&url).map_err(|e| format!("{e:?}"))?;
-    page::sync_url(&href);
-    Ok(href)
-}
-
-pub(crate) fn replace_url_resolved(url: &str) -> Result<String, String> {
-    let url = crate::open_url::check_history_url(url).map_err(|e| e.to_string())?;
-    let href = platform::replace_url(&url).map_err(|e| format!("{e:?}"))?;
-    page::sync_url(&href);
-    Ok(href)
-}
-
-/// Pushes a same-origin URL onto browser history via `history.pushState` and synchronizes
-/// [`Cx::current_url`](crate::Cx::current_url) without re-firing `App::on_url_change`.
-/// Rejects malformed, non-HTTP(S), and cross-origin URLs cleanly (catching `SecurityError`).
-pub fn push_url(url: &str) -> Result<(), String> {
-    push_url_resolved(url).map(|_| ())
-}
-
-/// Replaces the current browser history entry with a same-origin URL via `history.replaceState`
-/// and synchronizes [`Cx::current_url`](crate::Cx::current_url) without re-firing
-/// `App::on_url_change`. Rejects malformed, non-HTTP(S), and cross-origin URLs cleanly (catching
-/// `SecurityError`).
-pub fn replace_url(url: &str) -> Result<(), String> {
-    replace_url_resolved(url).map(|_| ())
-}
 
 #[derive(Clone, Copy)]
 enum Wake {
@@ -206,22 +141,42 @@ fn cpu_first_asked() -> Option<String> {
     js_sys::Reflect::get(&js_sys::global(), &"RUNE_CPU_FIRST".into()).ok().and_then(|v| v.as_string())
 }
 
-pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     panic_hook::install();
-    if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
-        let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
-        let control = crate::app::IslandControl::new(canvas_id.clone());
-        let pending = islands::pending_from_app(canvas_id.clone(), canvas_id, app, control, true)?;
+    let inline = app.web_inline() && !app.web_document;
+    let target = canvas::CanvasTarget::from_app(&mut app);
+    let resolved_canvas = target.as_ref().map(canvas::CanvasTarget::resolve).transpose()?;
+    if inline
+        && target.is_some()
+        && page::can_attach_inline(
+            target.as_ref().and_then(canvas::CanvasTarget::registry_canvas_id),
+            resolved_canvas.as_ref(),
+            true,
+            false,
+        )?
+    {
+        let target = target.expect("inline canvas target");
+        let display_id = target.display_canvas_id();
+        let control = crate::app::IslandControl::new(display_id.clone());
+        let window_key = web_math::islands::window_key_for_island(&display_id, control.id());
+        let pending = islands::pending_from_app_resolved(
+            target,
+            resolved_canvas.expect("resolved inline canvas"),
+            window_key,
+            app,
+            control,
+            true,
+        )?;
         if let Ok(res) = page::try_attach_island(pending) {
             return res;
         }
         return Err("failed to attach inline island to active web event loop".into());
     }
-    run_pending(TypedWebApp::pending(app)?)
+    run_pending(TypedWebApp::pending(app, target, resolved_canvas)?)
 }
 
 /// Starts a shared browser event loop in island-only mode (no primary full-page app) when
-/// `web::mount_island` is called before any `App::run`.
+/// `web::mount_island` or `web::mount_canvas` is called before any `App::run`.
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
     panic_hook::install();
     #[cfg(feature = "web-video")]
@@ -231,7 +186,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     let proxy = event_loop.create_proxy();
     let shared = Arc::new(SharedCore::default());
     let app_woken = crate::window::WakeGate::new();
-    let islands = islands::IslandManager::new(None, false, true);
+    let islands = islands::IslandManager::new(None, None, false, true);
     islands.enqueue(first)?;
     islands.install_page_host(&proxy);
     page::set_url_wake(proxy.clone());
@@ -284,7 +239,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let app_woken = crate::window::WakeGate::new();
     let wake = proxy.clone();
     shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
-    let islands = islands::IslandManager::new(app.canvas_id.clone(), true, app.embedded);
+    let islands = islands::IslandManager::new(app.canvas_id.clone(), app.canvas.clone(), true, app.embedded);
     for extra in std::mem::take(&mut app.initial_windows) {
         islands.enqueue(extra)?;
     }
@@ -469,53 +424,6 @@ impl Running {
     }
 }
 
-/// Reports `message` to the console, and on screen in a `<pre data-rune-error>` unless the app is
-/// a `web_document` with `--html` static HTML (`[data-rune-static]`). Fatal GPU fallback paths use
-/// [`error_with_options`] to also suppress the overlay when the host handles `runegpufallback` or
-/// `App::on_gpu_fallback`.
-fn error(message: &str, target: Option<&web_sys::HtmlCanvasElement>, embedded: bool, document: bool) {
-    error_with_options(message, target, embedded, document, false, false, false, false);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn error_with_options(
-    message: &str,
-    target: Option<&web_sys::HtmlCanvasElement>,
-    embedded: bool,
-    document: bool,
-    fallback_prevented: bool,
-    canvas_hidden_before: bool,
-    canvas_hidden_after: bool,
-    quitting: bool,
-) {
-    web_sys::console::error_1(&message.into());
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-    let has_static_html = document && doc.query_selector("[data-rune-static]").ok().flatten().is_some();
-    if !web_math::gpu_recovery::should_show_error_overlay(web_math::gpu_recovery::ErrorOverlayContext {
-        document,
-        has_static_html,
-        fallback_prevented,
-        canvas_hidden_before,
-        canvas_hidden_after,
-        quitting,
-    }) {
-        return;
-    }
-    if let Ok(label) = doc.create_element("pre") {
-        label.set_attribute("data-rune-error", "").ok();
-        label.set_text_content(Some(message));
-        if embedded && let Some(canvas) = target && let Some(parent) = canvas.parent_element() {
-            label.set_attribute("style", "margin:0;padding:16px;white-space:pre-wrap;background:Canvas;color:CanvasText;border:1px solid #444;border-radius:8px").ok();
-            parent.insert_before(&label, Some(canvas)).ok();
-            return;
-        }
-        if let Some(body) = doc.body() {
-            label.set_attribute("style", "position:fixed;inset:0;z-index:1;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText").ok();
-            body.append_child(&label).ok();
-        }
-    }
-}
-
 impl Browser {
     fn end(&self, event_loop: &ActiveEventLoop) {
         if let Some(r) = &mut *self.running.borrow_mut() {
@@ -549,6 +457,7 @@ impl Browser {
         }
         std::mem::take(&mut self.borrowed).give_back();
         self.islands.registry.borrow_mut().retire_primary();
+        self.islands.elements.borrow_mut().retire_primary();
         if self.islands.should_exit_loop() {
             self.end(event_loop);
         }
@@ -848,37 +757,4 @@ impl Browser {
             self.request_primary_redraw();
         }
     }
-}
-
-/// Runs `f` once `delay` has passed, from the page's timer.
-fn after(delay: Duration, f: impl FnOnce() + 'static) {
-    let callback = wasm_bindgen::closure::Closure::once_into_js(f);
-    if let Some(window) = web_sys::window() {
-        window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), delay.as_millis().min(i32::MAX as u128) as i32).ok();
-    }
-}
-
-/// Yields one browser macrotask (`setTimeout(0)`), letting the browser paint and handle input
-/// before the next synchronous step runs.
-async fn yield_turn() {
-    sleep_turn(Duration::ZERO).await;
-}
-
-/// Waits `delay` on the browser's timer queue before resuming the async task.
-async fn sleep_turn(delay: Duration) {
-    let ms = delay.as_millis().min(i32::MAX as u128) as i32;
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        let Some(window) = web_sys::window() else {
-            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-            return;
-        };
-        let done = resolve.clone();
-        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-            done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-        });
-        if window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms).is_err() {
-            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-        }
-    });
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok();
 }

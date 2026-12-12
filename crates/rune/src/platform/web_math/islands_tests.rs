@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::{App, AppSpec, Cx, El, Env, Tx, WebIsland, col, el, text};
-use super::{IslandRegistry, SharedIslandDefaults, SharedIslandRuntime};
+use super::{IslandRegistry, SharedIslandDefaults, SharedIslandRuntime, window_key_for_island};
 
 #[derive(Default)]
 struct CounterState {
@@ -486,4 +486,91 @@ fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b
     assert_eq!(island_a.state.state.borrow().shared, 1);
     assert_eq!(notifies.get(), 1, "shared action in same frame must notify sibling island");
     assert!(island_b.sync_from_shared());
+}
+
+#[test]
+fn window_key_for_island_preserves_canvas_id_and_synthesizes_when_blank() {
+    assert_eq!(window_key_for_island("chart", 7), "chart");
+    assert_eq!(window_key_for_island("", 42), "canvas-42");
+    assert_eq!(window_key_for_island("   ", 9), "canvas-9");
+}
+
+#[test]
+fn island_registry_supports_element_mounts_alongside_id_mounts_without_false_id_collisions() {
+    // Primary mounted via direct HtmlCanvasElement (no global ID claimed) stays inline.
+    let mut reg = IslandRegistry::new(None, true, true);
+    assert!(reg.can_attach_inline_element(true, false));
+    assert!(!reg.can_attach_inline_element(false, false), "full-viewport app does not attach");
+    assert!(!reg.can_attach_inline_element(true, true), "web_document does not attach");
+    assert!(reg.can_attach_inline_app(Some("chart"), true, false).unwrap());
+
+    // Two direct-element islands (e.g. Web Components with duplicate local id="chart" inside
+    // separate shadow roots) both register cleanly without claiming the global "chart" ID.
+    assert!(reg.register_target(10, None).is_ok());
+    assert!(reg.register_target(11, None).is_ok());
+    assert!(!reg.has_canvas("chart"), "element mounts do not claim global IDs");
+
+    // An ID-targeted island can still claim "chart" (for example in light DOM) once.
+    assert!(reg.register_target(12, Some("chart")).is_ok());
+    assert!(reg.register_target(13, Some("chart")).is_err(), "duplicate ID mount still rejected");
+
+    // Retiring primary and unregistering the ID island keeps the loop alive while element
+    // islands remain mounted.
+    reg.retire_primary();
+    assert!(reg.unregister(12));
+    assert!(!reg.has_canvas("chart"));
+    assert!(!reg.should_exit_loop(), "element islands still keep loop alive");
+
+    assert!(reg.unregister(10));
+    assert!(!reg.should_exit_loop());
+    assert!(reg.unregister(11));
+    assert!(reg.should_exit_loop(), "loop exits once last element island unmounts");
+}
+
+#[test]
+fn shared_web_island_without_id_synthesizes_deterministic_window_key() {
+    fn view(_s: &CounterState, cx: &mut Cx<CounterState>) -> El {
+        el().key(cx.window_key().unwrap_or("missing").to_owned()).w(100.0).h(40.0)
+    }
+    let spec = AppSpec::new("Web", (100.0, 40.0), CounterState::default, view);
+    let app = App::new(spec);
+    let wake: crate::Waker = Arc::new(|| {});
+    let (rt, shared, _, _, spec_fonts) = crate::platform::web_math::start_web_runtime(
+        app,
+        (100.0, 40.0),
+        Env::new(false, 1.0),
+        wake.clone(),
+        wake.clone(),
+    );
+    let defaults = SharedIslandDefaults {
+        fonts: spec_fonts,
+        families: ("", ""),
+        srgb_blend: false,
+        test_id_attribute: None,
+        web_automation: false,
+        keep_awake: false,
+    };
+    let primary = SharedIslandRuntime::from_primary(
+        rt,
+        shared,
+        defaults,
+        #[cfg(debug_assertions)]
+        None,
+    );
+    let (state, defaults) = primary.sibling_blueprint();
+    let island = WebIsland::new("", view);
+    let synthetic_key = window_key_for_island(island.canvas_id(), 17);
+    assert_eq!(synthetic_key, "canvas-17");
+    let mut sibling = SharedIslandRuntime::new_sibling(
+        state,
+        defaults,
+        &island,
+        &synthetic_key,
+        (100.0, 40.0),
+        Env::new(false, 1.0),
+        wake,
+    );
+    assert_eq!(sibling.rt().window_key(), Some("canvas-17"));
+    sibling.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    assert!(sibling.rt().find("canvas-17").is_some());
 }

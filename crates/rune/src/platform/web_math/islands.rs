@@ -132,6 +132,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         state: Rc<SharedStateCell<S>>,
         defaults: SharedIslandDefaults,
         island: &WebIsland<S>,
+        window_key: &str,
         viewport: (f32, f32),
         env: Env,
         live_wake: Waker,
@@ -141,7 +142,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
-        core.set_window_key(Some(&island.canvas_id));
+        core.set_window_key(Some(window_key));
         core.set_srgb_blend(defaults.srgb_blend);
         core.host.test_id_attribute = defaults.test_id_attribute.clone();
         core.set_subtree_capture_hosted(true);
@@ -179,7 +180,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
         live_wake: Waker,
     ) -> Self {
         let (state, defaults) = self.sibling_blueprint();
-        Self::new_sibling(state, defaults, island, viewport, env, live_wake)
+        let key = window_key_for_island(&island.canvas_id, 0);
+        Self::new_sibling(state, defaults, island, &key, viewport, env, live_wake)
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -350,14 +352,24 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 }
 
-/// Pure-Rust registry tracking mounted web canvas IDs, duplicate-canvas rejection, and whether
-/// the shared browser event loop still has any live canvas keeping it alive.
+/// Returns a deterministic non-empty internal `window_key` for a web island, synthesizing
+/// `canvas-{island_id}` when the underlying `<canvas>` has no HTML `id`.
+pub(crate) fn window_key_for_island(canvas_id: &str, island_id: u64) -> String {
+    if canvas_id.trim().is_empty() {
+        format!("canvas-{island_id}")
+    } else {
+        canvas_id.to_owned()
+    }
+}
+
+/// Pure-Rust registry tracking mounted web canvas IDs, direct-element islands, duplicate-canvas
+/// rejection, and whether the shared browser event loop still has any live canvas keeping it alive.
 #[derive(Default)]
 pub(crate) struct IslandRegistry {
     primary_canvas: Option<String>,
     primary_alive: bool,
     primary_inline: bool,
-    islands: Vec<(u64, String)>,
+    islands: Vec<(u64, Option<String>)>,
 }
 
 impl IslandRegistry {
@@ -380,20 +392,42 @@ impl IslandRegistry {
 
     pub(crate) fn has_canvas(&self, canvas_id: &str) -> bool {
         (self.primary_alive && self.primary_canvas.as_deref() == Some(canvas_id))
-            || self.islands.iter().any(|(_, id)| id == canvas_id)
+            || self.islands.iter().any(|(_, id)| id.as_deref() == Some(canvas_id))
     }
 
-    /// Registers a new island on `canvas_id`, rejecting blank or duplicate IDs.
+    /// Registers a new ID-targeted island on `canvas_id`, rejecting blank or duplicate IDs.
     pub(crate) fn register(&mut self, island_id: u64, canvas_id: &str) -> Result<(), String> {
         Self::validate_canvas_id(canvas_id)?;
         if self.has_canvas(canvas_id) {
             return Err(already_mounted(canvas_id));
         }
-        self.islands.push((island_id, canvas_id.to_owned()));
+        self.islands.push((island_id, Some(canvas_id.to_owned())));
         Ok(())
     }
 
-    /// Unregisters an island on unmount, freeing its `canvas_id` for future remounts.
+    /// Registers an element-targeted island without claiming a global string ID, allowing
+    /// multiple Web Components to reuse local IDs across separate shadow roots while live DOM
+    /// identity prevents mounting the same `<canvas>` twice.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn register_element(&mut self, island_id: u64) {
+        if !self.islands.iter().any(|(id, _)| *id == island_id) {
+            self.islands.push((island_id, None));
+        }
+    }
+
+    /// Registers an island by optional global string ID (`Some(id)`) or direct element (`None`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn register_target(&mut self, island_id: u64, canvas_id: Option<&str>) -> Result<(), String> {
+        match canvas_id {
+            Some(id) => self.register(island_id, id),
+            None => {
+                self.register_element(island_id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Unregisters an island on unmount, freeing its `canvas_id` (if any) for future remounts.
     pub(crate) fn unregister(&mut self, island_id: u64) -> bool {
         let before = self.islands.len();
         self.islands.retain(|(id, _)| *id != island_id);
@@ -407,7 +441,6 @@ impl IslandRegistry {
         self.primary_canvas = None;
     }
 
-
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn primary_alive(&self) -> bool {
         self.primary_alive
@@ -418,18 +451,15 @@ impl IslandRegistry {
         !self.primary_alive && self.islands.is_empty()
     }
 
-    /// Decides whether an incoming `App::try_run()` call can attach as an inline island on the
-    /// currently running event loop instead of returning `BUSY`.
+    /// Decides whether an incoming ID-targeted `App::try_run()` call can attach as an inline
+    /// island on the currently running event loop instead of returning `BUSY`.
     pub(crate) fn can_attach_inline_app(
         &self,
         canvas_id: Option<&str>,
         embedded: bool,
         document: bool,
     ) -> Result<bool, String> {
-        if !embedded || document {
-            return Ok(false);
-        }
-        if self.primary_alive && !self.primary_inline {
+        if !self.can_attach_inline_element(embedded, document) {
             return Ok(false);
         }
         let Some(id) = canvas_id else {
@@ -440,6 +470,12 @@ impl IslandRegistry {
             return Err(already_mounted(id));
         }
         Ok(true)
+    }
+
+    /// Decides whether an incoming element-targeted `App::canvas(el).try_run()` call can attach
+    /// onto the currently running inline event loop instead of returning `BUSY`.
+    pub(crate) fn can_attach_inline_element(&self, embedded: bool, document: bool) -> bool {
+        embedded && !document && (!self.primary_alive || self.primary_inline)
     }
 }
 

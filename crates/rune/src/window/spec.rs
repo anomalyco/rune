@@ -99,6 +99,14 @@ impl<S: 'static> WindowSpec<S> {
     pub fn initial_saved_state(&self) -> Option<&[u8]> {
         self.app.initial_saved_state()
     }
+
+    /// Mount this window directly onto an existing `<canvas>` element on web, like
+    /// [`App::canvas`]. Supports closed `ShadowRoot`s and canvases without an HTML `id`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn canvas(mut self, canvas: web_sys::HtmlCanvasElement) -> Self {
+        self.app = self.app.canvas(canvas);
+        self
+    }
     forward_app_builders! {
         /// Configure this window's frame, including headless traffic-light placement.
         chrome(chrome: crate::Chrome);

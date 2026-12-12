@@ -10258,3 +10258,374 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
     assert.equal(bridge.takeWheelMeta(fit.h, 0, -90, out), false, 'destroy must clear queued wheel metadata');
     void win;
 });
+class FakeShadowRoot extends FakeNode {
+    constructor(host, mode = 'open') {
+        super('#shadow-root');
+        this.nodeType = 11;
+        this.host = host;
+        this.mode = mode;
+        this.activeElement = null;
+        this.fullscreenElement = null;
+        this.pointerLockElement = null;
+        if (mode === 'open') host.shadowRoot = this;
+        else host.shadowRoot = null;
+    }
+
+    _attachChild(node, index = this.children.length) {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        node.parentElement = null;
+        this.children.splice(index, 0, node);
+        const wire = cur => {
+            cur.getRootNode = () => this;
+            cur.after = sib => {
+                const parent = cur.parentNode ?? cur.parentElement;
+                if (!parent) return;
+                const pos = parent.children.indexOf(cur);
+                if (parent instanceof FakeShadowRoot) {
+                    parent._attachChild(sib, pos >= 0 ? pos + 1 : parent.children.length);
+                } else {
+                    parent.insertBefore(sib, pos >= 0 ? (parent.children[pos + 1] ?? null) : null);
+                    wire(sib);
+                }
+            };
+            cur.remove = () => {
+                const parent = cur.parentNode ?? cur.parentElement;
+                if (!parent) return;
+                if (this.activeElement && cur.contains(this.activeElement)) {
+                    this.activeElement = null;
+                    if (globalThis.document?.activeElement === this.host) {
+                        globalThis.document.activeElement = globalThis.document.body;
+                    }
+                }
+                const i = parent.children.indexOf(cur);
+                if (i >= 0) parent.children.splice(i, 1);
+                cur.parentNode = null;
+                cur.parentElement = null;
+            };
+            cur.focus = () => {
+                if (cur._inert) return;
+                const prevShadow = this.activeElement;
+                const prevDoc = globalThis.document.activeElement;
+                if (prevShadow === cur && prevDoc === this.host) return;
+                this.activeElement = cur;
+                globalThis.document.activeElement = this.host;
+                if (prevShadow && prevShadow !== cur) prevShadow.dispatchEvent({ type: 'blur' });
+                else if (prevDoc && prevDoc !== this.host && prevDoc !== cur) prevDoc.dispatchEvent({ type: 'blur' });
+                if (cur.onFocus) cur.onFocus();
+                // Real browser focusin: shadow root sees real target; document sees composedPath
+                // (open: real target; closed: retargeted to shadow host).
+                this.dispatchEvent({
+                    type: 'focusin',
+                    target: cur,
+                    composedPath: () => [cur, this, this.host, globalThis.document.body, globalThis.document],
+                });
+                globalThis.document.dispatchEvent({
+                    type: 'focusin',
+                    target: this.host,
+                    composedPath: () => this.mode === 'open'
+                        ? [cur, this, this.host, globalThis.document.body, globalThis.document]
+                        : [this.host, globalThis.document.body, globalThis.document],
+                });
+            };
+            cur.blur = () => {
+                if (this.activeElement !== cur) return;
+                this.activeElement = null;
+                if (globalThis.document?.activeElement === this.host) {
+                    globalThis.document.activeElement = globalThis.document.body;
+                }
+                cur.dispatchEvent({ type: 'blur' });
+            };
+            for (const ch of cur.children) wire(ch);
+        };
+        wire(node);
+        return node;
+    }
+
+    append(...nodes) {
+        for (const node of nodes) this._attachChild(node);
+    }
+
+    insertBefore(node, ref) {
+        const i = ref ? this.children.indexOf(ref) : -1;
+        return this._attachChild(node, i >= 0 ? i : this.children.length);
+    }
+
+    getElementById(id) {
+        return this.querySelectorAll(`[id]`).find(el => el.id === id) ?? null;
+    }
+}
+
+test('open ShadowRoot direct-child canvas (parentElement === null) scopes layers, ResizeObserver, styles, and fullscreenTarget to shadow root', () => {
+    const { doc, body } = installDom();
+    const prevShadowRoot = globalThis.ShadowRoot;
+    const prevRO = globalThis.ResizeObserver;
+    const prevGetComputedStyle = globalThis.getComputedStyle;
+    const prevGetSelection = globalThis.getSelection;
+    const observed = [];
+    let roCallback = null;
+    Object.defineProperty(globalThis, 'ShadowRoot', { value: FakeShadowRoot, configurable: true });
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+        value: class FakeResizeObserver {
+            constructor(cb) { roCallback = cb; }
+            observe(el) { observed.push(el); }
+            disconnect() { observed.length = 0; }
+        },
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: el => ({ position: el.style.position || 'static', direction: 'ltr' }),
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'getSelection', {
+        value: () => ({ removeAllRanges() {}, addRange() {} }),
+        configurable: true,
+    });
+    doc.createRange = () => ({ selectNodeContents() {} });
+
+    try {
+        const host = doc.createElement('x-rune-card');
+        let fullscreenRequestedOn = null;
+        host.requestFullscreen = () => { fullscreenRequestedOn = host; };
+        body.append(host);
+        const shadow = new FakeShadowRoot(host, 'open');
+        const canvas = doc.createElement('canvas');
+        canvas.id = 'panel';
+        canvas.offsetWidth = 320;
+        canvas.offsetHeight = 180;
+        canvas.offsetLeft = 4;
+        canvas.offsetTop = 6;
+        shadow.append(canvas);
+        assert.equal(canvas.parentElement, null, 'direct child of ShadowRoot has parentElement === null');
+        assert.equal(canvas.parentNode, shadow);
+
+        const events = [];
+        const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false);
+        try {
+            assert.equal(h.inShadow, true);
+            assert.equal(h.root, shadow);
+            assert.equal(host.style.position, 'relative', 'static shadow host promoted to position:relative');
+            assert.equal(h.a11y.parentNode, shadow, 'a11y mirror mounted inside ShadowRoot');
+            assert.equal(h.a11y.parentElement, null);
+            assert.match(h.a11y.style.cssText, /position:absolute/, 'a11y uses absolute positioning, not fixed on document.body');
+            assert.equal(h.textarea.parentNode, shadow, 'hidden textarea scoped inside ShadowRoot');
+            assert.equal(h.form.parentNode, shadow, 'hidden form scoped inside ShadowRoot');
+            assert.ok(!body.children.includes(h.a11y), 'a11y must not leak into document.body');
+            assert.ok(!body.children.includes(h.textarea), 'textarea must not leak into document.body');
+            assert.ok(!body.children.includes(h.form), 'form must not leak into document.body');
+
+            // ResizeObserver attached despite parentElement === null and syncs box dimensions.
+            assert.deepEqual(observed, [canvas], 'ResizeObserver must observe direct-child shadow canvas');
+            assert.equal(h.a11y.style.width, '320px');
+            assert.equal(h.a11y.style.height, '180px');
+            canvas.offsetWidth = 480;
+            canvas.offsetHeight = 240;
+            roCallback?.();
+            assert.equal(h.a11y.style.width, '480px');
+            assert.equal(h.a11y.style.height, '240px');
+
+            // Web images, native views + nativeViewStyle, and live region all mount inside ShadowRoot.
+            bridge.syncWebImages(h, JSON.stringify([{ id: 'img1', u: 'https://example.test/a.png', r: [0, 0, 100, 50], o: 1 }]));
+            assert.equal(h.webImages.parentNode, shadow, 'webImages layer inserted into ShadowRoot');
+            assert.ok(!body.children.includes(h.webImages));
+
+            const nvClip = doc.createElement('div');
+            const nvContainer = doc.createElement('div');
+            bridge.attachNativeView(h, 'nv-1', nvClip, nvContainer);
+            bridge.syncNativeViews(h, JSON.stringify([{ id: 'nv-1', c: [0, 0, 120, 60], i: [0, 0, 120, 60], z: 1 }]));
+            assert.equal(h.nativeViews.parentNode, shadow, 'nativeViews layer inserted into ShadowRoot');
+            assert.equal(h.nativeViewStyle.parentNode, shadow, 'nativeViewStyle scoped inside ShadowRoot');
+            assert.ok(!doc.head.children.includes(h.nativeViewStyle));
+
+            // Fullscreen target resolves to shadow.host when canvas.parentElement is null.
+            bridge.setFullScreen(h, true);
+            assert.equal(fullscreenRequestedOn, host, 'setFullScreen targets shadow.host for direct-child canvas');
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(shadow.children.includes(h.a11y), false, 'destroy removes a11y from ShadowRoot');
+        assert.equal(shadow.children.includes(h.textarea), false, 'destroy removes textarea from ShadowRoot');
+        assert.equal(shadow.children.includes(h.form), false, 'destroy removes form from ShadowRoot');
+        assert.equal(shadow.children.includes(h.nativeViewStyle), false, 'destroy removes nativeViewStyle from ShadowRoot');
+    } finally {
+        if (prevShadowRoot === undefined) delete globalThis.ShadowRoot;
+        else Object.defineProperty(globalThis, 'ShadowRoot', { value: prevShadowRoot, configurable: true });
+        if (prevRO === undefined) delete globalThis.ResizeObserver;
+        else Object.defineProperty(globalThis, 'ResizeObserver', { value: prevRO, configurable: true });
+        Object.defineProperty(globalThis, 'getComputedStyle', { value: prevGetComputedStyle, configurable: true });
+        if (prevGetSelection === undefined) delete globalThis.getSelection;
+        else Object.defineProperty(globalThis, 'getSelection', { value: prevGetSelection, configurable: true });
+    }
+});
+
+test('closed ShadowRoot handles text input focus, selection, copy, contextmenu, and intra/cross-root blur reconciliation', async () => {
+    const { doc, body } = installDom();
+    const prevShadowRoot = globalThis.ShadowRoot;
+    Object.defineProperty(globalThis, 'ShadowRoot', { value: FakeShadowRoot, configurable: true });
+    doc.hasFocus = () => true;
+
+    try {
+        const host = doc.createElement('x-closed-editor');
+        const outsideInput = doc.createElement('input');
+        body.append(host, outsideInput);
+        const shadow = new FakeShadowRoot(host, 'closed');
+        assert.equal(host.shadowRoot, null, 'closed shadow root is not exposed on host.shadowRoot');
+
+        const innerBtn = doc.createElement('button');
+        const canvas = doc.createElement('canvas');
+        shadow.append(innerBtn, canvas);
+
+        const events = [];
+        const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false);
+        try {
+            // Focus text input inside closed ShadowRoot: document.activeElement retargets to host,
+            // while shadow.activeElement is h.textarea.
+            bridge.sync(h, 'editor', 'hello world', 0, 0, 5, false);
+            bridge.activate(h);
+            await Promise.resolve();
+            assert.equal(shadow.activeElement, h.textarea);
+            assert.equal(doc.activeElement, host, 'document.activeElement is retargeted to shadow host');
+            assert.equal(h.domFocused, true, 'activate must see focus via shadow.activeElement');
+            assert.deepEqual(events.filter(e => e.kind === 'field_blur'), [], 'retargeted document focusin on host must NOT falsely blur active shadow field');
+
+            // Selection change on h.textarea succeeds inside closed ShadowRoot.
+            events.length = 0;
+            h.textarea.selectionStart = 1;
+            h.textarea.selectionEnd = 4;
+            h.textarea.selectionDirection = 'forward';
+            h.textarea.dispatchEvent({ type: 'select' });
+            await Promise.resolve();
+            assert.equal(events.some(e => e.kind === 'selection' && e.anchor === 1 && e.focus === 4), true, 'selection update must pass activeElementIn check inside closed ShadowRoot');
+
+            // Moving focus to sibling button INSIDE the closed ShadowRoot fires shadow focusin -> field_blur.
+            events.length = 0;
+            innerBtn.focus();
+            await Promise.resolve();
+            assert.equal(shadow.activeElement, innerBtn);
+            assert.deepEqual(events.filter(e => e.kind === 'field_blur'), [{ kind: 'field_blur', key: 'editor' }], 'intra-shadow focus move must emit field_blur');
+
+            // Re-focus text field, then move focus OUTSIDE to light-DOM input -> field_blur.
+            events.length = 0;
+            bridge.activate(h);
+            await Promise.resolve();
+            assert.equal(shadow.activeElement, h.textarea);
+            shadow.activeElement = null;
+            outsideInput.focus();
+            doc.dispatchEvent({ type: 'focusin', target: outsideInput, composedPath: () => [outsideInput, body, doc] });
+            await Promise.resolve();
+            assert.deepEqual(events.filter(e => e.kind === 'field_blur'), [{ kind: 'field_blur', key: 'editor' }], 'cross-root focus move to light DOM must emit field_blur');
+
+            // Read-only El::selectable copy succeeds when canvas holds focus inside closed ShadowRoot.
+            bridge.sync(h, '', '', 0, 0, 0, false);
+            bridge.syncCopy(h, 'copied from shadow');
+            canvas.focus();
+            assert.equal(shadow.activeElement, canvas);
+            assert.equal(doc.activeElement, host);
+            let copied = null;
+            let copyPrevented = false;
+            doc.dispatchEvent({
+                type: 'copy',
+                target: host,
+                composedPath: () => [host, body, doc],
+                clipboardData: { setData(mime, data) { if (mime === 'text/plain') copied = data; } },
+                preventDefault() { copyPrevented = true; },
+            });
+            assert.equal(copyPrevented, true);
+            assert.equal(copied, 'copied from shadow');
+
+            // contextmenu on canvas inside closed ShadowRoot is intercepted via shadow listener.
+            let ctxPrevented = false;
+            shadow.dispatchEvent({
+                type: 'contextmenu',
+                target: canvas,
+                button: 2,
+                composedPath: () => [canvas, shadow, host, body, doc],
+                preventDefault() { ctxPrevented = true; },
+            });
+            assert.equal(ctxPrevented, true, 'contextmenu on canvas inside closed ShadowRoot must be intercepted');
+        } finally {
+            bridge.destroy(h);
+        }
+    } finally {
+        if (prevShadowRoot === undefined) delete globalThis.ShadowRoot;
+        else Object.defineProperty(globalThis, 'ShadowRoot', { value: prevShadowRoot, configurable: true });
+    }
+});
+
+test('multiple Web Components with duplicate local canvas ids (#chart) stay isolated across separate ShadowRoots', async () => {
+    const { doc, body } = installDom();
+    const prevShadowRoot = globalThis.ShadowRoot;
+    Object.defineProperty(globalThis, 'ShadowRoot', { value: FakeShadowRoot, configurable: true });
+    doc.hasFocus = () => true;
+
+    try {
+        const hostA = doc.createElement('x-chart-widget');
+        const hostB = doc.createElement('x-chart-widget');
+        body.append(hostA, hostB);
+
+        const shadowA = new FakeShadowRoot(hostA, 'open');
+        const shadowB = new FakeShadowRoot(hostB, 'closed');
+
+        const canvasA = doc.createElement('canvas');
+        canvasA.id = 'chart';
+        shadowA.append(canvasA);
+
+        const canvasB = doc.createElement('canvas');
+        canvasB.id = 'chart';
+        shadowB.append(canvasB);
+
+        assert.equal(canvasA.id, 'chart');
+        assert.equal(canvasB.id, 'chart');
+        assert.notEqual(canvasA, canvasB);
+
+        const eventsA = [];
+        const eventsB = [];
+        const hA = bridge.mount(canvasA, msg => eventsA.push(JSON.parse(msg)), true, false, false);
+        const hB = bridge.mount(canvasB, msg => eventsB.push(JSON.parse(msg)), true, false, false);
+        try {
+            assert.equal(hA.a11y.parentNode, shadowA);
+            assert.equal(hB.a11y.parentNode, shadowB);
+            assert.equal(hA.textarea.parentNode, shadowA);
+            assert.equal(hB.textarea.parentNode, shadowB);
+
+            // Focus and edit inside Widget A; Widget B stays completely unaffected.
+            bridge.sync(hA, 'title-a', 'Alpha', 0, 5, 5, false);
+            bridge.sync(hB, 'title-b', 'Beta', 0, 4, 4, false);
+            bridge.activate(hA);
+            await Promise.resolve();
+            assert.equal(shadowA.activeElement, hA.textarea);
+            assert.equal(shadowB.activeElement, null);
+            assert.equal(hA.domFocused, true);
+            assert.equal(hB.domFocused, false);
+
+            // Copy on Widget B after focusing Widget B's canvas copies only Widget B's text.
+            bridge.sync(hA, '', '', 0, 0, 0, false);
+            bridge.sync(hB, '', '', 0, 0, 0, false);
+            bridge.syncCopy(hA, 'from-A');
+            bridge.syncCopy(hB, 'from-B');
+            shadowA.activeElement = null;
+            canvasB.focus();
+            let copied = null;
+            doc.dispatchEvent({
+                type: 'copy',
+                target: hostB,
+                composedPath: () => [hostB, body, doc],
+                clipboardData: { setData(mime, data) { if (mime === 'text/plain') copied = data; } },
+                preventDefault() {},
+            });
+            assert.equal(copied, 'from-B', 'copy must resolve to the focused Web Component shadow root');
+
+            // Disposing Widget A tears down only shadowA while Widget B stays intact.
+            bridge.destroy(hA);
+            assert.equal(shadowA.children.includes(hA.a11y), false);
+            assert.equal(shadowB.children.includes(hB.a11y), true);
+            assert.equal(shadowB.children.includes(hB.textarea), true);
+        } finally {
+            bridge.destroy(hA);
+            bridge.destroy(hB);
+        }
+    } finally {
+        if (prevShadowRoot === undefined) delete globalThis.ShadowRoot;
+        else Object.defineProperty(globalThis, 'ShadowRoot', { value: prevShadowRoot, configurable: true });
+    }
+});
