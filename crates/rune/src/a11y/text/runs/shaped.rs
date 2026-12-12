@@ -1,6 +1,56 @@
 //! Build directional runs for a shaped text piece and attach its paragraph break.
 
-use super::{Line, push_span_chunks};
+use super::{A11Y_MAX_CHARS, Line, push_chunked_line, push_span_chunks, strip_trailing_break};
+
+/// Local `word_starts` for a continuation chunk starting at byte `t_start` inside `full`.
+pub(super) fn continuation_word_starts(
+    full: &str,
+    full_vis_end: usize,
+    t_start: usize,
+    chunk_str: &str,
+    chunk_lengths: &[u8],
+) -> Vec<u8> {
+    let (vis, vis_lens) = strip_trailing_break(chunk_str, chunk_lengths);
+    let mut ws = rune_text::segmenter::word_starts_for_lengths(vis, vis_lens);
+    if !vis_lens.is_empty()
+        && is_split_word_start(full, t_start, full_vis_end)
+        && ws.first() != Some(&0)
+    {
+        ws.insert(0, 0);
+    }
+    ws.retain(|&w| usize::from(w) < chunk_lengths.len());
+    ws
+}
+
+fn is_split_word_start(text: &str, split_byte: usize, vis_end: usize) -> bool {
+    if split_byte == 0
+        || split_byte >= vis_end
+        || !text.is_char_boundary(split_byte)
+        || !text.is_char_boundary(vis_end)
+    {
+        return false;
+    }
+    let left = text[..split_byte]
+        .char_indices()
+        .rev()
+        .nth(1)
+        .map_or(0, |(i, _)| i);
+    let right = text[split_byte..vis_end]
+        .char_indices()
+        .nth(2)
+        .map_or(vis_end, |(i, _)| split_byte + i);
+    let window = &text[left..right];
+    let mut lengths = Vec::with_capacity(4);
+    let mut split_char = 0usize;
+    for (off, ch) in window.char_indices() {
+        if left + off < split_byte {
+            split_char += 1;
+        }
+        lengths.push(ch.len_utf8() as u8);
+    }
+    rune_text::segmenter::word_starts_for_lengths(window, &lengths)
+        .contains(&(split_char as u8))
+}
 
 pub(super) fn push_piece_runs(
     p: crate::text::Piece<'_>,
@@ -64,6 +114,27 @@ pub(super) fn finish_piece_newline(
         && out.last().is_some_and(|l| l.range == (p.end..p.end))
     {
         out.pop();
+    }
+    if right_edge_rtl && let Some(l) = out.last() && l.lengths.len() >= A11Y_MAX_CHARS {
+        let end_byte = l.range.end;
+        let end_x = if l.rtl { l.rect[0] } else { l.rect[0] + l.rect[2] };
+        let text = l.text.is_some().then(|| if br == 2 { "\r\n".to_owned() } else { "\n".to_owned() });
+        let raw_offsets = l.raw_offsets.is_some().then(|| vec![end_byte, end_byte + br]);
+        let cont = Line {
+            range: end_byte..(end_byte + br),
+            text,
+            raw_offsets,
+            rect: [end_x, l.rect[1], 0.0, l.rect[3]],
+            lengths: vec![br as u8],
+            positions: vec![0.0],
+            widths: vec![0.0],
+            word_starts: Vec::new(),
+            rtl: l.rtl,
+            continues_line: true,
+            spelling_error: l.spelling_error,
+        };
+        out.push(cont);
+        return;
     }
     if let Some(l) = out.last_mut() {
         l.range.end += br;
@@ -157,19 +228,23 @@ fn push_bidi_line_runs(
         if !range.is_empty() {
             push_span_chunks(content, range.clone(), 0.0, 0.0, &mut lengths, &mut positions, &mut widths);
         }
-        out.push(Line {
-            range,
-            text: None,
-            raw_offsets: None,
-            rect: [line_x0, line_y0, (max_right - line_start).max(0.0) / s, height],
-            lengths,
-            positions,
-            widths,
-            word_starts: Vec::new(),
-            rtl: line_rtl,
-            continues_line: false,
-            spelling_error: false,
-        });
+        push_chunked_line(
+            Line {
+                range,
+                text: None,
+                raw_offsets: None,
+                rect: [line_x0, line_y0, (max_right - line_start).max(0.0) / s, height],
+                lengths,
+                positions,
+                widths,
+                word_starts: Vec::new(),
+                rtl: line_rtl,
+                continues_line: false,
+                spelling_error: false,
+            },
+            content,
+            out,
+        );
         return true;
     }
 
@@ -266,19 +341,23 @@ fn push_bidi_line_runs(
                 word_starts.insert(0, 0);
             }
             word_starts.retain(|&w| (w as usize) < lengths.len());
-            out.push(Line {
-                range: run_start..cur_byte,
-                text: Some(spoken),
-                raw_offsets: Some(raw_offsets),
-                rect: [line_x0 + min_x, line_y0, run_w, height],
-                lengths,
-                positions,
-                widths,
-                word_starts,
-                rtl: run_rtl,
-                continues_line: si > 0,
-                spelling_error: false,
-            });
+            push_chunked_line(
+                Line {
+                    range: run_start..cur_byte,
+                    text: Some(spoken),
+                    raw_offsets: Some(raw_offsets),
+                    rect: [line_x0 + min_x, line_y0, run_w, height],
+                    lengths,
+                    positions,
+                    widths,
+                    word_starts,
+                    rtl: run_rtl,
+                    continues_line: si > 0,
+                    spelling_error: false,
+                },
+                content,
+                out,
+            );
         } else {
             for (r, vis_left, vis_w, wb, _, _) in slice {
                 if r.end <= cur_byte { continue; }
@@ -315,19 +394,23 @@ fn push_bidi_line_runs(
                 cur_byte = range.end;
             }
             word_starts.retain(|&w| (w as usize) < lengths.len());
-            out.push(Line {
-                range: run_start..cur_byte,
-                text: None,
-                raw_offsets: None,
-                rect: [line_x0 + min_x, line_y0, run_w, height],
-                lengths,
-                positions,
-                widths,
-                word_starts,
-                rtl: run_rtl,
-                continues_line: si > 0,
-                spelling_error: false,
-            });
+            push_chunked_line(
+                Line {
+                    range: run_start..cur_byte,
+                    text: None,
+                    raw_offsets: None,
+                    rect: [line_x0 + min_x, line_y0, run_w, height],
+                    lengths,
+                    positions,
+                    widths,
+                    word_starts,
+                    rtl: run_rtl,
+                    continues_line: si > 0,
+                    spelling_error: false,
+                },
+                content,
+                out,
+            );
         }
         si += 1;
         idx = end_idx;

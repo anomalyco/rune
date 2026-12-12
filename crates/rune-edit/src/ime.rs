@@ -194,11 +194,24 @@ impl Composition {
     /// clause, else a cursor range that isn't empty.
     pub(super) fn target(&self) -> Option<(usize, usize)> {
         let Composition::Composing(state) = self else { return None };
-        if let Some(c) = state.clauses.iter().find(|c| c.target && c.range.end <= state.text.len()) {
+        if let Some(c) = state.clauses.iter().find(|c| {
+            c.target
+                && c.range.start < c.range.end
+                && c.range.end <= state.text.len()
+                && state.text.is_char_boundary(c.range.start)
+                && state.text.is_char_boundary(c.range.end)
+        }) {
             return Some((c.range.start, c.range.end));
         }
         match state.cursor {
-            Some((a, b)) if a < b && b <= state.text.len() => Some((a, b)),
+            Some((a, b))
+                if a < b
+                    && b <= state.text.len()
+                    && state.text.is_char_boundary(a)
+                    && state.text.is_char_boundary(b) =>
+            {
+                Some((a, b))
+            }
             _ => None,
         }
     }
@@ -219,9 +232,14 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
                         && text.is_char_boundary(c.range.end)
                 };
                 let clauses = if clauses.iter().all(fits) { clauses.clone() } else { Vec::new() };
+                let cursor = (*cursor).map(|(a, b)| {
+                    let a = text.floor_char_boundary(a.min(text.len()));
+                    let b = text.floor_char_boundary(b.min(text.len()));
+                    (a.min(b), a.max(b))
+                });
                 *composition = Composition::Composing(Box::new(ComposingState {
                     text: text.clone(),
-                    cursor: *cursor,
+                    cursor,
                     clauses,
                     display_map: crate::display_map::PreeditMapCache::default(),
                 }));

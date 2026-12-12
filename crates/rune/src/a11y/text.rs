@@ -309,7 +309,13 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
     let r = view.drawn()[i];
     let [cw, ch] = g.cell;
     let shown = g.rows.len().min((r[3] / ch.max(1.0)).ceil() as usize);
+    let max_runs = LINK_BASE as usize - 2;
+    let mut run_idx = 0usize;
+    let mut row_lines = Vec::new();
     for (k, row) in g.rows.iter().take(shown).enumerate() {
+        if run_idx >= max_runs {
+            break;
+        }
         let (mut text, mut places) = row.reading();
         let read = places.len();
         let y = r[1] + k as f32 * ch;
@@ -327,38 +333,82 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
             text.extend((end..g.cols).map(|_| ' '));
             places.extend((end..g.cols).map(|col| (col, 1)));
         }
-        let mut run = AkNode::new(Role::TextRun);
-        let bounds = AkRect {
-            x0: round(f64::from(r[0]) + w.shift[0]), y0: round(f64::from(y) + w.shift[1]),
-            x1: round(f64::from(r[0] + f32::from(g.cols) * cw) + w.shift[0]), y1: round(f64::from(y + ch) + w.shift[1]),
-        };
-        let mut positions: Vec<_> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
-        w.set_run_bounds(&mut run, bounds, &mut positions, false);
-        let mut lengths = Vec::with_capacity(places.len());
-        let mut starts = Vec::new();
-        let mut prev_ws = true;
-        for (idx, ch) in text.chars().enumerate() {
-            lengths.push(ch.len_utf8() as u8);
-            let ws = ch.is_whitespace();
-            if !ws && prev_ws {
-                starts.push(idx.min(255) as u8);
+        let lengths: Vec<u8> = text.chars().map(|ch| ch.len_utf8() as u8).collect();
+        let positions: Vec<f32> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
+        let widths: Vec<f32> = places.iter().map(|&(_, span)| f32::from(span) * cw).collect();
+        let (vis_text, vis_lengths) = runs::strip_trailing_break(&text, &lengths);
+        let mut word_starts = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
+        if run_idx > 0
+            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+            && word_starts.first() != Some(&0)
+        {
+            word_starts.insert(0, 0);
+        }
+        let range = 0..text.len();
+        row_lines.clear();
+        runs::push_chunked_line(
+            Line {
+                range,
+                text: Some(text),
+                raw_offsets: None,
+                rect: [r[0], y, f32::from(g.cols) * cw, ch],
+                lengths,
+                positions,
+                widths,
+                word_starts,
+                rtl: false,
+                continues_line: false,
+                spelling_error: false,
+            },
+            "",
+            &mut row_lines,
+        );
+        let emit_len = row_lines.len().min(max_runs - run_idx);
+        let first_run = run_idx;
+        for (ci, l) in row_lines.drain(..emit_len).enumerate() {
+            let id = line_id(n.id, first_run + ci);
+            let mut run = AkNode::new(Role::TextRun);
+            let bounds = AkRect {
+                x0: round(f64::from(l.rect[0]) + w.shift[0]),
+                y0: round(f64::from(l.rect[1]) + w.shift[1]),
+                x1: round(f64::from(l.rect[0] + l.rect[2]) + w.shift[0]),
+                y1: round(f64::from(l.rect[1] + l.rect[3]) + w.shift[1]),
+            };
+            if l.continues_line && ci > 0 {
+                run.set_previous_on_line(line_id(n.id, first_run + ci - 1));
             }
-            prev_ws = ws;
+            if ci + 1 < emit_len {
+                run.set_next_on_line(line_id(n.id, first_run + ci + 1));
+            }
+            let mut positions = l.positions;
+            w.set_run_bounds(&mut run, bounds, &mut positions, false);
+            run.set_character_lengths(l.lengths);
+            run.set_character_positions(positions);
+            run.set_character_widths(l.widths);
+            run.set_word_starts(l.word_starts);
+            run.set_value(l.text.unwrap_or_default());
+            out[me].1.push_child(id);
+            out.push((id, run));
         }
-        run.set_character_lengths(lengths);
-        run.set_character_positions(positions);
-        run.set_character_widths(places.iter().map(|&(_, span)| f32::from(span) * cw).collect::<Vec<_>>());
-        run.set_word_starts(starts);
-        let id = line_id(n.id, k);
         // The cursor's cell is the caret, so a reader follows typing and output.
-        if let Some((col, _)) = g.caret.filter(|c| usize::from(c.1) == k) {
+        if emit_len > 0 && let Some((col, _)) = g.caret.filter(|c| usize::from(c.1) == k) {
             // Past the text, the caret sits before the line break, at the row's end.
-            let at = TextPosition { node: id, character_index: crate::el::GridRow::char_at(&places[..read], col) };
-            out[me].1.set_text_selection(TextSelection { anchor: at, focus: at });
+            let target = crate::el::GridRow::char_at(&places[..read], col);
+            let mut off = 0usize;
+            let caret_pos = out[out.len() - emit_len..].iter().enumerate().find_map(|(ci, (id, run))| {
+                let len = run.character_lengths().len();
+                if target < off + len || ci + 1 == emit_len {
+                    Some(TextPosition { node: *id, character_index: (target - off).min(len) })
+                } else {
+                    off += len;
+                    None
+                }
+            });
+            if let Some(at) = caret_pos {
+                out[me].1.set_text_selection(TextSelection { anchor: at, focus: at });
+            }
         }
-        run.set_value(text);
-        out[me].1.push_child(id);
-        out.push((id, run));
+        run_idx += emit_len;
     }
 }
 

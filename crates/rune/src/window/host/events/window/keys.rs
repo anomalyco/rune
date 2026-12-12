@@ -140,6 +140,9 @@ impl Host {
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
+            self.mods = winit::keyboard::ModifiersState::empty();
+            self.control_click = false;
+            rt.set_key_modifier_state(crate::KeyModifierState::default());
             // `window_focus` wrote the composition into its field: the input method drops its copy.
             crate::platform::ime::cancel(&l.window);
             crate::platform::ime::sync_cursor_area(&l.window, None);
