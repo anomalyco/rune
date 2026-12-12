@@ -299,6 +299,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.web_key(app, event))
     }
 
+    pub(super) fn web_tab_enter(&mut self, backward: bool) -> bool {
+        self.driver(|rt, app| rt.web_tab_enter(app, backward))
+    }
+
     pub(super) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
         self.driver(|rt, app| rt.web_ime(app, event))
     }

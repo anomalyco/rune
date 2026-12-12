@@ -247,6 +247,7 @@ impl Action {
             | Action::HandleDrag(..)
             | Action::TextDrag(..)
             | Action::Blur
+            | Action::HostBlur(_)
             | Action::A11y(..) => true,
         }
     }
@@ -555,7 +556,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
 pub(super) fn handler_name(action: &Action) -> &'static str {
     live_only_handler(action).unwrap_or(match action {
         Action::Physical(..) => "on_key",
-        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur => {
+        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur | Action::HostBlur(_) => {
             "a focus change"
         }
         Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",

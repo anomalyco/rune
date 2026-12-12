@@ -170,11 +170,12 @@ enum ExactResult {
 
 #[inline]
 fn merge_key_outcome(a: input::KeyOutcome, b: input::KeyOutcome) -> input::KeyOutcome {
-    use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+    use input::KeyOutcome::{FocusExited, Handled, Ignored, Local, Scrolled};
     match (a, b) {
         (Handled, _) | (_, Handled) => Handled,
         (Scrolled, _) | (_, Scrolled) => Scrolled,
         (Local, _) | (_, Local) => Local,
+        (FocusExited, _) | (_, FocusExited) => FocusExited,
         (Ignored, Ignored) => Ignored,
     }
 }

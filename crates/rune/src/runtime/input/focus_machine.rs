@@ -184,6 +184,14 @@ impl FocusState {
         }
     }
 
+    /// Clears the sequential Tab starting point (`from`) so re-entering Rune via Tab or
+    /// Shift+Tab lands cleanly at the first or last reachable stop instead of a stale position.
+    pub(crate) fn clear_tab_start(&mut self) {
+        match &mut self.focus {
+            Focus::None { from, .. } | Focus::On { from, .. } => *from = None,
+        }
+    }
+
     /// Focus now, else the focus the gesture underway took away.
     pub(crate) fn now_or_blurred(&self) -> Option<&str> {
         match &self.focus {
@@ -523,6 +531,12 @@ pub(crate) struct KeyboardState {
     /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
     /// doesn't take as where focus was.
     focus_returned: bool,
+    /// Whether `App::preserve_host_focus` / `WebIsland::preserve_host_focus` is active for this
+    /// surface (resolved false in `web_document` mode and on native targets by default).
+    pub(in crate::runtime) preserve_host_focus: bool,
+    /// Pending Tab boundary exit (`Forward` / `Backward`) emitted by the most recently
+    /// dispatched key press when focus exited Rune back to the host page.
+    last_tab_exit: Option<crate::FocusExit>,
     /// Whether the most recently dispatched key press was consumed by a Rune handler or editor.
     last_key_consumed: bool,
     /// Re-entrancy guard active while `perform_magic_tap` is dispatching.
@@ -564,6 +578,8 @@ impl KeyboardState {
             focus_owed: None,
             pending_virtual_focus: None,
             focus_returned: false,
+            preserve_host_focus: false,
+            last_tab_exit: None,
             last_key_consumed: false,
             in_magic_tap: false,
             in_back_gesture: false,
@@ -587,6 +603,17 @@ impl KeyboardState {
     )]
     pub(in crate::runtime) fn take_key_consumed(&mut self) -> bool {
         std::mem::take(&mut self.last_key_consumed)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_tab_exit(&mut self, exit: Option<crate::FocusExit>) {
+        self.last_tab_exit = exit;
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn take_tab_exit(&mut self) -> Option<crate::FocusExit> {
+        self.last_tab_exit.take()
     }
 
     #[inline]

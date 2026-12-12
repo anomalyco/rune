@@ -506,6 +506,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let transparent = app.window_options.transparent;
     let color_scheme = app.color_scheme;
     let confirm_leave = app.confirm_leave;
+    let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -516,6 +517,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
+    rt.core_mut().set_preserve_host_focus(preserve_host_focus);
     rt.core_mut().host.set_color_scheme(color_scheme);
     rt.core_mut().host.confirm_leave.seed(confirm_leave);
     // Live values wake on their own lane so a value already drawn in the frame that published
@@ -547,6 +549,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let transparent = app.window_options.transparent;
         let color_scheme = app.color_scheme;
         let confirm_leave = app.confirm_leave;
+        let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
         let compositor = app.compositor.take();
         let on_frame_drawn = app.on_frame_drawn.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -554,6 +557,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let (spec, state, shared, runtime) = app.into_parts(None);
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
         rt.core_mut().transparent = transparent;
+        rt.core_mut().set_preserve_host_focus(preserve_host_focus);
         rt.core_mut().host.set_color_scheme(color_scheme);
         rt.core_mut().host.confirm_leave.seed(confirm_leave);
         // Live values wake on their own lane so a value already drawn in the frame that published

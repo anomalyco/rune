@@ -609,6 +609,7 @@ impl RuntimeCore {
                 one.local_only = true;
                 true
             }
+            Action::HostBlur(exit) => self.host_blur(app, exit, one),
             Action::A11y(path, act) => self.run_a11y(app, path, act, one),
         }
     }

@@ -53,6 +53,8 @@ extern "C" {
     fn sync_gesture(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncKey)]
     pub(super) fn sync_key(handle: &JsValue, used: bool);
+    #[wasm_bindgen(js_name = syncTabExit)]
+    pub(super) fn sync_tab_exit(handle: &JsValue);
     #[wasm_bindgen(js_name = syncCaret)]
     pub(super) fn sync_caret(handle: &JsValue, x: f32, y: f32, w: f32, h: f32);
     #[wasm_bindgen(js_name = syncVisualViewport)]

@@ -10397,3 +10397,436 @@ test('focusA11y wraps context-owned proxies in persistent semantic container/row
     assert.equal(h.focusProxies, null);
     assert.equal(canvas.children.length, 0, 'destroy removes focusContainer and all proxies from canvas');
 });
+
+test('preserveHostFocus inline canvas supports forward/backward Tab loop, single-press Shift+Tab re-entry, text-input & mirrorField handoff, Escape redirect, and ShadowRoot (#6516)', async () => {
+    // 1. Full forward & backward Tab loop across #before -> canvas(Island one, Island two) -> #after.
+    {
+        const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+        const before = doc.createElement('button');
+        const canvas = doc.createElement('canvas');
+        const after = doc.createElement('button');
+        body.append(before, canvas, after);
+
+        const stops = ['one', 'two'];
+        let focusedIdx = -1;
+        let modalOpen = false;
+        const events = [];
+        let h;
+        const dispatchKeyOnCanvas = (shift = false) => {
+            // Simulate winit running before bridge.js's canvas keydown listener:
+            if (focusedIdx === -1) {
+                bridge.syncKey(h, false);
+            } else if (!shift) {
+                if (focusedIdx + 1 < stops.length) {
+                    focusedIdx += 1;
+                    bridge.syncKey(h, true);
+                    bridge.syncRuneFocus(h, true);
+                } else if (modalOpen) {
+                    focusedIdx = 0;
+                    bridge.syncKey(h, true);
+                    bridge.syncRuneFocus(h, true);
+                } else {
+                    focusedIdx = -1;
+                    bridge.syncKey(h, false);
+                    bridge.syncTabExit(h);
+                    bridge.syncRuneFocus(h, false);
+                }
+            } else if (focusedIdx > 0) {
+                focusedIdx -= 1;
+                bridge.syncKey(h, true);
+                bridge.syncRuneFocus(h, true);
+            } else if (modalOpen) {
+                focusedIdx = stops.length - 1;
+                bridge.syncKey(h, true);
+                bridge.syncRuneFocus(h, true);
+            } else {
+                focusedIdx = -1;
+                bridge.syncKey(h, false);
+                bridge.syncTabExit(h);
+                bridge.syncRuneFocus(h, false);
+            }
+            const ev = { type: 'keydown', key: 'Tab', code: 'Tab', shiftKey: shift, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            canvas.dispatchEvent(ev);
+            return ev;
+        };
+
+        h = bridge.mount(canvas, msg => {
+            const ev = JSON.parse(msg);
+            events.push(ev);
+            if (ev.kind === 'tab_enter') {
+                focusedIdx = ev.backward ? stops.length - 1 : 0;
+                bridge.syncRuneFocus(h, true);
+            }
+        }, true, false, false, 'data-testid', false, false, true);
+
+        try {
+            // Tab from #before -> browser focuses canvas -> bridge emits tab_enter(backward: false) -> lands on "one".
+            before.focus();
+            win.dispatchEvent({ type: 'keydown', target: before, key: 'Tab', code: 'Tab', shiftKey: false });
+            canvas.focus();
+            canvas.dispatchEvent({ type: 'focus', target: canvas, relatedTarget: before });
+            assert.deepEqual(events.filter(e => e.kind === 'tab_enter'), [{ kind: 'tab_enter', backward: false }]);
+            assert.equal(focusedIdx, 0, 'forward Tab entry lands on first stop');
+            assert.equal(h.runeFocused, true);
+
+            // Tab from "one" -> "two": consumed, preventDefault() called.
+            const t1 = dispatchKeyOnCanvas(false);
+            assert.equal(t1.defaultPrevented, true, 'internal Tab must be prevented');
+            assert.equal(focusedIdx, 1);
+
+            // Modal open wraps instead of exiting.
+            modalOpen = true;
+            const tm = dispatchKeyOnCanvas(false);
+            assert.equal(tm.defaultPrevented, true, 'open modal traps Tab');
+            assert.equal(focusedIdx, 0);
+            const tm2 = dispatchKeyOnCanvas(false);
+            assert.equal(tm2.defaultPrevented, true);
+            assert.equal(focusedIdx, 1);
+            modalOpen = false;
+
+            // Tab from "two" (boundary): unconsumed, syncTabExit skips releaseHostFocus, defaultPrevented === false!
+            const t2 = dispatchKeyOnCanvas(false);
+            assert.equal(t2.defaultPrevented, false, 'boundary Tab must let browser advance to #after');
+            assert.equal(doc.activeElement, canvas, 'DOM focus stays on canvas so browser advances from inline position');
+            assert.equal(h.runeFocused, false);
+            assert.equal(h.priorHostFocus, null);
+
+            // Browser advances to #after; Shift+Tab from #after re-enters in one press on "two"!
+            after.focus();
+            events.length = 0;
+            win.dispatchEvent({ type: 'keydown', target: after, key: 'Tab', code: 'Tab', shiftKey: true });
+            canvas.focus();
+            canvas.dispatchEvent({ type: 'focus', target: canvas, relatedTarget: after });
+            assert.deepEqual(events.filter(e => e.kind === 'tab_enter'), [{ kind: 'tab_enter', backward: true }]);
+            assert.equal(focusedIdx, 1, 'Shift+Tab re-entry lands directly on last stop');
+
+            // Shift+Tab from "two" -> "one" (consumed), then Shift+Tab from "one" -> Backward exit (unconsumed).
+            const st1 = dispatchKeyOnCanvas(true);
+            assert.equal(st1.defaultPrevented, true);
+            assert.equal(focusedIdx, 0);
+            const st2 = dispatchKeyOnCanvas(true);
+            assert.equal(st2.defaultPrevented, false, 'boundary Shift+Tab lets browser return to #before');
+            assert.equal(doc.activeElement, canvas);
+            assert.equal(h.runeFocused, false);
+
+            // Pointerdown clears any armed host Tab direction so clicking canvas does not trigger tab_enter.
+            before.focus();
+            events.length = 0;
+            win.dispatchEvent({ type: 'keydown', target: before, key: 'Tab', code: 'Tab', shiftKey: false });
+            win.dispatchEvent({ type: 'pointerdown', target: canvas });
+            canvas.focus();
+            canvas.dispatchEvent({ type: 'focus', target: canvas, relatedTarget: before });
+            assert.equal(events.filter(e => e.kind === 'tab_enter').length, 0, 'pointerdown clears pendingHostTabDir');
+
+            // Browser-chrome entry (relatedTarget === null + :focus-visible) uses h.shift.
+            before.focus();
+            events.length = 0;
+            canvas.matches = sel => sel === ':focus-visible';
+            win.dispatchEvent({ type: 'keydown', target: win, key: 'Shift', code: 'ShiftLeft', shiftKey: true });
+            canvas.focus();
+            canvas.dispatchEvent({ type: 'focus', target: canvas, relatedTarget: null });
+            assert.deepEqual(events.filter(e => e.kind === 'tab_enter'), [{ kind: 'tab_enter', backward: true }]);
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Text input (h.textarea) & automation mirrorField boundary Tab exit + Escape redirect.
+    {
+        const { doc, body } = installDom({ platform: 'Linux x86_64' });
+        const before = doc.createElement('button');
+        const canvas = doc.createElement('canvas');
+        body.append(before, canvas);
+
+        const events = [];
+        let tabBoundary = false;
+        let redirectEscape = false;
+        let h;
+        h = bridge.mount(canvas, msg => {
+            const ev = JSON.parse(msg);
+            events.push(ev);
+            if (ev.kind === 'key' && ev.key === 'Tab') {
+                if (tabBoundary) {
+                    bridge.syncKey(h, false);
+                    bridge.syncTabExit(h);
+                    bridge.syncRuneFocus(h, false);
+                    bridge.sync(h, '', '', 0, 0, 0, false);
+                } else {
+                    bridge.syncKey(h, true);
+                }
+            } else if ((ev.kind === 'field_blur' || ev.kind === 'canvas_blur') && ev.escape) {
+                if (redirectEscape) {
+                    bridge.syncKey(h, true);
+                } else {
+                    bridge.syncRuneFocus(h, false);
+                    bridge.sync(h, '', '', 0, 0, 0, false);
+                }
+            }
+        }, true, false, false, 'data-testid', true, false, true);
+
+        try {
+            // Hidden textarea: internal Tab stays prevented.
+            before.focus();
+            bridge.syncRuneFocus(h, true);
+            bridge.sync(h, 'input-1', 'hello', 0, 5, 5, false);
+            bridge.activate(h);
+            assert.equal(doc.activeElement, h.textarea);
+
+            tabBoundary = false;
+            const innerTab = { type: 'keydown', key: 'Tab', code: 'Tab', shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            h.textarea.dispatchEvent(innerTab);
+            assert.equal(innerTab.defaultPrevented, true, 'consumed Tab inside text field calls preventDefault');
+
+            // Hidden textarea: boundary Tab moves focus synchronously to canvas without tab_enter and leaves defaultPrevented false!
+            events.length = 0;
+            tabBoundary = true;
+            const exitTab = { type: 'keydown', key: 'Tab', code: 'Tab', shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            h.textarea.dispatchEvent(exitTab);
+            assert.equal(exitTab.defaultPrevented, false, 'boundary Tab from text field must NOT preventDefault');
+            assert.equal(doc.activeElement, canvas, 'boundary Tab from text field hands DOM focus to canvas');
+            assert.equal(events.filter(e => e.kind === 'tab_enter').length, 0, 'handoff to canvas must suppress tab_enter');
+
+            // Automation mirrorField (_autoTextbox): boundary Tab hands off to canvas cleanly too.
+            bridge.syncA11y(h, JSON.stringify([{ k: 'textbox', p: 'mirror-1', t: 'Name', r: [0, 0, 120, 32] }]));
+            const mirrorEl = h.a11y.children.find(el => el._autoTextbox);
+            assert.ok(mirrorEl);
+            bridge.syncRuneFocus(h, true);
+            bridge.sync(h, 'mirror-1', 'abc', 0, 3, 3, false);
+            bridge.activate(h);
+            assert.equal(doc.activeElement, mirrorEl);
+            events.length = 0;
+            const mirrorExitTab = { type: 'keydown', key: 'Tab', code: 'Tab', shiftKey: true, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            mirrorEl.dispatchEvent(mirrorExitTab);
+            assert.equal(mirrorExitTab.defaultPrevented, false, 'boundary Shift+Tab from mirrorField must NOT preventDefault');
+            assert.equal(doc.activeElement, canvas);
+            assert.equal(events.filter(e => e.kind === 'tab_enter').length, 0);
+
+            // Escape sends escape: true; if on_focus_exit redirects (syncKey(true)), focus stays inside Rune.
+            before.focus();
+            bridge.syncRuneFocus(h, true);
+            bridge.activate(h);
+            assert.equal(doc.activeElement, canvas);
+            events.length = 0;
+            redirectEscape = true;
+            const escRedirect = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            canvas.dispatchEvent(escRedirect);
+            assert.ok(events.some(e => e.kind === 'canvas_blur' && e.escape === true));
+            assert.equal(doc.activeElement, canvas, 'redirected Escape must keep DOM focus on canvas');
+
+            // Without redirect, Escape releases back to prior host element (#before).
+            redirectEscape = false;
+            const escRelease = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            canvas.dispatchEvent(escRelease);
+            assert.equal(doc.activeElement, before, 'non-redirected Escape restores prior host focus');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 3. ShadowRoot host: activeElementIn(h) and rawTarget(event) handle shadow-hosted canvases and siblings.
+    {
+        const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+        const host = doc.createElement('div');
+        body.append(host);
+        const shadowRoot = {
+            activeElement: null,
+            host,
+        };
+        host.shadowRoot = shadowRoot;
+
+        const wireShadowEl = el => {
+            el.getRootNode = () => shadowRoot;
+            const origFocus = el.focus.bind(el);
+            el.focus = (...args) => {
+                shadowRoot.activeElement = el;
+                doc.activeElement = host;
+                return origFocus(...args);
+            };
+            const origBlur = el.blur.bind(el);
+            el.blur = (...args) => {
+                if (shadowRoot.activeElement === el) shadowRoot.activeElement = null;
+                return origBlur(...args);
+            };
+            return el;
+        };
+
+        const shadowBefore = wireShadowEl(doc.createElement('button'));
+        const shadowCanvas = wireShadowEl(doc.createElement('canvas'));
+        const shadowAfter = wireShadowEl(doc.createElement('button'));
+        body.append(shadowBefore, shadowCanvas, shadowAfter);
+
+        const events = [];
+        let h;
+        h = bridge.mount(shadowCanvas, msg => {
+            const ev = JSON.parse(msg);
+            events.push(ev);
+            if (ev.kind === 'tab_enter') {
+                bridge.syncRuneFocus(h, true);
+                bridge.sync(h, 'shadow-input', 'x', 0, 1, 1, false);
+                wireShadowEl(h.textarea);
+                bridge.activate(h);
+            } else if (ev.kind === 'key' && ev.key === 'Tab') {
+                bridge.syncKey(h, false);
+                bridge.syncTabExit(h);
+                bridge.syncRuneFocus(h, false);
+                bridge.sync(h, '', '', 0, 0, 0, false);
+            }
+        }, true, false, false, 'data-testid', false, false, true);
+
+        try {
+            // External Tab from shadowBefore (retargeted at window to host, composedPath()[0] === shadowBefore):
+            shadowBefore.focus();
+            win.dispatchEvent({
+                type: 'keydown',
+                target: host,
+                composedPath: () => [shadowBefore, shadowRoot, host, body, doc, win],
+                key: 'Tab',
+                code: 'Tab',
+                shiftKey: false,
+            });
+            shadowCanvas.focus();
+            shadowCanvas.dispatchEvent({ type: 'focus', target: shadowCanvas, relatedTarget: shadowBefore });
+            assert.deepEqual(events.filter(e => e.kind === 'tab_enter'), [{ kind: 'tab_enter', backward: false }]);
+            assert.equal(shadowRoot.activeElement, h.textarea, 'ShadowRoot tab_enter activates text proxy');
+
+            // Boundary Tab exit from shadow textarea hands focus synchronously to shadowCanvas without preventDefault.
+            events.length = 0;
+            const tabOut = { type: 'keydown', key: 'Tab', code: 'Tab', shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            h.textarea.dispatchEvent(tabOut);
+            assert.equal(tabOut.defaultPrevented, false);
+            assert.equal(shadowRoot.activeElement, shadowCanvas);
+            assert.equal(events.filter(e => e.kind === 'tab_enter').length, 0);
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+});
+test('preserveHostFocus retains pendingHostTabDir past microtasks, skips mirror textboxes/links and NativeView descendants on boundary exit, and prevents default on redirected Escape (#6516)', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    const before = doc.createElement('button');
+    const canvas = doc.createElement('canvas');
+    const after = doc.createElement('button');
+    body.append(before, canvas, after);
+
+    const events = [];
+    let redirectEscape = false;
+    let nvBoundaryExit = true;
+    let h;
+    h = bridge.mount(canvas, msg => {
+        const ev = JSON.parse(msg);
+        events.push(ev);
+        if (ev.kind === 'tab_enter') {
+            bridge.syncRuneFocus(h, true);
+        } else if (ev.kind === 'canvas_blur' && ev.escape) {
+            if (redirectEscape) {
+                bridge.syncKey(h, true);
+            } else {
+                bridge.syncRuneFocus(h, false);
+            }
+        } else if (ev.kind === 'native_view_focus' && ev.event === 'tabbed_out') {
+            if (nvBoundaryExit) {
+                bridge.syncTabExit(h);
+                bridge.syncRuneFocus(h, false);
+            }
+        }
+    }, true, false, false, 'data-testid', true, false, true);
+
+    try {
+        // 1. Macrotask retention of pendingHostTabDir: microtasks draining between keydown and
+        //    the browser's default Tab focus action must NOT clear pendingHostTabDir prematurely.
+        after.focus();
+        events.length = 0;
+        win.dispatchEvent({ type: 'keydown', target: after, key: 'Tab', code: 'Tab', shiftKey: true });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(h.pendingHostTabDir, 'backward', 'microtasks must not clear pendingHostTabDir before native focus');
+        canvas.focus();
+        canvas.dispatchEvent({ type: 'focus', target: canvas, relatedTarget: after });
+        assert.deepEqual(events.filter(e => e.kind === 'tab_enter'), [{ kind: 'tab_enter', backward: true }]);
+        assert.equal(h.pendingHostTabDir, null, 'consuming focus clears pendingHostTabDir');
+
+        // An unconsumed Tab to another host control DOES clear on macrotask (setTimeout 0).
+        bridge.syncRuneFocus(h, false);
+        before.focus();
+        win.dispatchEvent({ type: 'keydown', target: before, key: 'Tab', code: 'Tab', shiftKey: false });
+        assert.equal(h.pendingHostTabDir, 'forward');
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(h.pendingHostTabDir, null, 'macrotask timer clears unused pendingHostTabDir');
+
+        // 2. Mirror textboxes, block links, and inline links stay out of host Tab order (tabIndex === -1)
+        //    AND h.a11y + h.nativeViews are marked inert synchronously during boundary Tab exit, then restored.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'textbox', p: 'tb', t: 'Query', r: [0, 0, 120, 28] },
+            { k: 'link', p: 'lnk', t: 'Docs', h: 'https://example.com', r: [0, 32, 80, 20] },
+            { k: 'text', p: 'rich', t: 'Read docs', r: [0, 56, 120, 20], u: [{ t: 'docs', h: 'https://example.com', p: 'rich', i: 0 }] },
+        ]));
+        const mirrorTextbox = h.a11y.children.find(el => el._autoTextbox);
+        const mirrorBlockLink = h.a11y.children.find(el => el.tagName === 'A');
+        const mirrorRich = h.a11y.children.find(el => el.tagName === 'P');
+        const mirrorInlineLink = mirrorRich?.children?.find(el => el.tagName === 'A');
+        assert.ok(mirrorTextbox && mirrorBlockLink && mirrorInlineLink);
+        assert.equal(mirrorTextbox.tabIndex, -1, 'automation mirror textbox stays out of host Tab order under preserveHostFocus');
+        assert.equal(mirrorBlockLink.tabIndex, -1, 'mirrored block link stays out of host Tab order under preserveHostFocus');
+        assert.equal(mirrorInlineLink.tabIndex, -1, 'mirrored inline link stays out of host Tab order under preserveHostFocus');
+
+        // Attach a visible NativeView with a focusable descendant input right after canvas.
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '7');
+        const containerEl = doc.createElement('div');
+        const nvInput = doc.createElement('input');
+        containerEl.append(nvInput);
+        bridge.attachNativeView(h, 7, clipEl, containerEl);
+        bridge.syncNativeViews(h, JSON.stringify([{ id: 7, c: [0, 0, 200, 40], i: [0, 0, 200, 40] }]));
+        assert.equal(h.a11y.inert, false);
+        assert.equal(h.nativeViews.inert, false);
+
+        // Forward boundary Tab from NativeView input: hands focus to canvas, marks BOTH a11y and
+        // nativeViews inert synchronously (so native Tab skips straight to #after), defaultPrevented === false!
+        nvInput.focus();
+        bridge.syncRuneFocus(h, true);
+        nvBoundaryExit = true;
+        const nvTabEv = { type: 'keydown', target: nvInput, key: 'Tab', code: 'Tab', shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        h.nativeViews.dispatchEvent(nvTabEv);
+        assert.equal(nvTabEv.defaultPrevented, false, 'NativeView boundary Tab lets browser advance to #after');
+        assert.equal(doc.activeElement, canvas, 'DOM focus moves to canvas before native Tab advances');
+        assert.equal(h.a11y.inert, true, 'a11y mirror temporarily inert during boundary Tab exit');
+        assert.equal(h.nativeViews.inert, true, 'nativeViews layer temporarily inert during boundary Tab exit');
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(h.a11y.inert, false, 'a11y mirror inert restored on macrotask');
+        assert.equal(h.nativeViews.inert, false, 'nativeViews layer inert restored on macrotask');
+
+        // Canvas boundary Tab exit ALSO marks both subtrees inert synchronously and restores on macrotask.
+        bridge.syncRuneFocus(h, true);
+        canvas.focus();
+        bridge.syncKey(h, false);
+        bridge.syncTabExit(h);
+        bridge.syncRuneFocus(h, false);
+        const canvasTabEv = { type: 'keydown', target: canvas, key: 'Tab', code: 'Tab', shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(canvasTabEv);
+        assert.equal(canvasTabEv.defaultPrevented, false);
+        assert.equal(h.a11y.inert, true);
+        assert.equal(h.nativeViews.inert, true);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(h.a11y.inert, false);
+        assert.equal(h.nativeViews.inert, false);
+
+        // 3. Redirected Escape on canvas calls event.preventDefault(); released Escape does NOT.
+        before.focus();
+        bridge.syncRuneFocus(h, true);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, canvas);
+        redirectEscape = true;
+        const escRedirect = { type: 'keydown', target: canvas, key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(escRedirect);
+        assert.equal(escRedirect.defaultPrevented, true, 'redirected Escape must call event.preventDefault()');
+        assert.equal(doc.activeElement, canvas, 'redirected Escape keeps focus inside Rune');
+
+        redirectEscape = false;
+        const escRelease = { type: 'keydown', target: canvas, key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(escRelease);
+        assert.equal(escRelease.defaultPrevented, false, 'released Escape lets default host handling proceed');
+        assert.equal(doc.activeElement, before, 'released Escape restores prior host focus');
+    } finally {
+        bridge.destroy(h);
+    }
+});

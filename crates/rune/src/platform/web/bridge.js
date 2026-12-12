@@ -493,7 +493,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         fileDragActive: false, dropEffect: '', dropClaimed: false,
         pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false,
         clickThroughEmpty: ctEnabled, clickThroughBefore, ctCapture: false, ctRects: null, ctIntercepting: !ctEnabled, ctClientX: NaN, ctClientY: NaN, ctCapturedPointers: new Set(), ctCapturedTouches: new Set(), ctSuppressHostClickUntil: 0,
-        preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null };
+        preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null,
+        pendingHostTabDir: null, pendingHostTabGen: 0, pendingHostTabTimer: 0,
+        tabExiting: false, suppressTabEnter: false, tabExitRestoreTimer: 0, tabExitSavedInert: null };
     if (!embedded && !ctEnabled && typeof document !== 'undefined' && document?.documentElement) {
         const existingLang = document.documentElement.getAttribute('lang');
         if (!existingLang || !existingLang.trim()) {
@@ -546,7 +548,38 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // ModifiersChanged on pointer/wheel when the canvas lacks focus (e.g. while a text field is
     // focused or in document mode) and emits KeyboardInput before ModifiersChanged.
     for (const name of ['pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout', 'wheel', 'keydown']) {
-        listen(window, name, event => { if (ownsTarget(event.target)) syncMods(event); }, { capture: true, passive: true });
+        listen(window, name, event => { if (ownsTarget(rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
+    }
+    const clearPendingHostTab = () => {
+        h.pendingHostTabDir = null;
+        h.pendingHostTabGen += 1;
+        if (h.pendingHostTabTimer) {
+            clearTimeout(h.pendingHostTabTimer);
+            h.pendingHostTabTimer = 0;
+        }
+    };
+    if (h.preserveHostFocus) {
+        listen(window, 'keydown', event => {
+            if (h.disposed) return;
+            h.shift = !!event.shiftKey;
+            if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.keyCode === 229) return;
+            const target = rawTarget(event);
+            if (ownsTarget(target) || isMenuTarget(h, target)) return;
+            if (h.pendingHostTabTimer) {
+                clearTimeout(h.pendingHostTabTimer);
+                h.pendingHostTabTimer = 0;
+            }
+            h.pendingHostTabDir = event.shiftKey ? 'backward' : 'forward';
+            const gen = ++h.pendingHostTabGen;
+            h.pendingHostTabTimer = setTimeout(() => {
+                h.pendingHostTabTimer = 0;
+                if (h.pendingHostTabGen === gen) h.pendingHostTabDir = null;
+            }, 0);
+        }, { capture: true, passive: true });
+        listen(window, 'keyup', event => {
+            if (!h.disposed) h.shift = !!event.shiftKey;
+        }, { capture: true, passive: true });
+        listen(window, 'pointerdown', clearPendingHostTab, { capture: true, passive: true });
     }
     // Capture hardware PointerEvent.timeStamp before winit's canvas listeners drop it, so Rune
     // gets real event times for pan velocity, fling hold, and long-press delay compensation
@@ -763,7 +796,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         reconcileFocus(false);
     };
     listen(document, 'focusin', event => {
-        if (h.preserveHostFocus && event.target && !ownsTarget(event.target) && !isMenuTarget(h, event.target) && !event.target?.hasAttribute?.('data-rune-clipboard')) {
+        const target = rawTarget(event);
+        if (h.preserveHostFocus && target && !ownsTarget(target) && !isMenuTarget(h, target) && !target?.hasAttribute?.('data-rune-clipboard')) {
             h.priorHostFocus = null;
         }
         if (h.disposed || h.syncing || !h.key || !h.domFocused || typeof h.menu?.done === 'function') return;
@@ -978,13 +1012,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         return { text, start: Math.min(rawStart, rawEnd), end: Math.max(rawStart, rawEnd) };
     };
     const releaseProxyFocus = field => {
-        if (h.disposed || h.key || h.appIme || document.activeElement !== field || typeof h.menu?.done === 'function') return;
+        if (h.disposed || h.key || h.appIme || activeElementIn(h) !== field || typeof h.menu?.done === 'function') return;
+        if (h.preserveHostFocus && h.tabExiting) {
+            handOffCanvasTabExit(h, field);
+            return;
+        }
         if (h.preserveHostFocus && !h.runeFocused) {
             releaseHostFocus(h, field);
             return;
         }
         if (!h.page) h.canvas.focus({ preventScroll: true });
-        if (document.activeElement === field) field.blur?.();
+        if (activeElementIn(h) === field) field.blur?.();
     };
     const key = (name, event = {}, after) => send({ kind: 'key', key: name, code: event.code ?? '', shift: !!event.shiftKey,
         ctrl: !!event.ctrlKey, alt: !!event.altKey, meta: !!event.metaKey, repeat: !!event.repeat }, after);
@@ -1251,15 +1289,34 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             // Browser-reserved chords stay un-prevented unless a Rune handler consumes them
             // synchronously (signaled via `syncKey`), while text-editing chords always preventDefault.
             const browser = browserShortcut(event, inField);
-            if (!browser) event.preventDefault();
+            const deferTabPrevent = h.preserveHostFocus && event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey;
+            if (!browser && !deferTabPrevent) event.preventDefault();
             h.keyUsed = false;
+            h.tabExiting = false;
             key(event.key, event, !inField && !appImeField ? () => releaseProxyFocus(field) : undefined);
             const used = h.keyUsed;
+            const tabExited = h.tabExiting;
             h.keyUsed = false;
+            h.tabExiting = false;
+            if (deferTabPrevent) {
+                if (used) {
+                    event.preventDefault();
+                } else if (tabExited) {
+                    if (activeElementIn(h) !== h.canvas) handOffCanvasTabExit(h, field);
+                    else suspendBridgeSubtreesForTabExit(h);
+                    return;
+                } else if (inField || appImeField || h.runeFocused) {
+                    event.preventDefault();
+                }
+            }
             if (h.preserveHostFocus && !used && !h.composing && event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-                if (h.key) send({ kind: 'field_blur', key: h.key });
-                else if (h.runeFocused) send({ kind: 'canvas_blur' });
-                releaseHostFocus(h, field);
+                h.keyUsed = false;
+                if (h.key) send({ kind: 'field_blur', key: h.key, escape: true });
+                else if (h.runeFocused) send({ kind: 'canvas_blur', escape: true });
+                const redirected = h.keyUsed;
+                h.keyUsed = false;
+                if (redirected) event.preventDefault();
+                else releaseHostFocus(h, field);
                 return;
             }
             if (browser && shouldPreventKeydown(event, inField, used, h.copyText)) event.preventDefault();
@@ -1497,22 +1554,50 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     }, { passive: true });
     listen(canvas, 'keydown', event => {
         const used = h.keyUsed;
+        const tabExited = h.tabExiting;
         h.keyUsed = false;
+        h.tabExiting = false;
         if (page && !h.focused && SCROLL_KEYS.includes(event.key) && !event.metaKey && !event.ctrlKey) return;
         if (!h.mediaKeys && MEDIA_KEYS.includes(event.key)) return;
         if (h.preserveHostFocus && !used && !h.key && !h.appIme && typeof h.menu?.done !== 'function' && !event.ctrlKey && !event.metaKey && !event.altKey) {
             if (event.key === 'Escape') {
-                if (h.runeFocused) send({ kind: 'canvas_blur' });
-                releaseHostFocus(h, canvas);
+                h.keyUsed = false;
+                if (h.runeFocused) send({ kind: 'canvas_blur', escape: true });
+                const redirected = h.keyUsed;
+                h.keyUsed = false;
+                if (redirected) event.preventDefault();
+                else releaseHostFocus(h, canvas);
                 return;
             }
-            if (event.key === 'Tab' && !h.runeFocused) return;
+            if (event.key === 'Tab' && (!h.runeFocused || tabExited)) {
+                suspendBridgeSubtreesForTabExit(h);
+                return;
+            }
         }
         if (shouldPreventKeydown(event, false, used, h.copyText)) event.preventDefault();
     });
     if (h.preserveHostFocus) {
         listen(canvas, 'focus', event => {
-            if (!h.disposed) rememberHostFocus(h, event?.relatedTarget);
+            if (h.disposed) return;
+            const tabDir = h.pendingHostTabDir;
+            clearPendingHostTab();
+            if (h.suppressTabEnter || h.syncing) return;
+            restoreBridgeSubtreesAfterTabExit(h);
+            rememberHostFocus(h, event?.relatedTarget);
+            if (h.runeFocused || h.key || h.appIme || typeof h.menu?.done === 'function') return;
+            let backward = null;
+            if (tabDir === 'forward') {
+                backward = false;
+            } else if (tabDir === 'backward') {
+                backward = true;
+            } else if ((event?.relatedTarget ?? null) === null && typeof canvas.matches === 'function') {
+                try {
+                    if (canvas.matches(':focus-visible')) backward = !!h.shift;
+                } catch {}
+            }
+            if (backward !== null) {
+                send({ kind: 'tab_enter', backward });
+            }
         });
         listen(canvas, 'blur', event => {
             if (h.disposed || h.syncing) return;
@@ -1521,7 +1606,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             queueMicrotask(() => {
                 if (h.disposed || h.syncing) return;
                 if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
-                const active = document.activeElement;
+                const active = activeElementIn(h);
                 if (active && (ownsTarget(active) || isMenuTarget(h, active) || active.hasAttribute?.('data-rune-clipboard'))) return;
                 if (active && active !== document.body && active !== document.documentElement) h.priorHostFocus = null;
                 if (h.runeFocused && !h.key && !h.appIme && typeof h.menu?.done !== 'function') {
@@ -2105,7 +2190,7 @@ function activeAutoTextbox(h, key = h.key) {
 }
 
 function isFieldFocused(h) {
-    return document.activeElement === (activeAutoTextbox(h) ?? h.field);
+    return activeElementIn(h) === (activeAutoTextbox(h) ?? h.field);
 }
 
 function parkHiddenFields(h) {
@@ -2125,8 +2210,8 @@ function focusInput(h, force = false) {
         h.pendingFieldBlur = false;
         h.cancelReconcile?.();
         parkHiddenFields(h);
-        if (force || document.activeElement !== mirrorField) mirrorField.focus({ preventScroll: true });
-        if (document.activeElement === mirrorField) h.domFocused = true;
+        if (force || activeElementIn(h) !== mirrorField) mirrorField.focus({ preventScroll: true });
+        if (activeElementIn(h) === mirrorField) h.domFocused = true;
         return;
     }
     const field = h.field;
@@ -2136,8 +2221,8 @@ function focusInput(h, force = false) {
     field.inert = false;
     field.removeAttribute('aria-hidden');
     field.inputMode = h.inputMode || 'text';
-    if (force || document.activeElement !== field) field.focus({ preventScroll: true });
-    if (document.activeElement === field) {
+    if (force || activeElementIn(h) !== field) field.focus({ preventScroll: true });
+    if (activeElementIn(h) === field) {
         h.domFocused = true;
         if (!h.key && h.appIme && field === h.textarea) h.setAppImeEnabled?.(true);
     }
@@ -2161,7 +2246,7 @@ export function sync(
     h.appImePreedit = null;
     h.appImeJustEnded = false;
     h.syncing = true;
-    const active = document.activeElement;
+    const active = activeElementIn(h);
     const editing = active === h.textarea || active === h.input || active === h.password || !!(active?._autoTextbox && h.a11y.contains(active));
     const { dom, crlfs } = key && !secure ? normalizeTextarea(text) : { dom: '', crlfs: null };
     const mode = wantAppIme ? 'text' : (inputMode || 'text');
@@ -2184,11 +2269,13 @@ export function sync(
         h.textarea.value = '';
         h.input.value = '';
         if (editing) {
-            if (h.preserveHostFocus && !h.runeFocused) {
+            if (h.preserveHostFocus && h.tabExiting) {
+                handOffCanvasTabExit(h, active);
+            } else if (h.preserveHostFocus && !h.runeFocused) {
                 releaseHostFocus(h, active);
             } else {
                 h.canvas.focus({ preventScroll: true });
-                if (document.activeElement === active) active.blur?.();
+                if (activeElementIn(h) === active) active.blur?.();
             }
         }
         for (const f of [h.textarea, h.input, h.password]) {
@@ -2398,20 +2485,80 @@ function isHostFocusable(h, el) {
     return typeof el.focus === 'function';
 }
 
-function rememberHostFocus(h, candidate = document.activeElement) {
+function rawTarget(event) {
+    if (typeof event?.composedPath === 'function') {
+        const path = event.composedPath();
+        if (Array.isArray(path) && path.length > 0 && path[0]) return path[0];
+    }
+    return event?.target ?? null;
+}
+
+function activeElementIn(h) {
+    const root = typeof h?.canvas?.getRootNode === 'function' ? h.canvas.getRootNode() : null;
+    let cur = (root && root !== document && 'activeElement' in root && root.activeElement)
+        ? root.activeElement
+        : (typeof document !== 'undefined' ? (document.activeElement ?? null) : null);
+    while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
+        cur = cur.shadowRoot.activeElement;
+    }
+    return cur;
+}
+
+function restoreBridgeSubtreesAfterTabExit(h) {
+    if (h.tabExitRestoreTimer) {
+        clearTimeout(h.tabExitRestoreTimer);
+        h.tabExitRestoreTimer = 0;
+    }
+    const saved = h.tabExitSavedInert;
+    h.tabExitSavedInert = null;
+    if (!saved) return;
+    if (h.a11y) h.a11y.inert = saved.a11y;
+    if (h.nativeViews && saved.nativeViews !== undefined) h.nativeViews.inert = saved.nativeViews;
+}
+
+function suspendBridgeSubtreesForTabExit(h) {
+    if (!h.preserveHostFocus || h.disposed) return;
+    if (!h.tabExitSavedInert) {
+        h.tabExitSavedInert = {
+            a11y: h.a11y ? !!h.a11y.inert : false,
+            nativeViews: h.nativeViews ? !!h.nativeViews.inert : undefined,
+        };
+    }
+    if (h.a11y) h.a11y.inert = true;
+    if (h.nativeViews) h.nativeViews.inert = true;
+    if (h.tabExitRestoreTimer) clearTimeout(h.tabExitRestoreTimer);
+    h.tabExitRestoreTimer = setTimeout(() => restoreBridgeSubtreesAfterTabExit(h), 0);
+}
+
+function handOffCanvasTabExit(h, active = activeElementIn(h)) {
+    h.priorHostFocus = null;
+    const prevSuppress = h.suppressTabEnter;
+    h.suppressTabEnter = true;
+    try {
+        h.canvas.focus({ preventScroll: true });
+    } catch {} finally {
+        h.suppressTabEnter = prevSuppress;
+    }
+    if (active && active !== h.canvas && activeElementIn(h) === active) {
+        try { active.blur?.(); } catch {}
+    }
+    suspendBridgeSubtreesForTabExit(h);
+}
+
+function rememberHostFocus(h, candidate = activeElementIn(h)) {
     if (!h.preserveHostFocus || h.disposed) return;
     if (isHostFocusable(h, candidate)) h.priorHostFocus = candidate;
 }
 
-function releaseHostFocus(h, active = document.activeElement) {
+function releaseHostFocus(h, active = activeElementIn(h)) {
     if (!h.preserveHostFocus || h.disposed) return false;
     const prev = h.priorHostFocus;
     h.priorHostFocus = null;
     if (isHostFocusable(h, prev)) {
         try { prev.focus({ preventScroll: true }); } catch {}
-        if (document.activeElement === prev) return true;
+        if (activeElementIn(h) === prev) return true;
     }
-    if (active && typeof active.blur === 'function' && document.activeElement === active) {
+    if (active && typeof active.blur === 'function' && activeElementIn(h) === active) {
         try { active.blur(); } catch {}
     }
     return true;
@@ -2419,13 +2566,18 @@ function releaseHostFocus(h, active = document.activeElement) {
 
 // Syncs whether Rune holds logical focus on any control or text/IME proxy under
 // `App::preserve_host_focus(true)`. When focus leaves Rune while the canvas holds DOM focus,
-// cleanly releases DOM focus back to the host page.
+// cleanly releases DOM focus back to the host page unless a boundary Tab exit is handing off
+// natively to the browser.
 export function syncRuneFocus(h, focused) {
     if (h.disposed || !h.preserveHostFocus) return;
     const next = !!focused;
     const was = h.runeFocused;
     h.runeFocused = next;
-    if (was && !next && !h.key && !h.appIme && typeof h.menu?.done !== 'function' && document.activeElement === h.canvas) {
+    if (h.tabExiting && !next) {
+        h.priorHostFocus = null;
+        return;
+    }
+    if (was && !next && !h.key && !h.appIme && typeof h.menu?.done !== 'function' && activeElementIn(h) === h.canvas) {
         releaseHostFocus(h, h.canvas);
     }
 }
@@ -3011,6 +3163,12 @@ export function syncKey(h, used) {
     h.keyUsed = !!used;
 }
 
+// Signals that the Tab keydown just dispatched exited Rune focus at a boundary under
+// `preserve_host_focus(true)` so the bridge hands DOM focus off to the browser's native Tab flow.
+export function syncTabExit(h) {
+    if (!h.disposed) h.tabExiting = true;
+}
+
 // Drop effect chosen synchronously by a hit-tested Rune drop target during `dragenter`/`dragover`.
 export function syncDrop(h, effect) {
     h.dropEffect = String(effect || '');
@@ -3556,6 +3714,7 @@ function runs(h, el, item) {
         const hasAction = run.p !== undefined && run.i !== undefined;
         if (!href && !hasAction) { appendPlain(); continue; }
         const a = document.createElement('a');
+        if (h.preserveHostFocus && !h.page) a.tabIndex = -1;
         a.textContent = run.t;
         if (run.d) a.setAttribute('aria-description', run.d);
         a.style.cssText = `${posCss}color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
@@ -3700,6 +3859,7 @@ function ensureA11yNode(h, item, tag, key) {
             });
         } else if (tag === 'a') {
             el._blockLink = true;
+            if (h.preserveHostFocus && !h.page) el.tabIndex = -1;
             el.addEventListener('click', ev => {
                 if (consumeSuppressedClick(h, ev)) return;
                 if (el.getAttribute('aria-disabled') === 'true') { ev.preventDefault(); return; }
@@ -3720,7 +3880,7 @@ function ensureA11yNode(h, item, tag, key) {
             el._autoTextbox = true;
             el._secure = false;
             el._mirrorValue = '';
-            el.tabIndex = 0;
+            el.tabIndex = h.preserveHostFocus ? -1 : 0;
             if (tag === 'textarea') el.wrap = 'off';
             el.addEventListener('focus', ev => {
                 if (el.getAttribute('aria-disabled') === 'true' || h.disposed || h.syncing) return;
@@ -3780,15 +3940,34 @@ function ensureA11yNode(h, item, tag, key) {
                 if (chord && ['a', 'c', 'x', 'v', 'z', 'y'].includes(ev.key.toLowerCase()) && !el._secure) return;
                 if (h.key !== el._a11yPath) h.send({ kind: 'a11y_press', path: el._a11yPath });
                 const browser = browserShortcut(ev, true);
-                if (!browser) ev.preventDefault();
+                const deferTabPrevent = h.preserveHostFocus && ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+                if (!browser && !deferTabPrevent) ev.preventDefault();
                 h.keyUsed = false;
+                h.tabExiting = false;
                 h.send({ kind: 'key', key: ev.key, code: ev.code ?? '', shift: !!ev.shiftKey,
                     ctrl: !!ev.ctrlKey, alt: !!ev.altKey, meta: !!ev.metaKey, repeat: !!ev.repeat });
                 const used = h.keyUsed;
+                const tabExited = h.tabExiting;
                 h.keyUsed = false;
+                h.tabExiting = false;
+                if (deferTabPrevent) {
+                    if (used) {
+                        ev.preventDefault();
+                    } else if (tabExited) {
+                        if (activeElementIn(h) !== h.canvas) handOffCanvasTabExit(h, el);
+                        else suspendBridgeSubtreesForTabExit(h);
+                        return;
+                    } else {
+                        ev.preventDefault();
+                    }
+                }
                 if (h.preserveHostFocus && !used && ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-                    if (h.key) h.send({ kind: 'field_blur', key: h.key });
-                    releaseHostFocus(h, el);
+                    h.keyUsed = false;
+                    if (h.key) h.send({ kind: 'field_blur', key: h.key, escape: true });
+                    const redirected = h.keyUsed;
+                    h.keyUsed = false;
+                    if (redirected) ev.preventDefault();
+                    else releaseHostFocus(h, el);
                     return;
                 }
                 if (browser && shouldPreventKeydown(ev, true, used, h.copyText)) ev.preventDefault();
@@ -4760,8 +4939,8 @@ function findNativeViewSlotId(h, node) {
     return null;
 }
 
-function slotHoldsFocus(slot) {
-    const active = typeof document !== 'undefined' ? document?.activeElement : null;
+function slotHoldsFocus(h, slot) {
+    const active = activeElementIn(h);
     if (!active || !slot?.clipEl) return false;
     return active === slot.clipEl || active === slot.containerEl || !!slot.clipEl.contains?.(active);
 }
@@ -4798,7 +4977,7 @@ function noteNativeViewIframeFocus(h) {
     if (h.disposed || !h.nativeViews || h.nvEntering || h.nvReclaiming) return;
     const check = () => {
         if (h.disposed || !h.nativeViews || h.nvEntering || h.nvReclaiming) return;
-        const active = typeof document !== 'undefined' ? document?.activeElement : null;
+        const active = activeElementIn(h);
         if (!active || !isNativeViewTarget(h, active)) return;
         const id = findNativeViewSlotId(h, active);
         if (!id) return;
@@ -4910,7 +5089,7 @@ function restoreRuneFocusFromNativeView(h) {
     if (h.disposed) return;
     if (h.key || h.appIme) return;
     if (h.preserveHostFocus && !h.runeFocused) {
-        const active = typeof document !== 'undefined' ? document?.activeElement : null;
+        const active = activeElementIn(h);
         if (active && typeof active.blur === 'function') {
             try { active.blur(); } catch {}
         }
@@ -4920,7 +5099,7 @@ function restoreRuneFocusFromNativeView(h) {
         try { h.canvas.focus({ preventScroll: true }); } catch {}
         return;
     }
-    const active = typeof document !== 'undefined' ? document?.activeElement : null;
+    const active = activeElementIn(h);
     if (active && isNativeViewTarget(h, active) && typeof active.blur === 'function') {
         try { active.blur(); } catch {}
     }
@@ -4930,11 +5109,11 @@ function scheduleNativeViewReclaim(h, targetId, forceIfBody = false) {
     const gen = ++h.nvFocusGen;
     queueMicrotask(() => {
         if (h.disposed || h.nvFocusGen !== gen) return;
-        const active = typeof document !== 'undefined' ? document?.activeElement : null;
+        const active = activeElementIn(h);
         let inside = false;
         if (targetId !== null && targetId !== undefined) {
             const slot = h.nativeViewSlots.get(String(targetId));
-            inside = slot ? slotHoldsFocus(slot) : false;
+            inside = slot ? slotHoldsFocus(h, slot) : false;
         } else {
             inside = !!(active && isNativeViewTarget(h, active));
         }
@@ -4986,7 +5165,12 @@ function ensureNativeViewsLayer(h) {
         const sentinel = target?.getAttribute?.('data-rune-nv-sentinel');
         if (sentinel === 'start' || sentinel === 'end') {
             disarmNativeViewSentinels(h, id);
+            h.tabExiting = false;
             h.send({ kind: 'native_view_focus', event: 'tabbed_out', id, backward: sentinel === 'start' });
+            if (h.preserveHostFocus && h.tabExiting) {
+                h.tabExiting = false;
+                handOffCanvasTabExit(h, target);
+            }
             return;
         }
         armNativeViewSentinels(h, id);
@@ -5004,7 +5188,7 @@ function ensureNativeViewsLayer(h) {
         if (related && (ownsBridgeTarget(h, related) || isMenuTarget(h, related))) return;
         queueMicrotask(() => {
             if (h.disposed || h.nvEntering || h.nvReclaiming) return;
-            const active = typeof document !== 'undefined' ? document?.activeElement : null;
+            const active = activeElementIn(h);
             if (active && (ownsBridgeTarget(h, active) || isMenuTarget(h, active))) return;
             if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
             h.send({ kind: 'native_view_focus', event: 'blurred', id });
@@ -5021,9 +5205,18 @@ function ensureNativeViewsLayer(h) {
         if (!boundary) return;
         const atBoundary = event.target === boundary || event.target === slot.containerEl;
         if (!atBoundary) return;
-        event.preventDefault?.();
+        if (!h.preserveHostFocus) event.preventDefault?.();
         disarmNativeViewSentinels(h, id);
+        h.tabExiting = false;
         h.send({ kind: 'native_view_focus', event: 'tabbed_out', id, backward: !!event.shiftKey });
+        if (h.preserveHostFocus) {
+            if (h.tabExiting) {
+                h.tabExiting = false;
+                handOffCanvasTabExit(h, event.target);
+            } else {
+                event.preventDefault?.();
+            }
+        }
     });
     listenLayer('wheel', event => {
         if (h.disposed || h.forwarding || event.defaultPrevented) return;
@@ -5101,7 +5294,7 @@ export function syncNativeViews(h, json) {
         const cp = item.cp ?? '';
         const interactive = !inert && !occ;
 
-        if ((inert || occ) && slotHoldsFocus(slot)) {
+        if ((inert || occ) && slotHoldsFocus(h, slot)) {
             disarmNativeViewSentinels(h, id);
             needsReclaim = true;
         }
@@ -5121,7 +5314,7 @@ export function syncNativeViews(h, json) {
     }
     for (const [id, slot] of h.nativeViewSlots) {
         if (!seen.has(id) && slot.visible) {
-            if (slotHoldsFocus(slot)) needsReclaim = true;
+            if (slotHoldsFocus(h, slot)) needsReclaim = true;
             disarmNativeViewSentinels(h, id);
             if (slot.clipEl.style.cssText !== NATIVE_VIEW_HIDE_CSS) {
                 slot.clipEl.style.cssText = NATIVE_VIEW_HIDE_CSS;
@@ -5155,12 +5348,13 @@ export function focusNativeView(h, json) {
             h.send({ kind: 'native_view_focus', event: 'refused', id, seq });
             return;
         }
+        restoreBridgeSubtreesAfterTabExit(h);
         let accepted = false;
         h.nvEntering = id;
         try {
             for (const cand of iterNativeViewFocusables(slot.containerEl, backward)) {
                 try { cand.focus({ preventScroll: true }); } catch {}
-                const active = typeof document !== 'undefined' ? document?.activeElement : null;
+                const active = activeElementIn(h);
                 if (active === cand || (active && slot.containerEl.contains?.(active))) {
                     accepted = true;
                     break;
@@ -5182,7 +5376,7 @@ export function focusNativeView(h, json) {
 // Whether browser DOM focus currently sits inside any hosted native view on this bridge.
 export function hasNativeViewFocus(h) {
     if (h.disposed || !h.nativeViews) return false;
-    const active = typeof document !== 'undefined' ? document?.activeElement : null;
+    const active = activeElementIn(h);
     return !!(active && isNativeViewTarget(h, active));
 }
 
@@ -5417,9 +5611,10 @@ export function activate(h) {
     // selection or a link's focus. An input that took the keyboard still gets it.
     if (h.page && !h.key && !h.appIme) return;
     if (h.preserveHostFocus && !h.key && !h.appIme && !h.runeFocused) return;
+    restoreBridgeSubtreesAfterTabExit(h);
     if (h.preserveHostFocus) rememberHostFocus(h);
     if (h.key || h.appIme) focusInput(h, true);
-    else if (document.activeElement !== h.canvas) h.canvas.focus({ preventScroll: true });
+    else if (activeElementIn(h) !== h.canvas) h.canvas.focus({ preventScroll: true });
 }
 
 // Browser `File` handles a paste or drop offered the focused field, by id, for
@@ -5822,6 +6017,11 @@ export function destroy(h) {
     if (h.clickThroughEmpty && h.canvas?.style) h.canvas.style.pointerEvents = h.clickThroughBefore ?? '';
     h.priorHostFocus = null;
     h.runeFocused = false;
+    h.pendingHostTabDir = null;
+    if (h.pendingHostTabTimer) { clearTimeout(h.pendingHostTabTimer); h.pendingHostTabTimer = 0; }
+    restoreBridgeSubtreesAfterTabExit(h);
+    h.tabExiting = false;
+    h.suppressTabEnter = false;
     h.cancelReconcile?.();
     cancelTouchHoldConfirm(h);
     disarmLink(h);

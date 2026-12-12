@@ -17,6 +17,7 @@ mod set;
 mod sync;
 mod virtual_group;
 
+pub(in crate::runtime) use keys::FocusKeyOutcome;
 pub(in crate::runtime) use link_focus::ReportedLinkFocus;
 pub(in crate::runtime) use query::is_menu_modal_node;
 
@@ -717,6 +718,9 @@ fn count_focus_input_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
     let count = FOCUS_INPUT_VISITS.with(|c| c.get());
     (out, count)
 }
+
+#[cfg(test)]
+mod boundary_exit_tests;
 
 #[cfg(test)]
 mod disabled_request_tests;

@@ -344,6 +344,7 @@ impl IslandManager {
                 embedded: true, fit_height, document: false, test_id_attr: app.rt().test_id_attribute(),
                 automation: app.rt().host.web_automation, click_through_empty, preserve_host_focus,
             });
+            app.rt_mut().set_preserve_host_focus(input.preserve_host_focus);
             let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
             let nv_window = slot.window.clone();
             native_views.set_wake(Rc::new(move || { nv_window.request_redraw(); }));

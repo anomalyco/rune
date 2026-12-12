@@ -1,0 +1,524 @@
+//! Sequential Tab navigation, host-boundary exit under `preserve_host_focus(true)`, and
+//! `NativeView` tab-out handoff.
+
+use super::*;
+
+/// Result of routing a focus-navigation key (`focus_key`, `handle_tab_key`, `caret_row_tab`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum FocusKeyOutcome {
+    /// Focus navigation did not handle the key.
+    Ignored,
+    /// Focus navigation consumed the key (moved focus, activated a control, or redirected exit).
+    Handled,
+    /// Tab reached a boundary under `preserve_host_focus(true)` and released Rune focus back to
+    /// the host page: commit the blur/callbacks while leaving the key unconsumed so the browser
+    /// advances DOM focus natively.
+    FocusExited,
+}
+
+impl RuntimeCore {
+    /// Whether Tab at a boundary should exit Rune focus back to the host page rather than
+    /// wrapping modulo the Tab order.
+    #[inline]
+    pub(in crate::runtime) fn should_exit_focus_at_tab_boundary(
+        &self,
+        trap_modal: Option<usize>,
+        layer_scope: Option<usize>,
+    ) -> bool {
+        self.kbd.preserve_host_focus && trap_modal.is_none() && layer_scope.is_none()
+    }
+
+    /// Whether a `TabFilterCtx` (used by `caret_row_stops`) permits exiting Rune focus at a
+    /// boundary under `preserve_host_focus(true)`.
+    #[inline]
+    pub(in crate::runtime) fn tab_ctx_exits_host(
+        &self,
+        ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
+    ) -> bool {
+        self.kbd.preserve_host_focus
+            && ctx.trap_modal_path.is_none()
+            && ctx.layer_scope_path.is_none()
+    }
+
+    /// Releases Rune focus back to the host page for `exit` (`Forward`, `Backward`, or `Escape`):
+    /// blurs any focused control (firing `on_focus_change(false)` / `on_focus_within_change`),
+    /// clears `FocusState::tab_start`, and invokes `App::on_focus_exit` / `WebIsland::on_focus_exit`.
+    ///
+    /// Returns `true` if a focus callback or `on_focus_exit` redirected focus back inside Rune
+    /// via `Tx::focus*`, in which case Rune keeps focus and consumes the key. Otherwise records a
+    /// pending Tab exit (`Forward` / `Backward`) and returns `false`.
+    pub(in crate::runtime) fn exit_host_focus(
+        &mut self,
+        app: &mut dyn AppDriver,
+        exit: crate::FocusExit,
+        tx: &mut Tx,
+    ) -> bool {
+        let (_, _, cb_tx) = self.set_focus_collecting_with_links(
+            app,
+            None,
+            self.kbd.focus.keyboard(),
+            false,
+            link_focus::LinkFocusEntry::None,
+        );
+        self.kbd.focus.clear_tab_start();
+        self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
+        self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+
+        let mut redirected = false;
+        let mut ran_callback = false;
+        if let Some(mut cb_tx) = cb_tx {
+            if cb_tx.cold().is_some_and(|c| c.focus_to.is_some()) {
+                redirected = true;
+            }
+            if !cb_tx.local_only && !cb_tx.live_only {
+                ran_callback = true;
+            }
+            self.latch_requests(app, &mut cb_tx);
+            self.schedule_tx_wakes(&mut cb_tx);
+            merge(tx, cb_tx);
+        }
+
+        if app.has_on_focus_exit() {
+            let mut exit_tx = self.transaction(app);
+            exit_tx.by_keys = tx.by_keys;
+            exit_tx.focus_visible = self.kbd.focus.keyboard();
+            app.on_focus_exit(exit, &mut exit_tx);
+            if exit_tx.cold().is_some_and(|c| c.focus_to.is_some()) {
+                redirected = true;
+            }
+            if !exit_tx.live_only {
+                self.commit.dirty = true;
+                if !exit_tx.local_only {
+                    ran_callback = true;
+                    app.notify_state_changed();
+                }
+            }
+            self.latch_requests(app, &mut exit_tx);
+            self.schedule_tx_wakes(&mut exit_tx);
+            merge(tx, exit_tx);
+        }
+
+        if matches!(self.kbd.focus_request, Some(focus_machine::FocusRequest::Focus(..)))
+            || self.kbd.focus.path().is_some()
+        {
+            redirected = true;
+        }
+
+        if !ran_callback {
+            tx.local_only = true;
+        }
+
+        if redirected {
+            self.kbd.note_tab_exit(None);
+            return true;
+        }
+
+        if matches!(exit, crate::FocusExit::Forward | crate::FocusExit::Backward) {
+            self.kbd.note_tab_exit(Some(exit));
+        }
+        false
+    }
+
+    /// Dispatches `Action::HostBlur(exit)` from `web_canvas_blur` / `web_field_blur`: blurs Rune
+    /// focus, clears `FocusState::tab_start`, and fires `on_focus_exit` when `exit` is `Some`.
+    pub(in crate::runtime) fn host_blur(
+        &mut self,
+        app: &mut dyn AppDriver,
+        exit: Option<crate::FocusExit>,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.kbd.focus.path().is_none() {
+            return false;
+        }
+        if let Some(exit) = exit {
+            let _ = self.exit_host_focus(app, exit, tx);
+            return true;
+        }
+        let (_, _, cb_tx) = self.set_focus_collecting_with_links(
+            app,
+            None,
+            self.kbd.focus.keyboard(),
+            false,
+            link_focus::LinkFocusEntry::None,
+        );
+        self.kbd.focus.clear_tab_start();
+        self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
+        self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+        let mut ran_callback = false;
+        if let Some(mut cb_tx) = cb_tx {
+            if !cb_tx.local_only && !cb_tx.live_only {
+                ran_callback = true;
+            }
+            self.latch_requests(app, &mut cb_tx);
+            self.schedule_tx_wakes(&mut cb_tx);
+            merge(tx, cb_tx);
+        }
+        if !ran_callback {
+            tx.local_only = true;
+        }
+        true
+    }
+
+    /// Handles `Tab` / `Shift+Tab` (and macOS `Option+Tab`) sequential navigation, including
+    /// inline links, `caret_row_stops`, `tab_index(-1)` anchors, and boundary exit under
+    /// `preserve_host_focus(true)`.
+    pub(super) fn handle_tab_key(
+        &mut self,
+        app: &mut dyn AppDriver,
+        shift: bool,
+        option_tab: bool,
+        layer_scope: Option<usize>,
+        tx: &mut Tx,
+    ) -> FocusKeyOutcome {
+        if self
+            .focused_index()
+            .is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], shift))
+        {
+            if let Some((dirty, cb_shared, cb_tx)) = self.notify_link_focus_change(app, None) {
+                if dirty {
+                    self.commit.dirty = true;
+                }
+                if cb_shared {
+                    app.notify_state_changed();
+                }
+                merge(tx, cb_tx);
+            }
+            tx.local_only = true;
+            return FocusKeyOutcome::Handled;
+        }
+        let trap_modal = self.modal_tab_scope();
+        let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
+        let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
+            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            option_tab,
+        };
+        match self.caret_row_tab(app, shift, &tab_ctx, tx) {
+            FocusKeyOutcome::Handled => return FocusKeyOutcome::Handled,
+            FocusKeyOutcome::FocusExited => return FocusKeyOutcome::FocusExited,
+            FocusKeyOutcome::Ignored => {}
+        }
+        let order = self.filtered_tab_order(&tab_ctx);
+        if order.is_empty() {
+            if trap_modal.is_some() {
+                tx.local_only = true;
+                return FocusKeyOutcome::Handled;
+            }
+            if exit_at_boundary && self.has_focus() {
+                let exit = if shift {
+                    crate::FocusExit::Backward
+                } else {
+                    crate::FocusExit::Forward
+                };
+                return if self.exit_host_focus(app, exit, tx) {
+                    FocusKeyOutcome::Handled
+                } else {
+                    FocusKeyOutcome::FocusExited
+                };
+            }
+            return FocusKeyOutcome::Ignored;
+        }
+        let current = order
+            .iter()
+            .position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
+        // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
+        // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
+        // it goes on from that element's place, as a browser's does.
+        let from = self
+            .kbd
+            .focus
+            .tab_start()
+            .filter(|_| self.commit.defaults.web_focus)
+            .and_then(|p| self.tree.find_path(p, |_| true))
+            .or_else(|| self.focused_index().filter(|_| current.is_none()));
+        let next = match (current, from) {
+            (Some(i), _) if shift => {
+                if i == 0 {
+                    if exit_at_boundary {
+                        None
+                    } else {
+                        Some(order.len() - 1)
+                    }
+                } else {
+                    Some(i - 1)
+                }
+            }
+            (Some(i), _) => {
+                if i + 1 >= order.len() {
+                    if exit_at_boundary {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                } else {
+                    Some(i + 1)
+                }
+            }
+            (None, Some(k)) if shift => {
+                let key = tab_sort_key(&self.tree.nodes, k);
+                match order
+                    .iter()
+                    .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+                {
+                    Some(pos) => Some(pos),
+                    None if exit_at_boundary => None,
+                    None => Some(order.len() - 1),
+                }
+            }
+            (None, Some(k)) => {
+                let key = tab_sort_key(&self.tree.nodes, k);
+                match order
+                    .iter()
+                    .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
+                {
+                    Some(pos) => Some(pos),
+                    None if exit_at_boundary => None,
+                    None => Some(0),
+                }
+            }
+            (None, None) if shift => Some(order.len() - 1),
+            (None, None) => Some(0),
+        };
+        let Some(next) = next else {
+            let exit = if shift {
+                crate::FocusExit::Backward
+            } else {
+                crate::FocusExit::Forward
+            };
+            return if self.exit_host_focus(app, exit, tx) {
+                FocusKeyOutcome::Handled
+            } else {
+                FocusKeyOutcome::FocusExited
+            };
+        };
+        let target = if self.commit.defaults.tab_into_view {
+            self.tab_into_view(&order, next, current.map(|c| order[c]).or(from), shift, &tab_ctx)
+        } else {
+            order[next]
+        };
+        if let Some(host) = self
+            .caret_row_stops_host_of(target)
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+        {
+            self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
+        } else {
+            self.kbd
+                .native_view_focus
+                .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(shift));
+            self.focus_and_reveal_links(app, target, shift, tx);
+        }
+        tx.local_only = true;
+        FocusKeyOutcome::Handled
+    }
+
+    /// Enters Rune keyboard focus from the host page on `Tab` (`backward == false`, landing on
+    /// the first reachable stop) or `Shift+Tab` (`backward == true`, landing on the last stop)
+    /// under `App::preserve_host_focus(true)`. Returns `true` when a stop was focused.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn web_tab_enter(&mut self, app: &mut dyn AppDriver, backward: bool) -> bool {
+        let trap_modal = self.modal_tab_scope();
+        let layer_scope = self
+            .active_key_layer()
+            .filter(|&l| self.focus_inside_layer(l));
+        let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
+            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            option_tab: false,
+        };
+        let order = self.filtered_tab_order(&tab_ctx);
+        if order.is_empty() {
+            return false;
+        }
+        let next = if backward { order.len() - 1 } else { 0 };
+        let target = if self.commit.defaults.tab_into_view {
+            self.tab_into_view(&order, next, None, backward, &tab_ctx)
+        } else {
+            order[next]
+        };
+        self.kbd.focus.clear_tab_start();
+        self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
+        let mut tx = self.transaction(app);
+        tx.by_keys = true;
+        tx.local_only = true;
+        if let Some(host) = self
+            .caret_row_stops_host_of(target)
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+        {
+            self.enter_caret_row_stops_host(app, host, backward, &tab_ctx, &mut tx);
+        } else {
+            self.kbd
+                .native_view_focus
+                .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(backward));
+            self.focus_and_reveal_links(app, target, backward, &mut tx);
+        }
+        self.commit.dirty = true;
+        self.finish_focus_tx(app, &mut tx);
+        true
+    }
+
+    /// Advances Rune's keyboard focus out of hosted `NativeView` `view` after the user tabbed past
+    /// its last key view (`Forward`) or Shift+Tabbed before its first (`Backward`). Returns `true`
+    /// when focus or pending handoff state changed and a repaint is warranted.
+    pub(in crate::runtime::input::focus) fn step_native_view_tab_out(
+        &mut self,
+        app: &mut dyn AppDriver,
+        view: crate::NativeViewId,
+        dir: crate::native_view::focus::FocusDir,
+    ) -> bool {
+        let back = dir.is_backward();
+        let trap_modal = self.modal_tab_scope();
+        let layer_scope = self.active_key_layer();
+        let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
+        let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
+            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            option_tab: false,
+        };
+        let order = self.filtered_tab_order(&tab_ctx);
+        if order.is_empty() {
+            if exit_at_boundary {
+                let exit = if back {
+                    crate::FocusExit::Backward
+                } else {
+                    crate::FocusExit::Forward
+                };
+                let mut tx = self.transaction(app);
+                tx.by_keys = true;
+                let redirected = self.exit_host_focus(app, exit, &mut tx);
+                self.finish_focus_tx(app, &mut tx);
+                if !redirected {
+                    self.kbd.native_view_focus.request_reclaim(Some(view));
+                }
+                return true;
+            }
+            self.set_focus(app, None, true);
+            self.kbd.native_view_focus.request_reclaim(Some(view));
+            return true;
+        }
+        let matches_view = |idx: usize| {
+            self.tree.nodes[idx]
+                .native_view
+                .as_ref()
+                .is_some_and(|nv| nv.id() == view)
+        };
+        let host_pos = self
+            .focused_index()
+            .filter(|&fi| matches_view(fi))
+            .and_then(|fi| order.iter().position(|&i| i == fi))
+            .or_else(|| order.iter().rposition(|&i| matches_view(i)));
+        let Some(pos) = host_pos else {
+            self.kbd.native_view_focus.request_reclaim(Some(view));
+            return false;
+        };
+        let at_boundary = if back {
+            pos == 0
+        } else {
+            pos + 1 >= order.len()
+        };
+        if exit_at_boundary && at_boundary {
+            let exit = if back {
+                crate::FocusExit::Backward
+            } else {
+                crate::FocusExit::Forward
+            };
+            let mut tx = self.transaction(app);
+            tx.by_keys = true;
+            let redirected = self.exit_host_focus(app, exit, &mut tx);
+            self.finish_focus_tx(app, &mut tx);
+            if !redirected {
+                self.kbd.native_view_focus.request_reclaim(Some(view));
+            }
+            return true;
+        }
+        if order.len() == 1 {
+            // Sole Tab stop in scope: wrap back into its first (or last) key view on next pass.
+            self.kbd.native_view_focus.request_wrap_self(view, dir);
+            return false;
+        }
+        let next = if back {
+            (pos + order.len() - 1) % order.len()
+        } else {
+            (pos + 1) % order.len()
+        };
+        let target = if self.commit.defaults.tab_into_view {
+            self.tab_into_view(&order, next, Some(order[pos]), back, &tab_ctx)
+        } else {
+            order[next]
+        };
+        if target == order[pos] {
+            if exit_at_boundary {
+                let exit = if back {
+                    crate::FocusExit::Backward
+                } else {
+                    crate::FocusExit::Forward
+                };
+                let mut tx = self.transaction(app);
+                tx.by_keys = true;
+                let redirected = self.exit_host_focus(app, exit, &mut tx);
+                self.finish_focus_tx(app, &mut tx);
+                if !redirected {
+                    self.kbd.native_view_focus.request_reclaim(Some(view));
+                }
+                return true;
+            }
+            self.kbd.native_view_focus.request_wrap_self(view, dir);
+            return false;
+        }
+        let mut tx = self.transaction(app);
+        tx.local_only = true;
+        if let Some(caret_host) = self
+            .caret_row_stops_host_of(target)
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+        {
+            self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
+        } else {
+            self.kbd.native_view_focus.set_next_entry_dir(dir);
+            self.focus_and_reveal_links(app, target, back, &mut tx);
+        }
+        self.finish_focus_tx(app, &mut tx);
+        true
+    }
+
+    /// Tab stops filtered by the active modal trap, key layer, and keyboard navigation policy.
+    pub(in crate::runtime) fn filtered_tab_order(
+        &self,
+        ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
+    ) -> Vec<usize> {
+        let mut order = self.tab_order();
+        if let Some(mp) = ctx.trap_modal_path.as_deref()
+            && let Some(m) = self.live(mp)
+        {
+            order.retain(|&i| self.modal_own_member(m, i));
+        }
+        if let Some(lp) = ctx.layer_scope_path.as_deref()
+            && let Some(layer) = self.live(lp)
+        {
+            order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+        }
+        if !self.kbd.tab_visits_all() && !ctx.option_tab {
+            order.retain(|&i| self.tab_mode_admits(i, ctx.option_tab));
+        }
+        order
+    }
+
+    /// Whether node `i` is admitted under the active keyboard navigation policy.
+    ///
+    /// A control that owns its keyboard (`El::on_key`) is a list of its own;
+    /// `El::tab_always(true)` opts an individual control (or roving focus group) in.
+    pub(in crate::runtime::input::focus) fn tab_mode_admits(&self, i: usize, option_tab: bool) -> bool {
+        self.kbd.tab_visits_all()
+            || option_tab
+            || self.tree.nodes[i].input.is_some()
+            || self.tree.nodes[i]
+                .native_view
+                .as_ref()
+                .is_some_and(crate::NativeView::takes_tab_focus)
+            || self.tree.nodes[i].focus.key.is_some()
+            || self.tree.nodes[i].focus.tab_always
+            || self.is_caret_browsing_node(&self.tree.nodes[i])
+            || self.focus_group(i).is_some_and(|g| {
+                LIST_ROLES.contains(&self.tree.nodes[g].role())
+                    || self.tree.nodes[g].focus.tab_always
+            })
+    }
+}

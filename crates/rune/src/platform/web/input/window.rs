@@ -6,7 +6,7 @@ use std::sync::Arc;
 use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::window::Window;
 
-use super::{performance_now, sync_key, sync_secondary, sync_wheel};
+use super::{performance_now, sync_key, sync_secondary, sync_tab_exit, sync_wheel};
 use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
@@ -131,7 +131,11 @@ impl Running {
                 // derives `Tx::key_base` from `KeyboardEvent.key` when unmodified (or for shifted
                 // letters) while physical US positions arrive in `physical_key`.
                 is_key_down = event.state == ElementState::Pressed;
-                if is_key_down { self.app.rt_mut().take_key_consumed(); }
+                if is_key_down {
+                    let rt = self.app.rt_mut();
+                    rt.take_key_consumed();
+                    rt.take_tab_exit();
+                }
                 if !self.app.keyboard(event, self.input.mods) {
                     if is_key_down { sync_key(&self.input.handle, false); }
                     return false;
@@ -179,7 +183,13 @@ impl Running {
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
             self.app.frame(0.0);
-            if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
+            if is_key_down {
+                let rt = self.app.rt_mut();
+                sync_key(&self.input.handle, rt.take_key_consumed());
+                if rt.take_tab_exit().is_some() {
+                    sync_tab_exit(&self.input.handle);
+                }
+            }
             self.commit_requests(window);
             let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);

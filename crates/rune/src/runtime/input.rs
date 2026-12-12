@@ -63,14 +63,22 @@ pub(in crate::runtime) enum KeyOutcome {
     /// Built-in runtime handling (such as selectable-text Cmd+A / Cmd+C) took the key without
     /// running an app handler or mutating state: consumed, and no view commit is needed.
     Local,
+    /// Tab reached a boundary under `preserve_host_focus(true)` and released Rune focus back to
+    /// the host page: commit the blur/callbacks while leaving the key unconsumed so the browser
+    /// advances DOM focus natively.
+    FocusExited,
     /// A handler or state-changing action took the key.
     Handled,
 }
 
 impl KeyOutcome {
     #[inline]
-    pub(in crate::runtime) fn consumed(self) -> bool { self != Self::Ignored }
+    pub(in crate::runtime) fn consumed(self) -> bool {
+        !matches!(self, Self::Ignored | Self::FocusExited)
+    }
 
     #[inline]
-    pub(in crate::runtime) fn commits(self) -> bool { self == Self::Handled }
+    pub(in crate::runtime) fn commits(self) -> bool {
+        matches!(self, Self::Handled | Self::FocusExited)
+    }
 }
