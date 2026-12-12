@@ -860,6 +860,120 @@ fn layer_host_from_core_animation_layer_app_recovers_view_panic_on_main(_mtm: Ma
     drop(host);
     drop(layer);
 }
+
+#[test]
+fn layer_host_core_acquire_emits_balanced_acquire_stage_only_when_attached() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::frame::host_step::Acquire;
+    use crate::frame::stage::{FrameStage, StageBoundary, new_host_observability};
+    use crate::window::Missed;
+
+    let Some((layer, mut core, _, _, _)) = layer_core() else { return };
+    let events: Rc<RefCell<Vec<(FrameStage, StageBoundary, Option<u64>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let cb = Rc::clone(&events);
+    let mut app = crate::App::new(AppSpec::new("embed-acquire-stage", (120.0, 80.0), || (), |_, _| col()))
+        .on_frame_stage(move |e| cb.borrow_mut().push((e.stage(), e.boundary(), e.seq())));
+    let obs = new_host_observability(app.observability.take(), Some("embed"));
+
+    {
+        let _scope = obs.scope_stages(Some(1));
+        assert!(matches!(core.acquire(), Acquire::Ready(_)));
+    }
+    assert_eq!(
+        *events.borrow(),
+        [
+            (FrameStage::Acquire, StageBoundary::Begin, Some(1)),
+            (FrameStage::Acquire, StageBoundary::End, Some(1)),
+        ]
+    );
+
+    events.borrow_mut().clear();
+    core.detach_surface();
+    {
+        let _scope = obs.scope_stages(Some(2));
+        assert!(matches!(core.acquire(), Acquire::Missed(Missed::Unconfigured)));
+    }
+    assert!(events.borrow().is_empty(), "detached acquire must return before entering FrameStage::Acquire");
+
+    drop(core);
+    drop(layer);
+}
+
+#[test]
+fn layer_host_prestep_backdrop_blur_and_srgb_blend_switch_present_cleanly() {
+    use objc2::runtime::Bool;
+
+    use crate::platform::embed_frame::EmbedSurface;
+
+    #[derive(Default)]
+    struct SwitchState {
+        blur: bool,
+        switch_linear: bool,
+    }
+
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let framebuffer_only = || -> bool {
+        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
+        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
+        on.as_bool()
+    };
+    let view = |s: &SwitchState, _: &mut Cx<SwitchState>| -> El {
+        let root = col().size(120.0, 80.0);
+        if s.blur {
+            root.child(crate::el().size(60.0, 40.0).backdrop_blur(4.0))
+        } else {
+            root
+        }
+    };
+    let spec = AppSpec::new("embed-prestep-switch", (120.0, 80.0), SwitchState::default, view);
+    // SAFETY: `layer` outlives `host` (dropped before `layer`).
+    let host = unsafe {
+        LayerHost::from_core_animation_layer(
+            Retained::as_ptr(&layer) as *mut std::ffi::c_void,
+            &spec,
+            SwitchState::default(),
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    };
+    let Ok(mut host) = host else { return };
+    host.runtime_mut().poll = Some(|s, _, tx| {
+        if std::mem::take(&mut s.switch_linear) {
+            tx.set_srgb_blend(false);
+        }
+        false
+    });
+    assert!(host.steps_before_acquire(), "Apple Metal LayerHost must opt into Gate::PreStepped");
+
+    assert!(host.frame().drew);
+    assert!(host.runtime().srgb_blend() && host.core.renderer.srgb_blend());
+    assert!(framebuffer_only());
+
+    // Simultaneous in-frame backdrop_blur(4.0) + tx.set_srgb_blend(false) reblends and upgrades
+    // COPY_SRC before acquiring a single drawable without dropping the frame.
+    host.runtime_mut().update(|s, tx| {
+        s.blur = true;
+        s.switch_linear = true;
+        tx.instant();
+    });
+    let out = host.frame();
+    assert!(out.drew, "simultaneous pre-step backdrop_blur + srgb_blend(false) must present");
+    assert!(!host.runtime().srgb_blend() && !host.core.renderer.srgb_blend());
+    let attached = host.core.surface.as_ref().expect("attached");
+    assert!(attached.config.format.is_srgb(), "linear blend requires an sRGB-encoding surface");
+    assert!(attached.config.usage.contains(wgpu::TextureUsages::COPY_SRC));
+    assert!(!framebuffer_only(), "backdrop_blur requires framebufferOnly = NO");
+
+    drop(host);
+    drop(layer);
+}
+
 crate::testing::register_main_thread_tests! {
     layer_host_default_enforces_opaque_metal_layer_across_resize => layer_host_default_enforces_opaque_metal_layer_across_resize_on_main,
     layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text => layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main,

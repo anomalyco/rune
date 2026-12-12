@@ -308,6 +308,8 @@ impl LayerHostCore {
         if attached.config.width == 0 || attached.config.height == 0 {
             return Acquire::Missed(Missed::Occluded);
         }
+        let _acquire =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Acquire);
         let mut retries = 1u8;
         loop {
             match attached.surface.get_current_texture() {
@@ -546,7 +548,14 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     type Drawable = wgpu::SurfaceTexture;
     type Prepared = PreparedEmbedFrame;
 
-    fn suspended(&self) -> bool { self.core.suspended || self.core.surface.is_none() }
+    fn suspended(&self) -> bool {
+        self.core.suspended
+            || self.core.surface.as_ref().is_none_or(|a| a.config.width == 0 || a.config.height == 0)
+    }
+    #[cfg(target_vendor = "apple")]
+    fn steps_before_acquire(&self) -> bool {
+        self.core.gpu.backend() == wgpu::Backend::Metal
+    }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.core.surface_health }
     fn renderer_srgb_blend(&self) -> bool { self.core.renderer.srgb_blend() }
     fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
