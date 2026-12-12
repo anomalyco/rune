@@ -1,6 +1,7 @@
-//! Carries pre-commit hover flips across a tree-mutating commit so surviving elements start
-//! their hover visuals on the input frame instead of waiting for `finish_paint_frame`.
-use super::hold::{FlipKind, hover_scale_anim, track_active_id};
+//! Carries pre-commit hover flips and press state across a tree-mutating commit so surviving and
+//! newly mounted elements start their hover and press visuals on the input frame instead of
+//! waiting for `finish_paint_frame`.
+use super::hold::{FlipKind, hover_scale_anim, retain_active_track, track_active_id};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,10 @@ pub(super) struct CarriedFlip {
 pub(super) struct CarriedInteraction {
     pub(super) flips: Vec<CarriedFlip>,
     pub(super) ready: bool,
+    /// Pre-commit `node_contains` snapshot for the secondary-held node (`(id, inside)`).
+    pub(super) secondary_check: Option<(NodeId, bool)>,
+    /// Pre-commit `node_contains` snapshot for the tinted node (`(id, inside)`).
+    pub(super) tint_check: Option<(NodeId, bool)>,
 }
 
 impl CarriedInteraction {
@@ -24,17 +29,40 @@ impl CarriedInteraction {
     pub(super) fn clear(&mut self) {
         self.flips.clear();
         self.ready = false;
+        self.secondary_check = None;
+        self.tint_check = None;
     }
 }
 
 impl RuntimeCore {
-    /// Snapshots pending hover track flips against the last built tree before a commit mutates
-    /// `self.tree.nodes`. If the commit adds or removes elements (`!self.tree.built_matches()`),
-    /// [`Self::land_carried_interaction`] applies surviving flips by `NodeId` before motion steps
-    /// and paint samples the frame.
+    /// Snapshots exact pre-commit `node_contains` results for secondary-held and tinted press
+    /// targets while `self.tree.built_matches()` is true. Primary presses need no geometry
+    /// snapshot because `press_down_node` depends only on `captured_path`, `press_inside`,
+    /// `modified_press`, and `allowed`.
+    fn snapshot_carried_press_contains(&mut self) {
+        let pos = (!self.pointer.left()).then_some(self.pointer.pos).flatten();
+        let secondary_check = pos.filter(|_| self.pointer.secondary_held()).and_then(|(x, y)| {
+            let i = self.pointer.captured_path().and_then(|p| self.tree.index_of_path(p))?;
+            Some((self.tree.nodes[i].id, self.node_contains(i, x, y)))
+        });
+        let tint_check = pos.and_then(|(x, y)| {
+            let i = self.pointer.tint_path().and_then(|p| self.tree.index_of_path(p))?;
+            Some((self.tree.nodes[i].id, self.node_contains(i, x, y)))
+        });
+        self.pointer.hover_hold.carried.secondary_check = secondary_check;
+        self.pointer.hover_hold.carried.tint_check = tint_check;
+    }
+
+    /// Snapshots pending hover track flips and secondary/tint hit containment against the last
+    /// built tree before a commit mutates `self.tree.nodes`. If the commit adds or removes
+    /// elements (`!self.tree.built_matches()`), [`Self::land_carried_interaction`] applies
+    /// surviving hover flips and press tracks before motion steps and paint samples the frame.
     pub(in crate::runtime) fn carry_interaction(&mut self) {
+        if !self.tree.built_matches() {
+            return;
+        }
+        self.snapshot_carried_press_contains();
         if self.pointer.hover_hold.carried.ready
-            || !self.tree.built_matches()
             || !self.tree.has_hover_or_press_visuals
             || !self.needs_frame_interaction()
         {
@@ -106,14 +134,12 @@ impl RuntimeCore {
         self.pointer.hover_hold.carried.ready = ready;
     }
 
-    /// Applies hover flips carried across a tree-mutating commit by `NodeId` to surviving nodes,
-    /// before motion steps and paint samples the frame.
+    /// Applies hover flips and press track updates carried across a tree-mutating commit before
+    /// motion steps and paint samples the frame.
     #[inline]
     pub(in crate::runtime) fn land_carried_interaction(&mut self) {
         if self.tree.built_matches() {
-            if self.pointer.hover_hold.carried.ready {
-                self.pointer.hover_hold.carried.clear();
-            }
+            self.pointer.hover_hold.carried.clear();
             return;
         }
         if self.pointer.hover_hold.carried.ready {
@@ -207,6 +233,84 @@ impl RuntimeCore {
             self.pointer.hover_hold.carried.flips = carried;
         }
         self.seed_mounted_group_motion();
+        self.land_carried_press();
+    }
+
+    fn carried_press_contains(&self, i: usize, snap: Option<(NodeId, bool)>) -> bool {
+        let id = self.tree.nodes[i].id;
+        if let Some((snap_id, inside)) = snap && snap_id == id {
+            return inside;
+        }
+        self.pointer.pos.is_some_and(|(x, y)| contains(self.target_box_in_window(i), x, y))
+    }
+
+    fn carried_press_down(&self, i: usize) -> bool {
+        if self.subtree_exiting(i)
+            || !self.allowed(i)
+            || (self.tree.has_disabled && self.node_disabled(i))
+        {
+            return false;
+        }
+        let n = &self.tree.nodes[i];
+        let path = n.path.as_str();
+        let captured = self.pointer.captured_path() == Some(path);
+        let capture_inside = if !captured {
+            false
+        } else if self.pointer.pressing() {
+            self.pointer.press_inside()
+                && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
+        } else if self.pointer.secondary_held() {
+            !self.pointer.left()
+                && self.carried_press_contains(i, self.pointer.hover_hold.carried.secondary_check)
+        } else {
+            false
+        };
+        let tinted = !self.pointer.left()
+            && self.pointer.tint_path() == Some(path)
+            && self.carried_press_contains(i, self.pointer.hover_hold.carried.tint_check);
+        capture_inside || tinted
+    }
+
+    /// Retargets press tracks (`P_PRESS`, `P_PRESS_SCALE`, `P_PRESS_OX`, `P_PRESS_OY`) across a
+    /// tree-mutating commit in `O(1 + |active_tracks|)` before `step_motion` advances `self.t`
+    /// and paint samples the frame.
+    fn land_carried_press(&mut self) {
+        if !self.tree.has_hover_or_press_visuals && self.pointer.active_tracks_empty() {
+            return;
+        }
+        let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
+        let prev_len = active_tracks.len();
+        for k in 0..prev_len {
+            let id = active_tracks[k];
+            let Some(&i) = self.tree.node_index.get(&id) else {
+                continue;
+            };
+            if self.subtree_exiting(i) {
+                continue;
+            }
+            let down = self.carried_press_down(i);
+            self.apply_node_press_tracks(i, down, &mut active_tracks);
+        }
+        let captured_idx = self.pointer.captured_path().and_then(|p| self.tree.index_of_path(p));
+        let tint_idx = self.pointer.tint_path().and_then(|p| self.tree.index_of_path(p));
+        let targets = [captured_idx, tint_idx.filter(|&t| Some(t) != captured_idx)];
+        for i in targets.into_iter().flatten() {
+            let id = self.tree.nodes[i].id;
+            if active_tracks[..prev_len].contains(&id) || self.subtree_exiting(i) {
+                continue;
+            }
+            let down = self.carried_press_down(i);
+            self.apply_node_press_tracks(i, down, &mut active_tracks);
+        }
+        let mut changed = false;
+        active_tracks.retain(|&id| {
+            self.tree.node_index.get(&id).copied().is_some_and(|i| {
+                let ex = self.subtree_exiting(i);
+                retain_active_track(&mut self.scene, &self.tree.nodes[i], ex, id, &mut changed)
+            })
+        });
+        let _ = changed;
+        self.pointer.hover_hold.active_tracks = active_tracks;
     }
 
     /// Seeds `P_GROUP_LIT` before motion steps and paint for newly mounted `El::group_motion`

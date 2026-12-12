@@ -3,7 +3,90 @@ use super::hold::{FlipKind, retain_active_track, track_active_id};
 use super::*;
 
 impl RuntimeCore {
+    /// Retargets node `i`'s press paint, scale, and offset tracks (`P_PRESS`, `P_PRESS_SCALE`,
+    /// `P_PRESS_OX`, `P_PRESS_OY`) for pressed state `down`, registering its `NodeId` in
+    /// `active_tracks` while any target is non-rest. Guarding `scene.animate` on a changed target
+    /// keeps repeated calls across `land_carried_interaction` and `finish_paint_frame` idempotent.
+    pub(super) fn apply_node_press_tracks(
+        &mut self,
+        i: usize,
+        down: bool,
+        active_tracks: &mut Vec<NodeId>,
+    ) -> bool {
+        let n = &self.tree.nodes[i];
+        let tracks_press = n.vis.tracks_press();
+        let (press_scale, press_offset) =
+            n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
+        if (!tracks_press && press_scale.is_none() && press_offset.is_none())
+            || self.subtree_exiting(i)
+        {
+            return false;
+        }
+        let press_motion = n.vis.cold.get().and_then(|c| c.press_motion.as_deref()).copied();
+        let id = n.id;
+        let pick_anim = |m: Option<(Anim, Anim)>, active: bool, up: rune_motion::Spring| match m {
+            Some((d, u)) => if active { d } else { u },
+            None => if active { crate::tok::motion::INSTANT.into() } else { up.into() },
+        };
+        let mut changed = false;
+
+        let pressed = down && tracks_press;
+        let press_want = pressed as u8 as f32;
+        if pressed {
+            track_active_id(active_tracks, id);
+        }
+        if self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != press_want {
+            changed = true;
+            if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS, 0.0, press_want) {
+                self.scene.animate(
+                    id,
+                    P_PRESS,
+                    press_want,
+                    pick_anim(press_motion, pressed, crate::tok::motion::SNAPPY),
+                );
+            }
+        }
+        if let Some(k) = press_scale {
+            let active = down && !self.reduced_motion;
+            let want = if active { k } else { 1.0 };
+            if want != 1.0 {
+                track_active_id(active_tracks, id);
+            }
+            if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want {
+                changed = true;
+                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want) {
+                    self.scene.animate(
+                        id,
+                        P_PRESS_SCALE,
+                        want,
+                        pick_anim(press_motion, active, crate::tok::motion::POP),
+                    );
+                }
+            }
+        }
+        if let Some(off) = press_offset {
+            let active = down && !self.reduced_motion;
+            let want = if active { off } else { [0.0; 2] };
+            if want != [0.0; 2] {
+                track_active_id(active_tracks, id);
+            }
+            let anim = pick_anim(press_motion, active, crate::tok::motion::POP);
+            for (prop, target) in [(P_PRESS_OX, want[0]), (P_PRESS_OY, want[1])] {
+                if self.scene.store().target(id, prop).unwrap_or(0.0) != target {
+                    changed = true;
+                    if paint_tracks::ready_from_rest(&mut self.scene, id, prop, 0.0, target) {
+                        self.scene.animate(id, prop, target, anim);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
+        if !self.allowed(i) || (self.tree.has_disabled && self.node_disabled(i)) {
+            return false;
+        }
         let n = &self.tree.nodes[i];
         let capture_inside = if self.pointer.pressing() {
             self.pointer.press_inside()
@@ -14,7 +97,7 @@ impl RuntimeCore {
             false
         };
         let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y));
-        self.allowed(i) && ((captured == Some(n.path.as_str()) && capture_inside) || tinted)
+        (captured == Some(n.path.as_str()) && capture_inside) || tinted
     }
 
     /// Whether `update_interaction` would retarget any hover, press or press-scale track from
@@ -91,48 +174,16 @@ impl RuntimeCore {
         } else { candidates.clear(); flips.clear(); None };
         let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
         if self.tree.has_hover_or_press_visuals {
-            let captured = self.pointer.captured_path();
-            let pick_anim = |m: Option<(Anim, Anim)>, active: bool, up: rune_motion::Spring| match m {
-                Some((d, u)) => if active { d } else { u },
-                None => if active { crate::tok::motion::INSTANT.into() } else { up.into() },
-            };
             for &idx in &candidates {
                 let i = idx as usize;
                 let n = &self.tree.nodes[i];
-                let (press_scale, press_offset) = n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
-                if (!n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none()) || self.subtree_exiting(i) {
+                let has_press_visual = n.vis.tracks_press()
+                    || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some());
+                if !has_press_visual || self.subtree_exiting(i) {
                     continue;
                 }
-                let down = self.press_down_node(i, captured);
-                let pressed = down && n.vis.tracks_press();
-                let press_motion = n.vis.cold.get().and_then(|c| c.press_motion.as_deref()).copied();
-                let id = n.id;
-                if pressed { track_active_id(&mut active_tracks, id); }
-                changed |= self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != pressed as u8 as f32;
-                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS, 0.0, pressed as u8 as f32) {
-                    self.scene.animate(id, P_PRESS, pressed as u8 as f32, pick_anim(press_motion, pressed, crate::tok::motion::SNAPPY));
-                }
-                if let Some(k) = press_scale {
-                    let active = down && !self.reduced_motion;
-                    let want = if active { k } else { 1.0 };
-                    if want != 1.0 { track_active_id(&mut active_tracks, id); }
-                    changed |= self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want;
-                    if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want) {
-                        self.scene.animate(id, P_PRESS_SCALE, want, pick_anim(press_motion, active, crate::tok::motion::POP));
-                    }
-                }
-                if let Some(off) = press_offset {
-                    let active = down && !self.reduced_motion;
-                    let want = if active { off } else { [0.0; 2] };
-                    if want != [0.0; 2] { track_active_id(&mut active_tracks, id); }
-                    let anim = pick_anim(press_motion, active, crate::tok::motion::POP);
-                    for (prop, target) in [(P_PRESS_OX, want[0]), (P_PRESS_OY, want[1])] {
-                        changed |= self.scene.store().target(id, prop).unwrap_or(0.0) != target;
-                        if paint_tracks::ready_from_rest(&mut self.scene, id, prop, 0.0, target) {
-                            self.scene.animate(id, prop, target, anim);
-                        }
-                    }
-                }
+                let down = self.press_down_node(i, self.pointer.captured_path());
+                changed |= self.apply_node_press_tracks(i, down, &mut active_tracks);
             }
         }
         let held = held.unwrap_or_else(|| {
