@@ -262,21 +262,21 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
         "IMAGE_FLAG_INVERT",
         capture_once(shader_path, "image invert bit", &fs, "let invert = (flags & {}) != 0u;")[0],
     );
-    let wrap_fn = wgsl_block(shader_path, &shader_code, "fn", "wrap_texel");
+    let wrap_fn = wgsl_block(clip_path, &clip_code, "fn", "wrap_texel");
     let image_wrap_extend = parse_u32(
         shader_path,
         "IMAGE_WRAP_EXTEND",
         capture_once(shader_path, "image wrap extend", &fs, "if (wrap == {}) {")[0],
     );
     let image_wrap_repeat = parse_u32(
-        shader_path,
+        clip_path,
         "IMAGE_WRAP_REPEAT",
-        capture_once(shader_path, "image wrap repeat", &wrap_fn, "if (mode == {}) { var m = k % n;")[0],
+        capture_once(clip_path, "image wrap repeat", &wrap_fn, "if (mode == {}) { var m = k % n;")[0],
     );
     let image_wrap_mirror = parse_u32(
-        shader_path,
+        clip_path,
         "IMAGE_WRAP_MIRROR",
-        capture_once(shader_path, "image wrap mirror", &wrap_fn, "if (mode == {}) { let p = 2 * n;")[0],
+        capture_once(clip_path, "image wrap mirror", &wrap_fn, "if (mode == {}) { let p = 2 * n;")[0],
     );
     assert_eq!(
         parse_u32(
