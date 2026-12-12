@@ -102,6 +102,11 @@ pub(crate) enum WakeEvent {
     /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
     #[cfg(not(target_arch = "wasm32"))]
     ClipboardChange,
+    /// Windows / X11: queued global desktop pointer samples are ready for UI-thread dispatch
+    /// (`crate::desktop_pointer::drain`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
+    DesktopPointer,
     /// Desktop OS memory-pressure warning (`crate::platform::memory_pressure`); trims Rune's own
     /// caches and runs `App::on_rest` / `App::on_memory_warning` on every live host.
     #[cfg(not(target_arch = "wasm32"))]

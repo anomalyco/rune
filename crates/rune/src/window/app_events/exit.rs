@@ -73,6 +73,7 @@ pub(in crate::window) fn cleanup_hosts(
     if no_main && !exiting {
         for host in hosts.iter_mut().flatten() { host.release_window_hook(); }
         display_queue::stop_all();
+        crate::desktop_pointer::shutdown();
         run_display_close(on_display_close);
     }
     // The last window closing ends a fast-exiting app: its host isn't dropped first, which
@@ -146,6 +147,7 @@ pub(in crate::window) fn exiting_hosts(
     for host in hosts.iter_mut().flatten() { host.cancel_menus(); }
     for host in hosts.iter_mut().flatten() { host.release_window_hook(); }
     display_queue::stop_all();
+    crate::desktop_pointer::shutdown();
     run_display_close(on_display_close);
     if !error_exit && flags.fast_exit {
         return ExitStep::FastExit;

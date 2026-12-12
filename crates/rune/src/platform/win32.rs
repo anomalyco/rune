@@ -26,7 +26,7 @@ pub(crate) mod opacity;
 mod overlay_window;
 pub(crate) mod paint_wake;
 mod placement;
-mod pointer;
+pub(crate) mod pointer;
 pub(crate) mod popup;
 pub(crate) mod press_point;
 #[cfg(not(feature = "segmenter-dictionaries"))]

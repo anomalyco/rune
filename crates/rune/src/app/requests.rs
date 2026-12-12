@@ -166,6 +166,12 @@ impl SharedCore {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Whether this app is currently connected to a live host and has not closed.
+    #[inline]
+    pub(crate) fn is_running(&self) -> bool {
+        !self.is_closed() && crate::sync::lock_unpoisoned(&self.wake).is_some()
+    }
+
     /// Closes this core's queues and waker once its host finishes, dropping pending and later
     /// requests without clearing `window_error`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
