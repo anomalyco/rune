@@ -599,6 +599,7 @@ pub(in crate::runtime) fn inh_keys(
     let base_default = is_default_cold || {
         let mut b = *c;
         (b.snap_steady[0], b.snap_contain[0]) = (0.0, 0.0);
+        (b.group_rect, b.fade_origin, b.paint_fade_origin) = (DEFAULT_GROUP_RECT, NO_CLIP, NO_CLIP);
         b.eq_sans_clip_spill(&InhCold::DEFAULT)
     };
     if base_default {
