@@ -1,0 +1,1 @@
+- Keep stationary sticky header glyphs, nested `growth + fold` suffix text, and inline images pixel-invariant across fold disclosures (`#6619`, `#6620`).
