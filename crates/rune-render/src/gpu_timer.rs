@@ -40,9 +40,11 @@ pub(crate) const fn pack_signal(generation: u64, tag: u64) -> u64 {
 #[inline]
 pub(crate) fn read_signal(signal: &AtomicU64, generation: u64) -> u64 {
     let raw = signal.load(Ordering::Acquire);
-    ((raw >> 2) == generation)
-        .then_some(raw & SIGNAL_MASK)
-        .unwrap_or(SIGNAL_PENDING)
+    if (raw >> 2) == generation {
+        raw & SIGNAL_MASK
+    } else {
+        SIGNAL_PENDING
+    }
 }
 
 #[inline]
@@ -178,7 +180,7 @@ pub struct GpuTimestampSample {
     pub gpu_us: u32,
 }
 
-/// How [`GpuTimestampRing::poll_completed`] advances in-flight timestamp callbacks.
+/// How [`Renderer::poll_gpu_timer_with_mode`] advances in-flight GPU timestamp callbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerPollMode {
     /// Harvest slots whose atomic completion callbacks have already fired (e.g. driven by an
