@@ -495,13 +495,86 @@ pub(super) fn validate_boundary_style_and_spine(
     Ok(())
 }
 
+#[inline]
+fn validate_interior_node(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    new_scroll_idx: usize,
+    n: &Node,
+) -> Result<(), RemountBoundaryBlocker> {
+    if n.scroll.is_some()
+        || n.input.is_some()
+        || n.ime_cursor()
+        || n.is_secure()
+        || (!n.virtual_list() && n.growth.is_some())
+    {
+        return Err(RemountBoundaryBlocker::CrossBoundary(
+            CrossBoundarySubreason::InteriorHazard,
+        ));
+    }
+    if n.has_portal_state() {
+        return Err(RemountBoundaryBlocker::InteriorHazard);
+    }
+    if let Some(c) = n.cold.get() {
+        if c.pixel_aspect.is_some() {
+            return Err(RemountBoundaryBlocker::SizingOrEpoch);
+        }
+        if let Some(r) = c.rare.get() {
+            if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() {
+                return Err(RemountBoundaryBlocker::InteriorHazard);
+            }
+            if has_live_size(&r.live) {
+                return Err(RemountBoundaryBlocker::CrossBoundary(
+                    CrossBoundarySubreason::InteriorHazard,
+                ));
+            }
+        }
+    }
+    if n.text_spec().is_some_and(|spec| {
+        spec.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(spec)
+    }) {
+        return Err(RemountBoundaryBlocker::InteriorHazard);
+    }
+    match taffy.style(n.taffy).position() {
+        Position::Fixed => {
+            return Err(RemountBoundaryBlocker::InteriorHazard);
+        }
+        Position::Absolute => {
+            let mut cur = n.parent();
+            let mut contained = false;
+            while let Some(p) = cur {
+                if p <= new_scroll_idx || nodes[p].virtual_list() || nodes[p].virtual_items() {
+                    break;
+                }
+                if nodes[p].clips_both_axes()
+                    && taffy.style(nodes[p].taffy).position().is_positioned()
+                {
+                    contained = true;
+                    break;
+                }
+                cur = nodes[p].parent();
+            }
+            if !contained {
+                return Err(RemountBoundaryBlocker::InteriorHazard);
+            }
+        }
+        Position::Relative | Position::Static | Position::Sticky if n.pin() != Pin::Flowing => {
+            return Err(RemountBoundaryBlocker::InteriorHazard);
+        }
+        Position::Relative | Position::Static | Position::Sticky => {}
+    }
+    Ok(())
+}
+
 pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
     taffy: &LayoutEngine,
     nodes: &[Node],
     new_scroll_idx: usize,
     new_scroll_end: usize,
     new_plan_indices: &[usize],
-) -> Result<(), RemountBoundaryBlocker> {
+    reused: &[memo_reuse::ReusedSpan],
+    clean_prev_range: Option<(usize, usize)>,
+) -> Result<usize, RemountBoundaryBlocker> {
     if new_plan_indices.is_empty() {
         return Err(RemountBoundaryBlocker::MultiOrItems);
     }
@@ -510,70 +583,34 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
             return Err(RemountBoundaryBlocker::Scrollport);
         }
     }
-    for n in &nodes[(new_scroll_idx + 1)..new_scroll_end] {
-        if n.scroll.is_some()
-            || n.input.is_some()
-            || n.ime_cursor()
-            || n.is_secure()
-            || (!n.virtual_list() && n.growth.is_some())
-        {
-            return Err(RemountBoundaryBlocker::CrossBoundary(
-                CrossBoundarySubreason::InteriorHazard,
-            ));
-        }
-        if n.has_portal_state() {
-            return Err(RemountBoundaryBlocker::InteriorHazard);
-        }
-        if let Some(c) = n.cold.get() {
-            if c.pixel_aspect.is_some() {
-                return Err(RemountBoundaryBlocker::SizingOrEpoch);
+    let mut visited = 0usize;
+    let mut span_idx = 0usize;
+    let mut idx = new_scroll_idx + 1;
+    while idx < new_scroll_end {
+        if let Some((prev_scroll_idx, prev_scroll_end)) = clean_prev_range {
+            while span_idx < reused.len()
+                && reused[span_idx].new_start + reused[span_idx].len <= idx
+            {
+                span_idx += 1;
             }
-            if let Some(r) = c.rare.get() {
-                if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() {
-                    return Err(RemountBoundaryBlocker::InteriorHazard);
-                }
-                if has_live_size(&r.live) {
-                    return Err(RemountBoundaryBlocker::CrossBoundary(
-                        CrossBoundarySubreason::InteriorHazard,
-                    ));
-                }
+            if let Some(span) = reused.get(span_idx)
+                && span.new_start == idx
+                && span.same_path
+                && span.len > 0
+                && span.new_start + span.len <= new_scroll_end
+                && span.old_start > prev_scroll_idx
+                && span.old_start + span.len <= prev_scroll_end
+            {
+                idx = span.new_start + span.len;
+                span_idx += 1;
+                continue;
             }
         }
-        if n.text_spec().is_some_and(|spec| {
-            spec.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(spec)
-        }) {
-            return Err(RemountBoundaryBlocker::InteriorHazard);
-        }
-        match taffy.style(n.taffy).position() {
-            Position::Fixed => {
-                return Err(RemountBoundaryBlocker::InteriorHazard);
-            }
-            Position::Absolute => {
-                let mut cur = n.parent();
-                let mut contained = false;
-                while let Some(p) = cur {
-                    if p <= new_scroll_idx || nodes[p].virtual_list() || nodes[p].virtual_items() {
-                        break;
-                    }
-                    if nodes[p].clips_both_axes()
-                        && taffy.style(nodes[p].taffy).position().is_positioned()
-                    {
-                        contained = true;
-                        break;
-                    }
-                    cur = nodes[p].parent();
-                }
-                if !contained {
-                    return Err(RemountBoundaryBlocker::InteriorHazard);
-                }
-            }
-            Position::Relative | Position::Static | Position::Sticky if n.pin() != Pin::Flowing => {
-                return Err(RemountBoundaryBlocker::InteriorHazard);
-            }
-            Position::Relative | Position::Static | Position::Sticky => {}
-        }
+        visited += 1;
+        validate_interior_node(taffy, nodes, new_scroll_idx, &nodes[idx])?;
+        idx += 1;
     }
-    Ok(())
+    Ok(visited)
 }
 
 #[cfg(test)]

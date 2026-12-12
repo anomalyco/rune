@@ -90,17 +90,21 @@ fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
         assert_eq!(parse_scroll_pixel_snap_override(ignored), None);
     }
 
-    // Desktop defaults stay continuous; high-DPI Android (`scale >= 2.0`) defaults to integer snap.
-    assert!(!scroll_pixel_snap_for(1.0, false, None));
-    assert!(!scroll_pixel_snap_for(2.0, false, None));
-    assert!(!scroll_pixel_snap_for(3.0, false, None));
-    assert!(!scroll_pixel_snap_for(1.0, true, None));
-    assert!(!scroll_pixel_snap_for(1.5, true, None));
-    assert!(scroll_pixel_snap_for(2.0, true, None));
-    assert!(scroll_pixel_snap_for(2.625, true, None));
-    assert!(scroll_pixel_snap_for(3.0, true, None));
-    assert!(scroll_pixel_snap_for(1.5, false, Some(true)));
-    assert!(!scroll_pixel_snap_for(3.0, true, Some(false)));
+    // Fast desktop (`outline_gliding == true`) stays continuous; high-DPI Android (`scale >= 2.0`)
+    // and low-tier adapters (`outline_gliding == false`) default to integer snap.
+    assert!(!scroll_pixel_snap_for(1.0, false, true, None));
+    assert!(!scroll_pixel_snap_for(2.0, false, true, None));
+    assert!(!scroll_pixel_snap_for(3.0, false, true, None));
+    assert!(!scroll_pixel_snap_for(1.0, true, true, None));
+    assert!(!scroll_pixel_snap_for(1.5, true, true, None));
+    assert!(scroll_pixel_snap_for(2.0, true, true, None));
+    assert!(scroll_pixel_snap_for(2.625, true, true, None));
+    assert!(scroll_pixel_snap_for(3.0, true, true, None));
+    assert!(scroll_pixel_snap_for(1.0, false, false, None));
+    assert!(scroll_pixel_snap_for(1.5, false, false, None));
+    assert!(scroll_pixel_snap_for(2.0, false, false, None));
+    assert!(scroll_pixel_snap_for(1.5, false, true, Some(true)));
+    assert!(!scroll_pixel_snap_for(3.0, true, false, Some(false)));
 
     // End-to-end runtime check: with `RUNE_SCROLL_PIXEL_SNAP=1` at fractional high-DPI scale
     // (2.625x), fractional scroll deltas produce exact integer physical pixel translations

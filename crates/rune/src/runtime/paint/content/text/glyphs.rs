@@ -136,7 +136,7 @@ impl RuntimeCore {
                 use std::hash::{Hash, Hasher};
                 // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit;
                 // quantized atlas glides key by `glide_key.phase` and track `glide_key.carry`.
-                let emit_key = self.text.emit_key();
+                let emit_key = self.text.emit_key_alpha_atlas();
                 let page_gens_before = self.text.atlas.page_gens();
                 let missed_before = self.text.atlas.missed();
                 let band_key = (emit_lines.start, emit_lines.end);
@@ -173,7 +173,7 @@ impl RuntimeCore {
                 let instances = &mut self.instances;
                 let paint = &mut self.paint;
                 let (text_quads, keep, pages_scratch) = (&mut paint.text_quads, &mut paint.keep, &mut paint.pages_scratch);
-                match text_quads.get_glided(n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster) {
+                match text_quads.get_glided_with_pages(n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster, &page_gens_before) {
                     Some(d) => {
                         *glyph_count += d.emit_into(instances, &mut keep.cycles, clip, packed_fade);
                         d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
@@ -459,23 +459,25 @@ impl RuntimeCore {
             }
             if let Some(((node, piece_index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, page_gens_before, missed_before), start)) = quads {
                 if cacheable {
+                    let page_gens_after = self.text.atlas.page_gens();
                     let pages_intact = self.paint.pages_scratch.iter().all(|&(p, _)| {
                         let idx = usize::from(p);
                         idx < crate::text::MAX_OVERFLOW_PAGES
+                            && page_gens_after[idx] != 0
                             && (page_gens_before[idx] == 0
-                                || self.text.atlas.page_epoch(idx) == page_gens_before[idx])
+                                || page_gens_after[idx] == page_gens_before[idx])
                     });
                     let complete = self.text.atlas.page_count() < crate::text::MAX_OVERFLOW_PAGES
                         && self.text.atlas.missed() == missed_before
                         && em * s * raster <= max_em_px
-                        && self.text.emit_key() == emit_key
+                        && self.text.emit_key_alpha_atlas() == emit_key
                         && pages_intact;
                     if whole_piece && !complete {
                         self.paint.text_quads.mark_whole_uncacheable(layout_id);
                     }
                     let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, min_half_dist, dyadic_pens, ltr_unindented };
                     let src = if any_culled { &self.paint.quad_inst_scratch[..] } else { &self.instances[start..] };
-                    self.paint.text_quads.insert_glided(node, piece_index, glide_key, layout_id, meta, complete, src, &self.paint.pages_scratch);
+                    self.paint.text_quads.insert_glided_with_pages(node, piece_index, glide_key, layout_id, meta, complete, src, &self.paint.pages_scratch, &page_gens_after);
                 } else {
                     if whole_piece {
                         self.paint.text_quads.mark_whole_uncacheable(layout_id);
