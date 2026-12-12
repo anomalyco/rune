@@ -273,6 +273,7 @@ impl OverlayCore {
                 self.advance(app);
             }
         }
+        let _ = self.file_dialog_due(app);
         if app.rt().live_pending() || app.rt().text.async_fallbacks_ready() {
             self.dirty = true;
             self.release_frame_hold();
@@ -298,6 +299,13 @@ impl OverlayCore {
         }
         if let Some(inhibit) = requests.inhibit_shortcuts {
             self.options.inhibit_shortcuts = inhibit;
+        }
+        let mut suspend_policy_changed = false;
+        if let Some(suspend) = requests.suspend_during_file_dialog
+            && self.suspend_during_file_dialog != suspend
+        {
+            self.suspend_during_file_dialog = suspend;
+            suspend_policy_changed = true;
         }
         if let Some(area) = requests.outside.clone() {
             self.outside_area = area;
@@ -350,7 +358,7 @@ impl OverlayCore {
             not(any(target_os = "macos", target_os = "ios", target_os = "android"))
         ))]
         if recreate_layer {
-            self.hide(app);
+            self.hide_fading_inner(app, Duration::ZERO);
         }
         let layer_delta = self.wayland_layer.apply_requests(
             requests.wayland_layer,
@@ -558,9 +566,13 @@ impl OverlayCore {
             requests.keys,
         );
         match requests.visibility {
-            Some(Visibility::Show(fade)) => self.show_fading(app, event_loop, fade),
+            Some(Visibility::Show(fade)) => self.show_or_suspend(app, event_loop, fade),
             Some(Visibility::Hide(fade)) => self.hide_fading(app, fade),
-            None => {}
+            None => {
+                if suspend_policy_changed {
+                    self.on_suspend_policy_changed(app, event_loop);
+                }
+            }
         }
         #[cfg(all(
             unix,
@@ -568,7 +580,7 @@ impl OverlayCore {
         ))]
         if recreate_layer && self.surface.live().is_none() && !self.has_pending_layer() {
             if layer_was_visible && !matches!(requests.visibility, Some(Visibility::Hide(_))) {
-                self.show_fading(app, event_loop, Duration::ZERO);
+                self.show_or_suspend(app, event_loop, Duration::ZERO);
             } else if self.options.prewarm {
                 self.prepare(app, event_loop, false);
             }
@@ -591,9 +603,14 @@ impl OverlayCore {
         }
         self.apply_input(app.rt());
         self.drain_injected_pointers(app);
-        if self.frameless() && (app.rt().has_input_waiting() || app.rt().drag_ends_pending()) {
+        let _ = self.take_shell_close(app);
+        if self.frameless()
+            && !self.dialog_suspend.is_suspended()
+            && (app.rt().has_input_waiting() || app.rt().drag_ends_pending())
+        {
             self.advance(app);
         }
+        self.open_file_dialog(app);
         if self.presence.shown() {
             #[cfg(target_os = "macos")]
             if let Some(panel) = &self.panel {

@@ -458,6 +458,7 @@ impl HeadlessOverlay {
         self.host.app.close_after_hidden();
         let _closed = self.host.app.close_after_presented();
         let app_ref: &mut dyn OverlayApp = &mut *self.host.app;
+        app_ref.driver(|rt, app| rt.cancel_file_dialogs(app));
         if was_drawing {
             app_ref.keys_lost();
             app_ref.rt_mut().cancel_pointer();
@@ -555,6 +556,9 @@ impl HeadlessOverlay {
         }
         if let Some(inhibit) = req.inhibit_shortcuts {
             self.host.core.options.inhibit_shortcuts = inhibit;
+        }
+        if let Some(suspend) = req.suspend_during_file_dialog {
+            self.host.core.suspend_during_file_dialog = suspend;
         }
         if let Some(outside) = req.outside { self.host.core.outside_area = outside; }
         if let Some(layer) = req.wayland_layer { self.host.core.wayland_layer.layer = layer; }

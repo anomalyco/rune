@@ -98,16 +98,6 @@ impl RuntimeCore {
             self.host.push_offscreen_file_dialog_refusal(id);
             return;
         }
-        if self.host.native_overlay {
-            self.trace_event("file-dialog:overlay");
-            let outcome = if request.photos.is_some() {
-                Ok(DialogAnswer::Unsupported)
-            } else {
-                Err(FileDialogError("overlays cannot open file dialogs".into()))
-            };
-            self.frame.queue.push(Action::FileDialog(id, outcome));
-            return;
-        }
         if self.host.file_dialog.is_open() {
             self.trace_event("file-dialog:busy");
             self.frame.queue.push(Action::FileDialog(id, Err(FileDialogError("a file dialog is already open".into()))));
@@ -263,7 +253,7 @@ impl RuntimeCore {
     /// Answers a dialog this host doesn't support: photo library pickers receive
     /// [`DialogAnswer::Unsupported`] (mapping to `PhotoPickerError::Unsupported`), while regular
     /// file dialogs receive `FileDialogError(why)`.
-    #[cfg_attr(not(any(test, target_vendor = "apple", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn refuse_file_dialog_unsupported(&mut self, why: &str) {
         if let Some(d) = self.host.file_dialog.show() {
             let id = d.id;

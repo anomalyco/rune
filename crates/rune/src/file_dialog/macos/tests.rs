@@ -373,13 +373,14 @@ mod appkit {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSOpenPanel, NSSavePanel};
 
-    use super::super::live::{configure_panel, configure_save_panel};
+    use super::super::live::{active_panel_count_for_test, configure_panel, configure_save_panel, drop_cancels_registered_panel_for_test};
     use super::super::{OpenPanelConfig, SavePanelConfig, save_outcome_from_response};
     use crate::file_dialog::{FileDialogKind, FileDialogOptions, SaveFileChoice};
 
     crate::testing::register_main_thread_tests!(
         ns_open_panel_sets_can_choose_files_and_directories => ns_open_panel_sets_can_choose_files_and_directories_on_main,
         ns_save_panel_configures_format_menu_and_switches_allowed_types => ns_save_panel_configures_format_menu_and_switches_allowed_types_on_main,
+        standalone_panel_future_drop_cancels_registered_panel => standalone_panel_future_drop_cancels_registered_panel_on_main,
     );
 
     #[test]
@@ -537,4 +538,88 @@ mod appkit {
         assert_eq!(plain_panel.prompt().to_string(), "Guardar");
         assert_eq!(plain_panel.nameFieldLabel().to_string(), "Guardar como:");
     }
+
+    #[test]
+    fn standalone_panel_future_drop_cancels_registered_panel() {
+        crate::testing::on_main();
+    }
+
+    fn standalone_panel_future_drop_cancels_registered_panel_on_main(mtm: MainThreadMarker) {
+        let _app = NSApplication::sharedApplication(mtm);
+        let before = active_panel_count_for_test();
+        let panel = NSSavePanel::savePanel(mtm);
+        drop_cancels_registered_panel_for_test(panel);
+        assert_eq!(active_panel_count_for_test(), before);
+    }
+}
+
+#[test]
+fn standalone_open_folder_and_save_configs_work_without_rfd_or_filters() {
+    let plain_open = OpenPanelConfig::from_options(
+        FileDialogKind::Open,
+        false,
+        &FileDialogOptions { title: "Quick Attach".into(), ..Default::default() },
+    );
+    assert!(plain_open.can_choose_files);
+    assert!(!plain_open.can_choose_directories);
+    assert!(!plain_open.allows_multiple_selection);
+    assert_eq!(plain_open.title.as_deref(), Some("Quick Attach"));
+
+    let multi_open = OpenPanelConfig::from_options(
+        FileDialogKind::Open,
+        true,
+        &FileDialogOptions::default().filter("Images", &["png", "jpg"]),
+    );
+    assert!(multi_open.can_choose_files);
+    assert!(multi_open.allows_multiple_selection);
+    assert_eq!(
+        multi_open.allowed_file_types,
+        Some(vec!["png".to_owned(), "jpg".to_owned()])
+    );
+
+    let folder = OpenPanelConfig::from_options(
+        FileDialogKind::Folder,
+        false,
+        &FileDialogOptions { title: "Pick Folder".into(), ..Default::default() },
+    );
+    assert!(!folder.can_choose_files);
+    assert!(folder.can_choose_directories);
+    assert!(folder.can_create_directories);
+
+    let plain_save = SavePanelConfig::from_options(&FileDialogOptions {
+        title: "Save Note".into(),
+        file_name: Some("scratch.md".into()),
+        ..Default::default()
+    });
+    assert_eq!(plain_save.title.as_deref(), Some("Save Note"));
+    assert_eq!(plain_save.file_name.as_deref(), Some("scratch.md"));
+    assert!(plain_save.filters.is_empty());
+    assert_eq!(
+        save_outcome_from_response(true, Some(PathBuf::from("/tmp/scratch.md")), -1, &plain_save.filters)
+            .unwrap()
+            .into_single(),
+        Some(PathBuf::from("/tmp/scratch.md"))
+    );
+}
+
+#[test]
+fn panel_response_abort_maps_to_error_instead_of_silent_cancel() {
+    use super::{PanelResponse, outcome_from_panel_response, save_outcome_from_panel_response};
+
+    assert_eq!(PanelResponse::from_raw(1, 1, 0), PanelResponse::Ok);
+    assert_eq!(PanelResponse::from_raw(0, 1, 0), PanelResponse::Cancel);
+    assert_eq!(PanelResponse::from_raw(-1001, 1, 0), PanelResponse::Aborted(-1001));
+    assert_eq!(PanelResponse::from_raw(-1000, 1, 0), PanelResponse::Aborted(-1000));
+
+    let err_single = outcome_from_panel_response(PanelResponse::Aborted(-1001), false, vec![])
+        .expect_err("NSModalResponseAbort must surface an error for single Open");
+    assert!(err_single.0.contains("-1001"));
+
+    let err_multi = outcome_from_panel_response(PanelResponse::Aborted(-1001), true, vec![])
+        .expect_err("NSModalResponseAbort must surface an error for multi Open");
+    assert!(err_multi.0.contains("-1001"));
+
+    let err_save = save_outcome_from_panel_response(PanelResponse::Aborted(-1001), None, -1, &[])
+        .expect_err("NSModalResponseAbort must surface an error for Save");
+    assert!(err_save.0.contains("-1001"));
 }

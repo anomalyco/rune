@@ -29,6 +29,11 @@ pub(crate) struct SharedCore {
     /// recent `OverlayHandle::set_inhibit_shortcuts`), readable immediately before the event loop
     /// applies it.
     pub(in crate::overlay) inhibit_shortcuts: AtomicBool,
+    /// Latest requested `suspend_during_file_dialog` policy
+    /// (`OverlaySpec::suspend_during_file_dialog` or the most recent
+    /// `OverlayHandle::set_suspend_during_file_dialog`), readable immediately before the event loop
+    /// applies it.
+    pub(in crate::overlay) suspend_during_file_dialog: AtomicBool,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
     pub(crate) closed: AtomicBool,
 }

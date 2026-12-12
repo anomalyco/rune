@@ -109,6 +109,7 @@ impl AnyHost for OverlayHost {
     }
 
     fn terminate(&mut self) {
+        self.core.on_explicit_hide(&mut *self.app);
         self.core.close_tokens();
         self.app.close_updates();
         self.core.close_after_hidden(&mut *self.app);
@@ -365,10 +366,14 @@ impl AnyHost for OverlayHost {
         }
         // A window switched the font families (`Tx::set_font_families`).
         core.dirty |= app.rt_mut().follow_font_families();
-        // Pump completed X11 drag-out outcomes whether the overlay is shown or hidden.
+        // Pump completed X11 drag-out outcomes and standalone file dialogs whether shown or hidden.
         core.drag_ends_due(app);
+        let _ = core.file_dialog_due(app);
         // A fading-out overlay takes no input; it only draws its exit.
         if !core.presence.shown() {
+            if !core.dialog_suspend.is_suspended() {
+                core.refuse_hidden_file_dialog(app);
+            }
             core.poll_after_presented(app);
             core.hidden_input(app);
             #[cfg(target_os = "windows")]
@@ -472,11 +477,37 @@ impl AnyHost for OverlayHost {
         false
     }
 
-    fn cancel_menus(&mut self) { self.app.popup_cancel(&mut self.core.popup); }
+    fn cancel_menus(&mut self) {
+        self.app.popup_cancel(&mut self.core.popup);
+        self.app.file_dialog_cancel(&mut self.core.file_dialog);
+    }
+
+    fn poll_file_dialog(&mut self) {
+        let _ = self.core.file_dialog_due(&mut *self.app);
+    }
+
+    fn has_active_file_dialog(&self) -> bool {
+        self.core.has_active_file_dialog(self.app.rt())
+    }
+
+    fn sync_file_dialog_suspension(&mut self, event_loop: &ActiveEventLoop, active: bool) {
+        self.core.sync_file_dialog_suspension(&mut *self.app, event_loop, active);
+    }
+
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay(&mut self) -> Option<&mut OverlayHost> {
+        Some(self)
+    }
+
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay_ref(&self) -> Option<&OverlayHost> {
+        Some(self)
+    }
 }
 
 impl PendingOverlay for OverlayHost {
     fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate) { self.core.app_woken = Some(gate); }
+    fn set_virtual_file_dialogs(&mut self, enabled: bool) { self.core.file_dialog.set_virtual_dialogs(enabled); }
     #[cfg(target_os = "windows")]
     fn set_slot_wake_ticketed(&mut self, wake: SlotWake) { self.core.set_slot_wake_ticketed(wake); }
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {

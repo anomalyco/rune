@@ -34,7 +34,7 @@ impl<T: 'static> OverlaySpec<T> {
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
-            on_materials: None, animate_reveal: false, release_after: None,
+            on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None,
             outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
@@ -59,6 +59,24 @@ impl<T: 'static> OverlaySpec<T> {
         /// Sets display targeting, placement, stacking, capture exclusion, and native input policy,
         /// preserving any other builder settings already configured on this overlay.
         options(options: OverlayOptions) => options;
+        /// Temporarily hides this overlay while any native file dialog in this app is open
+        /// (whether opened by the main window, another window, another overlay, or this overlay
+        /// itself) and restores it automatically once no file dialog remains open (defaults to
+        /// `false`).
+        ///
+        /// Useful for high-level overlays (`NSPanel` status/above-status levels on macOS,
+        /// Wayland `Top`/`Overlay` layers with exclusive keyboard interactivity, or Windows
+        /// `HWND_TOPMOST` tool windows) that would otherwise obscure or block a native file
+        /// picker. When an overlay with `suspend_during_file_dialog(true)` opens its own file
+        /// dialog, the suspension hides the overlay without cancelling the dialog and restores it
+        /// once the user picks or cancels. Explicitly calling
+        /// [`OverlayHandle::hide`](crate::OverlayHandle::hide),
+        /// [`OverlayHandle::fade_out`](crate::OverlayHandle::fade_out),
+        /// [`OverlayHandle::close`](crate::OverlayHandle::close), or
+        /// [`Tx::close_window`](crate::Tx::close_window) while suspended cancels both suspension
+        /// and any in-flight file dialog owned by this overlay. Update at runtime with
+        /// [`OverlayHandle::set_suspend_during_file_dialog`](crate::OverlayHandle::set_suspend_during_file_dialog).
+        suspend_during_file_dialog(suspend: bool) => suspend_during_file_dialog;
         /// Selects the Wayland surface role for this overlay (defaults to [`WaylandSurface::Layer`]).
         ///
         /// [`WaylandSurface::SessionLock`] binds an `ext_session_lock_surface_v1` to the app's active

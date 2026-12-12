@@ -241,3 +241,28 @@ fn dialog_future_delivers_saved_choice_and_cancellation() {
         other => panic!("unexpected poll result: {other:?}"),
     }
 }
+
+#[test]
+fn dropping_dialog_future_marks_slot_cancelled_and_skips_completed_slots() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    let slot = Arc::new(Mutex::new(super::Slot::new()));
+    let fut = super::DialogFuture::from_slot(Arc::clone(&slot));
+    drop(fut);
+    assert!(
+        crate::sync::lock_unpoisoned(&slot).cancelled,
+        "dropping a pending Windows DialogFuture must mark cancellation so the STA worker closes or skips Show"
+    );
+    // Once a slot already has a result, completing and dropping the future must not set cancelled.
+    let done_slot = Arc::new(Mutex::new(super::Slot::new()));
+    super::complete_slot(&done_slot, Ok(crate::file_dialog::DialogAnswer::Single(None)));
+    let mut done_fut = super::DialogFuture::from_slot(Arc::clone(&done_slot));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(Pin::new(&mut done_fut).poll(&mut cx), Poll::Ready(Ok(_))));
+    drop(done_fut);
+    assert!(!crate::sync::lock_unpoisoned(&done_slot).cancelled);
+}

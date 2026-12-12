@@ -55,7 +55,18 @@ pub(super) fn summarize_windows(
     let mut first_key: Option<(String, u64)> = None;
     let mut matched_default: Option<(String, u64)> = None;
     for host in hosts.iter().flatten() {
-        let Some(h) = host.as_inspect_host_ref() else { continue };
+        let Some(h) = host.as_inspect_host_ref() else {
+            if let Some(ov) = host.as_inspect_overlay_ref()
+                && !ov.finished()
+            {
+                let key = ov.name();
+                if cli_default == Some(key) {
+                    matched_default = Some((key.to_owned(), ov.inspect_presented_frame()));
+                }
+                out.push(ov.inspect_summary());
+            }
+            continue;
+        };
         if h.life.finished() {
             continue;
         }
@@ -149,10 +160,71 @@ pub(super) fn available_host_keys(hosts: &[Option<Box<dyn AnyHost>>]) -> Vec<Str
     hosts
         .iter()
         .flatten()
-        .filter_map(|h| h.as_inspect_host_ref())
-        .filter(|h| !h.life.finished())
-        .map(|h| h.native_handle.key().to_owned())
+        .filter_map(|h| {
+            if let Some(win) = h.as_inspect_host_ref() {
+                (!win.life.finished()).then(|| win.native_handle.key().to_owned())
+            } else if let Some(ov) = h.as_inspect_overlay_ref() {
+                (!ov.finished()).then(|| ov.name().to_owned())
+            } else {
+                None
+            }
+        })
         .collect()
+}
+
+pub(super) fn find_overlay_by_key_ref<'a>(
+    hosts: &'a [Option<Box<dyn AnyHost>>],
+    key: &str,
+) -> Option<&'a crate::overlay::OverlayHost> {
+    hosts.iter().flatten().find_map(|slot| {
+        slot.as_inspect_overlay_ref()
+            .filter(|ov| !ov.finished() && ov.name() == key)
+    })
+}
+
+pub(super) fn find_overlay_by_key_mut<'a>(
+    hosts: &'a mut [Option<Box<dyn AnyHost>>],
+    key: &str,
+) -> Option<&'a mut crate::overlay::OverlayHost> {
+    hosts.iter_mut().flatten().find_map(|slot| {
+        slot.as_inspect_overlay()
+            .filter(|ov| !ov.finished() && ov.name() == key)
+    })
+}
+
+pub(super) fn find_overlay_with_file_dialog_mut(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+) -> Option<&mut crate::overlay::OverlayHost> {
+    hosts.iter_mut().flatten().find_map(|slot| {
+        slot.as_inspect_overlay()
+            .filter(|ov| !ov.finished() && ov.inspect_has_file_dialog())
+    })
+}
+
+pub(super) fn is_file_dialog_only_batch(events: &[Ev]) -> bool {
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|ev| matches!(ev.kind, Kind::FileDialog(_) | Kind::FileDialogFiles(_)))
+}
+
+/// Dispatches an `--inspect-socket` input batch targeting a live overlay host.
+pub(super) fn dispatch_overlay_inspect_batch(
+    ov: &mut crate::overlay::OverlayHost,
+    events: &[Ev],
+) -> Result<(String, u64, usize), String> {
+    let mut last_down = (0.0f32, 0.0f32);
+    let mut drag_target = None;
+    let mut active_drag_out = None;
+    let mut dispatched = 0usize;
+    for (idx, ev) in events.iter().enumerate() {
+        if matches!(ev.kind, Kind::Mark(_) | Kind::AwaitKey { .. }) {
+            continue;
+        }
+        ov.inspect_dispatch_event(idx, ev, &mut last_down, &mut drag_target, &mut active_drag_out)?;
+        dispatched += 1;
+    }
+    Ok((ov.name().to_owned(), ov.inspect_presented_frame(), dispatched))
 }
 
 pub(super) fn request_inspect_redraws(

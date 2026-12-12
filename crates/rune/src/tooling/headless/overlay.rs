@@ -195,6 +195,9 @@ impl HostedWindow {
             self.app.open_popup_headless();
         } else {
             self.app.cancel_popups();
+            self.app
+                .rt_mut()
+                .refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
         }
         Some(WindowChanges { front, keys, quit: false, place: None })
     }

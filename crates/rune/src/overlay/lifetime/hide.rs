@@ -7,6 +7,17 @@ impl OverlayCore {
     pub(in crate::overlay) fn hide(&mut self, app: &mut dyn OverlayApp) { self.hide_fading(app, Duration::ZERO) }
 
     pub(in crate::overlay) fn hide_fading(&mut self, app: &mut dyn OverlayApp, fade: Duration) {
+        self.on_explicit_hide(app);
+        self.hide_fading_inner(app, fade);
+    }
+
+    /// Temporarily hides this overlay while a file dialog is open without clearing suspension or
+    /// cancelling any in-flight file dialog opened by this overlay itself.
+    pub(in crate::overlay) fn hide_for_suspend(&mut self, app: &mut dyn OverlayApp) {
+        self.hide_fading_inner(app, Duration::ZERO);
+    }
+
+    pub(in crate::overlay) fn hide_fading_inner(&mut self, app: &mut dyn OverlayApp, fade: Duration) {
         self.reset_frame_hold();
         // Any Fn change the monitor saw reaches the view while it's still shown; the hide
         // then releases what it held.

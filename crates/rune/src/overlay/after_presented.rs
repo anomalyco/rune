@@ -282,10 +282,11 @@ impl OverlayCore {
         }
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
+        self.open_file_dialog(app);
         app.rt_mut().schedule_pending_wakes();
         let close_requested = matches!(app.rt_mut().shell_request.take(), Some(crate::el::Shell::Close));
         self.take_window_requests(app.rt_mut());
-        if close_requested && self.presence.drawing() {
+        if close_requested {
             self.hide(app);
             return;
         }

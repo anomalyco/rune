@@ -146,10 +146,17 @@ impl Windows {
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
                 this.session_lock.poll(event_loop);
+                for host in this.hosts.iter_mut().flatten() {
+                    host.poll_file_dialog();
+                }
+                reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
             }
             let mut animating = false;
             for host in this.hosts.iter_mut().flatten() {
                 animating |= host.about_to_wait(event_loop);
+            }
+            if !event_loop.exiting() {
+                reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
             }
             let wayland = is_wayland(event_loop);
             if wayland && !event_loop.exiting() {
@@ -184,6 +191,7 @@ impl Windows {
                     host.apply_pending(event_loop);
                 }
                 if !event_loop.exiting() {
+                    reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
                     inspect.poll_waits(&mut this.hosts, now);
                 }
             }
@@ -372,5 +380,15 @@ impl Windows {
                 crate::open_url::instance::exited();
             },
         );
+    }
+}
+
+fn reconcile_file_dialog_suspension(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    event_loop: &ActiveEventLoop,
+) {
+    let active = hosts.iter().flatten().any(|host| host.has_active_file_dialog());
+    for host in hosts.iter_mut().flatten() {
+        host.sync_file_dialog_suspension(event_loop, active);
     }
 }

@@ -134,6 +134,7 @@ impl OverlayCore {
         self.clipboard.connect(wake.clone());
         self.frame_capture.connect(wake.clone());
         self.popup.connect(wake.clone());
+        self.file_dialog.connect(wake.clone());
         self.gpu_pool = gpu;
         {
             let mut slot = self.shared.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

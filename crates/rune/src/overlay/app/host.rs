@@ -190,6 +190,7 @@ pub(super) fn build_parts<T: 'static>(
         pointer_dispatch,
         on_materials,
         animate_reveal,
+        suspend_during_file_dialog,
         release_after,
         renderer,
         sizing,
@@ -263,6 +264,7 @@ pub(super) fn build_parts<T: 'static>(
         macos_color_space,
         window_backdrop,
         animate_reveal,
+        suspend_during_file_dialog,
         release_after,
     );
     core.frame_latency = frame_latency;

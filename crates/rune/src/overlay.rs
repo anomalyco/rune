@@ -85,6 +85,9 @@ mod cpu;
 #[path = "overlay/draw/mod.rs"]
 mod draw;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "overlay/file_dialog.rs"]
+mod file_dialog;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/frame.rs"]
 mod frame;
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,6 +208,7 @@ pub(crate) struct Placement {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait PendingOverlay: AnyHost {
     fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
+    fn set_virtual_file_dialogs(&mut self, enabled: bool);
     #[cfg(target_os = "windows")]
     fn set_slot_wake_ticketed(&mut self, wake: SlotWake);
     fn connect(
@@ -384,6 +388,13 @@ pub(in crate::overlay) struct OverlayCore {
     frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::overlay) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     popup: crate::popup_menu::Presenter,
+    pub(in crate::overlay) file_dialog: crate::file_dialog::Presenter,
+    /// `OverlaySpec::suspend_during_file_dialog` or the last `set_suspend_during_file_dialog`.
+    pub(in crate::overlay) suspend_during_file_dialog: bool,
+    /// Whether this overlay is currently temporarily hidden while a file dialog is open.
+    pub(in crate::overlay) dialog_suspend: file_dialog::DialogSuspend,
+    /// Last reconciled app-wide file-dialog activity state from the event loop.
+    pub(in crate::overlay) dialogs_active: bool,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
     #[cfg(target_os = "macos")]

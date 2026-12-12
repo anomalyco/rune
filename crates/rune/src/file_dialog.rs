@@ -41,7 +41,7 @@ pub(crate) use portal::{window_focus, window_hidden};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use portal::{
     show as native, show_files as native_files, show_outcome as portal_show_outcome,
-    show_save as native_save,
+    show_save as native_save, show_standalone_outcome as portal_show_standalone_outcome,
 };
 
 #[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "macos"), test)))]
@@ -49,7 +49,7 @@ mod macos;
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 use macos::{
     show as native, show_files as native_files, show_outcome as macos_show_outcome,
-    show_save as native_save,
+    show_save as native_save, show_standalone_outcome as macos_show_standalone_outcome,
 };
 
 #[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(test, target_os = "windows")))]
