@@ -58,7 +58,13 @@ impl Measurement<'_> {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
                     || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
-                    || boundary::node_has_boundary_hazard(n)
+                    || boundary::node_has_exterior_hazard(
+                        n,
+                        true,
+                        boundary_env.has_active_live_sizes,
+                        self.live_clock,
+                        self.clock,
+                    )
                 {
                     can_skip_solve = false;
                     break;

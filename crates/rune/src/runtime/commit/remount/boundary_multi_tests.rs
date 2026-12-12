@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use crate::el::{GrowthSpec, col, el, row, text};
 use crate::runtime::Runtime;
-use crate::{Cx, El, Env, ScrollSpec, TextStyle, VirtualItems};
+use crate::{Cx, El, Env, Live, ScrollSpec, Spring, TextStyle, VirtualItems};
 
 use super::boundary_parity_tests::{DT, assert_bit_exact_parity};
 
@@ -566,5 +566,358 @@ fn cross_scrollport_simultaneous_plans_fail_closed_with_exact_parity() {
             "active plans in two distinct scrollports must fail closed with MultiOrItems: {:?}",
             rt_cand.stats
         );
+    }
+}
+
+#[test]
+fn resting_exterior_live_size_admits_bounded_remount_with_exact_parity() {
+    struct App {
+        sidebar_w: Live<f32>,
+        badge_h: Live<f32>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &App, i| Cow::Owned(format!("ext-rest-{i}")),
+                |_: &App, i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        col()
+            .size(520.0, 300.0)
+            .child(
+                row()
+                    .key("hdr")
+                    .w_full()
+                    .h(36.0)
+                    .child(
+                        col()
+                            .key("sidebar")
+                            .w(140.0)
+                            .h_full()
+                            .live_width(&s.sidebar_w)
+                            .child(text("Sidebar")),
+                    )
+                    .child(
+                        el().key("badge")
+                            .w(48.0)
+                            .h(18.0)
+                            .live_height(&s.badge_h),
+                    )
+                    .child(
+                        row()
+                            .key("hdr-tail")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h_full()
+                            .child(text("Header")),
+                    ),
+            )
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            )
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            App {
+                sidebar_w: Live::new(140.0),
+                badge_h: Live::new(18.0),
+            },
+            view,
+            (520.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_wheel_glide(false);
+        rt
+    };
+
+    let mut rt_cand = make();
+    let mut rt_ref = make();
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    let remounts0 = rt_cand.stats.remounts;
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_blocked_cross_boundary = 0;
+    rt_cand.stats.remount_cross_boundary_reasons = Default::default();
+
+    for step in 0..12 {
+        rt_cand.wheel(260.0, 180.0, -120.0);
+        rt_ref.wheel(260.0, 180.0, -120.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (520.0, 300.0),
+            1.0,
+            &format!("resting exterior live_size step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0, "must remount virtual rows");
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "resting exterior live_width/live_height must admit bounded remount: {:?}",
+            rt_cand.stats
+        );
+        assert_eq!(
+            rt_cand.stats.remount_cross_boundary_reasons.exterior_hazard, 0,
+            "resting exterior live_size must not trigger exteriorHazard: {:?}",
+            rt_cand.stats
+        );
+        assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
+    }
+}
+
+#[test]
+fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
+    struct App {
+        sidebar_w: Live<f32>,
+        smoothed: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut sidebar = col()
+            .key("sidebar")
+            .w(140.0)
+            .h_full()
+            .child(text("Sidebar"));
+        sidebar = if s.smoothed {
+            sidebar.live_width(s.sidebar_w.smooth(Spring::new(0.25, 0.0)))
+        } else {
+            sidebar.live_width(&s.sidebar_w)
+        };
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &App, i| Cow::Owned(format!("ext-act-{i}")),
+                |_: &App, i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        col()
+            .size(520.0, 300.0)
+            .child(
+                row()
+                    .key("hdr")
+                    .w_full()
+                    .h(36.0)
+                    .child(sidebar)
+                    .child(
+                        row()
+                            .key("hdr-tail")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h_full()
+                            .child(text("Header")),
+                    ),
+            )
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            )
+    }
+
+    let make = |smoothed: bool| {
+        let mut rt = Runtime::new(
+            App {
+                sidebar_w: Live::new(140.0),
+                smoothed,
+            },
+            view,
+            (520.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_wheel_glide(false);
+        rt
+    };
+
+    // Case A: unlatched dirty instant `live_width` publication during scroll remount must fail
+    // closed (`ExteriorHazard`), then admit bounded remounts once latched and back at rest.
+    {
+        let mut rt_cand = make(false);
+        let mut rt_ref = make(false);
+        rt_ref.set_remount_layout_boundary(false);
+        rt_cand.frame(0.0);
+        rt_ref.frame(0.0);
+        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+        let remounts0 = rt_cand.stats.remounts;
+        rt_cand.stats.bounded_remounts = 0;
+        rt_cand.stats.remount_blocked_cross_boundary = 0;
+        rt_cand.stats.remount_cross_boundary_reasons = Default::default();
+
+        for step in 0..4 {
+            let next_w = 148.0 + step as f32 * 8.0;
+            rt_cand.state.sidebar_w.set(next_w);
+            rt_ref.state.sidebar_w.set(next_w);
+            rt_cand.wheel(260.0, 180.0, -300.0);
+            rt_ref.wheel(260.0, 180.0, -300.0);
+            rt_cand.frame(DT);
+            rt_ref.frame(DT);
+            assert_bit_exact_parity(
+                &rt_cand,
+                &rt_ref,
+                (520.0, 300.0),
+                1.0,
+                &format!("unlatched dirty exterior live_width step {step}"),
+            );
+        }
+
+        assert!(rt_cand.stats.remounts > remounts0, "unlatched case must remount");
+        if rt_cand.core().commit.layout.supports_subtree_layout() {
+            assert_eq!(
+                rt_cand.stats.bounded_remounts, 0,
+                "unlatched exterior live_width must fail closed: {:?}",
+                rt_cand.stats
+            );
+            assert!(
+                rt_cand.stats.remount_cross_boundary_reasons.exterior_hazard > 0,
+                "expected exteriorHazard for unlatched live_width: {:?}",
+                rt_cand.stats
+            );
+        }
+
+        // Once latched and back at rest, subsequent scrolls admit bounded remounts again.
+        let remounts1 = rt_cand.stats.remounts;
+        rt_cand.stats.bounded_remounts = 0;
+        rt_cand.stats.remount_cross_boundary_reasons = Default::default();
+        for step in 0..8 {
+            rt_cand.wheel(260.0, 180.0, -150.0);
+            rt_ref.wheel(260.0, 180.0, -150.0);
+            rt_cand.frame(DT);
+            rt_ref.frame(DT);
+            assert_bit_exact_parity(
+                &rt_cand,
+                &rt_ref,
+                (520.0, 300.0),
+                1.0,
+                &format!("post-latch resting exterior live_width step {step}"),
+            );
+        }
+        assert!(rt_cand.stats.remounts > remounts1);
+        if rt_cand.core().commit.layout.supports_subtree_layout() {
+            assert!(
+                rt_cand.stats.bounded_remounts > 0,
+                "settled instant live_width must re-admit bounded remount: {:?}",
+                rt_cand.stats
+            );
+            assert_eq!(rt_cand.stats.remount_cross_boundary_reasons.exterior_hazard, 0);
+        }
+    }
+
+    // Case B: active smoothed `live_width` spring (`live_size_springs == true` with `Bound::seen`
+    // already caught up) must fail closed (`ExteriorHazard`), then re-admit once settled.
+    {
+        let mut rt_cand = make(true);
+        let mut rt_ref = make(true);
+        rt_ref.set_remount_layout_boundary(false);
+        rt_cand.frame(0.0);
+        rt_ref.frame(0.0);
+        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+        rt_cand.state.sidebar_w.set(196.0);
+        rt_ref.state.sidebar_w.set(196.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert!(
+            rt_cand.core().frame.live_size_springs,
+            "smoothed exterior live_width spring must be active mid-flight"
+        );
+
+        let remounts0 = rt_cand.stats.remounts;
+        rt_cand.stats.bounded_remounts = 0;
+        rt_cand.stats.remount_blocked_cross_boundary = 0;
+        rt_cand.stats.remount_cross_boundary_reasons = Default::default();
+
+        for step in 0..4 {
+            assert!(
+                rt_cand.core().frame.live_size_springs,
+                "spring should remain active during step {step}"
+            );
+            rt_cand.wheel(260.0, 180.0, -300.0);
+            rt_ref.wheel(260.0, 180.0, -300.0);
+            rt_cand.frame(DT);
+            rt_ref.frame(DT);
+            assert_bit_exact_parity(
+                &rt_cand,
+                &rt_ref,
+                (520.0, 300.0),
+                1.0,
+                &format!("active spring exterior live_width step {step}"),
+            );
+        }
+
+        assert!(rt_cand.stats.remounts > remounts0, "spring case must remount");
+        if rt_cand.core().commit.layout.supports_subtree_layout() {
+            assert_eq!(
+                rt_cand.stats.bounded_remounts, 0,
+                "active live_width spring must fail closed: {:?}",
+                rt_cand.stats
+            );
+            assert!(
+                rt_cand.stats.remount_cross_boundary_reasons.exterior_hazard > 0,
+                "expected exteriorHazard while live_width spring runs: {:?}",
+                rt_cand.stats
+            );
+        }
+
+        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        assert!(
+            !rt_cand.core().frame.live_size_springs,
+            "smoothed live_width spring must settle"
+        );
+
+        let remounts1 = rt_cand.stats.remounts;
+        rt_cand.stats.bounded_remounts = 0;
+        rt_cand.stats.remount_cross_boundary_reasons = Default::default();
+        for step in 0..8 {
+            rt_cand.wheel(260.0, 180.0, -150.0);
+            rt_ref.wheel(260.0, 180.0, -150.0);
+            rt_cand.frame(DT);
+            rt_ref.frame(DT);
+            assert_bit_exact_parity(
+                &rt_cand,
+                &rt_ref,
+                (520.0, 300.0),
+                1.0,
+                &format!("settled spring exterior live_width step {step}"),
+            );
+        }
+        assert!(rt_cand.stats.remounts > remounts1);
+        if rt_cand.core().commit.layout.supports_subtree_layout() {
+            assert!(
+                rt_cand.stats.bounded_remounts > 0,
+                "settled smoothed live_width must re-admit bounded remount: {:?}",
+                rt_cand.stats
+            );
+            assert_eq!(rt_cand.stats.remount_cross_boundary_reasons.exterior_hazard, 0);
+        }
     }
 }
