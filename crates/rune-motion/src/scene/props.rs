@@ -140,6 +140,7 @@ impl Scene {
     /// Remembers built-in props' tracks on the node (custom props live only in the store), and
     /// marks it to present again if the track changed.
     fn record_track(&mut self, i: usize, p: PropId, id: TrackId, changed: bool) {
+        self.store.set_scene_owned(id, true);
         if (p.0 as usize) < B {
             self.set_node_track(i, p, id);
         } else if p == prop::PRESENCE_OPACITY.id {
