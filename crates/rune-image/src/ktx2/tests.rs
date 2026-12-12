@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::pixels::ImageAtlas;
 use crate::place::ImageFilter;
-use crate::{BlockFormat, Blocks, ColorGamut, ImageCache, ImageLimits, probe_raster};
+use crate::{BlockFormat, Blocks, ColorGamut, ImageCache, ImageLimits, RasterFormat, probe_raster, probe_raster_with_format};
 
 /// Encodes one 16-byte ASTC 2D void-extent block (constant colour across the block).
 pub(super) fn astc_void_extent(rgba: [u8; 4], srgb: bool) -> [u8; 16] {
@@ -445,8 +445,10 @@ fn software_astc_bc7_and_zstd_decoders_verify() {
         assert_eq!(*px, [12, 180, 240, 200]);
     }
     let (ktx, _) = build_ktx2(164, 6, 5, &[astc_blk.to_vec()], true, 1, 2, false, None);
-    let info = probe_raster(&ktx, ImageLimits::new()).unwrap();
+    let (info, format) = probe_raster_with_format(&ktx, ImageLimits::new()).unwrap();
     assert_eq!(info.encoded_size, [6, 5]);
+    assert_eq!(format, RasterFormat::Ktx2);
+    assert_eq!(probe_raster(&ktx, ImageLimits::new()), Ok(info));
 
     // Zstd compressed block with predefined FSE sequences + match copy (RLE-like repeat) + checksum.
     let mut sample = Vec::new();

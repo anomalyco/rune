@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use super::{MAX_EXIF_IFD_ENTRIES, MAX_ORIENTATION_SCAN_ITEMS};
-use crate::{ImageLimits, RasterInfo, probe_raster};
+use crate::{ImageLimits, RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 
 fn png_header(w: u32, h: u32) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -674,30 +674,30 @@ fn probe_matches_decoded_upright_size_and_never_mutates_image_cache() {
     let rgba = image::RgbaImage::from_pixel(24, 12, image::Rgba([20, 80, 140, 255]));
     let rgb = image::RgbImage::from_pixel(24, 12, image::Rgb([20, 80, 140]));
 
-    let mut samples: Vec<(&str, Vec<u8>, [u32; 2], [u32; 2])> = Vec::new();
-    for (name, fmt) in [
-        ("PNG", image::ImageFormat::Png),
-        ("GIF", image::ImageFormat::Gif),
-        ("WebP", image::ImageFormat::WebP),
-        ("BMP", image::ImageFormat::Bmp),
-        ("ICO", image::ImageFormat::Ico),
+    let mut samples: Vec<(&str, Vec<u8>, [u32; 2], [u32; 2], RasterFormat)> = Vec::new();
+    for (name, fmt, raster_fmt) in [
+        ("PNG", image::ImageFormat::Png, RasterFormat::Png),
+        ("GIF", image::ImageFormat::Gif, RasterFormat::Gif),
+        ("WebP", image::ImageFormat::WebP, RasterFormat::Webp),
+        ("BMP", image::ImageFormat::Bmp, RasterFormat::Bmp),
+        ("ICO", image::ImageFormat::Ico, RasterFormat::Ico),
     ] {
         let mut buf = Cursor::new(Vec::new());
         rgba.write_to(&mut buf, fmt).unwrap();
         let bytes = buf.into_inner();
         if name == "PNG" {
-            samples.push(("PNG rot90", inject_png_exif(&bytes, 6), [24, 12], [12, 24]));
-            samples.push(("PNG rot270", inject_png_exif(&bytes, 8), [24, 12], [12, 24]));
+            samples.push(("PNG rot90", inject_png_exif(&bytes, 6), [24, 12], [12, 24], RasterFormat::Png));
+            samples.push(("PNG rot270", inject_png_exif(&bytes, 8), [24, 12], [12, 24], RasterFormat::Png));
         }
-        samples.push((name, bytes, [24, 12], [24, 12]));
+        samples.push((name, bytes, [24, 12], [24, 12], raster_fmt));
     }
     let mut jpg = Cursor::new(Vec::new());
     rgb.write_to(&mut jpg, image::ImageFormat::Jpeg).unwrap();
     let jpg = jpg.into_inner();
-    samples.push(("JPEG", jpg.clone(), [24, 12], [24, 12]));
-    samples.push(("JPEG rot180", inject_jpeg_exif(&jpg, 3), [24, 12], [24, 12]));
-    samples.push(("JPEG rot90", inject_jpeg_exif(&jpg, 6), [24, 12], [12, 24]));
-    samples.push(("JPEG rot270", inject_jpeg_exif(&jpg, 8), [24, 12], [12, 24]));
+    samples.push(("JPEG", jpg.clone(), [24, 12], [24, 12], RasterFormat::Jpeg));
+    samples.push(("JPEG rot180", inject_jpeg_exif(&jpg, 3), [24, 12], [24, 12], RasterFormat::Jpeg));
+    samples.push(("JPEG rot90", inject_jpeg_exif(&jpg, 6), [24, 12], [12, 24], RasterFormat::Jpeg));
+    samples.push(("JPEG rot270", inject_jpeg_exif(&jpg, 8), [24, 12], [12, 24], RasterFormat::Jpeg));
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_for_cache = wakes.clone();
@@ -706,16 +706,18 @@ fn probe_matches_decoded_upright_size_and_never_mutates_image_cache() {
     }));
 
     // Probing every image must neither insert cache entries nor trigger decoder wakes.
-    for (name, bytes, encoded, upright) in &samples {
-        let info = probe_raster(bytes, ImageLimits::new()).expect(name);
+    for (name, bytes, encoded, upright, expected_fmt) in &samples {
+        let (info, format) = probe_raster_with_format(bytes, ImageLimits::new()).expect(name);
         assert_eq!(info.encoded_size, *encoded, "{name} encoded_size");
         assert_eq!(info.upright_size, Some(*upright), "{name} upright_size");
+        assert_eq!(format, *expected_fmt, "{name} format");
+        assert_eq!(probe_raster(bytes, ImageLimits::new()), Ok(info), "{name} probe_raster parity");
     }
     assert_eq!(cache.entries.lock().unwrap().len(), 0, "probe_raster must not mutate ImageCache");
     assert_eq!(wakes.load(Ordering::SeqCst), 0, "probe_raster must not trigger decoder activity");
 
     // Verify Rune's real decoder produces the exact upright_size reported by probe_raster.
-    for (name, bytes, _, upright) in samples {
+    for (name, bytes, _, upright, _) in samples {
         let decoded_size = cache.load(bytes).wait().expect(name);
         assert_eq!(decoded_size, upright, "{name} decoded size must match probe_raster upright_size");
     }
@@ -769,4 +771,220 @@ fn web_resize_target_preserves_format_limit_and_jpeg_exif_compat() {
         crate::scaled::web_resize_target(&make_multi_exif_jpeg(1, 6), 500, lim),
         Ok(Some((250, 500))),
     );
+}
+
+fn cur_with_payloads(payloads: &[&[u8]]) -> Vec<u8> {
+    let mut out = ico_with_payloads(payloads);
+    out[2..4].copy_from_slice(&2u16.to_le_bytes());
+    out
+}
+
+fn minimal_avis(w: u16, h: u16) -> Vec<u8> {
+    let ftyp = bmff_box(b"ftyp", b"avis\0\0\0\0avisavifmsf1");
+    let mut ispe_body = Vec::with_capacity(8);
+    ispe_body.extend_from_slice(&u32::from(w).to_be_bytes());
+    ispe_body.extend_from_slice(&u32::from(h).to_be_bytes());
+    let ipco = bmff_box(b"ipco", &full_box(b"ispe", 0, &ispe_body));
+    let meta = full_box(b"meta", 0, &bmff_box(b"iprp", &ipco));
+
+    let mut mvhd_body = vec![0u8; 96];
+    mvhd_body[8..12].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    let mvhd = full_box(b"mvhd", 0, &mvhd_body);
+
+    let mut tkhd_body = vec![0u8; 80];
+    tkhd_body[72..76].copy_from_slice(&(u32::from(w) << 16).to_be_bytes());
+    tkhd_body[76..80].copy_from_slice(&(u32::from(h) << 16).to_be_bytes());
+    let tkhd = full_box(b"tkhd", 0, &tkhd_body);
+
+    let mut mdhd_body = vec![0u8; 20];
+    mdhd_body[8..12].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    let mdhd = full_box(b"mdhd", 0, &mdhd_body);
+
+    let mut av01_body = vec![0u8; 78];
+    av01_body[24..26].copy_from_slice(&w.to_be_bytes());
+    av01_body[26..28].copy_from_slice(&h.to_be_bytes());
+    let mut stsd_body = 1u32.to_be_bytes().to_vec();
+    stsd_body.extend_from_slice(&bmff_box(b"av01", &av01_body));
+    let stsd = full_box(b"stsd", 0, &stsd_body);
+
+    let stsz = full_box(b"stsz", 0, [16u32.to_be_bytes(), 2u32.to_be_bytes()].as_flattened());
+    let stts = full_box(b"stts", 0, [1u32.to_be_bytes(), 2u32.to_be_bytes(), 500u32.to_be_bytes()].as_flattened());
+    let stbl = bmff_box(b"stbl", &[stsd, stsz, stts].concat());
+    let mdia = bmff_box(b"mdia", &[mdhd, bmff_box(b"minf", &stbl)].concat());
+    let trak = bmff_box(b"trak", &[tkhd, mdia].concat());
+    let moov = bmff_box(b"moov", &[mvhd, trak].concat());
+    [ftyp, meta, moov].concat()
+}
+
+fn minimal_exr_header(w: u32, h: u32) -> Vec<u8> {
+    let push_attr = |out: &mut Vec<u8>, name: &str, kind: &str, val: &[u8]| {
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(kind.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&(val.len() as i32).to_le_bytes());
+        out.extend_from_slice(val);
+    };
+    let mut chlist = Vec::new();
+    for ch in ["A", "B", "G", "R"] {
+        chlist.extend_from_slice(ch.as_bytes());
+        chlist.push(0);
+        chlist.extend_from_slice(&1i32.to_le_bytes());
+        chlist.extend_from_slice(&[0u8; 4]);
+        chlist.extend_from_slice(&1i32.to_le_bytes());
+        chlist.extend_from_slice(&1i32.to_le_bytes());
+    }
+    chlist.push(0);
+    let mut box2i = [0u8; 16];
+    box2i[8..12].copy_from_slice(&((w as i32) - 1).to_le_bytes());
+    box2i[12..16].copy_from_slice(&((h as i32) - 1).to_le_bytes());
+    let mut out = crate::exr::EXR_MAGIC.to_vec();
+    out.extend_from_slice(&2u32.to_le_bytes());
+    push_attr(&mut out, "channels", "chlist", &chlist);
+    push_attr(&mut out, "compression", "compression", &[0u8]);
+    push_attr(&mut out, "dataWindow", "box2i", &box2i);
+    push_attr(&mut out, "displayWindow", "box2i", &box2i);
+    push_attr(&mut out, "lineOrder", "lineOrder", &[0u8]);
+    push_attr(&mut out, "pixelAspectRatio", "float", &1.0f32.to_le_bytes());
+    push_attr(&mut out, "screenWindowCenter", "v2f", &[0u8; 8]);
+    push_attr(&mut out, "screenWindowWidth", "float", &1.0f32.to_le_bytes());
+    out.push(0);
+    out
+}
+
+fn minimal_ktx2_header(w: u32, h: u32) -> Vec<u8> {
+    let mut hdr = vec![0u8; 80];
+    hdr[0..12].copy_from_slice(&crate::ktx2::KTX2_IDENTIFIER);
+    hdr[12..16].copy_from_slice(&146u32.to_le_bytes()); // BC7 sRGB
+    hdr[16..20].copy_from_slice(&1u32.to_le_bytes()); // typeSize
+    hdr[20..24].copy_from_slice(&w.to_le_bytes());
+    hdr[24..28].copy_from_slice(&h.to_le_bytes());
+    hdr[36..40].copy_from_slice(&1u32.to_le_bytes()); // faceCount
+    hdr[40..44].copy_from_slice(&1u32.to_le_bytes()); // levelCount
+    hdr
+}
+
+#[test]
+fn probe_raster_with_format_reports_every_supported_container_family_and_upright_size() {
+    let lim = ImageLimits::new();
+    let exif_rot90 = tiff_exif_orientation(6, true);
+    let apng_rot90 = png_with_chunks(
+        400,
+        200,
+        &[
+            (b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]),
+            (b"eXIf", &exif_rot90),
+            (b"IDAT", &[0xde, 0xad, 0xbe, 0xef]),
+        ],
+    );
+    let anim_webp_anmf = [
+        0, 0, 0, 0, 0, 0, // frame x/y
+        0x2b, 0x01, 0x00, // width - 1 = 299 -> 300
+        0xc7, 0x00, 0x00, // height - 1 = 199 -> 200
+        10, 0, 0, 0,      // duration + flags
+    ];
+    let anim_webp = riff_webp(&[
+        (b"VP8X", &webp_vp8x_payload(0x02, 300, 200)),
+        (b"ANMF", &anim_webp_anmf),
+    ]);
+    let webp_rot90 = riff_webp(&[
+        (b"VP8X", &webp_vp8x_payload(0x08, 300, 200)),
+        (b"VP8L", &webp_vp8l_payload(300, 200)),
+        (b"EXIF", &exif_rot90),
+    ]);
+    let mut jxl_box = crate::jxl::JXL_CONTAINER_SIG.to_vec();
+    jxl_box.extend_from_slice(&bmff_box(b"ftyp", b"jxl \0\0\0\0jxl "));
+    jxl_box.extend_from_slice(&bmff_box(b"jxlc", &jxl_codestream(320, 180)));
+
+    let cases: &[(&str, Vec<u8>, RasterInfo, RasterFormat)] = &[
+        ("PNG", png_header(320, 180), RasterInfo { encoded_size: [320, 180], upright_size: Some([320, 180]) }, RasterFormat::Png),
+        ("APNG rotated", apng_rot90, RasterInfo { encoded_size: [400, 200], upright_size: Some([200, 400]) }, RasterFormat::Png),
+        ("JPEG", jpeg_sof(0xc0, 640, 480), RasterInfo { encoded_size: [640, 480], upright_size: Some([640, 480]) }, RasterFormat::Jpeg),
+        ("JPEG EXIF rot90", jpeg_with_exif(640, 480, 6, true), RasterInfo { encoded_size: [640, 480], upright_size: Some([480, 640]) }, RasterFormat::Jpeg),
+        ("GIF87a", gif_header(b"GIF87a", 120, 80), RasterInfo { encoded_size: [120, 80], upright_size: Some([120, 80]) }, RasterFormat::Gif),
+        ("GIF89a", gif_header(b"GIF89a", 120, 80), RasterInfo { encoded_size: [120, 80], upright_size: Some([120, 80]) }, RasterFormat::Gif),
+        ("WebP VP8", riff_webp(&[(b"VP8 ", &webp_vp8_payload(300, 200))]), RasterInfo { encoded_size: [300, 200], upright_size: Some([300, 200]) }, RasterFormat::Webp),
+        ("WebP VP8L", riff_webp(&[(b"VP8L", &webp_vp8l_payload(300, 200))]), RasterInfo { encoded_size: [300, 200], upright_size: Some([300, 200]) }, RasterFormat::Webp),
+        ("WebP EXIF rot90", webp_rot90, RasterInfo { encoded_size: [300, 200], upright_size: Some([200, 300]) }, RasterFormat::Webp),
+        ("WebP animated", anim_webp, RasterInfo { encoded_size: [300, 200], upright_size: Some([300, 200]) }, RasterFormat::Webp),
+        ("BMP info", bmp_info(120, -80), RasterInfo { encoded_size: [120, 80], upright_size: Some([120, 80]) }, RasterFormat::Bmp),
+        ("BMP core", bmp_core(120, 80), RasterInfo { encoded_size: [120, 80], upright_size: Some([120, 80]) }, RasterFormat::Bmp),
+        ("ICO", ico_with_payloads(&[&bmp_info_dib(16, 32), &png_header(64, 32)]), RasterInfo { encoded_size: [64, 32], upright_size: Some([64, 32]) }, RasterFormat::Ico),
+        ("CUR", cur_with_payloads(&[&png_header(32, 32)]), RasterInfo { encoded_size: [32, 32], upright_size: Some([32, 32]) }, RasterFormat::Ico),
+        ("AVIF still", minimal_avif_still(320, 180), RasterInfo { encoded_size: [320, 180], upright_size: Some([320, 180]) }, RasterFormat::Avif),
+        ("AVIF sequence", minimal_avis(320, 180), RasterInfo { encoded_size: [320, 180], upright_size: None }, RasterFormat::Avif),
+        ("JXL codestream", jxl_codestream(320, 180), RasterInfo { encoded_size: [320, 180], upright_size: None }, RasterFormat::Jxl),
+        ("JXL container", jxl_box, RasterInfo { encoded_size: [320, 180], upright_size: None }, RasterFormat::Jxl),
+        ("OpenEXR", minimal_exr_header(320, 180), RasterInfo { encoded_size: [320, 180], upright_size: Some([320, 180]) }, RasterFormat::Exr),
+        ("KTX2", minimal_ktx2_header(64, 32), RasterInfo { encoded_size: [64, 32], upright_size: None }, RasterFormat::Ktx2),
+    ];
+
+    for (name, bytes, expected_info, expected_fmt) in cases {
+        assert_eq!(probe_raster_with_format(bytes, lim), Ok((*expected_info, *expected_fmt)), "{name}");
+        assert_eq!(probe_raster(bytes, lim), Ok(*expected_info), "{name} probe_raster parity");
+    }
+
+    // RasterFormat implements Copy, Clone, Debug, PartialEq, Eq, Hash with distinct variants.
+    let all = [
+        RasterFormat::Png,
+        RasterFormat::Jpeg,
+        RasterFormat::Gif,
+        RasterFormat::Webp,
+        RasterFormat::Bmp,
+        RasterFormat::Ico,
+        RasterFormat::Avif,
+        RasterFormat::Jxl,
+        RasterFormat::Exr,
+        RasterFormat::Ktx2,
+    ];
+    for (i, &fmt) in all.iter().enumerate() {
+        let copy = fmt;
+        assert_eq!(fmt, copy);
+        assert!(!format!("{fmt:?}").is_empty());
+        let (mut h1, mut h2) = (DefaultHasher::new(), DefaultHasher::new());
+        fmt.hash(&mut h1);
+        copy.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+        for (j, &other) in all.iter().enumerate() {
+            assert_eq!(i == j, fmt == other);
+        }
+    }
+}
+
+#[test]
+fn probe_raster_with_format_matches_probe_raster_errors_exactly() {
+    let lim = ImageLimits::new();
+    let tight_side = ImageLimits::new().with_max_side(31);
+    let tight_pixels = ImageLimits::new().with_max_pixels(64 * 32 - 1);
+    let tight_alloc = ImageLimits::new().with_max_alloc(64 * 32 * 4 - 1);
+
+    let cases: &[(&str, Vec<u8>, ImageLimits)] = &[
+        ("empty", Vec::new(), lim),
+        ("random", b"not an image".to_vec(), lim),
+        ("svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#.to_vec(), lim),
+        ("svgz", b"\x1f\x8b\x08\x00\x00\x00\x00\x00".to_vec(), lim),
+        ("truncated png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00".to_vec(), lim),
+        ("truncated jpeg", vec![0xff, 0xd8, 0xff, 0xd9], lim),
+        ("truncated webp", b"RIFF\x04\x00\x00\x00WEBP".to_vec(), lim),
+        ("truncated gif", b"GIF89a\x01\x00".to_vec(), lim),
+        ("truncated bmp", b"BM\x00\x00\x00\x00".to_vec(), lim),
+        ("empty ico", vec![0, 0, 1, 0, 0, 0], lim),
+        ("truncated exr", crate::exr::EXR_MAGIC.to_vec(), lim),
+        ("truncated ktx2", crate::ktx2::KTX2_IDENTIFIER.to_vec(), lim),
+        ("zero png", png_header(0, 10), lim),
+        ("zero jpeg", jpeg_sof(0xc0, 10, 0), lim),
+        ("oversized side png", png_header(64, 32), tight_side),
+        ("oversized pixels jpeg", jpeg_with_exif(64, 32, 6, true), tight_pixels),
+        ("oversized alloc webp", riff_webp(&[(b"VP8L", &webp_vp8l_payload(64, 32))]), tight_alloc),
+        ("oversized side exr", minimal_exr_header(64, 32), tight_side),
+        ("oversized side ktx2", minimal_ktx2_header(64, 32), tight_side),
+    ];
+
+    for (name, bytes, limits) in cases {
+        let base_err = probe_raster(bytes, *limits).expect_err(name);
+        let fmt_err = probe_raster_with_format(bytes, *limits).expect_err(name);
+        assert_eq!(fmt_err, base_err, "{name} error mismatch");
+    }
 }

@@ -1,4 +1,4 @@
-use crate::{ImageLimits, RasterInfo, probe_raster};
+use crate::{ImageLimits, RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 
 use super::orientation::{
     AvifOrientation, MAX_ASSOCIATIONS, MAX_BOXES, MAX_PROPERTIES, parse_orientation,
@@ -136,6 +136,14 @@ fn parse_orientation_handles_irot_0_90_180_270_and_imir_axes() {
             probe_raster(&avif, ImageLimits::new()),
             Ok(RasterInfo { encoded_size: [400, 200], upright_size: Some(expected_upright) }),
             "irot angle={angle}",
+        );
+        assert_eq!(
+            probe_raster_with_format(&avif, ImageLimits::new()),
+            Ok((
+                RasterInfo { encoded_size: [400, 200], upright_size: Some(expected_upright) },
+                RasterFormat::Avif,
+            )),
+            "probe_raster_with_format irot angle={angle}",
         );
     }
 

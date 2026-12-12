@@ -371,7 +371,7 @@ impl ImageLimits {
         }
     }
 
-    /// Promotes source limits for [`crate::probe_raster`] so callers probing large rasters
+    /// Promotes source limits for [`crate::probe_raster`] and [`crate::probe_raster_with_format`] so callers probing large rasters
     /// before scaled loads validate against `max_source_side`, `max_source_pixels`, and
     /// `max_source_alloc` (each inheriting the corresponding output limit when unset).
     ///

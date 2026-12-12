@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ImageLimits, RasterInfo, probe_raster};
+use crate::{ImageLimits, RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 
 fn push_attr(out: &mut Vec<u8>, name: &str, kind: &str, value: &[u8]) {
     out.extend_from_slice(name.as_bytes());
@@ -182,6 +182,16 @@ fn probe_raster_reports_openexr_size_and_web_header_check_refuses_exr() {
             encoded_size: [320, 180],
             upright_size: Some([320, 180]),
         }),
+    );
+    assert_eq!(
+        probe_raster_with_format(&hdr, ImageLimits::new()),
+        Ok((
+            RasterInfo {
+                encoded_size: [320, 180],
+                upright_size: Some([320, 180]),
+            },
+            RasterFormat::Exr,
+        )),
     );
     assert_eq!(
         crate::header::probe_dimensions_with_limits(&hdr, ImageLimits::new()),
