@@ -110,6 +110,10 @@ impl WindowsPlatform {
             log(&format!("updater: off (DisableUpdates is set under {key})"));
             return None;
         }
+        if let Err(err) = verify_publisher_policy_supported(&config.trust.windows_publisher) {
+            log(&format!("updater: off: {err}"));
+            return None;
+        }
         #[cfg(feature = "authenticode")]
         if !matches!(
             config.trust.windows_publisher,
@@ -132,10 +136,15 @@ impl WindowsPlatform {
 
         let root = exe.parent()?.to_path_buf();
         let exe_name = exe.file_name()?.to_string_lossy().into_owned();
-        let updates_dir = config
-            .updates_dir
-            .clone()
-            .unwrap_or_else(|| root.join(".updates"));
+        let updates_dir = default_updates_dir(&root, config.updates_dir.as_deref());
+        if rune_core::handoff::is_inside_install_dir(&updates_dir, &root) {
+            log(&format!(
+                "updater: off: updates dir {} must be outside install root {}",
+                updates_dir.display(),
+                root.display()
+            ));
+            return None;
+        }
         let store: Arc<dyn UpdateStore> =
             store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
         let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
@@ -253,6 +262,8 @@ impl WindowsPlatform {
         if !app.join(&self.exe_name).is_file() {
             return Err(format!("the update has no {}", self.exe_name));
         }
+        verify_publisher_policy_supported(&self.config.trust.windows_publisher)
+            .map_err(|e| e.to_string())?;
         #[cfg(feature = "authenticode")]
         if !matches!(
             self.config.trust.windows_publisher,
@@ -273,6 +284,8 @@ impl WindowsPlatform {
         if !exe.is_file() {
             return Err(format!("the staged update lost {}", exe.display()));
         }
+        verify_publisher_policy_supported(&self.config.trust.windows_publisher)
+            .map_err(|e| e.to_string())?;
         #[cfg(feature = "authenticode")]
         if !matches!(
             self.config.trust.windows_publisher,
@@ -618,6 +631,43 @@ impl Platform for WindowsPlatform {
         self.hooks.preflight_external_url(url)?;
         self.hooks.open_external_url(url)
     }
+}
+
+/// Fails closed when `policy` requires Windows Authenticode verification but this build was
+/// compiled without the `authenticode` feature.
+pub fn verify_publisher_policy_supported(
+    policy: &crate::trust::WindowsPublisherPolicy,
+) -> Result<(), crate::model::UpdateError> {
+    #[cfg(not(feature = "authenticode"))]
+    if !matches!(policy, crate::trust::WindowsPublisherPolicy::Disabled) {
+        return Err(crate::model::UpdateError::verification(
+            "Windows publisher verification requires the `authenticode` feature",
+        ));
+    }
+    #[cfg(feature = "authenticode")]
+    let _ = policy;
+    Ok(())
+}
+
+/// Resolves an updates directory guaranteed to live strictly outside `root` so the out-of-process
+/// helper never pins `root` with its working directory during folder swaps.
+pub fn default_updates_dir(root: &Path, configured: Option<&Path>) -> PathBuf {
+    if let Some(dir) = configured
+        && !rune_core::handoff::is_inside_install_dir(dir, root)
+    {
+        return dir.to_path_buf();
+    }
+    let name = dir_name(root);
+    if let Some(parent) = root.parent()
+        && !name.is_empty()
+    {
+        return parent.join(format!(".{name}-updates"));
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rune-updates")
 }
 
 /// `<root's parent>\.<root's name>.<what>`: sibling path on the same volume as `root`.

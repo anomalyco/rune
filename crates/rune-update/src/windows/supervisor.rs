@@ -5,7 +5,7 @@
 //! - Parse frozen `v1`-compatible `--apply-update` CLI arguments (`0` extra CLI flags before `--`).
 //! - Wait on the exiting parent PID via `WaitForSingleObject`.
 //! - Publish the staged bundle via KTM TxF (or `Mode::Plain` fallback) with 128-try
-//!   `ERROR_SHARING_VIOLATION` backoff (`50 × 10 ms + 78 × 250 ms`).
+//!   `ERROR_SHARING_VIOLATION` backoff (`50 × 10 ms + 77 × 250 ms`, 127 sleeps).
 //! - Confirm the published bundle's identity at `root` and refresh `HKCU` `DisplayVersion`.
 //! - Relaunch the replacement executable (when `--relaunch`), optionally verifying `$RUNE_READY_DIR`
 //!   readiness and rolling back on early failure, then retire `.old-<pid>` and sweep leftovers.
@@ -72,7 +72,16 @@ struct SwapToken {
 }
 
 struct ReadyToken {
-    ready_dir: Option<PathBuf>,
+    ready_dir: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl Drop for ReadyToken {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            std::fs::remove_dir_all(&self.ready_dir).ok();
+        }
+    }
 }
 
 /// Entrypoint invoked early in `main` via [`crate::apply::run_if_asked`].
@@ -173,27 +182,33 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     }
                 }
             }
-            HandoffEffect::SpawnNew => match spawn_app(args, &log) {
-                Ok(child) => {
-                    let ready_dir = std::env::var_os(READY_DIR_ENV)
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from);
-                    event = HandoffEvent::Spawned {
-                        child,
-                        ready_pipe: ReadyToken { ready_dir },
-                    };
+            HandoffEffect::SpawnNew => {
+                let (ready_dir, remove_on_drop) = prepare_ready_dir(&args.updates);
+                match spawn_app(args, Some(&ready_dir), &log) {
+                    Ok(child) => {
+                        event = HandoffEvent::Spawned {
+                            child,
+                            ready_pipe: ReadyToken {
+                                ready_dir,
+                                remove_on_drop,
+                            },
+                        };
+                    }
+                    Err(reason) => {
+                        if remove_on_drop {
+                            std::fs::remove_dir_all(&ready_dir).ok();
+                        }
+                        log.line(&reason);
+                        event = HandoffEvent::SpawnFailed(reason);
+                    }
                 }
-                Err(reason) => {
-                    log.line(&reason);
-                    event = HandoffEvent::SpawnFailed(reason);
-                }
-            },
+            }
             HandoffEffect::WaitNewReady { timeout } => {
                 let ready_budget = resolve_first_frame_timeout(timeout);
                 let result = match &mut state {
                     HandoffState::WaitingNewReady {
                         child, ready_pipe, ..
-                    } => wait_new_ready(child, ready_pipe.ready_dir.as_deref(), ready_budget),
+                    } => wait_new_ready(child, &ready_pipe.ready_dir, ready_budget),
                     _ => Err("missing child handle during WaitNewReady".to_owned()),
                 };
                 match result {
@@ -235,7 +250,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 let _ = swap.mode;
                 receipt::record_apply_failure(&args.updates, &args.version, &reason);
                 if args.relaunch {
-                    spawn_app(args, &log).ok();
+                    spawn_app(args, None, &log).ok();
                 }
                 return 1;
             }
@@ -251,12 +266,15 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             }
             HandoffEffect::FailBeforeSwap {
                 reason,
-                retire_stage: _,
+                retire_stage,
                 reopen_old,
             } => {
                 receipt::record_apply_failure(&args.updates, &args.version, &reason);
+                if retire_stage {
+                    retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
+                }
                 if reopen_old {
-                    spawn_app(args, &log).ok();
+                    spawn_app(args, None, &log).ok();
                 }
                 return 1;
             }
@@ -307,24 +325,79 @@ fn finalize_cleanup(
 
 fn refresh_uninstall_entry(args: &WindowsApplyArgs, cfg: &SupervisorConfig, log: &ApplyLog) {
     #[cfg(feature = "win-install")]
-    if let Some(ref product) = cfg.product {
-        let mut updated = product.clone();
-        updated.version = args.version.clone();
-        let res = match cfg.registry_base.as_deref() {
-            Some(base) => crate::win_install::refresh_under(base, &updated, &args.root),
-            None => crate::win_install::refresh(&updated, &args.root),
-        };
-        match res {
-            Ok(true) => log.line("refreshed uninstall entry DisplayVersion"),
-            Ok(false) => log.line("install root not registered; skipped uninstall refresh"),
-            Err(e) => log.line(&format!("couldn't refresh uninstall entry: {e}")),
+    {
+        let base_key = cfg
+            .registry_base
+            .as_deref()
+            .unwrap_or(crate::win_install::UNINSTALL_KEY);
+        let resolved = cfg
+            .product
+            .clone()
+            .map(|mut p| {
+                p.version = args.version.clone();
+                p
+            })
+            .or_else(|| {
+                crate::win_install::registry::find_product_by_root_under(
+                    base_key,
+                    &args.root,
+                    &args.exe,
+                    cfg.companion_dll.as_deref(),
+                    &args.version,
+                )
+            });
+        if let Some(updated) = resolved {
+            let res = match cfg.registry_base.as_deref() {
+                Some(base) => crate::win_install::refresh_under(base, &updated, &args.root),
+                None => crate::win_install::refresh(&updated, &args.root),
+            };
+            match res {
+                Ok(true) => log.line("refreshed uninstall entry DisplayVersion"),
+                Ok(false) => log.line("install root not registered; skipped uninstall refresh"),
+                Err(e) => log.line(&format!("couldn't refresh uninstall entry: {e}")),
+            }
         }
     }
     #[cfg(not(feature = "win-install"))]
     let _ = (args, cfg, log);
 }
 
-fn spawn_app(args: &WindowsApplyArgs, log: &ApplyLog) -> Result<Child, String> {
+fn retire_staged_if_safe(root: &Path, staged: &Path, exe_name: &str, log: &ApplyLog) {
+    let Some(parent) = root.parent() else { return };
+    if staged == root || staged.parent() != Some(parent) {
+        return;
+    }
+    let Some(stage_name) = staged.file_name().map(|n| n.to_string_lossy()) else {
+        return;
+    };
+    let root_name = super::dir_name(root);
+    let ready_prefix = format!(".{root_name}.ready-");
+    let staging_prefix = format!(".{root_name}.staging-");
+    let safe = super::strip_prefix_ci(&stage_name, &ready_prefix).is_some()
+        || super::strip_prefix_ci(&stage_name, &staging_prefix).is_some();
+    if safe {
+        match plain::retire_retrying(staged, Some(exe_name)) {
+            Ok(_) => log.line(&format!("retired failed stage {}", staged.display())),
+            Err(e) => log.line(&format!("kept failed stage {}: {e}", staged.display())),
+        }
+    }
+}
+
+fn prepare_ready_dir(updates: &Path) -> (PathBuf, bool) {
+    if let Some(dir) = std::env::var_os(READY_DIR_ENV).filter(|v| !v.is_empty()) {
+        return (PathBuf::from(dir), false);
+    }
+    let dir = updates.join(format!("ready-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).ok();
+    (dir, true)
+}
+
+fn spawn_app(
+    args: &WindowsApplyArgs,
+    ready_dir: Option<&Path>,
+    log: &ApplyLog,
+) -> Result<Child, String> {
     let exe = args.root.join(&args.exe);
     let cwd = if args.cwd.is_dir() {
         &args.cwd
@@ -332,13 +405,17 @@ fn spawn_app(args: &WindowsApplyArgs, log: &ApplyLog) -> Result<Child, String> {
         &args.root
     };
     let began = now();
-    let child = Command::new(&exe)
-        .args(without_relaunch_drops(args.rest.clone()))
+    let mut cmd = Command::new(&exe);
+    cmd.args(without_relaunch_drops(args.rest.clone()))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS)
+        .creation_flags(DETACHED_PROCESS);
+    if let Some(dir) = ready_dir {
+        cmd.env(READY_DIR_ENV, dir);
+    }
+    let child = cmd
         .spawn()
         .map_err(|e| format!("couldn't start {}: {e}", exe.display()))?;
     let elapsed_us = now().saturating_duration_since(began).as_micros();
@@ -350,32 +427,19 @@ fn spawn_app(args: &WindowsApplyArgs, log: &ApplyLog) -> Result<Child, String> {
     Ok(child)
 }
 
-fn wait_new_ready(
-    child: &mut Child,
-    ready_dir: Option<&Path>,
-    timeout: Duration,
-) -> Result<(), String> {
-    let Some(dir) = ready_dir else {
-        return Ok(());
-    };
+fn wait_new_ready(child: &mut Child, ready_dir: &Path, timeout: Duration) -> Result<(), String> {
     let pid_suffix = format!(".{}", child.id());
     let began = now();
     loop {
-        if has_ready_receipt(dir, &pid_suffix) {
+        if has_ready_receipt(ready_dir, &pid_suffix) {
             return Ok(());
         }
         match child.try_wait() {
-            Ok(Some(status)) if !status.success() => {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
                 return Err(format!(
                     "replacement exited with {status} before signaling ready"
                 ));
-            }
-            Ok(Some(_)) => {
-                // Clean exit: accept if receipt arrived concurrently, otherwise report missing ready.
-                if has_ready_receipt(dir, &pid_suffix) {
-                    return Ok(());
-                }
-                return Err("replacement exited before writing ready receipt".to_owned());
             }
             Ok(None) => {}
             Err(e) => return Err(format!("checking replacement status: {e}")),
@@ -454,7 +518,7 @@ fn wait_for_exit(pid: u32, timeout_ms: u32) -> bool {
 }
 
 /// Retries `publish` up to [`RENAME_TRIES`] (128) times across transient `ERROR_SHARING_VIOLATION`
-/// / scanner holds: first [`QUICK_TRIES`] (50) at 10 ms, remaining 78 at 250 ms.
+/// / scanner holds: 127 inter-attempt sleeps (`50 × 10 ms + 77 × 250 ms`).
 pub fn publish_with_retry(
     root: &Path,
     staged: &Path,
@@ -610,6 +674,13 @@ pub fn hand_off_staged(
     relaunch_args: &[OsString],
 ) -> Result<Child, String> {
     rune_core::marks::mark("update.handoff.start");
+    if rune_core::handoff::is_inside_install_dir(updates, root) {
+        return Err(format!(
+            "updates dir {} must be outside install root {}",
+            updates.display(),
+            root.display()
+        ));
+    }
     std::fs::create_dir_all(updates).map_err(|e| format!("could not create update dir: {e}"))?;
 
     let receipt_src = root.join("install.json");

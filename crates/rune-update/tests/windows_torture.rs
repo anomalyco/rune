@@ -36,7 +36,10 @@ use rune_update::windows::supervisor::{
     self, FAULT_WIN_PUBLISH_SHARING_VIOLATION, RENAME_TRIES, SupervisorConfig,
 };
 use rune_update::windows::txf::{FAULT_WIN_TXF_UNSUPPORTED, Mode};
-use rune_update::windows::{FAULT_CROSS_DEVICE_EXDEV, beside, hand_off_staged, sweep};
+use rune_update::windows::{
+    FAULT_CROSS_DEVICE_EXDEV, beside, default_updates_dir, hand_off_staged, receipt, sweep,
+    verify_publisher_policy_supported,
+};
 
 use support::probe_builder::{ProbeSpec, patch_stamp_in_place, stamp_probe_binary};
 use support::proc_inspect::{kill_and_reap, wait_child_timeout};
@@ -51,15 +54,29 @@ fn probe_shim_dll() -> &'static Path {
     Path::new(env!("RUNE_UPDATE_PROBE_SHIM_DLL"))
 }
 
-fn stamp_single(dst: &Path, app: &str, version: &str) {
+fn stamp_single_mode(dst: &Path, app: &str, version: &str, mode: &str) {
     let spec = ProbeSpec {
         app,
         version,
         channel: "dev",
-        mode: "happy",
+        mode,
         extra_u64: 0,
     };
     stamp_probe_binary(probe_bin(), dst, &spec).expect("stamp single probe");
+}
+
+fn stage_probe_dir(root: &Path, tag: &str, exe: &str, ver: &str, mode: &str) -> std::path::PathBuf {
+    let dir = beside(root, tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    stamp_single_mode(&dir.join(exe), "my-app", ver, mode);
+    dir
+}
+
+fn txf_off_plan(kind: &str) -> FaultPlan {
+    FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned()),
+        FaultAction::Fail(kind.to_owned()),
+    )
 }
 
 fn stamp_thin_dll(dst: &Path, spec: &ProbeSpec<'_>) {
@@ -202,20 +219,15 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     std::fs::create_dir_all(&updates).unwrap();
 
     let exe_name = "my-app.exe";
-    stamp_single(&root.join(exe_name), "my-app", "1.0.0");
+    stamp_single_mode(&root.join(exe_name), "my-app", "1.0.0", "happy");
     assert_eq!(run_version(&root.join(exe_name)), "my-app 1.0.0 (dev)");
 
     // (a) BundleTx direct lock + KTM TxF swap + rollback.
-    let tx_stage = beside(&root, "ready-tx-0");
-    std::fs::create_dir_all(&tx_stage).unwrap();
-    stamp_single(&tx_stage.join(exe_name), "my-app", "1.1.0");
+    let tx_stage = stage_probe_dir(&root, "ready-tx-0", exe_name, "1.1.0", "happy");
     let mut tx = BundleTx::new(&root);
     tx.acquire_lock(false).expect("acquire InstallLock");
     assert_eq!(tx.state(), TxState::Locked);
-    assert_eq!(
-        tx.swap(&tx_stage).expect("BundleTx::swap").strategy,
-        "transacted"
-    );
+    assert_eq!(tx.swap(&tx_stage).unwrap().strategy, "transacted");
     assert_eq!(run_version(&root.join(exe_name)), "my-app 1.1.0 (dev)");
     tx.rollback().expect("BundleTx::rollback");
     assert_eq!(tx.state(), TxState::RolledBack);
@@ -223,10 +235,8 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     drop(tx);
     std::fs::remove_dir_all(&tx_stage).ok();
 
-    // (b) Full supervisor KTM TxF swap + isolated HKCU DisplayVersion refresh + relaunch.
-    let staged_v2 = beside(&root, "ready-v2");
-    std::fs::create_dir_all(&staged_v2).unwrap();
-    stamp_single(&staged_v2.join(exe_name), "my-app", "2.0.0");
+    // (b) Full supervisor KTM TxF swap + isolated HKCU DisplayVersion auto-refresh + relaunch.
+    let staged_v2 = stage_probe_dir(&root, "ready-v2", exe_name, "2.0.0", "happy");
 
     #[cfg(feature = "win-install")]
     let test_reg_base = format!(r"Software\RuneUpdateTest\c3-single-{}", std::process::id());
@@ -237,6 +247,51 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     rune_update::win_install::registry::write_entry_under(&test_reg_base, &spec, &root, 128)
         .expect("seed isolated HKCU entry");
 
+    // Verify default_updates_dir resolves strictly outside <root> (never locking <root>), and
+    // hand_off_staged refuses an updates_dir inside <root>.
+    let def_upd = default_updates_dir(&root, None);
+    let inside_upd = default_updates_dir(&root, Some(&root.join(".updates")));
+    assert!(!rune_core::handoff::is_inside_install_dir(&def_upd, &root));
+    assert!(!rune_core::handoff::is_inside_install_dir(
+        &inside_upd,
+        &root
+    ));
+    assert!(
+        hand_off_staged(
+            &root,
+            &staged_v2,
+            &root.join(".updates"),
+            exe_name,
+            None,
+            "rune-update-helper-",
+            "2.0.0",
+            &"2".repeat(64),
+            false,
+            &[]
+        )
+        .is_err()
+    );
+    // Verify fail-closed publisher policy check when `authenticode` feature is compiled out.
+    #[cfg(not(feature = "authenticode"))]
+    assert!(
+        verify_publisher_policy_supported(&rune_update::trust::WindowsPublisherPolicy::AnyOf(
+            vec!["Example Publisher".to_owned()]
+        ))
+        .is_err()
+    );
+    #[cfg(feature = "authenticode")]
+    assert!(
+        verify_publisher_policy_supported(&rune_update::trust::WindowsPublisherPolicy::AnyOf(
+            vec!["Example Publisher".to_owned()]
+        ))
+        .is_ok()
+    );
+
+    // Leave `cfg.product = None` (with install.json present) to prove production auto-discovery
+    // of the registered HKCU entry refreshes `DisplayVersion` without caller injection!
+    #[cfg(feature = "win-install")]
+    rune_update::win_install::write_receipt(&spec, &root).expect("write install.json");
+
     let args_v2 = mk_apply_args(
         0, &root, &staged_v2, exe_name, "2.0.0", &updates, &sandbox, true,
     );
@@ -244,10 +299,14 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     let mut cfg = SupervisorConfig::default();
     #[cfg(feature = "win-install")]
     {
-        cfg.product = Some(spec.clone());
         cfg.registry_base = Some(test_reg_base.clone());
     }
     assert_eq!(supervisor::run_apply_args(&args_v2, &cfg), 0);
+    assert!(
+        !updates
+            .join(format!("ready-{}", std::process::id()))
+            .exists()
+    );
     assert_eq!(run_version(&root.join(exe_name)), "my-app 2.0.0 (dev)");
     assert!(
         std::fs::read_to_string(updates.join("apply.log"))
@@ -269,21 +328,14 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     }
 
     // (c) WinTxfUnsupported -> Mode::Plain swap.
-    let staged_v3 = beside(&root, "ready-v3");
-    std::fs::create_dir_all(&staged_v3).unwrap();
-    stamp_single(&staged_v3.join(exe_name), "my-app", "3.0.0");
-    let txf_plan = FaultPlan::default().with_rule(
-        FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned()),
-        FaultAction::Fail("enlist".to_owned()),
-    );
+    let staged_v3 = stage_probe_dir(&root, "ready-v3", exe_name, "3.0.0", "happy");
     let args_v3 = mk_apply_args(
         0, &root, &staged_v3, exe_name, "3.0.0", &updates, &sandbox, false,
     );
     assert_eq!(
-        with_fault_plan(txf_plan, || supervisor::run_apply_args(
-            &args_v3,
-            &SupervisorConfig::default()
-        )),
+        with_fault_plan(txf_off_plan("enlist"), || {
+            supervisor::run_apply_args(&args_v3, &SupervisorConfig::default())
+        }),
         0
     );
     assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
@@ -294,41 +346,24 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     );
 
     // (d) SwapThreeStepPlaceNew Fail -> automatic RestoreOld leaves root intact.
-    let staged_v4 = beside(&root, "ready-v4");
-    std::fs::create_dir_all(&staged_v4).unwrap();
-    stamp_single(&staged_v4.join(exe_name), "my-app", "4.0.0");
+    let staged_v4 = stage_probe_dir(&root, "ready-v4", exe_name, "4.0.0", "happy");
     let old_aside = beside(&root, "old-999999");
-    let fail_place = FaultPlan::default()
-        .with_rule(
-            FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned()),
-            FaultAction::Fail("create".to_owned()),
-        )
-        .with_rule(
-            FaultSite::Custom(FAULT_SWAP_THREE_STEP_PLACE_NEW.to_owned()),
-            FaultAction::Fail("place err".to_owned()),
-        );
+    let place_site = FaultSite::Custom(FAULT_SWAP_THREE_STEP_PLACE_NEW.to_owned());
+    let fail_place =
+        txf_off_plan("create").with_rule(place_site.clone(), FaultAction::Fail("place err".into()));
     let (_, status) =
         with_fault_plan(fail_place, || plain::publish(&root, &staged_v4, &old_aside)).unwrap_err();
     assert_eq!(status, PublishFailure::Restored);
     assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
 
     // (e) SwapThreeStepPlaceNew Crash -> leaves root absent at OldAside -> repair_interrupted restores!
-    let crash_place = FaultPlan::default()
-        .with_rule(
-            FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned()),
-            FaultAction::Fail("create".to_owned()),
-        )
-        .with_rule(
-            FaultSite::Custom(FAULT_SWAP_THREE_STEP_PLACE_NEW.to_owned()),
-            FaultAction::Crash(9),
-        );
+    let crash_place = txf_off_plan("create").with_rule(place_site, FaultAction::Crash(9));
     let (_, status) = with_fault_plan(crash_place, || {
         plain::publish(&root, &staged_v4, &old_aside)
     })
     .unwrap_err();
     assert_eq!(status, PublishFailure::Unrestored);
     assert!(!root.exists() && old_aside.exists());
-
     let store = MemoryUpdateStore::default();
     assert!(plain::repair_interrupted(
         &root,
@@ -338,6 +373,61 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     ));
     assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
     assert!(!old_aside.exists());
+
+    // (f) Post-swap early-crash rollback (RUNE_READY_DIR unset -> supervisor uses <updates>\ready-<pid>,
+    // detects nonzero crash code 42, rolls back 3.0.0 -> root, records apply-error.json, cleans ready dir!).
+    let staged_crash =
+        stage_probe_dir(&root, "ready-v5-crash", exe_name, "5.0.0", "crash_before_m");
+    let args_crash = mk_apply_args(
+        0,
+        &root,
+        &staged_crash,
+        exe_name,
+        "5.0.0",
+        &updates,
+        &sandbox,
+        true,
+    );
+    assert_eq!(
+        supervisor::run_apply_args(&args_crash, &SupervisorConfig::default()),
+        1
+    );
+    assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
+    let err_msg =
+        receipt::take_apply_failure(&updates, "3.0.0", None).expect("apply-error.json recorded");
+    assert!(
+        err_msg.contains("5.0.0") && err_msg.contains("before signaling ready"),
+        "got: {err_msg}"
+    );
+    assert!(
+        !updates
+            .join(format!("ready-{}", std::process::id()))
+            .exists()
+    );
+
+    // (g) FailBeforeSwap honors retire_stage=true for a safe `.ready-*` sibling on publish failure.
+    let staged_bad = beside(&root, "ready-v6-retire");
+    std::fs::create_dir_all(&staged_bad).unwrap();
+    std::fs::write(staged_bad.join("not-the-exe.txt"), b"incomplete").unwrap();
+    let args_bad = mk_apply_args(
+        0,
+        &root,
+        &staged_bad,
+        exe_name,
+        "6.0.0",
+        &updates,
+        &sandbox,
+        false,
+    );
+    assert_eq!(
+        supervisor::run_apply_args(&args_bad, &SupervisorConfig::default()),
+        1
+    );
+    assert!(
+        !staged_bad.exists(),
+        "FailBeforeSwap retire_stage must remove failed .ready-* stage"
+    );
+
     std::fs::remove_dir_all(&sandbox).ok();
 }
 
@@ -804,16 +894,24 @@ fn blade_defender_authenticode_and_non_txf_volume_stress() {
         .expect("find signed Windows system binary");
         let cn = authenticode::signer(&signed).unwrap();
         let emb_start = now();
-        let embedded = authenticode::embedded_signer(&signed);
+        let embedded = authenticode::embedded_signer(&signed)
+            .expect("embedded_signer must return Some(CN) on embedded-signed binary");
+        assert_eq!(
+            embedded, cn,
+            "embedded_signer CN must match WinVerifyTrust signer"
+        );
         eprintln!(
-            "[blade] WinVerifyTrust signer='{cn}', embedded={embedded:?} ({} us)",
+            "[blade] WinVerifyTrust signer='{cn}', embedded='{embedded}' ({} us)",
             now().saturating_duration_since(emb_start).as_micros()
         );
-        authenticode::verify_file(
-            &signed,
-            &WindowsPublisherPolicy::AnyOf(vec!["Other".into(), cn]),
-        )
-        .unwrap();
+        let policy = WindowsPublisherPolicy::AnyOf(vec!["Other".into(), cn.clone()]);
+        authenticode::verify_file(&signed, &policy).unwrap();
+        assert_eq!(
+            authenticode::verify_embedded_signer(&signed, &policy)
+                .expect("verify_embedded_signer must accept matching CN")
+                .as_deref(),
+            Some(cn.as_str())
+        );
         assert!(
             authenticode::verify_file(
                 &signed,
@@ -876,7 +974,13 @@ fn blade_defender_authenticode_and_non_txf_volume_stress() {
             std::fs::read_to_string(churn_root.join("ver.txt")).unwrap(),
             tag
         );
-        std::fs::rename(&churn_old, &churn_stage).unwrap();
+        for try_i in 0..50 {
+            match std::fs::rename(&churn_old, &churn_stage) {
+                Ok(()) => break,
+                Err(_) if try_i < 49 => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("recycle churn_old -> churn_stage failed: {e}"),
+            }
+        }
     }
     stop.store(true, Ordering::Release);
     for h in churners {

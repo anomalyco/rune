@@ -53,6 +53,20 @@ pub fn has_receipt(spec: &ProductSpec, root: &Path) -> bool {
         && field("root").is_some_and(|r| same_path(Path::new(r), root))
 }
 
+/// Reads `(app, artifact, channel)` from `<root>\install.json` when present and well-formed.
+pub fn read_receipt_fields(root: &Path) -> Option<(String, String, String)> {
+    let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let field = |name: &str| {
+        receipt
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Some((field("app")?, field("artifact")?, field("channel")?))
+}
+
 /// Returns `true` when an `HKCU\...\Uninstall` entry for `spec`'s family points at `root`.
 pub fn installed_by_setup(spec: &ProductSpec, root: &Path) -> bool {
     registry::entry_at(spec, root)

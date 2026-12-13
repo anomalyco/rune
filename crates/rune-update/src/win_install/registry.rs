@@ -114,6 +114,57 @@ pub fn entry_at(spec: &ProductSpec, root: &Path) -> bool {
     })
 }
 
+/// Finds the registered uninstall entry under `HKCU\<base_key>` whose `InstallLocation` matches
+/// `root` and reconstructs a [`ProductSpec`] enriched with `<root>\install.json` when present.
+pub fn find_product_by_root_under(
+    base_key: &str,
+    root: &Path,
+    exe: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+) -> Option<ProductSpec> {
+    let uninstall = CURRENT_USER.open(base_key).ok()?;
+    let names = uninstall.keys().ok()?;
+    for app_id in names {
+        let Ok(entry) = uninstall.open(&app_id) else {
+            continue;
+        };
+        let Ok(location) = entry.get_string("InstallLocation") else {
+            continue;
+        };
+        if !same_path(Path::new(&location), root) {
+            continue;
+        }
+        let name = entry
+            .get_string("DisplayName")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| app_id.clone());
+        let mut spec = ProductSpec::new(name, app_id, exe, version);
+        if let Ok(pub_name) = entry.get_string("Publisher")
+            && !pub_name.is_empty()
+        {
+            spec.publisher = pub_name;
+        }
+        if let Ok(url) = entry.get_string("URLInfoAbout")
+            && !url.is_empty()
+        {
+            spec.homepage = url;
+        }
+        if let Some(dll) = companion_dll {
+            spec.companion_dll = Some(dll.to_owned());
+        }
+        if let Some((app, artifact, channel)) = super::receipt::read_receipt_fields(root) {
+            spec.app = app;
+            spec.artifact = artifact;
+            spec.feed_channel = channel.clone();
+            spec.build_channel = channel;
+        }
+        return Some(spec);
+    }
+    None
+}
+
 /// Reads `InstallLocation` for `id` under `HKCU\...\Uninstall`.
 pub fn entry_root(id: &str) -> Option<PathBuf> {
     entry_root_under(UNINSTALL_KEY, id)
