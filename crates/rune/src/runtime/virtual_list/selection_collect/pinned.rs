@@ -1,7 +1,27 @@
 //! Selection collection that reads only mounted rows and pinned offscreen rows.
-use super::super::{EndRef, MAX_VIRTUAL_COPY_BYTES, offscreen_piece};
+use super::super::{EndRef, MAX_VIRTUAL_COPY_BYTES, TreeOrder, offscreen_piece};
+use super::append_offscreen_piece;
+use crate::el::virtual_list::VirtualList;
 use crate::runtime::RuntimeCore;
 use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection};
+
+struct PinnedCollectCtx<'a> {
+    base: Option<usize>,
+    base_path: Option<&'a str>,
+    g: usize,
+    g_path: &'a str,
+    first_end: EndRef,
+    first_byte: usize,
+    last_end: EndRef,
+    last_byte: usize,
+    first_ord: TreeOrder,
+    last_ord: TreeOrder,
+    texts: Vec<SelectedText>,
+    out: CopyJoin,
+    prev_mounted: Option<usize>,
+    skipped_unbuilt: bool,
+    byte_capped: bool,
+}
 
 impl RuntimeCore {
     /// Collects only already-mounted and pinned offscreen pieces of the active virtual selection
@@ -70,140 +90,156 @@ impl RuntimeCore {
             }
         }
 
-        let list_path = self.virtual_end_of(first_end, 0)
-            .or_else(|| self.virtual_end_of(last_end, 0))
-            .map(|e| e.list_path)
-            .or_else(|| {
-                let g = self.selection_live(g_path)?;
-                (g..self.tree.nodes.len())
-                    .take_while(|&j| self.tree.is_descendant(j, g))
-                    .find_map(|j| self.commit.virtuals.contains_key(self.tree.nodes[j].path.as_str()).then(|| self.tree.nodes[j].path.to_string()))
-            })?;
-        let list_node = self.selection_live(&list_path)?;
-        let v = self.commit.virtuals.get(&list_path)?;
         let g = self.selection_live(g_path)?;
-
-        let (mut texts, mut out) = (Vec::new(), CopyJoin::default());
-        let (mut prev_mounted, mut skipped_unbuilt, mut byte_capped) = (None, false, false);
-
-        let append_mounted = |j: usize, out: &mut CopyJoin, texts: &mut Vec<SelectedText>, prev_mounted: &mut Option<usize>| -> bool {
-            let end_ref = EndRef::Mounted(j);
-            let ord = self.tree_order(end_ref);
-            if ord < first_ord || ord > last_ord { return false; }
-            let len = self.content_of(j).len();
-            let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
-            let b = if end_ref == last_end { last_byte.min(len) } else { len };
-            if a >= b { return false; }
-            let piece = self.selected_piece(j, a..b, base);
-            let Some(spec) = self.tree.nodes[j].text() else { return false };
-            let beside = prev_mounted.is_some_and(|p| self.beside(p, j));
-            let capped = out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
-            texts.push(piece);
-            *prev_mounted = Some(j);
-            capped
+        let g_end = self.tree.subtree_end(g);
+        let mut ctx = PinnedCollectCtx {
+            base,
+            base_path,
+            g,
+            g_path,
+            first_end,
+            first_byte,
+            last_end,
+            last_byte,
+            first_ord,
+            last_ord,
+            texts: Vec::new(),
+            out: CopyJoin::default(),
+            prev_mounted: None,
+            skipped_unbuilt: false,
+            byte_capped: false,
         };
+        self.walk_mounted_range_pinned(g, g_end, &mut ctx);
 
-        for j in (g + 1..list_node).filter(|&j| self.tree.is_descendant(j, g) && self.member(j, g)) {
-            if append_mounted(j, &mut out, &mut texts, &mut prev_mounted) {
-                byte_capped = true;
+        let text = ctx.out.finish();
+        (!text.is_empty()).then_some(TextSelection {
+            texts: ctx.texts,
+            text,
+            backward: self.selection_backward(),
+            truncated: ctx.skipped_unbuilt || ctx.byte_capped,
+        })
+    }
+
+    fn append_mounted_pinned(&self, j: usize, ctx: &mut PinnedCollectCtx<'_>) -> bool {
+        let end_ref = EndRef::Mounted(j);
+        let ord = self.tree_order(end_ref);
+        if ord < ctx.first_ord || ord > ctx.last_ord {
+            return false;
+        }
+        let len = self.content_of(j).len();
+        let a = if end_ref == ctx.first_end { ctx.first_byte.min(len) } else { 0 };
+        let b = if end_ref == ctx.last_end { ctx.last_byte.min(len) } else { len };
+        if a >= b {
+            return false;
+        }
+        let piece = self.selected_piece(j, a..b, ctx.base);
+        let Some(spec) = self.tree.nodes[j].text() else { return false };
+        let beside = ctx.prev_mounted.is_some_and(|p| self.beside(p, j));
+        let capped = ctx.out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
+        ctx.texts.push(piece);
+        ctx.prev_mounted = Some(j);
+        capped
+    }
+
+    fn walk_mounted_range_pinned(&self, start: usize, end: usize, ctx: &mut PinnedCollectCtx<'_>) {
+        let mut j = start;
+        while j <= end && !ctx.byte_capped {
+            let path = self.tree.nodes[j].path.as_str();
+            if let Some(v) = self.commit.virtuals.get(path)
+                && !self.subtree_exiting(j)
+                && self.selection_allowed(j)
+                && !v.selection.scope.inert
+            {
+                let list_end = self.tree.subtree_end(j);
+                if !v.keys.is_empty()
+                    && let Some((row_start, row_end)) =
+                        self.list_row_span_in_range(j, v, &ctx.first_ord, &ctx.last_ord)
+                {
+                    self.walk_virtual_list_pinned(j, list_end, path, v, row_start, row_end, ctx);
+                }
+                j = list_end + 1;
+                continue;
+            }
+            if self.member(j, ctx.g) && self.append_mounted_pinned(j, ctx) {
+                ctx.byte_capped = true;
                 break;
             }
+            j += 1;
         }
+    }
 
-        if !byte_capped && !v.keys.is_empty() {
-            let row_start = self.virtual_end_of(first_end, 0)
-                .filter(|e| e.list_path == list_path)
-                .map_or(0, |e| e.row_index);
-            let row_end = self.virtual_end_of(last_end, 0)
-                .filter(|e| e.list_path == list_path)
-                .map_or(v.keys.len() - 1, |e| e.row_index.min(v.keys.len() - 1));
-            let list_end = self.tree.subtree_end(list_node);
-
-            if row_start <= row_end {
-                let mut candidates: Vec<usize> = Vec::new();
-                let m_start = v.range.start.max(row_start);
-                let m_end = v.range.end.min(row_end.saturating_add(1));
-                if m_start < m_end {
-                    candidates.extend(m_start..m_end);
-                }
-                if let Some(ph) = v.pinned_header
-                    && ph >= row_start
-                    && ph <= row_end
-                {
-                    candidates.push(ph);
-                }
-                for key in v.selection.pins.rows() {
-                    if let Some(idx) = v.index_of(key)
-                        && idx >= row_start
-                        && idx <= row_end
-                    {
-                        candidates.push(idx);
-                    }
-                }
-                candidates.sort_unstable();
-                candidates.dedup();
-                if candidates.len() < row_end - row_start + 1 {
-                    skipped_unbuilt = true;
-                }
-                let mut prev_r: Option<usize> = None;
-                for r in candidates {
-                    if prev_r.is_some_and(|pr| pr + 1 != r) {
-                        prev_mounted = None;
-                    }
-                    prev_r = Some(r);
-                    if v.is_mounted(r) {
-                        let row_path = crate::runtime::flatten::node_path(&list_path, Some(&v.keys[r]), 0);
-                        let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
-                        else { continue };
-                        for j in (row_node..=list_end).take_while(|&j| self.tree.is_descendant(j, row_node)).filter(|&j| self.member(j, g)) {
-                            if append_mounted(j, &mut out, &mut texts, &mut prev_mounted) {
-                                byte_capped = true;
-                                break;
-                            }
-                        }
-                        if byte_capped { break; }
-                    } else if v.selection.pins.has_text_row(&v.keys[r]) {
-                        prev_mounted = None;
-                        let row_key = &v.keys[r];
-                        let mut first_in_row = true;
-                        for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
-                            if t.group_path.as_deref() != Some(g_path) { continue; }
-                            let ord = (list_node * 2 + 1, r, t.order_in_row);
-                            if ord < first_ord || ord > last_ord { continue; }
-                            let len = t.spec.content_str().len();
-                            let a = if ord == first_ord { first_byte.min(len) } else { 0 };
-                            let b = if ord == last_ord { last_byte.min(len) } else { len };
-                            if a >= b { continue; }
-                            let piece = offscreen_piece(t, a..b, base_path);
-                            let capped = out.push(&t.spec, a..b, piece.text(), !first_in_row && t.tab_before, MAX_VIRTUAL_COPY_BYTES);
-                            texts.push(piece);
-                            first_in_row = false;
-                            if capped { byte_capped = true; break; }
-                        }
-                        if byte_capped { break; }
-                    } else {
-                        prev_mounted = None;
-                        skipped_unbuilt = true;
-                    }
-                }
+    #[allow(clippy::too_many_arguments)]
+    fn walk_virtual_list_pinned(
+        &self,
+        list_node: usize,
+        list_end: usize,
+        list_path: &str,
+        v: &VirtualList,
+        row_start: usize,
+        row_end: usize,
+        ctx: &mut PinnedCollectCtx<'_>,
+    ) {
+        let anc = self.list_ancestor_steps(list_node);
+        let mut candidates: Vec<usize> = Vec::new();
+        let m_start = v.range.start.max(row_start);
+        let m_end = v.range.end.min(row_end.saturating_add(1));
+        if m_start < m_end {
+            candidates.extend(m_start..m_end);
+        }
+        if let Some(ph) = v.pinned_header
+            && ph >= row_start
+            && ph <= row_end
+        {
+            candidates.push(ph);
+        }
+        for key in v.selection.pins.rows() {
+            if let Some(idx) = v.index_of(key)
+                && idx >= row_start
+                && idx <= row_end
+            {
+                candidates.push(idx);
             }
-
-            if !byte_capped {
-                for j in (list_end + 1..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, g)).filter(|&j| self.member(j, g)) {
-                    if append_mounted(j, &mut out, &mut texts, &mut prev_mounted) {
-                        byte_capped = true;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        if candidates.len() < row_end - row_start + 1 {
+            ctx.skipped_unbuilt = true;
+        }
+        let mut prev_r: Option<usize> = None;
+        for r in candidates {
+            if ctx.byte_capped {
+                break;
+            }
+            if prev_r.is_some_and(|pr| pr + 1 != r) {
+                ctx.prev_mounted = None;
+            }
+            prev_r = Some(r);
+            if v.is_mounted(r) {
+                let row_path = crate::runtime::flatten::node_path(list_path, Some(&v.keys[r]), 0);
+                let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path) else {
+                    continue;
+                };
+                let row_end_node = self.tree.subtree_end(row_node);
+                self.walk_mounted_range_pinned(row_node, row_end_node, ctx);
+            } else if v.selection.pins.has_text_row(&v.keys[r]) {
+                ctx.prev_mounted = None;
+                let row_key = &v.keys[r];
+                let mut first_in_row = true;
+                for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
+                    if append_offscreen_piece(
+                        &anc, list_node, r, t, &mut first_in_row,
+                        ctx.g_path, ctx.base_path,
+                        &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
+                        &mut ctx.out, &mut ctx.texts,
+                    ) {
+                        ctx.byte_capped = true;
                         break;
                     }
                 }
+            } else {
+                ctx.prev_mounted = None;
+                ctx.skipped_unbuilt = true;
             }
         }
-
-        let text = out.finish();
-        (!text.is_empty()).then_some(TextSelection {
-            texts,
-            text,
-            backward: self.selection_backward(),
-            truncated: skipped_unbuilt || byte_capped,
-        })
     }
 }

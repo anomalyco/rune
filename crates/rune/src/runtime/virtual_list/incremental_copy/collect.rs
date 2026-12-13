@@ -2,7 +2,7 @@ use super::{
     CopyJoin, EndRef, RuntimeCore, SelectedText, SelectionCopyBudget, SelectionCopyInvalidated,
     SelectionCopyResult, SpanPhase, TextSelection, ViewDriver, VirtualSpanState,
 };
-use super::super::{OffscreenText, offscreen_piece};
+use super::super::{OffscreenText, TreeOrder, offscreen_piece};
 
 fn strip_base_in_place(path: &mut String, base: &str) {
     if path == base {
@@ -16,10 +16,10 @@ fn strip_base_in_place(path: &mut String, base: &str) {
 fn push_offscreen_texts<'a>(
     items: impl IntoIterator<Item = &'a OffscreenText>,
     group_path: &str,
-    ord_of: impl Fn(&OffscreenText) -> (usize, usize, usize),
-    first_ord: (usize, usize, usize),
+    ord_of: impl Fn(&OffscreenText) -> TreeOrder,
+    first_ord: &TreeOrder,
     first_byte: usize,
-    last_ord: (usize, usize, usize),
+    last_ord: &TreeOrder,
     last_byte: usize,
     suppress_first_tab: bool,
     max_bytes: usize,
@@ -30,10 +30,10 @@ fn push_offscreen_texts<'a>(
     for t in items {
         if t.group_path.as_deref() != Some(group_path) { continue; }
         let ord = ord_of(t);
-        if ord < first_ord || ord > last_ord { continue; }
+        if &ord < first_ord || &ord > last_ord { continue; }
         let len = t.spec.content_str().len();
-        let a = if ord == first_ord { first_byte.min(len) } else { 0 };
-        let b = if ord == last_ord { last_byte.min(len) } else { len };
+        let a = if &ord == first_ord { first_byte.min(len) } else { 0 };
+        let b = if &ord == last_ord { last_byte.min(len) } else { len };
         if a >= b { continue; }
         let piece = offscreen_piece(t, a..b, None);
         let beside = (!suppress_first_tab || !first_in_row) && t.tab_before;
@@ -67,6 +67,7 @@ impl RuntimeCore {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
         let list_end = self.tree.subtree_end(list_node);
+        let anc = self.list_ancestor_steps(list_node);
         let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
         let mut prev_mounted = st.prev_mounted_path.as_deref().and_then(|p| self.selection_live(p));
 
@@ -134,8 +135,8 @@ impl RuntimeCore {
                     push_offscreen_texts(
                         v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
                         &st.group_path,
-                        |t| (list_node * 2 + 1, r, t.order_in_row),
-                        first_ord, first_byte, last_ord, last_byte, true, max_bytes,
+                        |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                        &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                         &mut st.out, &mut st.texts,
                     )
                 } else if st.unbuilt_rows >= max_unbuilt {
@@ -154,8 +155,8 @@ impl RuntimeCore {
                     push_offscreen_texts(
                         built.iter(),
                         &st.group_path,
-                        |t| (list_node * 2 + 1, r, t.order_in_row),
-                        first_ord, first_byte, last_ord, last_byte, true, max_bytes,
+                        |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                        &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                         &mut st.out, &mut st.texts,
                     )
                 };
@@ -189,6 +190,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_immediate_copy(
         &self,
+        app: &dyn ViewDriver,
         h: EndRef,
         f: EndRef,
         first_end: EndRef,
@@ -222,15 +224,18 @@ impl RuntimeCore {
             let kept = v.selection.pins.texts();
             let row_key = &kept[ti0].row_key;
             let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
-            let base_slot = first_ord.0;
-            let base_row = first_ord.1;
             byte_limit_reached = push_offscreen_texts(
                 kept.iter().filter(|t| &t.row_key == row_key),
                 g_path,
-                |t| (base_slot, base_row, t.order_in_row),
-                first_ord, first_byte, last_ord, last_byte, false, max_bytes,
+                |t| first_ord.with_leaf_order(t.order_in_row),
+                &first_ord, first_byte, &last_ord, last_byte, false, max_bytes,
                 &mut out, &mut texts,
             );
+        } else if self.selection_spans_unmounted() {
+            let sel = self.collect_virtual_selection(app, None)?;
+            let byte_capped = sel.truncated && sel.text.len() >= max_bytes;
+            let row_capped = sel.truncated && !byte_capped;
+            return Some(self.apply_copy_hooks(h, f, sel, row_capped, byte_capped));
         } else {
             let ranges = self.selection_ranges();
             let mut prev = None;

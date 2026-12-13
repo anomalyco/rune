@@ -372,7 +372,7 @@ impl RuntimeCore {
         let (max_unbuilt, max_bytes) = (job.max_unbuilt_rows, job.max_bytes);
         if matches!(job.mode, JobMode::Immediate) {
             job.mode = JobMode::Done;
-            return match self.finish_immediate_copy(h, f, first_end, first_byte, last_end, last_byte, max_bytes) {
+            return match self.finish_immediate_copy(app, h, f, first_end, first_byte, last_end, last_byte, max_bytes) {
                 Some(res) => SelectionCopyStep::Complete(res),
                 None => SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
             };
