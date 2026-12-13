@@ -673,6 +673,24 @@ pub(super) fn f64_same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
 }
 
+impl PaintKeep {
+    /// Previous frame's outgoing `rigid_gliding` flags for node `i`, when `PaintKeep` recorded the
+    /// prior frame and matched `i` to a previous slot.
+    #[inline]
+    pub(in crate::runtime::paint) fn prev_rigid_gliding(&self, i: usize) -> Option<[bool; 2]> {
+        if !self.recording {
+            return None;
+        }
+        let o = *self.old.get(i)? as usize;
+        let h = self.inh.get(o)?;
+        let c = h
+            .cold
+            .checked_sub(1)
+            .map_or(&InhCold::DEFAULT, |idx| &self.inh_cold[idx as usize]);
+        Some(c.rigid_gliding)
+    }
+}
+
 /// True when inherited `rigid_gliding` and `rigid_corr` did not change between the previous and
 /// current frames and `rigid_corr` sits on the exact `1/64` px grid (including `[0.0; 2]` as well
 /// as constant `hold_corr` / target-locked resting-grid corrections `round(raw) - raw`).
@@ -732,5 +750,5 @@ mod replay_tests;
 #[path = "shift/rounded_tests.rs"]
 mod rounded_tests;
 #[cfg(test)]
-#[path = "shift_rigid_tests.rs"]
+#[path = "shift/rigid_tests.rs"]
 mod rigid_tests;

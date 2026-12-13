@@ -8,7 +8,7 @@ use crate::{
     Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, WheelCurve, WheelEvent, col, el, text,
 };
 
-use super::{InhCold, rigid_corr_shift_safe};
+use super::{HAS_ATLAS_GLYPH, HAS_OUTLINE_GLYPH, InhCold, ShiftMode, rigid_corr_shift_safe};
 
 fn assert_instances_byte_identical<S: 'static>(
     copied: &Runtime<S>,
@@ -165,6 +165,11 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
 
     let mut nonzero_corr_kept_frames = 0usize;
     let mut saw_outline_under_corr = false;
+    #[cfg(debug_assertions)]
+    let mut saw_plain_card_verify_shift = false;
+    #[cfg(debug_assertions)]
+    let mut saw_text_card_verify_shift = false;
+
     for step in 1..=60 {
         strict.frame(1.0 / 120.0);
         let moving = copy.frame(1.0 / 120.0);
@@ -188,6 +193,26 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        {
+            let plain_idx = strict.tree.nodes.iter().position(|n| n.named("plain-card")).unwrap();
+            let text_idx = strict.tree.nodes.iter().position(|n| n.named("text-card")).unwrap();
+            let text_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[text_idx]);
+            if text_cold.rigid_gliding[1] && text_cold.rigid_corr[1] != 0.0 {
+                if let Some(plan) = strict.paint.keep.verify_shift[plain_idx]
+                    && plan.mode == ShiftMode::Visible
+                    && (plan.flags & (HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH)) == 0
+                {
+                    saw_plain_card_verify_shift = true;
+                }
+                if let Some(plan) = strict.paint.keep.verify_shift[text_idx]
+                    && plan.mode == ShiftMode::Visible
+                    && (plan.flags & HAS_OUTLINE_GLYPH) != 0
+                {
+                    saw_text_card_verify_shift = true;
+                }
+            }
+        }
         if !moving {
             break;
         }
@@ -201,6 +226,17 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
         saw_outline_under_corr,
         "expected Windfoil outline glyphs to remain active and bit-exact under constant quantized rigid_corr"
     );
+    #[cfg(debug_assertions)]
+    {
+        assert!(
+            saw_plain_card_verify_shift,
+            "expected plain-card subtree to hit ShiftMode::Visible verify_shift under unchanged nonzero rigid_corr"
+        );
+        assert!(
+            saw_text_card_verify_shift,
+            "expected text-card outline subtree to hit ShiftMode::Visible verify_shift under unchanged nonzero rigid_corr"
+        );
+    }
 }
 
 #[test]
