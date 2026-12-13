@@ -14,6 +14,7 @@ struct NestedWalk<'s> {
 }
 
 /// Collects selectable texts and `selection_copy` providers from an offscreen row `row_el`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_virtual_row_selection(
     row_el: &El,
@@ -69,6 +70,7 @@ pub(crate) fn collect_virtual_row_selection_with_state(
 
 /// Collects one built row's selectable texts into `pins`. A row builder that panics before this
 /// leaves everything collected before it in the state, as dev wrote straight into its list did.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_row_into_pins(
     pins: &mut Pins,

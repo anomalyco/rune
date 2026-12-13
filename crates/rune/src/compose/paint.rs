@@ -487,7 +487,7 @@ mod tests {
                     dt: 0.0,
                     update_ms: 0.0,
                     rt: &mut rt,
-                    ui: &mut *guard,
+                    ui: &mut guard,
                 };
                 if use_draw_ui {
                     frame.draw_ui();
@@ -590,7 +590,7 @@ mod tests {
                     dt: 0.0,
                     update_ms: 0.0,
                     rt: &mut rt,
-                    ui: &mut *guard,
+                    ui: &mut guard,
                 };
                 frame.draw_ui();
             }

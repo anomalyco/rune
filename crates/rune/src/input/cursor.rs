@@ -321,11 +321,12 @@ impl CursorImage {
         self.bytes
     }
 
+    #[cfg_attr(not(any(target_arch = "wasm32", feature = "png", test)), allow(dead_code))]
     pub(crate) fn hot(&self) -> [f32; 2] {
         self.hot
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(all(not(target_arch = "wasm32"), feature = "png")), allow(dead_code))]
     pub(crate) fn crisp(&self) -> bool {
         self.crisp
     }

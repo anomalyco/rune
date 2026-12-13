@@ -449,8 +449,8 @@ impl RuntimeCore {
     }
 
     /// Whether host-focus preservation (and Tab boundary exit) is active on this runtime.
+    #[cfg(test)]
     #[inline]
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn preserve_host_focus(&self) -> bool {
         self.kbd.preserve_host_focus
     }

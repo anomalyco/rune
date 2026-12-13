@@ -439,9 +439,7 @@ impl ElColdSlot {
         let is_memo = match self.0.as_deref()? {
             ElColdSlotInner::Memo(_) => true,
             ElColdSlotInner::Cold(c) => {
-                if c.memo.is_none() {
-                    return None;
-                }
+                c.memo.as_ref()?;
                 false
             }
         };

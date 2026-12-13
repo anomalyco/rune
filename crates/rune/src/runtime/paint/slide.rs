@@ -760,7 +760,7 @@ impl paint_state::PaintState {
                         scene,
                         instances,
                         &mut keep.recs,
-                        (has_drawn && has_inh).then(|| marquee::MarqueeDrawn {
+                        (has_drawn && has_inh).then_some(marquee::MarqueeDrawn {
                             drawn: drawn.as_mut_slice(),
                             inh_scratch: inh_scratch.as_slice(),
                             seen,

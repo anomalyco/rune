@@ -97,7 +97,7 @@ impl MockMobileHost {
 
     fn step_frame(&mut self) {
         self.redraw_requested = false;
-        drop(self.rt.frame(1.0 / 60.0));
+        let _ = self.rt.frame(1.0 / 60.0);
         self.presented.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -332,13 +332,13 @@ fn loopback_tcp_roundtrip_matches_desktop_vocabulary_and_enforces_size_cap() {
     let mut host = MockMobileHost::new();
     while !done.load(Ordering::Acquire) {
         let now = crate::time::now();
-        drop(bridge.drain_requests(&mut host, now));
+        let _ = bridge.drain_requests(&mut host, now);
         if host.redraw_requested {
             host.step_frame();
         }
         bridge.poll_waits(&mut host, crate::time::now());
         if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
 
@@ -377,8 +377,8 @@ fn loopback_listener_shutdown_is_deterministic_and_cancels_pending_waits() {
     // Wait until the `wait` request is parked on the bridge.
     let deadline = crate::time::now() + Duration::from_secs(2);
     while bridge.next_deadline().is_none() && crate::time::now() < deadline {
-        drop(wake.wait(Duration::from_millis(20)));
-        drop(bridge.drain_requests(&mut host, crate::time::now()));
+        let _ = wake.wait(Duration::from_millis(20));
+        let _ = bridge.drain_requests(&mut host, crate::time::now());
     }
     assert!(bridge.next_deadline().is_some(), "wait request should be parked");
 
@@ -413,7 +413,7 @@ fn android_page_stack_adapter_roundtrips_over_loopback_socket() {
         counter_view,
     ));
     stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
-    drop(stack.step_top_frame(1.0 / 60.0));
+    let _ = stack.step_top_frame(1.0 / 60.0);
 
     let ep = parse_loopback_endpoint("127.0.0.1:0").expect("ephemeral loopback");
     let mut bridge = MobileInspectBridge::bind(
@@ -458,18 +458,18 @@ fn android_page_stack_adapter_roundtrips_over_loopback_socket() {
         let now = crate::time::now();
         let redraw = {
             let mut adapter = PageStackInspect::new(&mut stack);
-            drop(bridge.drain_requests(&mut adapter, now));
+            let _ = bridge.drain_requests(&mut adapter, now);
             adapter.redraw_requested
         };
         if redraw {
-            drop(stack.step_top_frame(1.0 / 60.0));
+            let _ = stack.step_top_frame(1.0 / 60.0);
         }
         {
             let mut adapter = PageStackInspect::new(&mut stack);
             bridge.poll_waits(&mut adapter, crate::time::now());
         }
         if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
 
@@ -520,7 +520,7 @@ fn android_page_stack_enforces_window_options_inspect_deny_input() {
                 .is_some()
         );
     }
-    drop(stack.step_top_frame(1.0 / 60.0));
+    let _ = stack.step_top_frame(1.0 / 60.0);
 
     let ep = parse_loopback_endpoint("127.0.0.1:0").expect("ephemeral loopback");
     let mut bridge = MobileInspectBridge::bind(
@@ -618,18 +618,18 @@ fn android_page_stack_enforces_window_options_inspect_deny_input() {
         let now = crate::time::now();
         let redraw = {
             let mut adapter = PageStackInspect::new(&mut stack);
-            drop(bridge.drain_requests(&mut adapter, now));
+            let _ = bridge.drain_requests(&mut adapter, now);
             adapter.redraw_requested
         };
         if redraw {
-            drop(stack.step_top_frame(1.0 / 60.0));
+            let _ = stack.step_top_frame(1.0 / 60.0);
         }
         {
             let mut adapter = PageStackInspect::new(&mut stack);
             bridge.poll_waits(&mut adapter, crate::time::now());
         }
         if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
 
@@ -682,9 +682,9 @@ fn abstract_unix_socket_roundtrips_and_shuts_down_cleanly() {
 
     let mut host = MockMobileHost::new();
     while !done.load(Ordering::Acquire) {
-        drop(bridge.drain_requests(&mut host, crate::time::now()));
+        let _ = bridge.drain_requests(&mut host, crate::time::now());
         if !done.load(Ordering::Acquire) {
-            drop(wake.wait(Duration::from_millis(20)));
+            let _ = wake.wait(Duration::from_millis(20));
         }
     }
     client.join().expect("abstract client joined");

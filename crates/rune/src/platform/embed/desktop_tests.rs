@@ -618,7 +618,7 @@ fn embed_frame_path_survives_view_panic_and_delivers_report_with_context_and_loc
 #[test]
 fn from_window_handle_app_large_state_fits_on_1_mb_stack() {
     struct BigState {
-        bytes: [u8; 256 * 1024],
+        _bytes: [u8; 256 * 1024],
     }
 
     let handle = std::thread::Builder::new()

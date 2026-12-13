@@ -203,7 +203,7 @@ impl RuntimeCore {
         };
         let in_focus_scope = |j: usize, scope: Option<&str>| match scope {
             None => true,
-            Some(s) if s.is_empty() => false,
+            Some("") => false,
             Some(s) => nodes[j]
                 .parent()
                 .is_some_and(|p| crate::runtime::element_path::in_scope(&nodes[p].path, Some(s))),

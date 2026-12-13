@@ -420,7 +420,7 @@ impl AccessibilityLink {
     /// [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes (activation, held announcements,
     /// user input commits, live-text updates, focus/proxy-focus/caret moves, modal/`a11y_modal`
     /// toggles, live-region updates, `Tx::announce`) and motion/streaming settling flush at once.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub(super) fn update_paced(
         &mut self,

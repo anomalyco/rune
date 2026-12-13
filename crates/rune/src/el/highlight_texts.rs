@@ -64,7 +64,7 @@ impl El {
             scratch.clear();
             f(t.content_str(), scratch);
             if !scratch.is_empty() {
-                t.cold.highlights.extend(scratch.drain(..));
+                t.cold.highlights.append(scratch);
             }
         }
         for child in &mut self.children {

@@ -493,6 +493,7 @@ pub(super) fn node_text_origin(view: SemanticView<'_>, i: usize, spec: &TextSpec
 
 /// Node `i`'s laid-out lines, in points in its scroll viewport's content space (before the
 /// walk's shift).
+#[cfg(test)]
 pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a, str>, Vec<Line>)> {
     node_lines_with(view, i, false)
 }

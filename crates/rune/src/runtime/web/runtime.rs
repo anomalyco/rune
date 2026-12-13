@@ -459,6 +459,7 @@ impl RuntimeCore {
     /// Blurs the focused editable field when the browser's hidden input lost DOM focus externally
     /// (for example, iOS keyboard dismissal or focus moving outside the canvas). Matches `key` so
     /// a stale blur never clears a field that took focus afterwards.
+    #[cfg(test)]
     pub(crate) fn web_field_blur(&mut self, key: &str) -> bool {
         self.web_field_blur_with_escape(key, false)
     }

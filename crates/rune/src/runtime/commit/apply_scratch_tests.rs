@@ -3,7 +3,7 @@
 //! un-scrolled nested `.virtual_rows` sharing the same viewport still produce `Invalid`.
 
 use super::*;
-use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, text};
+use crate::{Color, Cx, Env, GrowthSpec, Runtime, ScrollSpec, col, el, text};
 
 const BG: Color = Color {
     r: 0.08,

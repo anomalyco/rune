@@ -229,6 +229,7 @@ fn growth_row_snapped_bottom_matches_shared_sibling_top_edge() {
 
     // Frame 6 of 64 pt fold expand at 1x: fold top 423.453125 + row_h 80.546875 == 504.0,
     // matching the next sibling row's snapped top 504.0 (never 504.453125).
+    #[allow(clippy::excessive_precision)]
     let scroll = -1176.546875_f32;
     let pinh = Inh { dy: scroll, rigid: [0.0, scroll], ..Inh::default() };
     let pcold = InhCold {

@@ -25,6 +25,7 @@ mod wire {
     ///
     /// Must be detached/dropped strictly before the owning winit `Window` drops (`self.win = None`)
     /// so `org_kde_kwin_appmenu.release` reaches the compositor before `wl_surface.destroy`.
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
     pub(crate) struct SurfaceAppMenu {
         globals: Arc<SharedGlobals>,
         surface: Option<WlSurface>,
@@ -177,7 +178,7 @@ mod wire {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), all(target_os = "linux", feature = "dbus")))]
 pub(crate) use wire::SurfaceAppMenu;
 
 #[cfg(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

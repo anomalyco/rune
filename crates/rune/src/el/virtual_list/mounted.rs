@@ -73,9 +73,7 @@ impl<'a> SelectBudget<'a> {
             Self::None
         } else if pinned && committing && deferred_overscan_fill {
             Self::PinnedFill(shown)
-        } else if !pinned && committing && deferred_overscan_fill {
-            Self::Scroll(shown)
-        } else if !lands {
+        } else if (!pinned && committing && deferred_overscan_fill) || !lands {
             Self::Scroll(shown)
         } else {
             Self::None
