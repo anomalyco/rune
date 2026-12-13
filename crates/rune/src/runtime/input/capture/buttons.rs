@@ -41,6 +41,7 @@ pub(crate) enum Secondary {
         left: bool,
         activation: Option<crate::PressActivation>,
         is_scrim: bool,
+        touch: bool,
     },
 }
 

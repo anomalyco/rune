@@ -112,11 +112,7 @@ impl Tx {
     /// portal, GSettings, or `kdeglobals`), and `0.5` elsewhere, headless, or on a `Tx` no
     /// runtime made.
     pub fn double_click_interval(&self) -> f64 {
-        if self.double_click_interval.is_finite() && self.double_click_interval > 0.0 {
-            self.double_click_interval
-        } else {
-            crate::platform::preferences::DEFAULT_DOUBLE_CLICK_SECS
-        }
+        crate::platform::preferences::sanitize_double_click_interval(self.double_click_interval)
     }
 
     /// Whether the mouse press that started this gesture brought an inactive window to the front.

@@ -345,11 +345,7 @@ impl CxCore {
     }
     pub(crate) fn overlay_scroll_bars(&self) -> bool { self.system_scroll_bars.is_overlay() }
     pub(crate) fn double_click_interval(&self) -> f64 {
-        if self.double_click_interval.is_finite() && self.double_click_interval > 0.0 {
-            self.double_click_interval
-        } else {
-            crate::platform::preferences::DEFAULT_DOUBLE_CLICK_SECS
-        }
+        crate::platform::preferences::sanitize_double_click_interval(self.double_click_interval)
     }
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
     pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }

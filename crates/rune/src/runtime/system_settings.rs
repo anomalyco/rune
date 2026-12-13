@@ -622,26 +622,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Sets the double-click interval (seconds) used to count consecutive presses and reported by
-    /// [`Cx::double_click_interval`] and [`Tx::double_click_interval`]. Non-finite or non-positive
-    /// values fall back to `0.5` s. Returns whether the stored interval changed; a change marks the
-    /// view dirty and invalidates memos and virtual rows.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn set_system_double_click_interval(&mut self, secs: f64) -> bool {
-        let clean = if secs.is_finite() && secs > 0.0 {
-            secs
-        } else {
-            crate::platform::preferences::DEFAULT_DOUBLE_CLICK_SECS
-        };
-        if clean.to_bits() == self.double_click_interval.to_bits() {
-            return false;
-        }
-        self.double_click_interval = clean;
-        self.host.languages_gen = self.host.languages_gen.wrapping_add(1);
-        self.commit.dirty = true;
-        true
-    }
-
     /// Effective [`ColorScheme`](crate::ColorScheme) for this window given an app-wide `app`
     /// scheme: a CLI `--theme` override wins, otherwise an explicit per-window `Light`/`Dark`
     /// overrides `app`, and `System` inherits `app`.

@@ -411,16 +411,30 @@ fn double_click_interval_exposes_to_cx_and_tx_and_invalidates_memos() {
     rt.frame(0.0);
     assert_eq!(rt.state.memo_builds.get(), 2);
 
-    // Non-finite and non-positive values sanitize back to 0.5 s.
+    // Non-finite, non-positive, and absurd out-of-range values (< 0.05 or > 5.0 s) sanitize back to 0.5 s.
     assert!(rt.core_mut().set_system_double_click_interval(f64::NAN));
     rt.frame(0.0);
     assert_eq!(rt.state.cx_seen.get(), 0.5);
     assert_eq!(rt.state.memo_builds.get(), 3);
     rt.update(|s, tx| s.tx_intervals.push(tx.double_click_interval()));
     assert_eq!(rt.state.tx_intervals.pop(), Some(0.5));
-    assert!(!rt.core_mut().set_system_double_click_interval(0.0));
-    assert!(!rt.core_mut().set_system_double_click_interval(-0.25));
-    assert!(!rt.core_mut().set_system_double_click_interval(f64::INFINITY));
+    for bad in [0.0, -0.25, f64::INFINITY, f64::NEG_INFINITY, 0.01, 0.049, 5.01, 100.0] {
+        assert!(
+            !rt.core_mut().set_system_double_click_interval(bad),
+            "bad interval {bad:?} must sanitize to 0.5 without dirtying"
+        );
+    }
+
+    // Boundary values 0.05 s and 5.0 s are accepted.
+    assert!(rt.core_mut().set_system_double_click_interval(0.05));
+    rt.frame(0.0);
+    assert_eq!(rt.state.cx_seen.get(), 0.05);
+    assert!(rt.core_mut().set_system_double_click_interval(5.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.cx_seen.get(), 5.0);
+    assert!(rt.core_mut().set_system_double_click_interval(100.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.cx_seen.get(), 0.5);
 }
 
 #[test]
@@ -597,4 +611,184 @@ fn tx_press_clicks_counts_consecutive_pointer_presses_and_zeroes_non_pointer_han
         "non-press handlers must see press_clicks() == 0: {:?}",
         rt.state.outside
     );
+}
+
+#[test]
+fn touch_long_hold_and_quick_second_tap_agree_between_selection_and_press_clicks() {
+    #[derive(Default)]
+    struct State {
+        press_clicks: Vec<u32>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(480.0, 100.0).child(
+            crate::text("abcdefghijklmnopqrstuvwxyz alpha")
+                .key("doc")
+                .font(style)
+                .w_full()
+                .h(60.0)
+                .selectable(true)
+                .trailing_space_on_double_click(false)
+                .on_press(|s: &mut State, tx: &mut crate::Tx| {
+                    s.press_clicks.push(tx.press_clicks());
+                }),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (480.0, 100.0), Env::new(true, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.core_mut().set_system_double_click_interval(0.3);
+    rt.frame(0.0);
+
+    let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("doc")).unwrap().rect;
+    let x = r[0] + 16.0;
+    let y = r[1] + 10.0;
+
+    // Tap 1: held for 0.25 s (below 0.5 s long-press) and lifted at t = 0.25.
+    rt.frame.test_clock_mut().unwrap().seek(0.0);
+    rt.touch(1, TouchPhase::Started, x, y, 0.0);
+    rt.frame.test_clock_mut().unwrap().seek(0.25);
+    rt.touch(1, TouchPhase::Ended, x, y, 0.25);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None);
+    assert_eq!(rt.state.press_clicks, [1]);
+
+    // Tap 2: starts at t = 0.40 (> 0.30 s after Tap 1 down) and lifts at t = 0.42 (0.17 s <= 0.30 s
+    // after Tap 1 lift). Both selectable word selection and Tx::press_clicks() count 2.
+    rt.frame.test_clock_mut().unwrap().seek(0.40);
+    rt.touch(2, TouchPhase::Started, x + 12.0, y, 0.40);
+    rt.frame.test_clock_mut().unwrap().seek(0.42);
+    rt.touch(2, TouchPhase::Ended, x + 12.0, y, 0.42);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("abcdefghijklmnopqrstuvwxyz"));
+    assert_eq!(rt.state.press_clicks, [1, 2]);
+
+    // Tap 3: after waiting > 0.30 s past Tap 2 lift, both reset to 1.
+    touch_tap(&mut rt, 3, (x + 12.0, y), (x + 12.0, y), 0.80);
+    assert_eq!(rt.selected_text(), None);
+    assert_eq!(rt.state.press_clicks, [1, 2, 1]);
+}
+
+#[test]
+fn secondary_press_clicks_under_drag_ancestor_and_dismiss_repost_preserve_touch_and_runs() {
+    #[derive(Default)]
+    struct State {
+        modal_open: bool,
+        drag_clicks: Vec<u32>,
+        secondary: Vec<(&'static str, u32)>,
+        link_sec: Vec<(String, bool, Option<crate::PointerEvent>, PointerButton, u32)>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(360.0, 220.0).child(
+            col().key("canvas")
+                .size(360.0, 220.0)
+                .pointer_buttons([PointerButton::Secondary])
+                .on_drag(|s: &mut State, d: &mut Drag, _| {
+                    if d.phase == Phase::Down {
+                        s.drag_clicks.push(d.clicks);
+                    }
+                })
+                .child(
+                    row().size(200.0, 40.0)
+                        .child(
+                            el().key("item-a").size(60.0, 40.0)
+                                .on_secondary_press(|s: &mut State, _, tx| {
+                                    s.secondary.push(("item-a", tx.press_clicks()));
+                                }),
+                        )
+                        .child(
+                            el().key("item-b").size(60.0, 40.0)
+                                .on_secondary_press(|s: &mut State, _, tx| {
+                                    s.secondary.push(("item-b", tx.press_clicks()));
+                                }),
+                        ),
+                )
+                .child(
+                    crate::el::text("Open guide now")
+                        .key("doc")
+                        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                        .link(crate::Link::new(5..10, "guide"))
+                        .on_link_secondary(|s: &mut State, id, _, tx| {
+                            s.link_sec.push((
+                                id.to_owned(),
+                                tx.touch_tap(),
+                                tx.press_point(),
+                                tx.button(),
+                                tx.press_clicks(),
+                            ));
+                        }),
+                ),
+        );
+        if s.modal_open {
+            root = root.child(
+                el().key("modal")
+                    .absolute(240.0, 120.0)
+                    .size(100.0, 80.0)
+                    .role("menu")
+                    .modal(true, |s: &mut State| s.modal_open = false)
+                    .modal_secondary_repost(true),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (360.0, 220.0), Env::new(true, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.core_mut().set_system_double_click_interval(0.3);
+    rt.frame(0.0);
+
+    // 1. Consecutive mouse secondary clicks on child inside a secondary-drag ancestor count 1, 2
+    //    on item-a, reset to 1 when crossing to adjacent sibling item-b (within 4 pt), then 2.
+    for (t, pt) in [(0.0, (59.0, 20.0)), (0.1, (59.0, 20.0)), (0.2, (61.0, 20.0)), (0.25, (61.0, 20.0))] {
+        rt.frame.test_clock_mut().unwrap().seek(t);
+        rt.secondary_down(pt.0, pt.1);
+        rt.secondary_up(pt.0, pt.1);
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.secondary, [("item-a", 1), ("item-a", 2), ("item-b", 1), ("item-b", 2)]);
+    assert_eq!(rt.state.drag_clicks, [1, 2, 3, 4]);
+    rt.state.secondary.clear();
+
+    // 2. Same-frame touch DismissRepost onto inline link preserves touch_tap == true and touch press_point.
+    let (lx, ly) = rt.core().find_link("guide").expect("guide link drawn");
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    rt.frame.test_clock_mut().unwrap().seek(1.0);
+    rt.core_mut().secondary_down_touch(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(0.0);
+    assert!(!rt.state.modal_open, "modal dismissed on outside touch secondary");
+    let (id, touch, pt, btn, clicks) = rt.state.link_sec.pop().expect("same-frame touch repost link");
+    assert_eq!((id.as_str(), touch, btn, clicks), ("guide", true, PointerButton::Secondary, 1));
+    assert!(pt.is_some_and(|p| p.touch()));
+
+    // 3. Cross-frame touch DismissRepost onto inline link also preserves touch_tap == true.
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    rt.frame.test_clock_mut().unwrap().seek(2.0);
+    rt.core_mut().secondary_down_touch(lx, ly);
+    rt.frame(0.0);
+    assert!(!rt.state.modal_open, "modal dismissed before release");
+    rt.secondary_up(lx, ly);
+    rt.frame(0.0);
+    let (id, touch, pt, btn, clicks) = rt.state.link_sec.pop().expect("cross-frame touch repost link");
+    assert_eq!((id.as_str(), touch, btn, clicks), ("guide", true, PointerButton::Secondary, 1));
+    assert!(pt.is_some_and(|p| p.touch()));
+
+    // 4. Mouse DismissRepost onto item-a starts a PressRun so an immediate second mouse secondary
+    //    click on item-a reports press_clicks == 2.
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    rt.frame.test_clock_mut().unwrap().seek(3.0);
+    rt.secondary_down(30.0, 20.0);
+    rt.secondary_up(30.0, 20.0);
+    rt.frame(0.0);
+    assert!(!rt.state.modal_open);
+    rt.frame.test_clock_mut().unwrap().seek(3.1);
+    rt.secondary_down(30.0, 20.0);
+    rt.secondary_up(30.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.secondary, [("item-a", 1), ("item-a", 2)]);
 }

@@ -112,11 +112,12 @@ impl RuntimeCore {
     /// The nearest element with `on_secondary_press` (or a link with `on_link_secondary`) at
     /// (x, y), else the selectable text there (its Copy menu): an app's context menu on a row
     /// wins over its text's.
+    #[cfg(test)]
     pub(in crate::runtime) fn secondary_target(&self, x: f32, y: f32) -> Option<&str> {
         self.secondary_target_for(x, y, false)
     }
 
-    /// Like [`Self::secondary_target`], enabling the `selection_group` descendant fallback only
+    /// The nearest secondary-press target at `(x, y)`, enabling the `selection_group` descendant fallback only
     /// for touch long-presses (`from_touch == true`) so desktop mouse right-clicks on untargeted
     /// wrappers keep unchanged targeting behavior.
     pub(in crate::runtime) fn secondary_target_for(&self, x: f32, y: f32, from_touch: bool) -> Option<&str> {
@@ -337,16 +338,17 @@ impl RuntimeCore {
                     let modal = self.tree.nodes[i].path.clone();
                     let outer = self.outer_modal_path(i);
                     self.frame.queue.push_press(Action::Dismiss(modal.to_string()), activation);
-                    self.pointer.set_secondary(capture::Secondary::DismissRepost { modal: modal.to_string(), outer, down: (x, y), left: false, activation, is_scrim: false });
+                    self.pointer.set_secondary(capture::Secondary::DismissRepost { modal: modal.to_string(), outer, down: (x, y), left: false, activation, is_scrim: false, touch });
                 }
             }
             return;
         }
         self.tint_down(x, y, crate::PointerButton::Secondary);
+        let had_press_held = self.pointer.press.is_held();
         let secondary_drag = self.secondary_drag_down(x, y, touch, activation);
         let path = self.secondary_target_for(x, y, touch).map(str::to_owned);
         let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
-        if secondary_drag.is_none()
+        if !secondary_drag
             && let Some(idx) = i
             && self.tree.nodes[idx].handlers.secondary_repost
             && self.tree.nodes[idx].handlers.on_secondary_press.is_some()
@@ -354,21 +356,18 @@ impl RuntimeCore {
             let scrim = self.tree.nodes[idx].path.clone();
             let outer = self.active_modal().map(|m| self.tree.nodes[m].path.to_string());
             let point = self.pointer_event(idx, x, y).with_touch(touch);
-            self.pointer.clear_press_clicks();
+            let clicks = self.count_secondary_press(&scrim, (x, y), touch, had_press_held, true);
             self.pointer.clear_tint();
-            self.frame.queue.push_press(Action::SecondaryPress(scrim.to_string(), point, 1), activation);
-            self.pointer.set_secondary(capture::Secondary::DismissRepost { modal: scrim.to_string(), outer, down: (x, y), left: false, activation, is_scrim: true });
+            self.frame.queue.push_press(Action::SecondaryPress(scrim.to_string(), point, clicks), activation);
+            self.pointer.set_secondary(capture::Secondary::DismissRepost { modal: scrim.to_string(), outer, down: (x, y), left: false, activation, is_scrim: true, touch });
             return;
         }
-        let clicks = match (&secondary_drag, path.as_deref()) {
-            (Some((drag_path, drag_clicks)), Some(p)) if drag_path == p => *drag_clicks,
-            (Some(_), _) => 1,
-            (None, Some(p)) if !touch && !self.pointer.press.is_held() => {
-                let now = self.now_clock();
-                self.pointer.press_click(p, crate::PointerButton::Secondary, now, (x, y), self.double_click_interval, false)
-            }
-            (None, _) => {
-                self.pointer.clear_press_clicks();
+        let clicks = match path.as_deref() {
+            Some(p) => self.count_secondary_press(p, (x, y), touch, had_press_held, !secondary_drag),
+            None => {
+                if !secondary_drag {
+                    self.pointer.clear_press_clicks();
+                }
                 1
             }
         };
@@ -376,28 +375,50 @@ impl RuntimeCore {
             Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false, activation, touch, clicks },
             None => capture::Secondary::Up,
         });
-        if !touch && (self.pointer.secondary_held() || secondary_drag.is_some()) && prev_pos.is_some_and(|p| p != (x, y)) {
+        if !touch && (self.pointer.secondary_held() || secondary_drag) && prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }
-        self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag.is_some());
+        self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
         if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) {
             self.frame.queue.push(Action::FocusControl(control));
+        }
+    }
+
+    fn count_secondary_press(
+        &mut self,
+        path: &str,
+        at: (f32, f32),
+        touch: bool,
+        had_press_held: bool,
+        clear_primary: bool,
+    ) -> u32 {
+        if touch || had_press_held {
+            self.pointer.clear_press_clicks();
+            1
+        } else {
+            let now = self.now_clock();
+            self.pointer
+                .press_clicks
+                .secondary_press(path, now, at, self.double_click_interval, clear_primary)
         }
     }
 
     /// Starts a secondary-button drag when no press is already held and an allowed, non-exiting
     /// ancestor under (x, y) opted into `PointerButton::Secondary` via [`El::pointer_buttons`]
     /// and has `on_drag`.
-    fn secondary_drag_down(&mut self, x: f32, y: f32, touch: bool, activation: Option<crate::PressActivation>) -> Option<(String, u32)> {
+    fn secondary_drag_down(&mut self, x: f32, y: f32, touch: bool, activation: Option<crate::PressActivation>) -> bool {
         if self.pointer.press.is_held() {
             self.pointer.clear_press_clicks();
-            return None;
+            return false;
         }
         let hit = self.top_hit_id_at(x, y)
             .and_then(|id| self.tree.node_index.get(&id).copied());
-        let di = focus::ancestor_indices(&self.tree.nodes, hit)
+        let Some(di) = focus::ancestor_indices(&self.tree.nodes, hit)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
-            .find(|&i| self.drags_with(i, crate::PointerButton::Secondary))?;
+            .find(|&i| self.drags_with(i, crate::PointerButton::Secondary))
+        else {
+            return false;
+        };
         let now = self.now_clock();
         let path = self.tree.nodes[di].path.clone();
         let clicks = if touch {
@@ -419,7 +440,7 @@ impl RuntimeCore {
         held.touch = touch;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
-        Some((path.to_string(), clicks))
+        true
     }
 
     /// A middle or secondary press at (x, y), with no primary press held: what a primary press
@@ -509,7 +530,7 @@ impl RuntimeCore {
         let (path, down_link, left, activation, from_touch, clicks) = match self.pointer.take_secondary() {
             capture::Secondary::Held { path, link, left, activation, touch, clicks } => (Some(path), link, left, activation, touch, clicks),
             capture::Secondary::Up | capture::Secondary::Dismissed => (None, None, false, None, false, 0),
-            capture::Secondary::DismissRepost { modal, outer, down, left, activation, is_scrim } => {
+            capture::Secondary::DismissRepost { modal, outer, down, left, activation, is_scrim, touch } => {
                 let dismiss_pending = self.frame.queue.iter().any(|a| match a {
                     Action::Dismiss(p) if !is_scrim => *p == modal,
                     Action::SecondaryPress(p, ..) if is_scrim => *p == modal,
@@ -518,12 +539,12 @@ impl RuntimeCore {
                 if dismiss_pending || !self.tree.built || self.commit.dirty {
                     self.frame.queue.push_press(
                         Action::SecondaryRepost {
-                            inner: Box::new(action::SecondaryRepost { modal, outer, down, up: (x, y), is_scrim }),
+                            inner: Box::new(action::SecondaryRepost { modal, outer, down, up: (x, y), is_scrim, touch }),
                         },
                         activation,
                     );
                 } else if self.secondary_repost_allowed(&modal, outer.as_deref(), is_scrim) {
-                    self.queue_secondary_repost(app, down, (x, y), activation);
+                    self.queue_secondary_repost(app, down, (x, y), touch, activation);
                 }
                 let was_left = left || drag_left;
                 if had_secondary_drag && !was_left {
@@ -570,9 +591,9 @@ impl RuntimeCore {
     }
 
     /// Resolves a reposted secondary click (`down` -> `up`) on the live, post-dismiss tree.
-    fn resolve_repost_target(&self, (dx, dy): (f32, f32), (ux, uy): (f32, f32)) -> Option<(usize, String, Option<capture::SecondaryLink>, PointerEvent)> {
-        let path = self.secondary_target(dx, dy)?.to_owned();
-        if self.secondary_target(ux, uy) != Some(path.as_str()) { return None; }
+    fn resolve_repost_target(&self, (dx, dy): (f32, f32), (ux, uy): (f32, f32), touch: bool) -> Option<(usize, String, Option<capture::SecondaryLink>, PointerEvent)> {
+        let path = self.secondary_target_for(dx, dy, touch)?.to_owned();
+        if self.secondary_target_for(ux, uy, touch) != Some(path.as_str()) { return None; }
         let i = self.live(&path)?;
         let down_link = self.secondary_link_kind_at(i, dx, dy);
         let up_link = self.secondary_link_kind_at(i, ux, uy);
@@ -581,24 +602,29 @@ impl RuntimeCore {
             (None, None) => None,
             _ => return None,
         };
-        Some((i, path, link, self.pointer_event(i, ux, uy).with_touch(false)))
+        Some((i, path, link, self.pointer_event(i, ux, uy).with_touch(touch)))
     }
 
     /// Cross-frame repost: dismissal already committed and rebuilt hit-testing, so queue the
     /// target's secondary action directly on release.
-    fn queue_secondary_repost(&mut self, app: &dyn ViewDriver, down: (f32, f32), up: (f32, f32), activation: Option<crate::PressActivation>) {
-        let Some((i, path, link, point)) = self.resolve_repost_target(down, up) else { return };
+    fn queue_secondary_repost(&mut self, app: &dyn ViewDriver, down: (f32, f32), up: (f32, f32), touch: bool, activation: Option<crate::PressActivation>) {
+        let Some((i, path, link, point)) = self.resolve_repost_target(down, up, touch) else { return };
         if let Some(control) = self.secondary_focus_control(i) {
             self.frame.queue.push(Action::FocusControl(control));
         }
+        let had_press_held = self.pointer.press.is_held();
         match link {
-            Some(capture::SecondaryLink::Explicit(k)) => self.frame.queue.push_press(Action::LinkSecondary(path, k, point, true, 1), activation),
+            Some(capture::SecondaryLink::Explicit(k)) => {
+                let clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
+                self.frame.queue.push_press(Action::LinkSecondary(path, k, point, true, clicks), activation);
+            }
             Some(capture::SecondaryLink::Default(k)) => { self.open_link_menu(app, &path, k, up.0, up.1, Some(up)); }
             None if !self.open_image_menu_at(app, &path, up.0, up.1)
-                && !self.selection_menu(app, &path, up.0, up.1, false)
+                && !self.selection_menu(app, &path, up.0, up.1, touch)
                 && !self.queue_field_menu(&path, up.0, up.1) =>
             {
-                self.frame.queue.push_press(Action::SecondaryPress(path, point, 1), activation);
+                let clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
+                self.frame.queue.push_press(Action::SecondaryPress(path, point, clicks), activation);
             }
             None => {}
         }
@@ -612,7 +638,7 @@ impl RuntimeCore {
         repost: action::SecondaryRepost,
         one: &mut Tx,
     ) -> bool {
-        let action::SecondaryRepost { modal, outer, down, up, is_scrim } = repost;
+        let action::SecondaryRepost { modal, outer, down, up, is_scrim, touch } = repost;
         if !self.secondary_repost_allowed(&modal, outer.as_deref(), is_scrim) { return false; }
         if !self.tree.built {
             self.scene.present();
@@ -621,34 +647,36 @@ impl RuntimeCore {
             self.end_exit_mask();
         }
         if let Some(target) = self
-            .secondary_target(down.0, down.1)
-            .filter(|&p| self.secondary_target(up.0, up.1) == Some(p))
+            .secondary_target_for(down.0, down.1, touch)
+            .filter(|&p| self.secondary_target_for(up.0, up.1, touch) == Some(p))
             .and_then(|p| self.live(p))
         {
             self.fill_text_near_node(target);
         }
-        let Some((i, path, link, point)) = self.resolve_repost_target(down, up) else { return false };
+        let Some((i, path, link, point)) = self.resolve_repost_target(down, up, touch) else { return false };
         if let Some(control) = self.secondary_focus_control(i) {
             self.set_focus(app, Some(control), false);
         }
+        let had_press_held = self.pointer.press.is_held();
         match link {
             Some(capture::SecondaryLink::Explicit(k)) => {
+                let clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
                 one.button = crate::PointerButton::Secondary;
                 one.touch_tap = point.touch();
                 one.press_point = Some(Box::new(point));
-                one.press_clicks = 1;
+                one.press_clicks = clicks;
                 self.secondary_press_link(app, &path, k, point, one)
             }
             Some(capture::SecondaryLink::Default(k)) => self.open_link_menu(app, &path, k, up.0, up.1, Some(up)),
             None => {
                 if self.open_image_menu_at(app, &path, up.0, up.1) { return true; }
-                if self.selection_menu(app, &path, up.0, up.1, false) { return true; }
+                if self.selection_menu(app, &path, up.0, up.1, touch) { return true; }
                 if self.tree.nodes[i].handlers.on_secondary_press.is_none() && self.editable_field_menu(i) {
                     return self.field_menu(app, path, up, Some(up), one);
                 }
                 let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() else { return false };
                 log_event!(self, "secondary press {path}");
-                one.press_clicks = 1;
+                one.press_clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
                 f(app.states(), point, one);
                 true
             }

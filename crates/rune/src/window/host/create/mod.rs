@@ -283,25 +283,16 @@ impl Host {
         // or with titlebar inset), carry `center: true` on that first fit request so the window
         // stays centred instead of keeping the pre-fit top edge.
         self.app.rt_mut().host.fit.set_center_on_first_fit(center_on_create && !self.wayland);
+        self.app
+            .rt_mut()
+            .set_system_double_click_interval(crate::platform::preferences::double_click_interval());
         #[cfg(target_os = "macos")]
-        {
-            let rt = self.app.rt_mut();
-            rt.double_click_interval = mac::double_click_interval();
-            rt.set_native_help(true);
-        }
+        self.app.rt_mut().set_native_help(true);
         #[cfg(windows)]
-        #[allow(unsafe_code)]
         {
-            // SAFETY: `GetDoubleClickTime` takes no arguments and reads the system setting.
-            let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
             let rt = self.app.rt_mut();
-            rt.double_click_interval = f64::from(ms) / 1000.0;
             // A tooltip control's initial delay is the double-click time.
             rt.help_delay = rt.double_click_interval;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            self.app.rt_mut().double_click_interval = crate::platform::preferences::double_click_interval();
         }
         #[cfg(target_os = "windows")]
         if cpu_first { return self.open_on_cpu(event_loop, window, a11y, a11y_start, frame, cloak, focus, open_as, built); }

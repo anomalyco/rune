@@ -195,6 +195,7 @@ pub(in crate::runtime) struct SecondaryRepost {
     pub(in crate::runtime) down: (f32, f32),
     pub(in crate::runtime) up: (f32, f32),
     pub(in crate::runtime) is_scrim: bool,
+    pub(in crate::runtime) touch: bool,
 }
 
 /// Boxed payload for [`Action::Wheel`].
