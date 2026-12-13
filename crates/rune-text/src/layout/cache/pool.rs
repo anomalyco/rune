@@ -178,7 +178,7 @@ impl LayoutPool {
 
 impl Cache<Rc<Layout<Ink>>> {
     #[inline]
-    pub(super) fn remember_owned_cap(&mut self, rc: &Rc<Layout<Ink>>, text_len: usize, cap: usize) {
+    pub(crate) fn remember_owned_cap(&mut self, rc: &Rc<Layout<Ink>>, text_len: usize, cap: usize) {
         LayoutPool::remember_owned_cap(&mut self.recycle, rc, text_len, cap);
     }
 
