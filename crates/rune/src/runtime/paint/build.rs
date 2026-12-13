@@ -556,6 +556,7 @@ impl RuntimeCore {
             };
             let mut growth_card_clamped = false;
             if let Some([inset_b, min_h]) = n.vis.cold.get().and_then(|c| c.growth_card)
+                && !n.instant_changes()
                 && let Some(gb) = pcold.growth_bottom
             {
                 let target_b = (gb - inset_b * sc * s).max(r[1] + min_h * sc * s);
