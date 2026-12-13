@@ -18,9 +18,9 @@ pub use super::popover_widget::Popover;
 use crate::Kit;
 
 #[cfg(test)]
-pub(crate) use rune_headless::dismissal;
+pub(crate) use rune_headless::{dismissal, dismissal_tx};
 pub use rune_headless::{Placement, scrim, scrim_tx};
-pub(crate) use rune_headless::{Modal, anchor_trigger, content_key, dismissal_tx, scrim_key, trigger_key};
+pub(crate) use rune_headless::{Modal, anchor_trigger, content_key, scrim_key, trigger_key};
 
 pub(crate) fn anchor_origin(side: Side, align: Align) -> Vec2 {
     let along = match align {

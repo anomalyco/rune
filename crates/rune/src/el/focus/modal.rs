@@ -189,7 +189,7 @@ impl El {
     pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
         if let Some(m) = self.modal_mut() {
             m.secondary_repost = Some(repost);
-        }
+        } else if repost || self.handlers.secondary_repost { self.handlers.secondary_repost = repost; }
         self
     }
     /// Scope this modal's isolation to the container keyed `host` (nearest enclosing ancestor of

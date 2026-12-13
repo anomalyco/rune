@@ -39,6 +39,7 @@ pub(crate) enum Secondary {
         down: (f32, f32),
         left: bool,
         activation: Option<crate::PressActivation>,
+        is_scrim: bool,
     },
 }
 

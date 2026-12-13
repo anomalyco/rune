@@ -291,6 +291,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         hover_delay,
         hover_tracks_bounds,
         wheel_passes_below,
+        secondary_repost,
         on_pointer_move,
         pointer_lock,
         gestures,
@@ -379,6 +380,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.wheel_passes_below == *wheel_passes_below
+        && a.secondary_repost == *secondary_repost
         && a.on_pointer_move.is_some() == on_pointer_move.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && same_gestures(&a.gestures, gestures)

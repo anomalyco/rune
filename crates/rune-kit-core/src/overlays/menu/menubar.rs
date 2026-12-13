@@ -18,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use rune::{El, HasPopup, Tx, TxHandler, el, row};
+use rune::{El, HasPopup, Tx, el, row};
 
 use self::input::{ChangeBind, build_scrim, wire_compact_trigger, wire_popup_layer, wire_trigger};
 use super::super::overlay::{scrim_key, trigger_key};
@@ -27,7 +27,7 @@ use super::access_key::{
     EnabledSlot, access_key_text, default_alt_activation, handle_closed_menubar_key,
     handle_menubar_activation_key, normalize_access_key,
 };
-use super::{AnyState, Closers, Menu, close_submenus, open_submenus};
+use super::{AnyState, Closers, Menu, close_submenus, open_submenus, shield_surface};
 use crate::{Button, ButtonVariant, ControlSize, Kit, headless};
 
 /// Default horizontal spacing between menubar triggers, in points.
@@ -178,12 +178,6 @@ pub(super) fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus
     } else {
         tx.blur();
     }
-}
-
-/// Keeps clicks on menu padding, separators, group labels and disabled items inside the surface
-/// instead of letting them fall through to a non-modal dismiss scrim beneath.
-fn shield_surface(e: El) -> El {
-    e.hit().on_press(TxHandler::any(|tx| tx.live_only())).preserve_focus_on_press(true)
 }
 
 /// One slot in a [`Menubar`]: a trigger label (or custom [`El`]) paired with a [`Menu`], or a

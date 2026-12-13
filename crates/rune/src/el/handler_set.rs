@@ -201,6 +201,8 @@ pub(crate) struct HandlersRare {
     pub hover_tracks_bounds: bool,
     /// `El::wheel_passes_below`.
     pub wheel_passes_below: bool,
+    /// `El::modal_secondary_repost` on a non-modal dismiss scrim.
+    pub secondary_repost: bool,
     pub on_pointer_move: Option<PointerFn>,
     /// `El::pointer_lock`: declarative relative mouse-look capture.
     pub pointer_lock: Option<PointerMotionFn>,
@@ -491,6 +493,7 @@ impl Empty for HandlersRare {
         hover_delay: [0.0; 2],
         hover_tracks_bounds: false,
         wheel_passes_below: false,
+        secondary_repost: false,
         on_pointer_move: None,
         pointer_lock: None,
         gestures: None,

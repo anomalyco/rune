@@ -239,6 +239,17 @@ impl RuntimeCore {
         !self.has_active_modal_path(modal) && (current.is_none() || current == outer)
     }
 
+    /// Repost guard for either a dismissed modal (`is_scrim == false`) or a dismissed non-modal
+    /// scrim (`is_scrim == true`, requiring the scrim to be unmounted and no new modal opened).
+    fn secondary_repost_allowed(&self, path: &str, outer: Option<&str>, is_scrim: bool) -> bool {
+        if is_scrim {
+            self.tree.find_path(path, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).is_none()
+                && self.active_modal().map(|i| self.tree.nodes[i].path.as_str()) == outer
+        } else {
+            self.repost_allowed(path, outer)
+        }
+    }
+
     /// Under `Cx::web_focus` a right-click focuses the control it's on, as Chromium's mousedown
     /// does, so focus is back on it when its menu closes.
     fn secondary_focus_control(&self, i: usize) -> Option<String> {
@@ -303,7 +314,7 @@ impl RuntimeCore {
                     let modal = self.tree.nodes[i].path.clone();
                     let outer = self.outer_modal_path(i);
                     self.frame.queue.push_press(Action::Dismiss(modal.to_string()), activation);
-                    self.pointer.set_secondary(capture::Secondary::DismissRepost { modal: modal.to_string(), outer, down: (x, y), left: false, activation });
+                    self.pointer.set_secondary(capture::Secondary::DismissRepost { modal: modal.to_string(), outer, down: (x, y), left: false, activation, is_scrim: false });
                 }
             }
             return;
@@ -312,6 +323,20 @@ impl RuntimeCore {
         let secondary_drag = self.secondary_drag_down(x, y, touch, activation);
         let path = self.secondary_target_for(x, y, touch).map(str::to_owned);
         let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
+        if !secondary_drag
+            && let Some(idx) = i
+            && self.tree.nodes[idx].handlers.secondary_repost
+            && self.tree.nodes[idx].handlers.on_secondary_press.is_some()
+        {
+            let scrim = self.tree.nodes[idx].path.clone();
+            let outer = self.active_modal().map(|m| self.tree.nodes[m].path.to_string());
+            let point = self.pointer_event(idx, x, y);
+            self.pointer.clear_press_clicks();
+            self.pointer.clear_tint();
+            self.frame.queue.push_press(Action::SecondaryPress(scrim.to_string(), point), activation);
+            self.pointer.set_secondary(capture::Secondary::DismissRepost { modal: scrim.to_string(), outer, down: (x, y), left: false, activation, is_scrim: true });
+            return;
+        }
         self.pointer.set_secondary(match path {
             Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false, activation, touch },
             None => capture::Secondary::Up,
@@ -452,16 +477,20 @@ impl RuntimeCore {
         let (path, down_link, left, activation, from_touch) = match self.pointer.take_secondary() {
             capture::Secondary::Held { path, link, left, activation, touch } => (Some(path), link, left, activation, touch),
             capture::Secondary::Up | capture::Secondary::Dismissed => (None, None, false, None, false),
-            capture::Secondary::DismissRepost { modal, outer, down, left, activation } => {
-                let dismiss_pending = self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if *p == modal));
+            capture::Secondary::DismissRepost { modal, outer, down, left, activation, is_scrim } => {
+                let dismiss_pending = self.frame.queue.iter().any(|a| match a {
+                    Action::Dismiss(p) if !is_scrim => *p == modal,
+                    Action::SecondaryPress(p, _) if is_scrim => *p == modal,
+                    _ => false,
+                });
                 if dismiss_pending || !self.tree.built || self.commit.dirty {
                     self.frame.queue.push_press(
                         Action::SecondaryRepost {
-                            inner: Box::new(action::SecondaryRepost { modal, outer, down, up: (x, y) }),
+                            inner: Box::new(action::SecondaryRepost { modal, outer, down, up: (x, y), is_scrim }),
                         },
                         activation,
                     );
-                } else if self.repost_allowed(&modal, outer.as_deref()) {
+                } else if self.secondary_repost_allowed(&modal, outer.as_deref(), is_scrim) {
                     self.queue_secondary_repost(app, down, (x, y), activation);
                 }
                 let was_left = left || drag_left;
@@ -548,13 +577,11 @@ impl RuntimeCore {
     pub(super) fn run_secondary_repost(
         &mut self,
         app: &mut dyn AppDriver,
-        modal: &str,
-        outer: Option<&str>,
-        down: (f32, f32),
-        up: (f32, f32),
+        repost: action::SecondaryRepost,
         one: &mut Tx,
     ) -> bool {
-        if !self.repost_allowed(modal, outer) { return false; }
+        let action::SecondaryRepost { modal, outer, down, up, is_scrim } = repost;
+        if !self.secondary_repost_allowed(&modal, outer.as_deref(), is_scrim) { return false; }
         if !self.tree.built {
             self.scene.present();
             self.begin_exit_mask();

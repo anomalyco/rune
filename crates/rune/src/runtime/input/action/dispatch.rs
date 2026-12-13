@@ -315,15 +315,7 @@ impl RuntimeCore {
                     self.open_image_menu_at(app, &path, point.window_x, point.window_y)
                 }
             }
-            Action::SecondaryRepost { inner } => {
-                let SecondaryRepost {
-                    modal,
-                    outer,
-                    down,
-                    up,
-                } = *inner;
-                self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
-            }
+            Action::SecondaryRepost { inner } => self.run_secondary_repost(app, *inner, one),
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
                 let gone = (d.phase == Phase::Up)
                     .then(|| self.pointer.take_drag_gone(&path))
