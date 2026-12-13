@@ -177,6 +177,13 @@ impl Scene {
             .absolute(0.0, 0.0)
             .size(self.size[0], self.size[1])
             .transition(Transition::none());
+        if !nodes.is_empty() {
+            // One fitted point measures the scale independently of any
+            // changes to a node's content or a wrapping label's width.
+            let unit = el().key(edge::UNIT).absolute(0.0, 0.0).size(1.0, 1.0)
+                .origin(0.0, 0.0).scale(scale).transition(Transition::none()).a11y_hidden();
+            body = body.child(fitted(unit, rank));
+        }
         let mut tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
             .filter(|((_, kind), _)| streaming && *kind == Some(Kind::Edge))
             .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, edge::Tag::new(label))))
@@ -234,9 +241,9 @@ impl Scene {
                 // Chips follow all paths at order 0. All edge text comes next,
                 // then nodes with their text, then the hover overlays.
                 if let Some(tag) = key.strip_suffix(".t0").and_then(|id| tags.remove(id))
-                    && let Some(chip) = tag.paper(key, scale)
+                    && let Some(chip) = tag.paper(key, scale, self.size)
                 {
-                    body = body.child(chip);
+                    body = body.child(fitted(chip, rank));
                 }
                 t = t.paint_order(1);
             }

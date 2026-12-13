@@ -47,6 +47,8 @@ pub(super) fn resolve_ends<'a>(edge_key: &str, nodes: &HashMap<&str, &'a Piece>)
 
 type Rect = [f32; 4];
 
+pub(super) const UNIT: &str = "fit-unit";
+
 fn distance([x, y]: [f32; 2], [l, t, w, h]: Rect) -> f32 {
     let dx = (l - x).max(x - l - w).max(0.0);
     let dy = (t - y).max(y - t - h).max(0.0);
@@ -78,19 +80,20 @@ impl Tag {
         local
     }
 
-    pub(super) fn paper(self, key: &str, scale: f32) -> Option<El> {
+    pub(super) fn paper(self, key: &str, scale: f32, size: [f32; 2]) -> Option<El> {
         let (local, chip) = self.chip?;
         // Only the text springs. Like the cut, the chip reads its presented
         // frame, including the lane offset and scale, without rounding again.
         let (enter, delay) = super::Kind::Edge.label_enter();
         Some(rune::el().key(format!("{key}.chip"))
-            .absolute(0.0, 0.0).w_full().h_full()
+            .absolute(0.0, 0.0).size(size[0], size[1])
             .pixel_snap(false).a11y_hidden()
             .transition(enter).enter_delay(delay)
-            .shape_between([key.to_owned()], move |frames, mut out| {
-                let [label] = frames.unwrap_or_else(|| [self.frame.map(|v| v * scale)]);
+            .shape_between([key.to_owned(), UNIT.into()], move |frames, mut out| {
+                let [label, unit] = frames.unwrap_or_else(|| [self.frame.map(|v| v * scale), [scale; 4]]);
+                let paper = |[x, y, w, h]: Rect, k: f32| [x - 4.0 * k, y - 2.0 * k, w + 8.0 * k, h + 4.0 * k];
                 out.clone_from(&chip);
-                project(&mut out.ops, [local; 2], [label; 2]);
+                map_points(&mut out.ops, box_map(paper(local, 1.0), paper(label, unit[2])));
                 out
             }))
     }
@@ -110,6 +113,7 @@ pub(super) fn linked(
     // the gap. Self loops and sequence messages have no such trailing fill.
     let tagged = edge.far.is_some() || ends.is_some_and(|[a, b]| a.key != b.key);
     if ends.is_none() && !tagged { return el; }
+    let el = el.pixel_snap(false);
     let mut shape = edge.shape.clone();
     let text = label.filter(|_| tagged).map(|t| t.take_chip(&mut shape, edge.at)).zip(edge.far.clone());
     let Some([from, to]) = ends else { return el.shape(shape) };
@@ -138,7 +142,7 @@ pub(super) fn linked(
         }
         // The sibling frames already subtract the canvas origin. Rounding the
         // opposite translation again would move all the ink on a reversal.
-        let canvas = el.pixel_snap(false)
+        let canvas = el
             .offset((edge.at[0] + lo[0]) * scale, (edge.at[1] + lo[1]) * scale)
             .size((hi[0] - lo[0]) * scale, (hi[1] - lo[1]) * scale);
         (canvas, lo)
@@ -147,25 +151,32 @@ pub(super) fn linked(
     };
     let fallback = move |[x, y, w, h]: Rect| [(x - origin[0]) * scale, (y - origin[1]) * scale, w * scale, h * scale];
     let Some((text, far)) = text else {
-        return bind(el, keys, presenter, move |frames, pose, mut out| {
-            let frames = frames.unwrap_or_else(|| ports.map(fallback));
-            let fit = frames[1][3] / ports[1][3].max(1e-5);
-            if !pose.is_some_and(|(p, s)| p.draw(s, &shape, &mut out, frames, fit, None)) {
+        let [a, b] = keys;
+        return bind(el, [a, b, UNIT.into()], presenter, move |frames, pose, mut out| {
+            let [a, b] = ports.map(fallback);
+            let [a, b, unit] = frames.unwrap_or([a, b, [scale; 4]]);
+            if let Some((p, s)) = pose {
+                p.draw(s, &shape, &mut out, [a, b], unit[2], None);
+            } else {
                 out.clone_from(&shape);
-                project(&mut out.ops, ports, frames);
+                project(&mut out.ops, ports, [a, b]);
             }
             out
         });
     };
     let [a, b] = keys;
     let targets = [ports[0], ports[1], text];
-    bind(el, [a, b, format!("{}.t0", edge.key)], presenter, move |frames, pose, mut out| {
-        let frames = frames.unwrap_or_else(|| targets.map(fallback));
-        let [a, b, label] = frames;
-        let fit = label[2] / text[2];
-        if !pose.is_some_and(|(p, s)| p.draw(s, &shape, &mut out, [a, b], fit, Some(label))) {
+    let keys = [a, b, format!("{}.t0", edge.key), UNIT.into()];
+    bind(el, keys, presenter, move |frames, pose, mut out| {
+        let [a, b, l] = targets.map(fallback);
+        let [a, b, label, unit] = frames.unwrap_or([a, b, l, [scale; 4]]);
+        if let Some((p, s)) = pose {
+            p.draw(s, &shape, &mut out, [a, b], unit[2], Some(label));
+        } else {
             out.clone_from(&shape);
-            project_route(&mut out.ops, targets, frames, far.clone());
+            let gap = turn::label_box(text, 1.0);
+            let live = turn::label_box(label, unit[2]);
+            project_route(&mut out.ops, [ports[0], ports[1], gap], [a, b, live], far.clone());
         }
         out
     })
@@ -178,7 +189,9 @@ fn bind<const N: usize>(
     draw: impl Fn(Option<[Rect; N]>, Option<(&turn::Presenter, &turn::Pose)>, Shape) -> Shape + 'static,
 ) -> El {
     match presenter {
-        Some((p, goal)) => el.shape_between_morph(keys, goal, super::FIT, turn::Pose::mix, move |f, s, o| draw(f, Some((&p, s)), o)),
+        Some((p, goal)) => el.shape_between_morph(keys, goal, super::FIT, turn::Pose::mix, move |f, s, o| {
+            draw(f, s.map(|pose| (&p, pose)), o)
+        }),
         None => el.shape_between(keys, move |f, o| draw(f, None, o)),
     }
 }
@@ -190,29 +203,29 @@ fn project_route(ops: &mut [Op], [from, to, tag]: [Rect; 3], [a, b, label]: [Rec
     let (tail, start_head) = rest.split_at_mut(far.len());
     project(near, [from, tag], [a, label]);
     project(tail, [tag, to], [label, b]);
-    project(start_head, [from; 2], [a; 2]);
+    map_points(start_head, box_map(from, a));
+}
+
+/// Precompute the two axis scales once. A zero-sized wire box translates.
+fn box_map([x, y, w, h]: Rect, [u, v, s, t]: Rect) -> impl Fn([f32; 2]) -> [f32; 2] {
+    let kx = if w > 0.0 { s / w } else { 1.0 };
+    let ky = if h > 0.0 { t / h } else { 1.0 };
+    move |[a, b]| [u + (a - x) * kx, v + (b - y) * ky]
 }
 
 fn project(ops: &mut [Op], targets: [Rect; 2], frames: [Rect; 2]) {
-    // The path is local to the target edge. Map each end rigidly with its
-    // node, blending only in the free span between the two boxes. In
-    // particular, a new bend can't drag a tip away from its port.
-    let map = |p: &mut [f32; 2]| {
-        let [a, b] = targets.map(|r| (distance(*p, r) - 12.0).max(0.0));
-        let t = if a + b > 0.0 { a / (a + b) } else {
-            let [da, db] = targets.map(|r| distance(*p, r));
-            da / (da + db).max(1e-4)
-        };
-        let t = t * t * (3.0 - 2.0 * t);
-        for axis in 0..2 {
-            let [start, end] = [0, 1].map(|i| {
-                let (r, f) = (targets[i], frames[i]);
-                let k = if r[axis + 2] > 0.0 { f[axis + 2] / r[axis + 2] } else { 1.0 };
-                f[axis] + (p[axis] - r[axis]) * k
-            });
-            p[axis] = start + (end - start) * t;
-        }
-    };
+    // Rigid at the two ends; blend only in the free span between them.
+    let [from, to] = [0, 1].map(|i| box_map(targets[i], frames[i]));
+    map_points(ops, |p| {
+        let [da, db] = targets.map(|r| distance(p, r));
+        let [a, b] = [da, db].map(|d| (d - 12.0).max(0.0));
+        let t = if a + b > 0.0 { a / (a + b) } else { da / (da + db).max(1e-4) };
+        crate::canvas::model::cut::lerp(from(p), to(p), t * t * (3.0 - 2.0 * t))
+    });
+}
+
+fn map_points(ops: &mut [Op], transform: impl Fn([f32; 2]) -> [f32; 2]) {
+    let map = |p: &mut [f32; 2]| *p = transform(*p);
     for op in ops {
         match op {
             Op::Fill { points, .. } | Op::Stroke { points, .. } => points.iter_mut().for_each(map),

@@ -1,0 +1,1 @@
+- Streaming Mermaid arrows follow the outside of cylinders and keep their size as nodes wrap or labels grow. Labels keep their backing when a scrolled diagram turns wide.

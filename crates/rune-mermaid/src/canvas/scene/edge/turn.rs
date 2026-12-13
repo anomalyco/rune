@@ -22,48 +22,83 @@ fn place(p: Pt, [x, y, w, h]: Rect) -> Pt { [x + w * p[0], y + h * p[1]] }
 fn local(p: Pt, [x, y, w, h]: Rect) -> Pt { [(p[0] - x) / w.max(1e-5), (p[1] - y) / h.max(1e-5)] }
 
 /// Normalized arclength on the node's actual stroked outline, including round corners.
-struct Rail(Vec<(f32, Pt)>);
+#[derive(PartialEq)]
+struct Rail {
+    knots: Vec<(f32, Pt)>,
+    size: Pt,
+}
 
 impl Rail {
     fn new(node: &Piece, tip: Pt) -> Option<(Self, f32)> {
         let mut best = None;
-        let mut error = f32::INFINITY;
+        let mut perimeter = 0.0;
         let bounds = [0.0, 0.0, node.size[0], node.size[1]];
         for op in &node.shape.ops {
             let Op::Stroke { points, closed: true, .. } = op else { continue };
             let Some(first) = points.first() else { continue };
-            let mut path = vec![(0.0, local(*first, bounds))];
-            let (mut len, mut at, mut nearest) = (0.0, 0.0, error);
+            let mut knots = Vec::with_capacity(points.len() + 1);
+            knots.push((0.0, local(*first, bounds)));
+            let mut len = 0.0;
             let mut a = *first;
             for &b in points.iter().skip(1).chain([first]) {
-                let delta = sub(b, a);
-                let gap = sub(tip, a);
                 let d = dist(a, b);
-                if d < 1e-5 {
-                    continue;
+                if d > 1e-5 {
+                    len += d;
+                    knots.push((len, local(b, bounds)));
+                    a = b;
                 }
-                let u = ((delta[0] * gap[0] + delta[1] * gap[1]) / (d * d)).clamp(0.0, 1.0);
-                let miss = dist(tip, lerp(a, b, u));
-                if miss < nearest {
-                    nearest = miss;
-                    at = len + d * u;
-                }
-                len += d;
-                path.push((len, local(b, bounds)));
-                a = b;
             }
-            if nearest < error && len > 0.0 {
-                error = nearest;
-                for (s, _) in &mut path {
-                    *s /= len;
-                }
-                best = Some((Self(path), at / len));
+            // A cylinder lid can coincide with the port more precisely
+            // than the coarser outside arc. Of the strokes touching that
+            // port, keep the longest; stacked sheets paint the front last.
+            if len == 0.0 || len < perimeter - 1e-4 { continue; }
+            for (s, _) in &mut knots { *s /= len; }
+            let rail = Self { knots, size: node.size };
+            let (miss, at) = rail.nearest(local(tip, bounds));
+            if miss < 0.1 {
+                perimeter = len;
+                best = Some((rail, at));
             }
         }
-        best.filter(|_| error < 0.1)
+        best
     }
 
-    fn point(&self, at: f32, frame: Rect) -> Pt { place(sample(&self.0, at.rem_euclid(1.0)), frame) }
+    fn nearest(&self, p: Pt) -> (f32, f32) {
+        let points = |[x, y]: Pt| [x * self.size[0], y * self.size[1]];
+        let mut best = (f32::INFINITY, 0.0);
+        for w in self.knots.windows(2) {
+            let [(s, a), (t, b)] = [w[0], w[1]];
+            let [x, y] = points(sub(b, a));
+            let [u, v] = points(sub(p, a));
+            let f = ((u * x + v * y) / (x * x + y * y).max(1e-10)).clamp(0.0, 1.0);
+            let d = dist([u, v], [x * f, y * f]);
+            if d < best.0 { best = (d, blend(s, t, f)); }
+        }
+        best
+    }
+
+    fn point(&self, at: f32) -> Pt { sample(&self.knots, at.rem_euclid(1.0)) }
+}
+
+#[derive(PartialEq)]
+struct Port {
+    rail: std::rc::Rc<Rail>,
+    at: f32,
+}
+
+impl Port {
+    fn mix(&self, goal: &Self, t: f32) -> Self {
+        // Wrapping a node changes the fraction of its perimeter occupied by
+        // each side. Rebase the current point before sliding on the new rail.
+        let start = if self.rail == goal.rail {
+            self.at
+        } else {
+            goal.rail.nearest(self.rail.point(self.at)).1
+        };
+        Self { rail: goal.rail.clone(), at: around(start, goal.at, 1.0, t) }
+    }
+
+    fn point(&self, frame: Rect) -> Pt { place(self.rail.point(self.at), frame) }
 }
 
 fn sample(knots: &[(f32, Pt)], s: f32) -> Pt {
@@ -73,9 +108,11 @@ fn sample(knots: &[(f32, Pt)], s: f32) -> Pt {
     lerp(p, q, ((s - a) / (b - a).max(1e-7)).clamp(0.0, 1.0))
 }
 
+const STEPS: usize = 64;
+
 #[derive(PartialEq)]
 struct Span {
-    bend: Vec<(f32, Pt)>,
+    bend: [Pt; STEPS + 1],
     ink: Vec<Pt>,
     length: f32,
     chord: Pt,
@@ -112,29 +149,45 @@ impl Span {
             bend.push((1.0, b));
             length = 1.0;
         }
+        // Keep material positions in a fixed basis. Mixing a retargeted
+        // span never needs the union of all its ancestors' bend locations.
         let chord = sub(b, a);
-        for (s, p) in &mut bend {
-            *s /= length;
-            *p = sub(*p, lerp(a, b, *s));
-        }
+        let bend = std::array::from_fn(|i| {
+            if i == 0 || i == STEPS { return [0.0; 2]; }
+            let t = i as f32 / STEPS as f32;
+            sub(sample(&bend, t * length), lerp(a, b, t))
+        });
         for span in &mut ink {
-            *span = mul(*span, length.recip());
+            // Division, not multiplication by a reciprocal: the final
+            // solid run must end at exactly 1, including after a retarget.
+            *span = span.map(|s| s / length);
         }
         Self { bend, ink, length, chord, slopes: dirs.map(|d| mul(d, length)) }
     }
 
+    /// Match different run counts by splitting existing ink, not by
+    /// growing a zero-length stroke at the arrow. The new gap opens
+    /// inside a run and both ports keep a substantial terminal segment.
+    fn run(&self, i: usize, count: usize) -> Pt {
+        let n = self.ink.len();
+        if n == count { return self.ink[i]; }
+        if n == 0 { return [1.0; 2]; }
+        let j = i * n / count;
+        let start = (j * count).div_ceil(n);
+        let end = ((j + 1) * count).div_ceil(n);
+        let [lo, hi] = self.ink[j];
+        let at = |k| {
+            if k == start { lo }
+            else if k == end { hi }
+            else { blend(lo, hi, (k - start) as f32 / (end - start) as f32) }
+        };
+        [at(i), at(i + 1)]
+    }
+
     fn mix(a: &Self, b: &Self, t: f32) -> Self {
-        // The union retains every corner even for a straight → multi-bend route.
-        let mut knots: Vec<_> = a.bend.iter().chain(&b.bend).map(|k| k.0).collect();
-        knots.sort_unstable_by(f32::total_cmp);
-        knots.dedup();
-        let bend = knots.into_iter().map(|s| (s, lerp(sample(&a.bend, s), sample(&b.bend, s), t))).collect();
-        let ink = (0..a.ink.len().max(b.ink.len()))
-            .map(|i| {
-                let range = |p: &Self| p.ink.get(i).copied().unwrap_or([1.0; 2]);
-                lerp(range(a), range(b), t)
-            })
-            .collect();
+        let bend = std::array::from_fn(|i| lerp(a.bend[i], b.bend[i], t));
+        let count = a.ink.len().max(b.ink.len());
+        let ink = (0..count).map(|i| lerp(a.run(i, count), b.run(i, count), t)).collect();
         Self {
             bend,
             ink,
@@ -152,33 +205,36 @@ impl Span {
         let shift = sub(mul(self.chord, scale), sub(b, a));
         let [v, w] = [0, 1].map(|i| add(shift, mul(sub(mul(dirs[i], self.length), self.slopes[i]), scale)));
         let point = |u: f32| {
-            let delta = add(mul(sample(&self.bend, u), scale), mul(lerp(v, mul(w, -1.0), u), u * (1.0 - u)));
+            if u <= 0.0 { return a; }
+            if u >= 1.0 { return b; }
+            let at = u * STEPS as f32;
+            let i = at as usize;
+            let bend = lerp(self.bend[i], self.bend[i + 1], at - i as f32);
+            let delta = add(mul(bend, scale), mul(lerp(v, mul(w, -1.0), u), u * (1.0 - u)));
             add(lerp(a, b, u), delta)
         };
         for &[lo, hi] in &self.ink {
             if hi <= lo {
                 continue;
             }
-            let mut points = vec![point(lo)];
-            let first = self.bend.partition_point(|k| k.0 <= lo);
-            let mut start = lo;
-            for &(end, _) in self.bend[first..].iter().take_while(|k| k.0 < hi).chain([(hi, b)].iter()) {
-                let n = ((end - start) * 16.0).ceil().clamp(1.0, 16.0) as usize;
-                for i in 1..=n {
-                    points.push(point(blend(start, end, i as f32 / n as f32)));
-                }
-                start = end;
+            // Subdivide inside each run. A knot adjacent to its end must
+            // never leave a microscopic final segment for tangent locking.
+            let start_port = ports[0] && lo == 0.0;
+            let end_port = ports[1] && hi == 1.0;
+            let min = 1 + usize::from(start_port) + usize::from(end_port);
+            let steps = (((hi - lo) * STEPS as f32).ceil() as usize).clamp(min, STEPS);
+            let mut points = Vec::with_capacity(steps + 1);
+            points.push(point(lo));
+            for i in 1..steps {
+                points.push(point(blend(lo, hi, i as f32 / steps as f32)));
             }
-            // The renderer uses segments, not analytic derivatives. Keep the
-            // terminal segment on the exact tangent inside the arrowhead.
-            if points.len() > 2 {
-                if ports[0] && lo == 0.0 {
-                    points[1] = add(a, mul(dirs[0], dist(points[1], a)));
-                }
-                if ports[1] && hi == 1.0 {
-                    let i = points.len() - 2;
-                    points[i] = sub(b, mul(dirs[1], dist(points[i], b)));
-                }
+            points.push(point(hi));
+            // The renderer uses the terminal segment, not the derivative.
+            if start_port {
+                points[1] = add(a, mul(dirs[0], dist(points[1], a)));
+            }
+            if end_port {
+                points[steps - 1] = sub(b, mul(dirs[1], dist(points[steps - 1], b)));
             }
             let mut stroke =
                 |points| out.ops.push(Op::Stroke { points, closed: false, width: *width, cap: *cap, color: *color });
@@ -195,15 +251,14 @@ impl Span {
 
 #[derive(PartialEq)]
 pub(super) struct Pose {
-    ports: Pt,
+    ports: [Port; 2],
     angles: Pt,
     inset: Pt,
     cuts: Pt,
     spans: Vec<Span>,
-    moving: bool,
 }
 
-fn label_box([x, y, w, h]: Rect, scale: f32) -> Rect {
+pub(super) fn label_box([x, y, w, h]: Rect, scale: f32) -> Rect {
     [x - 5.0 * scale, y - 3.0 * scale, w + 10.0 * scale, h + 6.0 * scale]
 }
 
@@ -238,18 +293,16 @@ fn cut_point(at: f32, gap: Rect) -> Pt {
 impl Pose {
     pub(super) fn mix(a: &Self, b: &Self, t: f32) -> Self {
         Self {
-            ports: [0, 1].map(|i| around(a.ports[i], b.ports[i], 1.0, t)),
+            ports: [0, 1].map(|i| a.ports[i].mix(&b.ports[i], t)),
             angles: [0, 1].map(|i| around(a.angles[i], b.angles[i], TAU, t)),
             inset: lerp(a.inset, b.inset, t),
             cuts: [0, 1].map(|i| around(a.cuts[i], b.cuts[i], 4.0, t)),
             spans: a.spans.iter().zip(&b.spans).map(|(a, b)| Span::mix(a, b, t)).collect(),
-            moving: true,
         }
     }
 }
 
 pub(super) struct Presenter {
-    rails: [Rail; 2],
     route: RouteInk,
 }
 
@@ -279,14 +332,13 @@ impl Presenter {
             (vec![Span::new(ops, p, q, [mul(d, -1.0), e])], [0.0; 2])
         };
         let pose = Pose {
-            ports: [u, v],
+            ports: [Port { rail: start.into(), at: u }, Port { rail: end.into(), at: v }],
             angles: [angle(d), angle(e)],
             inset: [dist(a, p), dist(b, q)],
             cuts,
             spans,
-            moving: false,
         };
-        Some((Self { rails: [start, end], route: route.clone() }, pose))
+        Some((Self { route: route.clone() }, pose))
     }
 
     pub(super) fn draw(
@@ -297,11 +349,8 @@ impl Presenter {
         frames: [Rect; 2],
         fit: f32,
         tag: Option<Rect>,
-    ) -> bool {
-        if !pose.moving {
-            return false;
-        }
-        let tips = [0, 1].map(|i| self.rails[i].point(pose.ports[i], frames[i]));
+    ) {
+        let tips = [0, 1].map(|i| pose.ports[i].point(frames[i]));
         let dirs = pose.angles.map(unit);
         let [p, q] = [0, 1].map(|i| sub(tips[i], mul(dirs[i], pose.inset[i] * fit)));
         let (d, e) = (mul(dirs[0], -1.0), dirs[1]);
@@ -330,6 +379,9 @@ impl Presenter {
                 out.ops.push(op);
             }
         }
-        true
     }
 }
+
+#[cfg(test)]
+#[path = "turn_tests.rs"]
+mod tests;

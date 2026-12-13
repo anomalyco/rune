@@ -495,3 +495,73 @@ fn assert_label_clearance(rt: &Runtime<(String, bool)>, frame: usize) {
         }
     }
 }
+
+#[test]
+fn arrow_size_follows_fit_not_wrapping_nodes_or_growing_labels() {
+    fn render(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+        let mut paint = DiagramStyle::neutral(true).min_scale(0.35);
+        paint.max_width = if s.1 { 150.0 } else { 600.0 };
+        paint.line = rune::Color::srgb(0x00ff00);
+        col().w_full().children(render_streaming(&s.0, &paint, Hover::Off, paint.text))
+    }
+    for (small, large) in [
+        ("A --> B[One]", "A --> B[One<br/>Two<br/>Three]"),
+        ("A -->|go| B", "A -->|confirm the reservation now| B"),
+    ] {
+        let src = |s: &str| format!("flowchart TD\n  {s}\n");
+        let mut rt = Runtime::new((src(small), false), render, (600.0, 500.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let initial = find(&rt, "n:B").unwrap().rect[3];
+        let mut shrank = false;
+        for tick in 1..=190 {
+            if tick == 1 || tick == 15 || tick == 100 {
+                rt.update(|s, tx| {
+                    tx.instant();
+                    s.0 = src(if tick == 100 { small } else { large });
+                    s.1 = tick == 15;
+                });
+            }
+            rt.frame(1.0 / 120.0);
+            let fit = find(&rt, "n:A.t0").unwrap().scale;
+            shrank |= fit < 0.95;
+            let head = rt.instances.iter().find(|i| {
+                i.params[1] == rune::render::KIND_TRIANGLE && i.fill[1] > 0.9 && i.fill[0] < 0.1
+            }).unwrap();
+            let [x, y, ax, ay] = head.radii;
+            let [left, _, width, height] = find(&rt, "n:B").unwrap().rect;
+            assert!((x - left - width * 0.5).abs() < 0.1, "{large} tick {tick}: port moved off centre");
+            if tick == 80 && !small.contains('|') { assert!(height > initial * 1.5); }
+            let length = (x - (ax + head.uv[0]) * 0.5).hypot(y - (ay + head.uv[1]) * 0.5);
+            assert!((length - 8.5 * fit).abs() < 0.06, "{large} tick {tick}: length {length}, fit {fit}");
+            if tick == 190 {
+                assert!((length - 8.5).abs() < 0.001 && fit == 1.0);
+            }
+        }
+        if small.contains('|') { assert!(shrank); }
+    }
+}
+
+#[test]
+fn chip_canvas_stays_over_the_label_as_a_scrolled_diagram_turns_wide() {
+    fn scrolled(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+        let mut paint = DiagramStyle::neutral(true);
+        paint.max_width = if s.1 { 320.0 } else { 920.0 };
+        let card = render_streaming(&s.0, &paint, Hover::Off, paint.text).unwrap();
+        col().w_full().h(320.0).clip_y()
+            .child(card.absolute(0.0, -130.0).w(960.0))
+    }
+    let mut rt = Runtime::new((LOOP.to_owned(), true), scrolled, (960.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| { tx.instant(); s.1 = false; });
+    let mut visible = 0;
+    for tick in 1..=60 {
+        rt.frame(1.0 / 120.0);
+        let [_, y, _, h] = find(&rt, "e:D>A.t0").unwrap().rect;
+        if y + h > 0.0 {
+            let [_, top, _, height] = find(&rt, "e:D>A.t0.chip").unwrap().rect;
+            assert!(top + height >= y + h, "tick {tick}: chip canvas ends above the label");
+            visible += 1;
+        }
+    }
+    assert!(visible > 3 && visible < 60);
+}

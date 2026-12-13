@@ -163,7 +163,7 @@ fn dashed_turn_keeps_both_heads_on_the_path_and_the_chip_on_its_label() {
     frames[0][0] -= 50.0;
     frames[1][0] += 50.0;
     let mut out = Shape::new();
-    assert!(p.draw(&Pose::mix(&a, &b, 0.5), &shape, &mut out, frames, 1.0, Some(tag)));
+    p.draw(&Pose::mix(&a, &b, 0.5), &shape, &mut out, frames, 1.0, Some(tag));
     let (dashes, heads) = out.ops.split_at(out.ops.len() - 2);
     assert!(dashes.len() >= 4);
     assert!(dashes.iter().all(|op| matches!(op, Op::Stroke { cap: LineCap::Butt, .. })));
