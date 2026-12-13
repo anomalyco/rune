@@ -229,6 +229,7 @@ impl Renderer {
             || prefix.len() != plan.prefix_end as usize
             || plan.retained_start != plan.prefix_end
             || plan.retained_end as usize != prefix.len().saturating_add(retained.len())
+            || self.has_active_surfaces()
             || slices_have_pose_incompatible_markers(prefix, retained, suffix)
         {
             self.disarm_pose();
@@ -257,24 +258,9 @@ impl Renderer {
         self.uploads.next = None;
         self.forget_instances();
         let _ = self.prepare_inner_for_pose_arm(device, queue, atlas, &all, viewport, byte_source);
-        // Preserve exact bilinear filtering on retained `Kind::Image` records under fractional-DPI
-        // pose translation by restoring un-promoted raw retained instances when any image inside
-        // the retained slice was promoted to `IMAGE_FLAG_NEAREST`.
-        if retained.iter().any(image_fast::is_promotable_unit_image) {
-            let staging = self.uploads.staging(device, queue);
-            let byte_offset =
-                (plan.retained_start as usize * std::mem::size_of::<Instance>()) as u64;
-            staging.write_buffer(
-                self.instances.buffer(),
-                byte_offset,
-                bytemuck::cast_slice(retained),
-            );
-        }
         all.clear();
         self.uploads.lists = all;
         self.uploads.occlusion.invalidate();
-        self.uploads.invalidate_ui_baseline();
-        self.uploads.sync_gauge();
 
         if !self.layers.plan_disjoint_from_pose_range(
             plan.retained_start as usize,
@@ -288,8 +274,26 @@ impl Renderer {
             || self.has_active_surfaces()
         {
             self.disarm_pose();
+            self.forget_instances();
+            self.uploads.next_prefix = None;
             return false;
         }
+
+        // Preserve exact bilinear filtering on retained `Kind::Image` records under fractional-DPI
+        // pose translation by restoring un-promoted raw retained instances when any image inside
+        // the retained slice was promoted to `IMAGE_FLAG_NEAREST`.
+        if retained.iter().any(image_fast::is_promotable_unit_image) {
+            let staging = self.uploads.staging(device, queue);
+            let byte_offset =
+                (plan.retained_start as usize * std::mem::size_of::<Instance>()) as u64;
+            staging.write_buffer(
+                self.instances.buffer(),
+                byte_offset,
+                bytemuck::cast_slice(retained),
+            );
+        }
+        self.uploads.invalidate_ui_baseline();
+        self.uploads.sync_gauge();
 
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let format = self.format;

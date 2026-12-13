@@ -385,7 +385,7 @@ impl RuntimeCore {
         if self.needs_commit()
             || self.has_pending_input()
             || self.live_pending()
-            || self.has_dirty_versioned_shape()
+            || self.has_dirty_active_shape()
             || self.has_pending_frame_captures()
             || self.has_pending_after_presented()
             || self.has_pending_subtree_captures()
