@@ -395,7 +395,8 @@ impl tracks::MotionState {
             }
             return;
         };
-        self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, gate, tracing);
+        // The keyed source owns the fill even when its text lives in a child.
+        self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, n.vis.launch_fill, gate, tracing);
     }
 
     /// `Tx::launch`, in the commit: each destination that just mounted starts with its first
@@ -424,7 +425,7 @@ impl tracks::MotionState {
         let index: HashMap<NodeId, usize> = tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
         let built: HashMap<NodeId, usize> = tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect();
         for mount in mounts {
-            let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, gate } = mount;
+            let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, from_fill, gate } = mount;
             let Some(i) = nodes.iter().position(|n| crate::flight::selects(&target, &n.path, n.key.as_deref())) else {
                 self.launches.miss(attempt, "target_not_found", tracing);
                 continue;
@@ -482,10 +483,10 @@ impl tracks::MotionState {
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
             scene.launch(to, start, LayoutAnim::new(spring).screen());
-            // Its own fill fades in on the flight's spring: the words lead, the box follows.
+            // By default the words lead and the box fades in behind them.
             let fill = nodes[i].vis.fill;
             if fill.a > 0.0 {
-                scene.set(to, P_FILL, fill.alpha(0.0));
+                scene.set(to, P_FILL, from_fill.unwrap_or_else(|| fill.alpha(0.0)));
                 scene.animate(to, P_FILL, fill, spring);
             }
             self.flying.retain(|f| f.0 != to);
