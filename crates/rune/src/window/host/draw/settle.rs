@@ -170,6 +170,17 @@ impl WindowFrame<'_> {
         }
         self.state.frame_scope.end();
         gpu_telemetry::drain_display_link_gate_skips(self.host);
+        #[cfg(target_os = "macos")]
+        if let (Some(frame_seq), Some(drawable_seq)) =
+            (self.host.frame_reports.next_seq(), self.state.drawable)
+        {
+            gpu_telemetry::record_macos_submitted_present(
+                self.host,
+                drawable_seq,
+                frame_seq,
+                info.presents_at,
+            );
+        }
         let is_pose_arm = gpu_telemetry::pending_whole_why(self.host) == Some("retained pose arm");
         gpu_telemetry::deliver_post_frame_telemetry(self.host, self.state.encoded);
         let cache = if self.state.ran_loop_step {
@@ -217,15 +228,6 @@ impl WindowFrame<'_> {
             info.update_ms,
             self.state.urgent_admitted,
         );
-        #[cfg(target_os = "macos")]
-        if let (Some(frame_seq), Some(drawable_seq)) = (frame_seq, self.state.drawable) {
-            gpu_telemetry::record_macos_submitted_present(
-                self.host,
-                drawable_seq,
-                frame_seq,
-                info.presents_at,
-            );
-        }
         self.host.a11y_turn.note_drawn(frame_seq);
         if crate::render::residency_tracking_enabled()
             && let Some((_, renderer)) = &self.host.gpu

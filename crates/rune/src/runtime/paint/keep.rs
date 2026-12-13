@@ -223,15 +223,17 @@ pub(in crate::runtime) struct PaintKeep {
     /// Per-frame paint-keep reuse counts (reset each frame step, populated on `keep_end`).
     pub(in crate::runtime) frame_hits: u32,
     pub(in crate::runtime) frame_misses: u32,
-    /// Latched from `frame::stage::active()` at frame start; miss-reason tracking is zero-cost when false.
+    /// Latched from `frame::stage::obs_active()` at frame start; miss-reason tracking is off when false.
     pub(in crate::runtime) track_reasons: bool,
     pub(in crate::runtime) frame_paint_passes: u8,
-    pub(in crate::runtime) frame_retry_passes: u8,
     pub(in crate::runtime) frame_unshifted_hits: u64,
     pub(in crate::runtime) frame_exec_path: crate::frame::stage::FrameExecPath,
     pub(in crate::runtime) stats: crate::frame::stage::PaintKeepFastPathSnapshot,
+    pass_unshifted_hits: u64,
+    pass_miss_reasons: [u64; crate::frame::stage::PaintKeepMissReason::COUNT],
     global_miss_reason: Option<crate::frame::stage::PaintKeepMissReason>,
-    node_miss_reasons: Vec<u8>,
+    last_same_topo: bool,
+    last_evicted_pages: u32,
     why: [usize; 6],
     /// The next paint paints everything (the raster check's fresh paint).
     pub(in crate::runtime) off_once: bool,
@@ -425,10 +427,8 @@ impl RuntimeCore {
     /// of its subtrees are as last paint left them.
     pub(in crate::runtime) fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
         let retry_pass = std::mem::take(&mut self.paint.keep.in_retry);
+        self.paint.keep.reset_pass_telemetry();
         self.paint.keep.frame_paint_passes = self.paint.keep.frame_paint_passes.saturating_add(1);
-        if retry_pass {
-            self.paint.keep.frame_retry_passes = self.paint.keep.frame_retry_passes.saturating_add(1);
-        }
         let second = !retry_pass && self.paint.keep.painted == self.paint.keep.frame;
         self.paint.keep.painted = self.paint.keep.frame;
         // Flying flights still paint out of order dynamically; `.raise()` and lifted anchors are
@@ -488,9 +488,8 @@ impl RuntimeCore {
         }
         if !k.recording {
             if k.track_reasons {
-                self.record_keep_begin_off(n, flying, prev_key, key, retry_stamp_ok, false);
+                k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, false);
             }
-            let k = &mut self.paint.keep;
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;
             return;
@@ -534,9 +533,8 @@ impl RuntimeCore {
         let k = &mut self.paint.keep;
         if !k.on {
             if k.track_reasons {
-                self.record_keep_begin_off(n, flying, prev_key, key, retry_stamp_ok, true);
+                k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, true);
             }
-            let k = &mut self.paint.keep;
             scan::sync_focus_stamp(k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;
             return;
@@ -637,9 +635,9 @@ impl RuntimeCore {
                 }
             }
         }
-        if self.paint.keep.track_reasons {
-            self.record_keep_begin_node_reasons(n, same_topo, evicted_pages);
-        }
+        self.paint.keep.global_miss_reason = None;
+        self.paint.keep.last_same_topo = same_topo;
+        self.paint.keep.last_evicted_pages = evicted_pages;
     }
 
     #[inline]
@@ -711,7 +709,7 @@ impl RuntimeCore {
 
 mod close;
 mod copy;
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 use copy::should_panic_on_mismatch;
 mod pages;
 #[path = "cycle.rs"]

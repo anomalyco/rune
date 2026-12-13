@@ -35,7 +35,7 @@ impl RuntimeCore {
         self.paint.reset_keep_frame_counts();
         self.paint
             .keep
-            .begin_frame_telemetry(crate::frame::stage::active());
+            .begin_frame_telemetry(crate::frame::stage::obs_active());
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
             if app.has_hot_setup() {
@@ -61,6 +61,7 @@ impl RuntimeCore {
             0
         };
         let commits0 = self.commit.commits;
+        let retained_splices0 = self.commit.retained.stats.splices;
         #[cfg(debug_assertions)]
         let view_commits0 = self.commit.view_commits();
         let shaped0 = self.text.shaped;
@@ -723,7 +724,12 @@ impl RuntimeCore {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
         }
         self.animating = (animating && self.time_scale > 0.0) || filling;
-        self.finish_keep_frame_telemetry(self.commit.commits != commits0, paint_hits, paint_misses);
+        self.finish_keep_frame_telemetry(
+            self.commit.commits != commits0,
+            self.commit.retained.stats.splices != retained_splices0,
+            paint_hits,
+            paint_misses,
+        );
         #[cfg(debug_assertions)]
         if !self.paint.is_snapshot() {
             let clear = self.clear_color();
@@ -749,7 +755,7 @@ impl RuntimeCore {
             );
         }
         if crate::tooling::interaction::on() {
-            let _commit = StageGuard::enter(FrameStage::Commit);
+            let _commit = stage_if(self.commit.commits != commits0, FrameStage::Commit);
             self.interaction_built();
         }
         self.fulfill_headless_subtree_captures();

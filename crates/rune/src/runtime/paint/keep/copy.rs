@@ -41,33 +41,110 @@ impl PaintKeep {
         }
     }
 
-    /// Resets per-frame paint-keep telemetry state and latches whether `FrameGate` is active.
+    /// Resets per-frame paint-keep telemetry state and latches whether `FrameObservation` is active.
     #[inline]
     pub(in crate::runtime) fn begin_frame_telemetry(&mut self, track_reasons: bool) {
         self.track_reasons = track_reasons;
         self.frame_paint_passes = 0;
-        self.frame_retry_passes = 0;
         self.frame_unshifted_hits = 0;
         self.frame_exec_path = crate::frame::stage::FrameExecPath::Unknown;
+        self.reset_pass_telemetry();
+    }
+
+    /// Resets per-pass telemetry scratch before a paint pass or retry so abandoned Pass 1 retries
+    /// never double-count into cumulative totals.
+    #[inline]
+    pub(super) fn reset_pass_telemetry(&mut self) {
+        self.pass_unshifted_hits = 0;
+        self.pass_miss_reasons = [0; PaintKeepMissReason::COUNT];
         self.global_miss_reason = None;
-        if !track_reasons && !self.node_miss_reasons.is_empty() {
-            self.node_miss_reasons.clear();
-            self.node_miss_reasons.shrink_to_fit();
+    }
+
+    /// Commits a completed paint pass's per-pass counters into the frame and cumulative snapshot
+    /// (called strictly from `keep_end`, never for abandoned retry passes).
+    #[inline]
+    pub(super) fn commit_pass_telemetry(&mut self) {
+        self.frame_unshifted_hits = self
+            .frame_unshifted_hits
+            .saturating_add(self.pass_unshifted_hits);
+        self.pass_unshifted_hits = 0;
+        if self.track_reasons {
+            for (dst, src) in self
+                .stats
+                .miss_reasons
+                .iter_mut()
+                .zip(self.pass_miss_reasons.iter_mut())
+            {
+                *dst = dst.saturating_add(*src);
+                *src = 0;
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn record_shape_splice(&mut self) {
+        self.stats.shape_spliced_frames = self.stats.shape_spliced_frames.saturating_add(1);
+        self.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn record_double_build_shape(&mut self) {
+        self.stats.double_build_frames = self.stats.double_build_frames.saturating_add(1);
+        self.frame_exec_path = crate::frame::stage::FrameExecPath::DoubleBuildShape;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn record_retained_retry(&mut self) {
+        self.stats.retained_retry_frames = self.stats.retained_retry_frames.saturating_add(1);
+        self.frame_exec_path = crate::frame::stage::FrameExecPath::RetainedRetry;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn record_idle_skip(&mut self) {
+        self.stats.idle_skipped_frames = self.stats.idle_skipped_frames.saturating_add(1);
+        self.frame_exec_path = crate::frame::stage::FrameExecPath::IdlePaintSkip;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_begin_off(
+        &mut self,
+        n: usize,
+        has_flights: bool,
+        prev_key: Option<u64>,
+        key: Option<u64>,
+        retry_stamp_ok: bool,
+        recording: bool,
+    ) {
+        let reason = if self.prev.is_empty() {
+            PaintKeepMissReason::FirstPaint
+        } else if has_flights {
+            PaintKeepMissReason::MotionActive
+        } else if !retry_stamp_ok {
+            PaintKeepMissReason::CacheEvicted
+        } else if prev_key.is_some() && key != prev_key {
+            PaintKeepMissReason::StyleChanged
+        } else {
+            PaintKeepMissReason::Other
+        };
+        self.global_miss_reason = Some(reason);
+        if !recording {
+            self.bump_pass_miss_reason_n(reason, n);
         }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn bump_miss_reason(&mut self, reason: PaintKeepMissReason) {
+    pub(super) fn bump_pass_miss_reason(&mut self, reason: PaintKeepMissReason) {
         let idx = reason as usize;
-        self.stats.miss_reasons[idx] = self.stats.miss_reasons[idx].saturating_add(1);
+        self.pass_miss_reasons[idx] = self.pass_miss_reasons[idx].saturating_add(1);
     }
 
     #[cold]
     #[inline(never)]
-    fn bump_miss_reason_n(&mut self, reason: PaintKeepMissReason, count: usize) {
+    fn bump_pass_miss_reason_n(&mut self, reason: PaintKeepMissReason, count: usize) {
         let idx = reason as usize;
-        self.stats.miss_reasons[idx] = self.stats.miss_reasons[idx].saturating_add(count as u64);
+        self.pass_miss_reasons[idx] = self.pass_miss_reasons[idx].saturating_add(count as u64);
     }
 }
 
@@ -118,114 +195,81 @@ fn classify_unfit_node(n: &Node) -> PaintKeepMissReason {
 }
 
 impl RuntimeCore {
-    /// Cold-path miss classifier invoked from `keep_begin` strictly when `track_reasons` is true
-    /// and global paint-keep is off (`!recording` or `!on`).
+    /// Zero-allocation O(1) cold-path classifier for a node whose `SCAN_CLEAN` bit is clear.
     #[cold]
     #[inline(never)]
-    pub(super) fn record_keep_begin_off(
-        &mut self,
-        n: usize,
-        flying: bool,
-        prev_key: Option<u64>,
-        key: Option<u64>,
-        retry_stamp_ok: bool,
-        recording: bool,
-    ) {
-        let k = &mut self.paint.keep;
-        let reason = if k.prev.is_empty() {
-            PaintKeepMissReason::FirstPaint
-        } else if flying || !self.motion.flights().is_empty() {
-            PaintKeepMissReason::MotionActive
-        } else if !retry_stamp_ok {
-            PaintKeepMissReason::CacheEvicted
-        } else if prev_key.is_some() && key != prev_key {
-            PaintKeepMissReason::StyleChanged
+    fn classify_unclean_node(&self, i: usize) -> PaintKeepMissReason {
+        let k = &self.paint.keep;
+        let flags = k.scan_flags.get(i).copied().unwrap_or(0);
+        let node = &self.tree.nodes[i];
+        let o = if k.last_same_topo {
+            i as u32
         } else {
-            PaintKeepMissReason::Other
+            k.old.get(i).copied().unwrap_or(NONE)
         };
-        k.global_miss_reason = Some(reason);
-        if !recording {
-            k.bump_miss_reason_n(reason, n);
+        if o == NONE {
+            return PaintKeepMissReason::FirstPaint;
         }
-    }
-
-    /// Cold-path per-node miss classifier invoked from `keep_begin` strictly when `track_reasons`
-    /// is true and `k.on` is true. Classifies every node whose `SCAN_CLEAN` bit is clear.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn record_keep_begin_node_reasons(
-        &mut self,
-        n: usize,
-        same_topo: bool,
-        evicted_pages: u32,
-    ) {
-        let k = &mut self.paint.keep;
-        k.global_miss_reason = None;
-        k.node_miss_reasons.clear();
-        k.node_miss_reasons.resize(n, PaintKeepMissReason::Other as u8);
-        for i in 0..n {
-            let flags = k.scan_flags[i];
-            if (flags & SCAN_CLEAN) != 0 {
-                continue;
-            }
-            let node = &self.tree.nodes[i];
-            let o = if same_topo { i as u32 } else { k.old[i] };
-            let reason = if o == NONE {
-                PaintKeepMissReason::FirstPaint
-            } else if (flags & SCAN_MOVED) != 0 {
-                PaintKeepMissReason::MotionActive
-            } else if (flags & SCAN_LIFTED_EXCL) != 0 {
-                PaintKeepMissReason::EffectOrLayer
-            } else if (flags & SCAN_RANGED) != 0 {
+        if (flags & SCAN_MOVED) != 0 {
+            return PaintKeepMissReason::MotionActive;
+        }
+        if (flags & SCAN_LIFTED_EXCL) != 0 {
+            return PaintKeepMissReason::EffectOrLayer;
+        }
+        if (flags & SCAN_RANGED) != 0 {
+            return PaintKeepMissReason::TextOrSelection;
+        }
+        if (flags & SCAN_KEEP) == 0 {
+            return classify_unfit_node(node);
+        }
+        let Some(r) = k.prev.get(o as usize) else {
+            return PaintKeepMissReason::FirstPaint;
+        };
+        let parent = node.parent();
+        let up = parent.map_or(0, |p| (i - p) as u32);
+        let end_i = k.end.get(i).copied().unwrap_or(i as u32);
+        let topo_ok = if k.last_same_topo {
+            r.up == up && r.end - o == end_i - i as u32
+        } else {
+            r.end - o == end_i - i as u32
+                && parent.map_or(r.up == 0, |p| {
+                    let po = k.old.get(p).copied().unwrap_or(NONE);
+                    po != NONE && r.up > 0 && o >= r.up && o - r.up == po
+                })
+        };
+        if !topo_ok || r.epoch != node.epoch {
+            return PaintKeepMissReason::TreeChanged;
+        }
+        if pages::rec_touches_mask(
+            r,
+            &k.prev_rec_extras,
+            &k.prev_pages,
+            k.last_evicted_pages,
+        ) {
+            return PaintKeepMissReason::CacheEvicted;
+        }
+        if k.own_at.get(i).is_some_and(|&own| r.own != own) {
+            let layout_moved = k
+                .drawn
+                .get(o as usize)
+                .zip(self.scene.presented(node.id))
+                .is_some_and(|(&prev_r, p)| {
+                    (prev_r[2] - p.rect.w).abs() > 1e-3
+                        || (prev_r[3] - p.rect.h).abs() > 1e-3
+                        || (prev_r[0] - p.rect.x).abs() > 1e-3
+                        || (prev_r[1] - p.rect.y).abs() > 1e-3
+                });
+            return if layout_moved {
+                PaintKeepMissReason::LayoutChanged
+            } else if node.text().is_some() || node.input.is_some() {
                 PaintKeepMissReason::TextOrSelection
-            } else if (flags & SCAN_KEEP) == 0 {
-                classify_unfit_node(node)
+            } else if node.vis.pixels.is_some() || node.vis.has_surface() {
+                PaintKeepMissReason::ImageOrMedia
             } else {
-                let r = &k.prev[o as usize];
-                let parent = node.parent();
-                let up = parent.map_or(0, |p| (i - p) as u32);
-                let topo_ok = if same_topo {
-                    r.up == up && r.end - o == k.end[i] - i as u32
-                } else {
-                    r.end - o == k.end[i] - i as u32
-                        && parent.map_or(r.up == 0, |p| {
-                            let po = k.old[p];
-                            po != NONE && r.up > 0 && o >= r.up && o - r.up == po
-                        })
-                };
-                if !topo_ok || r.epoch != node.epoch {
-                    PaintKeepMissReason::TreeChanged
-                } else if pages::rec_touches_mask(
-                    r,
-                    &k.prev_rec_extras,
-                    &k.prev_pages,
-                    evicted_pages,
-                ) {
-                    PaintKeepMissReason::CacheEvicted
-                } else if r.own != k.own_at[i] {
-                    let layout_moved = k.drawn.get(o as usize).zip(self.scene.presented(node.id)).is_some_and(
-                        |(&prev_r, p)| {
-                            (prev_r[2] - p.rect.w).abs() > 1e-3
-                                || (prev_r[3] - p.rect.h).abs() > 1e-3
-                                || (prev_r[0] - p.rect.x).abs() > 1e-3
-                                || (prev_r[1] - p.rect.y).abs() > 1e-3
-                        },
-                    );
-                    if layout_moved {
-                        PaintKeepMissReason::LayoutChanged
-                    } else if node.text().is_some() || node.input.is_some() {
-                        PaintKeepMissReason::TextOrSelection
-                    } else if node.vis.pixels.is_some() || node.vis.has_surface() {
-                        PaintKeepMissReason::ImageOrMedia
-                    } else {
-                        PaintKeepMissReason::StyleChanged
-                    }
-                } else {
-                    PaintKeepMissReason::ParentDirty
-                }
+                PaintKeepMissReason::StyleChanged
             };
-            k.node_miss_reasons[i] = reason as u8;
         }
+        PaintKeepMissReason::ParentDirty
     }
 
     #[cold]
@@ -266,7 +310,7 @@ impl RuntimeCore {
                 } else {
                     classify_unfit_node(&self.tree.nodes[i])
                 };
-                self.paint.keep.bump_miss_reason(reason);
+                self.paint.keep.bump_pass_miss_reason(reason);
             }
             return None;
         }
@@ -288,12 +332,9 @@ impl RuntimeCore {
                 let reason = if !k.on {
                     k.global_miss_reason.unwrap_or(PaintKeepMissReason::Other)
                 } else {
-                    k.node_miss_reasons
-                        .get(i)
-                        .and_then(|&v| PaintKeepMissReason::ALL.get(usize::from(v)).copied())
-                        .unwrap_or(PaintKeepMissReason::Other)
+                    self.classify_unclean_node(i)
                 };
-                self.paint.keep.bump_miss_reason(reason);
+                self.paint.keep.bump_pass_miss_reason(reason);
             }
             return None;
         }
@@ -309,7 +350,7 @@ impl RuntimeCore {
                 } else {
                     PaintKeepMissReason::Other
                 };
-                self.paint.keep.bump_miss_reason(reason);
+                self.paint.keep.bump_pass_miss_reason(reason);
             }
             return None;
         }
@@ -325,7 +366,7 @@ impl RuntimeCore {
                     || !self.paint.pixel_snap.layer_steady(layer))
             {
                 if self.paint.keep.track_reasons {
-                    self.paint.keep.bump_miss_reason(PaintKeepMissReason::MotionActive);
+                    self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::MotionActive);
                 }
                 return None;
             }
@@ -341,7 +382,7 @@ impl RuntimeCore {
                 };
                 if !self.text.draws_outline_glides() || !(subpx_x || subpx_y) || pcold.rigid_corr != [0.0; 2] {
                     if self.paint.keep.track_reasons {
-                        self.paint.keep.bump_miss_reason(PaintKeepMissReason::SubpixelShift);
+                        self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::SubpixelShift);
                     }
                     return None;
                 }
@@ -353,7 +394,7 @@ impl RuntimeCore {
                 None => {
                     if self.paint.keep.track_reasons {
                         let reason = self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base);
-                        self.paint.keep.bump_miss_reason(reason);
+                        self.paint.keep.bump_pass_miss_reason(reason);
                     }
                     return None;
                 }
@@ -364,7 +405,7 @@ impl RuntimeCore {
             let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
             if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) {
                 if self.paint.keep.track_reasons {
-                    self.paint.keep.bump_miss_reason(PaintKeepMissReason::EffectOrLayer);
+                    self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::EffectOrLayer);
                 }
                 return None;
             }
@@ -376,7 +417,7 @@ impl RuntimeCore {
         if !force_copy {
             if needs_images && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
                 if self.paint.keep.track_reasons {
-                    self.paint.keep.bump_miss_reason(PaintKeepMissReason::ImageOrMedia);
+                    self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia);
                 }
                 return None;
             }
@@ -389,8 +430,8 @@ impl RuntimeCore {
                 self.paint.keep.kept += end - i;
                 if plan.is_none() {
                     self.paint.keep.unshifted_kept += end - i;
-                    self.paint.keep.frame_unshifted_hits =
-                        self.paint.keep.frame_unshifted_hits.saturating_add((end - i) as u64);
+                    self.paint.keep.pass_unshifted_hits =
+                        self.paint.keep.pass_unshifted_hits.saturating_add((end - i) as u64);
                 }
             }
             return None;
@@ -533,7 +574,7 @@ impl RuntimeCore {
             );
         }
         k.unshifted_kept += len;
-        k.frame_unshifted_hits = k.frame_unshifted_hits.saturating_add(len as u64);
+        k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
         self.finish_kept_copy(i, o, len, r.inst[0], bases[0], Some([0.0, 0.0]));
     }
 }

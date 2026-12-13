@@ -33,7 +33,7 @@ pub use rune_present::timing::stage::{
 pub(crate) use rune_present::timing::stage::{
     FrameStageScope, HostObservability, ObservationRegistration, ObservationSlot,
     OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, StageGuard, StageRegistration,
-    StageScopeGuard, WindowObservability, active, emit, mask_outer_scope,
+    StageScopeGuard, WindowObservability, active, emit, mask_outer_scope, obs_active,
 };
 
 /// Creates a `HostObservability` and installs Rune's text-stage hook whenever stage or

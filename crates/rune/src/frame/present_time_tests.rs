@@ -433,8 +433,19 @@ fn metal_log_tracks_scanout_cadence_and_gated_completed_present_times() {
     assert_eq!(delivered[2].present_dt_us, Some(32_000));
     assert_eq!(delivered[2].target_lag_us, Some(2_000));
 
+    // Early completion arriving before record_obs_submitted is retained and delivered once registered.
+    assert!(!log.record_presented_with(6, 100.076, || (now, 100.0)));
+    delivered.clear();
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert!(delivered.is_empty(), "early completion must wait for registration");
+    log.record_obs_submitted(6, 24, Some(now + Duration::from_millis(75)));
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].seq, 24);
+    assert_eq!(delivered[0].target_lag_us, Some(1_000));
+
     let sc = log.scanout_snapshot();
-    assert_eq!(sc.presented, 4);
+    assert_eq!(sc.presented, 5);
     assert_eq!(sc.bunched_under_2ms, 1);
     assert_eq!(sc.missed_over_1p5x, 1);
     assert_eq!(sc.metal_skipped_drawables, 1);

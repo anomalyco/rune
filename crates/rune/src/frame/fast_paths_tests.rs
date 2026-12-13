@@ -240,7 +240,10 @@ fn per_window_runtime_snapshots_isolate_producers_and_preserve_runecap_v1() {
 #[test]
 fn paint_keep_miss_reasons_collect_only_when_frame_gate_is_active() {
     let gate = FrameGate::new(false);
-    let mut app = App::new(spec()).on_frame_observation_when(gate.clone(), |_| {});
+    // Standalone stage hook without observation must NOT enable PaintKeep miss-reason tracking.
+    let mut app = App::new(spec())
+        .on_frame_stage(|_| {})
+        .on_frame_observation_when(gate.clone(), |_| {});
     let obs = new_host_observability(app.observability.take(), Some("pk"));
 
     let mut rt = Runtime::new(

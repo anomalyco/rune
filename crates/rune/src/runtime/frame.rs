@@ -424,16 +424,17 @@ impl RuntimeCore {
         );
     }
 
-    /// Updates cumulative `PaintKeepFastPathSnapshot` totals and classifies this frame's execution
-    /// path once `step_motion` and `cache_counts` have finalized.
+    /// Finalizes cumulative `PaintKeepFastPathSnapshot` totals and fills default execution-path
+    /// classification (`RetainedSplice`, `Commit`, or `PaintKeep`) when no specialized producer
+    /// (`ShapeSplice`, `IdlePaintSkip`, `DoubleBuildShape`, `RetainedRetry`) already claimed it.
     pub(super) fn finish_keep_frame_telemetry(
         &mut self,
         committed: bool,
+        retained_spliced: bool,
         paint_hits: u32,
         paint_misses: u32,
     ) {
         let passes = self.paint.keep.frame_paint_passes;
-        let retries = self.paint.keep.frame_retry_passes;
         let hits = u64::from(paint_hits);
         let misses = u64::from(paint_misses);
         let unshifted = if passes == 0 {
@@ -442,36 +443,21 @@ impl RuntimeCore {
             self.paint.keep.frame_unshifted_hits.min(hits)
         };
         let shifted = hits.saturating_sub(unshifted);
-        let shape_spliced = passes == 0
-            && paint_hits == 0
-            && !self.tree.nodes.is_empty()
-            && self.paint.fast.idle_stamp.is_some()
-            && self.motion.anim_sources() == 0;
         let k = &mut self.paint.keep;
         k.stats.hits = k.stats.hits.saturating_add(hits);
         k.stats.unshifted_hits = k.stats.unshifted_hits.saturating_add(unshifted);
         k.stats.shifted_hits = k.stats.shifted_hits.saturating_add(shifted);
         k.stats.misses = k.stats.misses.saturating_add(misses);
-        if passes == 0 {
-            if shape_spliced {
-                k.stats.shape_spliced_frames = k.stats.shape_spliced_frames.saturating_add(1);
-                k.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
-            } else {
-                k.stats.idle_skipped_frames = k.stats.idle_skipped_frames.saturating_add(1);
-                k.frame_exec_path = crate::frame::stage::FrameExecPath::IdlePaintSkip;
-            }
-        } else {
+        if passes > 0 {
             k.stats.frames_built = k.stats.frames_built.saturating_add(1);
-            if retries > 0 {
-                k.stats.retained_retry_frames = k.stats.retained_retry_frames.saturating_add(1);
-                k.frame_exec_path = crate::frame::stage::FrameExecPath::RetainedRetry;
-            } else if passes > 1 {
-                k.stats.double_build_frames = k.stats.double_build_frames.saturating_add(1);
-                k.frame_exec_path = crate::frame::stage::FrameExecPath::DoubleBuildShape;
-            } else if committed {
-                k.frame_exec_path = crate::frame::stage::FrameExecPath::Commit;
-            } else {
-                k.frame_exec_path = crate::frame::stage::FrameExecPath::PaintKeep;
+            if k.frame_exec_path == crate::frame::stage::FrameExecPath::Unknown {
+                k.frame_exec_path = if retained_spliced {
+                    crate::frame::stage::FrameExecPath::RetainedSplice
+                } else if committed {
+                    crate::frame::stage::FrameExecPath::Commit
+                } else {
+                    crate::frame::stage::FrameExecPath::PaintKeep
+                };
             }
         }
     }

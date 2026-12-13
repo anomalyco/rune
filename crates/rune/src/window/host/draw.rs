@@ -244,6 +244,7 @@ impl Host {
             self.clipboard.flush_core(self.app.rt_mut());
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
+        self.frame_reports.skipped(crate::FrameSkip::Timeout);
         self.meter.set_pacing(l.pacing_state(true));
     }
 

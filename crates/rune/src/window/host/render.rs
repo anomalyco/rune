@@ -280,7 +280,9 @@ impl FrameProfile {
 }
 
 mod prepare;
-pub(super) use prepare::prepare_window_render;
+#[cfg(test)]
+pub(super) use self::prepare::is_compositor_active;
+pub(super) use self::prepare::prepare_window_render;
 
 /// Outcome of encoding one window frame, separating compositor animation from actual GPU loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

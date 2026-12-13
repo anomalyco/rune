@@ -234,6 +234,7 @@ impl RuntimeCore {
             return false;
         }
         if self.try_splice_dirty_versioned_shapes() {
+            self.paint.keep.record_shape_splice();
             return true;
         }
         let was_idle = self.paint.fast.idle_stamp.is_some();
@@ -252,6 +253,8 @@ impl RuntimeCore {
         self.paint.advance_keep_frame();
         self.paint.keep.frame_hits = 0;
         self.paint.keep.frame_misses = 0;
+        self.paint.keep.frame_unshifted_hits = 0;
+        self.paint.keep.record_double_build_shape();
         let build_anim = self.build();
         if !self.motion.flights().is_empty() {
             let _ = self.paint.draw_text_flights(

@@ -407,22 +407,28 @@ fn display_link_stats_tracks_admissions_unclaims_skips_and_snapshot() {
 
     let t0 = crate::time::now();
     let mut stats = DisplayLinkStats::default();
-    stats.record_claim(Opportunity::Tick(t0), None, false);
+    // Skips while observation is disabled increment monotonic totals without queuing GateSkip.
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Stale), false, false);
+    let mut disabled_skips = Vec::new();
+    stats.drain_gate_skips(|code| disabled_skips.push(code));
+    assert!(disabled_skips.is_empty());
+
+    stats.record_claim(Opportunity::Tick(t0), None, false, true);
     assert_eq!(stats.last_pacing_code, FramePacingCode::Tick);
-    stats.record_claim(Opportunity::Now, None, false);
+    stats.record_claim(Opportunity::Now, None, false, true);
     assert_eq!(stats.last_pacing_code, FramePacingCode::RestedNow);
-    stats.record_claim(Opportunity::UrgentNow, None, false);
+    stats.record_claim(Opportunity::UrgentNow, None, false, true);
     assert_eq!(stats.last_pacing_code, FramePacingCode::UrgentNow);
-    stats.record_claim(Opportunity::Tick(t0), None, true);
+    stats.record_claim(Opportunity::Tick(t0), None, true, true);
     assert_eq!(stats.last_pacing_code, FramePacingCode::SlotRetry);
     stats.record_unclaim();
     assert_eq!(stats.last_pacing_code, FramePacingCode::QuietUnclaimed);
     stats.record_transactional();
 
-    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Stale), false);
-    stats.record_claim(Opportunity::Wait, Some(PacingSkip::SubmitGap), false);
-    stats.record_claim(Opportunity::Wait, Some(PacingSkip::TargetGap), false);
-    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Drain), false);
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Stale), false, true);
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::SubmitGap), false, true);
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::TargetGap), false, true);
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Drain), false, true);
     assert_eq!(stats.last_pacing_code, FramePacingCode::SkipDrain);
 
     let snap = stats.to_snapshot(42, Duration::from_micros(8_333), Duration::from_micros(16_667));
@@ -434,7 +440,7 @@ fn display_link_stats_tracks_admissions_unclaims_skips_and_snapshot() {
     assert_eq!(snap.admitted_urgent, 1);
     assert_eq!(snap.admitted_slot_retry, 1);
     assert_eq!(snap.quiet_unclaimed, 1);
-    assert_eq!(snap.display_link_skips_stale, 1);
+    assert_eq!(snap.display_link_skips_stale, 2);
     assert_eq!(snap.display_link_skips_submit_gap, 1);
     assert_eq!(snap.display_link_skips_target_gap, 1);
     assert_eq!(snap.display_link_skips_drain, 1);

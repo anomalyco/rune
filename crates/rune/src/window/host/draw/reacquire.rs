@@ -255,7 +255,6 @@ impl WindowFrame<'_> {
                     self.host
                         .frame_reports
                         .set_exec_path(crate::frame::stage::FrameExecPath::SkippedSlotBusy);
-                    self.host.frame_reports.deliver_gate_skip(pacing_code);
                     self.host.handle_macos_slot_pressure(
                         self.state.target,
                         self.state.urgent_admitted,
@@ -357,7 +356,7 @@ impl WindowFrame<'_> {
                 .host
                 .win
                 .as_ref()
-                .is_some_and(|l| l.native.settle_pace.get().deadline().is_some())
+                .is_some_and(|l| l.native.settle_pace.get().current_wake_deferred())
             {
                 crate::frame::stage::FramePacingCode::UnpacedDeferred
             } else {

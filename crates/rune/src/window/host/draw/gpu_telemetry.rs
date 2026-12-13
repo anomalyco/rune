@@ -286,15 +286,34 @@ fn poll_and_stash_gpu_times(host: &mut Host, mode: TimerPollMode) {
 /// Releases any lazily allocated GPU timestamp ring on idle event-loop turns as soon as perf
 /// observation turns off (for example when the monitor closes or freezes without another GPU draw).
 #[inline]
-pub(in crate::window::host) fn release_gpu_timer_if_unobserved(host: &mut Host) {
-    let unobserved = host.frame_reports.obs_fast_path_target().is_none();
+/// Syncs macOS `present_log` observation state and drains any completed `PresentedTime`
+/// samples on idle, quiet, or skipped turns so the last frame before rest is never stranded.
+#[inline]
+pub(in crate::window::host) fn drain_macos_present_time_if_observed(host: &mut Host) {
     #[cfg(target_os = "macos")]
-    if unobserved
-        && let Some(l) = host.win.as_ref()
-        && let Some(log) = l.native.present_log.as_ref()
     {
-        log.set_obs_active(false);
+        let observed = host.frame_reports.obs_fast_path_target().is_some();
+        if let Some(l) = host.win.as_ref()
+            && let Some(log) = l.native.present_log.as_ref()
+        {
+            if observed {
+                if let Some(p) = l.native.pacing.as_ref() {
+                    log.set_expected_period(p.hw_period());
+                }
+                log.set_obs_active(true);
+                log.drain_obs_presented(|pt| host.frame_reports.deliver_presented_time(pt));
+            } else {
+                log.set_obs_active(false);
+            }
+        }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = host;
+}
+
+pub(in crate::window::host) fn release_gpu_timer_if_unobserved(host: &mut Host) {
+    drain_macos_present_time_if_observed(host);
+    let unobserved = host.frame_reports.obs_fast_path_target().is_none();
     let has_timer = host
         .gpu
         .as_ref()
@@ -436,7 +455,8 @@ pub(in crate::window::host) fn sync_and_snapshot_pacing(
     Some(telemetry.build_pacing_snapshot(hw_period_us, effective_period_us))
 }
 
-/// Registers a submitted macOS drawable with `present_log` for gated `PresentedTime` delivery.
+/// Registers a submitted macOS drawable with `present_log` for gated `PresentedTime` delivery,
+/// arming `obs_active` first so frame 0 and synchronous completions are always correlated.
 #[cfg(target_os = "macos")]
 #[inline]
 pub(in crate::window::host) fn record_macos_submitted_present(
@@ -451,6 +471,10 @@ pub(in crate::window::host) fn record_macos_submitted_present(
     if let Some(l) = host.win.as_ref()
         && let Some(log) = l.native.present_log.as_ref()
     {
+        if let Some(p) = l.native.pacing.as_ref() {
+            log.set_expected_period(p.hw_period());
+        }
+        log.set_obs_active(true);
         log.record_obs_submitted(drawable_seq, frame_seq, target);
     }
 }

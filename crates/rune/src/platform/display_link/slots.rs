@@ -276,7 +276,12 @@ impl DisplayLink {
         let had_slot_retry = slot_retry.is_some();
         if !self.start() {
             let _ = self.core.take_urgent();
-            self.stats.record_claim(Opportunity::Now, None, had_slot_retry);
+            self.stats.record_claim(
+                Opportunity::Now,
+                None,
+                had_slot_retry,
+                crate::frame::stage::obs_active(),
+            );
             return (Opportunity::Now, false);
         }
         let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
@@ -305,7 +310,12 @@ impl DisplayLink {
             }
             None => self.core.claim_with_skip(tick, stale_tick, now),
         };
-        self.stats.record_claim(opportunity, skip, had_slot_retry);
+        self.stats.record_claim(
+            opportunity,
+            skip,
+            had_slot_retry,
+            crate::frame::stage::obs_active(),
+        );
         if opportunity.target().is_some() {
             self.last_claim = Some((rollback, consumed));
         }

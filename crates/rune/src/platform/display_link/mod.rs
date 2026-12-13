@@ -95,26 +95,35 @@ impl DisplayLinkStats {
         opp: Opportunity,
         skip: Option<PacingSkip>,
         slot_retry: bool,
+        observe_gate_skips: bool,
     ) {
         if let Some(reason) = skip {
             match reason {
                 PacingSkip::Stale => {
                     self.display_link_skips_stale = self.display_link_skips_stale.saturating_add(1);
-                    self.pending_gate_skips[0] = self.pending_gate_skips[0].saturating_add(1);
+                    if observe_gate_skips {
+                        self.pending_gate_skips[0] = self.pending_gate_skips[0].saturating_add(1);
+                    }
                 }
                 PacingSkip::SubmitGap => {
                     self.display_link_skips_submit_gap =
                         self.display_link_skips_submit_gap.saturating_add(1);
-                    self.pending_gate_skips[1] = self.pending_gate_skips[1].saturating_add(1);
+                    if observe_gate_skips {
+                        self.pending_gate_skips[1] = self.pending_gate_skips[1].saturating_add(1);
+                    }
                 }
                 PacingSkip::TargetGap => {
                     self.display_link_skips_target_gap =
                         self.display_link_skips_target_gap.saturating_add(1);
-                    self.pending_gate_skips[2] = self.pending_gate_skips[2].saturating_add(1);
+                    if observe_gate_skips {
+                        self.pending_gate_skips[2] = self.pending_gate_skips[2].saturating_add(1);
+                    }
                 }
                 PacingSkip::Drain => {
                     self.display_link_skips_drain = self.display_link_skips_drain.saturating_add(1);
-                    self.pending_gate_skips[3] = self.pending_gate_skips[3].saturating_add(1);
+                    if observe_gate_skips {
+                        self.pending_gate_skips[3] = self.pending_gate_skips[3].saturating_add(1);
+                    }
                 }
             }
         }

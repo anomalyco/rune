@@ -157,13 +157,32 @@ impl ObsPresentState {
         None
     }
 
-    fn drain_completed(&mut self, out: &mut [(u64, Option<Instant>); PACING_RING_CAP]) -> usize {
-        let count = self.completed_len;
-        for slot in out.iter_mut().take(count) {
-            *slot = self.completed[self.completed_head];
-            self.completed_head = (self.completed_head + 1) % PACING_RING_CAP;
+    fn newest_submitted_drawable(&self) -> Option<u64> {
+        if self.submitted_len == 0 {
+            return None;
         }
-        self.completed_len = 0;
+        let last = (self.submitted_head + self.submitted_len - 1) % OBS_SUBMITTED_CAP;
+        Some(self.submitted[last].0)
+    }
+
+    fn drain_ready_completed(
+        &mut self,
+        out: &mut [(u64, Option<Instant>); PACING_RING_CAP],
+    ) -> usize {
+        let Some(max_submitted) = self.newest_submitted_drawable() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        while self.completed_len > 0 && count < PACING_RING_CAP {
+            let entry = self.completed[self.completed_head];
+            if entry.0 > max_submitted {
+                break;
+            }
+            out[count] = entry;
+            self.completed_head = (self.completed_head + 1) % PACING_RING_CAP;
+            self.completed_len -= 1;
+            count += 1;
+        }
         count
     }
 }
@@ -396,7 +415,7 @@ impl Log {
         let mut ready_len = 0usize;
         {
             let mut pacing = crate::sync::lock_unpoisoned(&self.pacing);
-            let count = pacing.obs.drain_completed(&mut raw);
+            let count = pacing.obs.drain_ready_completed(&mut raw);
             for &(drawable_seq, shown_opt) in &raw[..count] {
                 let matched = pacing.obs.take_submitted(drawable_seq);
                 match shown_opt {
