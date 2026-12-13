@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -364,10 +363,16 @@ pub fn fadvise_willneed(file: &File, offset: u64, len: u64) {
 
 /// An open directory descriptor pinned to a verified `(st_dev, st_ino)` directory inode.
 pub struct VerifiedDir {
-    fd: OwnedFd,
+    fd: File,
 }
 
 impl VerifiedDir {
+    /// Returns the held pinned directory descriptor as a [`File`] for fd-relative locking such as
+    /// [`crate::tx::InstallLock::acquire_at`].
+    pub fn as_file(&self) -> &File {
+        &self.fd
+    }
+
     /// Walks ancestors, opens `path` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, and
     /// confirms `fstat(2)` matches `expected_parent_id`, `expected_uid`, and safe write bits.
     pub fn open_pinned(
@@ -385,7 +390,7 @@ impl VerifiedDir {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty()))
             .map_err(|e| format!("cannot open {}: {}", path.display(), io::Error::from(e)))?;
-        let dir = Self { fd };
+        let dir = Self { fd: File::from(fd) };
         dir.verify_pinned(path, expected_parent_id, expected_uid)?;
         Ok(dir)
     }
@@ -410,7 +415,7 @@ impl VerifiedDir {
                 path.display()
             ));
         }
-        Ok(Self { fd })
+        Ok(Self { fd: File::from(fd) })
     }
 
     /// Creates (if missing) and opens a strict `0700` user-owned subdirectory strictly relative
@@ -441,7 +446,7 @@ impl VerifiedDir {
                 format!("cannot set 0700 on private subdir: {}", io::Error::from(e))
             })?;
         }
-        Ok(Self { fd })
+        Ok(Self { fd: File::from(fd) })
     }
 
     /// Opens a direct non-symlink child directory via `openat(O_DIRECTORY | O_NOFOLLOW)` and
@@ -481,7 +486,7 @@ impl VerifiedDir {
                 name.to_string_lossy()
             ));
         }
-        Ok(Self { fd })
+        Ok(Self { fd: File::from(fd) })
     }
 
     /// Re-verifies via `fstat(2)` that this held descriptor still matches `expected_parent_id`.
