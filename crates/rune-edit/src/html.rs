@@ -3,22 +3,25 @@
 //! Supported elements:
 //! - Inline: `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<ins>`, `<s>`, `<del>`, `<strike>`,
 //!   `<a href="...">`, `<code>`, `<font color="...">`, CSS `style` attributes (`font-weight`,
-//!   `font-style`, `text-decoration`, `text-decoration-line`, `color`), and `<span data-pill="id">`
-//!   for [`Mark::Pill`].
+//!   `font-style`, `text-decoration`, `text-decoration-line`, `color`), `<span data-pill="id">`
+//!   for [`Mark::Pill`], and opt-in `<img src="..." alt="...">` mapping via [`HtmlOptions`].
 //! - Block: `<p>`, `<div>`, `<br>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<pre>`.
 //! - Stripped with content: `<script>`, `<style>`, `<head>`.
-//! - Unknown tags drop their wrapper and keep their text. Nothing is executed, and dangerous
-//!   link schemes (`javascript:`, `vbscript:`, `data:`) are rejected.
+//! - Unknown tags drop their wrapper and keep their text. Nothing is executed, dangerous link
+//!   schemes (`javascript:`, `vbscript:`, `data:`) are rejected, and active-script image schemes
+//!   (`javascript:`, `vbscript:`) are rejected on export.
 
 use super::Mark;
 
 pub(crate) mod color;
+mod options;
 mod parse;
 mod serialize;
 
+pub use options::{HtmlImage, HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL};
 pub(crate) use color::normalize_hex;
-pub(crate) use parse::parse_html;
-pub(crate) use serialize::serialize_html;
+pub(crate) use parse::parse_html_with;
+pub(crate) use serialize::serialize_html_with;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListKind {
@@ -114,6 +117,32 @@ pub(crate) fn decode_entities(input: &str) -> String {
     out
 }
 
+/// Safe URL check for `<img src="...">` on export: rejects empty/whitespace-only sources and
+/// active-script schemes (`javascript:`, `vbscript:`, case-insensitive after stripping control
+/// and whitespace characters, matching [`is_safe_href`]), while allowing `https:`, `http:`,
+/// `data:`, `blob:`, `cid:`, relative paths, and app-defined asset schemes.
+fn is_safe_img_src(url: &str) -> bool {
+    // Max rejected scheme is 10 bytes (`javascript`); an 11-byte stack buffer distinguishes longer
+    // schemes without heap allocation.
+    let mut scheme = [0u8; 11];
+    let mut scheme_len = 0usize;
+    let mut saw_any = false;
+    for c in url.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(64) {
+        saw_any = true;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') {
+            if scheme_len < scheme.len() {
+                scheme[scheme_len] = (c as u8).to_ascii_lowercase();
+                scheme_len += 1;
+            }
+        } else if c == ':' {
+            return !matches!(&scheme[..scheme_len], b"javascript" | b"vbscript");
+        } else {
+            return true;
+        }
+    }
+    saw_any
+}
+
 fn escape_html(s: &str, out: &mut String) {
     let mut last = 0;
     for (i, &b) in s.as_bytes().iter().enumerate() {
@@ -122,6 +151,30 @@ fn escape_html(s: &str, out: &mut String) {
             b'<' => "&lt;",
             b'>' => "&gt;",
             b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+}
+
+/// Escapes `s` for a double-quoted HTML attribute value: escapes `&`, `<`, `>`, `"`, and `'`,
+/// strips `\0`, and encodes `\t`, `\r`, and `\n` as numeric character references.
+fn escape_html_attr(s: &str, out: &mut String) {
+    let mut last = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            b'\0' => "",
+            b'\t' => "&#9;",
+            b'\r' => "&#13;",
+            b'\n' => "&#10;",
             _ => continue,
         };
         out.push_str(&s[last..i]);
