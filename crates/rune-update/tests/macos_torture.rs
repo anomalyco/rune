@@ -767,14 +767,45 @@ fn macos_cjk_bundle_path_install_on_quit_and_ready_adoption() {
             plat_other.apply_sync().is_err(),
             "apply_sync from a distinct updates_dir must contend with BundleTx DestDirLock"
         );
-        // Unrelated sibling bundle in the exact same parent directory must NEVER contend.
+        // Unrelated sibling bundle in the exact same parent directory must NEVER contend,
+        // while a fallback parent-LOCK_EX acquisition MUST contend with normal LOCK_SH holders.
         let sibling_app = root.join("SiblingApp.app");
         let _sibling_lock = rune_update::tx::macos::DestDirLock::acquire(&sibling_app, false)
             .expect("distinct bundle in same parent dir must not contend on DestDirLock");
+        let ro_lock_dir = root.join("ro-lock-dir");
+        std::fs::create_dir_all(&ro_lock_dir).unwrap();
+        std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(
+            rune_update::tx::macos::DestDirLock::acquire_with_lock_dir(
+                &app_dir,
+                &ro_lock_dir,
+                false
+            )
+            .is_err(),
+            "fallback parent LOCK_EX must contend while normal LOCK_SH holder is active"
+        );
+        std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o755)).ok();
         assert!(
             !InstallLock::lock_path_for(&sibling_app).unwrap().exists(),
             "sibling DestDirLock must leave zero lock dotfiles in parent dir"
         );
+    }
+    // Reverse direction: fallback parent LOCK_EX held -> normal path LOCK_SH must contend.
+    {
+        let ro_lock_dir = root.join("ro-lock-dir");
+        std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let fb_lock = rune_update::tx::macos::DestDirLock::acquire_with_lock_dir(
+            &app_dir,
+            &ro_lock_dir,
+            false,
+        )
+        .expect("fallback parent LOCK_EX succeeds when idle");
+        assert!(
+            rune_update::tx::macos::DestDirLock::acquire(&app_dir, false).is_err(),
+            "normal DestDirLock must contend while fallback parent LOCK_EX is held"
+        );
+        drop(fb_lock);
+        std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o755)).ok();
     }
     assert!(
         !app_parent_lock.exists(),
