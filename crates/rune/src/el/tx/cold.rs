@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
+use crate::el::{CopyImageCallback, PendingClipboardRead, PickRead};
 
 use super::{FocusAsk, FullScreenRequest, GpuResourcesRead, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
@@ -175,11 +175,8 @@ tx_cold_fields! {
             highlight_reads: Vec<crate::runtime::HighlightReadRequest>,
             /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
             subtree_captures: Vec<SubtreeCaptureRequest>,
-            clipboard_reads: Vec<ClipboardRead>,
-            primary_selection_reads: Vec<PrimarySelectionRead>,
-            clipboard_formats_reads: Vec<ClipboardFormatsRead>,
-            clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
-            primary_format_reads: Vec<(String, ClipboardFormatRead)>,
+            /// Pending general clipboard and primary-selection read requests in FIFO call order.
+            clipboard_reads: Vec<PendingClipboardRead>,
             frame_captures: Vec<crate::frame::capture::CaptureRequest>,
             after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
             /// One-shot `Tx::on_anim_complete(token, f)` callbacks latched into `MotionState`.

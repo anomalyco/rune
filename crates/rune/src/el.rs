@@ -77,8 +77,8 @@ pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Or
 pub(crate) use a11y::{A11y, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 pub(crate) use crate::clipboard::tx::{
-    ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, CopyImageFn,
-    FormatReadFn, FormatsFn, PrimaryReadFn, PrimarySelectionRead, ReadFn,
+    CopyImageCallback, CopyImageFn, FormatReadFn, FormatsFn, PendingClipboardRead, PrimaryReadFn,
+    ReadFn,
 };
 pub use crate::cursor::{Cursor, CursorImage};
 pub use crate::states::{StateAccess, StateRef};

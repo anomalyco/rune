@@ -966,7 +966,7 @@ fn complete_clipboard_read_apis_keep_input_waiting_and_commit_why_input_clear() 
     });
     let reqs = rt.take_clipboard_read_requests();
     assert_eq!(reqs.len(), 6);
-    assert!(rt.complete_clipboard_read(reqs[0].id, ClipboardContent::new("a")));
+    assert!(rt.complete_clipboard_read(reqs[0].id, crate::ClipboardContent::new("a")));
     assert!(rt.complete_clipboard_formats(reqs[1].id, vec!["text/plain".into()]));
     assert!(rt.complete_clipboard_format_read(reqs[2].id, Some(b"ok".to_vec())));
     assert!(rt.complete_primary_selection_read(reqs[3].id, Some("p".into())));

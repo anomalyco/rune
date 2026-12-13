@@ -497,3 +497,98 @@ fn use_clipboard_auto_drains_and_settles_all_five_read_kinds() {
     );
     assert_eq!(rt.state.primary_texts, vec![Some("mem-primary".to_owned())]);
 }
+
+#[test]
+fn single_update_interleaved_kinds_drain_in_exact_call_order() {
+    let mut rt = runtime();
+
+    // Queue mixed read kinds (including repeated kinds in non-grouped order) inside ONE Tx.
+    rt.update(|_, tx| {
+        tx.read_clipboard(|s: &mut State, c, _| {
+            s.order.push("c1");
+            s.contents.push(c.clone());
+        });
+        tx.clipboard_formats(|s: &mut State, fmts, _| {
+            s.order.push("f1");
+            s.formats.push(fmts);
+        });
+        tx.read_clipboard_format("application/x-interleaved", |s: &mut State, data, _| {
+            s.order.push("fmt1");
+            s.format_bytes.push(("fmt1", data));
+        });
+        tx.read_clipboard(|s: &mut State, c, _| {
+            s.order.push("c2");
+            s.contents.push(c.clone());
+        });
+        tx.read_primary_selection(|s: &mut State, text, _| {
+            s.order.push("p1");
+            s.primary_texts.push(text);
+        });
+        tx.read_primary_selection_format("text/plain;charset=utf-8", |s: &mut State, data, _| {
+            s.order.push("pfmt1");
+            s.format_bytes.push(("pfmt1", data));
+        });
+        tx.clipboard_formats_erased(|s, fmts, _| {
+            let s = s.downcast::<State>();
+            s.order.push("f2_erased");
+            s.formats.push(fmts);
+        });
+        tx.read_clipboard_erased(|s, c, _| {
+            let s = s.downcast::<State>();
+            s.order.push("c3_erased");
+            s.contents.push(c.clone());
+        });
+    });
+
+    let reqs = rt.take_clipboard_read_requests();
+    assert_eq!(reqs.len(), 8);
+    for pair in reqs.windows(2) {
+        assert!(pair[1].id > pair[0].id, "ids must strictly increase in single-Tx FIFO order");
+    }
+    let kinds: Vec<&ClipboardReadKind> = reqs.iter().map(|r| &r.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            &ClipboardReadKind::Content,
+            &ClipboardReadKind::Formats,
+            &ClipboardReadKind::Format { mime: "application/x-interleaved".into() },
+            &ClipboardReadKind::Content,
+            &ClipboardReadKind::PrimarySelection,
+            &ClipboardReadKind::PrimarySelectionFormat { mime: "text/plain;charset=utf-8".into() },
+            &ClipboardReadKind::Formats,
+            &ClipboardReadKind::Content,
+        ],
+    );
+
+    assert!(rt.complete_clipboard_read(reqs[0].id, ClipboardContent::new("first")));
+    assert!(rt.complete_clipboard_formats(reqs[1].id, vec!["text/plain".into()]));
+    assert!(rt.complete_clipboard_format_read(reqs[2].id, Some(b"interleaved".to_vec())));
+    assert!(rt.complete_clipboard_read(reqs[3].id, ClipboardContent::new("second")));
+    assert!(rt.complete_primary_selection_read(reqs[4].id, Some("prim".into())));
+    assert!(rt.complete_clipboard_format_read(reqs[5].id, Some(b"prim-utf8".to_vec())));
+    assert!(rt.complete_clipboard_formats(reqs[6].id, vec!["application/json".into()]));
+    assert!(rt.complete_clipboard_read(reqs[7].id, ClipboardContent::new("third")));
+
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.order,
+        vec!["c1", "f1", "fmt1", "c2", "p1", "pfmt1", "f2_erased", "c3_erased"],
+    );
+    assert_eq!(
+        rt.state.contents.iter().map(ClipboardContent::text).collect::<Vec<_>>(),
+        vec!["first", "second", "third"],
+    );
+    assert_eq!(
+        rt.state.formats,
+        vec![vec!["text/plain".to_owned()], vec!["application/json".to_owned()]],
+    );
+    assert_eq!(
+        rt.state.format_bytes,
+        vec![
+            ("fmt1", Some(b"interleaved".to_vec())),
+            ("pfmt1", Some(b"prim-utf8".to_vec())),
+        ],
+    );
+    assert_eq!(rt.state.primary_texts, vec![Some("prim".to_owned())]);
+    assert!(!rt.has_pending_input());
+}
