@@ -6,7 +6,7 @@ use crate::el::layout::el_cold_setters;
 mod types;
 
 pub(crate) use types::InputModelFlags;
-pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine};
+pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
 
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
@@ -110,6 +110,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         select_all_on_focus: false,
         drag_selection: true,
         accepts_text_drop: true,
+        multi_caret_click: MultiCaretClick::Off,
         read_only: false,
         local_only: false,
         selection_style: None,
@@ -239,6 +240,13 @@ impl El {
         /// with [`.drag_selection(false)`](El::drag_selection) to disable all built-in text
         /// drag-and-drop on a text field.
         [input(i)] accepts_text_drop(on: bool) => i.accepts_text_drop = on;
+        /// Configure modifier+click additive multi-caret placement and dragging on this
+        /// [`text_input`]. Accepts a [`MultiCaretClick`] mode or `bool` (`true` ->
+        /// [`MultiCaretClick::Primary`], `false` -> [`MultiCaretClick::Off`]).
+        ///
+        /// Defaults to [`MultiCaretClick::Off`]. Always suppressed on [`El::secure`] fields, touch
+        /// taps, and active IME composition.
+        [input(i)] multi_caret_click(mode: impl Into<MultiCaretClick>) => i.multi_caret_click = mode.into();
         /// Called after a focused field's text changes, with the updated model available.
         /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
         /// edited text while keeping the field's undo history, active IME composition, and caret.

@@ -60,6 +60,17 @@ impl Caret {
     }
 }
 
+/// Internal snapshot of one caret's full state (`anchor`, `focus`, vertical `column`, and bidi
+/// `affinity`), used to preserve existing carets across an additive pointer drag.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedCaret {
+    anchor: usize,
+    focus: usize,
+    column: Column,
+    affinity: parley::Affinity,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SecondaryCaret {
     pub(super) anchor: usize,
@@ -225,6 +236,107 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.column = Column::Free;
         self.affinity = parley::Affinity::Downstream;
+        self.normalize_carets();
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
+    }
+
+    /// Snapshots all active carets (primary followed by secondary) including vertical column and
+    /// bidi affinity, for restoring across an additive pointer drag.
+    #[doc(hidden)]
+    pub fn snapshot_carets(&self) -> Vec<SavedCaret> {
+        let mut out = Vec::with_capacity(1 + self.secondary.len());
+        out.push(SavedCaret {
+            anchor: Self::clamp_char_boundary(&self.text, self.anchor),
+            focus: Self::clamp_char_boundary(&self.text, self.focus),
+            column: self.column,
+            affinity: self.affinity,
+        });
+        for c in &self.secondary {
+            out.push(SavedCaret {
+                anchor: Self::clamp_char_boundary(&self.text, c.anchor),
+                focus: Self::clamp_char_boundary(&self.text, c.focus),
+                column: c.column,
+                affinity: c.affinity,
+            });
+        }
+        out
+    }
+
+    /// Removes an existing collapsed caret at `byte` when more than one caret is active.
+    ///
+    /// If the primary caret is removed, the last remaining secondary caret is promoted to primary
+    /// so at least one caret always remains. Returns `true` if a collapsed caret was removed.
+    #[doc(hidden)]
+    pub fn remove_collapsed_caret_at(&mut self, byte: usize) -> bool {
+        if self.secure || self.secondary.is_empty() {
+            return false;
+        }
+        self.sync_invariants();
+        self.normalize_carets();
+        if self.secondary.is_empty() {
+            return false;
+        }
+        let byte = Self::clamp_char_boundary(&self.text, byte);
+        if self.anchor == self.focus && self.focus == byte {
+            if let Some(promoted) = self.secondary.pop() {
+                self.anchor = promoted.anchor;
+                self.focus = promoted.focus;
+                self.column = promoted.column;
+                self.affinity = promoted.affinity;
+                self.typing = Typing::Inherited;
+                self.normalize_carets();
+                self.composition.forget_display_map_if_stale(self.text.len(), self.range());
+                return true;
+            }
+            return false;
+        }
+        if let Some(idx) = self.secondary.iter().position(|c| c.anchor == c.focus && c.focus == byte) {
+            self.secondary.remove(idx);
+            self.typing = Typing::Inherited;
+            self.normalize_carets();
+            return true;
+        }
+        false
+    }
+
+    /// Sets `(anchor, focus)` as the primary caret (with `affinity` when collapsed) and installs
+    /// `base` as secondary carets, then clamps, snaps, and merges overlaps via
+    /// [`Self::normalize_carets`].
+    ///
+    /// Preserves each `SavedCaret`'s `(anchor, focus, column, affinity)` so dragging an additive
+    /// caret across and back off an earlier caret restores it losslessly.
+    #[doc(hidden)]
+    pub fn set_primary_with_saved_carets(
+        &mut self,
+        anchor: usize,
+        focus: usize,
+        affinity: parley::Affinity,
+        base: &[SavedCaret],
+    ) {
+        if self.secure {
+            self.set_selection(anchor, focus);
+            return;
+        }
+        self.sync_invariants();
+        self.anchor = Self::clamp_char_boundary(&self.text, anchor);
+        self.focus = Self::clamp_char_boundary(&self.text, focus);
+        self.column = Column::Free;
+        self.affinity = if self.anchor == self.focus {
+            affinity
+        } else {
+            parley::Affinity::Downstream
+        };
+        self.secondary.clear();
+        self.secondary.reserve(base.len());
+        for c in base {
+            self.secondary.push(SecondaryCaret {
+                anchor: Self::clamp_char_boundary(&self.text, c.anchor),
+                focus: Self::clamp_char_boundary(&self.text, c.focus),
+                column: c.column,
+                affinity: c.affinity,
+            });
+        }
+        self.typing = Typing::Inherited;
         self.normalize_carets();
         self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
