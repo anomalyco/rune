@@ -10,7 +10,7 @@ use crate::app::WindowRequests;
 use crate::el::Tx;
 #[cfg(test)]
 use crate::runtime::{HostRuntime, Runtime};
-use crate::runtime::{AppDriver, RuntimeCore, Waker};
+use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
 
 mod typed;

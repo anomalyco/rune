@@ -566,11 +566,6 @@ impl Panel {
         Some(Panel { bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_mode: Cell::new(follow_mode), presence, wake, ordinary, panel, window: ns_window, view })
     }
 
-    /// On the primary screen (the one with the menu bar), in AppKit's bottom-left coordinates.
-    pub fn place(&self, at: crate::overlay::Placement, options: &OverlayOptions) {
-        self.place_sized(at, options, crate::ContentSizing::Fixed, crate::PointerEdgePolicy::Clamp);
-    }
-
     pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
         let Some((rect, sid)) = overlay_rect_on_sized(at, options, self.pinned_or_panel_screen(), sizing, policy) else { return };
         self.record_pinned_screen(sid);
