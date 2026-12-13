@@ -2,7 +2,7 @@
 //! snapshots (`Tx::virtual_document_selection`, `Tx::text_selection`, `El::on_selection_change`),
 //! resolving logical `(row_index, row_key, child_path, byte_offset)` endpoints without building
 //! intermediate offscreen rows.
-use super::{EndRef, offscreen_piece};
+use super::{EndRef, VirtualEnd, offscreen_piece};
 use crate::el::VirtualDocumentCopy;
 use crate::runtime::RuntimeCore;
 use crate::runtime::selectable::{
@@ -44,8 +44,122 @@ impl TreeState {
 }
 
 impl RuntimeCore {
-    /// Resolves the active non-empty selection's ordered logical endpoints when both ends lie
-    /// inside the same virtual list, without building any unmounted rows.
+    /// Enclosing virtual lists for `end`, ordered innermost-first, as `(list_node, VirtualEnd)`.
+    fn virtual_ancestors(&self, end: EndRef, offset: usize) -> Vec<(usize, VirtualEnd)> {
+        let mut out = Vec::new();
+        match end {
+            EndRef::Mounted(i) => {
+                let mut cur = i;
+                while let Some(p) = self.tree.nodes[cur].parent() {
+                    if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str())
+                        && let Some(row_key) = self.tree.nodes[cur].key.as_deref()
+                        && let Some(row_index) = v.index_of(row_key)
+                    {
+                        let row_path = self.tree.nodes[cur].path.as_str();
+                        let rel_path = if i == cur {
+                            Some(String::new())
+                        } else {
+                            self.tree.nodes[i]
+                                .path
+                                .strip_prefix(row_path)
+                                .and_then(|r| r.strip_prefix('/'))
+                                .map(str::to_owned)
+                        };
+                        if let Some(rel_path) = rel_path {
+                            out.push((
+                                p,
+                                VirtualEnd {
+                                    list_path: self.tree.nodes[p].path.to_string(),
+                                    row_key: row_key.to_owned(),
+                                    row_index,
+                                    rel_path,
+                                    offset,
+                                },
+                            ));
+                        }
+                    }
+                    cur = p;
+                }
+            }
+            EndRef::Offscreen(vi, ti) => {
+                let t = self.offscreen_text(vi, ti);
+                let Some(list_node) = self.selection_live(&t.list_path) else {
+                    return out;
+                };
+                let row_index = self
+                    .commit
+                    .virtuals
+                    .get(&t.list_path)
+                    .and_then(|v| v.index_of(&t.row_key))
+                    .unwrap_or(t.row_index);
+                out.push((
+                    list_node,
+                    VirtualEnd {
+                        list_path: t.list_path.clone(),
+                        row_key: t.row_key.clone(),
+                        row_index,
+                        rel_path: t.rel_path.clone(),
+                        offset,
+                    },
+                ));
+                let mut cur = list_node;
+                while let Some(p) = self.tree.nodes[cur].parent() {
+                    if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str())
+                        && let Some(row_key) = self.tree.nodes[cur].key.as_deref()
+                        && let Some(outer_row_index) = v.index_of(row_key)
+                    {
+                        let row_path = self.tree.nodes[cur].path.as_str();
+                        if let Some(rel_path) = t
+                            .path
+                            .strip_prefix(row_path)
+                            .and_then(|r| r.strip_prefix('/'))
+                            .map(str::to_owned)
+                        {
+                            out.push((
+                                p,
+                                VirtualEnd {
+                                    list_path: self.tree.nodes[p].path.to_string(),
+                                    row_key: row_key.to_owned(),
+                                    row_index: outer_row_index,
+                                    rel_path,
+                                    offset,
+                                },
+                            ));
+                        }
+                    }
+                    cur = p;
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves `first_end` and `last_end` against their nearest common enclosing virtual list.
+    fn common_virtual_ends(
+        &self,
+        first_end: EndRef,
+        first_byte: usize,
+        last_end: EndRef,
+        last_byte: usize,
+    ) -> Option<(usize, VirtualEnd, VirtualEnd)> {
+        let anc_a = self.virtual_ancestors(first_end, first_byte);
+        if anc_a.is_empty() {
+            return None;
+        }
+        let anc_b = self.virtual_ancestors(last_end, last_byte);
+        if anc_b.is_empty() {
+            return None;
+        }
+        for (ln, va) in anc_a {
+            if let Some((_, vb)) = anc_b.iter().find(|(ln_b, _)| *ln_b == ln) {
+                return Some((ln, va, vb.clone()));
+            }
+        }
+        None
+    }
+
+    /// Resolves the active non-empty selection's ordered logical endpoints against the nearest
+    /// common enclosing virtual list, without building any unmounted rows.
     fn resolve_virtual_document_ends(&self) -> Option<ResolvedVirtualEnds> {
         if self.commit.virtuals.is_empty() {
             return None;
@@ -109,12 +223,7 @@ impl RuntimeCore {
         };
         let first_byte = raw_first.min(self.end_content(first_end).len());
         let last_byte = raw_last.min(self.end_content(last_end).len());
-        let va = self.virtual_end_of(first_end, first_byte)?;
-        let vb = self.virtual_end_of(last_end, last_byte)?;
-        if va.list_path != vb.list_path {
-            return None;
-        }
-        let list_node = self.selection_live(&va.list_path)?;
+        let (list_node, va, vb) = self.common_virtual_ends(first_end, first_byte, last_end, last_byte)?;
         let inner_selection_copy = matches!((first_end, last_end), (EndRef::Mounted(i0), EndRef::Mounted(i1))
             if std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent())
                 .take_while(|&p| p != list_node)
@@ -158,6 +267,14 @@ impl RuntimeCore {
     /// True when the already-mounted or pinned endpoint rows contain any non-empty selectable
     /// group text strictly between `first_end` and `last_end`. Never builds unmounted rows.
     fn has_group_text_between_endpoints(&self, list_node: usize, first_end: EndRef, last_end: EndRef) -> bool {
+        let list_path = self.tree.nodes[list_node].path.as_str();
+        let nested_offscreen = [first_end, last_end].into_iter().any(|e| match e {
+            EndRef::Offscreen(vi, ti) => self.offscreen_text(vi, ti).list_path != list_path,
+            EndRef::Mounted(_) => false,
+        });
+        if nested_offscreen {
+            return self.has_selectable_text_between(None, first_end, last_end);
+        }
         let Some(g_path) = self.end_group_path(first_end) else {
             return false;
         };
@@ -203,18 +320,13 @@ impl RuntimeCore {
         check(first_end) || check(last_end)
     }
 
-    /// Enclosing `El::virtual_document_copy` revision when both `first` and `last` belong to the
-    /// same virtual list under one.
+    /// Enclosing `El::virtual_document_copy` revision when `first` and `last` share a common
+    /// enclosing virtual list under one.
     pub(super) fn virtual_document_copy_revision_for(&self, first: EndRef, last: EndRef) -> Option<u64> {
         if self.commit.virtuals.is_empty() {
             return None;
         }
-        let va = self.virtual_end_of(first, 0)?;
-        let vb = self.virtual_end_of(last, 0)?;
-        if va.list_path != vb.list_path {
-            return None;
-        }
-        let list_node = self.selection_live(&va.list_path)?;
+        let (list_node, _, _) = self.common_virtual_ends(first, 0, last, 0)?;
         let (_, provider) = self.tree.virtual_document_copy_provider(list_node)?;
         Some(provider.revision)
     }

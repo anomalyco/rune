@@ -184,3 +184,64 @@ fn no_anchor_rows_are_preserved_across_rekey_and_skipped_for_anchoring() {
     assert_eq!(anchor, None);
     assert!(!v.replaced_view(), "visible rows survived even with list-level no_anchor");
 }
+
+#[test]
+fn shared_viewport_tail_unpins_sets_passed_and_unmounts_past_overscan() {
+    let mut v = VirtualList {
+        viewport: 100.0,
+        indexed: true,
+        sole_scroll_child: false,
+        ..Default::default()
+    };
+    v.set_estimate(20.0);
+    v.set_overscan(clamp_virtual_overscan(1.0, 0.5));
+    v.set_keys((0..50).map(|i| format!("r{i}")).collect(), 0, None);
+    assert_eq!(v.extent(), 1000.0);
+
+    // Without trailing content, a non-sole list at the bottom stays pinned to its own end.
+    v.tail = 0.0;
+    assert_eq!(v.locate(0.0, true), (0.0, true));
+    assert!(!v.passed());
+
+    // Modest trailing content (< viewport) unpins at `extent + tail - viewport` without passing.
+    v.tail = 60.0;
+    assert_eq!(v.locate(0.0, true), (960.0, false));
+    assert!(!v.passed());
+    v.select(960.0, false, None);
+    assert!(!v.range.is_empty());
+
+    // Trailing content >= viewport marks the list passed; within overscan it still mounts tail rows.
+    v.tail = 140.0;
+    let (off_near, pin_near) = v.locate(0.0, true);
+    assert_eq!((off_near, pin_near), (1040.0, false));
+    assert!(v.passed());
+    v.select(off_near, pin_near, None);
+    assert!(!v.range.is_empty() && v.range.end == 50);
+    assert!(!v.needs_window(off_near, pin_near), "still inside overscan: no eviction yet");
+    assert!(!v.viewport_uncovered(off_near, pin_near));
+
+    // Once trailing content pushes the viewport past overscan (1000 + 350 - 100 = 1250, lo = 1150 > 1000),
+    // needs_window() requests eviction even before locate() flips `passed`, and select() unmounts all rows.
+    v.tail = 350.0;
+    let (off_pre, pin_pre) = v.at(0.0, true);
+    assert_eq!((off_pre, pin_pre), (1250.0, false));
+    assert!(
+        v.needs_window(off_pre, pin_pre),
+        "needs_window must request eviction while rows remain mounted past overscan"
+    );
+    let (off_far, pin_far) = v.locate(0.0, true);
+    assert_eq!((off_far, pin_far), (1250.0, false));
+    assert!(v.passed());
+    assert!(v.needs_window(off_far, pin_far));
+    v.select(off_far, pin_far, None);
+    assert!(v.range.is_empty(), "scrolled past overscan must unmount all rows: {:?}", v.range);
+    assert!(!v.needs_window(off_far, pin_far), "evicted empty window must not keep requesting remounts");
+    assert!(!v.viewport_uncovered(off_far, pin_far));
+    assert_eq!(v.unfilled(off_far, pin_far), 0);
+    assert!(v.visible_rows_with_inset(0.0, true, 0.0, 0.0).overlapping.is_empty());
+
+    // A sole scroll child ignores tail and stays pinned.
+    v.sole_scroll_child = true;
+    assert_eq!(v.locate(0.0, true), (0.0, true));
+    assert!(!v.passed());
+}

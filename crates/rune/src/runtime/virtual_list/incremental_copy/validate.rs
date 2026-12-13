@@ -1,6 +1,9 @@
 use std::hash::{Hash, Hasher};
 
-use super::{EndRef, EndpointId, RuntimeCore, SelectionCopyInvalidated, SelectionCopyJob, VirtualSpanState};
+use super::{
+    EndRef, EndpointId, MultiVirtualSpanState, RuntimeCore, SelectionCopyInvalidated,
+    SelectionCopyJob, VirtualSpanState,
+};
 
 type ValidEnds = (EndRef, EndRef, EndRef, usize, EndRef, usize);
 
@@ -58,6 +61,57 @@ impl RuntimeCore {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
         st.cached_r0 = r0;
+        st.last_validated_commit = self.commit.commits;
+        Ok(())
+    }
+
+    pub(super) fn validate_multi_span_keys(
+        &self,
+        st: &mut MultiVirtualSpanState,
+        expected_doc_rev: Option<u64>,
+    ) -> Result<(), SelectionCopyInvalidated> {
+        if self.selection_live(&st.group_path).is_none() {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
+        if self.commit.commits == st.last_validated_commit {
+            for seg in &st.segments {
+                let Some(v) = self.commit.virtuals.get(seg.list_path.as_ref()) else {
+                    return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+                };
+                if seg.cached_r0 + seg.total_rows > v.keys.len() {
+                    return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+                }
+            }
+            return Ok(());
+        }
+        let single_seg = st.segments.len() == 1;
+        for seg in &mut st.segments {
+            let Some(v) = self.commit.virtuals.get(seg.list_path.as_ref()) else {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            };
+            let (Some(r0), Some(r1)) = (v.index_of(&seg.first_row_key), v.index_of(&seg.last_row_key)) else {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            };
+            if r0 > r1
+                || r1 - r0 + 1 != seg.total_rows
+                || (!seg.first_in_list && r0 != 0)
+                || (!seg.last_in_list && r1 + 1 != v.keys.len())
+                || hash_keys(&v.keys[r0..=r1]) != seg.keys_hash
+            {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            }
+            let Some(list_node) = self.selection_live(&seg.list_path) else {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            };
+            if single_seg
+                && seg.first_in_list
+                && seg.last_in_list
+                && self.tree.virtual_document_copy_provider(list_node).map(|(_, p)| p.revision) != expected_doc_rev
+            {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            }
+            seg.cached_r0 = r0;
+        }
         st.last_validated_commit = self.commit.commits;
         Ok(())
     }
