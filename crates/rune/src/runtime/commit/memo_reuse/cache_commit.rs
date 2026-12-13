@@ -2,6 +2,67 @@
 
 use super::*;
 
+/// Rebases a flattened memo or virtual-list span whose root moved as a single-node `same_path`
+/// spine `ReusedSpan` during `CommitKind::Remount` (such as unpinned deferred overscan fill or a
+/// scroll window shift inside an enclosing `region`), recomputing its preorder bounds and flags.
+///
+/// Rejects subtrees without a `virtual_list` (or non-list roots when `require_root_list` is true)
+/// and any subtree where a freshly emitted child sits directly under a reused non-`virtual_list`
+/// node (such as an isolated `CommitKind::Retained` splice).
+fn rebase_spine_split_flat(
+    flat: &mut FlattenedMemo,
+    span: &ReusedSpan,
+    nodes: &[Node],
+    reused: &[ReusedSpan],
+    new_sorted: bool,
+    require_root_list: bool,
+) -> bool {
+    if !span.same_path || span.old_start != flat.start || span.len != 1 {
+        return false;
+    }
+    let new_start = span.new_start;
+    if new_start >= nodes.len() || nodes[new_start].id != flat.root_id {
+        return false;
+    }
+    if require_root_list && !nodes[new_start].virtual_list() {
+        return false;
+    }
+    let mut new_end = new_start + 1;
+    while new_end < nodes.len() && nodes[new_end].parent().is_some_and(|p| p >= new_start) {
+        new_end += 1;
+    }
+    let slice = &nodes[new_start..new_end];
+    if !require_root_list && !slice.iter().any(Node::virtual_list) {
+        return false;
+    }
+    let in_reused = |idx: usize| -> bool {
+        if new_sorted {
+            let pos = reused.partition_point(|s| s.new_start <= idx);
+            pos > 0 && idx < reused[pos - 1].new_start + reused[pos - 1].len
+        } else {
+            reused
+                .iter()
+                .any(|s| (s.new_start..s.new_start + s.len).contains(&idx))
+        }
+    };
+    for (offset, n) in slice.iter().enumerate().skip(1) {
+        let idx = new_start + offset;
+        if !in_reused(idx)
+            && let Some(p) = n.parent()
+            && p >= new_start
+            && in_reused(p)
+            && !nodes[p].virtual_list()
+        {
+            return false;
+        }
+    }
+    flat.start = new_start;
+    flat.len = new_end - new_start;
+    flat.last_id = nodes[new_end - 1].id;
+    flat.flags = FlattenedMemo::slice_flags(slice);
+    true
+}
+
 impl crate::memo::MemoCache {
     /// Updates flattened subtree spans once `apply` installs `nodes` (`0..present_len`).
     /// `None` when `relayout` reused the previous commit's node array in place.
@@ -51,7 +112,12 @@ impl crate::memo::MemoCache {
                         .windows(2)
                         .all(|w| w[0].old_start + w[0].len <= w[1].old_start)
                 );
-                let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
+                let present_nodes = &nodes[..present_len.min(nodes.len())];
+                let new_sorted = reused
+                    .windows(2)
+                    .all(|w| w[0].new_start + w[0].len <= w[1].new_start);
+                let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>,
+                              require_root_list: bool| {
                     if map.is_empty() {
                         return;
                     }
@@ -62,7 +128,14 @@ impl crate::memo::MemoCache {
                         }
                         let span = &reused[idx - 1];
                         if flat.start + flat.len > span.old_start + span.len {
-                            return false;
+                            return rebase_spine_split_flat(
+                                flat,
+                                span,
+                                present_nodes,
+                                &reused,
+                                new_sorted,
+                                require_root_list,
+                            );
                         }
                         if span.new_start != span.old_start {
                             flat.start = span.new_start + (flat.start - span.old_start);
@@ -74,8 +147,8 @@ impl crate::memo::MemoCache {
                         true
                     });
                 };
-                rebase(&mut self.flattened);
-                rebase(&mut self.flattened_lists);
+                rebase(&mut self.flattened, false);
+                rebase(&mut self.flattened_lists, true);
                 siblings::rebase_flattened_siblings(&mut self.flattened_siblings, &reused);
             }
         }

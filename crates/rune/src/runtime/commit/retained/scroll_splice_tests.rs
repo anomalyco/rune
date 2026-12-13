@@ -814,6 +814,11 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
             virt_view, (300.0, 200.0), Env::new(true, 1.0),
         );
         rt.frame(0.0);
+        for _ in 0..12 {
+            if !rt.frame(DT) {
+                break;
+            }
+        }
         rt.update_retained(|s, tx| {
             s.active = true;
             tx.instant();
