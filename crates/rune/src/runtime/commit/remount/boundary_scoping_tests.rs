@@ -848,3 +848,115 @@ fn unkeyed_scrollport_admits_bounded_remount_with_unrelated_frozen_text_sibling(
         assert_eq!(rt_cand.stats.layout_commit_kind, Some("remount_bounded"));
     }
 }
+
+#[test]
+fn fallback_remount_restores_and_reindexes_clamped_anchored_fit_popover_on_resize() {
+    struct NoopItems(std::cell::Cell<u64>);
+    impl crate::VirtualItems for NoopItems {
+        fn version(&self) -> u64 { self.0.get() }
+        fn keys(&self) -> Vec<String> { vec!["vi-0".to_owned()] }
+        fn build(&self, key: &str) -> El { row().w_full().h(20.0).child(text(key.to_owned())) }
+    }
+    struct App { items: std::rc::Rc<NoopItems> }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                400,
+                28.0,
+                |_: &App, i| Cow::Owned(format!("r-{i}")),
+                |_: &App, i| {
+                    row()
+                        .w_full()
+                        .h(if i % 3 == 0 { 44.0 } else { 28.0 })
+                        .child(text(format!("Row {i}")).font(TextStyle::new(13.0, 400.0)))
+                },
+            );
+        let main = col().key("main-pane").grow(1.0).min_w(0.0).h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .h(220.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("noop-items")
+                        .w_full()
+                        .virtual_items(std::rc::Rc::clone(&s.items) as std::rc::Rc<dyn crate::VirtualItems>),
+                )
+                .child(list),
+        );
+        let sibling = col()
+            .key("sibling-pane")
+            .w(220.0)
+            .h_full()
+            .child(el().key("sib-btn").size(80.0, 24.0).fill(Color::WHITE))
+            .child(
+                col()
+                    .key("sib-pop")
+                    .size(120.0, 400.0)
+                    .fill(Color::WHITE)
+                    .anchored_fit("sib-btn", Side::Bottom, Align::Start, 4.0)
+                    .child(text("Popover").key("sib-pop-lbl")),
+            );
+        row().w_full().h_full().children([main, sibling])
+    }
+
+    let items = std::rc::Rc::new(NoopItems(std::cell::Cell::new(1)));
+    let mut rt = Runtime::new(App { items: std::rc::Rc::clone(&items) }, view, (640.0, 300.0), Env::new(true, 1.0));
+    rt.set_wheel_glide(false);
+    rt.set_remount_layout_boundary(false);
+    rt.frame(0.0);
+    while rt.frame(DT) {}
+
+    let pop_idx = |rt: &Runtime<App>| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sib-pop")).expect("sib-pop")
+    };
+    let old_pop_idx = pop_idx(&rt);
+    assert!(rect_of(&rt, "sib-pop")[3] < 300.0, "popover starts clamped in 300pt viewport");
+    assert!(rt.core().commit.reuse.above_fit_styles.iter().any(|&(i, _)| i == old_pop_idx));
+
+    // 1. Scroll through full-remount fallback solve() (`apply_remount_plan` fallback path).
+    let (remounts0, rebuilds0) = (rt.stats.remounts, rt.stats.rebuilds);
+    let mut index_shifted = false;
+    for _ in 0..10 {
+        rt.wheel(200.0, 120.0, -140.0);
+        rt.frame(DT);
+        let cur = pop_idx(&rt);
+        index_shifted |= cur != old_pop_idx;
+        assert!(
+            rt.core().commit.reuse.above_fit_styles.iter().any(|&(i, _)| i == cur),
+            "fallback remount solve() must preserve and reindex sib-pop ({old_pop_idx} -> {cur})",
+        );
+    }
+    while rt.frame(DT) {}
+    assert!(index_shifted && rt.stats.remounts > remounts0 && rt.stats.rebuilds == rebuilds0);
+    assert_eq!(rt.stats.layout_commit_kind, Some("remount_full"));
+
+    // 2. Empty-plan remount (`finish_empty_remount` fallback solve()) with clamped popover.
+    rt.set_remount_layout_boundary(true);
+    let remounts1 = rt.stats.remounts;
+    items.0.set(2);
+    rt.frame(DT);
+    assert!(rt.stats.remounts > remounts1 && rt.stats.rebuilds == rebuilds0);
+    let cur_after_empty = pop_idx(&rt);
+    assert!(
+        rt.core().commit.reuse.above_fit_styles.iter().any(|&(i, _)| i == cur_after_empty),
+        "finish_empty_remount fallback solve() must preserve sib-pop authored style",
+    );
+
+    // 3. Resize to 520pt: Relayout must expand sib-pop back to its authored 400pt height.
+    let relayouts0 = rt.stats.relayouts;
+    rt.set_viewport((640.0, 520.0), 1.0);
+    rt.frame(DT);
+    while rt.frame(DT) {}
+    assert!(rt.stats.relayouts > relayouts0 && rt.stats.rebuilds == rebuilds0);
+    let restored_h = rect_of(&rt, "sib-pop")[3];
+    assert!(
+        (restored_h - 400.0).abs() <= 1e-3,
+        "clamped popover must expand back to 400pt after fallback remounts, got {restored_h}",
+    );
+    assert!(rt.core().commit.reuse.above_fit_styles.is_empty());
+}

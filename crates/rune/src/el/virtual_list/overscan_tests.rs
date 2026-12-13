@@ -586,3 +586,46 @@ fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
     assert!(!v.needs_window(offset, false), "list settles idle after Frame 1");
     assert_eq!(v.unfilled(offset, false), 0);
 }
+
+#[test]
+fn large_custom_overscan_covered_jump_burst_recovers_within_fill_budget() {
+    // Viewport 200 pt, 20 pt rows (10 rows/vp), custom (8.0, 7.5) overscan (80 rows/side).
+    let mut v = VirtualList { viewport: 200.0, indexed: true, ..Default::default() };
+    v.set_estimate(20.0);
+    v.set_overscan(clamp_virtual_overscan(8.0, 7.5));
+    v.set_keys((0..1000).map(|i| format!("r{i}")).collect(), 0, None);
+    v.select(0.0, false, None);
+    v.commit_mounted();
+    assert_eq!(v.range, 0..90);
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+
+    // Covered 7.5-viewport jump: visible rows 75..85 stay inside 0..90 (`!viewport_uncovered`),
+    // while trailing buffer falls to 0.5 vp < buffer_floor (1.0 vp). `low_buffer` must keep
+    // burst recovery active in `scroll_fill` so full 8.0 vp overscan completes well inside
+    // `FILL_FRAMES` (12).
+    let jump = 7.5 * 200.0;
+    assert!(!v.viewport_uncovered(jump, false));
+    assert!(v.needs_window(jump, false));
+
+    let mut passes = 0usize;
+    while v.needs_window(jump, false) {
+        let shown = std::mem::take(&mut v.shown);
+        v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+        v.shown = shown;
+        v.commit_mounted();
+        passes += 1;
+        if passes == 1 {
+            assert_eq!(
+                v.overscan_fill(),
+                OverscanFill::Deferred { pinned: false },
+                "covered low-buffer jump under throttled (8.0, 7.5) overscan must arm Deferred",
+            );
+        }
+        assert!(passes <= 12, "covered (8.0, 7.5) burst recovery must finish in <= 12 passes, stuck at {:?}", v.range);
+    }
+    assert!(passes <= 6, "covered 7.5-vp jump should converge in <= 6 passes, took {passes}");
+    assert_eq!(v.range, 0..165);
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+    assert!(!v.has_deferred_overscan_fill());
+    assert!(!v.needs_window(jump, false));
+}

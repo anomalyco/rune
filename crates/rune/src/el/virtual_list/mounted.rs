@@ -208,11 +208,13 @@ impl VirtualList {
                         && (offset - (pad + self.row_end(cur.start.min(rows)))) < buffer_floor)
                         || (cur.end < full_end
                             && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor));
-                scroll_fill = uncovered;
-                let cap = if uncovered || low_buffer || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
+                let burst = uncovered || low_buffer;
+                let cap = if burst || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
                 if cap >= overscan_vp {
+                    scroll_fill = false;
                     (full_start, full_end)
                 } else {
+                    scroll_fill = burst;
                     let budget_px = vp * f64::from(cap);
                     self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
                 }

@@ -27,6 +27,27 @@ fn build_indexed_row(
     row
 }
 
+/// Restores authored unclamped styles for previously clamped `anchored_fit` overlays (reindexed
+/// through `old_to_new`) before a full-root remount `solve()` so `fit_anchored` re-evaluates them
+/// against current anchor positions and re-records `above_fit_styles` for future `Relayout`s.
+fn restore_above_fit_for_full_solve(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    old_to_new: &[u32],
+    above_fit_styles: &[(usize, CompactStyle)],
+) {
+    for &(old_idx, ref orig_style) in above_fit_styles {
+        let Some(&new_idx_u32) = old_to_new.get(old_idx) else { continue };
+        if new_idx_u32 == u32::MAX { continue; }
+        let Some(n) = nodes.get(new_idx_u32 as usize) else { continue };
+        taffy.set_style_and_mark_ancestors(
+            n.taffy,
+            orig_style.clone(),
+            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
+        );
+    }
+}
+
 const EMPTY_ROLE_IN_SCOPE: u8 = 1 << 0;
 const EMPTY_ROLE_ANCESTOR: u8 = 1 << 1;
 const EMPTY_ROLE_PORTAL: u8 = 1 << 2;
@@ -184,8 +205,6 @@ impl Measurement<'_> {
             None,
             None,
         );
-        old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
         taffy.finish_flatten();
 
         let root_id = nodes[0].taffy;
@@ -234,11 +253,15 @@ impl Measurement<'_> {
                             .map(|p| nodes[p].taffy),
                     );
                 }
+                restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
                 self.solve(text, taffy, root_id, nodes, &reused)
             }
         } else {
+            restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
             self.solve(text, taffy, root_id, nodes, &reused)
         };
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, false, None) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
@@ -668,10 +691,12 @@ impl Measurement<'_> {
                             );
                         }
                     }
+                    restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
                     self.solve(text, taffy, root_id, nodes, &reused)
                 }
             }
         } else {
+            restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
