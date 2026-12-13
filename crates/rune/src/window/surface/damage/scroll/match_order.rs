@@ -82,6 +82,134 @@ fn keep_monotonic_pairs(s: &mut ScrollScratch) {
     s.pairs.truncate(write);
 }
 
+/// Bounded lookahead windows for the O(N) monotonic two-pointer matcher before falling back to
+/// sorted indexing on non-monotonic gaps.
+const RESYNC_INITIAL: usize = 512;
+const RESYNC_MID: usize = 64;
+const RESYNC_DIAG: usize = 64;
+
+#[inline]
+fn try_monotonic_pair(
+    old_inst: &Instance,
+    new_inst: &Instance,
+    dx: i32,
+    dy: i32,
+    init_dst: [u32; 4],
+    size: (u32, u32),
+) -> Option<MatchKind> {
+    if old_inst.kind() == Some(Kind::LayerEnd) || new_inst.kind() == Some(Kind::LayerEnd) {
+        return None;
+    }
+    if moved_by(new_inst, old_inst, dx, dy) {
+        let in_dst = bounds(new_inst, size).is_some_and(|b| intersect_rect(b, init_dst).is_some());
+        return in_dst.then_some(MatchKind::Shifted);
+    }
+    if bytemuck::bytes_of(old_inst) == bytemuck::bytes_of(new_inst) {
+        let in_dst = bounds(new_inst, size).is_some_and(|b| intersect_rect(b, init_dst).is_some());
+        return (!in_dst).then_some(MatchKind::Stationary);
+    }
+    None
+}
+
+/// Sorted `by_key` / `by_exact` / `by_flat` matcher over a sub-range `(old_range, new_range)`.
+/// Evaluates `in_dst` first so `by_exact` (or `by_key`) is skipped whenever the preferred match
+/// already hits cleanly.
+#[allow(clippy::too_many_arguments)]
+fn match_gap_sorted(
+    old: &[Instance],
+    new: &[Instance],
+    old_range: std::ops::Range<usize>,
+    new_range: std::ops::Range<usize>,
+    dx: i32,
+    dy: i32,
+    init_dst: [u32; 4],
+    size: (u32, u32),
+    s: &mut ScrollScratch,
+) {
+    if old_range.is_empty() || new_range.is_empty() {
+        return;
+    }
+    s.by_key.clear();
+    s.by_exact.clear();
+    s.by_flat.clear();
+    for (i, inst) in old.iter().enumerate().take(old_range.end).skip(old_range.start) {
+        if inst.kind() == Some(Kind::LayerEnd) {
+            continue;
+        }
+        s.by_key.push((hash_noclip(inst), i as u32));
+        s.by_exact.push((hash(inst), i as u32));
+        if is_scroll_opaque_rect(inst) {
+            s.by_flat.push((hash_scroll_flat_style(inst), i as u32));
+        }
+    }
+    if s.by_key.is_empty() {
+        return;
+    }
+    if s.by_key.len() > 1 {
+        s.by_key.sort_unstable();
+        s.by_exact.sort_unstable();
+    }
+    if s.by_flat.len() > 1 {
+        s.by_flat.sort_unstable();
+    }
+    for (j, inst) in new.iter().enumerate().take(new_range.end).skip(new_range.start) {
+        if inst.kind() == Some(Kind::LayerEnd) {
+            continue;
+        }
+        let in_dst = bounds(inst, size).is_some_and(|b| intersect_rect(b, init_dst).is_some());
+        let find_shift = || {
+            let mut back = *inst;
+            back.translate_geometry(-dx as f32, -dy as f32);
+            find_first_unclaimed(&s.by_key, hash_noclip(&back), &s.old_claimed, |i| {
+                moved_by(inst, &old[i], dx, dy)
+            })
+            .map(|si| (si, MatchKind::Shifted))
+        };
+        let find_stat = || {
+            find_first_unclaimed(&s.by_exact, hash(inst), &s.old_claimed, |i| {
+                bytemuck::bytes_of(&old[i]) == bytemuck::bytes_of(inst)
+            })
+            .map(|ei| (ei, MatchKind::Stationary))
+        };
+        let chosen = if in_dst {
+            find_shift().or_else(find_stat)
+        } else {
+            find_stat().or_else(find_shift)
+        }
+        .or_else(|| {
+            if !is_scroll_opaque_rect(inst) || s.by_flat.is_empty() {
+                return None;
+            }
+            let fk = hash_scroll_flat_style(inst);
+            let at = s.by_flat.partition_point(|e| e.0 < fk);
+            let mut best: Option<(usize, u64)> = None;
+            for &(k, idx) in s.by_flat[at..].iter().take(MAX_MATCH_PROBE) {
+                if k != fk {
+                    break;
+                }
+                let i = idx as usize;
+                if s.old_claimed[i] || !same_scroll_opaque_rect_style(&old[i], inst) {
+                    continue;
+                }
+                if let Some(inter) =
+                    scroll_shared_shifted_opaque_interior(&old[i], inst, dx, dy, size)
+                        .or_else(|| scroll_shared_opaque_interior(&old[i], inst, size))
+                {
+                    let a = area_u64(inter);
+                    if a >= 1024 && best.is_none_or(|b| a > b.1) {
+                        best = Some((i, a));
+                    }
+                }
+            }
+            best.map(|(i, _)| (i, MatchKind::FlatResized))
+        });
+        if let Some((oi, kind)) = chosen {
+            s.old_claimed[oi] = true;
+            s.pairs.push(Pair { old_idx: oi as u32, new_idx: j as u32, kind });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn match_middle_instances(
     old: &[Instance],
@@ -96,93 +224,119 @@ pub(super) fn match_middle_instances(
 ) {
     let old_end = old.len() - suffix;
     let new_end = new.len() - suffix;
-    s.by_key.clear();
-    s.by_exact.clear();
-    s.by_flat.clear();
-    for (i, inst) in old.iter().enumerate().take(old_end).skip(prefix) {
-        if inst.kind() == Some(Kind::LayerEnd) {
+    s.pairs.clear();
+    let (mut oi, mut nj) = (prefix, prefix);
+    let mut claimed_ready = false;
+    let ensure_claimed = |ready: &mut bool, claimed: &mut Vec<bool>| {
+        if !*ready {
+            claimed.clear();
+            claimed.resize(old.len(), false);
+            *ready = true;
+        }
+    };
+    let mut full_fallback = false;
+    while oi < old_end && nj < new_end {
+        if old[oi].kind() == Some(Kind::LayerEnd) {
+            oi += 1;
             continue;
         }
-        s.by_key.push((hash_noclip(inst), i as u32));
-        s.by_exact.push((hash(inst), i as u32));
-        if is_scroll_opaque_rect(inst) {
-            s.by_flat.push((hash_scroll_flat_style(inst), i as u32));
+        if new[nj].kind() == Some(Kind::LayerEnd) {
+            nj += 1;
+            continue;
+        }
+        if let Some(kind) = try_monotonic_pair(&old[oi], &new[nj], dx, dy, init_dst, size) {
+            s.pairs.push(Pair { old_idx: oi as u32, new_idx: nj as u32, kind });
+            oi += 1;
+            nj += 1;
+            continue;
+        }
+        let win = if s.pairs.is_empty() { RESYNC_INITIAL } else { RESYNC_MID };
+        let mut resync = None;
+        for d in 1..=win {
+            if d <= RESYNC_DIAG
+                && oi + d < old_end
+                && nj + d < new_end
+                && try_monotonic_pair(&old[oi + d], &new[nj + d], dx, dy, init_dst, size).is_some()
+            {
+                resync = Some((oi + d, nj + d));
+                break;
+            }
+            if oi + d < old_end
+                && try_monotonic_pair(&old[oi + d], &new[nj], dx, dy, init_dst, size).is_some()
+            {
+                resync = Some((oi + d, nj));
+                break;
+            }
+            if nj + d < new_end
+                && try_monotonic_pair(&old[oi], &new[nj + d], dx, dy, init_dst, size).is_some()
+            {
+                resync = Some((oi, nj + d));
+                break;
+            }
+        }
+        if let Some((next_oi, next_nj)) = resync {
+            if next_oi > oi && next_nj > nj {
+                ensure_claimed(&mut claimed_ready, &mut s.old_claimed);
+                match_gap_sorted(old, new, oi..next_oi, nj..next_nj, dx, dy, init_dst, size, s);
+            }
+            (oi, nj) = (next_oi, next_nj);
+        } else {
+            let min_mid = (old_end - prefix).min(new_end - prefix);
+            if s.pairs.len().saturating_mul(2) < min_mid {
+                full_fallback = true;
+            } else if oi < old_end && nj < new_end {
+                ensure_claimed(&mut claimed_ready, &mut s.old_claimed);
+                match_gap_sorted(old, new, oi..old_end, nj..new_end, dx, dy, init_dst, size, s);
+            }
+            break;
         }
     }
-    s.by_key.sort_unstable();
-    s.by_exact.sort_unstable();
-    s.by_flat.sort_unstable();
+    if full_fallback {
+        s.old_claimed.clear();
+        s.old_claimed.resize(old.len(), false);
+        s.pairs.clear();
+        match_gap_sorted(old, new, prefix..old_end, prefix..new_end, dx, dy, init_dst, size, s);
+    }
+    keep_monotonic_pairs(s);
+    write_tags(old, new, prefix, suffix, s);
+}
 
+/// Test-only reference matcher forcing full sorted `by_key` / `by_exact` / `by_flat` indexing
+/// across `[prefix..end)` so unit tests can assert bit-for-bit parity with the two-pointer path.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn match_middle_instances_sorted(
+    old: &[Instance],
+    new: &[Instance],
+    prefix: usize,
+    suffix: usize,
+    dx: i32,
+    dy: i32,
+    init_dst: [u32; 4],
+    size: (u32, u32),
+    s: &mut ScrollScratch,
+) {
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
     s.old_claimed.clear();
     s.old_claimed.resize(old.len(), false);
     s.pairs.clear();
-    for (j, inst) in new.iter().enumerate().take(new_end).skip(prefix) {
-        if inst.kind() == Some(Kind::LayerEnd) {
-            continue;
-        }
-        let mut back = *inst;
-        back.translate_geometry(-dx as f32, -dy as f32);
-        let shift_i = find_first_unclaimed(&s.by_key, hash_noclip(&back), &s.old_claimed, |i| {
-            moved_by(inst, &old[i], dx, dy)
-        });
-        let stat_i = find_first_unclaimed(&s.by_exact, hash(inst), &s.old_claimed, |i| {
-            bytemuck::bytes_of(&old[i]) == bytemuck::bytes_of(inst)
-        });
-        let chosen = match (shift_i, stat_i) {
-            (Some(si), Some(ei)) => {
-                let in_dst = bounds(inst, size).is_some_and(|b| intersect_rect(b, init_dst).is_some());
-                if in_dst { Some((si, MatchKind::Shifted)) } else { Some((ei, MatchKind::Stationary)) }
-            }
-            (Some(si), None) => Some((si, MatchKind::Shifted)),
-            (None, Some(ei)) => Some((ei, MatchKind::Stationary)),
-            (None, None) if is_scroll_opaque_rect(inst) => {
-                let fk = hash_scroll_flat_style(inst);
-                let at = s.by_flat.partition_point(|e| e.0 < fk);
-                let mut best: Option<(usize, u64)> = None;
-                for &(k, idx) in s.by_flat[at..].iter().take(MAX_MATCH_PROBE) {
-                    if k != fk {
-                        break;
-                    }
-                    let i = idx as usize;
-                    if s.old_claimed[i] || !same_scroll_opaque_rect_style(&old[i], inst) {
-                        continue;
-                    }
-                    if let Some(inter) =
-                        scroll_shared_shifted_opaque_interior(&old[i], inst, dx, dy, size)
-                            .or_else(|| scroll_shared_opaque_interior(&old[i], inst, size))
-                    {
-                        let a = area_u64(inter);
-                        if a >= 1024 && best.is_none_or(|b| a > b.1) {
-                            best = Some((i, a));
-                        }
-                    }
-                }
-                best.map(|(i, _)| (i, MatchKind::FlatResized))
-            }
-            (None, None) => None,
-        };
-        if let Some((oi, kind)) = chosen {
-            s.old_claimed[oi] = true;
-            s.pairs.push(Pair { old_idx: oi as u32, new_idx: j as u32, kind });
-        }
-    }
+    match_gap_sorted(old, new, prefix..old_end, prefix..new_end, dx, dy, init_dst, size, s);
     keep_monotonic_pairs(s);
+    write_tags(old, new, prefix, suffix, s);
+}
 
+fn write_tags(old: &[Instance], new: &[Instance], prefix: usize, suffix: usize, s: &mut ScrollScratch) {
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
     s.old_tags.clear();
     s.old_tags.resize(old.len(), Tag::Unmatched);
     s.new_tags.clear();
     s.new_tags.resize(new.len(), Tag::Unmatched);
-    for (i, (ot, nt)) in s.old_tags[..prefix]
-        .iter_mut()
-        .zip(&mut s.new_tags[..prefix])
-        .enumerate()
-    {
+    for (i, (ot, nt)) in s.old_tags[..prefix].iter_mut().zip(&mut s.new_tags[..prefix]).enumerate() {
         *ot = Tag::Stationary(i as u32);
         *nt = Tag::Stationary(i as u32);
     }
     for k in 0..suffix {
-        let oi = old_end + k;
-        let nj = new_end + k;
+        let (oi, nj) = (old_end + k, new_end + k);
         s.old_tags[oi] = Tag::Stationary(nj as u32);
         s.new_tags[nj] = Tag::Stationary(oi as u32);
     }

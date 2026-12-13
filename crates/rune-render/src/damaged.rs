@@ -393,13 +393,21 @@ impl Renderer {
         let (retired, retired_scroll) = if drawn.is_err() {
             d.copy_ring.reset();
             d.clear_quad_cache.invalidate();
-            let scroll = d.retained.take_scroll_back();
             let policy = d.policy;
-            (d.retained.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy).1, scroll)
+            let retired = d.retained.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy).1;
+            // Preserve `ScrollBack` across transient whole-frame transitions to `Behind` while
+            // `Retained` remains allocated at the matching `(size, format)`, retiring only via
+            // idle grace or when `Retained` itself is released/trimmed/resized.
+            let scroll = if retired.is_none() {
+                d.retained.tick_scroll_back_idle()
+            } else {
+                None
+            };
+            (retired, scroll)
         } else {
             (None, None)
         };
-        if retired.is_some() || loop_units_changed { d.sync_gauge(); }
+        if retired.is_some() || retired_scroll.is_some() || loop_units_changed { d.sync_gauge(); }
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.finish_frame(
             drawn.is_ok() && self.in_place_besides_effects().is_ok(),

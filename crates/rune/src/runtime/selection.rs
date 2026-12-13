@@ -14,6 +14,7 @@ mod link_decos;
 pub(crate) mod link_menu;
 pub(super) mod links;
 pub(crate) mod lookup;
+pub(crate) mod menu;
 pub(crate) mod positioned;
 pub(super) mod select_all;
 pub(crate) mod selectable;

@@ -90,10 +90,10 @@ impl Renderer {
                     (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
                 });
                 let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_target_range_with_timed(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring);
+                let _ = self.draw_target_range_with_timed(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring, true);
             } else {
                 let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_load_inner(encoder, dst_view, wgpu::LoadOp::Clear(clear), timestamps, owns_ring);
+                let _ = self.draw_load_inner(encoder, dst_view, wgpu::LoadOp::Clear(clear), timestamps, owns_ring, true);
             }
             let mut d = lock(&self.damage);
             let policy = d.policy;
@@ -200,6 +200,7 @@ impl Renderer {
                     end_of_pass_write_index: Some(e),
                 })
         });
+        let mut reused_blur_epoch = None;
         if partial {
             // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
@@ -263,6 +264,7 @@ impl Renderer {
             let spoil = false;
             let opaque = clear[3] == 1.0 && !(slots && self.effects.iter().any(|(_, i)| i.kind() != Some(Kind::BackdropBlur)));
             let mut open_layers = Vec::new();
+            let mut reused_blur = false;
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
                 pass.set_scissor_rect(x, y, w, h);
@@ -287,6 +289,11 @@ impl Renderer {
                     Some(runs) => self.draw_culled_layer_runs(&mut active, self.format, runs, hook, &mut open_layers),
                     None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, hook),
                 }
+                reused_blur |= active.reused_blur();
+            }
+            drop(pass);
+            if reused_blur {
+                self.record_backdrop_blur_read(encoder);
             }
         } else {
             // Behind: this frame draws whole, into the kept frame (a compositor's as its `draw_with` would).
@@ -298,9 +305,9 @@ impl Renderer {
                     if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
                     (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
                 });
-                self.draw_target_range_with_timed(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear_color), 0..self.count, hook, pass_ts, owns_ring);
+                reused_blur_epoch = self.draw_target_range_with_timed(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear_color), 0..self.count, hook, pass_ts, owns_ring, true);
             } else {
-                self.draw_load_inner(encoder, &kept_view, wgpu::LoadOp::Clear(clear_color), draw_ts, owns_ring);
+                reused_blur_epoch = self.draw_load_inner(encoder, &kept_view, wgpu::LoadOp::Clear(clear_color), draw_ts, owns_ring, true);
             }
         }
         let restore_texture = scroll_targets.as_ref().map_or(&kept_texture, |(_, t, _)| t);
@@ -361,10 +368,11 @@ impl Renderer {
                 back.idle_frames = 0;
             }
             d.last_scroll_blit.record(*blit);
-        } else if partial {
-            retired_scroll = d.retained.tick_scroll_back_idle();
         } else {
-            retired_scroll = d.retained.take_scroll_back();
+            // Keep `ScrollBack` across transient `!partial` catch-up whole draws while `Retained`
+            // stays allocated at the matching `(size, format)` to avoid mid-scroll reallocation
+            // stalls; lifecycle release/trim/resize/format change still drops it with `Retained`.
+            retired_scroll = d.retained.tick_scroll_back_idle();
         }
         let policy = d.policy;
         d.retained.step_with_policy(RetainedEvent::FinishDraw { partial }, policy);
@@ -372,7 +380,11 @@ impl Renderer {
             && let Some((k, true)) = d.retained.as_allocated_mut()
         {
             let after = self.backdrop_blur_pyramid_epoch();
-            k.hazards.pyramid_epoch = if after != before { after } else { None };
+            k.hazards.pyramid_epoch = if after != before || (after.is_some() && after == reused_blur_epoch) {
+                after
+            } else {
+                None
+            };
             k.hazards.pyramid_dirty_from = usize::MAX;
         }
         d.scratch.stash_runs(runs);

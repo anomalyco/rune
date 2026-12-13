@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::color::{display_p3_to_srgb, rewrite_display_p3};
+use super::color::{display_p3_to_srgb, rewrite_colors};
 use super::imp::{
     MAX_SUB_SVG_BYTES, MAX_SUB_SVG_XML_DEPTH, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE,
     svg_exceeds_depth, svg_options,
@@ -256,6 +256,11 @@ fn svg_clamps_non_zero_raster_size_and_refuses_huge_patterns_and_embedded_raster
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/png;base64,{b64}"/></svg>"#
     );
     assert!(svg_rgba(ok_doc.as_bytes(), 8).is_ok());
+    #[cfg(feature = "svg-raster")]
+    {
+        let cover = svg_rgba_cover(ok_doc.as_bytes(), 8).unwrap();
+        assert_eq!(pixel_at(&cover, 8, 4, 4), [255, 0, 0, 255]);
+    }
 }
 
 #[test]
@@ -387,14 +392,14 @@ fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 #[test]
-fn display_p3_preprocessor_fast_path_conversion_and_syntax() {
-    // Fast path: zero allocation when "display-p3" is absent.
+fn color_preprocessor_fast_path_conversion_and_syntax() {
+    // Fast path: zero allocation when "color(" is absent.
     let plain = r##"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#112233"/></svg>"##;
-    assert!(matches!(rewrite_display_p3(plain), Cow::Borrowed(_)));
+    assert!(matches!(rewrite_colors(plain), Cow::Borrowed(_)));
 
     // Text mentioning display-p3 without a valid color() call also borrows without allocating.
     let mention = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>display-p3</text></svg>"#;
-    assert!(matches!(rewrite_display_p3(mention), Cow::Borrowed(_)));
+    assert!(matches!(rewrite_colors(mention), Cow::Borrowed(_)));
 
     // Exact CSS Color 4 matrix + transfer function checks.
     assert_eq!(display_p3_to_srgb(0.0, 0.0, 0.0), (0, 0, 0));
@@ -405,26 +410,31 @@ fn display_p3_preprocessor_fast_path_conversion_and_syntax() {
 
     // Floats, percentages, optional alpha (float & %), whitespace, case-insensitivity, and `none`.
     assert_eq!(
-        rewrite_display_p3(r#"fill="color(display-p3 0.075 0.063 0.063 / 1)""#).as_ref(),
+        rewrite_colors(r#"fill="color(display-p3 0.075 0.063 0.063 / 1)""#).as_ref(),
         r#"fill="rgb(20,16,16)""#
     );
     assert_eq!(
-        rewrite_display_p3(r#"stop-color="color(display-p3 0 0.02615 0.10459 / 1)""#).as_ref(),
+        rewrite_colors(r#"stop-color="color(display-p3 0 0.02615 0.10459 / 1)""#).as_ref(),
         r#"stop-color="rgb(0,7,28)""#
     );
     assert_eq!(
-        rewrite_display_p3("COLOR(  Display-P3	50%
+        rewrite_colors("COLOR(  Display-P3	50%
 50% 50% / 50% )").as_ref(),
         "rgba(128,128,128,0.5)"
     );
     assert_eq!(
-        rewrite_display_p3("color(display-p3 none 100% 0%/0.25)").as_ref(),
+        rewrite_colors("color(display-p3 none 100% 0%/0.25)").as_ref(),
         "rgba(0,255,0,0.25)"
     );
 
+    assert_eq!(
+        rewrite_colors("COLOR(sRGB 20% .5 1.5 / 75%) color(display-p3 none 0 0)"),
+        "rgba(51,128,255,0.75) rgb(0,0,0)"
+    );
+
     // Non-matching prefixes and malformed expressions stay untouched.
-    let untouched = "my-color(display-p3 1 0 0) color(srgb 1 0 0) color(display-p3 1 0) color(display-p3 NaN 0 0)";
-    assert!(matches!(rewrite_display_p3(untouched), Cow::Borrowed(s) if s == untouched));
+    let untouched = "my-color(display-p3 1 0 0) color(srgb-linear 1 0 0) color(srgb 1 0) color(display-p3 1 0) color(display-p3 NaN 0 0)";
+    assert!(matches!(rewrite_colors(untouched), Cow::Borrowed(s) if s == untouched));
 
     // Semi-transparent Display-P3 on fill, stroke, and stop-color renders with alpha intact.
     let alpha_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
@@ -442,6 +452,18 @@ fn display_p3_preprocessor_fast_path_conversion_and_syntax() {
     let (er, eg, eb) = display_p3_to_srgb(0.0, 0.5, 1.0);
     assert!(px[3] >= 120 && px[3] <= 136, "expected ~50% alpha, got {px:?}");
     assert!(px[0].abs_diff(er) <= 2 && px[1].abs_diff(eg) <= 2 && px[2].abs_diff(eb) <= 2, "got {px:?}, expected ({er},{eg},{eb})");
+}
+
+#[test]
+fn svg_cover_renders_srgb_stops_and_translucent_fill() {
+    let doc = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+        <linearGradient id="g"><stop stop-color="color(srgb .2 .4 .6 / 1)"/></linearGradient>
+        <rect width="4" height="8" fill="url(#g)"/>
+        <rect x="4" width="4" height="8" fill="color(srgb 1 0 0 / 50%)"/>
+    </svg>"##;
+    let cover = svg_rgba_cover(doc, 8).unwrap();
+    assert_eq!(pixel_at(&cover, 8, 1, 4), [51, 102, 153, 255]);
+    assert_eq!(pixel_at(&cover, 8, 6, 4), [255, 0, 0, 128]);
 }
 
 #[test]

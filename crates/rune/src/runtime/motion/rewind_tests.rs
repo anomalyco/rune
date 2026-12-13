@@ -429,3 +429,333 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
     }
     assert!(saw_prune_apply, "fading-box exit must finish and prune");
 }
+
+#[test]
+fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact_and_commits() {
+    struct ParityState {
+        phase: u32,
+        extra_visible: bool,
+        burst_rows: usize,
+        spinner_op: crate::Live<f32>,
+        rewind: Rewind,
+        rewind2: Rewind,
+    }
+
+    fn view(s: &ParityState, _: &mut Cx<ParityState>) -> El {
+        let mut scroller = col()
+            .key("scroller")
+            .size(200.0, 80.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false });
+        for i in 0..16usize {
+            scroller = scroller
+                .child(el().size(180.0, 4.0)) // unkeyed filler
+                .child(
+                    el().key(format!("row-{i}"))
+                        .size(180.0, 16.0)
+                        .fill(Color::WHITE),
+                );
+        }
+        let mut root = col()
+            .key("root")
+            .size(300.0, 240.0)
+            .child(
+                el().key("chrome-header")
+                    .size(280.0, 20.0)
+                    .fill(Color::WHITE),
+            )
+            .child(
+                el().trace_name("trace_only_badge")
+                    .size(40.0, 16.0)
+                    .fill(Color::WHITE),
+            )
+            // Unkeyed live-opacity spinner forces build() + record_rewind() on steady frames while
+            // leaving every keyed/trace-named target bit-identical.
+            .child(
+                el().size(8.0, 8.0)
+                    .fill(Color::WHITE)
+                    .live_opacity(&s.spinner_op),
+            )
+            .child(scroller);
+        for _ in 0..32 {
+            root = root.child(el().size(8.0, 2.0));
+        }
+        if s.extra_visible {
+            root = root.child(
+                el().key(format!("extra-{}", s.phase))
+                    .size(50.0, 14.0)
+                    .fill(Color::WHITE),
+            );
+        }
+        for b in 0..s.burst_rows {
+            root = root.child(
+                el().key(format!("burst-{b}"))
+                    .size(20.0, 2.0)
+                    .fill(Color::WHITE),
+            );
+        }
+        root
+    }
+
+    let record_reference = |rt: &Runtime<ParityState>, ref_rewind: &Rewind| {
+        let c = rt.core();
+        let mut tape = ref_rewind.lock();
+        tape.begin(c.clock, c.viewport);
+        if c.paint.drawn.len() == c.tree.nodes.len()
+            && c.paint.inh_scratch.len() == c.tree.nodes.len()
+        {
+            for (i, n) in c.tree.nodes.iter().enumerate() {
+                if (n.key.is_none() && n.trace_name.is_none()) || !c.paint.was_seen(i, true) {
+                    continue;
+                }
+                let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
+                let q = crate::rewind::quantize(c.paint.drawn[i], c.paint.inh_scratch[i].opacity);
+                tape.sample_tagged_str(key, q, false, n.trace_name, || {
+                    n.key.as_deref().unwrap_or(n.path.as_str())
+                });
+            }
+        }
+        tape.end_for(0);
+    };
+
+    let assert_clips_equal = |label: &str, actual: &Rewind, expected: &Rewind| {
+        let ca = actual.snapshot_clip();
+        let ce = expected.snapshot_clip();
+        assert_eq!(ca.len(), ce.len(), "{label}: frame count mismatch");
+        for k in 0..ca.len() {
+            let mut fa: Vec<(crate::rewind::StableKey, String, [u32; 4], u32)> = ca
+                .frame(k)
+                .into_iter()
+                .map(|(id, shot)| {
+                    (
+                        ca.stable_key(id).unwrap(),
+                        ca.name(id).to_owned(),
+                        shot.rect.map(f32::to_bits),
+                        shot.opacity.to_bits(),
+                    )
+                })
+                .collect();
+            let mut fe: Vec<(crate::rewind::StableKey, String, [u32; 4], u32)> = ce
+                .frame(k)
+                .into_iter()
+                .map(|(id, shot)| {
+                    (
+                        ce.stable_key(id).unwrap(),
+                        ce.name(id).to_owned(),
+                        shot.rect.map(f32::to_bits),
+                        shot.opacity.to_bits(),
+                    )
+                })
+                .collect();
+            fa.sort_by(|a, b| a.0.cmp(&b.0));
+            fe.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(fa, fe, "{label}: frame {k} bit-exact parity mismatch");
+        }
+    };
+
+    let mut rt = Runtime::new(
+        ParityState {
+            phase: 0,
+            extra_visible: true,
+            burst_rows: 0,
+            spinner_op: crate::Live::new(0.5),
+            rewind: Rewind::new().seconds(0.25),
+            rewind2: Rewind::new().seconds(5.0),
+        },
+        view,
+        (300.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let ref_rewind = Rewind::new().seconds(0.25);
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+
+    let step = |rt: &mut Runtime<ParityState>, ref_r: &Rewind, dt: f64| {
+        rt.frame(dt);
+        record_reference(rt, ref_r);
+    };
+
+    // 1. Initial sync + steady frames hit the sparse unchanged path without rebuilding the cache.
+    step(&mut rt, &ref_rewind, 1.0 / 60.0);
+    let (_, rebuilds0, _, _) = rt.core().motion.rewind_cache_stats();
+    assert_eq!(rebuilds0, 1, "initial frame builds sparse target cache once");
+    for op in [0.6_f32, 0.7, 0.8, 0.9] {
+        rt.state.spinner_op.set(op);
+        rt.core_mut().clock += 1.0 / 60.0;
+        rt.record_rewind();
+        record_reference(&rt, &ref_rewind);
+    }
+    let (hits1, rebuilds1, unchanged1, _) = rt.core().motion.rewind_cache_stats();
+    assert_eq!(rebuilds1, rebuilds0, "steady frames must not rebuild target cache");
+    assert!(hits1 >= 4, "steady record_rewind calls must hit cached targets (got {hits1})");
+    assert!(
+        unchanged1 >= 4,
+        "unchanged target frames must take O(1) unchanged path (got {unchanged1})"
+    );
+    assert_clips_equal("steady", &rt.state.rewind, &ref_rewind);
+
+    // 2. Scroll viewport: moves rows while stationary chrome stays cached & skipped.
+    let scroller_id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("scroller"))
+        .unwrap()
+        .id;
+    for off in [12.0_f64, 28.0, 44.0] {
+        rt.core_mut()
+            .scroll
+            .scrolls
+            .entry(scroller_id)
+            .or_default()
+            .offset = off;
+        step(&mut rt, &ref_rewind, 1.0 / 60.0);
+    }
+    assert_clips_equal("scroll", &rt.state.rewind, &ref_rewind);
+
+    // 3. NeedsSync (e.g. after PoseOnly frames) forces full sparse resync with exact parity.
+    rt.state.rewind.mark_needs_resync();
+    rt.core_mut()
+        .scroll
+        .scrolls
+        .get_mut(&scroller_id)
+        .unwrap()
+        .offset = 60.0;
+    step(&mut rt, &ref_rewind, 1.0 / 60.0);
+    step(&mut rt, &ref_rewind, 1.0 / 60.0);
+    assert_clips_equal("after-needs-sync", &rt.state.rewind, &ref_rewind);
+
+    // 4. Commit adding/removing burst nodes + Tape::compact invalidates cached tape slots cleanly.
+    rt.update(|s, tx| {
+        s.burst_rows = 80;
+        tx.instant();
+    });
+    step(&mut rt, &ref_rewind, 1.0 / 60.0);
+    rt.update(|s, tx| {
+        s.burst_rows = 0;
+        s.phase = 1;
+        s.extra_visible = false;
+        tx.instant();
+    });
+    for _ in 0..24 {
+        step(&mut rt, &ref_rewind, 1.0 / 60.0);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let epoch_before = rt.state.rewind.lock().compaction_epoch();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rt.state.rewind.rest();
+        ref_rewind.rest();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        rt.state.rewind.trim_unused();
+        ref_rewind.trim_unused();
+    }
+    rt.core_mut()
+        .scroll
+        .scrolls
+        .get_mut(&scroller_id)
+        .unwrap()
+        .offset = 20.0;
+    step(&mut rt, &ref_rewind, 1.0 / 60.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        rt.state.rewind.lock().compaction_epoch() > epoch_before,
+        "compaction must bump compaction_epoch and invalidate cached slots"
+    );
+    assert_clips_equal("after-compact", &rt.state.rewind, &ref_rewind);
+
+    // 5. Commit + swapping to a second Rewind tape invalidates via tape_id cleanly.
+    let (_, rebuilds_before_swap, _, _) = rt.core().motion.rewind_cache_stats();
+    rt.update(|s, tx| {
+        s.extra_visible = true;
+        s.phase = 2;
+        tx.instant();
+        tx.record_rewind(Some(&s.rewind2));
+    });
+    let ref_rewind2 = Rewind::new().seconds(5.0);
+    step(&mut rt, &ref_rewind2, 1.0 / 60.0);
+    step(&mut rt, &ref_rewind2, 1.0 / 60.0);
+    let (_, rebuilds_after_swap, _, _) = rt.core().motion.rewind_cache_stats();
+    assert!(
+        rebuilds_after_swap > rebuilds_before_swap,
+        "swapping attached Rewind tape must rebuild target cache"
+    );
+    assert_clips_equal("after-tape-swap", &rt.state.rewind2, &ref_rewind2);
+}
+
+#[test]
+fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sample() {
+    struct DupState {
+        rewind: Rewind,
+    }
+
+    fn view(_: &DupState, _: &mut Cx<DupState>) -> El {
+        // Two sibling elements with the same key produce identical paths / StableKeys.
+        col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(el().key("dup").size(40.0, 20.0).fill(Color::WHITE))
+            .child(el().key("dup").size(80.0, 30.0).fill(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        DupState { rewind: Rewind::new().seconds(5.0) },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+
+    let dup_indices: Vec<usize> = rt
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.key.as_deref() == Some("dup")).then_some(i))
+        .collect();
+    assert_eq!(dup_indices.len(), 2, "expected two duplicate-key nodes");
+    let first_idx = dup_indices[0];
+    let second_idx = dup_indices[1];
+    let first_rect = rt.paint.drawn[first_idx];
+
+    // Mutate ONLY the second duplicate's drawn rect and call record_rewind_slot_deltas with
+    // changed_nodes = &[second_idx]: first-sample-wins semantics must keep `first_rect`.
+    let mut deltas = Vec::new();
+    {
+        let core = rt.core_mut();
+        core.clock += 1.0 / 60.0;
+        core.paint.drawn[second_idx] = [99.0, 77.0, 80.0, 30.0];
+        let _ = core.node_lists();
+        core.motion.record_rewind_slot_deltas(
+            core.clock,
+            core.viewport,
+            &core.tree.nodes,
+            &core.paint,
+            &[second_idx],
+            &mut deltas,
+        );
+    }
+
+    let clip = rt.state.rewind.snapshot_clip();
+    let last_frame = clip.frame(clip.len() - 1);
+    let dup_key = crate::rewind::StableKey::for_path(
+        rt.tree.nodes[first_idx].path.as_str(),
+        rt.tree.nodes[first_idx].id.0,
+    );
+    let (_, shot) = last_frame
+        .into_iter()
+        .find(|&(id, _)| clip.stable_key(id) == Some(dup_key))
+        .expect("dup key must be recorded");
+    assert_eq!(
+        shot.rect.map(f32::to_bits),
+        first_rect.map(f32::to_bits),
+        "second duplicate must never overwrite the first duplicate's slot via slot deltas"
+    );
+
+    // Rest releases cached slot capacity cleanly on MotionState.
+    rt.core_mut().rest();
+    assert!(rt.core().motion.retained_bytes() < 64 * 1024);
+}

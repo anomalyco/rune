@@ -339,21 +339,28 @@ impl RuntimeCore {
             (source, name, ext)
         });
         log_event!(self, "image menu {path}");
-        self.host.popups.push_back(crate::popup_menu::Request {
+        let copy_text = text.clone();
+        let link_url = link.as_ref().map(|(url, _)| url.clone());
+        let outcome = self.queue_selection_menu(
+            app,
+            Some(i),
             menu,
-            anchor: crate::PopupAnchor::Point(x, y),
-            on_pick: Box::new(move |states, picked, tx| match picked {
-                Some("open-link") => {
+            (x, y),
+            link_url,
+            true,
+            copy_text,
+            move |states, picked, tx| match picked {
+                "open-link" => {
                     if let Some((_, Some(press))) = link {
                         press(states, tx);
                     }
                 }
-                Some("copy-link") => {
+                "copy-link" => {
                     if let Some((url, _)) = link {
                         tx.copy(url);
                     }
                 }
-                Some("copy-image") => {
+                "copy-image" => {
                     tx.copy_image_any(&image, |res, tx| {
                         if let Err(err) = res && !matches!(err, crate::CopyImageError::Superseded) {
                             eprintln!("rune: copy image: {err}");
@@ -361,13 +368,13 @@ impl RuntimeCore {
                         }
                     });
                 }
-                Some("copy-image-address") => {
+                "copy-image-address" => {
                     if let Some(url) = address {
                         tx.copy(url);
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                Some("save-image-as") => {
+                "save-image-as" => {
                     if let Some((source, name, ext)) = save_info {
                         let (filter_name, exts) = save_filter(ext);
                         let options = crate::FileDialogOptions {
@@ -385,17 +392,15 @@ impl RuntimeCore {
                         });
                     }
                 }
-                Some("copy") => {
+                "copy" => {
                     if let Some(text) = text {
                         tx.copy_text_or_html(text, html);
                     }
                 }
                 _ => {}
-            }),
-            field: None,
-            text_menu: false,
-        });
-        true
+            },
+        );
+        !matches!(outcome, menu::SelectionMenuOutcome::Empty)
     }
 }
 

@@ -16,13 +16,13 @@ impl Measurement<'_> {
     /// offset its anchor keeps and the rows it culls. Reads `el` only: the caller applies the
     /// padding, the renamed keys and the rows.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, flow: crate::el::Flow) -> Window {
+    pub(super) fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: AxisScrollCtx<'_>, el_bound_w: f32, tx: &Tx, force_all: bool, flow: crate::el::Flow) -> Window {
         let grid_spec = el.cold.virtual_grid.filter(|g| g.is_active());
-        let horizontal = crate::el::virtual_list::resolve_horizontal(el, scroll.map(|s| s.axes));
+        let horizontal = crate::el::virtual_list::resolve_horizontal(el, scroll.effective_axes());
         if !horizontal && grid_spec.is_none() {
             assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
         }
-        let (has_scroll, scroll_ctx) = ScrollCtx::resolve_for_window(scroll, path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
+        let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
         let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, .. } = scroll_ctx;
         let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
         let kept = self.scroll_requests.keeps().any(|k| k.viewport == scroll_path);

@@ -200,6 +200,9 @@ impl Measurement<'_> {
         };
         text.sync_external_fonts();
         let mut text_epoch = text.text_epoch();
+        if text_epoch != self.text_epoch {
+            dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
+        }
         for span in reused {
             for n in &nodes[span.new_start..span.new_start + span.len] {
                 if n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch) {

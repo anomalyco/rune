@@ -557,3 +557,138 @@ fn quiet_refresh_preserves_closing_space_and_exit_never_regains_its_height() {
     assert!(reference[4] > 0.0 && reference[4] < 24.0);
     assert_eq!(run(true), reference);
 }
+
+#[test]
+fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animated_unseen_entrances() {
+    struct TabList {
+        tab: u8,
+        show_extra: bool,
+        show_instant_enter: bool,
+    }
+
+    fn view(s: &TabList, _: &mut Cx<TabList>) -> El {
+        let mut items = col().key(format!("content-{}", s.tab)).w_full();
+        for i in 0..40 {
+            items = items.child(
+                el().key(format!("t{}-r{i}", s.tab))
+                    .w_full()
+                    .h(40.0)
+                    .fill(Color::WHITE),
+            );
+        }
+        if s.show_extra {
+            items = items.child(
+                el().key("off-animated")
+                    .w_full()
+                    .h(40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity()),
+            );
+        }
+        if s.show_instant_enter {
+            items = items.child(
+                el().key("off-instant-enter")
+                    .w_full()
+                    .h(40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity())
+                    .enter_in_instant(),
+            );
+        }
+        let mut root = col().w_full().h_full().child(
+            col().key("scroll")
+                .w_full()
+                .h(100.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(items),
+        );
+        if s.show_extra {
+            root = root.child(
+                el().key("on-animated")
+                    .size(40.0, 20.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity()),
+            );
+        }
+        if s.show_instant_enter {
+            root = root.child(
+                el().key("on-instant-enter")
+                    .size(40.0, 20.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity())
+                    .enter_in_instant(),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        TabList { tab: 0, show_extra: false, show_instant_enter: false },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Instant tab swap skips the unseen clip sweep in O(1) while mounting every row Present.
+    let sweeps_before_swap = rt.commit.unseen_sweep_runs();
+    rt.update(|s, tx| {
+        s.tab = 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.commit.unseen_sweep_runs(),
+        sweeps_before_swap,
+        "instant tab swap with no instant-animated nodes must short-circuit unseen_before_and_after",
+    );
+    let t1_r0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t1-r0")).unwrap().id;
+    let t1_r39 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t1-r39")).unwrap().id;
+    assert_eq!(rt.scene.phase(t1_r0), Some(PresencePhase::Present));
+    assert_eq!(rt.scene.phase(t1_r39), Some(PresencePhase::Present));
+
+    // Settle swap back also skips the unseen clip sweep in O(1).
+    rt.update(|s, tx| {
+        s.tab = 0;
+        tx.settle();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.commit.unseen_sweep_runs(),
+        sweeps_before_swap,
+        "settle tab swap must also short-circuit unseen_before_and_after",
+    );
+
+    // 2. Animated commit runs the full sweep: visible item enters, off-screen item lands Present.
+    rt.update(|s, tx| {
+        s.show_extra = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        rt.commit.unseen_sweep_runs() > sweeps_before_swap,
+        "animated commit with newly mounting nodes must run unseen_before_and_after",
+    );
+    let on_anim = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-animated")).unwrap().id;
+    let off_anim = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-animated")).unwrap().id;
+    assert_eq!(rt.scene.phase(on_anim), Some(PresencePhase::Entering));
+    assert_eq!(rt.scene.phase(off_anim), Some(PresencePhase::Present));
+
+    // 3. Instant commit containing an enter_in_instant node still runs the sweep so off-screen
+    //    enter_in_instant lands Present while on-screen enter_in_instant plays Entering.
+    let sweeps_before_inst_enter = rt.commit.unseen_sweep_runs();
+    rt.update(|s, tx| {
+        s.show_instant_enter = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        rt.commit.unseen_sweep_runs() > sweeps_before_inst_enter,
+        "instant commit with enter_in_instant must run unseen_before_and_after",
+    );
+    let on_ie = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-instant-enter")).unwrap().id;
+    let off_ie = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-instant-enter")).unwrap().id;
+    assert_eq!(rt.scene.phase(on_ie), Some(PresencePhase::Entering));
+    assert_eq!(rt.scene.phase(off_ie), Some(PresencePhase::Present));
+}

@@ -10,12 +10,47 @@ mod same;
 mod siblings;
 pub(crate) use clean_spans::CleanApplySpan;
 pub(in crate::runtime) use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
-pub(crate) use parked::{ParkedFlatSubtree, ParkedSubtrees};
+pub(crate) use parked::{ParkedFlatSubtree, ParkedKey, ParkedSubtrees, ParkedVirtualMeta};
 pub(in crate::runtime) use parked::stage_unmounted_for_park;
 pub(in crate::runtime) use same::same_root_el;
 pub(crate) use same::same_visual;
 pub(crate) use siblings::{FlatTarget, SiblingSpanKey};
 pub(in crate::runtime) use siblings::{SiblingReuse, attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
+
+/// Expected root style fields produced by `apply_scroll_x_child` (or untouched authored style when
+/// `parent_sx.is_none()`), checked on live memo reuse and parked splices so direct children of
+/// horizontal scroll viewports (`parent_sx.is_some()`) reuse/park soundly without altering
+/// `InheritedFlatten`.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::runtime) struct ScrollXRootExpect {
+    width: Dimension,
+    flex_basis: Dimension,
+    min_width: LengthPercentageAuto,
+    flex_shrink_bits: u32,
+    align_self: Option<AlignSelf>,
+}
+
+impl ScrollXRootExpect {
+    #[inline]
+    pub(in crate::runtime) fn from_style(style: &CompactStyle) -> Self {
+        Self {
+            width: style.size().width,
+            flex_basis: style.flex_basis(),
+            min_width: style.min_size().width,
+            flex_shrink_bits: style.flex_shrink().to_bits(),
+            align_self: style.align_self(),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn matches(self, style: &CompactStyle) -> bool {
+        style.size().width == self.width
+            && style.flex_basis() == self.flex_basis
+            && style.min_size().width == self.min_width
+            && style.flex_shrink().to_bits() == self.flex_shrink_bits
+            && style.align_self() == self.align_self
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InheritedFlatten {
@@ -229,6 +264,7 @@ fn reuse_flattened_slice(
     index: usize,
     inherited: InheritedFlatten,
     hover_within: Option<(Anim, Anim)>,
+    sx_expect: Option<ScrollXRootExpect>,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
@@ -297,6 +333,11 @@ fn reuse_flattened_slice(
     {
         debug_assert_eq!(has_input, dbg_input, "FlattenedMemo::HAS_INPUT out of sync");
         debug_assert_eq!(check_pixel_aspect, dbg_pixel_aspect, "FlattenedMemo::HAS_PIXEL_ASPECT out of sync");
+    }
+    if let Some(exp) = sx_expect
+        && !exp.matches(taffy.style(old_slice[0].taffy))
+    {
+        return None;
     }
     let new_start = nodes.len();
     let can_move = same_path && ctx.committing;
@@ -446,6 +487,7 @@ pub(in crate::runtime) fn try_reuse_memo(
     motion: Spring,
     in_row: RowLayout,
     scale: f32,
+    sx_expect: Option<ScrollXRootExpect>,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
@@ -456,9 +498,9 @@ pub(in crate::runtime) fn try_reuse_memo(
     }
     let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
     if let Some(flat) = ctx.committed.get(&built.id) {
-        return reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx).map(|slot| (slot, false));
+        return reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, false));
     }
-    parked::try_splice_parked_memo(built, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx).map(|slot| (slot, true))
+    parked::try_splice_parked_memo(built, el, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,13 +513,16 @@ pub(in crate::runtime) fn try_reuse_virtual_list(
     motion: Spring,
     in_row: RowLayout,
     scale: f32,
+    sx_expect: Option<ScrollXRootExpect>,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
-) -> Option<SlotId> {
-    let flat = ctx.committed_lists.get(&list_id)?;
+) -> Option<(SlotId, bool)> {
     let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
-    reuse_flattened_slice(flat, false, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
+    if let Some(flat) = ctx.committed_lists.get(&list_id) {
+        return reuse_flattened_slice(flat, false, el, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, false));
+    }
+    parked::try_splice_parked_list(el, list_id, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, true))
 }
 
 /// Puts `moved` slices back into `old_nodes` with their pre-pass geometry and flags before a

@@ -177,6 +177,8 @@ pub(crate) struct HostState {
     history_requests: Vec<crate::open_url::HistoryRequest>,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
+    /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
+    look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
     url_scheme_requests: Vec<String>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
@@ -407,6 +409,7 @@ impl HostState {
             url_requests: Vec::new(),
             history_requests: Vec::new(),
             path_requests: Vec::new(),
+            look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             open_urls_natively: false,
             defer_open_urls: false,
@@ -567,6 +570,17 @@ impl HostState {
     #[inline]
     pub(crate) fn push_path_request(&mut self, request: crate::open_path::PathRequest) {
         self.path_requests.push(request);
+    }
+
+    /// Takes queued system Look Up requests (`Tx::look_up`).
+    #[inline]
+    pub(crate) fn take_look_up_requests(&mut self) -> Vec<crate::LookUpRequest> {
+        std::mem::take(&mut self.look_up_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_look_up_request(&mut self, request: crate::LookUpRequest) {
+        self.look_up_requests.push(request);
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

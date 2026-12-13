@@ -109,6 +109,10 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
     drew_nothing: &[bool],
     exit_parents: &HashSet<NodeId>,
     scratch: &mut apply_scratch::ApplyScratch,
+    retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>,
+    hover_within: &[String],
+    hover_delays: &crate::runtime::hover_delay::HoverDelays,
+    link_hover_id: Option<NodeId>,
     pruned: &mut Vec<Node>,
     mut landed: Option<&mut crate::runtime::motion::landed::Landed>,
 ) {
@@ -126,6 +130,20 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
         crate::runtime::motion::landed::collect_cut_declared(old_nodes, old_ids, nodes, present_len, node_index)
     } else { HashSet::default() };
     let mut cut_unmounted: HashSet<NodeId> = HashSet::default();
+    let has_hover_prune =
+        !hover_within.is_empty() || !hover_delays.is_empty() || link_hover_id.is_some();
+    let mut drop_unmounted = |old: Node| {
+        if !retreating_shadows.is_empty() {
+            retreating_shadows.remove(&old.id);
+        }
+        if has_hover_prune
+            && (link_hover_id == Some(old.id)
+                || hover_within.iter().any(|p| *p == old.path)
+                || hover_delays.paths().any(|p| p == old.path.as_str()))
+        {
+            pruned.push(old);
+        }
+    };
     // Only the nodes that left are moved out; the rest drop where they are.
     for (oi, mut old) in old_nodes.drain(..).enumerate() {
         if old.is_moved_stub() {
@@ -141,7 +159,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                 l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                 cut_unmounted.insert(old.id);
             }
-            pruned.push(old);
+            drop_unmounted(old);
             continue;
         }
         let parent_remained_present =
@@ -161,6 +179,8 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                     cut_unmounted.insert(old.id);
                 }
                 scene.unmount(old.id);
+                drop_unmounted(old);
+                continue;
             } else {
                 if let Some(vis) = old_parent_id.and_then(|pid| node_index.get(&pid)).map(|&p| &nodes[p].vis) {
                     if let Some(t) = vis.child_exit.as_deref().copied() {
@@ -206,7 +226,15 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                     }
                 }
                 scene.remove_delayed(old.id, old.vis.exit_delay);
-                if let Some(plan) = collapses.get(&oi).copied() && scene.contains(old.id) {
+                if !scene.contains(old.id) {
+                    if let Some(l) = landed.as_mut() && declared_cut_old.contains(&old.id) {
+                        l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                        cut_unmounted.insert(old.id);
+                    }
+                    drop_unmounted(old);
+                    continue;
+                }
+                if let Some(plan) = collapses.get(&oi).copied() {
                     if plan.retarget {
                         scene.set_frame(old.id, plan.scene, plan.anim);
                     }
@@ -216,6 +244,14 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
         } else if !tx.commit.lands() && !old.vis.flight_in_place && flying.iter().any(|f| f.0 == old.id) {
             // A lifted flight paints outside its ancestors, so it can't fade with an exiting one.
             scene.remove(old.id);
+            if !scene.contains(old.id) {
+                if let Some(l) = landed.as_mut() && declared_cut_old.contains(&old.id) {
+                    l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                    cut_unmounted.insert(old.id);
+                }
+                drop_unmounted(old);
+                continue;
+            }
         }
         old.set_parent(old_parent_id.and_then(|pid| node_index.get(&pid).copied()));
         if let Some(rare) = old.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {

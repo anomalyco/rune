@@ -70,6 +70,7 @@ impl RuntimeCore {
         };
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
+        let stamp_snap = self.idle_stamp_loop_snapshot();
         let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
@@ -94,6 +95,7 @@ impl RuntimeCore {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
         self.sync_loop_step_upload_prefix(&patched, spliced_shape.then_some((pre_paint, pre_len)));
+        self.sync_idle_stamp_after_loop_step(stamp_snap, false, spliced_shape);
         if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) {
             self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
         }

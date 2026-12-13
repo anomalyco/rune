@@ -1,0 +1,1 @@
+- `image` / `runtime`: keep `ImageAtlas::copies` available in release builds so tooltip fade overlay redraws compile under `--release` without calling `end_frame()` unconditionally.

@@ -98,15 +98,8 @@ impl Renderer {
                 .then_some(t)
         });
         let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        self.draw_target_range_with_timed(
-            encoder,
-            view,
-            self.format,
-            wgpu::LoadOp::Clear(clear),
-            0..self.count,
-            hook,
-            pass_ts,
-            owns_ring,
+        let _ = self.draw_target_range_with_timed(
+            encoder, view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring, true,
         );
     }
 
@@ -127,7 +120,7 @@ impl Renderer {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
-        self.draw_target_range_with_timed(encoder, view, format, load, range, hook, None, false);
+        let _ = self.draw_target_range_with_timed(encoder, view, format, load, range, hook, None, false, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -141,11 +134,13 @@ impl Renderer {
         hook: &mut EffectBackdropHook<'_>,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
-    ) {
-        if range.is_empty() && range.end != self.count { return; }
+        allow_cached_blur: bool,
+    ) -> Option<u64> {
+        if range.is_empty() && range.end != self.count { return None; }
         self.validate_layer_range(&range);
         self.flush_uploads(encoder);
-        let range = self.cleared_range(view, &load, format, range);
+        let raw_range = range;
+        let range = self.cleared_range(view, &load, format, raw_range.clone());
         if owns_ring {
             self.frame_draw_counters.mark_timestamps_written();
         }
@@ -164,10 +159,18 @@ impl Renderer {
             multiview_mask: None,
         }).forget_lifetime();
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
+        let root_clear_bits = allow_cached_blur.then(|| self.root_pass_clear_bits(view, &load, &raw_range, unscaled)).flatten();
+        let cached_blur_epoch = allow_cached_blur.then(|| self.whole_pass_cached_blur_epoch(view, format, &load, &raw_range, unscaled)).flatten();
         let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
             .with_opaque(load_is_opaque(&load))
-            .with_unscaled_viewport(unscaled);
+            .with_unscaled_viewport(unscaled)
+            .with_root_clear_bits(root_clear_bits)
+            .with_cached_blur_epoch(cached_blur_epoch);
         self.draw_layer_range(&mut active, format, range, None, hook);
+        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
+        drop(active);
+        if reused_blur { self.record_backdrop_blur_read(encoder); }
+        reused_epoch
     }
 
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
@@ -682,17 +685,17 @@ impl Renderer {
             return;
         }
         let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), ts, owns_ring);
+        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), ts, owns_ring, true);
     }
 
     /// Draws over what `view` already holds instead of clearing it (headless overlays).
     pub fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-        self.draw_load_inner(encoder, view, wgpu::LoadOp::Load, None, false);
+        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Load, None, false, true);
     }
 
     pub fn draw_timed(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4], timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) {
         let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), timestamps, false);
+        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), timestamps, false, true);
     }
 
     pub(crate) fn draw_load_inner(
@@ -702,7 +705,8 @@ impl Renderer {
         load: wgpu::LoadOp<wgpu::Color>,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
-    ) {
+        allow_cached_blur: bool,
+    ) -> Option<u64> {
         rune_staging::track_encoder(encoder);
         #[cfg(feature = "media")]
         let timestamps = timestamps.or_else(|| self.surfaces.as_ref().and_then(|s| s.timestamp_writes()));
@@ -715,7 +719,8 @@ impl Renderer {
             self.frame_draw_counters.mark_timestamps_written();
         }
         let blurs = self.has_backdrop_blur();
-        let range = self.cleared_range(view, &load, self.format, 0..self.count);
+        let raw_range = 0..self.count;
+        let range = self.cleared_range(view, &load, self.format, raw_range.clone());
         self.frame_draw_counters.add_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame"),
@@ -732,19 +737,27 @@ impl Renderer {
         });
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         if !blurs {
-            if range.is_empty() && range.end != self.count { return; }
+            if range.is_empty() && range.end != self.count { return None; }
             self.submit_uploads();
             self.validate_layer_range(&range);
             let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
-            return;
+            return None;
         }
         // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
         let pass = pass.forget_lifetime();
+        let root_clear_bits = allow_cached_blur.then(|| self.root_pass_clear_bits(view, &load, &raw_range, unscaled)).flatten();
+        let cached_blur_epoch = allow_cached_blur.then(|| self.whole_pass_cached_blur_epoch(view, self.format, &load, &raw_range, unscaled)).flatten();
         let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
             .with_opaque(load_is_opaque(&load))
-            .with_unscaled_viewport(unscaled);
+            .with_unscaled_viewport(unscaled)
+            .with_root_clear_bits(root_clear_bits)
+            .with_cached_blur_epoch(cached_blur_epoch);
         self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
+        drop(active);
+        if reused_blur { self.record_backdrop_blur_read(encoder); }
+        reused_epoch
     }
 }
 

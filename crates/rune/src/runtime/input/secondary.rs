@@ -122,7 +122,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn secondary_target_for(&self, x: f32, y: f32, from_touch: bool) -> Option<&str> {
         let id = self.top_hit_id_at(x, y)?;
         let start = *self.tree.node_index.get(&id)?;
-        let mut text = None;
+        let mut text: Option<(usize, &str)> = None;
         let mut group = None;
         let mut first = true;
         for index in focus::ancestor_indices(&self.tree.nodes, Some(start)) {
@@ -145,11 +145,34 @@ impl RuntimeCore {
                 group = Some(index);
             }
             if text.is_none() && (self.default_link_at(index, x, y).is_some() || self.is_selectable(index)) {
-                text = Some(n.path.as_str());
+                text = Some((index, n.path.as_str()));
+            }
+            // A nearer `El::selection_menu` wins over an outer `El::on_secondary_press`
+            // (while `on_secondary_press` on this same or a nearer node already won above).
+            if !self.node_disabled(index)
+                && n.handlers.get().is_some_and(|h| h.selection_menu.is_some())
+            {
+                if let Some((ti, path)) = text
+                    && !self.node_disabled(ti)
+                    && !self.is_selection_menu_blocked(ti)
+                {
+                    return Some(path);
+                }
+                if from_touch
+                    && let Some(g) = group
+                    && let Some(child) = self.secondary_group_selectable_at(g, start, x, y)
+                    && !self.node_disabled(child)
+                    && !self.is_selection_menu_blocked(child)
+                {
+                    return Some(self.tree.nodes[child].path.as_str());
+                }
             }
         }
-        if text.is_some() || !from_touch {
-            return text;
+        if let Some((_, path)) = text {
+            return Some(path);
+        }
+        if !from_touch {
+            return None;
         }
         let g = group?;
         let child = self.secondary_group_selectable_at(g, start, x, y)?;
@@ -418,6 +441,7 @@ impl RuntimeCore {
         if matches!(link, Some(capture::SecondaryLink::Explicit(_)))
             || n.handlers.on_secondary_press.is_some()
             || (!self.node_disabled(i) && self.has_image_menu(i))
+            || self.selection_menu_provider(i).is_some()
         {
             return "app";
         }
@@ -672,11 +696,20 @@ impl RuntimeCore {
             let path = self.tree.nodes[focused].path.clone();
             return self.field_menu(app, path.to_string(), (x, y), None, tx);
         }
+        let caret_browse =
+            self.is_caret_browsing_node(&self.tree.nodes[focused]) && !self.node_disabled(focused);
+        let caret_target = caret_browse.then(|| {
+            if self.caret_browsing_selection_in(focused) {
+                self.selection_holder().unwrap_or(focused)
+            } else {
+                focused
+            }
+        });
         let len = self.tree.nodes.len();
-        let mut index = focused;
+        let mut index = caret_target.unwrap_or(focused);
         for _ in 0..len {
-            let Some(n) = self.tree.nodes.get(index) else { return false };
-            if !self.allowed(index) { return false; }
+            let Some(n) = self.tree.nodes.get(index) else { break };
+            if !self.allowed(index) { break; }
             let disabled_input = n.input.is_some() && self.node_disabled(index);
             if !disabled_input && let Some(f) = n.handlers.on_secondary_press.clone() {
                 let path = n.path.clone();
@@ -689,8 +722,18 @@ impl RuntimeCore {
                 let path = n.path.clone();
                 return self.open_image_menu_at(app, &path, x, y);
             }
-            let Some(p) = n.parent() else { return false };
+            if let Some(target) = caret_target
+                && !self.node_disabled(index)
+                && n.handlers.get().is_some_and(|h| h.selection_menu.is_some())
+                && !self.is_selection_menu_blocked(target)
+            {
+                return self.open_caret_browsing_selection_menu(app, target, (x, y));
+            }
+            let Some(p) = n.parent() else { break };
             index = p;
+        }
+        if let Some(target) = caret_target {
+            return self.open_caret_browsing_selection_menu(app, target, (x, y));
         }
         false
     }

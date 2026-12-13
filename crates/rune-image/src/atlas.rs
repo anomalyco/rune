@@ -178,8 +178,8 @@ pub struct ImageAtlas {
     pub(super) budget_pages_dirty: bool,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
     gauge: procwatch::Lease,
-    /// Frames copied in so far, so the idle meter sees new pixels in a slot it already drew.
-    #[cfg(debug_assertions)]
+    /// Frames copied in so far, used by the idle meter and tooltip overlay redraws to detect new
+    /// atlas writes.
     #[doc(hidden)]
     pub copies: u64,
     /// How long the last `place_at` call held `pixels.frame`.
@@ -714,8 +714,7 @@ impl ImageAtlas {
             slot.frame = shown;
             slot.gamut = gamut;
             slot.static_rgba = static_rgba;
-            #[cfg(debug_assertions)]
-            { self.copies += 1; }
+            self.copies += 1;
             let partial = dirty_rects.filter(|_| level == 0 && shown == 0 && prev_gen != 0);
             let page = &mut self.pages[slot.page];
             let slot_rect = [slot.x, slot.y, slot.w, slot.h];

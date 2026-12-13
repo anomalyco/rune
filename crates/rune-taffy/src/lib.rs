@@ -38,6 +38,7 @@ pub use stack::maybe_grow;
 pub use stack::stack_grow_count;
 pub use store::BoxLayout;
 pub use store::LayoutStore;
+pub use store::ParkedSlotLayout;
 pub use store::SlotChildIter;
 pub use store::SlotId;
 pub use store::StorageStats;

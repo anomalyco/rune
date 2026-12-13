@@ -26,7 +26,7 @@ impl RuntimeCore {
                     p.rect.h * k,
                 ])
             };
-            link.update(frame(&link.keys[0]).zip(frame(&link.keys[1])).map(|(a, b)| [a, b]));
+            link.update(&mut frame);
         }
     }
 }

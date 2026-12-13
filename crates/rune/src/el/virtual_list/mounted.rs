@@ -179,7 +179,7 @@ impl VirtualList {
     /// pinned overscan fill.
     pub(crate) fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
         let max = self.max_offset();
-        let offset = if pinned { max } else { offset.min(max) };
+        let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (mut full_start, full_end) = self.overscan(offset);
         if pinned {
@@ -231,11 +231,13 @@ impl VirtualList {
         // them out (rows below a fold gliding open), within an overscan of the window.
         let (mut lo, mut hi) = (start, end);
         let overscan_px = vp * f64::from(self.overscan_vp());
-        for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
-            if self.is_sticky_header(i) { continue; }
-            let r = self.row_of_item(i);
-            if r < start && self.prefix(start) - self.prefix(r) <= overscan_px { lo = lo.min(r); }
-            if r >= end && self.row_end(r + 1) - self.row_end(end) <= overscan_px { hi = hi.max(r + 1); }
+        if start < end {
+            for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
+                if self.is_sticky_header(i) { continue; }
+                let r = self.row_of_item(i);
+                if r < start && self.prefix(start) - self.prefix(r) <= overscan_px { lo = lo.min(r); }
+                if r >= end && self.row_end(r + 1) - self.row_end(end) <= overscan_px { hi = hi.max(r + 1); }
+            }
         }
         (start, end) = (lo, hi);
         // A row still at its estimate grows or shrinks once measured; anchoring to it would move
@@ -250,7 +252,7 @@ impl VirtualList {
                 || matches!(budget, SelectBudget::UnpinnedFirst(_))
                 || (matches!(budget, SelectBudget::Scroll(_)) && continuing_fill);
             let has_more = start > full_start || end < full_end;
-            let can_expand = start > 0 || (!pinned && end < self.row_count());
+            let can_expand = start < end && (start > 0 || (!pinned && end < self.row_count()));
             self.overscan_fill = if in_fill && has_more {
                 OverscanFill::Deferred { pinned }
             } else if can_expand

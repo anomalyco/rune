@@ -1,0 +1,462 @@
+//! Linux AppImage & desktop environment scrubbing, dual-prefix `RUNE_UPDATE_*` + legacy prefix
+//! stripping, `--appimage-extract-and-run` launch detection, `X_OK` safe CWD escaping, and
+//! `noexec` `TMPDIR` fallback for update verification and relaunch.
+
+#![forbid(unsafe_code)]
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::config::UpdaterConfig;
+
+use super::dirfd;
+
+/// Environment variables unconditionally stripped before invoking a staged or swapped payload.
+const SCRUB_KEYS: &[&str] = &[
+    "APPIMAGE",
+    "APPDIR",
+    "ARGV0",
+    "OWD",
+    "APPIMAGE_COMMAND",
+    "TARGET_APPIMAGE",
+    "APPIMAGE_UUID",
+    "APPIMAGE_EXIT_AFTER_INSTALL",
+    "DESKTOP_STARTUP_ID",
+    "RUNE_INSTANCE_HANDED",
+    "GIO_LAUNCHED_DESKTOP_FILE",
+    "GIO_LAUNCHED_DESKTOP_FILE_PID",
+    "RUNE_UPDATE_READY_FD",
+    "RUNE_UPDATE_WAIT_FD",
+    "RUNE_UPDATE_PREV_PID",
+    "RUNE_UPDATE_WARMED",
+    "RUNE_UPDATE_STDERR_PIPE",
+    "RUNE_STAGE_WARM",
+    "RUNE_UPDATE_LEGACY_PREFIX",
+    "RUNE_UPDATE_GUI_EXES",
+    "RUNE_UPDATE_EXCLUDED_SIBLINGS",
+    "RUNE_UPDATE_PREWARM_FILES",
+    "RUNE_UPDATE_STAGE_ROOT_PREFIX",
+    "RUNE_UPDATE_LEGACY_STAGE_ROOTS",
+    "RUNE_UPDATE_APP_NAME",
+    "RUNE_UPDATE_PACKAGE_NAME",
+    "RUNE_UPDATE_WM_CLASS",
+    "RUNE_UPDATE_URL_SCHEME",
+    "RUNE_UPDATE_MANAGED_MARKER",
+    "RUNE_UPDATE_LEGACY_MARKERS",
+    "RUNE_UPDATE_DESKTOP_PREFIX_KEY",
+    "RUNE_UPDATE_LEGACY_PREFIX_KEYS",
+    "RUNE_UPDATE_APPIMAGE_INNER_BIN",
+    "OPENCODE_UPDATE_READY_FD",
+    "OPENCODE_UPDATE_WAIT_FD",
+    "OPENCODE_UPDATE_PREV_PID",
+    "OPENCODE_UPDATE_WARMED",
+    "OPENCODE_UPDATE_STDERR_PIPE",
+    "OPENCODE_STAGE_WARM",
+];
+
+/// Suffixes scrubbed for any configured `legacy_env_prefix` (e.g. `OPENCODE_UPDATE`).
+const HANDOFF_SUFFIXES: &[&str] = &["READY_FD", "WAIT_FD", "PREV_PID", "WARMED", "STDERR_PIPE"];
+
+/// Colon-delimited search path variables from which `$OLD_APPDIR` segments must be stripped.
+/// (`LD_PRELOAD` is handled separately because `ld.so(8)` splits it on both `:` and whitespace.)
+const PATH_LIST_KEYS: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "PATH",
+    "XDG_DATA_DIRS",
+    "QT_PLUGIN_PATH",
+    "GST_PLUGIN_SYSTEM_PATH",
+];
+
+/// Detects whether this process was launched in AppImage extract-and-run mode (either via
+/// `APPIMAGE_EXTRACT_AND_RUN` env or CLI `--appimage-extract-and-run`, which sets `APPDIR` to
+/// `.../appimage_extracted_<hash>`).
+pub fn launched_extracted() -> bool {
+    if rune_core::env::var_os("APPIMAGE_EXTRACT_AND_RUN")
+        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+    {
+        return true;
+    }
+    rune_core::env::var_os("APPDIR")
+        .and_then(|v| {
+            PathBuf::from(v)
+                .file_name()
+                .map(|n| n.as_bytes().starts_with(b"appimage_extracted_"))
+        })
+        .unwrap_or(false)
+}
+
+fn trim_trailing_slashes(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+fn path_is_inside(candidate: &Path, root: &Path) -> bool {
+    let cand = trim_trailing_slashes(candidate.as_os_str().as_bytes());
+    let base = trim_trailing_slashes(root.as_os_str().as_bytes());
+    if base.is_empty() {
+        return false;
+    }
+    if cand == base {
+        return true;
+    }
+    cand.len() > base.len() && cand.starts_with(base) && cand[base.len()] == b'/'
+}
+
+/// Strips any colon-delimited segment pointing inside `old_appdir`. Returns `None` when no
+/// segments remain (so `LD_LIBRARY_PATH` is removed rather than set to `""`).
+fn strip_appdir_segments(val: &OsStr, old_appdir: &Path) -> Option<OsString> {
+    let raw = val.as_bytes();
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for seg in raw.split(|&b| b == b':') {
+        if seg.is_empty() {
+            continue;
+        }
+        if path_is_inside(Path::new(OsStr::from_bytes(seg)), old_appdir) {
+            continue;
+        }
+        kept.push(seg);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let total_len: usize =
+        kept.iter().map(|s| s.len()).sum::<usize>() + kept.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(total_len);
+    for (i, seg) in kept.iter().enumerate() {
+        if i > 0 {
+            out.push(b':');
+        }
+        out.extend_from_slice(seg);
+    }
+    Some(OsString::from(OsStr::from_bytes(&out)))
+}
+
+/// Strips `$OLD_APPDIR` entries from `LD_PRELOAD`, splitting on both `:` and ASCII whitespace
+/// (`ld.so(8)` treats spaces/tabs as delimiters in `LD_PRELOAD`). Returns `None` when empty.
+fn strip_appdir_ld_preload(val: &OsStr, old_appdir: &Path) -> Option<OsString> {
+    let raw = val.as_bytes();
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for seg in raw.split(|&b| b == b':' || b.is_ascii_whitespace()) {
+        if seg.is_empty() {
+            continue;
+        }
+        if path_is_inside(Path::new(OsStr::from_bytes(seg)), old_appdir) {
+            continue;
+        }
+        kept.push(seg);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let total_len: usize =
+        kept.iter().map(|s| s.len()).sum::<usize>() + kept.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(total_len);
+    for (i, seg) in kept.iter().enumerate() {
+        if i > 0 {
+            out.push(b':');
+        }
+        out.extend_from_slice(seg);
+    }
+    Some(OsString::from(OsStr::from_bytes(&out)))
+}
+
+/// Computes a safe working directory outside `old_appdir` requiring `X_OK` (searchable): keeps
+/// `current_dir` when outside `old_appdir`, otherwise falls back to `OWD` -> `$HOME` ->
+/// `fallback_dir` -> `/`.
+pub fn safe_cwd(
+    old_appdir: Option<&Path>,
+    owd: Option<&Path>,
+    fallback_dir: Option<&Path>,
+) -> PathBuf {
+    let usable = |p: &Path| {
+        p.is_dir()
+            && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok()
+            && !old_appdir.is_some_and(|ad| path_is_inside(p, ad))
+    };
+    if let Ok(cwd) = std::env::current_dir()
+        && usable(&cwd)
+    {
+        return cwd;
+    }
+    if let Some(owd) = owd
+        && usable(owd)
+    {
+        return owd.to_path_buf();
+    }
+    if let Some(home) = rune_core::env::var_os("HOME").map(PathBuf::from)
+        && usable(&home)
+    {
+        return home;
+    }
+    if let Some(fb) = fallback_dir
+        && usable(fb)
+    {
+        return fb.to_path_buf();
+    }
+    PathBuf::from("/")
+}
+
+fn matches_legacy_scrub(key: &str, legacy_prefix: Option<&str>) -> bool {
+    let Some(prefix) = legacy_prefix
+        .map(|p| p.trim_end_matches('_'))
+        .filter(|p| !p.is_empty())
+    else {
+        return false;
+    };
+    let Some(rest) = key.strip_prefix(prefix).and_then(|s| s.strip_prefix('_')) else {
+        return false;
+    };
+    HANDOFF_SUFFIXES.contains(&rest)
+}
+
+/// Produces a completely scrubbed environment vector from `base_env`, preserving
+/// `XDG_ACTIVATION_TOKEN` (if present), setting `APPIMAGELAUNCHER_DISABLE=1`, unsetting all
+/// stale AppImage/desktop launcher keys and dual-prefix update handoff keys, and stripping
+/// `$OLD_APPDIR` segments from loader paths (`LD_PRELOAD` split on both `:` and ASCII whitespace).
+pub fn scrub_appimage_env_vars(
+    base_env: &[(OsString, OsString)],
+    old_appdir: Option<&Path>,
+    legacy_env_prefix: Option<&str>,
+) -> Vec<(OsString, OsString)> {
+    let mut out = Vec::with_capacity(base_env.len() + 2);
+    let mut has_ail_disable = false;
+    for (k, v) in base_env {
+        let key_str = k.to_str();
+        if let Some(ks) = key_str {
+            if SCRUB_KEYS.contains(&ks) || matches_legacy_scrub(ks, legacy_env_prefix) {
+                continue;
+            }
+            if ks == "APPIMAGELAUNCHER_DISABLE" {
+                has_ail_disable = true;
+                out.push((k.clone(), OsString::from("1")));
+                continue;
+            }
+            if ks == "LD_PRELOAD"
+                && let Some(ad) = old_appdir
+            {
+                if let Some(cleaned) = strip_appdir_ld_preload(v, ad) {
+                    out.push((k.clone(), cleaned));
+                }
+                continue;
+            }
+            if PATH_LIST_KEYS.contains(&ks)
+                && let Some(ad) = old_appdir
+            {
+                if let Some(cleaned) = strip_appdir_segments(v, ad) {
+                    out.push((k.clone(), cleaned));
+                }
+                continue;
+            }
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    if !has_ail_disable {
+        out.push((
+            OsString::from("APPIMAGELAUNCHER_DISABLE"),
+            OsString::from("1"),
+        ));
+    }
+    out
+}
+
+/// Applies the full AppImage & desktop environment scrub onto `cmd` (`env_clear` + scrubbed env).
+pub fn apply_scrubbed_env(
+    cmd: &mut Command,
+    old_appdir: Option<&Path>,
+    legacy_env_prefix: Option<&str>,
+) {
+    let base: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let scrubbed = scrub_appimage_env_vars(&base, old_appdir, legacy_env_prefix);
+    cmd.env_clear();
+    for (k, v) in scrubbed {
+        cmd.env(k, v);
+    }
+}
+
+fn dir_is_writable_and_exec(dir: &Path) -> bool {
+    if !dir.is_dir() || dirfd::path_is_noexec(dir) {
+        return false;
+    }
+    let probe = dir.join(format!(".rune-exec-probe-{}", std::process::id()));
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok()
+    {
+        fs::remove_file(&probe).ok();
+        true
+    } else {
+        false
+    }
+}
+
+/// Ensures a private `0700` executable temporary directory for `APPIMAGE_EXTRACT_AND_RUN=1` when
+/// the default `TMPDIR` / `/tmp` is mounted `noexec` or unwritable. Returns `None` when the
+/// current `TMPDIR` (or `/tmp`) is already writable and executable.
+pub fn pick_exec_tmpdir(preferred_exec_parent: &Path) -> Option<PathBuf> {
+    let current = rune_core::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    if dir_is_writable_and_exec(&current) {
+        return None;
+    }
+    let fallback = preferred_exec_parent.join("extract-tmp");
+    let uid = dirfd::effective_uid();
+    if fs::symlink_metadata(&fallback).is_err() {
+        let mut b = DirBuilder::new();
+        b.mode(0o700);
+        b.create(&fallback).ok()?;
+    }
+    let meta = fs::symlink_metadata(&fallback).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return None;
+    }
+    fs::set_permissions(&fallback, Permissions::from_mode(0o700)).ok()?;
+    dir_is_writable_and_exec(&fallback).then_some(fallback)
+}
+impl super::LinuxUpdateConfig {
+    /// Passes `v2` supervisor metadata to `--apply-update` via `RUNE_UPDATE_*` env vars so the
+    /// frozen `v1` CLI argv before `--` needs zero new flags (`R-02`).
+    pub(crate) fn apply_supervisor_env(&self, cmd: &mut Command) {
+        if let Some(ref legacy) = self.updater.legacy_env_prefix {
+            cmd.env("RUNE_UPDATE_LEGACY_PREFIX", legacy);
+        }
+        if !self.updater.gui_exe_names.is_empty() {
+            cmd.env("RUNE_UPDATE_GUI_EXES", self.updater.gui_exe_names.join(":"));
+        }
+        if !self.updater.excluded_sibling_binaries.is_empty() {
+            cmd.env(
+                "RUNE_UPDATE_EXCLUDED_SIBLINGS",
+                self.updater.excluded_sibling_binaries.join(":"),
+            );
+        }
+        if !self.prewarm_data_files.is_empty() {
+            cmd.env(
+                "RUNE_UPDATE_PREWARM_FILES",
+                self.prewarm_data_files.join(":"),
+            );
+        }
+        cmd.env("RUNE_UPDATE_STAGE_ROOT_PREFIX", &self.stage_root_prefix)
+            .env("RUNE_UPDATE_APP_NAME", &self.updater.app_name)
+            .env("RUNE_UPDATE_PACKAGE_NAME", &self.package_name)
+            .env("RUNE_UPDATE_WM_CLASS", &self.wm_class)
+            .env("RUNE_UPDATE_URL_SCHEME", &self.url_scheme)
+            .env("RUNE_UPDATE_MANAGED_MARKER", &self.managed_desktop_marker)
+            .env("RUNE_UPDATE_DESKTOP_PREFIX_KEY", &self.desktop_prefix_key);
+        if !self.legacy_stage_root_prefixes.is_empty() {
+            cmd.env(
+                "RUNE_UPDATE_LEGACY_STAGE_ROOTS",
+                self.legacy_stage_root_prefixes.join(":"),
+            );
+        }
+        if !self.legacy_desktop_markers.is_empty() {
+            cmd.env(
+                "RUNE_UPDATE_LEGACY_MARKERS",
+                self.legacy_desktop_markers.join("\x1f"),
+            );
+        }
+        if !self.legacy_desktop_prefix_keys.is_empty() {
+            cmd.env(
+                "RUNE_UPDATE_LEGACY_PREFIX_KEYS",
+                self.legacy_desktop_prefix_keys.join(":"),
+            );
+        }
+        if let Some(ref inner) = self.appimage_inner_bin {
+            cmd.env("RUNE_UPDATE_APPIMAGE_INNER_BIN", inner);
+        }
+    }
+
+    /// Reconstructs supervisor metadata from `RUNE_UPDATE_*` env vars (falling back cleanly when
+    /// invoked by a `v1` parent that set none of them).
+    pub(crate) fn from_supervisor_env(fallback_bin_name: &str) -> Self {
+        let app_name = rune_core::env::var("RUNE_UPDATE_APP_NAME")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if fallback_bin_name.is_empty() {
+                    "rune-app".to_owned()
+                } else {
+                    fallback_bin_name.to_owned()
+                }
+            });
+        let mut updater = UpdaterConfig::new(app_name, "0.0.0");
+        if let Some(legacy) =
+            rune_core::env::var("RUNE_UPDATE_LEGACY_PREFIX").filter(|s| !s.is_empty())
+        {
+            updater.legacy_env_prefix = Some(legacy);
+        }
+        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_GUI_EXES") {
+            updater.gui_exe_names = split_colon(&raw);
+        }
+        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_EXCLUDED_SIBLINGS") {
+            updater.excluded_sibling_binaries = split_colon(&raw);
+        }
+
+        let mut cfg = Self::from_updater(&updater);
+        if let Some(pkg) = rune_core::env::var("RUNE_UPDATE_PACKAGE_NAME").filter(|s| !s.is_empty())
+        {
+            cfg.package_name = pkg;
+        } else if !fallback_bin_name.is_empty() {
+            cfg.package_name = fallback_bin_name.to_owned();
+        }
+        if let Some(wm) = rune_core::env::var("RUNE_UPDATE_WM_CLASS").filter(|s| !s.is_empty()) {
+            cfg.wm_class = wm;
+        }
+        if let Some(scheme) =
+            rune_core::env::var("RUNE_UPDATE_URL_SCHEME").filter(|s| !s.is_empty())
+        {
+            cfg.url_scheme = scheme;
+        }
+        if let Some(p) =
+            rune_core::env::var("RUNE_UPDATE_STAGE_ROOT_PREFIX").filter(|s| !s.is_empty())
+        {
+            cfg.stage_root_prefix = p;
+        }
+        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_LEGACY_STAGE_ROOTS") {
+            cfg.legacy_stage_root_prefixes = split_colon(&raw);
+        }
+        if let Some(m) = rune_core::env::var("RUNE_UPDATE_MANAGED_MARKER").filter(|s| !s.is_empty())
+        {
+            cfg.managed_desktop_marker = m;
+        }
+        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_LEGACY_MARKERS") {
+            cfg.legacy_desktop_markers = raw
+                .split('\x1f')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(k) =
+            rune_core::env::var("RUNE_UPDATE_DESKTOP_PREFIX_KEY").filter(|s| !s.is_empty())
+        {
+            cfg.desktop_prefix_key = k;
+        }
+        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_LEGACY_PREFIX_KEYS") {
+            cfg.legacy_desktop_prefix_keys = split_colon(&raw);
+        }
+        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_PREWARM_FILES") {
+            cfg.prewarm_data_files = split_colon(&raw);
+        }
+        if let Some(inner) =
+            rune_core::env::var("RUNE_UPDATE_APPIMAGE_INNER_BIN").filter(|s| !s.is_empty())
+        {
+            cfg.appimage_inner_bin = Some(inner);
+        }
+        cfg
+    }
+}
+
+fn split_colon(raw: &str) -> Vec<String> {
+    raw.split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}

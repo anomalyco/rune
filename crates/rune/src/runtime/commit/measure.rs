@@ -658,6 +658,7 @@ impl Measurement<'_> {
                 reused.clear();
                 let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
                 path_buf.clear();
+                self.memo.parked.begin_flatten();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,
@@ -711,7 +712,7 @@ impl Measurement<'_> {
                 }
             }
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &taffy, &pending, self.text_epoch, self.commits);
+                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();

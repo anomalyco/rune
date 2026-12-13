@@ -1,26 +1,14 @@
-//! CSS Color 4 `color(display-p3 ...)` to sRGB preprocessor for SVG text.
-//!
-//! `usvg` / `svgtypes 0.16` do not parse CSS Color 4 `color(display-p3 r g b [/ a])` values and
-//! silently fall back to black on `fill` and `stop-color` (and drop `stroke`). This module
-//! rewrites valid `color(display-p3 ...)` functions into `rgb(r,g,b)` / `rgba(r,g,b,a)` sRGB
-//! values before XML parsing, with a zero-allocation fast path when `display-p3` is absent.
+//! Lower CSS Color 4 `color(srgb …)` and `color(display-p3 …)` to the sRGB notation
+//! usvg understands. Otherwise fills and gradient stops fall back to black.
 
 use std::borrow::Cow;
 use std::fmt::Write;
 
-const NEEDLE: &[u8] = b"display-p3";
 const PREFIX: &[u8] = b"color(";
 
-/// Rewrites every valid CSS Color 4 `color(display-p3 r g b)` / `color(display-p3 r g b / a)`
-/// call in `text` to its equivalent sRGB `rgb(r,g,b)` or `rgba(r,g,b,a)` notation.
-///
-/// Returns `Cow::Borrowed(text)` without allocating when `text` contains no `display-p3`
-/// occurrence or no valid `color(display-p3 ...)` expression.
-pub(super) fn rewrite_display_p3(text: &str) -> Cow<'_, str> {
+/// Borrow the original text unless we find a complete, supported color function.
+pub(super) fn rewrite_colors(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
-    if !contains_ascii_icase(bytes, NEEDLE) {
-        return Cow::Borrowed(text);
-    }
 
     let mut out: Option<String> = None;
     let mut copied = 0usize;
@@ -35,11 +23,10 @@ pub(super) fn rewrite_display_p3(text: &str) -> Cow<'_, str> {
             i = start + PREFIX.len();
             continue;
         }
-        if let Some((end, r, g, b, alpha)) = parse_display_p3_call(text, start + PREFIX.len()) {
+        if let Some((end, (r, g, b), alpha)) = parse_color(text, start + PREFIX.len()) {
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
             buf.push_str(&text[copied..start]);
-            let (sr, sg, sb) = display_p3_to_srgb(r, g, b);
-            write_srgb_css(buf, sr, sg, sb, alpha);
+            write_srgb_css(buf, r, g, b, alpha);
             copied = end;
             i = end;
         } else {
@@ -107,16 +94,19 @@ fn write_srgb_css(out: &mut String, r: u8, g: u8, b: u8, alpha: Option<f64>) {
     }
 }
 
-/// Parses the body of `color( ... )` starting right after `(`.
-/// Returns `(end_offset_after_rparen, r, g, b, optional_alpha)` when the colorspace is
-/// `display-p3` and all components are valid CSS Color 4 numbers, percentages, or `none`.
-fn parse_display_p3_call(text: &str, mut pos: usize) -> Option<(usize, f64, f64, f64, Option<f64>)> {
+/// Parse the body after `color(`. Both spaces accept the same components and optional alpha.
+fn parse_color(text: &str, mut pos: usize) -> Option<(usize, (u8, u8, u8), Option<f64>)> {
     let bytes = text.as_bytes();
     pos = skip_ws(bytes, pos);
-    if !bytes.get(pos..pos + NEEDLE.len())?.eq_ignore_ascii_case(NEEDLE) {
+    let space = pos;
+    while bytes.get(pos).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+        pos += 1;
+    }
+    let name = &bytes[space..pos];
+    let p3 = name.eq_ignore_ascii_case(b"display-p3");
+    if !p3 && !name.eq_ignore_ascii_case(b"srgb") {
         return None;
     }
-    pos += NEEDLE.len();
     let after_space = skip_ws(bytes, pos);
     if after_space == pos {
         return None;
@@ -148,7 +138,14 @@ fn parse_display_p3_call(text: &str, mut pos: usize) -> Option<(usize, f64, f64,
     if bytes.get(pos) != Some(&b')') {
         return None;
     }
-    Some((pos + 1, r, g, b, alpha))
+    // sRGB components are already gamma encoded.
+    let rgb = if p3 {
+        display_p3_to_srgb(r, g, b)
+    } else {
+        let byte = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        (byte(r), byte(g), byte(b))
+    };
+    Some((pos + 1, rgb, alpha))
 }
 
 fn parse_component(text: &str, pos: usize) -> Option<(f64, usize)> {
@@ -243,10 +240,6 @@ const fn is_ident_byte(b: u8) -> bool {
 
 fn is_component_terminator(b: Option<u8>) -> bool {
     matches!(b, Some(c) if c.is_ascii_whitespace() || c == b'/' || c == b')')
-}
-
-fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
-    find_ascii_icase(haystack, needle).is_some()
 }
 
 fn find_ascii_icase(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -133,7 +133,7 @@ impl RuntimeCore {
         if let Some(k) = self.secondary_link_at(i, x, y) {
             return Some(capture::SecondaryLink::Explicit(k));
         }
-        if self.ancestor_has_secondary_press(i) {
+        if self.selection_menu_provider(i).is_none() && self.ancestor_has_secondary_press(i) {
             return None;
         }
         self.default_link_at(i, x, y).map(capture::SecondaryLink::Default)
@@ -163,7 +163,7 @@ impl RuntimeCore {
         let link_rect = self.link_drawn_rect(i, k, at);
         let selectable = self.is_selectable(i);
         let (text, html) = selectable.then(|| self.copy_content(app)).flatten().map_or((None, None), |(t, h)| (Some(t), h));
-        let Some(menu) = build_context_menu(ContextMenuTarget {
+        let Some(built) = build_context_menu(ContextMenuTarget {
             has_link: true,
             has_on_link: on_link.is_some(),
             image: None,
@@ -171,29 +171,34 @@ impl RuntimeCore {
             copy_enabled: text.is_some(),
         }) else { return false };
         log_event!(self, "link menu {path} {id}");
-        self.host.popups.push_back(crate::popup_menu::Request {
-            menu,
-            anchor: crate::PopupAnchor::Point(x, y),
-            on_pick: Box::new(move |states, picked, tx| match picked {
-                Some("open-link") => {
+        let copy_text = text.clone();
+        let link_url = Some(address.clone());
+        let outcome = self.queue_selection_menu(
+            app,
+            Some(i),
+            built,
+            (x, y),
+            link_url,
+            true,
+            copy_text,
+            move |states, picked, tx| match picked {
+                "open-link" => {
                     if let Some(f) = on_link {
                         let prev = tx.replace_link_rect(link_rect);
                         (f.0)(states, &id, tx);
                         tx.replace_link_rect(prev);
                     }
                 }
-                Some("copy-link") => tx.copy(address),
-                Some("copy") => {
+                "copy-link" => tx.copy(address),
+                "copy" => {
                     if let Some(text) = text {
                         tx.copy_text_or_html(text, html);
                     }
                 }
                 _ => {}
-            }),
-            field: None,
-            text_menu: false,
-        });
-        true
+            },
+        );
+        !matches!(outcome, menu::SelectionMenuOutcome::Empty)
     }
 
     /// Runs `on_link_secondary` for link `k` on `path`, or falls back to Rune's default link
@@ -220,7 +225,7 @@ impl RuntimeCore {
     /// The Menu key / Shift+F10 on focused node `i`'s focused link when `on_link_secondary` is
     /// absent and no element or ancestor `on_secondary_press` overrides it.
     pub(in crate::runtime) fn focused_link_default_menu(&mut self, app: &mut dyn AppDriver, i: usize) -> bool {
-        if self.node_disabled(i) || self.ancestor_has_secondary_press(i) {
+        if self.node_disabled(i) || (self.selection_menu_provider(i).is_none() && self.ancestor_has_secondary_press(i)) {
             return false;
         }
         let Some(k) = self.edit.link_focus().filter(|&k| k < links::link_count(&self.tree.nodes[i])) else {

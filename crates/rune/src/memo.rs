@@ -291,6 +291,7 @@ impl MemoCache {
     pub(crate) fn has_pixels(&self) -> bool {
         self.entries.values().any(|e| e.built.has_pixels)
             || self.digest_entries.values().any(|e| e.built.has_pixels)
+            || self.parked.has_pixels()
     }
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
@@ -779,6 +780,27 @@ pub(crate) fn flattened(id: u64) -> bool {
 
 pub(crate) fn flattened_list(id: u64) -> bool {
     SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.cache.flattened_lists.contains_key(&id)))
+}
+
+pub(crate) fn parked_virtuals(key: crate::runtime::memo_reuse::ParkedKey) -> Option<std::sync::Arc<[crate::runtime::memo_reuse::ParkedVirtualMeta]>> {
+    SCOPES.with_borrow(|scopes| scopes.last().and_then(|s| s.cache.parked.virtuals_for(key)))
+}
+
+pub(crate) fn reads_heap_bytes(r: &Reads) -> usize {
+    use reads::Read;
+    let mut b = r.cx.capacity().saturating_mul(std::mem::size_of::<Read>())
+        .saturating_add(r.states.capacity().saturating_mul(std::mem::size_of::<(u64, u64)>()))
+        .saturating_add(r.deps.capacity().saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>()))
+        .saturating_add(r.deferred.capacity().saturating_mul(std::mem::size_of::<deferred::Deferred>()));
+    for read in &r.cx {
+        b = b.saturating_add(match read {
+            Read::Caret(k, _) | Read::Layout(k, _) | Read::LayoutWith(k, _, _) | Read::AnchorPlacement(k, _) => k.capacity(),
+            Read::FieldSelection(k, s) => k.capacity().saturating_add(s.len().saturating_mul(std::mem::size_of::<[f32; 4]>())),
+            Read::Selection(s) => s.len().saturating_mul(std::mem::size_of::<[f32; 4]>()),
+            _ => 0,
+        });
+    }
+    b
 }
 
 /// Marks the memos `virtual_rows` rows tagged `tags` built as used this pass, with the memos

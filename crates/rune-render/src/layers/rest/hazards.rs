@@ -205,7 +205,7 @@ impl Layers {
         false
     }
 
-    fn layer_effect_sig(&self, index: usize, l: &Layer, is_sfb: bool) -> Option<(u64, u64)> {
+    pub(crate) fn layer_effect_sig(&self, index: usize, l: &Layer, is_sfb: bool) -> Option<(u64, u64)> {
         use crate::damaged::{f32_bits, f32x4_bits, mix_words};
         let has_any = l.shader.is_some()
             || l.mask.is_some()

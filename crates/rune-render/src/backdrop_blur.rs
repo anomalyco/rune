@@ -13,6 +13,7 @@ mod draw;
 pub mod filter;
 pub mod pipelines;
 pub mod plan;
+mod prefix;
 
 pub use filter::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, FILTER_COMPOSITE_WGSL, filter_composite_wgsl};
 pub use pipelines::WarmedBackdropBlur;
@@ -124,7 +125,7 @@ pub struct Record {
 }
 
 impl Record {
-    fn cache_key(&self) -> plan::CachedRecord {
+    pub(crate) fn cache_key(&self) -> plan::CachedRecord {
         plan::CachedRecord {
             at: self.at,
             levels: self.levels as u8,
@@ -138,6 +139,24 @@ impl Record {
     }
 }
 
+/// Fail-closed signature of everything rendered into the root pass up to the final
+/// `KIND_BACKDROP_BLUR` record of a single root-pass batch, used to reuse a confirmed GPU
+/// pyramid across whole-frame `ActivePass::Owned` redraws when only foreground content after
+/// the blur changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropPrefixSig {
+    pub viewport: (u32, u32),
+    pub pyramid_size: [u32; 2],
+    pub pyramid_gen: u64,
+    pub srgb_blend: bool,
+    pub byte_source: bool,
+    pub fade_stops: [u32; 2],
+    pub uber_key: super::pipelines::cache::UberKey,
+    pub atlas_gen: u64,
+    pub prefix_len: u32,
+    pub hash: (u64, u64),
+}
+
 #[derive(Clone, Copy)]
 pub struct Batch {
     /// Exclusive end index inside `BackdropBlur::batch_members` / `batch_regions`.
@@ -148,6 +167,10 @@ pub struct EncodedBatch {
     pub epoch: u64,
     pub format: wgpu::TextureFormat,
     pub in_layer: bool,
+    pub clear_bits: Option<[u64; 4]>,
+    pub prefix_sig: Option<BackdropPrefixSig>,
+    pub lost_gen: u64,
+    pub error_gen: u64,
     pub records: Vec<plan::CachedRecord>,
 }
 
@@ -171,6 +194,8 @@ pub struct Pyramid {
     /// 1x1 opaque white texture bound with `result_layout` so the composite shader emits
     /// `vec4(cov)` when attenuating translucent destinations before adding the blurred sample.
     pub mask: wgpu::BindGroup,
+    /// Lock-free encode/submission synchronization confirming `up[0]` residency on the GPU.
+    pub encode_sync: std::sync::Arc<crate::layers::encode::TargetEncodeSync>,
     /// Exact single-batch contents currently resident in `up[0]` (`None` until encoded).
     pub encoded: std::sync::Mutex<Option<EncodedBatch>>,
 }
@@ -198,6 +223,12 @@ pub struct BackdropBlur {
     pub inputs: Vec<plan::PreparedInput>,
     pub surface_positions: Vec<u32>,
     pub levels: Vec<u8>,
+    /// Fail-closed signature of the prepared single-batch root prefix (`None` when ineligible).
+    pub prepared_prefix_sig: Option<BackdropPrefixSig>,
+    /// `PageBindings::image_mutation_gen()` captured when `prepared_prefix_sig` was computed.
+    pub prepared_image_gen: u64,
+    /// Whether an earlier `flush_uploads` remained unsubmitted when this frame prepared.
+    pub prev_unsubmitted_flush: bool,
     /// Lazily allocated colour-matrix composite pipelines and uniforms (none on plain blurs).
     pub filter: Option<filter::BackdropFilterGpu>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -254,6 +285,9 @@ impl BackdropBlur {
             inputs: Vec::new(),
             surface_positions: Vec::new(),
             levels: Vec::new(),
+            prepared_prefix_sig: None,
+            prepared_image_gen: 0,
+            prev_unsubmitted_flush: false,
             filter: None,
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
@@ -298,6 +332,9 @@ impl BackdropBlur {
         self.batch_members = Vec::new();
         self.batch_regions = Vec::new();
         self.levels = Vec::new();
+        self.prepared_prefix_sig = None;
+        self.prepared_image_gen = 0;
+        self.prev_unsubmitted_flush = false;
     }
 
     /// Drops the cached source bind group for `format` when its pooled backdrop texture is freed,
@@ -306,7 +343,7 @@ impl BackdropBlur {
         self.first.retain(|(f, _)| *f != format);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
     pub fn has_backdrop_binding(&self, format: wgpu::TextureFormat) -> bool {
         self.first.iter().any(|(f, _)| *f == format)
     }
@@ -480,15 +517,50 @@ impl BackdropBlur {
         let mask = result_bind("backdrop blur mask", &self.white_view);
         let generation = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = &mut self.filter { f.drop_result(); }
-        self.pyramid = Some(Pyramid { generation, size, _down_texture, _up_texture, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
+        self.pyramid = Some(Pyramid {
+            generation,
+            size,
+            _down_texture,
+            _up_texture,
+            down,
+            up,
+            down_binds,
+            up_binds,
+            result,
+            mask,
+            encode_sync: std::sync::Arc::new(crate::layers::encode::TargetEncodeSync::default()),
+            encoded: std::sync::Mutex::new(None),
+        });
     }
 
-    fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
-        if self.batches.len() != 1 { return false; }
+    fn record_matches_pyramid(
+        &self,
+        record: &Record,
+        format: wgpu::TextureFormat,
+        expected_epoch: u64,
+        (lost_gen, error_gen, device_lost): (u64, u64, bool),
+    ) -> bool {
+        if self.batches.len() != 1
+            || self.prev_unsubmitted_flush
+            || device_lost
+            || !self.has_backdrop_binding(format)
+        {
+            return false;
+        }
         let Some(pyramid) = &self.pyramid else { return false };
+        if !pyramid.encode_sync.is_confirmed() {
+            return false;
+        }
         let guard = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_ref() else { return false };
-        if enc.in_layer || enc.format != format || enc.epoch != expected_epoch { return false; }
+        if enc.in_layer
+            || enc.format != format
+            || enc.epoch != expected_epoch
+            || enc.lost_gen != lost_gen
+            || enc.error_gen != error_gen
+        {
+            return false;
+        }
         let key = record.cache_key();
         enc.records.binary_search_by_key(&key.at, |r| r.at).ok().is_some_and(|i| enc.records[i] == key)
     }
@@ -496,7 +568,18 @@ impl BackdropBlur {
     /// Records one down pass and one up pass per mip level across all `members` of a batch,
     /// scissoring each member to its disjoint tile inside the shared pyramid texture.
     /// Returns `true` when the batch was encoded, or `false` when encoding was skipped.
-    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_batch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        encode_tracker: &crate::layers::encode::EncodeTracker,
+        format: wgpu::TextureFormat,
+        in_layer: bool,
+        members: &[u32],
+        clear_bits: Option<[u64; 4]>,
+        prefix_sig: Option<BackdropPrefixSig>,
+        ctx: crate::layers::descriptor::DescriptorCtx,
+    ) -> bool {
         let Some(pyramid) = &self.pyramid else {
             if crate::gpu_log_enabled() {
                 log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
@@ -565,6 +648,10 @@ impl BackdropBlur {
                 pass.draw(0..3, 0..1);
             }
         }
+        let prefix_sig = (!pyramid.encode_sync.has_unsubmitted_readers()).then_some(prefix_sig).flatten();
+        let seq = encode_tracker.alloc_seq();
+        pyramid.encode_sync.on_record(seq);
+        encode_tracker.record_encoder(encoder, vec![(std::sync::Arc::clone(&pyramid.encode_sync), seq)]);
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
         let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -575,7 +662,13 @@ impl BackdropBlur {
         // Reuse the previous batch's record buffer: a blurred frame re-encodes every frame.
         match encoded.as_mut() {
             Some(enc) => {
-                (enc.epoch, enc.format, enc.in_layer) = (epoch, format, in_layer);
+                enc.epoch = epoch;
+                enc.format = format;
+                enc.in_layer = in_layer;
+                enc.clear_bits = clear_bits;
+                enc.prefix_sig = prefix_sig;
+                enc.lost_gen = ctx.lost_gen;
+                enc.error_gen = ctx.error_gen;
                 enc.records.clear();
                 enc.records.extend(keys);
             }
@@ -584,6 +677,10 @@ impl BackdropBlur {
                     epoch,
                     format,
                     in_layer,
+                    clear_bits,
+                    prefix_sig,
+                    lost_gen: ctx.lost_gen,
+                    error_gen: ctx.error_gen,
                     records: keys.collect(),
                 })
             }
