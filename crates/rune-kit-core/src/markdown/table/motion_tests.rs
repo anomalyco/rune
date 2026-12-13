@@ -557,9 +557,8 @@ fn rtl_ruled_columns_glide_without_rule_or_glyph_detachment() {
 fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
     let dt = 1.0 / 120.0;
 
-    // 1. Centered + right-aligned (including inline code `` `42` ``) when `streaming` flips
-    //    `true -> false` mid-spring: `.nowrap()` stays active so glyphs keep riding the animated
-    //    cell bounds instead of snapping to target X and clipping behind `clip_soft(0.0)`.
+    // 1. Centered and right-aligned glyphs, including inline code, keep following
+    //    the moving cell bounds when streaming ends mid-spring.
     {
         let mut rt = new_rt(
             StreamDoc {
@@ -740,8 +739,7 @@ fn shrinking_aligned_columns_in_full_width_table_card_glide_widest_and_inline_co
     }
     assert!(!rt.animating, "shrunk table_card must rest at 0 Hz after settling");
 
-    // Cells with active external `link_icons` or `link_pill` chips keep greedy wrapping so wrapped
-    // link icons/pills in right-aligned or centered columns never overflow `.nowrap()` or break seams.
+    // Right-aligned links wrap with their icons and pills when the column shrinks.
     let pill_src = concat!(
         "| Summary | Links |\n",
         "|:---|---:|\n",

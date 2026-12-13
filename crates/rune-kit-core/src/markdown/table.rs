@@ -550,36 +550,9 @@ impl Renderer<'_> {
                 spans.append(&mut d.spans);
                 highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
             }
-            let min_col_w =
-                widths.and_then(|w| w.get(j)).copied().unwrap_or(if self.scroll_wide { *natural } else { *min });
-            let min_inner_w = (min_col_w - self.pad_left(j, pad_x) - pad_x).max(0.0);
-            let single_line_aligned = !live_cols && (align != Align::Start || dir.or(table_dir) == Some(rune::Direction::Rtl))
-                && !self.wrap_anywhere
-                && !inl.text.is_empty()
-                && !inl.text.contains('\n')
-                && decor.is_none()
-                && shortcuts.is_empty()
-                && link_pills.is_empty()
-                && !self.has_link_icons(&resolved, &link_pills)
-                && self.emoji.is_none()
-                && !inl.spans.iter().any(|s| s.2 == Style::Math)
-                && {
-                    let max_w = if span_styles.is_empty() {
-                        rune::text::content_widths(&inl.text, &spans, font).1
-                    } else {
-                        rune::text::content_widths_styled(
-                            &inl.text,
-                            &spans,
-                            &span_styles,
-                            font,
-                            rune::text::RichLayoutOptions::default(),
-                        )
-                        .1
-                    };
-                    max_w <= min_inner_w + 1e-3
-                };
-            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align);
-            cell_text = if single_line_aligned { cell_text.nowrap() } else { cell_text.wrap_greedy() };
+            // The column can still be widening after streaming ends. Keep wrapping
+            // at its presented width even when the final width fits a single line.
+            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
             if !span_styles.is_empty() {
                 cell_text = cell_text.span_styles(span_styles);
             }

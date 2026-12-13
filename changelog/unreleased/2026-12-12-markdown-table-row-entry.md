@@ -1,1 +1,1 @@
-- `rune-kit` Markdown tables: incoming rows stay below wrapped text as the preceding row widens and loses lines, even when the next row arrives mid-animation.
+- `rune-kit` Markdown tables: incoming rows stay below wrapped text as columns widen. Aligned cells keep wrapping at the visible width even if the stream ends during the animation.

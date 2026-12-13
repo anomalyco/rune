@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn aligned_cell_keeps_wrapping_when_the_stream_ends_mid_spring() {
+    let dt = 1.0 / 120.0;
+    let mut rt = new_rt(
+        StreamDoc {
+            src: "| Key | Value |\n|---|---:|\n| a | short |\n| b | one two three four five six seven eight nine".into(),
+            style: MarkdownStyle::neutral(true).text_width(680.0).table_full_width(false),
+            width: 680.0,
+            streaming: true,
+            streaming_motion: true,
+            scroll_wide: true,
+        },
+        2.0,
+    );
+    let cell = |rt: &Runtime<StreamDoc>| by_suffix(rt, "/r1/c1/#0");
+    let line = by_suffix(&rt, "/r0/c1/#0").text_size.unwrap()[1];
+    push_chunk(&mut rt, " |\n| c | ok |\n");
+    rt.frame(dt);
+    let before = cell(&rt);
+    assert!(before.text_size.unwrap()[1] > 2.5 * line);
+    rt.update(|d, tx| {
+        tx.instant();
+        d.streaming = false;
+    });
+    rt.frame(dt);
+    let mid = cell(&rt);
+    assert_eq!(mid.path, before.path);
+    assert!(mid.rect[2] > before.rect[2] && mid.rect[2] < mid.target[2] - 50.0);
+    assert!(mid.text_size.unwrap()[1] > 1.5 * line, "aligned text unwrapped ahead of the column");
+    for _ in 0..120 {
+        rt.frame(dt);
+    }
+    assert_eq!(cell(&rt).text_size.unwrap()[1], line);
+    assert!(!rt.animating);
+}
+
+#[test]
 fn appended_row_tracks_the_wrapped_row_above_through_promotion() {
     let dt = 1.0 / 120.0;
     for card in [true, false] {
