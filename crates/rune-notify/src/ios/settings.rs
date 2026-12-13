@@ -95,7 +95,7 @@ extern "C" fn open_url_main_callback(ctx: *mut c_void) {
     });
 }
 
-pub(super) fn open_settings() -> Result<(), OpenSettingsError> {
+pub(crate) fn open_settings() -> Result<(), OpenSettingsError> {
     let url = resolve_settings_url().ok_or_else(|| {
         OpenSettingsError::Unsupported(
             "UIKit notification settings URL is unavailable on this iOS runtime".into(),

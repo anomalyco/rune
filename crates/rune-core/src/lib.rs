@@ -14,6 +14,7 @@ pub mod dirs;
 pub mod env;
 pub mod gradient;
 pub mod growth;
+pub mod headless;
 pub mod hour_cycle;
 #[doc(hidden)]
 pub mod languages;

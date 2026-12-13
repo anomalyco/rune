@@ -529,7 +529,8 @@ pub fn app_focused() -> bool {
 /// - **Linux, web, Android, and elsewhere:** returns [`OpenSettingsError::Unsupported`] (there is
 ///   no shared system notification settings page); check [`open_settings_supported`] beforehand to
 ///   hide the button on unsupported platforms.
-/// - **Headless / memory mode** ([`set_headless`], `RUNE_NOTIFY=memory`, or tests): records the
+/// - **Headless / memory mode** (automatically engaged by any Rune headless run or
+///   `App::headless_runtime`, or via [`set_headless`], `RUNE_NOTIFY=memory`, or tests): records the
 ///   request (readable via [`take_open_settings_requests`]) and returns `Ok(())` without
 ///   launching system settings.
 ///

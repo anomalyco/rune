@@ -4791,6 +4791,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "js-sys",
  "objc2 0.6.5",
+ "rune-core",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows",

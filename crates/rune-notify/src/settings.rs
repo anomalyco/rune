@@ -67,18 +67,35 @@ pub fn set_headless(headless: bool) {
     HEADLESS.store(headless, Ordering::Relaxed);
 }
 
-/// Returns whether [`crate::open_settings`] is currently in headless recording mode (via
-/// [`set_headless`], `RUNE_NOTIFY=memory`, or `#[cfg(test)]`).
+pub(crate) fn is_headless_with(
+    local: Option<bool>,
+    in_unit_test: bool,
+    process_headless: bool,
+    core_headless: bool,
+    core_scoped_active: bool,
+    env_memory: bool,
+) -> bool {
+    local.unwrap_or(
+        in_unit_test
+            || process_headless
+            || core_headless
+            || core_scoped_active
+            || env_memory,
+    )
+}
+
+/// Returns whether [`crate::open_settings`] is currently in headless recording mode (automatically
+/// engaged during any Rune headless run or `App::headless_runtime` via `rune_core::headless`, or
+/// explicitly via [`set_headless`], `RUNE_NOTIFY=memory`, or `#[cfg(test)]`).
 pub fn is_headless() -> bool {
-    HEADLESS_LOCAL
-        .try_with(Cell::get)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            cfg!(test)
-                || HEADLESS.load(Ordering::Relaxed)
-                || std::env::var_os(MEMORY_ENV).is_some_and(|v| v == "memory")
-        })
+    is_headless_with(
+        HEADLESS_LOCAL.try_with(Cell::get).ok().flatten(),
+        cfg!(test),
+        HEADLESS.load(Ordering::Relaxed),
+        rune_core::headless::is_headless(),
+        rune_core::headless::any_scoped_headless_active(),
+        rune_core::env::var_os(MEMORY_ENV).is_some_and(|v| v == "memory"),
+    )
 }
 
 /// Drains and returns the number of [`crate::open_settings`] calls recorded in headless mode

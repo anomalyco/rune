@@ -201,3 +201,47 @@ fn thread_local_headless_override_toggles_cleanly() {
     assert!(is_headless());
     swap_headless_for_thread(prev);
 }
+
+#[test]
+fn rune_core_headless_signal_automatically_engages_recording() {
+    let _guard = headless_lock();
+    assert!(!crate::settings::is_headless_with(None, false, false, false, false, false));
+    assert!(crate::settings::is_headless_with(None, false, false, true, false, false));
+    assert!(crate::settings::is_headless_with(None, false, false, false, true, false));
+    assert!(crate::settings::is_headless_with(None, false, false, false, false, true));
+
+    // Live `rune_core::headless` thread-local signal flows into `is_headless_with` even when
+    // `cfg!(test)` is treated as false (matching downstream app integration tests).
+    let prev = rune_core::headless::swap_headless_for_thread(Some(false));
+    assert!(!crate::settings::is_headless_with(
+        None,
+        false,
+        false,
+        rune_core::headless::is_headless(),
+        false,
+        false,
+    ));
+    let mid = rune_core::headless::swap_headless_for_thread(Some(true));
+    assert_eq!(mid, Some(false));
+    assert!(crate::settings::is_headless_with(
+        None,
+        false,
+        false,
+        rune_core::headless::is_headless(),
+        false,
+        false,
+    ));
+    rune_core::headless::set_headless_for_thread(prev);
+
+    // Scoped headless guard counter also suppresses host OS launches on worker threads.
+    rune_core::headless::enter_scoped_headless();
+    assert!(crate::settings::is_headless_with(
+        None,
+        false,
+        false,
+        false,
+        rune_core::headless::any_scoped_headless_active(),
+        false,
+    ));
+    rune_core::headless::exit_scoped_headless();
+}
