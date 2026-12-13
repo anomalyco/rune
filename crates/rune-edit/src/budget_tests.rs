@@ -452,13 +452,54 @@ fn replace_text_recorded_edge_cases_selections_rich_ime_budget_group_secure() {
 
 #[test]
 fn pill_insertion_respects_all_edits_budget_atomically() {
-    // Exact issue repro: full budget rejects insert_pill whole.
+    // Exact issue repro: full budget rejects insert_pill and replace_with_pill whole while
+    // keeping is_pristine() true.
     let mut e = TextEdit::new("ab").rich().with_input_budget(InputBudget::chars(2));
+    assert!(e.is_pristine());
     e.insert_pill("u:ada", "@Ada");
     assert_eq!(e.text, "ab");
     assert_eq!(e.pills().count(), 0);
     assert_eq!((e.anchor, e.focus), (2, 2));
     assert_eq!(e.history_len(), (0, 0));
+    assert!(e.is_pristine());
+
+    e.replace_with_pill(1..2, "u:ada", "@Ada");
+    assert_eq!(e.text, "ab");
+    assert_eq!(e.pills().count(), 0);
+    assert_eq!((e.anchor, e.focus), (2, 2));
+    assert_eq!(e.history_len(), (0, 0));
+    assert!(e.is_pristine());
+
+    // Truncating public `text` directly before a rejected pill must NOT run `sync_invariants()`
+    // (which would clamp and merge extra carets or mutate marks/typing state).
+    let mut unnorm = TextEdit::new("abcdef").rich().with_input_budget(InputBudget::chars(3));
+    unnorm.set_caret(4);
+    assert!(unnorm.add_caret(6));
+    assert!(unnorm.is_pristine());
+    unnorm.text.truncate(2); // "ab"; raw carets (4 and 6) sit past `text.len()`
+    unnorm.insert_pill("u:ada", "@Ada");
+    assert_eq!(unnorm.text, "ab");
+    assert_eq!(unnorm.pills().count(), 0);
+    assert!(unnorm.has_extra_carets());
+    assert_eq!((unnorm.anchor, unnorm.focus), (4, 4));
+    assert_eq!(unnorm.carets(), vec![Caret::caret(2), Caret::caret(2)]);
+    assert!(unnorm.is_pristine());
+
+    // Read-only pill expansion clamps stale pill bounds against truncated `text` safely.
+    let mut stale_pill = TextEdit::new("").rich();
+    stale_pill.insert_pill("p:orig", "@LongPill"); // 0..9
+    stale_pill.insert(" xy"); // "@LongPill xy" (bytes 0..12)
+    stale_pill.set_input_budget(Some(InputBudget::chars(6)));
+    stale_pill.set_caret(10);
+    assert!(stale_pill.add_caret(12));
+    stale_pill.text.truncate(5); // "@Long" (5 chars); pill mark is still 0..9, carets at 10 & 12
+    stale_pill.replace_with_pill(2..3, "p:big", "@TooBig"); // expands to 0..5; 7 > 6 -> rejected
+    assert_eq!(stale_pill.text, "@Long");
+    assert!(stale_pill.has_extra_carets());
+    assert_eq!((stale_pill.anchor, stale_pill.focus), (10, 10));
+    stale_pill.replace_with_pill(2..3, "p:ok", "@Fits"); // expands to 0..5; 5 <= 6 -> succeeds
+    assert_eq!(stale_pill.text, "@Fits");
+    assert_eq!(stale_pill.pills().collect::<Vec<_>>(), vec![(0..5, "p:ok")]);
 
     // 1 unit remaining: rejected pill does not break an open typing run (subsequent typed coalesces).
     let mut run = TextEdit::new("a").rich().with_input_budget(InputBudget::chars(3));
