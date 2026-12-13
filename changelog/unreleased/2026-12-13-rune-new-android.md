@@ -1,0 +1,1 @@
+- CLI: add `rune new --android` to scaffold a shared desktop and Android project with `src/app.rs`, `src/lib.rs` (`rune::android_main!`), `[lib] crate-type = ["cdylib", "rlib"]`, safe-area/keyboard-inset padding in `src/view.rs`, and a validated `AndroidManifest.xml`.

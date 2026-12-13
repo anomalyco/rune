@@ -19,6 +19,127 @@ const RUST_KEYWORDS: &[&str] = &[
     "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
 ];
 
+const JAVA_KEYWORDS: &[&str] = &[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "true",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "_",
+];
+
+/// Derives a valid Android package identifier (`dev.rune.<seg>`) from a Cargo package name.
+pub fn android_package_id(pkg_name: &str) -> Result<String, CliError> {
+    let mut seg = pkg_name.replace('-', "_").to_ascii_lowercase();
+    if seg.starts_with('_') {
+        seg = format!("app{seg}");
+    }
+    if JAVA_KEYWORDS.contains(&seg.as_str()) {
+        seg.push_str("_app");
+    }
+    let android_pkg = format!("dev.rune.{seg}");
+    crate::android::manifest::validate_android_package_id(&android_pkg)?;
+    Ok(android_pkg)
+}
+
+/// Renders `AndroidManifest.xml` for a scaffolded `--android` project.
+pub fn render_android_manifest(pkg_name: &str) -> Result<String, CliError> {
+    let android_pkg = android_package_id(pkg_name)?;
+    let lib_stem = pkg_name.replace('-', "_");
+    let title = display_title(pkg_name);
+    let label = if title.is_empty() { pkg_name } else { &title };
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="{android_pkg}"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:label="{label}"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:hasCode="true">
+        <uses-library
+            android:name="androidx.window.extensions"
+            android:required="false" />
+        <activity
+            android:name="dev.rune.RuneActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="{lib_stem}" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider
+            android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="{android_pkg}.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>
+"#
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuneSource {
     Git { url: String, rev: Option<String> },
@@ -102,18 +223,39 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
         RuneSource::Git { .. } => default_patches(),
     };
 
+    let manifest = render_cargo_toml_with_options(&pkg_name, &source, &patches, opts.android);
+    let android_manifest = if opts.android {
+        Some(render_android_manifest(&pkg_name)?)
+    } else {
+        None
+    };
+
     let src_dir = target_dir.join("src");
     fs::create_dir_all(&src_dir)
         .map_err(|err| error_fmt(format_args!("failed to create {}: {err}", src_dir.display())))?;
 
-    let manifest = render_cargo_toml(&pkg_name, &source, &patches);
+    let raw_title = display_title(&pkg_name);
+    let title = if raw_title.is_empty() {
+        pkg_name.as_str()
+    } else {
+        raw_title.as_str()
+    };
+
     write_file(&target_dir.join("Cargo.toml"), &manifest)?;
     write_file(&target_dir.join("rune.toml"), &render_rune_toml(&pkg_name))?;
-    let main_rs = render_main_rs(&display_title(&pkg_name));
-    write_file(&src_dir.join("main.rs"), &main_rs)?;
-    write_file(&src_dir.join("view.rs"), RENDER_VIEW_RS)?;
+    if let Some(android_manifest) = android_manifest {
+        write_file(&src_dir.join("app.rs"), &render_shared_app_rs(title))?;
+        write_file(&src_dir.join("view.rs"), RENDER_ANDROID_VIEW_RS)?;
+        write_file(&src_dir.join("main.rs"), RENDER_ANDROID_MAIN_RS)?;
+        write_file(&src_dir.join("lib.rs"), RENDER_ANDROID_LIB_RS)?;
+        write_file(&target_dir.join("AndroidManifest.xml"), &android_manifest)?;
+    } else {
+        let main_rs = render_main_rs(title);
+        write_file(&src_dir.join("main.rs"), &main_rs)?;
+        write_file(&src_dir.join("view.rs"), RENDER_VIEW_RS)?;
+    }
     write_file(&target_dir.join(".gitignore"), "/target\n")?;
-    let readme = render_readme(&pkg_name, &source);
+    let readme = render_readme(&pkg_name, &source, opts.android);
     write_file(&target_dir.join("README.md"), &readme)?;
 
     if !opts.no_git && !target_dir.ancestors().any(|d| d.join(".git").exists()) {
@@ -134,18 +276,40 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     }
 
     let target = opts.target.display();
-    println!("Created Rune app `{pkg_name}` in {target}\n\nNext steps:\n  cd {target}\n  rune dev");
+    if opts.android {
+        println!(
+            "Created Rune app `{pkg_name}` in {target}\n\nNext steps:\n  cd {target}\n  rune dev\n  rune android build --abi x86_64\n  rune android run"
+        );
+    } else {
+        println!(
+            "Created Rune app `{pkg_name}` in {target}\n\nNext steps:\n  cd {target}\n  rune dev"
+        );
+    }
     Ok(())
 }
 
 /// Renders the generated project's `Cargo.toml`.
 pub fn render_cargo_toml(pkg_name: &str, source: &RuneSource, patches: &[String]) -> String {
+    render_cargo_toml_with_options(pkg_name, source, patches, false)
+}
+
+/// Renders the generated project's `Cargo.toml`, optionally including `[lib]` for Android (`cdylib` + `rlib`).
+pub fn render_cargo_toml_with_options(
+    pkg_name: &str,
+    source: &RuneSource,
+    patches: &[String],
+    android: bool,
+) -> String {
     let mut out = String::with_capacity(512 + pkg_name.len() + patches.len() * 96);
     write!(
         out,
-        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nhot = [\"rune/hot\"]\n\n[dependencies]\n"
+        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n"
     )
     .ok();
+    if android {
+        out.push_str("[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n\n");
+    }
+    out.push_str("[features]\nhot = [\"rune/hot\"]\n\n[dependencies]\n");
 
     match source {
         RuneSource::Git { url, rev } => {
@@ -295,7 +459,140 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 "#;
 
-fn render_readme(pkg_name: &str, source: &RuneSource) -> String {
+fn render_shared_app_rs(title: &str) -> String {
+    format!(
+        r#"use rune::AppSpec;
+
+use crate::view;
+
+#[derive(Default)]
+pub struct State {{
+    pub on: bool,
+}}
+
+pub fn start() {{
+    rune::run(AppSpec::<State> {{
+        scenes: &[("on", |s| s.on = true)],
+        ..AppSpec::new("{title}", (360.0, 220.0), State::default, view::view)
+    }});
+}}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+    use rune::{{Env, Runtime}};
+
+    #[test]
+    fn tapping_the_switch_springs_the_knob_across() {{
+        let env = Env {{
+            system_dark: true,
+            scale: 2.0,
+        }};
+        let mut rt = Runtime::new(State::default(), view::view, (360.0, 220.0), env);
+        rt.frame(0.0);
+        let knob_x = |rt: &Runtime<State>| rt.presented("knob").unwrap().0[0];
+        let off = knob_x(&rt);
+
+        let (x, y) = rt.find("switch").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..6 {{
+            rt.frame(1.0 / 60.0);
+        }}
+        assert!(rt.state.on);
+        let mid = knob_x(&rt);
+        for _ in 0..60 {{
+            rt.frame(1.0 / 60.0);
+        }}
+        let on = knob_x(&rt);
+        assert!(off < mid && mid < on, "knob travels: {{off}} -> {{mid}} -> {{on}}");
+        assert!((on - off - 16.0).abs() < 0.01);
+    }}
+}}
+"#
+    )
+}
+
+const RENDER_ANDROID_MAIN_RS: &str = r#"#![forbid(unsafe_code)]
+
+mod app;
+mod view;
+
+pub(crate) use app::State;
+
+fn main() {
+    app::start();
+}
+"#;
+
+const RENDER_ANDROID_LIB_RS: &str = r#"#![forbid(unsafe_code)]
+
+mod app;
+mod view;
+
+pub use app::{State, start};
+
+rune::android_main!(app::start);
+"#;
+
+const RENDER_ANDROID_VIEW_RS: &str = r#"//! Shared view function for desktop and Android.
+//! Under `rune dev`, edits to function bodies in this file patch live without restarting.
+
+use rune::tok::{self, motion, type_};
+use rune::{Cx, El, col, el, text};
+
+use crate::State;
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let dark = cx.system_dark();
+    let t = tok::theme(dark);
+    let [top, right, bottom, left] = cx.safe_area();
+    let bottom_pad = bottom.max(cx.keyboard_inset());
+
+    let title = text(if s.on { "Lights on" } else { "Lights off" })
+        .font(type_::TITLE)
+        .color(t.text);
+
+    let knob = el()
+        .key("knob")
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .fill(t.knob)
+        .absolute(if s.on { 18.0 } else { 2.0 }, 2.0);
+
+    let switch = el()
+        .key("switch")
+        .role("switch")
+        .label("Lights")
+        .checked(s.on)
+        .focusable(true)
+        .size(38.0, 22.0)
+        .radius(11.0)
+        .fill(if s.on {
+            tok::accent(0, dark)
+        } else {
+            t.control_off
+        })
+        .motion(motion::SNAPPY)
+        .on_press(|s: &mut State| s.on = !s.on)
+        .child(knob);
+
+    col()
+        .w_full()
+        .h_full()
+        .pt(16.0 + top)
+        .pr(16.0 + right)
+        .pb(16.0 + bottom_pad)
+        .pl(16.0 + left)
+        .center()
+        .gap(16.0)
+        .fill(t.bg)
+        .child(title)
+        .child(switch)
+}
+"#;
+
+fn render_readme(pkg_name: &str, source: &RuneSource, android: bool) -> String {
     let pin_note = match source {
         RuneSource::Git { rev: Some(rev), .. } => {
             let short = &rev[..rev.len().min(12)];
@@ -311,9 +608,15 @@ fn render_readme(pkg_name: &str, source: &RuneSource) -> String {
         }
     };
 
-    format!(
-        "# {pkg_name}\n\nA Rune desktop application.\n\n## Develop\n\n```sh\nrune dev\n```\n\nEdit `src/view.rs` to see live updates. Struct/state or signature changes automatically trigger a rebuild and relaunch.\n\n## Verify\n\n```sh\nrune check\ncargo test\ncargo run -- --snap preview.png --scene on\n```\n\n## Rune pin\n\n{pin_note}"
-    )
+    if android {
+        format!(
+            "# {pkg_name}\n\nA cross-platform Rune application for desktop and Android.\n\n## Develop\n\n```sh\nrune dev\n```\n\nEdit `src/view.rs` to see live updates. Struct/state or signature changes automatically trigger a rebuild and relaunch.\n\n## Android\n\n```sh\nrune android build --abi x86_64\nrune android run\n```\n\n## Verify\n\n```sh\nrune check\ncargo test\ncargo run -- --snap preview.png --scene on\n```\n\n## Rune pin\n\n{pin_note}"
+        )
+    } else {
+        format!(
+            "# {pkg_name}\n\nA Rune desktop application.\n\n## Develop\n\n```sh\nrune dev\n```\n\nEdit `src/view.rs` to see live updates. Struct/state or signature changes automatically trigger a rebuild and relaunch.\n\n## Verify\n\n```sh\nrune check\ncargo test\ncargo run -- --snap preview.png --scene on\n```\n\n## Rune pin\n\n{pin_note}"
+        )
+    }
 }
 
 /// A `{ git = .. }` dependency on `url`, pinned to a revision or tracking `dev`.

@@ -10,7 +10,13 @@ use rune_cli::git_rev::{
     is_upstream_rune_url, parse_ls_remote_rev, resolve_git_rev, resolve_remote_dev_rev,
     same_repo_url, upstream_dev_rev,
 };
-use rune_cli::new::generate_lockfile;
+use rune_cli::android::manifest::{parse_android_manifest, validate_android_package_id};
+use rune_cli::args::{Command as CliCommand, NewArgs, help_text, parse};
+use rune_cli::new::{
+    self, RuneSource, android_package_id, generate_lockfile, render_android_manifest,
+    render_cargo_toml, render_cargo_toml_with_options,
+};
+use rune_cli::pins::{check_pins, required_patches_from_manifest};
 use rune_cli::watch::{FileCache, scan_sources};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -398,5 +404,330 @@ fn rune_new_generates_lockfile_by_default_and_stays_best_effort_on_failure() {
     assert!(
         stderr_fail.contains("could not generate Cargo.lock"),
         "expected best-effort note on stderr; got:\n{stderr_fail}"
+    );
+}
+
+#[test]
+fn args_parse_new_android_flag_rejects_inline_value_and_updates_help() {
+    let svec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    let cmd = parse(&svec(&[
+        "rune",
+        "new",
+        "my-app",
+        "--android",
+        "--no-git",
+        "--no-lockfile",
+    ]))
+    .unwrap();
+    assert_eq!(
+        cmd,
+        CliCommand::New(NewArgs {
+            target: PathBuf::from("my-app"),
+            name: None,
+            rev: None,
+            git: None,
+            rune_path: None,
+            android: true,
+            force: false,
+            no_git: true,
+            no_lockfile: true,
+        })
+    );
+
+    for bad in ["--android=true", "--android=false", "--android="] {
+        let err = parse(&svec(&["rune", "new", "my-app", bad])).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert_eq!(err.message, "--android does not take a value");
+    }
+
+    let new_help = help_text(Some("new"));
+    assert!(
+        new_help.contains("--android"),
+        "expected `rune new --help` to document --android:\n{new_help}"
+    );
+}
+
+#[test]
+fn render_cargo_toml_with_options_adds_cdylib_section_only_when_android() {
+    let src = RuneSource::Git {
+        url: "https://github.com/anomalyco/rune".to_string(),
+        rev: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+    };
+    let patches = vec!["wgpu-hal".to_string(), "winit".to_string()];
+
+    let desktop = render_cargo_toml("my-demo", &src, &patches);
+    assert_eq!(
+        desktop,
+        render_cargo_toml_with_options("my-demo", &src, &patches, false)
+    );
+    assert!(!desktop.contains("[lib]"));
+    assert!(!desktop.contains("cdylib"));
+
+    let android = render_cargo_toml_with_options("my-demo", &src, &patches, true);
+    let pkg_pos = android.find("[package]").expect("[package] section");
+    let lib_pos = android
+        .find("[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n")
+        .expect("[lib] cdylib/rlib section");
+    let feat_pos = android.find("[features]").expect("[features] section");
+    assert!(pkg_pos < lib_pos && lib_pos < feat_pos);
+    assert!(!android.contains("[profile.dev]"));
+    assert!(android.contains("[profile.rune-hot]"));
+    assert!(check_pins(&android, &patches, None, None).unwrap().is_empty());
+}
+
+#[test]
+fn android_package_id_sanitizes_leading_underscores_and_java_keywords() {
+    assert_eq!(android_package_id("my-app").unwrap(), "dev.rune.my_app");
+    assert_eq!(android_package_id("My-App").unwrap(), "dev.rune.my_app");
+    assert_eq!(
+        android_package_id("_private-app").unwrap(),
+        "dev.rune.app_private_app"
+    );
+    assert_eq!(android_package_id("_").unwrap(), "dev.rune.app_");
+    assert_eq!(android_package_id("Switch").unwrap(), "dev.rune.switch_app");
+
+    let java_keywords = [
+        "switch",
+        "default",
+        "import",
+        "package",
+        "class",
+        "native",
+        "abstract",
+        "assert",
+        "boolean",
+        "break",
+        "byte",
+        "case",
+        "catch",
+        "char",
+        "const",
+        "continue",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extends",
+        "final",
+        "finally",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "implements",
+        "instanceof",
+        "int",
+        "interface",
+        "long",
+        "new",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "short",
+        "static",
+        "strictfp",
+        "super",
+        "synchronized",
+        "this",
+        "throw",
+        "throws",
+        "transient",
+        "try",
+        "void",
+        "volatile",
+        "while",
+        "true",
+        "false",
+        "null",
+    ];
+    for kw in java_keywords {
+        let id = android_package_id(kw).unwrap();
+        assert_eq!(id, format!("dev.rune.{kw}_app"), "keyword {kw}");
+        validate_android_package_id(&id).unwrap();
+    }
+
+    // Leading underscore + Java keyword becomes `app_<kw>`, which is already valid.
+    let underscored_kw = android_package_id("_switch").unwrap();
+    assert_eq!(underscored_kw, "dev.rune.app_switch");
+    validate_android_package_id(&underscored_kw).unwrap();
+
+    // Manifest rendered for a Java-keyword package name parses cleanly.
+    let kw_manifest = render_android_manifest("switch").unwrap();
+    let parsed = parse_android_manifest(&kw_manifest).unwrap();
+    assert_eq!(parsed.package, "dev.rune.switch_app");
+    assert_eq!(parsed.min_sdk, Some(26));
+    assert_eq!(
+        parsed.launcher_activity.as_deref(),
+        Some("dev.rune.RuneActivity")
+    );
+    assert!(kw_manifest.contains("android:authorities=\"dev.rune.switch_app.rune.clipboard\""));
+    assert!(kw_manifest.contains("android:value=\"switch\""));
+}
+
+#[test]
+fn rune_new_android_scaffolds_shared_desktop_and_android_project() {
+    let tmp = TempDir::new("new-android");
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+
+    // 1. Desktop-only `rune new` does not emit Android files.
+    let desktop_dir = tmp.path().join("desktop-only");
+    new::run(&NewArgs {
+        target: desktop_dir.clone(),
+        name: None,
+        rev: Some(rev.to_string()),
+        git: None,
+        rune_path: None,
+        android: false,
+        force: false,
+        no_git: true,
+        no_lockfile: true,
+    })
+    .unwrap();
+    assert!(!desktop_dir.join("src/app.rs").exists());
+    assert!(!desktop_dir.join("src/lib.rs").exists());
+    assert!(!desktop_dir.join("AndroidManifest.xml").exists());
+
+    // 2. `rune new --android` emits shared app/view, desktop main, Android lib, and manifest.
+    let app_dir = tmp.path().join("my-mobile-app");
+    new::run(&NewArgs {
+        target: app_dir.clone(),
+        name: None,
+        rev: Some(rev.to_string()),
+        git: None,
+        rune_path: None,
+        android: true,
+        force: false,
+        no_git: true,
+        no_lockfile: true,
+    })
+    .unwrap();
+
+    for rel in [
+        "Cargo.toml",
+        "rune.toml",
+        "src/app.rs",
+        "src/view.rs",
+        "src/main.rs",
+        "src/lib.rs",
+        "AndroidManifest.xml",
+        ".gitignore",
+        "README.md",
+    ] {
+        assert!(app_dir.join(rel).is_file(), "missing expected file {rel}");
+    }
+
+    let cargo_toml = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap();
+    assert!(cargo_toml.contains("[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n"));
+    assert!(!cargo_toml.contains("[profile.dev]"));
+    let root_manifest =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml"))
+            .unwrap();
+    let required = required_patches_from_manifest(&root_manifest).unwrap();
+    assert!(check_pins(&cargo_toml, &required, None, None).unwrap().is_empty());
+
+    let rune_toml = fs::read_to_string(app_dir.join("rune.toml")).unwrap();
+    assert!(rune_toml.contains("bin = \"my-mobile-app\""));
+    assert!(rune_toml.contains("patch = [\"src/view.rs\", \"src/ui/**/*.rs\"]"));
+
+    let app_rs = fs::read_to_string(app_dir.join("src/app.rs")).unwrap();
+    assert!(app_rs.contains("pub struct State"));
+    assert!(app_rs.contains("pub on: bool"));
+    assert!(app_rs.contains("pub fn start()"));
+    assert!(app_rs.contains("rune::run(AppSpec::<State>"));
+    assert!(app_rs.contains("#[cfg(test)]"));
+    assert!(app_rs.contains("tapping_the_switch_springs_the_knob_across"));
+
+    let view_rs = fs::read_to_string(app_dir.join("src/view.rs")).unwrap();
+    assert!(view_rs.contains("use crate::State;"));
+    assert!(view_rs.contains("pub fn view(s: &State, cx: &mut Cx<State>) -> El"));
+    assert!(view_rs.contains("cx.safe_area()"));
+    assert!(view_rs.contains("cx.keyboard_inset()"));
+
+    let main_rs = fs::read_to_string(app_dir.join("src/main.rs")).unwrap();
+    assert!(main_rs.contains("#![forbid(unsafe_code)]"));
+    assert!(main_rs.contains("mod app;"));
+    assert!(main_rs.contains("mod view;"));
+    assert!(main_rs.contains("pub(crate) use app::State;"));
+    assert!(main_rs.contains("app::start();"));
+
+    let lib_rs = fs::read_to_string(app_dir.join("src/lib.rs")).unwrap();
+    assert!(lib_rs.contains("#![forbid(unsafe_code)]"));
+    assert!(lib_rs.contains("mod app;"));
+    assert!(lib_rs.contains("mod view;"));
+    assert!(lib_rs.contains("pub use app::{State, start};"));
+    assert!(lib_rs.contains("rune::android_main!(app::start);"));
+
+    let manifest_xml = fs::read_to_string(app_dir.join("AndroidManifest.xml")).unwrap();
+    let parsed = parse_android_manifest(&manifest_xml).unwrap();
+    assert_eq!(parsed.package, "dev.rune.my_mobile_app");
+    assert_eq!(parsed.min_sdk, Some(26));
+    assert_eq!(
+        parsed.launcher_activity.as_deref(),
+        Some("dev.rune.RuneActivity")
+    );
+    assert!(manifest_xml.contains("android:targetSdkVersion=\"35\""));
+    assert!(manifest_xml.contains("android.permission.ACCESS_NETWORK_STATE"));
+    assert!(manifest_xml.contains("@android:style/Theme.DeviceDefault.NoActionBar"));
+    assert!(manifest_xml.contains("androidx.window.extensions"));
+    assert!(manifest_xml.contains("android:windowSoftInputMode=\"adjustNothing\""));
+    assert!(manifest_xml.contains("android:name=\"dev.rune.lib_name\""));
+    assert!(manifest_xml.contains("android:value=\"my_mobile_app\""));
+    assert!(manifest_xml.contains("android:name=\"dev.rune.RuneClipboardProvider\""));
+    assert!(manifest_xml.contains("android:authorities=\"dev.rune.my_mobile_app.rune.clipboard\""));
+    assert!(manifest_xml.contains("android:exported=\"false\""));
+
+    let readme = fs::read_to_string(app_dir.join("README.md")).unwrap();
+    assert!(readme.contains("rune android build --abi x86_64"));
+    assert!(readme.contains("rune android run"));
+
+    // 3. End-to-end CLI binary test for `rune new --android` stdout and `rune check --pins-only`.
+    let exe = env!("CARGO_BIN_EXE_rune");
+    let cli_app = tmp.path().join("_cli-android");
+    let created = Command::new(exe)
+        .args([
+            "new",
+            cli_app.to_str().unwrap(),
+            "--android",
+            "--rev",
+            rev,
+            "--no-git",
+            "--no-lockfile",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "rune new --android failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&created.stdout);
+    assert!(stdout.contains("rune dev"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("rune android build --abi x86_64"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("rune android run"), "stdout:\n{stdout}");
+
+    let cli_manifest = fs::read_to_string(cli_app.join("AndroidManifest.xml")).unwrap();
+    assert_eq!(
+        parse_android_manifest(&cli_manifest).unwrap().package,
+        "dev.rune.app_cli_android"
+    );
+
+    let checked = Command::new(exe)
+        .args([
+            "check",
+            "--pins-only",
+            "--manifest-path",
+            cli_app.join("Cargo.toml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "rune check --pins-only failed: {}",
+        String::from_utf8_lossy(&checked.stderr)
     );
 }
