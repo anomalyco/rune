@@ -361,6 +361,7 @@ mod wire_tests {
                         (6, "wl_output", 4),
                         (7, "xdg_activation_v1", 1),
                         (8, "wl_shm", 1),
+                        (9, "org_kde_kwin_appmenu_manager", 2),
                     ] {
                         let mut p = Vec::new();
                         push_u32(&mut p, name);
@@ -444,6 +445,11 @@ mod wire_tests {
             .expect("presentation bound");
         assert!(presentation::wire::has_controller(display_ptr));
 
+        // 2b. wayland::appmenu::SurfaceAppMenu (org_kde_kwin_appmenu on SharedGlobals)
+        let mut surf_appmenu = crate::platform::wayland::appmenu::SurfaceAppMenu::from_raw_handles(disp, win)
+            .expect("appmenu bound");
+        assert!(surf_appmenu.set_address(":1.77", "/MenuBar/1"));
+
         // 3. wayland::output::OutputWatch
         let output_watch = OutputWatch::new(disp).expect("output watch bound");
 
@@ -523,6 +529,9 @@ mod wire_tests {
             shutdown_globals();
             assert!(!primary_selection::wire::has_controller(display_ptr));
             assert!(!presentation::wire::has_controller(display_ptr));
+            assert!(!surf_appmenu.set_address(":1.77", "/MenuBar/2"));
+            surf_appmenu.clear_address();
+            drop(surf_appmenu);
             drop(surf_pres);
             drop(output_watch);
             drop(activator);
@@ -541,6 +550,9 @@ mod wire_tests {
             shutdown_globals();
             assert!(!primary_selection::wire::has_controller(display_ptr));
             assert!(!presentation::wire::has_controller(display_ptr));
+            assert!(!surf_appmenu.set_address(":1.77", "/MenuBar/2"));
+            surf_appmenu.clear_address();
+            drop(surf_appmenu);
             drop(surf_pres);
             drop(output_watch);
             drop(activator);

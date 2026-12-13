@@ -383,7 +383,7 @@ fn large_dynamic_submenu_tree_validates_and_dispatches_exact_leaf() {
     assert_eq!(state, [0, 137, 199]);
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", all(target_os = "linux", feature = "dbus"))))]
 #[test]
 fn unsupported_native_platform_is_a_noop_but_headless_works() {
     let app = app().menu_item(item("quick"));
@@ -401,6 +401,7 @@ fn macos_native_submenus_build_fire_and_clear() { crate::testing::on_main(); }
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn macos_native_submenus_build_fire_and_clear_on_main(mtm: objc2::MainThreadMarker) {
+    use std::sync::Mutex;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
     let app = NSApplication::sharedApplication(mtm);

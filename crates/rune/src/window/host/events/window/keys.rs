@@ -238,7 +238,7 @@ impl Host {
             crate::edit::KeyCommands::default()
         };
         let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
             let physical = match event.physical_key {
                 winit::keyboard::PhysicalKey::Code(code) => Some(code),
@@ -255,7 +255,7 @@ impl Host {
         } else {
             None
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
         let win_menu_accel: Option<crate::runtime::Unhandled> = None;
         #[cfg(target_os = "macos")]
         let macos_lookup = (pressed

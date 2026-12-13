@@ -30,6 +30,8 @@ use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buff
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
@@ -81,6 +83,14 @@ pub(super) fn release_pointer_gestures(conn: &Connection, pg: ZwpPointerGestures
     }
 }
 
+pub(super) fn release_kde_appmenu_manager(conn: &Connection, mgr: OrgKdeKwinAppmenuManager) {
+    if mgr.version() >= 2 {
+        mgr.release();
+    } else {
+        conn.backend().destroy_object(&mgr.id()).ok();
+    }
+}
+
 /// User data tag on `WlOutput` proxies bound by `SharedGlobals` so any `LayerSurface` can
 /// identify an output's registry global name from `wl_surface.enter` / `wl_surface.leave`
 /// without locking `SharedGlobals` or colliding with winit's own `WlOutput` proxies.
@@ -114,6 +124,7 @@ pub(super) struct GlobalsState {
     pub(super) ext_blur: Option<(u32, ExtBackgroundEffectManagerV1)>,
     pub(super) ext_blur_capable: bool,
     pub(super) kde_blur: Option<(u32, OrgKdeKwinBlurManager)>,
+    pub(super) kde_appmenu: Option<(u32, OrgKdeKwinAppmenuManager)>,
     pub(super) blur_capability_gen: u64,
 }
 
@@ -203,6 +214,9 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                 if let Some(kde) = take_bound(&mut state.kde_blur, name) {
                     conn.backend().destroy_object(&kde.id()).ok();
                     state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
+                }
+                if let Some(mgr) = take_bound(&mut state.kde_appmenu, name) {
+                    release_kde_appmenu_manager(conn, mgr);
                 }
             }
             _ => {}
@@ -319,6 +333,14 @@ impl Dispatch<OrgKdeKwinBlurManager, ()> for GlobalsState {
 
 impl Dispatch<OrgKdeKwinBlur, ()> for GlobalsState {
     fn event(_: &mut Self, _: &OrgKdeKwinBlur, _: <OrgKdeKwinBlur as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<OrgKdeKwinAppmenuManager, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &OrgKdeKwinAppmenuManager, _: <OrgKdeKwinAppmenuManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<OrgKdeKwinAppmenu, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &OrgKdeKwinAppmenu, _: <OrgKdeKwinAppmenu as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WlOutput, OutputGlobal> for GlobalsState {

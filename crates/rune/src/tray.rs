@@ -51,8 +51,10 @@ mod native;
 mod dbusmenu;
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 use dbusmenu::{DBUSMENU_ROOT, DbusMenu, DbusMenuValue};
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+pub(crate) use dbusmenu::dbusmenu_shortcut;
 #[cfg(test)]
-use dbusmenu::{dbusmenu_label, dbusmenu_shortcut};
+use dbusmenu::dbusmenu_label;
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 #[path = "tray/sni_state.rs"]
 mod sni_state;

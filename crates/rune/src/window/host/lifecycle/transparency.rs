@@ -563,7 +563,7 @@ impl Host {
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         {
             self.menus.detach_window();
             self.app.rt_mut().set_has_native_menubar(false);
