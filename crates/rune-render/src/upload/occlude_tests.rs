@@ -259,3 +259,30 @@ fn bounded_rebuild_respects_effect_backdrop_blur_and_native_surface_fences() {
     assert_eq!(occ.occluded_by(14), None);
     assert_eq!(occ.occluded_by(15), Some(16));
 }
+
+#[test]
+fn single_instance_disabling_layer_records_flag_and_forces_full_rebuild_on_append() {
+    // Frame 1: single unclosed PlusLighter layer (len == 1 hits early return in `rebuild`).
+    let frame1 = vec![Instance::begin_layer(
+        [0.0, 0.0, 400.0, 400.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    )];
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&frame1, &[]);
+    assert!(occ.is_empty());
+
+    // Frame 2: append glyph + covering opaque rect + LayerEnd. Because frame1[0] is a
+    // disabling PlusLighter layer, `rebuild_from(1)` MUST fail closed to full rebuild so
+    // the outer PlusLighter clears the glyph's tentative occlusion back to VISIBLE.
+    let mut frame2 = frame1;
+    frame2.push(glyph(40.0, 40.0));
+    frame2.push(rect(0.0, 0.0, 200.0, 200.0, 1.0));
+    frame2.push(Instance::end_layer());
+
+    occ.invalidate_from(1);
+    occ.ensure_for_test(&frame2);
+    assert_eq!(occ.bounded_rebuilds, 0, "1-instance disabling layer must force full rebuild");
+    assert!(occ.is_empty(), "PlusLighter layer must clear appended glyph occlusion");
+    assert_occ_matches_full(&occ, &frame2, &[], "1-instance PlusLighter followed by append");
+}

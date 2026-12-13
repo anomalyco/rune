@@ -306,6 +306,11 @@ impl Renderer {
         }
         let vp_clip = [0.0, 0.0, viewport.0 as f32, viewport.1 as f32];
         let mut any_clip_changed = false;
+        // Preorder DFS guarantees `parent < child`, so one parent-first pass computes effective
+        // clips in `O(#layers)` with zero heap allocation up to 64 layers.
+        const INLINE_CLIP_STACK: usize = 64;
+        let mut eff_stack = [NO_CLIP; INLINE_CLIP_STACK];
+        let mut eff_overflow: Vec<[f32; 4]> = Vec::new();
         for (i, l) in layers.plan.iter().enumerate() {
             if (l.end as usize) < first_changed {
                 continue;
@@ -336,18 +341,27 @@ impl Renderer {
             let limit = match l.parent {
                 None => NO_CLIP,
                 Some(p) => {
-                    // `p < i` and `plan[p].end > l.end >= first_changed`, so every ancestor was
-                    // already validated as a pure inline scope with zero blur/reach/free transform.
-                    let mut eff = NO_CLIP;
-                    let mut cur = Some(p);
-                    while let Some(anc) = cur {
-                        eff = intersect_clip(eff, instances[layers.plan[anc].begin as usize].clip);
-                        cur = layers.plan[anc].parent;
+                    if p >= i || (layers.plan[p].end as usize) < first_changed {
+                        return false;
                     }
-                    eff
+                    if p < INLINE_CLIP_STACK {
+                        eff_stack[p]
+                    } else {
+                        eff_overflow[p - INLINE_CLIP_STACK]
+                    }
                 }
             };
-            let eff = intersect_clip(intersect_clip(inst.clip, limit), vp_clip);
+            let my_eff = intersect_clip(inst.clip, limit);
+            if i < INLINE_CLIP_STACK {
+                eff_stack[i] = my_eff;
+            } else {
+                let idx = i - INLINE_CLIP_STACK;
+                if eff_overflow.len() <= idx {
+                    eff_overflow.resize(idx + 1, NO_CLIP);
+                }
+                eff_overflow[idx] = my_eff;
+            }
+            let eff = intersect_clip(my_eff, vp_clip);
             if !clip_non_empty(eff) {
                 return false;
             }

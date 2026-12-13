@@ -548,7 +548,19 @@ impl Occlusion {
             self.rebuilds += 1;
             self.last_scanned = 0;
         }
-        if instances.len() < 2 || instances.len() >= VISIBLE as usize {
+        if instances.len() >= VISIBLE as usize {
+            self.any_disable_layer = true;
+            self.any_occluder = true;
+            return;
+        }
+        if instances.len() < 2 {
+            if let Some(inst) = instances.first() {
+                if inst.kind() == Some(Kind::Layer) && layer_disables_occlusion(inst) {
+                    self.any_disable_layer = true;
+                } else if occluder_opaque_box_max_area(inst).is_some() {
+                    self.any_occluder = true;
+                }
+            }
             return;
         }
 
@@ -597,13 +609,15 @@ impl Occlusion {
         // A fence at `first_changed - 1` (or a native-surface fence at `first_changed`) resets
         // `occ_len` and `blur_len` to 0 in both the prior and current frames, decoupling
         // `[0..first_changed)` from `[first_changed..)` unconditionally.
+        let prev_boundary = &instances[first_changed - 1];
         let boundary_fenced = matches!(
-            instances[first_changed - 1].kind(),
-            Some(Kind::Layer | Kind::LayerEnd | Kind::Effect)
-        ) || self
-            .surface_fences
-            .binary_search(&(first_changed as u32))
-            .is_ok();
+            prev_boundary.kind(),
+            Some(Kind::LayerEnd | Kind::Effect)
+        ) || (prev_boundary.kind() == Some(Kind::Layer) && !layer_disables_occlusion(prev_boundary))
+            || self
+                .surface_fences
+                .binary_search(&(first_changed as u32))
+                .is_ok();
         let prev_no_occluders = prev_empty && !self.any_occluder;
         if !prev_empty && !boundary_fenced {
             self.rebuild(instances);

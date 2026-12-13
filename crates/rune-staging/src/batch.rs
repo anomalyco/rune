@@ -56,19 +56,20 @@ impl StagingWriteGuard<'_> {
         if data.is_empty() {
             return;
         }
-        if let Some(direct) = direct::DIRECT.get()
-            && direct(buffer, offset, data)
-        {
+        if let Some(direct) = direct::DIRECT.get() {
+            // Never invoke an external Direct callback while holding Staging's mutex.
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(s) = &mut self.guard {
-                s.stats.record_direct(data.len() as u64);
-            } else {
-                self.direct.0 += 1;
-                self.direct.1 += data.len() as u64;
+            self.guard.take();
+            if direct(buffer, offset, data) {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.direct.0 += 1;
+                    self.direct.1 += data.len() as u64;
+                }
+                #[cfg(target_arch = "wasm32")]
+                self.staging.lock().stats.record_direct(data.len() as u64);
+                return;
             }
-            #[cfg(target_arch = "wasm32")]
-            self.staging.lock().stats.record_direct(data.len() as u64);
-            return;
         }
         #[cfg(target_arch = "wasm32")]
         self.staging.write_buffer_wasm(buffer, offset, data);
