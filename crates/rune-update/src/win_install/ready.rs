@@ -90,8 +90,41 @@ pub fn stage_receipt_path(root: &Path) -> Option<PathBuf> {
     Some(parent.join(format!(".{folder}.stage-receipt.json")))
 }
 
-/// Atomically writes the shared on-disk stage receipt beside `root`.
-pub fn write_stage_receipt(root: &Path, dir_name: &str, version: &str) {
+/// Path of the shared cross-process stage-receipt lock file beside `root`
+/// (`<parent>/.<folder>.stage.lock`).
+pub fn stage_lock_path(root: &Path) -> Option<PathBuf> {
+    let parent = root.parent()?;
+    let folder = root.file_name()?.to_string_lossy();
+    if folder.is_empty() {
+        return None;
+    }
+    Some(parent.join(format!(".{folder}.stage.lock")))
+}
+
+/// Acquires an exclusive blocking OS lock (`LockFileEx`) on `<parent>/.<folder>.stage.lock`
+/// without following reparse points, serializing concurrent stage-receipt writes and conditional
+/// clears across processes and in-process handles.
+pub(crate) fn lock_stage_receipt(root: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let path = stage_lock_path(root)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    file.lock().ok()?;
+    Some(file)
+}
+
+pub(crate) fn write_stage_receipt_unlocked(root: &Path, dir_name: &str, version: &str) {
     if !valid_stage_sibling_name(root, dir_name) || version.trim().is_empty() {
         return;
     }
@@ -109,6 +142,14 @@ pub fn write_stage_receipt(root: &Path, dir_name: &str, version: &str) {
     if std::fs::write(&tmp, payload).is_ok() && std::fs::rename(&tmp, &path).is_err() {
         std::fs::remove_file(&tmp).ok();
     }
+}
+
+/// Atomically writes the shared on-disk stage receipt beside `root` under `.{folder}.stage.lock`.
+pub fn write_stage_receipt(root: &Path, dir_name: &str, version: &str) {
+    let Some(_lock) = lock_stage_receipt(root) else {
+        return;
+    };
+    write_stage_receipt_unlocked(root, dir_name, version);
 }
 
 /// Reads the shared on-disk stage receipt beside `root` when its referenced ready bundle directory
@@ -134,8 +175,7 @@ pub fn read_stage_receipt(root: &Path) -> Option<StageReceipt> {
     Some(StageReceipt { dir, version })
 }
 
-/// Clears the shared on-disk stage receipt beside `root`.
-pub fn clear_stage_receipt(root: &Path, only_if_dir: Option<&str>) {
+pub(crate) fn clear_stage_receipt_unlocked(root: &Path, only_if_dir: Option<&str>) {
     let Some(path) = stage_receipt_path(root) else {
         return;
     };
@@ -159,6 +199,14 @@ pub fn clear_stage_receipt(root: &Path, only_if_dir: Option<&str>) {
         }
     }
     std::fs::remove_file(&path).ok();
+}
+
+/// Clears the shared on-disk stage receipt beside `root` under `.{folder}.stage.lock`.
+pub fn clear_stage_receipt(root: &Path, only_if_dir: Option<&str>) {
+    let Some(_lock) = lock_stage_receipt(root) else {
+        return;
+    };
+    clear_stage_receipt_unlocked(root, only_if_dir);
 }
 
 /// Parses the owner tag from the suffix after `.<folder>.ready-`.
