@@ -49,6 +49,8 @@ use crate::window::FileStep;
 
 mod app_drag;
 mod clipboard;
+#[cfg(test)]
+mod wake_tests;
 use app_drag::AppDragWire;
 pub(crate) use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
 use clipboard::{ClipboardWorker, OwnedClipboard};

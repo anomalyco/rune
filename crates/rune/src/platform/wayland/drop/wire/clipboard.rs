@@ -265,8 +265,9 @@ pub(crate) fn needs_wayland_wake() -> bool {
     }).unwrap_or(false)
 }
 
-/// Syscall-free check for already-read Wayland events or queued drop/`app_drag` steps waiting to
-/// drain on a controller needing Wayland wake.
+/// Syscall-free check for already-read Wayland events on a live watched controller, or queued
+/// drop/`app_drag` steps (including terminal `AppDragStep::End` after display loss) waiting to
+/// drain.
 pub(crate) fn has_pending_wayland_events() -> bool {
     CONTROLLERS.try_with(|map| {
         map.borrow().values().any(Controller::has_pending_wayland_events)
@@ -556,10 +557,9 @@ impl Controller {
     }
 
     pub(super) fn has_pending_wayland_events(&self) -> bool {
-        self.needs_wayland_wake()
-            && (self.queue.prepare_read().is_none()
-                || self.state.windows.has_pending_steps()
-                || self.state.app_drag.has_pending_steps())
+        self.state.windows.has_pending_steps()
+            || self.state.app_drag.has_pending_steps()
+            || (self.needs_wayland_wake() && self.queue.prepare_read().is_none())
     }
 
     /// Flushes queued requests if `needs_flush` is set; returns `false` on fatal display errors.

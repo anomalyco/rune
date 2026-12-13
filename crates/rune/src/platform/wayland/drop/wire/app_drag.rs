@@ -318,7 +318,7 @@ impl QueueState {
         }
     }
 
-    fn step_app_drag(&mut self, event: AdEvent) {
+    pub(super) fn step_app_drag(&mut self, event: AdEvent) {
         let effects = app_drag::step(&mut self.app_drag.state, event);
         for effect in effects {
             self.apply_app_drag_effect(effect);

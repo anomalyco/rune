@@ -214,7 +214,7 @@ impl Windows {
                     let pw = crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
                     let pp = pw && crate::platform::wayland::primary_selection::wire::has_pending_events();
                     let dw = crate::platform::wayland::drop::needs_wayland_wake();
-                    let dp = dw && crate::platform::wayland::drop::has_pending_wayland_events();
+                    let dp = crate::platform::wayland::drop::has_pending_wayland_events();
                     (pw, pp, dw, dp)
                 } else {
                     (false, false, false, false)
@@ -228,12 +228,14 @@ impl Windows {
                     || this.session_lock.needs_wayland_wake()
                     || primary_watch
                     || drop_watch);
-            let has_pending_display = has_display_watch
-                && (display_queue::has_pending()
-                    || this.display_watch.has_pending_wayland_events()
-                    || this.session_lock.has_pending_wayland_events()
-                    || primary_pending
-                    || drop_pending);
+            let has_pending_display = wayland
+                && !event_loop.exiting()
+                && (drop_pending
+                    || (has_display_watch
+                        && (display_queue::has_pending()
+                            || this.display_watch.has_pending_wayland_events()
+                            || this.session_lock.has_pending_wayland_events()
+                            || primary_pending)));
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
