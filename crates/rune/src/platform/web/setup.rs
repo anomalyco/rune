@@ -200,7 +200,7 @@ impl Browser {
             crate::text::register_lazy_font_with(font);
         }
         let on_demand_proxy = self.proxy.clone();
-        full_faces::install_on_demand(!self.document, move || {
+        full_faces::install_on_demand(!self.document, Some(window_key.clone()), move || {
             on_demand_proxy.send_event(Wake::App).ok();
             on_demand_proxy.send_event(Wake::Islands).ok();
         });

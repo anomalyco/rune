@@ -243,7 +243,8 @@ impl<S: 'static> App<S> {
     pub fn window_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.window_key = (!key.trim().is_empty()).then_some(key);
-        self.saved_state.rebind_staged_key(self.primary_window_key());
+        let resolved = self.window_key.as_deref().unwrap_or(crate::app::DEFAULT_WINDOW_KEY);
+        self.saved_state.rebind_staged_key(resolved);
         self
     }
 

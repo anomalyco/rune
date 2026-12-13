@@ -293,7 +293,7 @@ impl IslandManager {
                 crate::text::register_lazy_font_with(font);
             }
             let on_demand_proxy = proxy.clone();
-            super::super::full_faces::install_on_demand(true, move || {
+            super::super::full_faces::install_on_demand(true, Some(window_key.clone()), move || {
                 on_demand_proxy.send_event(Wake::App).ok();
                 on_demand_proxy.send_event(Wake::Islands).ok();
             });

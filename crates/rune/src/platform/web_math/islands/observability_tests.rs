@@ -19,6 +19,25 @@ struct IslandState {
     seen_tx_keys: Vec<Option<String>>,
 }
 
+#[derive(Clone, Debug)]
+struct StageRecord {
+    stage: FrameStage,
+    boundary: StageBoundary,
+    window: Option<String>,
+    seq: Option<u64>,
+}
+
+impl StageRecord {
+    fn from_event(ev: &FrameStageEvent) -> Self {
+        Self {
+            stage: ev.stage(),
+            boundary: ev.boundary(),
+            window: ev.window().map(str::to_owned),
+            seq: ev.seq(),
+        }
+    }
+}
+
 fn view_a(s: &IslandState, cx: &mut Cx<IslandState>) -> El {
     let key = cx.window_key().unwrap_or("none");
     col()
@@ -35,26 +54,26 @@ fn view_b(s: &IslandState, cx: &mut Cx<IslandState>) -> El {
         .child(text(format!("b={}:{key}", s.b)))
 }
 
-fn assert_balanced(events: &[FrameStageEvent], expected_seq: Option<u64>, expected_window: &str) {
+fn assert_balanced(events: &[StageRecord], expected_seq: Option<u64>, expected_window: &str) {
     assert!(!events.is_empty(), "expected non-empty stage events for {expected_window:?}");
     let mut stack = Vec::new();
     for ev in events {
         assert_eq!(
-            ev.window(),
+            ev.window.as_deref(),
             Some(expected_window),
             "stage event carried wrong window key: {ev:?}"
         );
         assert_eq!(
-            ev.seq(),
+            ev.seq,
             expected_seq,
             "stage event carried wrong seq for {expected_window:?}: {ev:?}"
         );
-        match ev.boundary() {
-            StageBoundary::Begin => stack.push(ev.stage()),
+        match ev.boundary {
+            StageBoundary::Begin => stack.push(ev.stage),
             StageBoundary::End => {
                 assert_eq!(
                     stack.pop(),
-                    Some(ev.stage()),
+                    Some(ev.stage),
                     "mismatched stage End for {expected_window:?}: {ev:?}"
                 );
             }
@@ -165,14 +184,14 @@ fn app_window_key_defaults_normalizes_and_propagates() {
 fn web_island_observability_builders_stay_send_and_wire_startup_stage_and_encoded_hooks() {
     fn assert_send<T: Send>(_: &T) {}
 
-    let stages = Arc::new(Mutex::new(Vec::<FrameStageEvent>::new()));
+    let stages = Arc::new(Mutex::new(Vec::<StageRecord>::new()));
     let encoded = Arc::new(Mutex::new(Vec::<(u64, Option<String>, FrameOutcome)>::new()));
     let stages_cb = Arc::clone(&stages);
     let encoded_cb = Arc::clone(&encoded);
 
     let mut island = WebIsland::new("second", view_b)
         .size((240.0, 120.0))
-        .on_frame_stage(move |e| stages_cb.lock().unwrap().push(e.clone()))
+        .on_frame_stage(move |e| stages_cb.lock().unwrap().push(StageRecord::from_event(e)))
         .on_frame_encoded(move |f| {
             encoded_cb
                 .lock()
@@ -230,7 +249,7 @@ fn web_island_observability_builders_stay_send_and_wire_startup_stage_and_encode
     assert!(
         startup_events
             .iter()
-            .any(|e| e.stage() == FrameStage::TextWarm && e.boundary() == StageBoundary::Begin),
+            .any(|e| e.stage == FrameStage::TextWarm && e.boundary == StageBoundary::Begin),
         "sibling startup must emit TextWarm: {startup_events:?}"
     );
 
@@ -255,7 +274,7 @@ fn web_island_observability_builders_stay_send_and_wire_startup_stage_and_encode
         assert!(
             frame0
                 .iter()
-                .any(|e| e.stage() == required && e.boundary() == StageBoundary::Begin),
+                .any(|e| e.stage == required && e.boundary == StageBoundary::Begin),
             "sibling frame 0 must emit {required:?}: {frame0:?}"
         );
     }
