@@ -790,3 +790,123 @@ fn retained_layer_keeps_gpu_dot_cycle_descendant_and_repaints_on_scroll_shift() 
     rt.core_mut().build();
     assert_eq!(shifted_inst, instances_bytes(&rt.core().instances));
 }
+
+#[test]
+fn unseen_offscreen_text_rows_and_partial_clipped_text_preserve_paint_keep_in_virtual_capture() {
+    struct VirtState { tick: u32 }
+    fn view(s: &VirtState, _: &mut Cx<VirtState>) -> El {
+        let body: String = (0..40)
+            .map(|k| format!("Paragraph line {k:02} spanning across the capture cull boundary"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let spec = RetainedLayerSpec::new(RetainedLayerId(81)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 2400.0), 0.0),
+        );
+        let list = col().key("vlist").w_full().virtual_overscan(0.25, 0.25).virtual_rows(
+            40,
+            40.0,
+            |_: &VirtState, i| format!("vr-{i}").into(),
+            move |_: &VirtState, i| {
+                if i == 3 {
+                    row().key("tall-row").w_full().gap(6.0)
+                        .child(el().key("tall-badge").size(28.0, 24.0).fill(ACCENT)
+                            .child(text("OK").key("tall-badge-txt").color(Color::WHITE)))
+                        .child(text(body.clone()).key("tall-para").w(170.0).wrap()
+                            .font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+                } else {
+                    row().key(format!("vrow-{i}")).size(200.0, 36.0).fill(CARD)
+                        .child(text(format!("Virtual text row #{i}")).key(format!("vtxt-{i}"))
+                            .font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+                }
+            },
+        );
+        el().w_full().h_full().fill(BG)
+            .child(col().key("vscroller").absolute(8.0, 8.0).size(220.0, 140.0).fill(BG)
+                .scroll(ScrollSpec { stick_bottom: false }).child(list).retained_layer(spec))
+            .child(text(format!("t={}", s.tick)).key("vtick").color(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(VirtState { tick: 0 }, view, (260.0, 200.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    let _ = rt.frame(0.0);
+    for _ in 0..4 { if !rt.frame(1.0 / 60.0) { break; } }
+
+    let tall_row_idx = rt.core().tree.nodes.iter()
+        .position(|n| n.key.as_deref() == Some("tall-row")).expect("tall-row mounted");
+    assert!(
+        rt.core().paint.keep.recs[tall_row_idx].keep,
+        "omitted clipped text lines outside cull_rect_px must not clear PaintRec::keep on ancestor row"
+    );
+    let cov0 = rt.present_layer_content(RetainedLayerId(81)).expect("retained content").painted_coverage;
+
+    // Frame 1 (unshifted tick): tall-row copies cleanly AND preserves exact PaintedCoverage.
+    rt.set_paint_keep_copies(true);
+    rt.update(|s, _| s.tick += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(rt.paint_keep_last_kept() > 0, "unshifted virtual capture must reuse PaintKeep");
+    let cov1 = rt.present_layer_content(RetainedLayerId(81)).expect("kept content").painted_coverage;
+    assert_eq!(cov1.painted_interval, cov0.painted_interval, "unshifted copy must replay partial coverage");
+
+    // Frame 2: scroll down so clipped text lines enter view while clean siblings and unseen
+    // offscreen text rows stay PaintKeep-reusable with stable virtual `cull_rect_px`.
+    rt.update(|s, tx| { s.tick += 1; tx.scroll_to_instant("vscroller", 0.0, 32.0); });
+    let _ = rt.frame(2.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(rt.paint_keep_last_kept() > 0, "scrolled virtual rows must reuse PaintKeep");
+    let kept_inst = instances_bytes(&rt.core().instances);
+    let kept_content = rt.present_layer_content(RetainedLayerId(81)).expect("scrolled content").clone();
+    rt.core_mut().build();
+    let fresh_content = rt.present_layer_content(RetainedLayerId(81)).expect("fresh scrolled content");
+    assert_eq!(kept_inst, instances_bytes(&rt.core().instances));
+    assert_eq!(instances_bytes(&kept_content.instances), instances_bytes(&fresh_content.instances));
+}
+
+#[test]
+fn localized_retained_fallback_retry_preserves_paint_keep_for_unrelated_clean_subtrees() {
+    struct RetryState { trigger_fade_retry: bool, tick: u32 }
+    fn view(s: &RetryState, _: &mut Cx<RetryState>) -> El {
+        let mut inner = el().key("retry-inner").absolute(0.0, -2.0).size(140.0, 120.0);
+        inner = if s.trigger_fade_retry {
+            inner.clip_fade(0.0, 24.0, 0.0, 0.0).child(
+                el().absolute(0.0, 1.0).size(140.0, 119.0).clip_fade(0.0, 0.0, 0.0, 0.0)
+                    .child(el().size(40.0, 40.0).fill(ACCENT)),
+            )
+        } else {
+            inner.child(el().size(40.0, 40.0).fill(ACCENT))
+        };
+        el().w_full().h_full().fill(BG)
+            .child(col().key("clean-sidebar").absolute(0.0, 0.0).size(80.0, 140.0).fill(CARD)
+                .child(text("Sidebar").key("sb-title").color(Color::WHITE))
+                .child(text("Steady item").key("sb-item").color(Color::WHITE)))
+            .child(el().key("retry-host").absolute(90.0, 40.0).size(140.0, 120.0)
+                .clip_fade(0.0, 0.0, 0.0, 0.0)
+                .child(inner.retained_layer(RetainedLayerSpec::new(RetainedLayerId(82)))))
+            .child(text(format!("t={}", s.tick)).key("rtick").color(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        RetryState { trigger_fade_retry: false, tick: 0 }, view, (260.0, 200.0), Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    let _ = rt.frame(0.0);
+
+    // Frame 1: localized fallback retry on RetainedLayerId(82) keeps PaintKeep on for clean-sidebar.
+    rt.update(|s, _| { s.trigger_fade_retry = true; s.tick += 1; });
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(
+        rt.core().paint.present.as_deref()
+            .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == RetainedLayerId(82))),
+        "expected localized retained fallback retry on RetainedLayerId(82)"
+    );
+    assert!(
+        rt.paint_keep_last_kept() >= 3,
+        "clean-sidebar must stay PaintKeep-reused across localized fallback retry (kept={})",
+        rt.paint_keep_last_kept()
+    );
+    let retry_inst = instances_bytes(&rt.core().instances);
+    rt.core_mut().build();
+    assert_eq!(retry_inst, instances_bytes(&rt.core().instances));
+}

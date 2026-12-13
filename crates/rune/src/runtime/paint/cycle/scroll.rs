@@ -562,7 +562,7 @@ impl RuntimeCore {
             }
             if !x_moving && !y_moving { return Err("motion: a scroll"); }
             let s = sl.s;
-            if self.scroll_slot_snap_mode_changed((axes_x, axes_y), next_x.motion, next_mode, sl.rigid_gliding, s) {
+            if self.scroll_slot_snap_mode_changed(sl.node_id, (axes_x, axes_y), next_x.motion, next_mode, sl.rigid_gliding, s) {
                 return Err("motion: a scroll");
             }
             let (next_drawn_y64, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };
@@ -598,8 +598,9 @@ impl RuntimeCore {
             }
             let next_gliding = sl.rigid_gliding[0] || sl.rigid_gliding[1];
             let next_subpx = (target_snap[0] - target_snap[0].round()).abs() >= 1.0 / 256.0 || (target_snap[1] - target_snap[1].round()).abs() >= 1.0 / 256.0;
-            if (sl.flags & HAS_OUTLINE_GLYPH) != 0 && (!self.text.draws_outline_glides() || !next_gliding || !next_subpx) { return Err("motion: a scroll"); }
-            if (sl.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && self.text.draws_outline_glides() { return Err("motion: a scroll"); }
+            let outline_glides = self.draws_scroll_outline_glides();
+            if (sl.flags & HAS_OUTLINE_GLYPH) != 0 && (!outline_glides || !next_gliding || !next_subpx) { return Err("motion: a scroll"); }
+            if (sl.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && outline_glides { return Err("motion: a scroll"); }
             let (tsx, tsy, tdpx, tdpy) = (target_snap[0] - paint_snap[0], target_snap[1] - paint_snap[1], total_ddx * s, total_ddy * s);
             if (sl.flags & INNER_CLIP) != 0 && (sl.flags & CLIP_HIT) != 0 && (tsx != tdpx || tsy != tdpy) { return Err("motion: a scroll"); }
             if sl.has_vis_bounds {

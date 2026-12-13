@@ -49,6 +49,39 @@ enum RigidPhase {
     },
 }
 
+/// Per-axis fast-scroll whole-pixel snap hysteresis state stored directly on [`RigidTrack`]
+/// (independent of `PaintKeep` recording or `ScrollMode::hand().scrolling`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FastSnap {
+    /// Smooth sub-pixel gliding.
+    #[default]
+    Off,
+    /// First coast frame handing off from an active direct pan: preserves sub-pixel continuity
+    /// across finger-lift and arms whole-pixel snap on the following coast frame if still fast.
+    MomentumHandoff,
+    /// Active fast-scroll whole-pixel snap (`round(raw)`).
+    Active,
+}
+
+impl FastSnap {
+    #[inline]
+    fn step(self, prev_moving: bool, enter: bool, stay: bool, is_momentum: bool) -> Self {
+        match self {
+            Self::Active => if stay { Self::Active } else { Self::Off },
+            Self::MomentumHandoff => if enter { Self::Active } else { Self::Off },
+            Self::Off => {
+                if !enter {
+                    Self::Off
+                } else if is_momentum && prev_moving {
+                    Self::MomentumHandoff
+                } else {
+                    Self::Active
+                }
+            }
+        }
+    }
+}
+
 /// Per-rigid-owner (scroll viewport or growth stack) continuous sub-pixel correction state.
 #[derive(Clone, Copy)]
 pub(super) struct RigidTrack {
@@ -64,6 +97,9 @@ pub(super) struct RigidTrack {
     /// Frame number on which `was_snapped[1]` landed this owner at `Rest` (used so idle
     /// descendant `.growth()` stacks snap cleanly alongside an ancestor scroll jump).
     snapped_y_frame: Option<u32>,
+    /// Per-axis fast-scroll snap hysteresis state (persists from Frame 0 across `Wheel`, `Glide`,
+    /// and `Momentum` even when `PaintKeep` is off or `st.mode.hand().scrolling` is false).
+    fast_snap: [FastSnap; 2],
 }
 
 /// Effective rigid translation (device px) on each axis: `rigid + rigid_corr` while a rigid
@@ -196,7 +232,7 @@ impl Glides {
                     gliding[a] = true;
                 }
             }
-            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2], snapped_y_frame: None });
+            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2], snapped_y_frame: None, fast_snap: [FastSnap::Off; 2] });
             return (out_corr, gliding);
         };
         tr.seen = frame;
@@ -359,6 +395,7 @@ impl Glides {
             return;
         };
         let t = self.t;
+        tr.fast_snap = [FastSnap::Off; 2];
         for a in 0..2 {
             let rc = round(tr.last_raw[a]) - tr.last_raw[a];
             if self.settled || self.reduced_motion || self.cpu_integer_rigid {
@@ -431,6 +468,7 @@ impl Glides {
                 tr.seen = frame;
                 tr.snapped = [false; 2];
                 tr.snapped_y_frame = None;
+                tr.fast_snap = [FastSnap::Off; 2];
             })
             .or_insert(RigidTrack {
                 last_raw: raw,
@@ -439,6 +477,7 @@ impl Glides {
                 seen: frame,
                 snapped: [false; 2],
                 snapped_y_frame: None,
+                fast_snap: [FastSnap::Off; 2],
             });
     }
 
@@ -511,7 +550,81 @@ impl Glides {
             seen: self.frame,
             snapped: [false; 2],
             snapped_y_frame: None,
+            fast_snap: [FastSnap::Off; 2],
         });
+    }
+
+    /// Evaluates the next fast-scroll snap state for axis `axis` of `id` without mutating
+    /// `RigidTrack`, returning `(snap_active, state_changed)` so `cycle/scroll.rs` stays
+    /// bit-for-bit aligned with `step_node_rigid_glide`.
+    #[inline]
+    pub(in crate::runtime) fn eval_rigid_fast_snap(
+        &self,
+        id: NodeId,
+        axis: usize,
+        enter: bool,
+        stay: bool,
+        is_momentum: bool,
+    ) -> (bool, bool) {
+        let (prev, prev_moving) = self.rigid_tracks.get(&id).map_or(
+            (FastSnap::Off, false),
+            |tr| (tr.fast_snap[axis], matches!(tr.phase[axis], RigidPhase::Moving { .. })),
+        );
+        let next = prev.step(prev_moving, enter, stay, is_momentum);
+        (next == FastSnap::Active, next != prev)
+    }
+
+    /// Advances per-axis fast-scroll snap hysteresis directly on `id`'s `RigidTrack`, snapping
+    /// active axes to `Rest` ahead of `rigid_glide_scroll` and persisting `fast_snap` from Frame 0.
+    /// Each axis tuple is `(enter, stay, is_momentum)`.
+    #[inline]
+    pub(in crate::runtime) fn prepare_rigid_fast_snap(
+        &mut self,
+        id: NodeId,
+        raw: [f32; 2],
+        axes: [(bool, bool, bool); 2],
+    ) -> [bool; 2] {
+        let (prev, prev_moving) = self.rigid_tracks.get(&id).map_or(
+            ([FastSnap::Off; 2], [false; 2]),
+            |tr| {
+                (
+                    tr.fast_snap,
+                    [
+                        matches!(tr.phase[0], RigidPhase::Moving { .. }),
+                        matches!(tr.phase[1], RigidPhase::Moving { .. }),
+                    ],
+                )
+            },
+        );
+        let next = core::array::from_fn(|a| {
+            prev[a].step(prev_moving[a], axes[a].0, axes[a].1, axes[a].2)
+        });
+        let active = [next[0] == FastSnap::Active, next[1] == FastSnap::Active];
+        if let Some(tr) = self.rigid_tracks.get_mut(&id) {
+            tr.fast_snap = next;
+            for a in 0..2 {
+                if active[a] {
+                    tr.phase[a] = RigidPhase::Rest;
+                    tr.corr[a] = round(tr.last_raw[a]) - tr.last_raw[a];
+                    tr.snapped[a] = true;
+                }
+            }
+        } else if next[0] != FastSnap::Off || next[1] != FastSnap::Off {
+            let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
+            self.rigid_tracks.insert(
+                id,
+                RigidTrack {
+                    last_raw: raw,
+                    corr: rest_corr,
+                    phase: [RigidPhase::Rest; 2],
+                    seen: self.frame,
+                    snapped: active,
+                    snapped_y_frame: None,
+                    fast_snap: next,
+                },
+            );
+        }
+        active
     }
 
     /// Whether any rigid owner snapped Y to `Rest` on the current paint frame.

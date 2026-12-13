@@ -53,6 +53,21 @@ pub(in crate::runtime::paint) struct TextLeaf {
 }
 
 impl RuntimeCore {
+    /// Whether fixed-scale sub-pixel scroll translations (`in_scroll`) switch text to per-pixel
+    /// `Emit::Outline`. Desktop default `WindfoilChromium` (and `WindfoilRgb`) stay on `Emit::Atlas`
+    /// (`TextQuads`) across 1:1 scroll translations to avoid mid-gesture `Atlas <-> Outline` thrash
+    /// and `PlaceMasks` double-passes while preserving `Emit::Outline` for scale/zoom, rotation,
+    /// non-scroll glides, and explicit `FontSmoothing::Windfoil`.
+    #[inline]
+    pub(in crate::runtime::paint) fn draws_scroll_outline_glides(&self) -> bool {
+        self.text.draws_outline_glides()
+            && !matches!(
+                self.text.font_smoothing(),
+                crate::text::FontSmoothing::WindfoilChromium
+                    | crate::text::FontSmoothing::WindfoilRgb
+            )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::content) fn paint_leaf_text(
         &mut self,
@@ -89,11 +104,19 @@ impl RuntimeCore {
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
         let has_path = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_path);
         let any_rigid_gliding = rigid_gliding[0] || rigid_gliding[1];
+        let in_scroll = self.tree.nodes[i]
+            .parent()
+            .is_some_and(|p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).in_scroll);
+        let allow_outline_glide = if in_scroll && !gliding && any_rigid_gliding {
+            self.draws_scroll_outline_glides()
+        } else {
+            self.text.draws_outline_glides()
+        };
         let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || any_rigid_gliding);
         let (glide, off) = if can_subpx_glide {
             let ox = if gliding || rigid_gliding[0] { r[0] - r[0].round() } else { 0.0 };
             let oy = if gliding || rigid_gliding[1] { r[1] - r[1].round() } else { 0.0 };
-            let eps = if !has_grad && !has_path && self.text.draws_outline_glides() {
+            let eps = if !has_grad && !has_path && allow_outline_glide {
                 1.0 / 256.0
             } else {
                 1.0 / 64.0
@@ -104,11 +127,12 @@ impl RuntimeCore {
         };
         let subpx_glide = glide[0] != 0.0 || glide[1] != 0.0;
         // Reserve per-pixel Bezier `Emit::Outline` for active scale/zoom motion, rotated/skewed
-        // transforms, and subpixel glides when adapter `outline_gliding` is enabled.
+        // transforms, and subpixel glides where outline gliding is active; desktop default
+        // `WindfoilChromium` stays on `Emit::Atlas` (`TextQuads`) across 1:1 scroll translations.
         let moving_outline = cover.is_none()
             && (scale_motion != ScaleMotion::Still
                 || rotated
-                || (self.text.outline_gliding() && subpx_glide));
+                || (allow_outline_glide && subpx_glide));
         let place_masks = if has_grad || has_path {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false

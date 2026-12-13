@@ -253,8 +253,8 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
     // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
-    let unboxed_shape = shape_flags.unshiftable;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
+    let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
         if kind == KIND_LAYER_END { continue; }
@@ -528,12 +528,17 @@ pub(super) fn plan(
     let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
     let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
         || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
+    let outline_glides = if pcold.in_scroll {
+        rt.draws_scroll_outline_glides()
+    } else {
+        rt.text.draws_outline_glides()
+    };
     if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || !corr_on_grid)
+        && (!outline_glides || !next_gliding || !next_subpx || !corr_on_grid)
     {
         return None;
     }
-    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && rt.text.draws_outline_glides() {
+    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && outline_glides {
         return None;
     }
 
@@ -579,7 +584,7 @@ pub(super) fn plan(
     } else {
         let no_inner_clip_or_layer = (sr.flags & (INNER_CLIP | HAS_LAYER)) == 0;
         if (sr.flags & SHIFT_VIS) == 0
-            || (has_scroll_err && (sr.flags & HAS_UNBOXED_SHAPE) != 0)
+            || (recompute_drawn_y && (sr.flags & HAS_UNBOXED_SHAPE) != 0)
             || ((sr.flags & INNER_ROUND) != 0 && (sr.flags & HAS_TEXT_FADE) != 0)
             || ((clip_changed || fade_origin_changed)
                 && (super::reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), no_inner_clip_or_layer)
@@ -673,23 +678,6 @@ pub(super) fn f64_same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
 }
 
-impl PaintKeep {
-    /// Previous frame's outgoing `rigid_gliding` flags for node `i`, when `PaintKeep` recorded the
-    /// prior frame and matched `i` to a previous slot.
-    #[inline]
-    pub(in crate::runtime::paint) fn prev_rigid_gliding(&self, i: usize) -> Option<[bool; 2]> {
-        if !self.recording {
-            return None;
-        }
-        let o = *self.old.get(i)? as usize;
-        let h = self.inh.get(o)?;
-        let c = h
-            .cold
-            .checked_sub(1)
-            .map_or(&InhCold::DEFAULT, |idx| &self.inh_cold[idx as usize]);
-        Some(c.rigid_gliding)
-    }
-}
 
 /// True when inherited `rigid_gliding` and `rigid_corr` did not change between the previous and
 /// current frames and `rigid_corr` sits on the exact `1/64` px grid (including `[0.0; 2]` as well

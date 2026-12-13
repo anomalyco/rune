@@ -226,6 +226,9 @@ pub(in crate::runtime) struct PaintKeep {
     why: [usize; 6],
     /// The next paint paints everything (the raster check's fresh paint).
     pub(in crate::runtime) off_once: bool,
+    /// Same-frame retained fallback retry pass: preserves `k.on` and `scan_flags` for clean
+    /// subtrees outside the retried scrollport without triggering `second`-paint invalidation.
+    pub(super) in_retry: bool,
     /// Debug builds: count of unshifted `keep_check` mismatches observed.
     #[cfg(debug_assertions)]
     pub(in crate::runtime) check_mismatches: usize,
@@ -440,12 +443,14 @@ impl RuntimeCore {
         k.kept = 0;
         k.unshifted_kept = 0;
         k.base_cache = None;
+        k.in_retry = false;
     }
 
     /// Whether this paint copies what it can, from the window's shared state, and if so which
     /// of its subtrees are as last paint left them.
     pub(in crate::runtime) fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
-        let second = self.paint.keep.painted == self.paint.keep.frame;
+        let retry_pass = std::mem::take(&mut self.paint.keep.in_retry);
+        let second = !retry_pass && self.paint.keep.painted == self.paint.keep.frame;
         self.paint.keep.painted = self.paint.keep.frame;
         // Flying flights still paint out of order dynamically; `.raise()` and lifted anchors are
         // excluded per-node (lifted subtrees + ancestors) so Pass-0 sibling subtrees keep cleanly.
@@ -472,8 +477,13 @@ impl RuntimeCore {
         let is_snap = self.paint.is_snapshot();
         let atlas_stamp = self.keep_atlas_stamp();
         let k = &mut self.paint.keep;
+        let prev_stamp = k.atlas_stamp;
         let evicted_pages = k.page_track.begin(&self.text.atlas);
         (k.recording, k.has_lifted, k.in_lifted, k.atlas_stamp) = (!flying && !is_snap, has_lifted, false, atlas_stamp);
+        let retry_stamp_ok = !retry_pass
+            || (prev_stamp.0 == atlas_stamp.0
+                && prev_stamp.2 == atlas_stamp.2
+                && (!k.prev_has_outlines || prev_stamp.3 == atlas_stamp.3));
         let prev_hits_ok = k.prev.first().is_some_and(|r| {
             r.capture_slot != super::retained::keep::BASE_CAPTURE_SLOT || {
                 let ex = &k.prev_rec_extras;
@@ -484,12 +494,16 @@ impl RuntimeCore {
                     && r.drop_hits(ex)[1] as usize <= k.drop.len()
             }
         });
-        k.on = key.is_some() && key == k.key && !second && !std::mem::take(&mut k.off_once) && prev_hits_ok;
+        k.on = key.is_some() && key == k.key && !second && retry_stamp_ok && !std::mem::take(&mut k.off_once) && prev_hits_ok;
         (k.key, k.vp) = (key, vp);
         let n = self.tree.nodes.len();
         #[cfg(debug_assertions)] {
             k.verify.clear(); k.verify_shift.clear(); k.verify_span = (0, 0);
             if !k.force_copy { k.verify.resize(n, NONE); k.verify_shift.resize(n, None); }
+        }
+        if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.end.len() == n && k.old.len() == n {
+            self.keep_finish_retry_begin(evicted_pages);
+            return;
         }
         if !k.recording {
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);

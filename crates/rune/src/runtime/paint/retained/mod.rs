@@ -379,16 +379,10 @@ impl RuntimeCore {
         let early_fallback = detected
             .first_unsupported()
             .or_else(|| baked.and_then(|b| b.reason_override));
-        if early_fallback.is_none()
-            && self.try_passthrough_ineligible_scrollport_open(
-                i,
-                &spec,
-                stationary_scrollport,
-                has_pose_blocking_descendants,
-                args.layer_depth,
-                duplicate_id,
-            )
-        {
+        if self.try_passthrough_ineligible_scrollport_open(
+            i, &spec, stationary_scrollport, has_pose_blocking_descendants,
+            args.layer_depth, duplicate_id, detected, early_fallback, baked.is_some(),
+        ) {
             return;
         }
         // Keep a stationary scroll viewport's own background, border, shadows, and root wheel/hit
@@ -422,6 +416,9 @@ impl RuntimeCore {
                     *visible = true;
                     self.paint.seen.set(i, true);
                 }
+            }
+            if early_fallback.is_none() {
+                self.paint.keep.retained.begin_open_capture();
             }
             self.paint.keep.cycles.begin_retained_capture();
         }
