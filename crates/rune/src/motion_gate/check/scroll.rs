@@ -89,18 +89,25 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
         let samples = &by_path[path];
         let mut oppose_streak = 0usize;
         let mut range = None;
-        let mut turn: Option<(bool, usize)> = None;
+        let mut rising = None;
+        let mut extreme = 0;
+        let mut y = 0.0f64;
 
         for w in samples.windows(2) {
             let ((k0, prev), (k1, cur)) = (w[0], w[1]);
-            if k1 != k0 + 1 || k1 <= rec.start || !prev.pinned || !cur.pinned || user_input_between(rec, k0, k1) {
+            if k1 != k0 + 1 || k1 <= rec.start || !prev.pinned || !cur.pinned
+                || prev.user_scrolling || cur.user_scrolling || rec.loads.contains(&k1)
+                || user_input_between(rec, k0, k1)
+            {
                 oppose_streak = 0;
                 range = None;
-                turn = None;
+                rising = None;
+                y = 0.0;
                 continue;
             }
-            let d_max = cur.max_y - prev.max_y;
-            let d_off = cur.offset_y - prev.offset_y;
+            // A prepend or offscreen resize can shift both values while holding the ink still.
+            let d_max = cur.max_y - prev.max_y - cur.committed_keep_y;
+            let d_off = cur.offset_y - prev.offset_y - cur.committed_keep_y;
 
             if d_max.abs() >= OPPOSE_MIN_MAX && d_off.abs() >= OPPOSE_MIN_OFFSET && d_max.signum() != d_off.signum() {
                 oppose_streak += 1;
@@ -118,38 +125,46 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 oppose_streak = 0;
             }
 
-            // Measure from the last extremum. Counting runs of equal-sign deltas
-            // loses a slow reversal as soon as one frame rounds the other way.
-            let y = cur.offset_y;
-            let (low, high) = range.get_or_insert((prev.offset_y, prev.offset_y));
-            if let Some((rising, peak_frame)) = turn {
-                let (start, peak) = if rising { (*low, *high) } else { (*high, *low) };
-                let retreat = if rising { peak - y } else { y - peak };
-                if retreat > flip_pt {
-                    if k1 - peak_frame <= flip_win {
-                        out.push(Finding {
-                            kind: "scroll-fight",
-                            element: short(path),
-                            frame: k1,
-                            detail: format!(
-                                "pinned offset reversed ({:+.3} pt then {:+.3} pt within {:.2} s)",
-                                peak - start,
-                                y - peak,
-                                (k1 - peak_frame) as f64 / hz
-                            ),
-                        });
-                    }
-                    // Count this return as the first leg of a possible next turn.
+            // A first subpixel step after a long pause starts a new range. This
+            // also drops an old, not-yet-confirmed leg before that step extends it.
+            if k1 - extreme > flip_win {
+                range = None;
+                rising = None;
+            }
+            let (low, high) = range.get_or_insert((y, y));
+            y += f64::from(cur.offset_y) - f64::from(prev.offset_y) - f64::from(cur.committed_keep_y);
+            // PixelHold records 1/64 device-pixel steps. Compare to the nearest
+            // step on real frames; synthetic point-only recordings have no grid.
+            let threshold = f64::from(flip_pt) + if rec.frame_meta.get(k1).is_some() {
+                0.5 / (64.0 * f64::from(rec.scale_at(k1)))
+            } else { 0.0 };
+            if let Some(up) = rising {
+                let (start, peak) = if up { (*low, *high) } else { (*high, *low) };
+                let retreat = if up { peak - y } else { y - peak };
+                if retreat > threshold {
+                    out.push(Finding {
+                        kind: "scroll-fight",
+                        element: short(path),
+                        frame: k1,
+                        detail: format!(
+                            "pinned offset reversed ({:+.3} pt then {:+.3} pt within {:.2} s)",
+                            peak - start,
+                            y - peak,
+                            (k1 - extreme) as f64 / hz
+                        ),
+                    });
+                    // The return is also the start of a possible next turn.
                     *low = peak;
                     *high = peak;
                 }
             }
             if y < *low || y > *high {
-                let rising = y > *high;
+                extreme = k1;
+                let up = y > *high;
                 *low = low.min(y);
                 *high = high.max(y);
-                if *high - *low > flip_pt {
-                    turn = Some((rising, k1));
+                if *high - *low > threshold {
+                    rising = Some(up);
                 }
             }
         }

@@ -630,6 +630,50 @@ fn scroll_fight_follows_the_pinned_extreme_through_fractional_steps() {
 }
 
 #[test]
+fn scroll_fight_resets_at_rest_and_measures_what_moved_on_screen() {
+    let pinned = |offsets: &[f32]| {
+        let mut r = Recording::new((400.0, 300.0), 120.0);
+        r.frames = offsets.len();
+        for &y in offsets {
+            r.scroll_tracks.push(vec![ScrollSample::basic("scroll", y, y, true)]);
+        }
+        r
+    };
+    let turns = |r: &Recording| kinds(r).contains(&"scroll-fight");
+    for growth in [250.0, 0.49] {
+        let mut y = [500.0 + growth; 85];
+        y[0] = 500.0;
+        y[83] += 0.025;
+        y[84] -= 25.0;
+        assert!(!turns(&pinned(&y)), "a nudge after rest revived stale movement");
+    }
+    let mut r = pinned(&[10., 12., 11., 10.]);
+    assert!(turns(&r));
+    r.scroll_tracks[2][0].user_scrolling = true;
+    assert!(!turns(&r));
+    r.scroll_tracks[2][0].user_scrolling = false;
+    r.loads.push(2);
+    assert!(!turns(&r));
+
+    let mut rebased = pinned(&[10., 13., 8., 9.]);
+    rebased.scroll_tracks[2][0].committed_keep_y = -5.;
+    assert!(!turns(&rebased));
+    rebased.scroll_tracks[2][0].committed_keep_y = -4.;
+    assert!(turns(&rebased), "real backslide during a keep was lost");
+
+    for scale in [1.25, 1.5, 1.75, 2.25, 3.0] {
+        let grid = 64.0 * scale;
+        let peak = 1037.0 / grid;
+        let bottom = (1037.0 - 0.5 * grid) / grid;
+        let mut plateau = pinned(&[0., peak, bottom]);
+        plateau.frame_meta = vec![FrameMeta { scale, ..FrameMeta::default() }; 3];
+        assert!(!turns(&plateau), "half-point hold at {scale}x");
+        plateau.scroll_tracks[2][0].offset_y -= 1.0 / grid;
+        assert!(turns(&plateau), "one more quantum at {scale}x");
+    }
+}
+
+#[test]
 fn transient_dwell_catches_brief_flap_and_allows_streaming_append() {
     // Non-streaming word flap within 50 ms (6 frames at 120 Hz).
     let still: Vec<_> = (0..60).map(|k| (k, [0.0, 0.0, 120.0, 18.0], 1.0)).collect();
