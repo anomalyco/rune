@@ -126,30 +126,38 @@ impl MacPlatform {
             .as_ref()
             .ok_or_else(|| "Update offer has no downloadable payload".to_owned())?;
         let target_sha = payload.checksum.to_hex();
-        let matches_target = |sha: &str| {
-            sha.eq_ignore_ascii_case(&target_sha)
-                || cand
-                    .alternate_sha256s
-                    .iter()
-                    .any(|alt| alt.eq_ignore_ascii_case(sha))
+        let verified_fallback_sha = || -> Option<String> {
+            let fb = cand.fallback.as_ref()?;
+            let fallback_key = cand
+                .fallback_target_key
+                .as_deref()
+                .unwrap_or(&cand.target_key);
+            engine
+                .verify_fallback_payload(cand, fallback_key, fb)
+                .ok()
+                .map(|()| fb.checksum.to_hex())
         };
 
         if let Ok(slot) = self.staged.lock()
             && let Some(st) = slot.as_ref()
             && st.version == cand.offer.version
-            && matches_target(&st.sha256)
             && st.app.exists()
         {
-            return Ok(());
+            let primary_hit = st.sha256.eq_ignore_ascii_case(&target_sha);
+            let fallback_hit = !primary_hit
+                && verified_fallback_sha().is_some_and(|fb| st.sha256.eq_ignore_ascii_case(&fb));
+            if primary_hit || fallback_hit {
+                return Ok(());
+            }
         }
         if target_sha.len() == 64 && self.adopt_persisted_stage(&cand.offer.version, &target_sha)? {
             return Ok(());
         }
-        if let Some(ref fb) = cand.fallback {
-            let fb_sha = fb.checksum.to_hex();
-            if fb_sha.len() == 64 && self.adopt_persisted_stage(&cand.offer.version, &fb_sha)? {
-                return Ok(());
-            }
+        if let Some(fb_sha) = verified_fallback_sha()
+            && fb_sha.len() == 64
+            && self.adopt_persisted_stage(&cand.offer.version, &fb_sha)?
+        {
+            return Ok(());
         }
         bundle::check_replaceable(&self.bundle.path, &self.config.app_name)?;
 

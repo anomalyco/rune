@@ -464,3 +464,138 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
         Err(e) => Err(UpdateError::handoff(format!("rollback swap failed: {e}"))),
     }
 }
+
+/// Exclusive advisory `flock(2)` lock on a destination bundle's parent directory (e.g.
+/// `/Applications`) via an `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` file descriptor.
+///
+/// Creates zero files or dotfiles inside the parent directory, works across all macOS admin
+/// accounts that can traverse the directory without `/tmp` squatting risk, and serializes
+/// `MacPlatform::apply_sync`, `macos::supervisor::run_supervisor`, and `BundleTx::acquire_lock`
+/// on the same destination.
+#[derive(Debug)]
+pub struct DestDirLock {
+    dir: PathBuf,
+    _file: std::fs::File,
+}
+
+impl DestDirLock {
+    /// Acquires an exclusive advisory `flock(2)` lock on `dest`'s parent directory.
+    #[allow(unsafe_code)]
+    pub fn acquire(dest: &Path, blocking: bool) -> Result<Self, UpdateError> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if std::fs::symlink_metadata(parent).is_err() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                UpdateError::io(format!(
+                    "creating lock parent directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        // Canonicalize first so macOS `/tmp` -> `/private/tmp` and `/var` -> `/private/var`
+        // symlinks resolve to a real directory path before opening with `O_NOFOLLOW`.
+        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+            UpdateError::io(format!(
+                "resolving lock parent directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+        let c_parent = CString::new(canon_parent.as_os_str().as_bytes()).map_err(|_| {
+            UpdateError::io(format!(
+                "lock parent directory path contains NUL: {}",
+                canon_parent.display()
+            ))
+        })?;
+
+        let raw_fd = retry_libc_eintr(|| {
+            // SAFETY: `c_parent` is a valid NUL-terminated path opened read-only as a directory.
+            unsafe {
+                libc::open(
+                    c_parent.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            }
+        })
+        .map_err(|e| {
+            UpdateError::io(format!(
+                "opening install lock directory {}: {e}",
+                canon_parent.display()
+            ))
+        })?;
+        // SAFETY: `raw_fd >= 0` was freshly returned by `open(2)` and is uniquely owned here.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+
+        let op = if blocking {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_EX | libc::LOCK_NB
+        };
+        // SAFETY: `file` owns the live directory descriptor passed to `flock(2)`.
+        retry_libc_eintr(|| unsafe { libc::flock(file.as_raw_fd(), op) }).map_err(|e| {
+            UpdateError::handoff(format!(
+                "acquiring install directory lock {}: {e}",
+                canon_parent.display()
+            ))
+        })?;
+
+        let fd_meta = retry_io_eintr(|| file.metadata()).map_err(|e| {
+            UpdateError::io(format!(
+                "fstat install lock directory {}: {e}",
+                canon_parent.display()
+            ))
+        })?;
+        let path_meta =
+            retry_io_eintr(|| std::fs::symlink_metadata(&canon_parent)).map_err(|e| {
+                UpdateError::io(format!(
+                    "lstat install lock directory {}: {e}",
+                    canon_parent.display()
+                ))
+            })?;
+        if !fd_meta.is_dir()
+            || !path_meta.file_type().is_dir()
+            || fd_meta.dev() != path_meta.dev()
+            || fd_meta.ino() != path_meta.ino()
+        {
+            return Err(UpdateError::verification(format!(
+                "install lock directory inode mismatch or symlink detected at {}",
+                canon_parent.display()
+            )));
+        }
+        Ok(Self {
+            dir: canon_parent,
+            _file: file,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+fn retry_io_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn retry_libc_eintr(mut op: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
+    loop {
+        let rc = op();
+        if rc >= 0 {
+            return Ok(rc);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}

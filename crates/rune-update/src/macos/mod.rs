@@ -25,7 +25,7 @@ use crate::model::{DeliveryMode, InstallKind, TargetArch, TargetOs, TargetPlatfo
 use crate::platform::{Platform, Report};
 use crate::store::{FileUpdateStore, UpdateStore};
 use crate::trust::MacTeamPolicy;
-use crate::tx::InstallLock;
+use crate::tx::macos::DestDirLock;
 
 pub mod bundle;
 pub mod clone;
@@ -300,17 +300,22 @@ impl MacPlatform {
             .staged
             .lock()
             .ok()
-            .and_then(|mut s| s.take())
+            .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
         if let Err(e) = self.verify_staged(&staged, self.check_gatekeeper()) {
+            if let Ok(mut slot) = self.staged.lock() {
+                *slot = None;
+            }
             receipt::clear_staged_receipt(&self.updates_dir);
             std::fs::remove_dir_all(&staged.dir).ok();
             return Err(e);
         }
         let _install_lock =
-            InstallLock::acquire_in_dir(&self.updates_dir, receipt::INSTALL_LOCK_NAME, false)
-                .map_err(|e| e.to_string())?;
+            DestDirLock::acquire(&self.bundle.path, false).map_err(|e| e.to_string())?;
         bundle::swap(&staged.app, &self.bundle.path)?;
+        if let Ok(mut slot) = self.staged.lock() {
+            *slot = None;
+        }
         receipt::clear_staged_receipt(&self.updates_dir);
         receipt::write_installed_receipt(
             &self.updates_dir,

@@ -748,17 +748,29 @@ fn macos_cjk_bundle_path_install_on_quit_and_ready_adoption() {
     let quit_args = plat2.build_handoff_args(false, 0).unwrap();
     assert!(!quit_args.relaunch);
     let app_parent_lock = InstallLock::lock_path_for(&app_dir).unwrap();
+    // 1. BundleTx::acquire_lock contends on the same destination-directory flock as run_supervisor
+    //    and apply_sync while creating zero dotfiles beside the .app bundle.
     {
-        let _held = InstallLock::acquire_in_dir(&updates, receipt::INSTALL_LOCK_NAME, false)
-            .expect("hold competing updates-dir install lock");
+        let mut tx = BundleTx::new(&app_dir);
+        tx.acquire_lock(false).expect("BundleTx DestDirLock");
         assert_eq!(
             run_supervisor(&quit_args, &SupervisorOptions::default(), None),
-            1
+            1,
+            "run_supervisor must contend with BundleTx::acquire_lock"
+        );
+        let other_updates = root.join("updates-admin-2");
+        let plat_other = make_mac_platform(&exe_v1, bundle_id, "Rune CJK", &other_updates, false);
+        plat_other
+            .stage_local_zip("2.0.0", &zip_sha, &zip_path)
+            .unwrap();
+        assert!(
+            plat_other.apply_sync().is_err(),
+            "apply_sync from a distinct updates_dir must contend with BundleTx DestDirLock"
         );
     }
     assert!(
         !app_parent_lock.exists(),
-        "run_supervisor must never create a lock dotfile inside /Applications"
+        "BundleTx / run_supervisor / apply_sync must leave zero lock dotfiles beside .app"
     );
     assert_eq!(bundle_info(&app_dir).unwrap().version, "1.0.0");
     assert_eq!(

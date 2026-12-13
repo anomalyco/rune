@@ -22,7 +22,8 @@ use rune_core::time::{Instant, now};
 use crate::apply::{MacosApplyArgs, parse_macos_apply_argv};
 use crate::handoff::macos::{HandoffEffect, HandoffEvent, HandoffState, LaunchVia, step};
 use crate::handoff::{EXIT_WAIT_TIMEOUT, FALLBACK_SURVIVAL_WINDOW, FIRST_FRAME_TIMEOUT};
-use crate::tx::{InstallLock, SwapHandle};
+use crate::tx::SwapHandle;
+use crate::tx::macos::DestDirLock;
 
 use super::spawn::{
     ENV_EXCLUDED_SIBLINGS, ENV_GUI_EXES, ENV_LAUNCH_MODE, ENV_LEGACY_PREFIX, ReadyPipe, SpawnPlan,
@@ -200,7 +201,7 @@ pub fn run_supervisor(
         .collect();
 
     // Held across swap -> verify -> commit/rollback so no competing installer can mutate `dest`.
-    let mut _install_lock: Option<InstallLock> = None;
+    let mut _install_lock: Option<DestDirLock> = None;
     let mut state: HandoffState<SwapHandle, SpawnedChild, ReadyPipe> = HandoffState::Init;
     let mut effect = step(
         &mut state,
@@ -226,8 +227,7 @@ pub fn run_supervisor(
 
             HandoffEffect::SwapBundle => {
                 if _install_lock.is_none() {
-                    match InstallLock::acquire_in_dir(&a.updates, receipt::INSTALL_LOCK_NAME, false)
-                    {
+                    match DestDirLock::acquire(&a.dest, false) {
                         Ok(lock) => _install_lock = Some(lock),
                         Err(e) => {
                             let msg = format!("could not acquire install lock: {e}");
