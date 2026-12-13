@@ -163,7 +163,8 @@ impl tracks::MotionState {
                 if let Some((lists, nodes_gen)) =
                     crate::runtime::node_lists::lookup_fresh_node_lists(nodes)
                 {
-                    let mut cache = self.rewind_cache.borrow_mut();
+                    let mut cache_guard = self.rewind_cache.borrow_mut();
+                    let cache = &mut *cache_guard;
                     let epoch = tape.sync_compaction_epoch();
                     let tape_id = tape.tape_id();
                     let nodes_ptr = nodes.as_ptr() as usize;
@@ -400,7 +401,8 @@ impl tracks::MotionState {
             if tape.can_record_unchanged(writer_id, viewport) {
                 let epoch = tape.sync_compaction_epoch();
                 let tape_id = tape.tape_id();
-                let mut cache = self.rewind_cache.borrow_mut();
+                let mut cache_guard = self.rewind_cache.borrow_mut();
+                let cache = &mut *cache_guard;
                 if !cache.matches(tape_id, nodes.as_ptr() as usize, nodes.len(), nodes_gen, epoch) {
                     cache.rebuild(
                         tape_id,
@@ -454,14 +456,14 @@ impl tracks::MotionState {
                         let secure = has_secure && (n.in_secure() || n.is_secure());
                         deltas.push((slot_u64, q, secure));
                     }
-                    drop(cache);
+                    drop(cache_guard);
                     if all_known
                         && tape.record_resolved_slot_deltas(writer_id, clock, viewport, deltas)
                     {
                         return;
                     }
                 } else {
-                    drop(cache);
+                    drop(cache_guard);
                 }
             }
             drop(tape);
