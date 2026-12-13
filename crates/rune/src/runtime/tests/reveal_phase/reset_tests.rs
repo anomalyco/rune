@@ -31,14 +31,16 @@ fn record_reset(remount: bool) -> Recording {
     run.act("show history", |rt| rt.update(|s, _| {
         *s = Some(Stream { reveal: 0.0, ..Stream::streamed(history) });
     }));
-    assert_eq!(run.rt.tree.nodes.iter().find(|n| n.path == "root/p/t").unwrap().id, id);
-    assert!(run.rt.motion.reveal_caught_up_content(id, history), "remount={remount}");
-    assert_eq!(run.rt.motion.anim_sources & AnimSource::REVEAL, 0);
+    let settled = run.rt.tree.nodes.iter().any(|n| n.path == "root/p/t" && n.id == id)
+        && run.rt.motion.reveal_caught_up_content(id, history)
+        && run.rt.motion.anim_sources & AnimSource::REVEAL == 0;
+    run.assert_invariant("root/p/t", settled, "zero reveal shows all history on the same key without a reveal wake");
 
     run.act("resume", |rt| rt.update(|s, _| *s = Some(Stream::streamed(&format!("{history} live")))));
-    let words = run.rt.motion.reveals_map()[&id].words();
-    assert_eq!(words.len(), 1);
-    assert_eq!(words[0].byte as usize, history.len() + 1);
+    let live_only = run.rt.motion.reveals_map().get(&id).is_some_and(|p| {
+        matches!(p.words(), [word] if word.byte as usize == history.len() + 1)
+    });
+    run.assert_invariant("root/p/t", live_only, "only the new word fades after re-entry");
     run.play(0.2);
     run.quiet();
     run.step_n(4);
@@ -51,6 +53,28 @@ fn zero_reveal_motion_gate() {
         ("zero-reveal/live".into(), Box::new(|| record_reset(false))),
         ("zero-reveal/remount".into(), Box::new(|| record_reset(true))),
     ], &[]);
+}
+
+#[test]
+fn late_zero_reveal_mount_seeds_the_first_live_append() {
+    let mut rt = Runtime::new(None, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| *s = Some(Stream { reveal: 0.0, ..Stream::streamed("old words") }));
+    rt.frame(0.0);
+    let id = rt.tree.nodes.iter().find(|n| n.path == "root/p/t").unwrap().id;
+    assert!(rt.motion.reveal_caught_up_content(id, "old words"));
+    rt.update(|s, _| *s = Some(Stream::streamed("old words live")));
+    rt.frame(0.0);
+    assert_eq!(rt.motion.reveal_fade(id).unwrap().first_fading_byte(), Some(10));
+}
+
+#[test]
+fn reveal_builders_canonicalize_disabled_and_zero_durations() {
+    for (input, expected) in [(-0.25, -1.0_f32), (-2.0, -1.0), (f32::NAN, -1.0), (-0.0, 0.0), (0.0, 0.0), (0.25, 0.25)] {
+        for el in [text("t").reveal(input), text("t").reveal_graphemes(input)] {
+            assert_eq!(el.text.as_deref().unwrap().reveal.to_bits(), expected.to_bits());
+        }
+    }
 }
 
 #[test]
