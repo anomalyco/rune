@@ -171,9 +171,7 @@ pub fn detect_install(exe: &Path, cfg: &LinuxUpdateConfig) -> Option<InstallKind
 /// Opens an external download URL strictly after [`UpdateHooks::preflight_external_url`] accepts
 /// it, trying `xdg-open` with a `gio open` fallback (or delegating to `hooks.open_external_url`
 /// if the host overrides it).
-pub fn open_external_url(url: &str, hooks: &dyn UpdateHooks) -> Result<(), String> {
-    let trimmed = url.trim();
-    hooks.preflight_external_url(trimmed)?;
+pub fn open_external_url_system(trimmed: &str) -> Result<(), String> {
     if let Some(opener) = resolve_trusted_binary("xdg-open") {
         let status = Command::new(opener)
             .arg(trimmed)
@@ -200,7 +198,11 @@ pub fn open_external_url(url: &str, hooks: &dyn UpdateHooks) -> Result<(), Strin
             Err(e) => Err(format!("Could not open the download: {e}")),
         };
     }
-    hooks.open_external_url(trimmed)
+    Err("Could not open the download: neither xdg-open nor gio found".to_owned())
+}
+
+pub fn open_external_url(url: &str, hooks: &dyn UpdateHooks) -> Result<(), String> {
+    crate::platform::open_external_with_hooks(url, hooks, open_external_url_system)
 }
 /// Linux-specific updater configuration built cleanly from [`UpdaterConfig`] (zero hardcoded app
 /// slugs or app-specific compile-time `option_env!` reads).

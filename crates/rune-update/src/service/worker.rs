@@ -210,12 +210,13 @@ impl Worker {
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
-                let event = match self.hooks.preflight_external_url(&url) {
+                let event = match crate::platform::open_external_with_hooks(
+                    &url,
+                    self.hooks.as_ref(),
+                    |clean| platform.external_install_system(clean),
+                ) {
+                    Ok(()) => Event::ExternalSucceeded(a),
                     Err(e) => Event::ExternalFailed(a, e),
-                    Ok(()) => match platform.external_install(&url) {
-                        Ok(()) => Event::ExternalSucceeded(a),
-                        Err(e) => Event::ExternalFailed(a, e),
-                    },
                 };
                 if self.send(Message::Event(event)) {
                     ControlFlow::Continue(())

@@ -46,8 +46,11 @@ pub fn has_receipt(spec: &ProductSpec, root: &Path) -> bool {
     let field = |name: &str| receipt.get(name).and_then(serde_json::Value::as_str);
     let channel_ok =
         field("channel").is_some_and(|ch| ch == spec.feed_channel || ch == spec.build_channel);
+    let artifact_ok = field("artifact").is_some_and(|art| {
+        art == spec.artifact || spec.accepted_artifacts.iter().any(|alt| alt == art)
+    });
     field("app") == Some(spec.app.as_str())
-        && field("artifact") == Some(spec.artifact.as_str())
+        && artifact_ok
         && channel_ok
         && field("method") == Some("direct")
         && field("root").is_some_and(|r| same_path(Path::new(r), root))

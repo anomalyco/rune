@@ -154,12 +154,20 @@ fn expect_format_err(bytes: &[u8], policy: Policy<'_>, label: &str) {
 
 #[test]
 fn tar_zst_rejects_traversal_absolute_drive_reserved_and_control_paths() {
-    let bad_paths = [
+    let always_bad_paths = [
         "../evil.txt",
         "a/../../evil.txt",
         "a/../b.txt",
         "/etc/passwd",
         "///abs/file",
+        "foo\\bar.txt",
+        "bad\x01ctrl.txt",
+    ];
+    for p in always_bad_paths {
+        let zst = TarBuilder::new().file(p, 0o644, b"x").finish_zst();
+        expect_format_err(&zst, Policy::default(), p);
+    }
+    let portable_bad_paths = [
         "C:foo.txt",
         "C:/foo.txt",
         "d:nested/bar",
@@ -170,16 +178,20 @@ fn tar_zst_rejects_traversal_absolute_drive_reserved_and_control_paths() {
         "COM1",
         "LPT9.bin",
         "con.txt",
-        "foo\\bar.txt",
-        "bad\x01ctrl.txt",
         "trail.",
         "trail ",
         "has:colon",
         "a<b",
         "a|b",
     ];
-    for p in bad_paths {
+    let portable_policy = Policy {
+        portable_names: true,
+        ..Policy::default()
+    };
+    for p in portable_bad_paths {
         let zst = TarBuilder::new().file(p, 0o644, b"x").finish_zst();
+        expect_format_err(&zst, portable_policy, p);
+        #[cfg(windows)]
         expect_format_err(&zst, Policy::default(), p);
     }
 
@@ -281,9 +293,30 @@ fn tar_zst_rejects_symlink_escapes_chains_cycles_and_midstream_writes() {
         ..Policy::default()
     };
 
-    // Disallowed when symlinks == false.
+    // Disallowed when symlinks == false (explicit opt-out or Policy::strict_bundle).
     let dis = TarBuilder::new().symlink("ok", "target").finish_zst();
-    expect_format_err(&dis, Policy::default(), "disallowed symlink");
+    expect_format_err(
+        &dis,
+        Policy {
+            symlinks: false,
+            ..Policy::default()
+        },
+        "disallowed symlink",
+    );
+
+    // Policy::default() allows safe intra-root Unix symlinks and POSIX bundle filenames.
+    let ok_unix = TarBuilder::new()
+        .file("lib/libfoo.so.1.2.3", 0o755, b"elf")
+        .symlink("lib/libfoo.so.1", "libfoo.so.1.2.3")
+        .file("data/aux.txt", 0o644, b"posix-ok")
+        .finish_zst();
+    let ok_out = TempDir::new("tz-default-unix");
+    tar_zst::unpack_slice(&ok_unix, ok_out.path(), Policy::default()).unwrap();
+    assert_eq!(
+        fs::read_link(ok_out.join("lib/libfoo.so.1")).unwrap(),
+        Path::new("libfoo.so.1.2.3")
+    );
+    assert_eq!(fs::read(ok_out.join("data/aux.txt")).unwrap(), b"posix-ok");
 
     // Direct escape & absolute target.
     let direct = TarBuilder::new().symlink("esc", "../outside").finish_zst();
@@ -517,4 +550,48 @@ fn tar_zst_deterministic_pack_and_unpack_roundtrip() {
         b"pax payload"
     );
     assert!(Path::new(&dst.join("MyApp.app")).is_dir());
+}
+
+#[cfg(all(unix, feature = "packaging"))]
+#[test]
+fn tar_zst_pack_rejects_escaping_absolute_and_cyclic_symlinks() {
+    let opts = tar_zst::PackOptions {
+        root_prefix: Some("Bundle.app"),
+        zstd_level: 1,
+        window_log: MAX_WINDOW_LOG,
+        symlinks: true,
+        portable_names: false,
+    };
+
+    for (label, setup) in [
+        (
+            "escaping symlink",
+            Box::new(|d: &Path| {
+                std::os::unix::fs::symlink("../outside", d.join("esc")).unwrap();
+            }) as Box<dyn Fn(&Path)>,
+        ),
+        (
+            "absolute symlink",
+            Box::new(|d: &Path| {
+                std::os::unix::fs::symlink("/etc/passwd", d.join("abs")).unwrap();
+            }),
+        ),
+        (
+            "cyclic symlinks",
+            Box::new(|d: &Path| {
+                std::os::unix::fs::symlink("b", d.join("a")).unwrap();
+                std::os::unix::fs::symlink("a", d.join("b")).unwrap();
+            }),
+        ),
+    ] {
+        let src = TempDir::new("tz-pack-bad-sym");
+        setup(src.path());
+        let mut buf = Vec::new();
+        let err = tar_zst::pack_dir_to_writer(src.path(), &mut buf, &opts)
+            .expect_err(&format!("pack_dir must reject {label}"));
+        assert!(
+            matches!(err.kind(), ErrorKind::Format(_)),
+            "{label} expected Format error, got {err:?}"
+        );
+    }
 }
