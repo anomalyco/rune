@@ -65,9 +65,11 @@ impl TabDragState {
         }
         let axis = |along: f32| if vertical { [0.0, along] } else { [along, 0.0] };
         match self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, delta, pitch, .. }), .. } => {
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, delta, pitch, .. }), drop_onto, .. } => {
                 let along = if index == from {
                     delta
+                } else if drop_onto.latched().is_some() {
+                    0.0
                 } else if from < index && index <= to {
                     -pitch
                 } else if to <= index && index < from {

@@ -3,7 +3,7 @@
 
 use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Transition, col, el, icon, row, text};
 
-use super::drag::Lane;
+use super::drag::{DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane};
 use super::layout::{Strip, TabBind, TabBindCtx, TabItemCore};
 use super::{TabDensity, TabItemStatus};
 use crate::{ControlSize, Kit};
@@ -99,9 +99,12 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let closable = item.closable && !item.pinned && bind.has_close() && !editing;
     let two_line = vertical && item.subtitle.is_some();
 
-    // The tab paints the window's deep background under an overlay: pressed while it's the
-    // active or dragged one, the hover wash under the pointer.
-    let overlay = if at.active || lifted || editing {
+    let drop_onto_target = !lifted && (st.drag.drop_onto_target() == Some(at.index) || st.drag.incoming_target() == Some(at.index));
+    // The tab paints the window's deep background under an overlay: accent tint when targeted for
+    // drop-onto, pressed while it's the active or dragged one, the hover wash under the pointer.
+    let overlay = if drop_onto_target {
+        c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA)
+    } else if at.active || lifted || editing {
         c.pressed
     } else if item.marked {
         c.hover
@@ -115,10 +118,16 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     // The keyboard ring goes on the pill, inside it: the strip scrolls and would clip a ring
     // drawn outside, and a vertical slot reaches into the gaps (`tabs.css`, opencode#64909).
     let mut pill = row().key("pill").w_full().h(h).radius(RADIUS).center_y().focus_ring(2.0, -2.0, c.border_focus);
-    pill = if lifted { grounded(pill, composite, RADIUS) } else { pill.fill(if at.active || editing || item.marked { overlay } else { Color::TRANSPARENT }) };
+    pill = if lifted {
+        grounded(pill, composite, RADIUS)
+    } else if drop_onto_target {
+        pill.fill(overlay).border(DROP_TARGET_BORDER_WIDTH, c.border_focus)
+    } else {
+        pill.fill(if at.active || editing || item.marked { overlay } else { Color::TRANSPARENT })
+    };
     // The hover wash, instant as the web's `:hover` is: the slot's own on a horizontal tab; a
     // vertical slot reaches into the gaps, so its pill carries the wash as a layer.
-    let washes = !at.active && !lifted && !editing && !item.marked;
+    let washes = !at.active && !lifted && !editing && !item.marked && !drop_onto_target;
     if vertical {
         // Mounted whatever the state, so a press that lifts the tab doesn't cut it away.
         pill = pill.child(hidden(el().key("hover").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(RADIUS).fill(c.hover).group_opacity(0.0, if washes { 1.0 } else { 0.0 })));

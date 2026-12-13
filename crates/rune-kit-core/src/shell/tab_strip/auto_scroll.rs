@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Drag, El, Live, ScrollPos, Tx};
+use rune::{Anim, Drag, El, Live, ScrollPos, Tx};
 
 /// Points a frame at the very end (dnd-kit's `acceleration`).
 const ACCELERATION: f32 = 8.0;
@@ -17,16 +17,20 @@ const THRESHOLD: f32 = 0.05;
 /// How far past the strip's sides the pointer may be (dnd-kit's default `tolerance`).
 const TOLERANCE: f32 = 10.0;
 /// One frame at 60 Hz, as a browser's animation frame schedules each step.
-const FRAME: Duration = Duration::from_micros(16_667);
+pub(super) const FRAME: Duration = Duration::from_micros(16_667);
 /// The most strips kept between views; past it unreferenced entries are dropped first, clearing
 /// the map only if `KEPT` live strips are still held.
 const KEPT: usize = 64;
 
-/// Where one strip's scroll viewport is and how far it has scrolled. Found while the view builds,
-/// where the runtime that draws it is known, and kept by the strip's handlers.
+/// Where one strip's scroll viewport is and how far it has scrolled, plus its incoming-drag
+/// drop-onto dwell timer live source. Found while the view builds, where the runtime that draws it
+/// is known, and kept by the strip's handlers.
 pub(super) struct View {
     pos: Cell<ScrollPos>,
     rect: Live<[f32; 4]>,
+    dwell_live: Live<f32>,
+    dwell_seq: Cell<u64>,
+    dwell_running: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -50,7 +54,13 @@ pub(super) fn view(key: &str) -> Rc<View> {
             views.clear();
         }
     }
-    let created = Rc::new(View { pos: Cell::new(ScrollPos::default()), rect: Live::new([0.0; 4]) });
+    let created = Rc::new(View {
+        pos: Cell::new(ScrollPos::default()),
+        rect: Live::new([0.0; 4]),
+        dwell_live: Live::new(1.0),
+        dwell_seq: Cell::new(0),
+        dwell_running: Cell::new(false),
+    });
     views.insert(key.to_owned(), Rc::clone(&created));
     created
 }
@@ -71,9 +81,36 @@ pub(super) fn offset(v: &View, vertical: bool) -> f32 {
     v.pos.get().offset[usize::from(vertical)]
 }
 
+/// Allocates a fresh non-zero completion token for an incoming drop-onto dwell timer.
+pub(super) fn next_dwell_token(v: &View) -> u64 {
+    let next = v.dwell_seq.get().wrapping_add(1).max(1);
+    v.dwell_seq.set(next);
+    next
+}
+
+/// Flips the dwell sentinel's live opacity target so `latch_live` arms the delayed completion.
+pub(super) fn start_dwell(v: &View) {
+    let next = if v.dwell_live.get() > 0.5 { 0.0 } else { 1.0 };
+    v.dwell_running.set(true);
+    v.dwell_live.set(next);
+}
+
+/// Cancels any running incoming drop-onto dwell timer so the sentinel returns to idle immediately.
+pub(super) fn cancel_dwell(v: &View) {
+    if v.dwell_running.replace(false) {
+        v.dwell_live.snap(v.dwell_live.get());
+    }
+}
+
+/// Attaches the strip's incoming drop-onto dwell sentinel live opacity binding.
+pub(super) fn watch_dwell(sentinel: El, v: &View, anim: Anim) -> El {
+    sentinel.live_opacity(v.dwell_live.smooth_with(anim))
+}
+
 /// During a drag: scrolls the strip keyed `key` a frame's step when the pointer is near an end
-/// that has more to show, and asks for the next frame's step while it stays there.
-pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) {
+/// that has more to show, and asks for the next frame's step while it stays there. Returns `true`
+/// when it scrolled and scheduled a next-frame repeat.
+pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) -> bool {
     let (at, [x, y, w, h]) = (v.pos.get(), v.rect.get());
     let p = d.window_point();
     let a = usize::from(vertical);
@@ -88,7 +125,7 @@ pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) {
         _ => 0.0,
     };
     if speed == 0.0 {
-        return;
+        return false;
     }
     let to = (at.offset[a] + speed).clamp(0.0, at.max[a]);
     let mut moved = at;
@@ -96,6 +133,7 @@ pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) {
     v.pos.set(moved);
     if vertical { tx.scroll_to_instant(key, 0.0, to) } else { tx.scroll_to_instant(key, to, 0.0) }
     tx.drag_repeat_after(FRAME);
+    true
 }
 
 #[cfg(test)]
