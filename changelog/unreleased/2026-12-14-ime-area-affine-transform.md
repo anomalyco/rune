@@ -1,0 +1,1 @@
+- Fixed `RuntimeCore::ime_area` to project focused `text_input` (resting caret, active IME preedit clause, and `El::text_geometry`) and `El::ime_cursor` rectangles through active ancestor affine/projective `Turn` transforms so OS IME candidate popups align with visibly transformed inputs at any display scale. Fixes #6942.
