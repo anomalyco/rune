@@ -124,9 +124,19 @@ impl Default for OverlayQueue {
     }
 }
 
+struct SharedCoreId(u64);
+
+impl Default for SharedCoreId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Non-generic shared state backing [`AppHandle<S>`] and the window host.
 #[derive(Default)]
 pub(crate) struct SharedCore {
+    id: SharedCoreId,
     requests: Mutex<WindowRequests>,
     pub(super) wake: Mutex<Option<crate::runtime::Waker>>,
     /// Published by the window host for `AppHandle::is_visible` / `window_error`.
@@ -161,6 +171,12 @@ pub(crate) struct SharedCore {
 }
 
 impl SharedCore {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id.0
+    }
+
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)

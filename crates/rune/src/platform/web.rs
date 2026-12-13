@@ -27,6 +27,7 @@ mod input;
 mod islands;
 mod lifecycle;
 mod location;
+mod memory;
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 mod native_surfaces;
 mod network;
@@ -46,6 +47,7 @@ pub mod wasm_worker;
 mod web_images;
 mod windows;
 pub(crate) use rune_text::segmenter;
+pub(crate) use memory::{sample_island_memory, sample_primary_memory};
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
@@ -415,8 +417,15 @@ struct Running {
     /// that would draw these same pixels skips acquiring a canvas texture and presenting.
     last_presented: Option<crate::window::Presented>,
     window_key: String,
+    /// Persistent window handle shared with `on_ready` so `WindowHandle::residency()` and
+    /// `WindowHandle::gpu_resource_usage()` reflect live web publications.
+    window_handle: crate::WindowHandle,
     /// True when this `Running` owns destroying its GPU device on close (false for shared WebGPU).
     owns_gpu_device: bool,
+    /// True when this `Running` shares its WebGPU device with sibling islands on the same host.
+    shares_gpu_device: bool,
+    /// Set once a device/context loss arrives so lost renderers never republish stale GPU bytes.
+    gpu_device_lost: bool,
     /// `App::on_ready`, which runs once that first frame is presented, as a window's does.
     on_ready: Option<crate::app::OnWindow>,
     /// `App::on_frame_encoded`'s reports: each drawn frame, numbered.
@@ -449,6 +458,7 @@ struct Running {
     frame_capture: crate::frame::capture::CaptureClient,
     in_canvas: windows::WebWindows,
     prewarm_shaders: Vec<crate::ShaderSpec>,
+    _memory: memory::Registration,
 }
 
 impl Running {
@@ -501,6 +511,7 @@ impl Running {
     }
 
     fn teardown_handles(mut self, mark_invisible: bool) {
+        self.clear_gpu_residency(None);
         self.native_views.detach_all();
         self.shutdown_retained_present();
         self.in_canvas.shutdown();

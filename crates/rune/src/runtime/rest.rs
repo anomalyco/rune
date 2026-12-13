@@ -39,15 +39,21 @@ pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::Buil
 }
 
 impl paint_state::PaintState {
+    /// Retained CPU heap bytes of paint instances, marks, `PaintKeep`, and paint scratch.
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self, inst_cap: usize, marks_cap: usize) -> usize {
+        inst_cap
+            .saturating_mul(size_of::<Instance>())
+            .saturating_add(marks_cap.saturating_mul(size_of::<u32>()))
+            .saturating_add(self.keep.retained_bytes())
+            .saturating_add(self.scratch_retained_bytes())
+    }
+
     /// Syncs `rune.runtime.paint` (`RuntimeCore.instances`/`marks` + `PaintKeep` + paint scratch).
     #[inline]
     pub(in crate::runtime) fn sync_paint_gauge(&mut self, inst_cap: usize, marks_cap: usize) {
         if procwatch::gauges_enabled() {
-            let bytes = inst_cap * size_of::<Instance>()
-                + marks_cap * size_of::<u32>()
-                + self.keep.retained_bytes()
-                + self.scratch_retained_bytes();
-            self.paint_gauge.set(bytes);
+            self.paint_gauge.set(self.retained_bytes(inst_cap, marks_cap));
         }
     }
 }
@@ -467,7 +473,6 @@ impl RuntimeCore {
     }
 
     /// Stable per-runtime window identifier used to key [`crate::render::WindowResidency`].
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn residency_window_id(&self) -> u64 {
         self.host.companion.runtime_id()
@@ -475,7 +480,6 @@ impl RuntimeCore {
 
     /// Stores the latest GPU residency snapshot published by this window's renderer (or `None`
     /// after GPU teardown/loss).
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
         self.host.companion.set_gpu_residency(snapshot);
@@ -503,7 +507,6 @@ impl RuntimeCore {
 
     /// Stores the latest per-kind GPU resource snapshot published by this window's renderer (or
     /// `None` after GPU teardown/loss).
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn set_gpu_resource_usage(&self, usage: Option<crate::render::GpuResourceUsage>) {
         self.host.companion.set_gpu_resources(usage);
@@ -511,14 +514,12 @@ impl RuntimeCore {
 
     /// Marks whether a live window host fulfills queued [`Tx::read_gpu_resources`] requests directly
     /// against its GPU renderer.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn set_gpu_resources_hosted(&self, hosted: bool) {
         self.host.companion.set_gpu_resources_hosted(hosted);
     }
 
     /// Returns `true` and clears the flag when a handler requested [`Tx::release_damage_copy`].
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn take_release_damage_copy(&self) -> bool {
         self.host.companion.take_release_damage_copy()
@@ -532,7 +533,6 @@ impl RuntimeCore {
     }
 
     /// Whether any [`Tx::read_gpu_resources`] callback is queued for host fulfillment.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn has_pending_gpu_resource_reads(&self) -> bool {
         self.host.companion.has_pending_gpu_resource_reads()
@@ -589,7 +589,6 @@ impl RuntimeCore {
 
     /// Delivers queued [`Tx::read_gpu_resources`] callbacks on a live host with a freshly sampled
     /// `usage` snapshot. Returns `true` when at least one callback ran.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn deliver_gpu_resource_reads(
         &mut self,
         app: &mut dyn AppDriver,

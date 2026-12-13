@@ -148,6 +148,29 @@ impl IslandHandle {
         self.inner.notify();
     }
 
+    /// Samples this web island's memory footprint on demand (GPU resources, configured canvas
+    /// surface, per-island CPU runtime estimate, and sharing flags).
+    ///
+    /// App-wide shared resources (`IslandMemory::shared`) are reported once on
+    /// [`crate::AppHandle::memory`] and omitted (`None`) here so summing the primary app and its
+    /// sibling islands never double-counts. Returns `None` on native targets, before this island
+    /// mounts, or after [`Self::unmount`]. Costs nothing on frames where it is not called. If
+    /// called re-entrantly while a frame is actively drawing, falls back to the last published
+    /// snapshot (if any).
+    pub fn memory(&self) -> Option<super::IslandMemory> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if !self.is_mounted() {
+                return None;
+            }
+            crate::platform::web::sample_island_memory(self.inner.id())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            None
+        }
+    }
+
     /// Unmounts this island from its `<canvas>`, releasing its listeners, `ResizeObserver`,
     /// frame wakes, surface, and `[data-rune-a11y]` mirror while leaving sibling islands alive.
     /// Safe to call multiple times or before the island finishes mounting.

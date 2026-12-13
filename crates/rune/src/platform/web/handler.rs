@@ -782,6 +782,7 @@ impl ApplicationHandler<Wake> for Browser {
         LARGE_VIEWPORT.set(0.0);
         PRIMARY_POINTER.set(PrimaryPointer::Hover);
         super::windows::clear_wake();
+        super::memory::clear_all();
         page::vacate();
     }
 }

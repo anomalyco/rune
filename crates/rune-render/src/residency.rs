@@ -208,12 +208,10 @@ pub fn window_residency_snapshot(window_id: u64) -> Option<WindowResidency> {
     with_ledger(|l| l.window(window_id))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn publish_window_residency(snapshot: WindowResidency) {
     with_ledger(|l| l.record_window(snapshot));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn publish_core_frame_residency_if_enabled(
     renderer: &Renderer,
@@ -230,12 +228,10 @@ pub fn publish_core_frame_residency_if_enabled(
     Some(sample)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn remove_window_residency(window_id: u64) {
     with_ledger(|l| l.remove_window(window_id));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn purge_lost_device_epoch(lost_epoch: u64) {
     with_ledger(|l| {
         let _ = l.purge_device_epoch(lost_epoch);

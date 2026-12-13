@@ -627,6 +627,13 @@ impl<S: 'static> App<S> {
     }
 }
 
+mod memory;
+pub use memory::{
+    IslandMemory, IslandMemorySharing, RuntimeMemory, SharedIslandMemory, SurfaceConfigSummary,
+};
+
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]

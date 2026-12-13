@@ -90,8 +90,9 @@ pub use a11y::AccessibilityLink;
 pub use accesskit;
 pub use app::{
     App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
-    MAX_SAVED_STATE_BYTES, QuitResponse, RemoteNotificationCompletion,
-    RemoteNotificationFetchResult, SavedState, SavedStateRuntime, ServiceInput, WebIsland,
+    IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,
+    RemoteNotificationCompletion, RemoteNotificationFetchResult, RuntimeMemory, SavedState,
+    SavedStateRuntime, ServiceInput, SharedIslandMemory, SurfaceConfigSummary, WebIsland,
 };
 pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,

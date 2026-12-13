@@ -441,26 +441,82 @@ impl TextSystem {
         self.load_system_mono_maybe_async()
     }
 
+    fn private_font_metadata_bytes(&self) -> usize {
+        let installed_bytes = self.installed.capacity()
+            .saturating_mul(std::mem::size_of::<String>().saturating_add(1))
+            .saturating_add(self.installed.iter().map(String::capacity).sum::<usize>())
+            .saturating_add(
+                self.installed_lists
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>().saturating_add(1)),
+            )
+            .saturating_add(self.installed_lists.iter().map(String::capacity).sum::<usize>());
+        fonts::trak::traks_heap_bytes(&self.traks)
+            .saturating_add(self.system_faces.heap_bytes())
+            .saturating_add(self.color_faces.heap_bytes())
+            .saturating_add(self.family_aliases.private_heap_bytes())
+            .saturating_add(self.font_files.private_heap_bytes())
+            .saturating_add(installed_bytes)
+    }
+
+    /// Whether this `TextSystem` shares its font collection, alias map, and loaded-file table
+    /// with other windows/islands in the same process.
+    #[doc(hidden)]
+    #[inline]
+    pub fn shares_fonts(&self) -> bool {
+        self.shared_fonts.is_some()
+    }
+
+    /// Estimated CPU heap bytes of the shared font collection, alias map, and loaded-file table
+    /// (`0` when this `TextSystem` owns a private collection).
+    #[doc(hidden)]
+    pub fn shared_font_collection_bytes(&mut self) -> u64 {
+        if self.shared_fonts.is_none() {
+            return 0;
+        }
+        fonts::collection_heap_bytes(&mut self.font_cx.collection)
+            .saturating_add(self.family_aliases.shared_heap_bytes())
+            .saturating_add(self.font_files.shared_heap_bytes()) as u64
+    }
+
+    /// Estimated per-instance CPU heap bytes retained by shaped text caches, glyph/icon caches,
+    /// and private font metadata (excluding shared font collections and CPU glyph atlas pages).
+    #[doc(hidden)]
+    pub fn private_cache_bytes(&mut self) -> u64 {
+        let mut bytes = self
+            .layouts
+            .heap_bytes()
+            .saturating_add(self.layouts.recycled_bytes())
+            .saturating_add(self.paragraphs.heap_bytes())
+            .saturating_add(self.elisions.heap_bytes())
+            .saturating_add(self.runs.heap_bytes())
+            .saturating_add(self.shapes.map_bytes())
+            .saturating_add(self.tabular.bytes())
+            .saturating_add(self.family_stacks.heap_bytes())
+            .saturating_add(self.feature_cache.heap_bytes())
+            .saturating_add(self.glyph_cache.retained_bytes())
+            .saturating_add(self.color_bytes)
+            .saturating_add(self.color_icons.estimated_bytes())
+            .saturating_add(self.animated_icons.estimated_bytes())
+            .saturating_add(self.dynamic_icons.bytes())
+            .saturating_add(self.private_font_metadata_bytes());
+        if self.shared_fonts.is_none() {
+            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&mut self.font_cx.collection));
+        }
+        bytes as u64
+    }
+
     /// Updates the `rune.text.fonts` heap gauge for this `TextSystem`'s font metadata without
     /// counting OS-mapped font bytes or double-counting shared collections/aliases/file tables.
     pub(crate) fn sync_fonts_gauge(&mut self) {
         if !procwatch::gauges_enabled() {
             return;
         }
-        let installed_bytes = self.installed.capacity() * (std::mem::size_of::<String>() + 1)
-            + self.installed.iter().map(String::capacity).sum::<usize>()
-            + self.installed_lists.capacity() * (std::mem::size_of::<String>() + 1)
-            + self.installed_lists.iter().map(String::capacity).sum::<usize>();
-        let mut bytes = fonts::trak::traks_heap_bytes(&self.traks)
-            + self.system_faces.heap_bytes()
-            + self.color_faces.heap_bytes()
-            + self.family_aliases.private_heap_bytes()
-            + self.font_files.private_heap_bytes()
-            + installed_bytes;
+        let mut bytes = self.private_font_metadata_bytes();
         if let Some(shared) = self.shared_fonts.as_ref() {
             shared.set_collection_gauge(fonts::collection_heap_bytes(&mut self.font_cx.collection));
         } else {
-            bytes += fonts::collection_heap_bytes(&mut self.font_cx.collection);
+            bytes = bytes.saturating_add(fonts::collection_heap_bytes(&mut self.font_cx.collection));
         }
         self.fonts_gauge.set(bytes);
     }

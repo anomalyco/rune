@@ -33,6 +33,8 @@ impl IslandManager {
             if loss.is_device_loss()
                 && let Some(r) = &mut *slot.running.borrow_mut()
             {
+                let lost_epoch = r.draw.gpu().map(|s| s.gpu.device_key().as_u64());
+                r.mark_gpu_device_lost(lost_epoch);
                 r.app.rt_mut().reset_shader_statuses();
             }
             loss.emit_diagnostic(key.as_deref());

@@ -383,7 +383,7 @@ impl Entry {
 
 impl GlyphCache {
     #[inline]
-    fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         let slack = self.entries.capacity().saturating_sub(self.entries.len())
             * size_of::<(Key, Entry)>();
         let spare = self.spare.as_ref().map_or(0, Entry::size);
