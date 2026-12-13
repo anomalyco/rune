@@ -567,9 +567,148 @@ fn cold_slru_and_ghost_ring_resist_scans_promote_cyclic_tabs_and_flush_on_rest()
     assert!(!ring.contains(1));
     assert!(ring.contains(GHOST_RING_CAP as u64 + 64));
 
-    // 3. MemoCache::rest() flushes all cold entries to 0 B AND clears the ghost ring.
+    // 3. MemoCache::rest() flushes all cold entries to 0 B, clears the ghost ring, and releases
+    //    `park_staging` capacity (which `table_bytes()` accounts for while active).
+    cache.park_staging.reserve(64);
+    cache.sync_tables_gauge();
+    let staging_cap_bytes =
+        cache.park_staging.capacity() * std::mem::size_of::<crate::runtime::memo_reuse::ParkedFlatSubtree>();
+    if procwatch::gauges_enabled() {
+        assert!(cache.gauges.table_bytes() >= staging_cap_bytes);
+    }
     cache.rest();
     assert_eq!(cache.cold_bytes(), 0, "rest() must flush cold bytes to 0 B");
     assert_eq!(cache.ghost.len(), 0, "rest() must clear ghost ring");
+    assert_eq!(cache.park_staging.capacity(), 0, "rest() must release park_staging capacity");
+    assert_cold_gauge_exact(&cache);
+}
+
+#[test]
+fn slru_enforces_parent_first_for_direct_wrappers_revisits_skipped_leaves_and_promotes_cross_commit_only() {
+    // 1. Same-commit multi-pass measurement retries (two `enter` passes before `keep_since`)
+    //    must NOT promote a newly built entry; only a hit in a later commit promotes it.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("retry-row", 0u32, || text("first pass")));
+    cache = g.finish().0;
+    assert!(!cache.entries["retry-row"].promoted);
+    let g = enter_cache(cache);
+    drop(memo("retry-row", 0u32, || text("first pass")));
+    cache = g.finish().0;
+    assert!(
+        !cache.entries["retry-row"].promoted,
+        "same-commit retry pass must not falsely promote an entry",
+    );
+    cache.keep_since_with_budget(since, 64, 32);
+    assert!(!cache.entries["retry-row"].promoted);
+
+    // Next commit (`keep_epoch` incremented by `keep_since`): reuse promotes the entry.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("retry-row", 0u32, || text("first pass")));
+    cache = g.finish().0;
+    assert!(
+        cache.entries["retry-row"].promoted,
+        "reusing an entry in a distinct subsequent commit must promote it",
+    );
+    cache.keep_since_with_budget(since, 64, 32);
+
+    // 2. Ghost-promoted protected direct wrapper holding a probationary child (`Rc<Shared>` shared
+    //    without retaining `BuiltRc`): eviction must never drop the child before the wrapper, and
+    //    once over budget must evict the wrapper first so `Rc<Shared>` drops to strong_count == 0.
+    let mut cache = MemoCache::default();
+    // Seed `"wrap"` into the ghost ring via a prior capacity eviction.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("wrap", 0u32, || text("w".repeat(1024))));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 64, 1);
+    for id in ["evict-a", "evict-b"] {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(id, 0u32, || text("e".repeat(1024))));
+        cache = g.finish().0;
+        cache.keep_since_with_budget(since, 64, 1);
+    }
+    assert!(!cache.entries.contains_key("wrap"));
+    assert!(cache.ghost.contains(hash_of(&EntryKey::Named(Rc::from("wrap")))));
+
+    // Rebuild `"wrap"` as a direct wrapper around a brand-new probationary `"inner"` child:
+    // `"wrap"` promotes via ghost ring (`promoted = true`) while `"wrap/inner"` stays probationary.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("wrap", 0u32, || memo("inner", 0u32, || text("z".repeat(4096)))));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 64, 64, 64 * 1024);
+    assert!(cache.entries["wrap"].promoted, "ghost-promoted direct wrapper is protected");
+    assert!(!cache.entries["wrap/inner"].promoted, "unseen direct-wrapped child is probationary");
+    let shared_weak = Rc::downgrade(&cache.entries["wrap/inner"].built.children);
+    assert_eq!(Rc::strong_count(&cache.entries["wrap/inner"].built.0), 1);
+    assert_eq!(Rc::strong_count(&cache.entries["wrap/inner"].built.children), 2);
+
+    // Unmount into a tight byte cap (2 KiB < 4 KiB child): wrapper must evict first, releasing
+    // the child and dropping the shared `Rc<Shared>` to strong_count == 0.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("other", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 64, 64, 2048);
+    assert!(!cache.entries.contains_key("wrap"), "protected direct wrapper evicted before child");
+    assert!(!cache.entries.contains_key("wrap/inner"), "direct-wrapped child evicted with wrapper");
+    assert!(
+        shared_weak.upgrade().is_none(),
+        "direct-wrapped Rc<Shared> must actually drop to strong_count == 0",
+    );
+    assert!(cache.cold_bytes() <= 2048);
+    assert_cold_gauge_exact(&cache);
+
+    // 3. Externally embedded placeholders: 3 probationary depth-0 leaves built outside a
+    //    protected parent's closure (`parent.nested` is empty!) are skipped while pinned, then
+    //    revisited and reclaimed in the convergence loop once the protected parent evicts.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    let l0 = memo("ext-0", 0u32, || text("a".repeat(2048)));
+    let l1 = memo("ext-1", 0u32, || text("b".repeat(2048)));
+    let l2 = memo("ext-2", 0u32, || text("c".repeat(2048)));
+    drop(memo("holder", 0u32, move || col().children([l0, l1, l2])));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 64, 64, 64 * 1024);
+    assert!(cache.entries["holder"].nested.is_empty(), "externally embedded leaves are not in holder.nested");
+
+    // Promote only `"holder"` in commit 2 (leaves remain probationary because they weren't re-hit).
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("holder", 0u32, || unreachable!("holder hits cache")));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 64, 64, 64 * 1024);
+    assert!(cache.entries["holder"].promoted);
+    assert!(!cache.entries["ext-0"].promoted);
+    assert!(!cache.entries["ext-1"].promoted);
+    assert!(!cache.entries["ext-2"].promoted);
+    let weaks = [
+        Rc::downgrade(&cache.entries["ext-0"].built.0),
+        Rc::downgrade(&cache.entries["ext-1"].built.0),
+        Rc::downgrade(&cache.entries["ext-2"].built.0),
+    ];
+
+    // Unmount into a 1 KiB budget: pass 1 skips pinned ext-0..2, evicts holder (dropping their
+    // strong_count 2 -> 1), and pass 2 revisits and reclaims ext-0..2 down to <= 1 KiB.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("live-small", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 64, 64, 1024);
+    assert!(!cache.entries.contains_key("holder"));
+    for (i, w) in weaks.iter().enumerate() {
+        assert!(!cache.entries.contains_key(format!("ext-{i}").as_str()), "ext-{i} reclaimed on revisit");
+        assert!(w.upgrade().is_none(), "ext-{i} Built actually dropped to strong_count == 0");
+    }
+    assert!(
+        cache.cold_bytes() <= 1024,
+        "convergence loop must finish within budget (got {} B)",
+        cache.cold_bytes(),
+    );
     assert_cold_gauge_exact(&cache);
 }

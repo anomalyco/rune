@@ -60,11 +60,15 @@ fn record_hit_on_entry(
     nested_stack: &mut [Vec<EntryKey>],
     nested_scratch: &mut Vec<(EntryKey, u64)>,
     pass: u64,
+    keep_epoch: u32,
     virtual_row: u64,
     retained_region: u64,
 ) -> (BuiltRc, Option<Rc<str>>) {
     e.pass = pass;
-    e.promoted = true;
+    if e.commit != keep_epoch {
+        e.promoted = true;
+        e.commit = keep_epoch;
+    }
     retention::revive_entry(gauges, e);
     e.virtual_row = virtual_row;
     e.retained_region = retained_region;
@@ -91,8 +95,9 @@ fn record_hit_on_entry(
 fn finish_hit(cache: &mut MemoCache, pass: u64) {
     cache.hits = cache.hits.wrapping_add(1);
     if !cache.nested_scratch.is_empty() {
+        let keep_epoch = cache.keep_epoch as u32;
         let mut scratch = std::mem::take(&mut cache.nested_scratch);
-        keep_nested_rows(cache, &mut scratch, pass, true);
+        keep_nested_rows(cache, &mut scratch, pass, keep_epoch, true);
         cache.nested_scratch = scratch;
     }
 }
@@ -124,6 +129,7 @@ fn finish_entry_reuse(
         &mut s.nested,
         &mut s.cache.nested_scratch,
         pass,
+        s.cache.keep_epoch as u32,
         s.virtual_row,
         s.retained_region,
     );
@@ -338,6 +344,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                                         &mut s.nested,
                                         &mut s.cache.nested_scratch,
                                         pass,
+                                        s.cache.keep_epoch as u32,
                                         s.virtual_row,
                                         s.retained_region,
                                     ));
@@ -406,6 +413,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                                 &mut s.nested,
                                 &mut s.cache.nested_scratch,
                                 pass,
+                                s.cache.keep_epoch as u32,
                                 s.virtual_row,
                                 s.retained_region,
                             ));
@@ -549,6 +557,7 @@ pub(super) fn finish_build(
             retained_region: s.retained_region,
             depth,
             promoted: false,
+            commit: s.cache.keep_epoch as u32,
         };
         s.cache.insert_entry(id, entry);
         el

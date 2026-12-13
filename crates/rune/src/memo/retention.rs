@@ -196,27 +196,16 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
         .saturating_add((r.states.capacity() as u64).saturating_mul(std::mem::size_of::<(u64, u64)>() as u64))
         .saturating_add((r.deps.capacity() as u64).saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>() as u64))
         .saturating_add((r.deferred.capacity() as u64).saturating_mul(std::mem::size_of::<super::deferred::Deferred>() as u64));
+    use super::reads::Read;
     for read in &r.cx {
         let cap = match read {
-            super::reads::Read::Caret(k, _)
-            | super::reads::Read::Layout(k, _)
-            | super::reads::Read::LayoutWith(k, _, _)
-            | super::reads::Read::AnchorPlacement(k, _)
-            | super::reads::Read::FieldSelection(k, _) => k.capacity(),
-            super::reads::Read::Selection(_)
-            | super::reads::Read::WindowSize(_)
-            | super::reads::Read::WindowWidth(_)
-            | super::reads::Read::WindowHeight(_)
-            | super::reads::Read::VisibleViewport(_)
-            | super::reads::Read::UnoccludedViewportSize(_)
-            | super::reads::Read::KeyboardResizesViewport(_)
-            | super::reads::Read::PopupOpen(..)
-            | super::reads::Read::EdrHeadroom(..)
-            | super::reads::Read::ShaderStatus(..)
-            | super::reads::Read::NetworkStatus(..)
-            | super::reads::Read::ClockGeneration(..)
-            | super::reads::Read::WallWake(..)
-            | super::reads::Read::SystemChrome(..) => 0,
+            Read::Caret(k, _) | Read::Layout(k, _) | Read::LayoutWith(k, _, _)
+            | Read::AnchorPlacement(k, _) | Read::FieldSelection(k, _) => k.capacity(),
+            Read::Selection(_) | Read::WindowSize(_) | Read::WindowWidth(_)
+            | Read::WindowHeight(_) | Read::VisibleViewport(_) | Read::UnoccludedViewportSize(_)
+            | Read::KeyboardResizesViewport(_) | Read::PopupOpen(..) | Read::EdrHeadroom(..)
+            | Read::ShaderStatus(..) | Read::NetworkStatus(..) | Read::ClockGeneration(..)
+            | Read::WallWake(..) | Read::SystemChrome(..) => 0,
         };
         bytes = bytes.saturating_add(cap as u64);
     }
@@ -309,6 +298,7 @@ impl MemoCache {
             .saturating_add(vec_cap_bytes(&self.nested_scratch))
             .saturating_add(set_cap_bytes(&self.live_ids_scratch))
             .saturating_add(vec_cap_bytes(&self.cold_evict_scratch))
+            .saturating_add(vec_cap_bytes(&self.park_staging))
             .saturating_add(self.ghost.heap_bytes())
     }
 
@@ -588,9 +578,35 @@ impl MemoCache {
         }
     }
 
-    /// 2-segment scan-resistant SLRU eviction (`80%` protected / `20%` probationary): demotes
-    /// protected overflow into probationary, evicts probationary oldest-first (parent before
-    /// nested children, cascading unpinned children), and records evicted key hashes in `ghost`.
+    /// True when a surviving enclosing parent or external placeholder still holds `e.built` or
+    /// `e.built.children` (`Rc<Shared>` for direct wrappers), so evicting `e` now would subtract
+    /// its bytes without releasing its backing memory.
+    fn entry_is_pinned(&self, e: &super::Entry) -> bool {
+        if std::rc::Rc::strong_count(&e.built.0) > 1 {
+            return true;
+        }
+        let shared_refs = std::rc::Rc::strong_count(&e.built.children);
+        if shared_refs <= 1 {
+            return false;
+        }
+        let mut accounted = 1usize;
+        let mut cur = e;
+        while accounted < shared_refs {
+            let Some(next) = cur.nested.iter().find_map(|nid| {
+                self.entry_ref(nid)
+                    .filter(|c| std::rc::Rc::ptr_eq(&c.built.children, &e.built.children))
+            }) else {
+                return true;
+            };
+            accounted += 1;
+            cur = next;
+        }
+        false
+    }
+
+    /// 2-segment scan-resistant SLRU eviction (`80%` protected / `20%` probationary) with
+    /// parent-first cross-segment pinning and an outer convergence loop that revisits skipped
+    /// pinned entries once their owning parents evict.
     fn evict_cold_slru(&mut self, cold_count: &mut usize, cold_bytes: &mut u64, max_cold: usize, max_cold_bytes: u64) {
         let mut prot: Vec<(super::ColdEvictItem, u64)> = Vec::new();
         let mut prob: Vec<super::ColdEvictItem> = Vec::new();
@@ -627,28 +643,53 @@ impl MemoCache {
             }
         }
         prob.sort_unstable_by_key(|i| (i.cold_since, i.pass, i.depth, i.sort_len));
-        self.evict_slru_cohort(prob, cold_count, cold_bytes, max_cold, max_cold_bytes);
-        if *cold_count > max_cold || *cold_bytes > max_cold_bytes {
-            if !prot_sorted {
-                prot.sort_unstable_by_key(|(i, _)| (i.cold_since, i.pass, i.depth, i.sort_len));
-            }
-            let rem = prot.into_iter().map(|(item, _)| item).collect();
-            self.evict_slru_cohort(rem, cold_count, cold_bytes, max_cold, max_cold_bytes);
-        }
-    }
-
-    fn evict_slru_cohort(&mut self, mut items: Vec<super::ColdEvictItem>, cold_count: &mut usize, cold_bytes: &mut u64, max_cold: usize, max_cold_bytes: u64) {
-        let mut cascade: Vec<super::EntryKey> = Vec::new();
-        for item in items.drain(..) {
+        let mut prot_items: Option<Vec<super::ColdEvictItem>> = None;
+        while *cold_count > max_cold || *cold_bytes > max_cold_bytes {
+            let mut next_prob = Vec::new();
+            let prob_progress = self.evict_slru_cohort(prob, &mut next_prob, cold_count, cold_bytes, max_cold, max_cold_bytes, false);
+            prob = next_prob;
             if *cold_count <= max_cold && *cold_bytes <= max_cold_bytes {
                 break;
             }
-            if item.depth > 0 && self.entry_ref(&item.id).is_some_and(|e| std::rc::Rc::strong_count(&e.built.0) > 1) {
+            if prob_progress && !prob.is_empty() {
+                continue;
+            }
+            let prot_vec = prot_items.get_or_insert_with(|| {
+                if !prot_sorted {
+                    prot.sort_unstable_by_key(|(i, _)| (i.cold_since, i.pass, i.depth, i.sort_len));
+                }
+                prot.drain(..).map(|(item, _)| item).collect()
+            });
+            let cur_prot = std::mem::take(prot_vec);
+            let mut next_prot = Vec::new();
+            let prot_progress = self.evict_slru_cohort(cur_prot, &mut next_prot, cold_count, cold_bytes, max_cold, max_cold_bytes, !prob.is_empty());
+            *prot_vec = next_prot;
+            if !prob_progress && !prot_progress {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evict_slru_cohort(&mut self, items: Vec<super::ColdEvictItem>, skipped: &mut Vec<super::ColdEvictItem>, cold_count: &mut usize, cold_bytes: &mut u64, max_cold: usize, max_cold_bytes: u64, yield_after_one: bool) -> bool {
+        let mut progress = false;
+        let mut cascade: Vec<super::EntryKey> = Vec::new();
+        let mut iter = items.into_iter();
+        while let Some(item) = iter.next() {
+            if *cold_count <= max_cold && *cold_bytes <= max_cold_bytes {
+                break;
+            }
+            let Some(e) = self.entry_ref(&item.id) else {
+                continue;
+            };
+            if self.entry_is_pinned(e) {
+                skipped.push(item);
                 continue;
             }
             let Some(removed) = self.remove_entry(&item.id) else {
                 continue;
             };
+            progress = true;
             self.ghost.push(super::hash_of(&removed.id));
             *cold_count -= 1;
             *cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
@@ -659,9 +700,7 @@ impl MemoCache {
                     cascade.clear();
                     break;
                 }
-                let unpinned_cold = self
-                    .entry_ref(&nid)
-                    .is_some_and(|e| e.cold_since != 0 && std::rc::Rc::strong_count(&e.built.0) == 1);
+                let unpinned_cold = self.entry_ref(&nid).is_some_and(|e| e.cold_since != 0 && !self.entry_is_pinned(e));
                 if !unpinned_cold {
                     continue;
                 }
@@ -673,7 +712,12 @@ impl MemoCache {
                     drop(child);
                 }
             }
+            if yield_after_one {
+                skipped.extend(iter);
+                break;
+            }
         }
+        progress
     }
 
     /// Drops proven-cold memos aged `>= COLD_MAX_AGE_SECS` at `now_s` (with their cold parents),
@@ -710,6 +754,10 @@ impl MemoCache {
             let cap = (v.len().saturating_mul(2)).max(floor);
             if v.capacity() > cap { v.shrink_to(cap); }
         }
+        fn clear_vec<T>(v: &mut Vec<T>, floor: usize) {
+            v.clear();
+            shrink_vec(v, floor);
+        }
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = m.len().saturating_add(m.len() / 4).max(floor);
             if m.capacity() > cap { m.shrink_to(cap); }
@@ -719,51 +767,35 @@ impl MemoCache {
         shrink_map(&mut self.flattened, 64);
         shrink_map(&mut self.flattened_lists, 32);
         shrink_map(&mut self.flattened_siblings, 32);
-        self.pending_scratch.clear();
-        self.reused_scratch.clear();
-        self.skip_scratch.clear();
-        self.split_scratch.clear();
-        self.remount_spine.clear();
-        self.remount_old_to_new.clear();
+        clear_vec(&mut self.pending_scratch, 32);
+        clear_vec(&mut self.reused_scratch, 32);
+        clear_vec(&mut self.skip_scratch, 32);
+        clear_vec(&mut self.split_scratch, 64);
+        clear_vec(&mut self.remount_spine, 64);
+        clear_vec(&mut self.remount_old_to_new, 64);
+        clear_vec(&mut self.nested_scratch, 32);
+        clear_vec(&mut self.cold_evict_scratch, 32);
+        shrink_vec(&mut self.park_staging, 16);
         self.path_scratch.clear();
-        self.id_scratch.clear();
-        self.pure_counts.clear();
-        self.nested_scratch.clear();
-        shrink_vec(&mut self.pending_scratch, 32);
-        shrink_vec(&mut self.reused_scratch, 32);
-        shrink_vec(&mut self.skip_scratch, 32);
-        shrink_vec(&mut self.split_scratch, 64);
-        shrink_vec(&mut self.remount_spine, 64);
-        shrink_vec(&mut self.remount_old_to_new, 64);
         if self.path_scratch.capacity() > 256 { self.path_scratch.shrink_to(256); }
+        self.id_scratch.clear();
         if self.id_scratch.capacity() > 256 { self.id_scratch.shrink_to(256); }
+        self.pure_counts.clear();
         shrink_map(&mut self.pure_counts, 32);
-        shrink_vec(&mut self.nested_scratch, 32);
         self.live_ids_scratch.clear();
         if self.live_ids_scratch.capacity() > 64 { self.live_ids_scratch.shrink_to(64); }
-        self.cold_evict_scratch.clear();
-        shrink_vec(&mut self.cold_evict_scratch, 32);
         self.sync_tables_gauge();
     }
 
     #[cfg(test)]
     pub(crate) fn live_len(&self) -> usize {
         let since = self.last_since;
-        self.entries
-            .values()
-            .chain(self.digest_entries.values())
-            .filter(|e| e.pass >= since)
-            .count()
+        self.entries.values().chain(self.digest_entries.values()).filter(|e| e.pass >= since).count()
     }
 
     #[cfg(test)]
     pub(crate) fn cold_bytes(&self) -> u64 {
-        self.entries
-            .values()
-            .chain(self.digest_entries.values())
-            .filter(|e| e.cold_since != 0)
-            .map(entry_cold_bytes)
-            .sum()
+        self.entries.values().chain(self.digest_entries.values()).filter(|e| e.cold_since != 0).map(entry_cold_bytes).sum()
     }
 }
 
