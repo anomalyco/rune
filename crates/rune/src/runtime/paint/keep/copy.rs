@@ -157,7 +157,7 @@ impl RuntimeCore {
         &mut self,
         n: usize,
         same_topo: bool,
-        evicted_pages: u64,
+        evicted_pages: u32,
     ) {
         let k = &mut self.paint.keep;
         k.global_miss_reason = None;

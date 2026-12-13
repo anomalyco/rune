@@ -3,9 +3,11 @@
 //! Pure stage-observability machinery lives in `rune-present`; this module wires Rune's text
 //! profiling hook installation and `frame::profile::Phase -> FrameStage` emission.
 
+#[allow(unused_imports)]
 pub use rune_present::pose::{
     PoseDirtySubreason, PoseNoArmedReason, PoseRejectReason, PoseTelemetry,
 };
+#[allow(unused_imports)]
 pub use rune_present::timing::encoded::{
     CompletedPresentTime, FrameExecPath, FramePacingCode,
 };
