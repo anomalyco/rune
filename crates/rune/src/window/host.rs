@@ -155,6 +155,8 @@ pub(crate) struct Host {
     pub(in crate::window) closed_for_quit_cleanup: bool,
     /// Whether a turn is inside `App::turn_scope` now.
     pub(in crate::window) turn: any_host::Turn,
+    /// Per-turn accessibility gating and `FrameStage::A11y` attribution state.
+    pub(in crate::window) a11y_turn: events::A11yTurnState,
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     pub(in crate::window) _incoming: crate::open_url::incoming::Listeners,
     pub(in crate::window) release_gpu: bool,

@@ -15,7 +15,7 @@ diff --git a/src/adapter.rs b/src/adapter.rs
 index 38044d3..b6ff3ac 100644
 --- a/src/adapter.rs
 +++ b/src/adapter.rs
-@@ -4,25 +4,311 @@
+@@ -4,25 +4,352 @@
  // the LICENSE-MIT file), at your option.
  
  use accesskit::{
@@ -150,10 +150,43 @@ index 38044d3..b6ff3ac 100644
 +    raise_fallback(element, UIA_LiveRegionChangedEventId)
 +}
 +
++// Rune (vendor/accesskit_windows.patch): returns true when every descendant text child keeps
++// identical role, value, label, selection, character metrics, and children so a moved
++// `supports_text_ranges()` node can take the bounds-only fast path safely.
++fn text_children_unchanged(old_node: &NodeRef, new_node: &NodeRef) -> bool {
++    if old_node.data().children() != new_node.data().children() {
++        return false;
++    }
++    let mut old_children = old_node.children();
++    let mut new_children = new_node.children();
++    loop {
++        match (old_children.next(), new_children.next()) {
++            (Some(oc), Some(nc)) => {
++                let od = oc.data();
++                let nd = nc.data();
++                if od.role() != nd.role()
++                    || od.value() != nd.value()
++                    || od.label() != nd.label()
++                    || od.text_selection() != nd.text_selection()
++                    || od.character_lengths() != nd.character_lengths()
++                    || od.character_positions() != nd.character_positions()
++                    || od.character_widths() != nd.character_widths()
++                    || !text_children_unchanged(&oc, &nc)
++                {
++                    return false;
++                }
++            }
++            (None, None) => return true,
++            _ => return false,
++        }
++    }
++}
++
 +// Rune (vendor/accesskit_windows.patch): returns true only when `old_node` and `new_node` agree
 +// on every non-bounds/non-transform field, share the same focus and parent, are outside any
-+// active live region (direct or inherited), do not derive text/name from descendants or
-+// relations, and (for ScrollPattern nodes) keep identical viewport dimensions.
++// active live region (direct or inherited), keep unchanged text/selection/character metrics on
++// any `supports_text_ranges()` subtree, do not derive names from relations, and (for ScrollPattern
++// nodes) keep identical viewport dimensions.
 +fn is_bounds_or_transform_only_update(old_node: &NodeRef, new_node: &NodeRef) -> bool {
 +    if old_node.is_focused() != new_node.is_focused()
 +        || old_node.parent_id() != new_node.parent_id()
@@ -165,14 +198,22 @@ index 38044d3..b6ff3ac 100644
 +    if old_node.live() != Live::Off || new_node.live() != Live::Off {
 +        return false;
 +    }
-+    // Nodes with inline text runs or derived names/relations from other nodes take the full path.
-+    if old_node.supports_text_ranges() || new_node.supports_text_ranges() {
++    let old_text_ranges = old_node.supports_text_ranges();
++    let new_text_ranges = new_node.supports_text_ranges();
++    if old_text_ranges != new_text_ranges {
 +        return false;
 +    }
 +    let old_data = old_node.data();
 +    let new_data = new_node.data();
++    if new_text_ranges {
++        if old_node.raw_text_selection() != new_node.raw_text_selection()
++            || !text_children_unchanged(old_node, new_node)
++        {
++            return false;
++        }
++    }
 +    if old_node.label_comes_from_value() != new_node.label_comes_from_value()
-+        || (new_node.label_comes_from_value() && !new_data.children().is_empty())
++        || (!new_text_ranges && new_node.label_comes_from_value() && !new_data.children().is_empty())
 +    {
 +        return false;
 +    }
@@ -334,7 +375,7 @@ index 38044d3..b6ff3ac 100644
  fn focus_event(context: &Arc<Context>, node_id: FullNodeId) -> QueuedEvent {
      let platform_node = context.get_or_create_platform_node(node_id);
      let element: IRawElementProviderSimple = platform_node.into_interface();
-@@ -52,7 +338,7 @@ impl<'a> AdapterChangeHandler<'a> {
+@@ -52,7 +379,7 @@ impl<'a> AdapterChangeHandler<'a> {
  
  impl AdapterChangeHandler<'_> {
      fn insert_text_change_if_needed_parent(&mut self, node: NodeRef) {
@@ -343,7 +384,7 @@ index 38044d3..b6ff3ac 100644
              return;
          }
          let id = node.id();
-@@ -74,7 +360,38 @@ impl AdapterChangeHandler<'_> {
+@@ -74,7 +401,38 @@ impl AdapterChangeHandler<'_> {
          self.text_changed.insert(id);
      }
  
@@ -382,7 +423,7 @@ index 38044d3..b6ff3ac 100644
          if node.role() != Role::TextRun {
              return;
          }
-@@ -253,13 +570,10 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -253,13 +611,10 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
                  event_id: UIA_Window_WindowOpenedEventId,
              });
          }
@@ -400,7 +441,7 @@ index 38044d3..b6ff3ac 100644
          }
          if wrapper.is_selection_item_pattern_supported() && wrapper.is_selected() {
              self.handle_selection_state_change(node, true);
-@@ -292,6 +606,13 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -292,6 +647,13 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
              }
              return;
          }
@@ -414,7 +455,7 @@ index 38044d3..b6ff3ac 100644
          let platform_node = self.context.get_or_create_platform_node(new_node.id());
          let element: IRawElementProviderSimple = platform_node.into_interface();
          let mut old_buffer = StringBuffer::acquire();
-@@ -310,17 +631,21 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -310,17 +672,21 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
              &element,
              &mut old_wrapper,
          );
@@ -447,7 +488,7 @@ index 38044d3..b6ff3ac 100644
          }
          if old_node_was_filtered_out && new_node.is_dialog() {
              let platform_node = self.context.get_or_create_platform_node(new_node.id());
-@@ -379,8 +704,14 @@ enum State {
+@@ -379,8 +745,14 @@ enum State {
          is_window_focused: bool,
          action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
      },
@@ -464,7 +505,7 @@ index 38044d3..b6ff3ac 100644
  }
  
  impl Debug for State {
-@@ -396,8 +727,10 @@ impl Debug for State {
+@@ -396,8 +768,10 @@ impl Debug for State {
                  .field("is_window_focused", is_window_focused)
                  .field("action_handler", &"ActionHandler")
                  .finish(),
@@ -477,7 +518,7 @@ index 38044d3..b6ff3ac 100644
          }
      }
  }
-@@ -405,6 +738,8 @@ impl Debug for State {
+@@ -405,6 +779,8 @@ impl Debug for State {
  #[derive(Debug)]
  pub struct Adapter {
      state: State,
@@ -486,7 +527,7 @@ index 38044d3..b6ff3ac 100644
  }
  
  impl Adapter {
-@@ -445,7 +780,34 @@ impl Adapter {
+@@ -445,7 +821,34 @@ impl Adapter {
              is_window_focused,
              action_handler,
          };
@@ -522,7 +563,7 @@ index 38044d3..b6ff3ac 100644
      }
  
      /// If and only if the tree has been initialized, call the provided function
-@@ -466,23 +828,33 @@ impl Adapter {
+@@ -466,23 +869,33 @@ impl Adapter {
      ) -> Option<QueuedEvents> {
          match &self.state {
              State::Inactive { .. } => None,
@@ -561,7 +602,7 @@ index 38044d3..b6ff3ac 100644
                  handler.enqueue_selection_changes(&tree);
                  Some(QueuedEvents(handler.queue))
              }
-@@ -505,15 +877,15 @@ impl Adapter {
+@@ -505,15 +918,15 @@ impl Adapter {
                  *is_window_focused = is_focused;
                  None
              }
@@ -581,7 +622,7 @@ index 38044d3..b6ff3ac 100644
                  tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
                  Some(QueuedEvents(handler.queue))
              }
-@@ -546,7 +918,8 @@ impl Adapter {
+@@ -546,7 +959,8 @@ impl Adapter {
              return None;
          }
  
@@ -591,7 +632,7 @@ index 38044d3..b6ff3ac 100644
              State::Inactive {
                  hwnd,
                  is_window_focused,
-@@ -555,10 +928,20 @@ impl Adapter {
+@@ -555,10 +969,20 @@ impl Adapter {
                  Some(initial_state) => {
                      let hwnd = *hwnd;
                      let tree = Tree::new(initial_state, *is_window_focused);
@@ -614,7 +655,7 @@ index 38044d3..b6ff3ac 100644
                      (hwnd, platform_node)
                  }
                  None => {
-@@ -570,15 +953,34 @@ impl Adapter {
+@@ -570,15 +994,34 @@ impl Adapter {
                          focus: PLACEHOLDER_ROOT_ID,
                      };
                      let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
@@ -655,7 +696,7 @@ index 38044d3..b6ff3ac 100644
                  let node_id = context.read_tree().state().root_id();
                  (context.hwnd, context.get_or_create_platform_node(node_id))
              }
-@@ -591,6 +993,150 @@ impl Adapter {
+@@ -591,6 +1034,150 @@ impl Adapter {
              el,
          })
      }
@@ -806,7 +847,7 @@ index 38044d3..b6ff3ac 100644
  }
  
  fn init_uia() {
-@@ -662,6 +1208,28 @@ impl QueuedEvents {
+@@ -662,6 +1249,28 @@ impl QueuedEvents {
                      }
                      .unwrap();
                  }
@@ -835,7 +876,7 @@ index 38044d3..b6ff3ac 100644
              }
          }
      }
-@@ -671,3 +1239,534 @@ impl QueuedEvents {
+@@ -671,3 +1280,534 @@ impl QueuedEvents {
  // so implement Send even though windows-rs doesn't implement it for all
  // contained types. This is safe because we're not using COM threading.
  unsafe impl Send for QueuedEvents {}

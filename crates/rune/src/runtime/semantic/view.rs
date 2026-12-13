@@ -102,6 +102,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn live_layout_gen(self) -> u64 {
+        self.core.frame.live_layout_gen
+    }
+
+    #[inline(always)]
     pub(crate) fn nodes_gen(self) -> u64 {
         self.core.tree.nodes_gen()
     }

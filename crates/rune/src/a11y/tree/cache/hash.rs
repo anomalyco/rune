@@ -48,9 +48,15 @@ pub(super) fn cap_vec<T>(v: &mut Vec<T>, max_cap: usize) {
         v.shrink_to(max_cap);
     }
 }
+/// Target retained capacity after shrinking: ~1.25x live length (`len + len / 4`), floored at
+/// `min_cap`.
+#[inline]
+pub(in super::super) fn target_cap(len: usize, min_cap: usize) -> usize {
+    len.saturating_add(len / 4).max(min_cap)
+}
 #[inline]
 pub(super) fn shrink_vec<T>(v: &mut Vec<T>, min_cap: usize) {
-    cap_vec(v, v.len().saturating_mul(2).max(min_cap));
+    cap_vec(v, target_cap(v.len(), min_cap));
 }
 #[inline]
 pub(super) fn clear_cap<T>(v: &mut Vec<T>, max_cap: usize) {
@@ -62,7 +68,7 @@ pub(super) fn trim_vec<T>(v: &mut Vec<T>, clear: bool, max_cap: usize, min_cap: 
     if clear {
         clear_cap(v, max_cap);
     } else {
-        shrink_vec(v, min_cap);
+        cap_vec(v, max_cap.max(v.len()).max(min_cap));
     }
 }
 
