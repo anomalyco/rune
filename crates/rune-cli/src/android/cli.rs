@@ -18,6 +18,11 @@ Build options (shared by `build` and `run`):
   -F, --features <a,b>            Extra Cargo features (repeatable or comma-separated)
   --no-default-features           Pass --no-default-features to Cargo
   --release                       Build native libraries in release profile
+  --compress-native-libs          Deflate lib/<abi>/*.so and classes*.dex (level 9) and set
+                                  android:extractNativeLibs="true" if omitted (opt-in)
+  --minify                        Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
+  --proguard-rules <file>         Extra R8/ProGuard keep rules file (repeatable)
+  --compact                       Shorthand enabling --compress-native-libs and --minify
   --abi <abi>                     Target ABI: arm64-v8a, armeabi-v7a, x86_64, x86
                                   (repeatable or comma-separated; multiple ABIs pack into
                                   one universal APK by default)
@@ -61,6 +66,10 @@ pub struct AndroidBuildArgs {
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub release: bool,
+    pub compress_native_libs: bool,
+    pub minify: bool,
+    pub compact: bool,
+    pub proguard_rules: Vec<PathBuf>,
     pub abis: Vec<AndroidAbi>,
     pub split_per_abi: bool,
     pub android_manifest: Option<PathBuf>,
@@ -149,6 +158,22 @@ fn parse_build_or_run(args: &[String], is_run: bool) -> Result<Command, CliError
             "--release" => {
                 reject_inline(flag, inline)?;
                 build.release = true;
+            }
+            "--compress-native-libs" => {
+                reject_inline(flag, inline)?;
+                build.compress_native_libs = true;
+            }
+            "--minify" => {
+                reject_inline(flag, inline)?;
+                build.minify = true;
+            }
+            "--compact" => {
+                reject_inline(flag, inline)?;
+                build.compact = true;
+            }
+            "--proguard-rules" => {
+                let v = value_or_next(args, &mut i, "--proguard-rules", inline)?;
+                build.proguard_rules.push(PathBuf::from(v));
             }
             "--abi" => {
                 let v = value_or_next(args, &mut i, "--abi", inline)?;

@@ -14,6 +14,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod dex;
 pub mod manifest;
 pub mod metadata;
 pub mod pipeline;
@@ -23,6 +24,8 @@ pub mod so;
 pub mod toolchain;
 pub mod zip;
 
+#[cfg(test)]
+mod compact_tests;
 #[cfg(test)]
 mod tests;
 

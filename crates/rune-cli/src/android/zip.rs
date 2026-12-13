@@ -14,17 +14,35 @@ const LFH_SIG: u32 = 0x0403_4b50;
 const CDH_SIG: u32 = 0x0201_4b50;
 const EOCD_SIG: u32 = 0x0605_4b50;
 
-const METHOD_STORED: u16 = 0;
+pub const METHOD_STORED: u16 = 0;
+pub const METHOD_DEFLATED: u16 = 8;
 const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 /// Deterministic DOS timestamp: 1980-01-01 00:00:00.
 const DETERMINISTIC_DOS_TIME: u16 = 0x0000;
 const DETERMINISTIC_DOS_DATE: u16 = 0x0021;
+
+/// Compression mode for an entry written into a ZIP/APK archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipCompression {
+    /// Uncompressed (`STORED`, method 0) — default for 16 KiB page-aligned `.so` libraries.
+    Stored,
+    /// RFC 1951 DEFLATE (method 8) at level 9 (maximum compression) via `miniz_oxide`.
+    DeflateLevel9,
+}
 
 /// An uncompressed (`STORED`) entry to write into a ZIP/APK/JAR archive.
 #[derive(Debug, Clone)]
 pub struct StoredEntry<'a> {
     pub name: String,
     pub data: &'a [u8],
+}
+
+/// An entry with explicit compression mode to write into a ZIP/APK archive.
+#[derive(Debug, Clone)]
+pub struct ApkZipEntry<'a> {
+    pub name: String,
+    pub data: &'a [u8],
+    pub compression: ZipCompression,
 }
 
 /// Summary of an entry parsed from a ZIP archive's Central Directory.
@@ -151,9 +169,27 @@ pub fn merge_apk_zip(
     base_apk_bytes: &[u8],
     extra_entries: &[StoredEntry<'_>],
 ) -> Result<Vec<u8>, CliError> {
+    let entries: Vec<ApkZipEntry<'_>> = extra_entries
+        .iter()
+        .map(|entry| ApkZipEntry {
+            name: entry.name.clone(),
+            data: entry.data,
+            compression: ZipCompression::Stored,
+        })
+        .collect();
+    merge_apk_zip_with_compression(base_apk_bytes, &entries)
+}
+
+/// Merges an existing base APK ZIP (`base_apk_bytes`) with newly appended entries written using
+/// each entry's configured [`ZipCompression`] (`STORED` or level-9 `DEFLATED`).
+pub fn merge_apk_zip_with_compression(
+    base_apk_bytes: &[u8],
+    extra_entries: &[ApkZipEntry<'_>],
+) -> Result<Vec<u8>, CliError> {
     let parsed = parse_zip_archive(base_apk_bytes)?;
 
-    let mut normalized_extras: Vec<(String, &[u8])> = Vec::with_capacity(extra_entries.len());
+    let mut normalized_extras: Vec<(String, &[u8], ZipCompression)> =
+        Vec::with_capacity(extra_entries.len());
     let mut extra_names = BTreeSet::new();
     for entry in extra_entries {
         let name = normalize_zip_path(&entry.name)?;
@@ -162,11 +198,16 @@ pub fn merge_apk_zip(
                 "duplicate APK entry path: {name}"
             )));
         }
-        normalized_extras.push((name, entry.data));
+        normalized_extras.push((name, entry.data, entry.compression));
     }
 
-    let extra_payload_len: usize = normalized_extras.iter().map(|(_, d)| d.len()).sum();
-    let mut out = Vec::with_capacity(base_apk_bytes.len().saturating_add(extra_payload_len).saturating_add(4096));
+    let extra_payload_len: usize = normalized_extras.iter().map(|(_, d, _)| d.len()).sum();
+    let mut out = Vec::with_capacity(
+        base_apk_bytes
+            .len()
+            .saturating_add(extra_payload_len)
+            .saturating_add(4096),
+    );
     let mut cd_records = Vec::with_capacity(parsed.len() + normalized_extras.len());
 
     for entry in parsed {
@@ -216,8 +257,8 @@ pub fn merge_apk_zip(
         });
     }
 
-    for (name, data) in normalized_extras {
-        let rec = write_stored_entry(&mut out, &name, data)?;
+    for (name, data, compression) in normalized_extras {
+        let rec = write_zip_entry(&mut out, &name, data, compression)?;
         cd_records.push(rec);
     }
 
@@ -238,6 +279,45 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntrySummary>, CliError> 
             uncompressed_size: e.uncompressed_size,
         })
         .collect())
+}
+
+/// Extracts and CRC-verifies a single `STORED` or `DEFLATED` entry from a ZIP/APK byte slice.
+pub fn read_zip_entry_data(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, CliError> {
+    let target = normalize_zip_path(entry_name)?;
+    let parsed = parse_zip_archive(bytes)?;
+    let entry = parsed
+        .into_iter()
+        .find(|e| e.name == target)
+        .ok_or_else(|| error_fmt(format_args!("ZIP entry not found: {target}")))?;
+    let data = match entry.compression_method {
+        METHOD_STORED => entry.payload.to_vec(),
+        METHOD_DEFLATED => miniz_oxide::inflate::decompress_to_vec(entry.payload).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to inflate ZIP entry `{target}`: {err:?}"
+            ))
+        })?,
+        other => {
+            return Err(error_fmt(format_args!(
+                "unsupported ZIP compression method {other} for `{target}`"
+            )));
+        }
+    };
+    if data.len() != entry.uncompressed_size as usize {
+        return Err(error_fmt(format_args!(
+            "ZIP entry `{target}` uncompressed size mismatch: expected {}, got {}",
+            entry.uncompressed_size,
+            data.len()
+        )));
+    }
+    let actual_crc = crc32(&data);
+    if actual_crc != entry.crc32 {
+        return Err(error_fmt(format_args!(
+            "ZIP entry `{target}` CRC-32 mismatch: expected {:#010x}, got {:#010x}",
+            entry.crc32,
+            actual_crc
+        )));
+    }
+    Ok(data)
 }
 
 struct ParsedZipEntry<'a> {
@@ -282,39 +362,59 @@ fn write_stored_entry(
     name: &str,
     data: &[u8],
 ) -> Result<CentralDirRecord, CliError> {
+    write_zip_entry(out, name, data, ZipCompression::Stored)
+}
+
+fn write_zip_entry(
+    out: &mut Vec<u8>,
+    name: &str,
+    data: &[u8],
+    compression: ZipCompression,
+) -> Result<CentralDirRecord, CliError> {
     let offset = u32::try_from(out.len())
         .map_err(|_| CliError::new("APK exceeds 4 GiB standard ZIP limit"))?;
-    let size = u32::try_from(data.len())
+    let uncompressed_size = u32::try_from(data.len())
         .map_err(|_| error_fmt(format_args!("ZIP entry `{name}` exceeds 4 GiB limit")))?;
     let name_bytes = name.as_bytes();
     let name_len = u16::try_from(name_bytes.len())
         .map_err(|_| CliError::new("ZIP entry name exceeds 65535 bytes"))?;
     let checksum = crc32(data);
 
+    let deflated_buf: Vec<u8>;
+    let (method, payload) = match compression {
+        ZipCompression::Stored => (METHOD_STORED, data),
+        ZipCompression::DeflateLevel9 => {
+            deflated_buf = miniz_oxide::deflate::compress_to_vec(data, 9);
+            (METHOD_DEFLATED, deflated_buf.as_slice())
+        }
+    };
+    let compressed_size = u32::try_from(payload.len())
+        .map_err(|_| error_fmt(format_args!("ZIP entry `{name}` exceeds 4 GiB limit")))?;
+
     push_u32(out, LFH_SIG);
     push_u16(out, 20); // version needed: 2.0
     push_u16(out, 0); // flags
-    push_u16(out, METHOD_STORED);
+    push_u16(out, method);
     push_u16(out, DETERMINISTIC_DOS_TIME);
     push_u16(out, DETERMINISTIC_DOS_DATE);
     push_u32(out, checksum);
-    push_u32(out, size);
-    push_u32(out, size);
+    push_u32(out, compressed_size);
+    push_u32(out, uncompressed_size);
     push_u16(out, name_len);
     push_u16(out, 0); // extra len
     out.extend_from_slice(name_bytes);
-    out.extend_from_slice(data);
+    out.extend_from_slice(payload);
 
     Ok(CentralDirRecord {
         version_made_by: 20,
         version_needed: 20,
         flags: 0,
-        compression_method: METHOD_STORED,
+        compression_method: method,
         mod_time: DETERMINISTIC_DOS_TIME,
         mod_date: DETERMINISTIC_DOS_DATE,
         crc32: checksum,
-        compressed_size: size,
-        uncompressed_size: size,
+        compressed_size,
+        uncompressed_size,
         name: name.to_string(),
         cd_extra: Vec::new(),
         comment: Vec::new(),

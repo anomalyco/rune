@@ -61,6 +61,76 @@ pub fn parse_android_manifest(xml: &str) -> Result<ParsedAndroidManifest, CliErr
     })
 }
 
+/// Outcome of ensuring `android:extractNativeLibs="true"` on `<application>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractNativeLibsPatch {
+    /// The manifest already sets `android:extractNativeLibs="true"`.
+    AlreadyEnabled,
+    /// Rewritten XML text with `android:extractNativeLibs="true"` added to `<application>`.
+    Patched(String),
+}
+
+/// Reads `AndroidManifest.xml` and prepares it for `--compress-native-libs`.
+pub fn prepare_manifest_for_compressed_libs(
+    path: &Path,
+) -> Result<ExtractNativeLibsPatch, CliError> {
+    let text = fs::read_to_string(path).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to read AndroidManifest.xml at {}: {err}",
+            path.display()
+        ))
+    })?;
+    ensure_extract_native_libs_true(&text).map_err(|err| {
+        error_fmt(format_args!(
+            "AndroidManifest.xml ({}): {}",
+            path.display(),
+            err.message
+        ))
+    })
+}
+
+/// Ensures `<application>` in `AndroidManifest.xml` enables `android:extractNativeLibs="true"`.
+///
+/// Fails with a clear conflict error when the manifest explicitly sets
+/// `android:extractNativeLibs="false"` (or any value other than `"true"`).
+pub fn ensure_extract_native_libs_true(xml: &str) -> Result<ExtractNativeLibsPatch, CliError> {
+    let Some((start, end)) = find_opening_tag_span(xml, "application") else {
+        return Err(CliError::new(
+            "missing `<application>` element required for `android:extractNativeLibs=\"true\"`",
+        ));
+    };
+    let tag = &xml[start..end];
+    if let Some(raw_val) = extract_attr(tag, "android:extractNativeLibs") {
+        let val = raw_val.trim();
+        if val.eq_ignore_ascii_case("true") {
+            return Ok(ExtractNativeLibsPatch::AlreadyEnabled);
+        }
+        if val.eq_ignore_ascii_case("false") {
+            return Err(CliError::new(
+                "explicitly sets `android:extractNativeLibs=\"false\"`, which conflicts with `--compress-native-libs` / `--compact` (`compress_native_libs = true`); remove `android:extractNativeLibs=\"false\"`, set it to `\"true\"`, or disable compressed native libraries",
+            ));
+        }
+        return Err(error_fmt(format_args!(
+            "explicitly sets `android:extractNativeLibs=\"{val}\"` which cannot be combined with `--compress-native-libs` / `--compact`; set it to `\"true\"` or omit it"
+        )));
+    }
+
+    let close_len = if tag.ends_with("/>") { 2 } else { 1 };
+    let insert_at = end - close_len;
+    let needs_leading_space = !xml[..insert_at].ends_with(|c: char| c.is_ascii_whitespace());
+    let mut patched = String::with_capacity(xml.len() + 36);
+    patched.push_str(&xml[..insert_at]);
+    if needs_leading_space {
+        patched.push(' ');
+    }
+    patched.push_str("android:extractNativeLibs=\"true\"");
+    if close_len == 2 && !needs_leading_space {
+        patched.push(' ');
+    }
+    patched.push_str(&xml[insert_at..]);
+    Ok(ExtractNativeLibsPatch::Patched(patched))
+}
+
 fn strip_xml_comments(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
@@ -75,6 +145,35 @@ fn strip_xml_comments(xml: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn find_opening_tag_span(xml: &str, tag_name: &str) -> Option<(usize, usize)> {
+    let needle = format!("<{tag_name}");
+    let needle_bytes = needle.as_bytes();
+    let bytes = xml.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx..].starts_with(b"<!--") {
+            if let Some(end_rel) = xml[idx + 4..].find("-->") {
+                idx += 4 + end_rel + 3;
+                continue;
+            }
+            return None;
+        }
+        if bytes[idx..].starts_with(needle_bytes) {
+            let after_name = idx + needle_bytes.len();
+            let next_byte = bytes.get(after_name).copied();
+            if next_byte.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+                if let Some(end_rel) = find_tag_end(&xml[idx..]) {
+                    return Some((idx, idx + end_rel + 1));
+                }
+            }
+            idx = after_name;
+            continue;
+        }
+        idx += 1;
+    }
+    None
 }
 
 fn find_opening_tag<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
