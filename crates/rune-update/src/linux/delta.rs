@@ -28,10 +28,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::engine::UpdateEngine;
 use crate::feed::FeedCandidate;
-use crate::model::{DeltaPatch, Payload};
+use crate::model::{DeltaPatch, Payload, UpdateError};
 use crate::platform::{Report, StageStep};
 use crate::store::UpdateStore;
-use crate::transport::{Transport, VerifiedBodyReader};
+use crate::transport::{Transport, VerifiedBodyReader, map_verified_io_err};
 
 use super::appimage;
 #[cfg(feature = "delta")]
@@ -303,16 +303,18 @@ pub(super) fn stage_appimage_attempt(
     payload: &Payload,
     delta: Option<(&DeltaPatch, &Path)>,
     report: Report<'_>,
-) -> Result<Staged, String> {
+) -> Result<Staged, UpdateError> {
     let target_sha = payload.checksum.to_hex();
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = receipt::create_stage_dir(stage_root, &cand.offer.version, seq)?;
+    let stage_dir =
+        receipt::create_stage_dir(stage_root, &cand.offer.version, seq).map_err(UpdateError::io)?;
     let ready_name = format!("ready-{target_sha}-{}-{seq}", std::process::id());
     let ready_dir = stage_root.join(&ready_name);
     let mut promoted = false;
 
-    let attempt = (|| -> Result<Staged, String> {
-        let stage_vdir = VerifiedDir::open_private_0700(&stage_dir, uid)?;
+    let attempt = (|| -> Result<Staged, UpdateError> {
+        let stage_vdir =
+            VerifiedDir::open_private_0700(&stage_dir, uid).map_err(UpdateError::io)?;
         let staged_path = stage_dir.join(PAYLOAD_NAME);
 
         if let Some((patch, base_appimage)) = delta {
@@ -329,7 +331,8 @@ pub(super) fn stage_appimage_attempt(
                     &staged_path,
                     target_mode,
                     report,
-                )?;
+                )
+                .map_err(UpdateError::io)?;
                 stage_vdir.sync().ok();
                 receipt::append_stage_log(
                     updates,
@@ -350,35 +353,40 @@ pub(super) fn stage_appimage_attempt(
             #[cfg(not(feature = "delta"))]
             {
                 let _ = (engine, patch, base_appimage);
-                return Err("delta feature is disabled".into());
+                return Err(UpdateError::unsupported("delta feature is disabled"));
             }
         } else {
             if !crate::feed::allowed_update_url(&payload.url) {
-                return Err(format!("refusing insecure payload URL: {}", payload.url));
+                return Err(UpdateError::verification(format!(
+                    "refusing insecure payload URL: {}",
+                    payload.url
+                )));
             }
-            let payload_cname = dirfd::entry_name_cstring(OsStr::new(PAYLOAD_NAME), "payload")?;
+            let payload_cname = dirfd::entry_name_cstring(OsStr::new(PAYLOAD_NAME), "payload")
+                .map_err(UpdateError::io)?;
             let mut file = stage_vdir
                 .create_new_file(&payload_cname, 0o600)
-                .map_err(|e| format!("could not create staged AppImage: {e}"))?;
+                .map_err(|e| UpdateError::io(format!("could not create staged AppImage: {e}")))?;
             let resp = transport
                 .get(&engine.download_request(&payload.url))
-                .map_err(|e| format!("AppImage download failed: {e}"))?;
+                .map_err(|e| UpdateError::io(format!("AppImage download failed: {e}")))?;
             if resp.status != 200 {
-                return Err(format!("AppImage download returned HTTP {}", resp.status));
+                return Err(UpdateError::io(format!(
+                    "AppImage download returned HTTP {}",
+                    resp.status
+                )));
             }
             let mut reader = VerifiedBodyReader::new(resp.body, payload.size, payload.checksum);
             let mut buf = vec![0u8; 64 * 1024];
             let mut written: u64 = 0;
             let mut last_flushed: u64 = 0;
             loop {
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| format!("AppImage download/verification failed: {e}"))?;
+                let n = reader.read(&mut buf).map_err(map_verified_io_err)?;
                 if n == 0 {
                     break;
                 }
                 file.write_all(&buf[..n])
-                    .map_err(|e| format!("writing staged AppImage failed: {e}"))?;
+                    .map_err(|e| UpdateError::io(format!("writing staged AppImage failed: {e}")))?;
                 written = written.saturating_add(n as u64);
                 report(
                     StageStep::Downloading { delta: false },
@@ -390,16 +398,16 @@ pub(super) fn stage_appimage_attempt(
                     last_flushed = written;
                 }
             }
-            reader
-                .finish()
-                .map_err(|e| format!("AppImage download/verification failed: {e}"))?;
+            reader.finish().map_err(map_verified_io_err)?;
             if written > last_flushed {
                 appimage::sync_file_range_write(&file, last_flushed, written - last_flushed);
             }
             file.sync_data()
-                .map_err(|e| format!("fdatasync staged AppImage failed: {e}"))?;
+                .map_err(|e| UpdateError::io(format!("fdatasync staged AppImage failed: {e}")))?;
             file.set_permissions(Permissions::from_mode(target_mode))
-                .map_err(|e| format!("could not mark staged AppImage executable: {e}"))?;
+                .map_err(|e| {
+                    UpdateError::io(format!("could not mark staged AppImage executable: {e}"))
+                })?;
             drop(file);
             stage_vdir.sync().ok();
             receipt::append_stage_log(
@@ -415,19 +423,21 @@ pub(super) fn stage_appimage_attempt(
             cfg,
             &cand.offer.version,
             allow_any_channel,
-        )?;
+        )
+        .map_err(UpdateError::verification)?;
 
         if fs::symlink_metadata(&ready_dir).is_ok() {
-            return Err(format!(
+            return Err(UpdateError::io(format!(
                 "could not promote staged AppImage: {} exists",
                 ready_dir.display()
-            ));
+            )));
         }
         fs::rename(&stage_dir, &ready_dir)
-            .map_err(|e| format!("could not promote staged AppImage: {e}"))?;
+            .map_err(|e| UpdateError::io(format!("could not promote staged AppImage: {e}")))?;
         promoted = true;
-        receipt::ensure_private_dir(&ready_dir, uid)?;
-        let meta = receipt::stat_staged_payload(&ready_dir, PAYLOAD_NAME)?;
+        receipt::ensure_private_dir(&ready_dir, uid).map_err(UpdateError::io)?;
+        let meta =
+            receipt::stat_staged_payload(&ready_dir, PAYLOAD_NAME).map_err(UpdateError::io)?;
         let root = (stage_root != updates)
             .then(|| stage_root.to_str().map(str::to_owned))
             .flatten();
@@ -446,7 +456,8 @@ pub(super) fn stage_appimage_attempt(
                 ctime_nsec: meta.ctime_nsec,
                 needs_extract_and_run: needs_extract,
             },
-        )?;
+        )
+        .map_err(UpdateError::io)?;
         Ok(Staged {
             kind: StagedKind::AppImage,
             version: cand.offer.version.clone(),
@@ -462,6 +473,7 @@ pub(super) fn stage_appimage_attempt(
     }
     attempt
 }
+
 #[cfg(not(any(feature = "delta", feature = "tar-zst")))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_unpacked_attempt(
@@ -476,8 +488,10 @@ pub(super) fn stage_unpacked_attempt(
     _payload: &Payload,
     _delta_opt: Option<(&DeltaPatch, &Path)>,
     _report: Report<'_>,
-) -> Result<Staged, String> {
-    Err("unpacked staging requires delta or tar-zst feature".into())
+) -> Result<Staged, UpdateError> {
+    Err(UpdateError::unsupported(
+        "unpacked staging requires delta or tar-zst feature",
+    ))
 }
 
 #[cfg(any(feature = "delta", feature = "tar-zst"))]
@@ -494,39 +508,41 @@ pub(super) fn stage_unpacked_attempt(
     payload: &Payload,
     delta_opt: Option<(&DeltaPatch, &Path)>,
     report: Report<'_>,
-) -> Result<Staged, String> {
+) -> Result<Staged, UpdateError> {
     let target_sha = payload.checksum.to_hex();
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = receipt::create_stage_dir(stage_root, &cand.offer.version, seq)?;
+    let stage_dir =
+        receipt::create_stage_dir(stage_root, &cand.offer.version, seq).map_err(UpdateError::io)?;
     let unpacked_dir = stage_dir.join(unpacked::UNPACKED_SUBDIR);
     let ready_name = format!("ready-{target_sha}-{}-{seq}", std::process::id());
     let ready_dir = stage_root.join(&ready_name);
     let mut promoted = false;
 
-    let attempt = (|| -> Result<Staged, String> {
-        let _stage_vdir = VerifiedDir::open_private_0700(&stage_dir, uid)?;
+    let attempt = (|| -> Result<Staged, UpdateError> {
+        let _stage_vdir =
+            VerifiedDir::open_private_0700(&stage_dir, uid).map_err(UpdateError::io)?;
         if let Some((patch, source_dir)) = delta_opt {
             #[cfg(feature = "delta")]
             {
-                engine
-                    .verify_delta(cand, patch)
-                    .map_err(|e| e.to_string())?;
+                engine.verify_delta(cand, patch)?;
                 if !crate::feed::allowed_update_url(&patch.url) {
-                    return Err(format!("refusing insecure delta URL: {}", patch.url));
+                    return Err(UpdateError::verification(format!(
+                        "refusing insecure delta URL: {}",
+                        patch.url
+                    )));
                 }
                 let cloner = LinuxCloner::new();
                 let clone_hook: crate::delta::CloneFileFn<'_> =
                     &|src, dst, mode| cloner.try_clone_for_delta(src, dst, mode);
-                let stats = engine
-                    .stream_and_apply_delta(
-                        source_dir,
-                        patch,
-                        &unpacked_dir,
-                        Some(clone_hook),
-                        report,
-                    )
-                    .map_err(|e| e.to_string())?;
-                unpacked::carry_install_receipt(install_root, &unpacked_dir, cfg)?;
+                let stats = engine.stream_and_apply_delta(
+                    source_dir,
+                    patch,
+                    &unpacked_dir,
+                    Some(clone_hook),
+                    report,
+                )?;
+                unpacked::carry_install_receipt(install_root, &unpacked_dir, cfg)
+                    .map_err(UpdateError::verification)?;
                 report(StageStep::Verifying, 0, 0);
                 unpacked::verify_staged_tree(
                     &unpacked_dir,
@@ -534,8 +550,9 @@ pub(super) fn stage_unpacked_attempt(
                     cfg,
                     &cand.offer.version,
                     allow_any_channel,
-                )?;
-                unpacked::sync_tree_binaries(&unpacked_dir, cfg)?;
+                )
+                .map_err(UpdateError::verification)?;
+                unpacked::sync_tree_binaries(&unpacked_dir, cfg).map_err(UpdateError::io)?;
                 receipt::append_stage_log(
                     updates,
                     &format!(
@@ -556,36 +573,38 @@ pub(super) fn stage_unpacked_attempt(
             #[cfg(not(feature = "delta"))]
             {
                 let _ = (engine, patch, source_dir);
-                return Err("delta feature is disabled".into());
+                return Err(UpdateError::unsupported("delta feature is disabled"));
             }
         } else {
             #[cfg(feature = "tar-zst")]
             {
                 if !crate::feed::allowed_update_url(&payload.url) {
-                    return Err(format!("refusing insecure payload URL: {}", payload.url));
+                    return Err(UpdateError::verification(format!(
+                        "refusing insecure payload URL: {}",
+                        payload.url
+                    )));
                 }
                 fs::create_dir(&unpacked_dir)
-                    .map_err(|e| format!("could not create unpack dir: {e}"))?;
+                    .map_err(|e| UpdateError::io(format!("could not create unpack dir: {e}")))?;
                 fs::set_permissions(&unpacked_dir, Permissions::from_mode(0o755)).ok();
                 let policy = crate::tar_zst::Policy {
                     symlinks: true,
                     portable_names: false,
                     ..crate::tar_zst::Policy::default()
                 };
-                engine
-                    .stream_or_unpack_archive(
-                        payload,
-                        &unpacked_dir,
-                        policy,
-                        |_, _| {
-                            Err(crate::model::UpdateError::unsupported(
-                                "unpacked Linux updates require .tar.zst",
-                            ))
-                        },
-                        report,
-                    )
-                    .map_err(|e| e.to_string())?;
-                unpacked::carry_install_receipt(install_root, &unpacked_dir, cfg)?;
+                engine.stream_or_unpack_archive(
+                    payload,
+                    &unpacked_dir,
+                    policy,
+                    |_, _| {
+                        Err(UpdateError::unsupported(
+                            "unpacked Linux updates require .tar.zst",
+                        ))
+                    },
+                    report,
+                )?;
+                unpacked::carry_install_receipt(install_root, &unpacked_dir, cfg)
+                    .map_err(UpdateError::verification)?;
                 report(StageStep::Verifying, 0, 0);
                 unpacked::verify_staged_tree(
                     &unpacked_dir,
@@ -593,8 +612,9 @@ pub(super) fn stage_unpacked_attempt(
                     cfg,
                     &cand.offer.version,
                     allow_any_channel,
-                )?;
-                unpacked::sync_tree_binaries(&unpacked_dir, cfg)?;
+                )
+                .map_err(UpdateError::verification)?;
+                unpacked::sync_tree_binaries(&unpacked_dir, cfg).map_err(UpdateError::io)?;
                 receipt::append_stage_log(
                     updates,
                     &format!("full tar.zst {} ({} B)", cand.offer.version, payload.size),
@@ -602,25 +622,26 @@ pub(super) fn stage_unpacked_attempt(
             }
             #[cfg(not(feature = "tar-zst"))]
             {
-                return Err("tar-zst feature is disabled".into());
+                return Err(UpdateError::unsupported("tar-zst feature is disabled"));
             }
         }
 
         if fs::symlink_metadata(&ready_dir).is_ok() {
-            return Err(format!(
+            return Err(UpdateError::io(format!(
                 "could not promote staged update: {} exists",
                 ready_dir.display()
-            ));
+            )));
         }
         fs::rename(&stage_dir, &ready_dir)
-            .map_err(|e| format!("could not promote staged update: {e}"))?;
+            .map_err(|e| UpdateError::io(format!("could not promote staged update: {e}")))?;
         promoted = true;
-        receipt::ensure_private_dir(&ready_dir, uid)?;
+        receipt::ensure_private_dir(&ready_dir, uid).map_err(UpdateError::io)?;
         let meta = receipt::stat_staged_unpacked_bin(
             &ready_dir,
             unpacked::UNPACKED_SUBDIR,
             &cfg.package_name,
-        )?;
+        )
+        .map_err(UpdateError::io)?;
         let root_opt = (stage_root != updates)
             .then(|| stage_root.to_str().map(str::to_owned))
             .flatten();
@@ -639,7 +660,8 @@ pub(super) fn stage_unpacked_attempt(
                 ctime_nsec: meta.ctime_nsec,
                 needs_extract_and_run: false,
             },
-        )?;
+        )
+        .map_err(UpdateError::io)?;
         Ok(Staged {
             kind: StagedKind::Unpacked,
             version: cand.offer.version.clone(),

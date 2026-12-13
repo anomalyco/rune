@@ -3,13 +3,126 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static FILE_STORE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn canonical_lock_key(path: &Path) -> PathBuf {
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else if let Some(parent) = path.parent()
+        && let Some(name) = path.file_name()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        canon_parent.join(name)
+    } else {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut out = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn shared_file_store_lock(path: &Path) -> Arc<Mutex<()>> {
+    let key = canonical_lock_key(path);
+    let registry = FILE_STORE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 use serde::{Deserialize, Serialize};
 
 use crate::model::UpdateError;
 use crate::trust::SequenceState;
+
+/// Classified cause of a failed update apply attempt, persisted across launches to drive
+/// crash quarantine (`ReplacementCrashed`) and the 2-strike installer escape hatch
+/// (`MechanismBlocked`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyFailureKind {
+    #[default]
+    MechanismBlocked,
+    ReplacementCrashed,
+    VerificationFailed,
+    RollbackFailed,
+}
+
+/// Persisted counter and classification for the most recent failed apply target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedApply {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    pub count: u8,
+    #[serde(default)]
+    pub kind: ApplyFailureKind,
+}
+
+impl FailedApply {
+    /// Returns `true` when this record targets `version` and (when both carry non-empty digests)
+    /// matches `digest` case-insensitively.
+    ///
+    /// When either side lacks a digest (for example a legacy `v1` receipt or digest-less backend),
+    /// matching conservatively falls back to `version` alone so a crashed build cannot loop.
+    pub fn matches_build(&self, version: &str, digest: Option<&str>) -> bool {
+        if self.version != version {
+            return false;
+        }
+        let query = digest.map(str::trim).filter(|s| !s.is_empty());
+        match (self.digest.as_deref().filter(|s| !s.is_empty()), query) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when this exact build is quarantined after a replacement crash.
+    ///
+    /// If `self.digest` is `None`, conservatively quarantines that `version` string until a newer
+    /// version or explicit store clear arrives.
+    pub fn is_quarantined(&self, version: &str, digest: Option<&str>) -> bool {
+        self.kind == ApplyFailureKind::ReplacementCrashed
+            && self.count >= 1
+            && self.matches_build(version, digest)
+    }
+
+    /// Returns `true` when the in-place apply mechanism has failed at least twice for `version`
+    /// with an intact previous install, qualifying for manual installer fallback.
+    pub fn is_mechanism_blocked(&self, version: &str) -> bool {
+        self.kind == ApplyFailureKind::MechanismBlocked
+            && self.count >= 2
+            && self.version == version
+    }
+}
 
 /// Metadata recording the release currently installed at the target path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +148,8 @@ pub struct StoreData {
     pub staged_bundle: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_bundle: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_apply: Option<FailedApply>,
 }
 
 impl StoreData {
@@ -46,12 +161,98 @@ impl StoreData {
             .filter(|r| r.version == current_version && !r.sha256.is_empty())
             .map(|r| r.sha256.as_str())
     }
+
+    /// Records or increments `failed_apply` for `(version, digest, kind)`, resetting `count` to
+    /// `1` whenever the target version, non-empty digest, or failure kind changes.
+    pub fn record_apply_failure(
+        &mut self,
+        version: &str,
+        digest: Option<&str>,
+        kind: ApplyFailureKind,
+    ) {
+        let norm_digest = digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        match &mut self.failed_apply {
+            Some(prev)
+                if prev.version == version
+                    && prev.kind == kind
+                    && match (
+                        prev.digest.as_deref().filter(|s| !s.is_empty()),
+                        norm_digest.as_deref(),
+                    ) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => true,
+                    } =>
+            {
+                prev.count = prev.count.saturating_add(1);
+                if prev.digest.is_none() && norm_digest.is_some() {
+                    prev.digest = norm_digest;
+                }
+            }
+            slot => {
+                *slot = Some(FailedApply {
+                    version: version.to_owned(),
+                    digest: norm_digest,
+                    count: 1,
+                    kind,
+                });
+            }
+        }
+    }
+
+    /// Clears `failed_apply` when `current_version` matches the previously failed version
+    /// (meaning that release succeeded on launch). Returns `true` if cleared.
+    pub fn clear_failed_apply_if_succeeded(&mut self, current_version: &str) -> bool {
+        if self
+            .failed_apply
+            .as_ref()
+            .is_some_and(|f| f.version == current_version)
+        {
+            self.failed_apply = None;
+            return true;
+        }
+        false
+    }
+
+    /// Clears obsolete `failed_apply` state when a new release is confirmed installed.
+    /// Returns `true` if cleared.
+    pub fn clear_failed_apply_on_install(&mut self) -> bool {
+        self.failed_apply.take().is_some()
+    }
+
+    /// Returns `true` when `(version, digest)` is quarantined after a replacement crash.
+    pub fn is_quarantined(&self, version: &str, digest: Option<&str>) -> bool {
+        self.failed_apply
+            .as_ref()
+            .is_some_and(|f| f.is_quarantined(version, digest))
+    }
+
+    /// Returns `true` when `version` hit 2+ `MechanismBlocked` failures with an intact install.
+    pub fn is_mechanism_blocked(&self, version: &str) -> bool {
+        self.failed_apply
+            .as_ref()
+            .is_some_and(|f| f.is_mechanism_blocked(version))
+    }
 }
 
 /// Persistence backend used by the updater service and platform engines.
 pub trait UpdateStore: Send + Sync {
     fn load(&self) -> Result<StoreData, UpdateError>;
     fn save(&self, data: &StoreData) -> Result<(), UpdateError>;
+
+    /// Atomically loads, mutates, and (when `f` returns `true`) persists [`StoreData`].
+    ///
+    /// Never overwrites persisted state if [`Self::load`] fails.
+    fn modify(&self, f: &mut dyn FnMut(&mut StoreData) -> bool) -> Result<bool, UpdateError> {
+        let mut data = self.load()?;
+        if !f(&mut data) {
+            return Ok(false);
+        }
+        self.save(&data)?;
+        Ok(true)
+    }
 
     fn read_ready(&self) -> Option<String> {
         self.load()
@@ -61,15 +262,16 @@ pub trait UpdateStore: Send + Sync {
     }
 
     fn write_ready(&self, version: &str) -> Result<(), UpdateError> {
-        let mut data = self.load()?;
-        data.ready_version = Some(version.to_owned());
-        self.save(&data)
+        self.modify(&mut |data| {
+            data.ready_version = Some(version.to_owned());
+            true
+        })
+        .map(|_| ())
     }
 
     fn clear_ready(&self) -> Result<(), UpdateError> {
-        let mut data = self.load()?;
-        data.ready_version = None;
-        self.save(&data)
+        self.modify(&mut |data| data.ready_version.take().is_some())
+            .map(|_| ())
     }
 }
 
@@ -103,26 +305,36 @@ impl UpdateStore for MemoryUpdateStore {
         *guard = data.clone();
         Ok(())
     }
+
+    fn modify(&self, f: &mut dyn FnMut(&mut StoreData) -> bool) -> Result<bool, UpdateError> {
+        let mut guard = self
+            .data
+            .lock()
+            .map_err(|_| UpdateError::io("memory update store lock poisoned"))?;
+        Ok(f(&mut guard))
+    }
 }
 
-/// Atomic file-backed [`UpdateStore`] writing `0600` temp files with `sync_data` + `rename`.
+/// Atomic file-backed [`UpdateStore`] writing `0600` temp files with `sync_data` + `rename`,
+/// serialized in-process by an internal lock so concurrent `modify` calls never lose updates.
 #[derive(Clone, Debug)]
 pub struct FileUpdateStore {
     path: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 impl FileUpdateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        let path = path.into();
+        let lock = shared_file_store_lock(&path);
+        Self { path, lock }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
-}
 
-impl UpdateStore for FileUpdateStore {
-    fn load(&self) -> Result<StoreData, UpdateError> {
+    fn load_unlocked(&self) -> Result<StoreData, UpdateError> {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => serde_json::from_str(&text)
                 .map_err(|e| UpdateError::format(format!("corrupt updater store JSON: {e}"))),
@@ -134,7 +346,7 @@ impl UpdateStore for FileUpdateStore {
         }
     }
 
-    fn save(&self, data: &StoreData) -> Result<(), UpdateError> {
+    fn save_unlocked(&self, data: &StoreData) -> Result<(), UpdateError> {
         use std::io::Write as _;
 
         let parent = self
@@ -148,8 +360,9 @@ impl UpdateStore for FileUpdateStore {
         let bytes = serde_json::to_vec_pretty(data)
             .map_err(|e| UpdateError::format(format!("serializing updater store: {e}")))?;
 
+        let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.tmp.{}",
+            ".{}.tmp.{}-{seq}",
             self.path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -186,5 +399,36 @@ impl UpdateStore for FileUpdateStore {
             ))
         })?;
         Ok(())
+    }
+}
+
+impl UpdateStore for FileUpdateStore {
+    fn load(&self) -> Result<StoreData, UpdateError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| UpdateError::io("file update store lock poisoned"))?;
+        self.load_unlocked()
+    }
+
+    fn save(&self, data: &StoreData) -> Result<(), UpdateError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| UpdateError::io("file update store lock poisoned"))?;
+        self.save_unlocked(data)
+    }
+
+    fn modify(&self, f: &mut dyn FnMut(&mut StoreData) -> bool) -> Result<bool, UpdateError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| UpdateError::io("file update store lock poisoned"))?;
+        let mut data = self.load_unlocked()?;
+        if !f(&mut data) {
+            return Ok(false);
+        }
+        self.save_unlocked(&data)?;
+        Ok(true)
     }
 }
