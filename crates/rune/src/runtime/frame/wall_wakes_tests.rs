@@ -689,3 +689,222 @@ fn wants_clock_watch_tracks_tx_and_cx_wall_wakes_and_clears_when_drained() {
     cx_rt.frame(0.0);
     assert!(!cx_rt.core().wants_clock_watch(), "unmounting Cx wall wake must clear watch");
 }
+#[test]
+fn retained_region_splice_latches_and_releases_clock_generation_and_wall_wakes() {
+    use crate::{RetainedRegion, col};
+
+    let base = UNIX_EPOCH + Duration::from_secs(1_768_435_200);
+
+    struct State {
+        region_a: RetainedRegion,
+        region_b: RetainedRegion,
+        a_clock_gen: bool,
+        a_wake: Option<SystemTime>,
+        b_wake: Option<SystemTime>,
+        phase: u32,
+        views: Cell<u32>,
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            region_a: RetainedRegion::new(),
+            region_b: RetainedRegion::new(),
+            a_clock_gen: false,
+            a_wake: None,
+            b_wake: None,
+            phase: 0,
+            views: Cell::new(0),
+        },
+        |s: &State, _cx: &mut Cx<State>| {
+            s.views.set(s.views.get() + 1);
+            let panel_a = s
+                .region_a
+                .view("panel-a", |s: &State, cx: &mut Cx<State>| {
+                    let body = if s.a_clock_gen {
+                        memo("ret-a-clock", 0u8, || {
+                            text(format!("a-g{}", cx.clock_generation())).key("a-lbl")
+                        })
+                    } else {
+                        text(format!("a-p{}", s.phase)).key("a-lbl")
+                    };
+                    if let Some(at) = s.a_wake {
+                        cx.wake_at_wall_time(at);
+                    }
+                    el().key("panel-a-body").w_full().h_full().child(body)
+                })
+                .size(160.0, 40.0);
+            let panel_b = s
+                .region_b
+                .view("panel-b", |s: &State, cx: &mut Cx<State>| {
+                    if let Some(at) = s.b_wake {
+                        cx.wake_at_wall_time(at);
+                    }
+                    el().key("panel-b-body")
+                        .w_full()
+                        .h_full()
+                        .child(text(format!("b-p{}", s.phase)).key("b-lbl"))
+                })
+                .size(160.0, 40.0);
+            col().key("root").w_full().h_full().child(panel_a).child(panel_b)
+        },
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_wall_time(base);
+
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(!rt.core().wants_clock_watch());
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Retained-only splice enables `Cx::clock_generation()` inside a memo -> latches watch.
+    rt.update_retained(|s, tx| {
+        s.a_clock_gen = true;
+        s.phase = 1;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1, "must take CommitKind::Retained");
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert!(rt.core().wants_clock_watch());
+
+    // Retained-only splice removes the last `Cx::clock_generation()` reader -> releases watch immediately.
+    rt.update_retained(|s, tx| {
+        s.a_clock_gen = false;
+        s.phase = 2;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1, "must stay on CommitKind::Retained");
+    assert_eq!(rt.retained_stats().splices, 2);
+    assert!(
+        !rt.core().wants_clock_watch(),
+        "removing last clock_generation reader in a retained region must release wants_clock_watch",
+    );
+
+    // Retained-only splices arm wall wakes in both regions; earliest wins (+30s).
+    rt.update_retained(|s, tx| {
+        s.a_wake = Some(base + Duration::from_secs(30));
+        s.b_wake = Some(base + Duration::from_secs(60));
+        s.phase = 3;
+        tx.instant();
+        s.region_a.invalidate();
+        s.region_b.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(rt.core().wants_clock_watch());
+    assert_eq!(rt.wake_deadline(), Some(30.0));
+
+    // Removing region A's wake falls back to region B's +60s wake without a full rebuild.
+    rt.update_retained(|s, tx| {
+        s.a_wake = None;
+        s.phase = 4;
+        tx.instant();
+        s.region_a.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(rt.core().wants_clock_watch());
+    assert_eq!(rt.wake_deadline(), Some(60.0));
+
+    // Removing region B's wake releases both wake_deadline and wants_clock_watch immediately.
+    rt.update_retained(|s, tx| {
+        s.b_wake = None;
+        s.phase = 5;
+        tx.instant();
+        s.region_b.invalidate();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1, "must never fall back to full rebuild");
+    assert_eq!(rt.retained_stats().fallbacks, 0);
+    assert_eq!(rt.wake_deadline(), None);
+    assert!(
+        !rt.core().wants_clock_watch(),
+        "removing last wall wake in a retained region must release wants_clock_watch immediately",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dormant_clock_generation_memo_invalidates_across_watcher_stop_gap_without_firing_hook() {
+    struct State {
+        show: bool,
+        tz_offset_min: Rc<Cell<i32>>,
+        memo_builds: Rc<Cell<u32>>,
+        seen_labels: Rc<std::cell::RefCell<Vec<String>>>,
+        hook_fires: u32,
+    }
+
+    let tz_offset_min = Rc::new(Cell::new(0));
+    let memo_builds = Rc::new(Cell::new(0));
+    let seen_labels = Rc::new(std::cell::RefCell::new(Vec::new()));
+
+    let mut rt = Runtime::new(
+        State {
+            show: true,
+            tz_offset_min: Rc::clone(&tz_offset_min),
+            memo_builds: Rc::clone(&memo_builds),
+            seen_labels: Rc::clone(&seen_labels),
+            hook_fires: 0,
+        },
+        |s: &State, cx: &mut Cx<State>| {
+            if !s.show {
+                return text("hidden").key("hidden");
+            }
+            memo("tz-clock", 0u8, || {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+                let _gen = cx.clock_generation();
+                let label = format!("tz:{}", s.tz_offset_min.get());
+                s.seen_labels.borrow_mut().push(label.clone());
+                text(label).key("tz-label")
+            })
+        },
+        (160.0, 40.0),
+        Env::default(),
+    );
+
+    rt.on_clock_change(|s, _, _| s.hook_fires += 1);
+
+    // Frame 0: memo builds and reads Cx::clock_generation() at gen 0, opting into clock watch.
+    rt.frame(0.0);
+    assert_eq!(memo_builds.get(), 1);
+    assert_eq!(*seen_labels.borrow(), ["tz:0"]);
+    assert!(rt.core().wants_clock_watch());
+    assert_eq!(rt.clock_generation(), 0);
+
+    // Frame 1: memo unmounts and hook is cleared; host no longer wants clock watch.
+    rt.set_on_clock_change(None);
+    rt.update(|s, _| s.show = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().wants_clock_watch());
+
+    // Simulate ClockWatch stopping while dormant: quietly invalidates dormant clock memos once,
+    // without dirtying the active view or firing any user on_clock_change callback.
+    rt.core_mut().invalidate_dormant_clock_memos();
+    assert_eq!(rt.clock_generation(), 1);
+    assert!(!rt.needs_commit());
+    assert_eq!(rt.state.hook_fires, 0);
+
+    // Repeated stop-sync calls while dormant must not keep incrementing clock_generation.
+    rt.core_mut().invalidate_dormant_clock_memos();
+    assert_eq!(rt.clock_generation(), 1);
+
+    // Simulate an unobserved system timezone change while monitoring was stopped.
+    tz_offset_min.set(600);
+
+    // Frame 2: view returns to the cached memo; it must invalidate and rebuild with fresh local
+    // time rather than restoring the stale pre-gap "tz:0" entry.
+    rt.update(|s, _| s.show = true);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        memo_builds.get(),
+        2,
+        "dormant clock-dependent memo must rebuild after watcher stop/restart gap",
+    );
+    assert_eq!(*seen_labels.borrow(), ["tz:0", "tz:600"]);
+    assert!(rt.core().wants_clock_watch());
+    assert_eq!(rt.state.hook_fires, 0);
+}

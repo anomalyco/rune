@@ -101,7 +101,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: prev_root_height,
             retained_rebuilt: 0,
-            retained_window_reads: Vec::new(),
+            retained_region_reads: Vec::new(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),

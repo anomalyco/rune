@@ -16,7 +16,7 @@ pub(super) struct FinalizeApply {
     pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
     pub(super) root_authored_height: Option<Dimension>,
     pub(super) retained_rebuilt: u64,
-    pub(super) retained_window_reads: Vec<(u64, cx::WindowSizeRead)>,
+    pub(super) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
     #[cfg(debug_assertions)]
     pub(super) retained_snapshots: Vec<(u64, Vec<String>)>,
     pub(super) rebound_press: Option<String>,
@@ -52,7 +52,7 @@ impl RuntimeCore {
             above_fit_styles,
             root_authored_height,
             retained_rebuilt,
-            retained_window_reads,
+            retained_region_reads,
             #[cfg(debug_assertions)]
             retained_snapshots,
             rebound_press,
@@ -245,7 +245,7 @@ impl RuntimeCore {
                     self.commit.retained.commit_splice(
                         &self.tree.nodes[..present_len],
                         env_stamp,
-                        retained_window_reads,
+                        retained_region_reads,
                         #[cfg(debug_assertions)]
                         retained_snapshots,
                     );
@@ -256,6 +256,12 @@ impl RuntimeCore {
                     .retained
                     .refresh_global_node_flags(&self.tree.nodes[..present_len]),
             }
+        }
+        if !matches!(kind, relayout::CommitKind::Relayout) {
+            self.sync_effective_view_wall_wake();
+        }
+        if self.clock_generation_read() {
+            self.host.clock_generation_cached = true;
         }
         skip_spans.clear();
         self.commit.memo.skip_scratch = skip_spans;

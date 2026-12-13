@@ -268,6 +268,7 @@ fn linux_clock_watch_detects_localtime_delete_and_move_away() {
 struct MockClockHost {
     finished: std::rc::Rc<std::cell::Cell<bool>>,
     wants: std::rc::Rc<std::cell::Cell<bool>>,
+    invalidations: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -290,11 +291,14 @@ impl crate::window::AnyHost for MockClockHost {
     fn wants_clock_watch(&self) -> bool {
         self.wants.get()
     }
+    fn invalidate_dormant_clock_memos(&mut self) {
+        self.invalidations.set(self.invalidations.get() + 1);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn clock_watch_sync_is_lazy_and_shuts_down_when_no_live_host_wants_it() {
+fn clock_watch_sync_is_lazy_retries_failed_start_and_invalidates_dormant_on_stop() {
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -302,59 +306,97 @@ fn clock_watch_sync_is_lazy_and_shuts_down_when_no_live_host_wants_it() {
     let mut starts = 0usize;
 
     // Empty host list never starts the watcher.
-    let empty: Vec<Option<Box<dyn crate::window::AnyHost>>> = Vec::new();
-    watch.sync_with(&empty, |_| starts += 1);
+    let mut empty: Vec<Option<Box<dyn crate::window::AnyHost>>> = Vec::new();
+    watch.sync_with(&mut empty, |_| {
+        starts += 1;
+        true
+    });
     assert!(!watch.started);
     assert_eq!(starts, 0);
 
     let finished_a = Rc::new(Cell::new(false));
     let wants_a = Rc::new(Cell::new(false));
+    let invalidations_a = Rc::new(Cell::new(0));
     let finished_b = Rc::new(Cell::new(true));
     let wants_b = Rc::new(Cell::new(true));
-    let hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![
+    let invalidations_b = Rc::new(Cell::new(0));
+    let mut hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![
         None,
         Some(Box::new(MockClockHost {
             finished: Rc::clone(&finished_a),
             wants: Rc::clone(&wants_a),
+            invalidations: Rc::clone(&invalidations_a),
         })),
         Some(Box::new(MockClockHost {
             finished: Rc::clone(&finished_b),
             wants: Rc::clone(&wants_b),
+            invalidations: Rc::clone(&invalidations_b),
         })),
     ];
 
-    // Live host without clock interest + finished host with interest -> stays stopped.
-    watch.sync_with(&hosts, |_| starts += 1);
+    // Live host without clock interest + finished host with interest -> stays stopped and notifies
+    // only live hosts to invalidate any dormant clock-generation memos.
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
     assert!(!watch.started);
     assert_eq!(starts, 0);
+    assert_eq!(invalidations_a.get(), 1);
+    assert_eq!(invalidations_b.get(), 0, "finished host must not be invalidated");
 
-    // Live host requests clock watch -> starts exactly once; repeated syncs are idempotent.
+    // Failed platform startup must NOT latch `started = true`, so demand retries next sync.
     wants_a.set(true);
-    watch.sync_with(&hosts, |_| starts += 1);
-    assert!(watch.started);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        false
+    });
+    assert!(!watch.started, "failed platform startup must leave started = false");
     assert_eq!(starts, 1);
 
-    watch.sync_with(&hosts, |_| starts += 1);
-    assert!(watch.started);
-    assert_eq!(starts, 1);
-
-    // Clearing interest shuts down cleanly.
-    wants_a.set(false);
-    watch.sync_with(&hosts, |_| starts += 1);
-    assert!(!watch.started);
-    assert!(matches!(watch.platform, PlatformClockWatch::None));
-
-    // Re-enabling interest starts cleanly again.
-    wants_a.set(true);
-    watch.sync_with(&hosts, |_| starts += 1);
+    // Retry succeeds and starts once; subsequent syncs are idempotent.
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
     assert!(watch.started);
     assert_eq!(starts, 2);
 
-    // Host finishing shuts down cleanly even while its wants flag still reads true.
-    finished_a.set(true);
-    watch.sync_with(&hosts, |_| starts += 1);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(watch.started);
+    assert_eq!(starts, 2);
+
+    // Clearing interest shuts down cleanly and invalidates dormant clock memos on live hosts.
+    wants_a.set(false);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
     assert!(!watch.started);
     assert!(matches!(watch.platform, PlatformClockWatch::None));
+    assert_eq!(invalidations_a.get(), 2);
+
+    // Re-enabling interest starts cleanly again.
+    wants_a.set(true);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(watch.started);
+    assert_eq!(starts, 3);
+
+    // Host finishing shuts down cleanly even while its wants flag still reads true.
+    finished_a.set(true);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(!watch.started);
+    assert!(matches!(watch.platform, PlatformClockWatch::None));
+    assert_eq!(invalidations_a.get(), 2, "finished host must not be invalidated");
 
     // Shutdown is idempotent.
     watch.shutdown();
@@ -383,37 +425,41 @@ fn linux_clock_watch_drop_and_sync_join_worker_thread_synchronously() {
     // ClockWatch::sync_with starts LinuxClockWatch lazily and joins it on shutdown.
     let finished = Rc::new(Cell::new(false));
     let wants = Rc::new(Cell::new(false));
-    let hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![Some(Box::new(
+    let invalidations = Rc::new(Cell::new(0));
+    let mut hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![Some(Box::new(
         MockClockHost {
             finished: Rc::clone(&finished),
             wants: Rc::clone(&wants),
+            invalidations: Rc::clone(&invalidations),
         },
     ))];
 
     let mut watch = ClockWatch::default();
     let mut synced_stop = None;
-    watch.sync_with(&hosts, |this| {
+    watch.sync_with(&mut hosts, |this| {
         let lw = linux::LinuxClockWatch::new(Arc::new(|_| {}))
             .expect("LinuxClockWatch initializes cleanly");
         synced_stop = Some(lw.stop_fd_weak());
         this.platform = PlatformClockWatch::Linux(lw);
+        true
     });
     assert!(!watch.started);
     assert!(synced_stop.is_none());
 
     wants.set(true);
-    watch.sync_with(&hosts, |this| {
+    watch.sync_with(&mut hosts, |this| {
         let lw = linux::LinuxClockWatch::new(Arc::new(|_| {}))
             .expect("LinuxClockWatch initializes cleanly");
         synced_stop = Some(lw.stop_fd_weak());
         this.platform = PlatformClockWatch::Linux(lw);
+        true
     });
     assert!(watch.started);
     let stop_weak = synced_stop.expect("watcher started");
     assert_eq!(stop_weak.strong_count(), 2);
 
     wants.set(false);
-    watch.sync_with(&hosts, |_| panic!("must shut down rather than restart"));
+    watch.sync_with(&mut hosts, |_| panic!("must shut down rather than restart"));
     assert!(!watch.started);
     assert!(matches!(watch.platform, PlatformClockWatch::None));
     assert!(

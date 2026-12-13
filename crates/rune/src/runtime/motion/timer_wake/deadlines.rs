@@ -167,11 +167,6 @@ impl FrameState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn view_wall_wake(&self) -> Option<i128> {
-        self.wall_wakes.view_deadline()
-    }
-
-    #[inline]
     pub(in crate::runtime) fn schedule_wakes_from(
         &mut self,
         now: f64,

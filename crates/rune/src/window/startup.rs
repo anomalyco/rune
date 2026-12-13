@@ -263,7 +263,7 @@ impl Windows {
             if let Some(status) = self.network_watch.latest() {
                 self.network_status(event_loop, status);
             }
-            self.clock_watch.sync(&self.hosts, &self.proxy);
+            self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }
     }
 

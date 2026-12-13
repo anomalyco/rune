@@ -180,11 +180,6 @@ impl WallWakeState {
         self.view_deadline = deadline_ns;
     }
 
-    #[inline]
-    pub(in crate::runtime) fn view_deadline(&self) -> Option<i128> {
-        self.view_deadline
-    }
-
     /// Earliest armed wall-clock deadline projected onto logical `clock`.
     #[inline]
     pub(in crate::runtime) fn next_logical_deadline(&self, clock: f64) -> Option<f64> {

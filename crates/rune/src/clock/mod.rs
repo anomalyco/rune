@@ -265,7 +265,7 @@ impl ClockWatch {
     /// tears it down if no live host remains that listens for clock changes.
     pub(crate) fn sync(
         &mut self,
-        hosts: &[Option<Box<dyn crate::window::AnyHost>>],
+        hosts: &mut [Option<Box<dyn crate::window::AnyHost>>],
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
     ) {
         self.sync_with(hosts, |this| this.start_platform(proxy));
@@ -273,8 +273,8 @@ impl ClockWatch {
 
     fn sync_with(
         &mut self,
-        hosts: &[Option<Box<dyn crate::window::AnyHost>>],
-        start: impl FnOnce(&mut Self),
+        hosts: &mut [Option<Box<dyn crate::window::AnyHost>>],
+        start: impl FnOnce(&mut Self) -> bool,
     ) {
         let needed = hosts
             .iter()
@@ -282,13 +282,17 @@ impl ClockWatch {
             .any(|h| !h.finished() && h.wants_clock_watch());
         if !needed {
             self.shutdown();
+            for host in hosts.iter_mut().flatten() {
+                if !host.finished() {
+                    host.invalidate_dormant_clock_memos();
+                }
+            }
             return;
         }
         if self.started {
             return;
         }
-        self.started = true;
-        start(self);
+        self.started = start(self);
     }
 
     #[cfg_attr(
@@ -298,7 +302,7 @@ impl ClockWatch {
     fn start_platform(
         &mut self,
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
-    ) {
+    ) -> bool {
         #[cfg(target_os = "macos")]
         {
             let wake_proxy = proxy.clone();
@@ -329,6 +333,7 @@ impl ClockWatch {
                 self.platform = PlatformClockWatch::Linux(watch);
             }
         }
+        !matches!(self.platform, PlatformClockWatch::None)
     }
 
     /// Unregisters and tears down the platform clock watcher before the event loop closes.
