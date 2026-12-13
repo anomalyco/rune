@@ -300,7 +300,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.loop_times == *loop_times
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
-        && opt_f32_eq(a.ride_bottom, *ride_bottom)
+        && a.ride_bottom == *ride_bottom
         && a.above == *above
         && a.above_boundary == *above_boundary
         && a.span_y_of == *span_y_of

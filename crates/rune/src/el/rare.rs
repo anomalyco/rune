@@ -126,6 +126,14 @@ impl std::ops::DerefMut for ElCold {
     }
 }
 
+/// How a descendant follows the bottom of a growth row. Store the translation
+/// clamp as bits so memo and paint comparisons preserve exact float identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowBottom {
+    Move { min_top_bits: u32 },
+    Stretch,
+}
+
 /// Rarely set element fields (overlays, portals, virtualization, live bindings, scroll/help
 /// extras, native views, materials, custom data, and debug locations) allocated behind
 /// `ElCold::rare` only when populated.
@@ -135,7 +143,7 @@ pub(crate) struct ElRare {
     pub(crate) loop_times: Option<u32>,
     pub(crate) trace_name: Option<&'static str>,
     pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
-    pub(crate) ride_bottom: Option<f32>,
+    pub(crate) ride_bottom: Option<RowBottom>,
     /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
     pub(crate) role: &'static str,
     pub(crate) live: Vec<crate::live::Bound>,
