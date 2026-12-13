@@ -108,7 +108,7 @@ pub fn sweep(
             }
             if name
                 .strip_prefix("ready-")
-                .and_then(|s| s.parse::<u32>().ok())
+                .and_then(parse_ready_dir_pid)
                 .is_some_and(|pid| pid != 0 && pid != self_pid && bundle::process_gone(pid))
             {
                 plain::retire_retrying(&entry.path(), None).ok();
@@ -163,8 +163,9 @@ pub fn sweep(
         return;
     };
 
-    let (old_prefix, staging_prefix, ready_prefix, legacy_staged) = (
+    let (old_prefix, failed_prefix, staging_prefix, ready_prefix, legacy_staged) = (
         format!(".{name}.old-"),
+        format!(".{name}.failed-"),
         format!(".{name}.staging-"),
         format!(".{name}.ready-"),
         format!(".{name}.staged"),
@@ -207,6 +208,10 @@ pub fn sweep(
             && strip_prefix_ci(entry_name, &old_prefix)
                 .and_then(|p| p.parse::<u32>().ok())
                 .is_some_and(bundle::process_gone);
+        let retire_failed = root_intact
+            && strip_prefix_ci(entry_name, &failed_prefix)
+                .and_then(|p| p.parse::<u32>().ok())
+                .is_some_and(|pid| pid != self_pid && bundle::process_gone(pid));
         let retire_staging = strip_prefix_ci(entry_name, &staging_prefix)
             .and_then(parse_pid_prefix)
             .is_some_and(|pid| pid != self_pid && bundle::process_gone(pid));
@@ -222,7 +227,7 @@ pub fn sweep(
         #[cfg(not(feature = "win-install"))]
         let retire_ready = false;
 
-        if retire_old || retire_staging || retire_ready {
+        if retire_old || retire_failed || retire_staging || retire_ready {
             plain::retire_retrying(path, Some(exe_name)).ok();
         }
     }
@@ -277,8 +282,9 @@ pub fn sweep_post_apply(
     #[cfg(not(feature = "win-install"))]
     let _ = (installed_version, companion_dll, store);
 
-    let (old_prefix, staging_prefix, ready_prefix, legacy_staged) = (
+    let (old_prefix, failed_prefix, staging_prefix, ready_prefix, legacy_staged) = (
         format!(".{name}.old-"),
+        format!(".{name}.failed-"),
         format!(".{name}.staging-"),
         format!(".{name}.ready-"),
         format!(".{name}.staged"),
@@ -306,6 +312,10 @@ pub fn sweep_post_apply(
             strip_prefix_ci(&entry_name, &old_prefix).and_then(|p| p.parse::<u32>().ok())
         {
             pid != self_pid && bundle::process_gone(pid)
+        } else if let Some(pid) =
+            strip_prefix_ci(&entry_name, &failed_prefix).and_then(|p| p.parse::<u32>().ok())
+        {
+            pid != self_pid && bundle::process_gone(pid)
         } else if entry_name.eq_ignore_ascii_case(&legacy_staged) {
             #[cfg(feature = "win-install")]
             {
@@ -323,4 +333,13 @@ pub fn sweep_post_apply(
         }
     }
     swept
+}
+
+fn parse_ready_dir_pid(rest: &str) -> Option<u32> {
+    if let Ok(pid) = rest.parse::<u32>() {
+        return Some(pid);
+    }
+    let (pid_s, seq_s) = rest.split_once('-')?;
+    let _seq: u64 = seq_s.parse().ok()?;
+    pid_s.parse().ok()
 }

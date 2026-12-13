@@ -117,6 +117,11 @@ pub fn running_under(root: &Path) -> Vec<u32> {
     running_for_install(root, None)
 }
 
+/// Returns the PIDs of every other process whose executable image path matches `exe`.
+pub fn running_exe(exe: &Path) -> Vec<u32> {
+    running_images(&|path| same_path(Path::new(path), exe))
+}
+
 /// Returns the PIDs of every other process whose executable image resides under `root` or
 /// matches `extra_exe`.
 pub fn running_for_install(root: &Path, extra_exe: Option<&Path>) -> Vec<u32> {

@@ -3,23 +3,26 @@
 //! Responsibilities:
 //! - Hardlink (or copy on cross-device `EXDEV`) `<staged>\<exe_name>` and any companion `.dll`
 //!   into `updates/<helper_prefix><pid>.{exe,dll}`, carry `install.json`, and spawn the helper.
-//! - Allocate a fresh per-supervisor `updates\ready-<helper_pid>` directory (`remove_on_drop =
-//!   true`, never reusing inherited `RUNE_READY_DIR`).
-//! - Spawn the swapped app and verify readiness via `$RUNE_READY_DIR` receipt, visible top-level
-//!   Win32 window (`v2 -> v1` downgrade parity), or `single_instance` exit-`0` forward to a live
-//!   instance under `root`.
+//! - Exclusively allocate a fresh per-supervisor `updates\ready-<helper_pid>` directory (failing
+//!   closed on creation error and never reusing inherited `RUNE_READY_DIR` or reparse points).
+//! - Spawn the swapped app and verify readiness via `$RUNE_READY_DIR` receipt, visible non-console
+//!   top-level Win32 window (`v2 -> v1` downgrade parity), or `single_instance` exit-`0` forward
+//!   to a live instance of the exact swapped executable `root\<exe>`.
 
 use std::ffi::OsString;
+use std::os::windows::fs::MetadataExt as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rune_core::handoff::{READY_DIR_ENV, without_relaunch_drops};
 use rune_core::time::now;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows_sys::core::BOOL;
 
@@ -39,16 +42,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
-pub(super) struct ReadyToken {
+static READY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct ReadyDirGuard {
     pub(super) ready_dir: PathBuf,
-    remove_on_drop: bool,
 }
 
-impl Drop for ReadyToken {
+impl Drop for ReadyDirGuard {
     fn drop(&mut self) {
-        if self.remove_on_drop {
-            std::fs::remove_dir_all(&self.ready_dir).ok();
-        }
+        std::fs::remove_dir_all(&self.ready_dir).ok();
     }
 }
 
@@ -162,16 +164,44 @@ fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst).map(|_| ())
 }
 
-/// Always allocates a fresh per-supervisor `updates\ready-<helper_pid>` directory (`remove_on_drop =
-/// true`) rather than inheriting `RUNE_READY_DIR` from the parent environment (`WIN-06`).
-pub(super) fn prepare_ready_dir(updates: &Path) -> ReadyToken {
-    let dir = updates.join(format!("ready-{}", std::process::id()));
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir).ok();
-    ReadyToken {
-        ready_dir: dir,
-        remove_on_drop: true,
+/// Exclusively allocates a fresh per-supervisor `updates\ready-<helper_pid>[-<seq>]` directory,
+/// failing closed on any creation error and never reusing an inherited `RUNE_READY_DIR` or
+/// pre-existing reparse point (`WIN-06`).
+pub(super) fn prepare_ready_dir(updates: &Path) -> Result<ReadyDirGuard, String> {
+    std::fs::create_dir_all(updates)
+        .map_err(|e| format!("could not create updates dir {}: {e}", updates.display()))?;
+    let meta = std::fs::symlink_metadata(updates)
+        .map_err(|e| format!("could not inspect updates dir {}: {e}", updates.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+        return Err(format!(
+            "updates dir {} is not a regular directory",
+            updates.display()
+        ));
     }
+
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let dir = if attempt == 0 {
+            updates.join(format!("ready-{pid}"))
+        } else {
+            let seq = READY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            updates.join(format!("ready-{pid}-{seq}"))
+        };
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(ReadyDirGuard { ready_dir: dir }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "could not create readiness dir {}: {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "could not allocate a fresh readiness dir under {}",
+        updates.display()
+    ))
 }
 
 pub(super) fn spawn_app(
@@ -213,7 +243,7 @@ pub(super) fn spawn_app(
 pub(super) fn wait_new_ready(
     child: &mut Child,
     ready_dir: &Path,
-    root: &Path,
+    expected_exe: &Path,
     timeout: Duration,
 ) -> Result<(), String> {
     let pid = child.id();
@@ -229,9 +259,9 @@ pub(super) fn wait_new_ready(
                 if has_ready_receipt(ready_dir, &pid_suffix) {
                     return Ok(());
                 }
-                // `single_instance` exit-0 forward: a racing primary instance under `root` took
-                // ownership of the handoff, so the updated app is live and healthy.
-                if status.success() && has_running_instance_under(root) {
+                // `single_instance` exit-0 forward: a racing primary instance of the exact swapped
+                // executable (`root\<exe>`) took ownership of the handoff.
+                if status.success() && has_running_exe(expected_exe) {
                     return Ok(());
                 }
                 return Err(format!(
@@ -254,22 +284,28 @@ pub(super) fn wait_new_ready(
     }
 }
 
-fn has_running_instance_under(root: &Path) -> bool {
+fn has_running_exe(expected_exe: &Path) -> bool {
     #[cfg(feature = "win-install")]
     {
-        !crate::win_install::running_under(root).is_empty()
+        !crate::win_install::running_exe(expected_exe).is_empty()
     }
     #[cfg(not(feature = "win-install"))]
     {
-        let _ = root;
+        let _ = expected_exe;
         false
     }
 }
 
-/// Returns `true` if `target_pid` currently owns any visible unowned top-level Win32 window.
+fn is_excluded_window_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("ConsoleWindowClass")
+        || class.eq_ignore_ascii_case("PseudoConsoleWindow")
+}
+
+/// Returns `true` if `target_pid` currently owns any visible unowned non-console top-level Win32
+/// window.
 ///
 /// Ensures `v2 -> v1` downgrades (where an older `v1` binary never writes `$RUNE_READY_DIR`) are
-/// recognized as healthy once their main window becomes visible.
+/// recognized as healthy once their main window becomes visible, while excluding console windows.
 #[allow(unsafe_code)]
 pub(crate) fn has_visible_top_level_window(target_pid: u32) -> bool {
     struct Walk {
@@ -287,6 +323,14 @@ pub(crate) fn has_visible_top_level_window(target_pid: u32) -> bool {
                 && IsWindowVisible(hwnd) != 0
                 && GetWindow(hwnd, GW_OWNER).is_null()
             {
+                let mut class_buf = [0u16; 128];
+                let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+                if len > 0 {
+                    let class = String::from_utf16_lossy(&class_buf[..len as usize]);
+                    if is_excluded_window_class(&class) {
+                        return 1;
+                    }
+                }
                 walk.found = true;
                 return 0;
             }
@@ -312,4 +356,38 @@ fn has_ready_receipt(dir: &Path, pid_suffix: &str) -> bool {
         let name = e.file_name().to_string_lossy().into_owned();
         !name.starts_with('.') && name.ends_with(pid_suffix) && e.path().is_file()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_excluded_window_class, prepare_ready_dir};
+
+    #[test]
+    fn prepare_ready_dir_fails_closed_when_updates_is_a_file_and_allocates_unique_dirs() {
+        let root =
+            std::env::temp_dir().join(format!("rune-update-ready-dir-unit-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let blocker = root.join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        assert!(prepare_ready_dir(&blocker).is_err());
+
+        let updates = root.join("updates");
+        let g1 = prepare_ready_dir(&updates).expect("first ready dir");
+        let g2 = prepare_ready_dir(&updates).expect("second unique ready dir");
+        assert_ne!(g1.ready_dir, g2.ready_dir);
+        assert!(g1.ready_dir.is_dir() && g2.ready_dir.is_dir());
+        let (p1, p2) = (g1.ready_dir.clone(), g2.ready_dir.clone());
+        drop(g1);
+        drop(g2);
+        assert!(!p1.exists() && !p2.exists());
+
+        assert!(is_excluded_window_class("ConsoleWindowClass"));
+        assert!(is_excluded_window_class("consolewindowclass"));
+        assert!(is_excluded_window_class("PseudoConsoleWindow"));
+        assert!(!is_excluded_window_class("RuneWindow"));
+
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

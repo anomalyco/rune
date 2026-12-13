@@ -42,8 +42,8 @@ pub use self::ops::{
 pub use location::{InstallLocation, checked_path, checked_path_for};
 #[cfg(all(windows, feature = "win-install"))]
 pub use process::{
-    close_for_install, close_running, file_sha256, raw_command_line, running_for_install,
-    running_under,
+    close_for_install, close_running, file_sha256, raw_command_line, running_exe,
+    running_for_install, running_under,
 };
 #[cfg(all(windows, feature = "win-install"))]
 pub use ready::{

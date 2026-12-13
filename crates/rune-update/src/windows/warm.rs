@@ -79,6 +79,36 @@ unsafe extern "C" {
     static __ImageBase: u8;
 }
 
+/// RAII wrapper for a Win32 file-mapping kernel handle (`CreateFileMappingW`).
+struct FileMappingGuard(HANDLE);
+
+impl Drop for FileMappingGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned non-null mapping handle closed once on drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII wrapper for a Win32 mapped file view (`MapViewOfFile`).
+struct MapViewGuard(*mut c_void);
+
+impl Drop for MapViewGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned non-null view base returned by `MapViewOfFile`.
+            unsafe {
+                let _ = UnmapViewOfFile(self.0);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MappedBase(*const u8);
 
@@ -117,7 +147,7 @@ impl Drop for StandbyWarmGuard {
 /// Spawns a background standby page prefetcher (`PrefetchVirtualMemory`) for the staged bundle's
 /// executable and optional companion DLL `.text`/`.rdata` sections.
 ///
-/// Returns `None` when prewarming is disabled via `RUNE_IMAGE_PAGES` / `OPENCODE_RUNE_IMAGE_PAGES`,
+/// Returns `None` when prewarming is disabled via `RUNE_IMAGE_PAGES` / `RUNE_UPDATE_IMAGE_PAGES`,
 /// when there is nothing to warm, or when every target binary is already mapped as a hardlinked
 /// module in this helper process (so zero `<staged>` handles are opened and no pre-swap join is
 /// required).
@@ -208,7 +238,7 @@ pub fn warm_standby_image_pages(
 }
 
 fn warming_disabled_by_env() -> bool {
-    for key in ["RUNE_IMAGE_PAGES", "OPENCODE_RUNE_IMAGE_PAGES"] {
+    for key in ["RUNE_IMAGE_PAGES", "RUNE_UPDATE_IMAGE_PAGES"] {
         if let Some(val) = std::env::var_os(key)
             && (val == "off" || val == "helper-off")
         {
@@ -265,61 +295,101 @@ fn module_path(base: *const u8) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
+/// Parses `.text`/`.rdata` `(offset, size)` pairs from a PE header slice using checked arithmetic.
+///
+/// When `virtual_layout` is `true` (`SEC_IMAGE`), returns `(VirtualAddress, VirtualSize)` bounded
+/// by `SizeOfImage`; otherwise returns `(PointerToRawData, SizeOfRawData)` bounded by `total_len`.
+fn parse_pe_ro_section_ranges(
+    header: &[u8],
+    total_len: usize,
+    virtual_layout: bool,
+) -> Option<Vec<(usize, usize)>> {
+    let u16_at = |off: usize| -> Option<u16> {
+        let end = off.checked_add(2)?;
+        let bytes: [u8; 2] = header.get(off..end)?.try_into().ok()?;
+        Some(u16::from_le_bytes(bytes))
+    };
+    let u32_at = |off: usize| -> Option<u32> {
+        let end = off.checked_add(4)?;
+        let bytes: [u8; 4] = header.get(off..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+
+    let pe = usize::try_from(u32_at(0x3c)?).ok()?;
+    if pe.checked_add(24 + 60)? > header.len() || u32_at(pe)? != u32::from_le_bytes(*b"PE\0\0") {
+        return None;
+    }
+    let count = usize::from(u16_at(pe.checked_add(6)?)?);
+    let optional = usize::from(u16_at(pe.checked_add(20)?)?);
+    let table = pe.checked_add(24)?.checked_add(optional)?;
+    let table_bytes = count.checked_mul(40)?;
+    if table.checked_add(table_bytes)? > header.len() {
+        return None;
+    }
+    let bound = if virtual_layout {
+        usize::try_from(u32_at(pe.checked_add(24 + 56)?)?).ok()?
+    } else {
+        total_len
+    };
+    let mut ranges = Vec::with_capacity(2);
+    for i in 0..count {
+        let at = i.checked_mul(40).and_then(|off| table.checked_add(off))?;
+        let name = header.get(at..at.checked_add(8)?)?;
+        if !name.starts_with(b".text\0") && !name.starts_with(b".rdata\0") {
+            continue;
+        }
+        let flags = u32_at(at.checked_add(36)?)?;
+        if flags & IMAGE_SCN_MEM_READ == 0
+            || flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE) != 0
+        {
+            continue;
+        }
+        let (off_raw, len_raw) = if virtual_layout {
+            (u32_at(at.checked_add(12)?)?, u32_at(at.checked_add(8)?)?)
+        } else {
+            (u32_at(at.checked_add(20)?)?, u32_at(at.checked_add(16)?)?)
+        };
+        let off = usize::try_from(off_raw).ok()?;
+        let len = usize::try_from(len_raw).ok()?;
+        if len > 0 && off.checked_add(len).is_some_and(|end| end <= bound) {
+            ranges.push((off, len));
+        }
+    }
+    Some(ranges)
+}
+
+#[allow(unsafe_code)]
+fn issue_prefetch(base: *const u8, ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let entries: Vec<MemoryRangeEntry> = ranges
+        .iter()
+        .map(|&(off, len)| MemoryRangeEntry {
+            virtual_address: base.wrapping_byte_add(off).cast_mut().cast(),
+            number_of_bytes: len,
+        })
+        .collect();
+    // SAFETY: caller verified every `(off, len)` lies within the live mapped memory at `base`.
+    unsafe {
+        let _ = PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_ptr(), 0);
+    }
+}
+
 /// Issues `PrefetchVirtualMemory` for `.text` and `.rdata` sections of a PE image already mapped
 /// in virtual address space (`SEC_IMAGE` layout).
 #[allow(unsafe_code)]
 fn prefetch_mapped_pe_image(base: *const u8) {
-    // SAFETY: `base` is a live process-lifetime PE image whose header page is readable.
-    unsafe {
-        let u16_at =
-            |at: usize| core::ptr::read_unaligned(base.wrapping_byte_add(at).cast::<u16>());
-        let u32_at =
-            |at: usize| core::ptr::read_unaligned(base.wrapping_byte_add(at).cast::<u32>());
-        let pe = u32_at(0x3c) as usize;
-        if pe + 24 + 60 > PAGE || u32_at(pe) != u32::from_le_bytes(*b"PE\0\0") {
-            return;
-        }
-        let count = u16_at(pe + 6) as usize;
-        let optional = u16_at(pe + 20) as usize;
-        let table = pe + 24 + optional;
-        if table
-            .checked_add(count.saturating_mul(40))
-            .is_none_or(|end| end > PAGE)
-        {
-            return;
-        }
-        let image_size = u32_at(pe + 24 + 56) as usize;
-        let mut entries = Vec::with_capacity(2);
-        for i in 0..count {
-            let at = table + i * 40;
-            let name = core::slice::from_raw_parts(base.wrapping_byte_add(at), 8);
-            if !name.starts_with(b".text\0") && !name.starts_with(b".rdata\0") {
-                continue;
-            }
-            let flags = u32_at(at + 36);
-            if flags & IMAGE_SCN_MEM_READ == 0
-                || flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE) != 0
-            {
-                continue;
-            }
-            let rva = u32_at(at + 12) as usize;
-            let vsize = u32_at(at + 8) as usize;
-            if vsize > 0 && rva.checked_add(vsize).is_some_and(|end| end <= image_size) {
-                entries.push(MemoryRangeEntry {
-                    virtual_address: base.wrapping_byte_add(rva).cast_mut().cast(),
-                    number_of_bytes: vsize,
-                });
-            }
-        }
-        if !entries.is_empty() {
-            let _ = PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_ptr(), 0);
-        }
+    // SAFETY: `base` is a live process-lifetime PE image whose first `PAGE` contains DOS/PE headers.
+    let header = unsafe { core::slice::from_raw_parts(base, PAGE) };
+    if let Some(ranges) = parse_pe_ro_section_ranges(header, 0, true) {
+        issue_prefetch(base, &ranges);
     }
 }
 
 /// Opens a staged PE file read-only, maps it transiently (`PAGE_READONLY`), issues
-/// `PrefetchVirtualMemory` over its `.text` and `.rdata` raw file ranges, and immediately unmaps
-/// and closes all handles.
+/// `PrefetchVirtualMemory` over its `.text` and `.rdata` raw file ranges, and deterministically
+/// unmaps and closes all handles via RAII guards.
 #[allow(unsafe_code)]
 fn prefetch_pe_file(path: &Path) {
     let Ok(file) = fs::OpenOptions::new()
@@ -342,8 +412,8 @@ fn prefetch_pe_file(path: &Path) {
     if file_len < PAGE {
         return;
     }
-    // SAFETY: `file` is an open read handle; `mapping` is closed before returning.
-    let mapping = unsafe {
+    // SAFETY: `file` is a live read handle; `FileMappingGuard` closes the returned handle on drop.
+    let raw_mapping = unsafe {
         CreateFileMappingW(
             file.as_raw_handle(),
             core::ptr::null(),
@@ -353,70 +423,41 @@ fn prefetch_pe_file(path: &Path) {
             core::ptr::null(),
         )
     };
-    if mapping.is_null() {
+    if raw_mapping.is_null() {
         return;
     }
-    // SAFETY: `mapping` is a valid read-only file mapping of `file_len` bytes.
-    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, file_len) };
-    if !view.is_null() {
-        let base = view.cast::<u8>().cast_const();
-        // SAFETY: `base` points to `file_len >= PAGE` readable mapped bytes; every offset is
-        // bounds-checked against `file_len`.
-        unsafe {
-            let u16_at =
-                |at: usize| core::ptr::read_unaligned(base.wrapping_byte_add(at).cast::<u16>());
-            let u32_at =
-                |at: usize| core::ptr::read_unaligned(base.wrapping_byte_add(at).cast::<u32>());
-            let pe = u32_at(0x3c) as usize;
-            if pe + 24 + 60 <= file_len && u32_at(pe) == u32::from_le_bytes(*b"PE\0\0") {
-                let count = u16_at(pe + 6) as usize;
-                let optional = u16_at(pe + 20) as usize;
-                let table = pe + 24 + optional;
-                if table
-                    .checked_add(count.saturating_mul(40))
-                    .is_some_and(|end| end <= file_len)
-                {
-                    let mut entries = Vec::with_capacity(2);
-                    for i in 0..count {
-                        let at = table + i * 40;
-                        let name = core::slice::from_raw_parts(base.wrapping_byte_add(at), 8);
-                        if !name.starts_with(b".text\0") && !name.starts_with(b".rdata\0") {
-                            continue;
-                        }
-                        let flags = u32_at(at + 36);
-                        if flags & IMAGE_SCN_MEM_READ == 0
-                            || flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE) != 0
-                        {
-                            continue;
-                        }
-                        let raw_size = u32_at(at + 16) as usize;
-                        let raw_ptr = u32_at(at + 20) as usize;
-                        if raw_size > 0
-                            && raw_ptr
-                                .checked_add(raw_size)
-                                .is_some_and(|end| end <= file_len)
-                        {
-                            entries.push(MemoryRangeEntry {
-                                virtual_address: base.wrapping_byte_add(raw_ptr).cast_mut().cast(),
-                                number_of_bytes: raw_size,
-                            });
-                        }
-                    }
-                    if !entries.is_empty() {
-                        let _ = PrefetchVirtualMemory(
-                            GetCurrentProcess(),
-                            entries.len(),
-                            entries.as_ptr(),
-                            0,
-                        );
-                    }
-                }
-            }
-            let _ = UnmapViewOfFile(view);
-        }
+    let _mapping = FileMappingGuard(raw_mapping);
+    // SAFETY: `raw_mapping` is a valid read-only mapping; `MapViewGuard` unmaps on drop.
+    let raw_view = unsafe { MapViewOfFile(raw_mapping, FILE_MAP_READ, 0, 0, file_len) };
+    if raw_view.is_null() {
+        return;
     }
-    // SAFETY: `mapping` is a valid owned handle closed once here.
-    unsafe {
-        let _ = CloseHandle(mapping);
+    let _view = MapViewGuard(raw_view);
+    let base = raw_view.cast::<u8>().cast_const();
+    let header_len = file_len.min(PAGE);
+    // SAFETY: `base` points to `file_len >= PAGE` mapped read-only bytes owned by `_view`.
+    let header = unsafe { core::slice::from_raw_parts(base, header_len) };
+    if let Some(ranges) = parse_pe_ro_section_ranges(header, file_len, false) {
+        issue_prefetch(base, &ranges);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pe_ro_section_ranges;
+
+    #[test]
+    fn crafted_overflowing_pe_headers_return_none_without_panic() {
+        let mut buf = vec![0u8; 4096];
+        buf[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_pe_ro_section_ranges(&buf, buf.len(), false).is_none());
+        assert!(parse_pe_ro_section_ranges(&buf, 0, true).is_none());
+
+        // Valid PE signature at 0x80 but overflowing section table count/optional size.
+        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x86..0x88].copy_from_slice(&u16::MAX.to_le_bytes());
+        buf[0x94..0x96].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(parse_pe_ro_section_ranges(&buf, buf.len(), false).is_none());
     }
 }

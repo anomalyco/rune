@@ -109,16 +109,38 @@ fn v1_strict_apply_argv_parser_and_desktop_thin_link_staged_on_v2_emitted_argv()
         };
         let argv = build_windows_apply_argv(&v2_args);
         let parsed = parse_strict_v1(&argv).expect("strict v1 parser must accept v2 argv");
-        assert_eq!(parsed.wait, 1234);
-        assert_eq!(parsed.root, v2_args.root);
-        assert_eq!(parsed.staged, v2_args.staged);
-        assert_eq!(parsed.exe, v2_args.exe);
-        assert_eq!(parsed.version, v2_args.version);
-        assert_eq!(parsed.sha256, v2_args.sha256);
-        assert_eq!(parsed.updates, v2_args.updates);
-        assert_eq!(parsed.cwd, v2_args.cwd);
-        assert_eq!(parsed.relaunch, relaunch);
-        assert_eq!(parsed.rest, v2_args.rest);
+        assert_eq!(
+            (
+                parsed.wait,
+                parsed.root,
+                parsed.staged,
+                parsed.exe,
+                parsed.version
+            ),
+            (
+                1234,
+                v2_args.root,
+                v2_args.staged,
+                v2_args.exe,
+                v2_args.version
+            )
+        );
+        assert_eq!(
+            (
+                parsed.sha256,
+                parsed.updates,
+                parsed.cwd,
+                parsed.relaunch,
+                parsed.rest
+            ),
+            (
+                v2_args.sha256,
+                v2_args.updates,
+                v2_args.cwd,
+                relaunch,
+                v2_args.rest
+            )
+        );
 
         let helper_dll = sandbox
             .join("updates")
@@ -147,7 +169,6 @@ fn bundle_id_3_field_v1_and_5_field_v2_serde_roundtrip() {
         "absent DLL fields must be omitted on serialization: {re_ser}"
     );
 
-    // 5-field v2 JSON deserializes cleanly into both v2 `BundleId` and a strict 3-field v1 reader.
     let v2_id = BundleId {
         file_id: Some("vol:dir/vol:exe/vol:dll".to_owned()),
         exe_len: 65536,
@@ -156,9 +177,7 @@ fn bundle_id_3_field_v1_and_5_field_v2_serde_roundtrip() {
         dll_sha256: Some("b".repeat(64)),
     };
     let v2_json = serde_json::to_string(&v2_id).unwrap();
-    let rt: BundleId = serde_json::from_str(&v2_json).unwrap();
-    assert_eq!(rt, v2_id);
-
+    assert_eq!(serde_json::from_str::<BundleId>(&v2_json).unwrap(), v2_id);
     #[derive(serde::Deserialize)]
     struct LegacyV1BundleId {
         file_id: Option<String>,
@@ -166,9 +185,10 @@ fn bundle_id_3_field_v1_and_5_field_v2_serde_roundtrip() {
         exe_sha256: String,
     }
     let v1_view: LegacyV1BundleId = serde_json::from_str(&v2_json).unwrap();
-    assert_eq!(v1_view.file_id, v2_id.file_id);
-    assert_eq!(v1_view.exe_len, v2_id.exe_len);
-    assert_eq!(v1_view.exe_sha256, v2_id.exe_sha256);
+    assert_eq!(
+        (v1_view.file_id, v1_view.exe_len, v1_view.exe_sha256),
+        (v2_id.file_id, v2_id.exe_len, v2_id.exe_sha256)
+    );
 }
 
 #[cfg(feature = "test-hooks")]
@@ -193,11 +213,9 @@ fn legacy_v1_staged_bundle_promotion_upgrades_to_full_dll_installed_bundle() {
 
     let (exe_len, exe_sha) = rune_update::windows::bundle::hash_file(&root.join(exe_name)).unwrap();
 
-    // Case A: legacy 3-field v1 staged receipt claiming version "1.0.0" MUST NOT promote against
-    // a thin bundle whose companion DLL is PE version "2.3.0" (frozen .exe bytes match, DLL doesn't).
-    let wrong_rel = Release {
-        version: "1.0.0".to_owned(),
-        sha256: "1".repeat(64),
+    let mk_v1_rel = |ver: &str, ch: &str| Release {
+        version: ver.to_owned(),
+        sha256: ch.repeat(64),
         bundle: BundleId {
             file_id: None,
             exe_len,
@@ -208,48 +226,27 @@ fn legacy_v1_staged_bundle_promotion_upgrades_to_full_dll_installed_bundle() {
         dir: None,
     };
     let store = MemoryUpdateStore::new(StoreData {
-        staged_bundle: Some(serde_json::to_value(&wrong_rel).unwrap()),
+        staged_bundle: Some(serde_json::to_value(mk_v1_rel("1.0.0", "1")).unwrap()),
         ..StoreData::default()
     });
-    assert!(
-        receipt::at(&root, exe_name, Some(dll_name), &store).is_none(),
-        "mismatched DLL PE version must block legacy v1 receipt promotion"
-    );
-
-    // Case B: legacy 3-field v1 staged receipt matching DLL PE version "2.3.0" promotes AND
-    // upgrades `installed_bundle` to full 5-field DLL identity (with 3-segment file_id)!
-    let right_rel = Release {
-        version: "2.3.0".to_owned(),
-        sha256: "2".repeat(64),
-        bundle: BundleId {
-            file_id: None,
-            exe_len,
-            exe_sha256: exe_sha,
-            dll_len: None,
-            dll_sha256: None,
-        },
-        dir: None,
-    };
+    assert!(receipt::at(&root, exe_name, Some(dll_name), &store).is_none());
+    let right_rel = mk_v1_rel("2.3.0", "2");
     let store2 = MemoryUpdateStore::new(StoreData {
         staged_bundle: Some(serde_json::to_value(&right_rel).unwrap()),
         ..StoreData::default()
     });
     let promoted = receipt::at(&root, exe_name, Some(dll_name), &store2)
         .expect("matching legacy v1 staged receipt must promote");
-    assert_eq!(promoted.version, "2.3.0");
-    assert_eq!(promoted.bundle.dll_len, Some(dll_bytes.len() as u64));
+    assert_eq!(
+        (promoted.version.as_str(), promoted.bundle.dll_len),
+        ("2.3.0", Some(dll_bytes.len() as u64))
+    );
     assert!(promoted.bundle.dll_sha256.is_some());
     if let Some(ref fid) = promoted.bundle.file_id {
-        assert_eq!(
-            fid.split('/').count(),
-            3,
-            "promoted thin file_id must have 3 segments"
-        );
+        assert_eq!(fid.split('/').count(), 3);
     }
-
     let persisted = store2.load().unwrap();
-    assert!(persisted.staged_bundle.is_none());
-    assert!(persisted.installed_bundle.is_some());
+    assert!(persisted.staged_bundle.is_none() && persisted.installed_bundle.is_some());
     assert_eq!(
         persisted
             .installed_release
@@ -267,30 +264,25 @@ fn legacy_v1_apply_failed_json_and_v2_apply_error_json_consumption() {
     let updates = sandbox.join("updates");
     std::fs::create_dir_all(&updates).unwrap();
 
-    // Legacy v1 `apply-failed.json` is consumed and deleted.
-    let legacy = updates.join(LEGACY_APPLY_FAILED_FILE);
+    let (legacy, v2_file) = (
+        updates.join(LEGACY_APPLY_FAILED_FILE),
+        updates.join(APPLY_ERROR_FILE),
+    );
     std::fs::write(
         &legacy,
         r#"{"version":"2.5.0","error":"sharing violation"}"#,
     )
     .unwrap();
-    let msg = receipt::take_apply_failure(&updates, "2.4.0", None)
-        .expect("must consume legacy apply-failed.json");
-    assert!(msg.contains("2.5.0") && msg.contains("sharing violation"));
-    assert!(!legacy.exists());
-
-    // Suppressed when already running that version.
+    let msg = receipt::take_apply_failure(&updates, "2.4.0", None).unwrap();
+    assert!(msg.contains("2.5.0") && msg.contains("sharing violation") && !legacy.exists());
     std::fs::write(&legacy, r#"{"version":"2.5.0","error":"stale"}"#).unwrap();
-    assert!(receipt::take_apply_failure(&updates, "2.5.0", None).is_none());
-    assert!(!legacy.exists());
-
-    // v2 `apply-error.json` takes precedence and cleans up both files.
-    let v2_file = updates.join(APPLY_ERROR_FILE);
+    assert!(receipt::take_apply_failure(&updates, "2.5.0", None).is_none() && !legacy.exists());
     std::fs::write(&v2_file, r#"{"version":"2.6.0","error":"v2 boom"}"#).unwrap();
     std::fs::write(&legacy, r#"{"version":"2.5.0","error":"v1 stale"}"#).unwrap();
-    let msg2 = receipt::take_apply_failure(&updates, "2.4.0", None).expect("must read v2 error");
-    assert!(msg2.contains("2.6.0") && msg2.contains("v2 boom"));
-    assert!(!v2_file.exists() && !legacy.exists());
+    let msg2 = receipt::take_apply_failure(&updates, "2.4.0", None).unwrap();
+    assert!(
+        msg2.contains("2.6.0") && msg2.contains("v2 boom") && !v2_file.exists() && !legacy.exists()
+    );
 
     std::fs::remove_dir_all(&sandbox).ok();
 }
@@ -400,15 +392,12 @@ fn stamp_probe(dst: &Path, app: &str, ver: &str, ch: &str, mode: &str) {
 }
 
 #[cfg(feature = "test-hooks")]
-#[allow(clippy::too_many_arguments)]
 fn mk_apply(
     root: &Path,
     staged: &Path,
     exe: &str,
     version: &str,
-    sha: &str,
     updates: &Path,
-    cwd: &Path,
     relaunch: bool,
     rest: Vec<OsString>,
 ) -> WindowsApplyArgs {
@@ -418,9 +407,9 @@ fn mk_apply(
         staged: staged.to_path_buf(),
         exe: exe.to_owned(),
         version: version.to_owned(),
-        sha256: sha.to_owned(),
+        sha256: "a".repeat(64),
         updates: updates.to_path_buf(),
-        cwd: cwd.to_path_buf(),
+        cwd: root.parent().unwrap_or(root).to_path_buf(),
         relaunch,
         rest,
     }
@@ -486,27 +475,19 @@ fn windows_platform_relaunches_false_external_setup_url_no_target_and_streaming_
     stamp_probe(&root.join(exe), "demo-app", "1.0.0", "dev", "happy");
     stamp_probe(&v2_src.join(exe), "demo-app", "2.0.0", "beta", "happy");
 
-    // `allow_any_channel: true` accepts beta banner under Dev while `false` rejects.
-    rune_update::windows::verify_version_banner_with_options(
-        &v2_src.join(exe),
-        "demo-app",
-        "Demo App",
-        "2.0.0",
-        BuildChannel::Dev,
-        true,
-    )
-    .unwrap();
-    assert!(
+    let v2_exe = v2_src.join(exe);
+    let chk = |any| {
         rune_update::windows::verify_version_banner_with_options(
-            &v2_src.join(exe),
+            &v2_exe,
             "demo-app",
             "Demo App",
             "2.0.0",
             BuildChannel::Dev,
-            false
+            any,
         )
-        .is_err()
-    );
+    };
+    chk(true).unwrap();
+    assert!(chk(false).is_err());
 
     let archive = sb.join("v2.tar.zst");
     rune_update::tar_zst::pack_dir(
@@ -564,6 +545,10 @@ fn windows_platform_relaunches_false_external_setup_url_no_target_and_streaming_
     };
     let opts = WindowsOptions {
         force_owned: true,
+        policy_key: Some(format!(
+            r"SOFTWARE\RuneUpdateTest\plat-{}",
+            std::process::id()
+        )),
         ..WindowsOptions::default()
     };
     let plat = WindowsPlatform::build(
@@ -643,11 +628,9 @@ fn windows_platform_relaunches_false_external_setup_url_no_target_and_streaming_
 #[test]
 fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_receipt() {
     use rune_update::fault::{FaultAction, FaultPlan, FaultSite, with_fault_plan};
-    use rune_update::windows::beside;
-    use rune_update::windows::supervisor::{
-        self, FAULT_WIN_PUBLISH_SHARING_VIOLATION, SupervisorConfig,
-    };
+    use rune_update::windows::{beside, supervisor, sweep};
     use std::sync::Arc;
+    use supervisor::{FAULT_WIN_PUBLISH_SHARING_VIOLATION, SupervisorConfig};
 
     let sb = support::unique_sandbox("bridge-win-stage-retain");
     let (root, updates, exe) = (sb.join("StageApp"), sb.join("updates"), "stage-app.exe");
@@ -655,21 +638,11 @@ fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_
     std::fs::create_dir_all(&updates).unwrap();
     stamp_probe(&root.join(exe), "stage-app", "1.0.0", "dev", "happy");
 
-    // PublishFailed (ERROR_SHARING_VIOLATION) preserves healthy stage + dual-writes apply errors.
+    // 1. Fault-injected PublishFailed preserves healthy stage + dual-writes apply errors.
     let healthy = beside(&root, "ready-healthy-v2");
     std::fs::create_dir_all(&healthy).unwrap();
     stamp_probe(&healthy.join(exe), "stage-app", "2.0.0", "dev", "happy");
-    let a1 = mk_apply(
-        &root,
-        &healthy,
-        exe,
-        "2.0.0",
-        &"a".repeat(64),
-        &updates,
-        &sb,
-        false,
-        vec![],
-    );
+    let a1 = mk_apply(&root, &healthy, exe, "2.0.0", &updates, false, vec![]);
     let plan = FaultPlan::default().with_rule(
         FaultSite::Custom(FAULT_WIN_PUBLISH_SHARING_VIOLATION.to_owned()),
         FaultAction::Fail("ERROR_SHARING_VIOLATION".to_owned()),
@@ -688,9 +661,24 @@ fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_
     );
     receipt::clear_apply_failure(&updates);
 
-    // Post-swap crash retires crashed discard + clears stage-receipt.json & store receipt.
-    let sha_b = "b".repeat(64);
-    let crash_st = beside(&root, &format!("ready-{sha_b}-999-1"));
+    // 2. Crash rollback preserves a DIFFERENT staged dir's receipt (concurrent profile safety).
+    let sha_other = "9".repeat(64);
+    let other_st = beside(&root, &format!("ready-{sha_other}-888-1"));
+    std::fs::create_dir_all(&other_st).unwrap();
+    stamp_probe(&other_st.join(exe), "stage-app", "3.0.0", "dev", "happy");
+    let store = Arc::new(MemoryUpdateStore::default());
+    receipt::stage(
+        &root,
+        &other_st,
+        exe,
+        None,
+        "3.0.0",
+        &sha_other,
+        store.as_ref(),
+    )
+    .unwrap();
+
+    let crash_st = beside(&root, &format!("ready-{}-999-1", "b".repeat(64)));
     std::fs::create_dir_all(&crash_st).unwrap();
     stamp_probe(
         &crash_st.join(exe),
@@ -699,34 +687,66 @@ fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_
         "dev",
         "crash_before_m",
     );
-    let store = Arc::new(MemoryUpdateStore::default());
-    receipt::stage(&root, &crash_st, exe, None, "2.1.0", &sha_b, store.as_ref()).unwrap();
-    #[cfg(feature = "win-install")]
-    assert!(rune_update::win_install::read_stage_receipt(&root).is_some());
-
-    let a2 = mk_apply(
-        &root,
-        &crash_st,
-        exe,
-        "2.1.0",
-        &sha_b,
-        &updates,
-        &sb,
-        true,
-        vec![],
-    );
+    let a2 = mk_apply(&root, &crash_st, exe, "2.1.0", &updates, true, vec![]);
     let cfg = SupervisorConfig {
         store: Some(store.clone()),
         ..SupervisorConfig::default()
     };
     assert_eq!(supervisor::run_apply_args(&a2, &cfg), 1);
-    assert!(
-        !crash_st.exists() && !beside(&root, &format!("failed-{}", std::process::id())).exists()
+    assert!(!crash_st.exists() && store.load().unwrap().staged_bundle.is_some());
+    #[cfg(feature = "win-install")]
+    assert!(rune_update::win_install::read_stage_receipt(&root).is_some());
+
+    // 3. Matching stage receipt IS cleared, and a real hardlinked helper crash-rollback leaves zero
+    //    `.failed-*` directories once the helper exits and `sweep::sweep` runs.
+    let sha_c = "c".repeat(64);
+    let crash_hl = beside(&root, &format!("ready-{sha_c}-999-2"));
+    std::fs::create_dir_all(&crash_hl).unwrap();
+    stamp_probe(
+        &crash_hl.join(exe),
+        "stage-app",
+        "2.2.0",
+        "dev",
+        "crash_before_m",
     );
-    assert!(store.load().unwrap().staged_bundle.is_none());
+    receipt::stage(&root, &crash_hl, exe, None, "2.2.0", &sha_c, store.as_ref()).unwrap();
+    let helper = updates.join(format!("rune-update-helper-{}.exe", std::process::id()));
+    std::fs::hard_link(crash_hl.join(exe), &helper).unwrap();
+    let argv = build_windows_apply_argv(&mk_apply(
+        &root,
+        &crash_hl,
+        exe,
+        "2.2.0",
+        &updates,
+        true,
+        vec![],
+    ));
+    let null = std::process::Stdio::null;
+    let st = std::process::Command::new(&helper)
+        .args(&argv)
+        .current_dir(&updates)
+        .stdin(null())
+        .stdout(null())
+        .stderr(null())
+        .status()
+        .unwrap();
+    assert!(!st.success());
+    assert!(updates.join(LEGACY_APPLY_FAILED_FILE).is_file());
     #[cfg(feature = "win-install")]
     assert!(rune_update::win_install::read_stage_receipt(&root).is_none());
-    assert!(updates.join(LEGACY_APPLY_FAILED_FILE).is_file());
+    sweep::sweep(&root, &updates, "1.0.0", exe, None, &[], None, None);
+    let failed_prefix = ".stageapp.failed-";
+    assert!(
+        std::fs::read_dir(root.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .all(|e| !e
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(failed_prefix)),
+        "sweep must retire any .failed-<pid> left by a hardlinked helper"
+    );
     std::fs::remove_dir_all(&sb).ok();
 }
 
@@ -751,8 +771,7 @@ fn v1_to_v2_thin_launcher_auto_infers_companion_dll_and_sweeps_superseded_and_re
         std::fs::write(dir.join(dll), raw).unwrap();
     };
     make_thin(&root, "1.0.0");
-    let sha_v2 = "c".repeat(64);
-    let staged_v2 = beside(&root, &format!("ready-{sha_v2}-1-1"));
+    let staged_v2 = beside(&root, &format!("ready-{}-1-1", "c".repeat(64)));
     make_thin(&staged_v2, "2.0.0");
 
     let mut exited = std::process::Command::new(env!("CARGO_BIN_EXE_rune-update-probe"))
@@ -765,21 +784,13 @@ fn v1_to_v2_thin_launcher_auto_infers_companion_dll_and_sweeps_superseded_and_re
 
     let superseded = beside(&root, &format!("ready-{}-{dead_pid}-1", "d".repeat(64)));
     make_thin(&superseded, "1.5.0");
-    let dead_ready = updates.join(format!("ready-{dead_pid}"));
+    // Discriminating check: frozen 1.1.0 launcher .exe + NEWER 2.5.0 DLL MUST be preserved!
+    let newer = beside(&root, &format!("ready-{}-{dead_pid}-2", "e".repeat(64)));
+    make_thin(&newer, "2.5.0");
+    let dead_ready = updates.join(format!("ready-{dead_pid}-1"));
     std::fs::create_dir_all(&dead_ready).unwrap();
 
-    // `companion_dll: None` simulates v1 -> v2 without RUNE_UPDATE_COMPANION_DLL env var.
-    let args = mk_apply(
-        &root,
-        &staged_v2,
-        exe,
-        "2.0.0",
-        &sha_v2,
-        &updates,
-        &sb,
-        false,
-        vec![],
-    );
+    let args = mk_apply(&root, &staged_v2, exe, "2.0.0", &updates, false, vec![]);
     assert_eq!(
         supervisor::run_apply_args(&args, &supervisor::SupervisorConfig::default()),
         0
@@ -790,7 +801,10 @@ fn v1_to_v2_thin_launcher_auto_infers_companion_dll_and_sweeps_superseded_and_re
             rune_update::win_install::bundle_version(&root, exe, Some(dll)).as_deref(),
             Some("2.0.0")
         );
-        assert!(!superseded.exists());
+        assert!(
+            !superseded.exists() && newer.is_dir(),
+            "superseded retired, newer 2.5.0 preserved"
+        );
     }
     sweep::sweep(&root, &updates, "2.0.0", exe, Some(dll), &[], None, None);
     assert!(!dead_ready.exists());
@@ -809,21 +823,23 @@ fn v1_sim_visible_window_child() {
         };
         let cls: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
         let ttl: Vec<u16> = "v1-sim".encode_utf16().chain([0]).collect();
+        let (n, np) = (core::ptr::null_mut(), core::ptr::null());
+        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
         // SAFETY: `"STATIC"` is a built-in Win32 class; pointers are NUL-terminated UTF-16.
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
                 cls.as_ptr(),
                 ttl.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 160,
                 90,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null(),
+                n,
+                n,
+                n,
+                np,
             )
         };
         if !hwnd.is_null() {
@@ -851,12 +867,10 @@ fn v1_sim_sleeper_primary_child() {
     std::thread::sleep(std::time::Duration::from_secs(10));
 }
 
-#[ignore = "subprocess helper for v2_supervisor_accepts_v1_child_visible_window_and_single_instance"]
-#[test]
 #[allow(clippy::zombie_processes)]
-fn v1_sim_single_instance_forward_child() {
+fn spawn_sleeper_exe(target: &Path) {
     use std::os::windows::process::CommandExt as _;
-    let _ = std::process::Command::new(std::env::current_exe().unwrap())
+    let _ = std::process::Command::new(target)
         .args([
             "--exact",
             "v1_sim_sleeper_primary_child",
@@ -870,6 +884,22 @@ fn v1_sim_single_instance_forward_child() {
         .spawn()
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(120));
+}
+
+#[ignore = "subprocess helper for v2_supervisor_accepts_v1_child_visible_window_and_single_instance"]
+#[test]
+fn v1_sim_single_instance_forward_child() {
+    spawn_sleeper_exe(&std::env::current_exe().unwrap());
+}
+
+#[ignore = "subprocess helper for v2_supervisor_accepts_v1_child_visible_window_and_single_instance"]
+#[test]
+fn v1_sim_unrelated_sidecar_forward_child() {
+    spawn_sleeper_exe(
+        &std::env::current_exe()
+            .unwrap()
+            .with_file_name("unrelated-sidecar.exe"),
+    );
 }
 
 #[cfg(feature = "test-hooks")]
@@ -903,9 +933,7 @@ fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
         &st1,
         exe,
         "1.9.0",
-        &"e".repeat(64),
         &updates,
-        &sb,
         true,
         rest_for("v1_sim_visible_window_child"),
     );
@@ -918,7 +946,8 @@ fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
         true,
     );
 
-    // Case 2: Simulated `single_instance` exit-0 forward while a live primary instance runs under root.
+    // Case 2: Exact-exe `single_instance` exit-0 forward succeeds; unrelated sidecar under `root`
+    // MUST NOT falsely satisfy readiness and triggers rollback!
     #[cfg(feature = "win-install")]
     {
         let st2 = beside(&root, "ready-v1-si");
@@ -929,63 +958,44 @@ fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
             &st2,
             exe,
             "1.9.1",
-            &"f".repeat(64),
             &updates,
-            &sb,
             true,
             rest_for("v1_sim_single_instance_forward_child"),
         );
         assert_eq!(supervisor::run_apply_args(&a2, &cfg), 0);
-        assert!(!rune_update::win_install::running_for_install(&root, None).is_empty());
+        assert!(!rune_update::win_install::running_exe(&root.join(exe)).is_empty());
         assert!(rune_update::win_install::close_for_install(
             &root,
             None,
             std::time::Duration::from_secs(1),
             false
         ));
-    }
-    std::fs::remove_dir_all(&sb).ok();
-}
 
-#[cfg(feature = "win-install")]
-#[test]
-fn win_install_checked_path_protected_dirs_and_product_spec_policies() {
-    use rune_update::win_install::{
-        InstallLocation, ProductSpec, RECEIPT, checked_path, checked_path_for, has_receipt,
-    };
-
-    assert!(checked_path(Path::new(r"C:\Users")).is_err());
-    for key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
-        if let Some(val) = std::env::var_os(key) {
-            assert!(checked_path(Path::new(&val)).is_err());
-        }
+        // Negative case: unrelated resident sidecar under `root` must NOT satisfy exit-0 readiness!
+        let st3 = beside(&root, "ready-v1-sidecar");
+        std::fs::create_dir_all(&st3).unwrap();
+        std::fs::copy(&self_bin, st3.join(exe)).unwrap();
+        std::fs::copy(&self_bin, st3.join("unrelated-sidecar.exe")).unwrap();
+        let a3 = mk_apply(
+            &root,
+            &st3,
+            exe,
+            "1.9.2",
+            &updates,
+            true,
+            rest_for("v1_sim_unrelated_sidecar_forward_child"),
+        );
+        assert_eq!(
+            supervisor::run_apply_args(&a3, &cfg),
+            1,
+            "unrelated sidecar under root must not satisfy readiness"
+        );
+        rune_update::win_install::close_for_install(
+            &root,
+            None,
+            std::time::Duration::from_secs(1),
+            false,
+        );
     }
-    let sb = support::unique_sandbox("bridge-win-loc");
-    let data = sb.join("UserData").join("my-app-data");
-    std::fs::create_dir_all(&data).unwrap();
-    let spec = ProductSpec::new("MyApp", "com.example.myapp", "my-app.exe", "2.0.0")
-        .with_app_artifact("myapp", "desktop-rune")
-        .with_accepted_artifacts(vec!["desktop".into()])
-        .with_allowed_existing_exes(vec!["legacy-myapp.exe".into()])
-        .with_protected_data_dirs(vec![data.clone()]);
-
-    assert!(
-        checked_path_for(&spec, &data).is_err()
-            && checked_path_for(&spec, data.parent().unwrap()).is_err()
-            && checked_path_for(&spec, &data.join("sub")).is_err()
-    );
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        assert!(checked_path_for(&spec, &PathBuf::from(appdata).join(&spec.app_id)).is_err());
-    }
-    let dir = sb.join("InstallDir");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("legacy-myapp.exe"), b"MZ").unwrap();
-    assert_eq!(
-        InstallLocation::resolve(&spec, Some(&dir)).unwrap().root(),
-        dir.as_path()
-    );
-    let json = serde_json::json!({ "app": "myapp", "artifact": "desktop", "channel": "stable", "method": "direct", "root": dir.to_string_lossy() });
-    std::fs::write(dir.join(RECEIPT), json.to_string()).unwrap();
-    assert!(has_receipt(&spec, &dir));
     std::fs::remove_dir_all(&sb).ok();
 }

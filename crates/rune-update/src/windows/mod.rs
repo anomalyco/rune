@@ -273,21 +273,23 @@ impl WindowsPlatform {
         .map(Some)
     }
 
-    fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> String {
+    fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
         let setup_slug = format!("{}-setup", windows_target_prefix());
         if let Some(url) = self
             .engine
             .external_download_url(&setup_slug)
-            .filter(|u| !u.trim().is_empty())
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
         {
-            return url;
+            return Some(url);
         }
         if let Some(ref url) = self.external_installer_url {
-            return url.clone();
+            return Some(url.clone());
         }
         self.engine
             .external_download_url_for(cand, &setup_slug, true)
-            .unwrap_or_default()
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
     }
 
     pub(super) fn verify_dir(&self, app: &Path) -> Result<(), String> {
@@ -402,14 +404,19 @@ impl Platform for WindowsPlatform {
                 if let Ok(mut slot) = self.found.lock() {
                     *slot = Some(*cand);
                 }
+                let missing_url = || {
+                    format!(
+                        "no external installer download URL available for target {}-setup",
+                        windows_target_prefix()
+                    )
+                };
                 match delivery {
                     DeliveryMode::AlreadyInstalled => Ok(Some(Target::Installed(version))),
                     DeliveryMode::ExternalDownload { url } => {
-                        let resolved = if url.trim().is_empty() {
-                            external_url
-                        } else {
-                            url
-                        };
+                        let resolved = Some(url.trim().to_owned())
+                            .filter(|u| !u.is_empty())
+                            .or(external_url)
+                            .ok_or_else(missing_url)?;
                         Ok(Some(Target::External {
                             version,
                             url: resolved,
@@ -417,10 +424,8 @@ impl Platform for WindowsPlatform {
                     }
                     DeliveryMode::InAppRestart => {
                         if !self.owned || check_replaceable(&self.root).is_err() {
-                            return Ok(Some(Target::External {
-                                version,
-                                url: external_url,
-                            }));
+                            let url = external_url.ok_or_else(missing_url)?;
+                            return Ok(Some(Target::External { version, url }));
                         }
                         Ok(Some(Target::Restart(version)))
                     }
@@ -442,23 +447,37 @@ impl Platform for WindowsPlatform {
             .as_ref()
             .ok_or_else(|| "Update candidate carries no downloadable payload".to_owned())?;
         let primary_sha = payload.checksum.to_hex();
-        let fallback_sha = cand.fallback.as_ref().map(|fb| fb.checksum.to_hex());
+        let verified_fallback_sha = || -> Option<String> {
+            let fb = cand.fallback.as_ref()?;
+            let fallback_key = cand
+                .fallback_target_key
+                .as_deref()
+                .unwrap_or(&cand.target_key);
+            self.engine
+                .verify_fallback_payload(&cand, fallback_key, fb)
+                .ok()
+                .map(|()| fb.checksum.to_hex())
+        };
 
         // Fast path 1: already staged in memory for this exact release & verified on disk.
         if let Some(st) = self.staged.lock().ok().and_then(|s| s.clone())
             && st.version == cand.offer.version
-            && (st.sha256 == primary_sha || fallback_sha.as_deref() == Some(st.sha256.as_str()))
             && st.dir.is_dir()
             && self.verify_quick(&st.dir).is_ok()
         {
-            if self.config.prewarm {
-                first_start(&st.dir.join(&self.exe_name));
+            let primary_hit = st.sha256.eq_ignore_ascii_case(&primary_sha);
+            let fallback_hit = !primary_hit
+                && verified_fallback_sha().is_some_and(|fb| st.sha256.eq_ignore_ascii_case(&fb));
+            if primary_hit || fallback_hit {
+                if self.config.prewarm {
+                    first_start(&st.dir.join(&self.exe_name));
+                }
+                self.run_sweep(Some((&st.dir, &st.version)));
+                return Ok(());
             }
-            self.run_sweep(Some((&st.dir, &st.version)));
-            return Ok(());
         }
 
-        // Fast path 2: persisted staged receipt on disk matches primary or fallback payload.
+        // Fast path 2: persisted staged receipt on disk matches primary or verified fallback.
         let matched_persisted = receipt::staged_dir_if_matches(
             &self.root,
             &self.exe_name,
@@ -469,16 +488,16 @@ impl Platform for WindowsPlatform {
         )
         .map(|d| (d, primary_sha.clone()))
         .or_else(|| {
-            let fb_sha = fallback_sha.as_deref()?;
+            let fb_sha = verified_fallback_sha()?;
             receipt::staged_dir_if_matches(
                 &self.root,
                 &self.exe_name,
                 self.config.companion_dll.as_deref(),
                 &cand.offer.version,
-                fb_sha,
+                &fb_sha,
                 self.store.as_ref(),
             )
-            .map(|d| (d, fb_sha.to_owned()))
+            .map(|d| (d, fb_sha))
         });
         if let Some((staged_dir, matched_sha)) = matched_persisted {
             self.verify_quick(&staged_dir)?;
@@ -553,8 +572,7 @@ impl Platform for WindowsPlatform {
 
     fn fallback_download_url(&self) -> Option<String> {
         let found = self.found.lock().ok().and_then(|s| s.clone());
-        let url = self.resolve_external_url(found.as_ref());
-        (!url.is_empty()).then_some(url)
+        self.resolve_external_url(found.as_ref())
     }
 
     fn take_last_error(&self) -> Option<String> {

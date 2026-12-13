@@ -84,6 +84,23 @@ pub fn installed(store: &dyn UpdateStore) -> Option<Release> {
     serde_json::from_value(val).ok()
 }
 
+/// Clears the staged bundle receipt in `store` and its matching on-disk `.<folder>.stage-receipt.json`
+/// only when the recorded stage directory matches `only_if_dir` (ASCII case-insensitive).
+pub fn clear_stage_if_dir(root: &Path, store: &dyn UpdateStore, only_if_dir: &str) {
+    if staged(store)
+        .and_then(|r| r.staged_dir_name(root))
+        .is_some_and(|dir| dir.eq_ignore_ascii_case(only_if_dir))
+        && let Ok(mut data) = store.load()
+    {
+        data.staged_bundle = None;
+        store.save(&data).ok();
+    }
+    #[cfg(feature = "win-install")]
+    crate::win_install::clear_stage_receipt(root, Some(only_if_dir));
+    #[cfg(not(feature = "win-install"))]
+    let _ = (root, only_if_dir);
+}
+
 /// Clears the staged bundle receipt in `store` and its matching on-disk `.<folder>.stage-receipt.json`.
 pub fn clear_stage(root: &Path, store: &dyn UpdateStore) {
     let prev_dir = staged(store).and_then(|r| r.staged_dir_name(root));

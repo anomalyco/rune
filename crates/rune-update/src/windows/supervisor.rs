@@ -34,7 +34,7 @@ use crate::handoff::windows::{HandoffEffect, HandoffEvent, HandoffState, Publish
 use crate::store::UpdateStore;
 
 pub use super::handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
-use super::handoff_spawn::{ReadyToken, prepare_ready_dir, spawn_app, wait_new_ready};
+use super::handoff_spawn::{ReadyDirGuard, prepare_ready_dir, spawn_app, wait_new_ready};
 use super::receipt::ApplyLog;
 use super::txf::Mode;
 use super::{beside, bundle, plain, receipt, sweep};
@@ -162,7 +162,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
     };
 
     let old_dir = beside(&args.root, &format!("old-{}", std::process::id()));
-    let mut state: HandoffState<SwapToken, Child, ReadyToken> = HandoffState::Init;
+    let mut state: HandoffState<SwapToken, Child, ReadyDirGuard> = HandoffState::Init;
     let mut event = HandoffEvent::Start {
         relaunch: args.relaunch,
     };
@@ -234,28 +234,32 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     }
                 }
             }
-            HandoffEffect::SpawnNew => {
-                let ready_token = prepare_ready_dir(&args.updates);
-                match spawn_app(args, Some(&ready_token.ready_dir), &log) {
+            HandoffEffect::SpawnNew => match prepare_ready_dir(&args.updates) {
+                Ok(ready_guard) => match spawn_app(args, Some(&ready_guard.ready_dir), &log) {
                     Ok(child) => {
                         event = HandoffEvent::Spawned {
                             child,
-                            ready_pipe: ready_token,
+                            ready_pipe: ready_guard,
                         };
                     }
                     Err(reason) => {
-                        drop(ready_token);
+                        drop(ready_guard);
                         log.line(&reason);
                         event = HandoffEvent::SpawnFailed(reason);
                     }
+                },
+                Err(reason) => {
+                    log.line(&reason);
+                    event = HandoffEvent::SpawnFailed(reason);
                 }
-            }
+            },
             HandoffEffect::WaitNewReady { timeout } => {
                 let ready_budget = resolve_ready_timeout(&effective_cfg, timeout);
+                let expected_exe = args.root.join(&args.exe);
                 let result = match &mut state {
                     HandoffState::WaitingNewReady {
                         child, ready_pipe, ..
-                    } => wait_new_ready(child, &ready_pipe.ready_dir, &args.root, ready_budget),
+                    } => wait_new_ready(child, &ready_pipe.ready_dir, &expected_exe, ready_budget),
                     _ => Err("missing child handle during WaitNewReady".to_owned()),
                 };
                 match result {
@@ -285,6 +289,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 match rollback_published(
                     &args.root,
                     &old_dir,
+                    &args.staged,
                     &args.exe,
                     effective_cfg.store.as_deref(),
                     &log,
@@ -446,12 +451,13 @@ fn retire_staged_if_safe(root: &Path, staged: &Path, exe_name: &str, log: &Apply
     }
 }
 
-/// Restores `old_dir` back into `root`, retires the crashed replacement bundle (`discard`), and
-/// clears `.<root>.stage-receipt.json` (plus store staged receipt when present) so a broken build
-/// never loops back into `staged`.
+/// Restores `old_dir` back into `root`, retires the crashed replacement bundle (`discard`,
+/// leaving `.failed-<pid>` for the next `sweep` if mapped by a hardlinked helper), and clears
+/// `.<root>.stage-receipt.json` + store staged receipt ONLY when they reference `failed_stage`.
 fn rollback_published(
     root: &Path,
     old_dir: &Path,
+    failed_stage: &Path,
     exe_name: &str,
     store: Option<&dyn UpdateStore>,
     log: &ApplyLog,
@@ -468,14 +474,20 @@ fn rollback_published(
                 if discard.exists() {
                     match plain::retire_retrying(&discard, Some(exe_name)) {
                         Ok(_) => log.line("retired crashed replacement bundle"),
-                        Err(e) => log.line(&format!("could not retire crashed bundle: {e}")),
+                        Err(e) => log.line(&format!(
+                            "crashed bundle kept as {} for next sweep: {e}",
+                            discard.display()
+                        )),
                     }
                 }
-                if let Some(store) = store {
-                    receipt::clear_stage(root, store);
+                if let Some(stage_name) = failed_stage.file_name().and_then(|n| n.to_str()) {
+                    if let Some(store) = store {
+                        receipt::clear_stage_if_dir(root, store, stage_name);
+                    } else {
+                        #[cfg(feature = "win-install")]
+                        crate::win_install::clear_stage_receipt(root, Some(stage_name));
+                    }
                 }
-                #[cfg(feature = "win-install")]
-                crate::win_install::clear_stage_receipt(root, None);
                 return Ok(());
             }
             Err((e, _)) if attempt + 1 < 32 => {
