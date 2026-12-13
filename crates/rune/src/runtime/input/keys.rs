@@ -117,7 +117,9 @@ impl RuntimeCore {
         self.kbd.disarm_direction_chord();
         one.key_repeat = repeat;
         let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
-        if focus::navigates(ev) { self.kbd.focus.step(focus_machine::FocusEvent::Navigated); }
+        if !(one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()) && focus::navigates(ev) {
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
+        }
         // With no focused element, app-owned navigation (e.g. a toolbar)
         // gets first refusal before Rune starts a new Tab traversal.
         let app_first = self.kbd.focus.path().is_none();
@@ -250,8 +252,10 @@ impl RuntimeCore {
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
         let mac = key_platform == crate::KeyPlatform::Mac;
+        let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
-        if ev.key == crate::edit::Key::Tab
+        if !ext_mod
+            && ev.key == crate::edit::Key::Tab
             && !ev.mods.cmd
             && !ev.mods.alt
             && !ev.mods.ctrl
@@ -267,19 +271,22 @@ impl RuntimeCore {
                 return Handled;
             }
         }
-        match self.focus_key(app, ev, shown, layer_scope, one) {
-            focus::FocusKeyOutcome::Handled => return Handled,
-            focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
-            focus::FocusKeyOutcome::Ignored => {}
+        if !ext_mod {
+            match self.focus_key(app, ev, shown, layer_scope, one) {
+                focus::FocusKeyOutcome::Handled => return Handled,
+                focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
+                focus::FocusKeyOutcome::Ignored => {}
+            }
         }
-        if ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.queue_paste_request(Some(target));
             one.local_only = true;
             return Handled;
         }
-        if let Some(cmd) = ev.edit_command_on(key_platform).filter(|c| matches!(c, 'c' | 'x'))
+        if !ext_mod
+            && let Some(cmd) = ev.edit_command_on(key_platform).filter(|c| matches!(c, 'c' | 'x'))
             && self.copy_or_cut_focused(app, cmd == 'x', one)
         {
             if cmd == 'c' { one.local_only = true; }
@@ -292,14 +299,14 @@ impl RuntimeCore {
             return Handled;
         }
         let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
-            || (matches!(&ev.key, crate::edit::Key::Text(_))
-                && (one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()))
+            || (ext_mod && matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)))
         {
             false
-        } else if ev.control_binding_on(key_platform).is_some() {
+        } else if !ext_mod && ev.control_binding_on(key_platform).is_some() {
             true
-        } else if matches!(&ev.key, crate::edit::Key::Command(_))
-            || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some())
+        } else if !ext_mod
+            && (matches!(&ev.key, crate::edit::Key::Command(_))
+                || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some()))
         {
             match ev.edit_command_on(key_platform) {
                 Some('a') => true,
@@ -368,13 +375,14 @@ impl RuntimeCore {
     ) -> input::KeyOutcome {
         use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let key_platform = self.kbd.key_platform;
+        let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;
         }
         if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, true) { return Handled; }
         one.physical_key = None;
-        if ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;
             return Handled;
