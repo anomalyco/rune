@@ -491,7 +491,7 @@ impl RuntimeCore {
                 let margin_basis = (width - c_inset[0] - c_inset[2]).max(0.0);
                 let mut needs_margins = !stack.margins.is_empty();
                 if !needs_margins {
-                    let mut prev_y1 = None;
+                    let mut prev_y1: Option<f32> = None;
                     for j in ci + 1..present_len {
                         let Some(p) = all_nodes[j].parent() else { break };
                         if p < ci { break; }
@@ -504,7 +504,7 @@ impl RuntimeCore {
                             break;
                         }
                         if let Some(y1) = prev_y1
-                            && ((all_nodes[j].target[1] - y1) - stack.gap).abs() > 1e-4
+                            && ((all_nodes[j].target[1] - y1) - stack.gap).abs() > 1e-4_f32
                         {
                             needs_margins = true;
                             break;
