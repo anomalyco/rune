@@ -108,3 +108,30 @@ fn project_guards_zero_wire_sizes_without_nan_and_translates_endpoints() {
         assert!((points[2][0] - frames[1][0]).abs() < 1e-4 && (points[2][1] - frames[1][1]).abs() < 1e-4);
     }
 }
+
+#[test]
+fn a_detour_keeps_its_dashes_on_their_side_of_the_cut_and_its_heads_on_the_ports() {
+    // The label is on a bypass lane; after its gap a pair of dashes doubles back
+    // close to the source, with another gap between them. Only the target moves.
+    let mut shape = Shape::new()
+        .stroke([[10.0, 5.0], [13.0, 5.0]], 1.5, Color::WHITE)
+        .stroke([[35.0, 40.0], [38.0, 40.0]], 1.5, Color::WHITE)
+        .stroke([[12.0, 25.0], [15.0, 25.0]], 1.5, Color::WHITE)
+        .stroke([[90.0, 5.0], [93.0, 5.0]], 1.5, Color::WHITE)
+        .fill([[100.0, 5.0], [92.0, 2.0], [92.0, 8.0]], Color::WHITE)
+        .fill([[10.0, 5.0], [18.0, 2.0], [18.0, 8.0]], Color::WHITE)
+        .fill([[40.0, 35.0], [60.0, 35.0], [60.0, 45.0]], Color::WHITE);
+    let ports = [[0.0, 0.0, 10.0, 10.0], [100.0, 0.0, 10.0, 10.0], [40.0, 35.0, 20.0, 10.0]];
+    let mut frames = ports;
+    frames[1][0] += 50.0;
+    super::project_route(&mut shape.ops, ports, frames, 2..5);
+    let point = |i: usize| match &shape.ops[i] {
+        Op::Stroke { points, .. } | Op::Fill { points, .. } => points[0],
+        _ => unreachable!(),
+    };
+    assert_eq!(point(1), [35.0, 40.0]);
+    assert!(point(2)[0] > 12.0, "the far dash must follow the target, not the nearer source");
+    assert_eq!(point(4), [150.0, 5.0]);
+    assert_eq!(point(5), [10.0, 5.0]);
+    assert_eq!(point(6), [40.0, 35.0]);
+}

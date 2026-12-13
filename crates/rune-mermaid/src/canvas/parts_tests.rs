@@ -325,3 +325,32 @@ fn widening_a_node_does_not_squeeze_the_cut_around_its_edge_label() {
     }
     assert!(find(&rt, "n:B").unwrap().rect[2] > initial + 40.0);
 }
+
+#[test]
+fn labelled_connector_draws_across_the_gap_only_after_the_near_run() {
+    let mut rt = Runtime::new(("flowchart LR\n  A ~~~ B\n".into(), false), tagged,
+        (920.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.0 = "flowchart LR\n  A -->|begin| B\n".into());
+    let mut saw_partial = false;
+    let mut reached_end = false;
+    for tick in 0..75 {
+        rt.frame(1.0 / 120.0);
+        let tag = find(&rt, "e:A>B.t0").unwrap();
+        let [x, _, w, _] = tag.rect;
+        let mut near_end = f32::NEG_INFINITY;
+        let mut far = false;
+        for [a, _, b, _] in green_lines(&rt) {
+            if a.min(b) > x + w {
+                far = true;
+            } else {
+                near_end = near_end.max(a.max(b));
+            }
+        }
+        let near_done = near_end >= x - 5.0 * tag.scale - 1.0;
+        assert!(!far || near_done, "tick {tick}: the far run drew before the near one reached the label");
+        saw_partial |= near_end.is_finite() && !near_done;
+        reached_end |= far;
+    }
+    assert!(saw_partial && reached_end);
+}
