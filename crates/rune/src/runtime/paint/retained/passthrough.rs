@@ -370,7 +370,7 @@ impl RuntimeCore {
                     let mut keep_ok = intact
                         && rec.keep
                         && (rec.range_mask & dropped_mask) == 0
-                        && self.paint.seen.get(j);
+                        && self.paint.seen.get(j).copied().unwrap_or(false);
                     if keep_ok {
                         let rec_end = (rec.end as usize).min(hi);
                         if rec_end <= j
