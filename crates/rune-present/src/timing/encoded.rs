@@ -106,7 +106,8 @@ macro_rules! getters {
 }
 
 impl FrameEncoded {
-    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
+    /// The window's key (`WindowSpec::new`, `App::window_key`, or `WebIsland::new`; defaults to
+    /// `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }

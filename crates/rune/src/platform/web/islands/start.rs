@@ -347,6 +347,7 @@ impl IslandManager {
                 let h = {
                     let _island = target_ref.enter();
                     let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::View);
+                    let _startup = observability.scope_stages(None);
                     app.content_height()
                 };
                 app.rt_mut().set_viewport((w, h), scale);

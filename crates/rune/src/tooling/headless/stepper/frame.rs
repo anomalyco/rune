@@ -74,7 +74,7 @@ impl<S: 'static> HeadlessStepper<S> {
             }
         }
         if is_first_frame && let Some(mut on_ready) = self.on_ready.take() {
-            let handle = crate::WindowHandle::new("main");
+            let handle = crate::WindowHandle::new(&self.window_key);
             on_ready(&handle);
         }
         (settle_passes, settled)

@@ -78,7 +78,8 @@ impl LaunchConfig {
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let config = LaunchConfig::for_app(&app);
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, config)
+    let key = app.primary_window_key().to_owned();
+    run_configured(Box::new(move |_| vec![WindowSpec::from_app(key, app).into()]), args, config)
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {

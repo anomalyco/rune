@@ -215,13 +215,22 @@ impl ApplicationHandler<Wake> for Browser {
         let fonts_empty = app.font_urls.is_empty();
         let fonts = (!fonts_empty)
             .then(|| app.font_urls.iter().map(|url| (url.clone(), platform::fetch_bytes(url))).collect::<Vec<_>>());
+        let font_key = (!fonts_empty).then(|| app.window_key.clone());
         self.window = Some(window);
         let eager_gen = super::page_fonts::begin_eager_batch();
         if let Some(fonts) = fonts {
             let (slot, proxy, shared) = (self.fonts.clone(), self.proxy.clone(), self.shared.clone());
             let share = !self.document;
             wasm_bindgen_futures::spawn_local(async move {
-                let Some(loaded) = super::page_fonts::load_eager_fonts(fonts, share, eager_gen, &shared.quitting).await else {
+                let Some(loaded) = super::page_fonts::load_eager_fonts(
+                    fonts,
+                    share,
+                    eager_gen,
+                    &shared.quitting,
+                    font_key.as_deref(),
+                )
+                .await
+                else {
                     return;
                 };
                 if shared.quitting.load(Ordering::Acquire) {

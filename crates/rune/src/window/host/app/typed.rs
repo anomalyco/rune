@@ -173,11 +173,12 @@ impl<S: 'static> TypedWindowApp<S> {
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let dev_state = app.dev_state.take();
+        let window_key = app.primary_window_key().to_owned();
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         let shared_state = app.shared_state.take();
         let (spec, state, shared, runtime) = app.into_parts(None);
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
-        rt.core_mut().set_window_key(Some("main"));
+        rt.core_mut().set_window_key(Some(&window_key));
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         let mut rt = match shared_state {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, waker.clone(), shared_defaults.clone()),

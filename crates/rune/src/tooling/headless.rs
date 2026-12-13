@@ -166,6 +166,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
     crate::render::discard_prewarm();
     let _opened = OpenedGuard::new();
+    let primary_key = app.primary_window_key().to_owned();
     if app.windows.is_empty() && !app.has_pending_headless_overlays() && args.desktop.is_none() {
         let scale = args.scale.unwrap_or(2.0);
         let script = try_read_script(&args).map_err(StartError::Headless)?;
@@ -174,21 +175,21 @@ pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) 
         crate::window::displays::remember(&displays);
         if args.list_windows {
             if args.scene.is_some() {
-                let main = crate::WindowSpec::from_app("main", app).into();
+                let main = crate::WindowSpec::from_app(primary_key, app).into();
                 list_windows_with_scene(vec![main], &args, scale)?;
             } else {
-                println!("main");
+                println!("{primary_key}");
             }
             #[cfg(not(target_arch = "wasm32"))]
             signal_process_headless_ready();
             return Ok(());
         }
         let options = app.window_options.clone();
-        return headless_window_spec_keyed("main".into(), app, options, None, false, args, scale);
+        return headless_window_spec_keyed(primary_key, app, options, None, false, args, scale);
     }
     let windows = std::mem::take(&mut app.windows);
     let accessory = app.accessory;
-    let main = crate::WindowSpec::from_app("main", app).into();
+    let main = crate::WindowSpec::from_app(primary_key, app).into();
     try_headless_multi(main, windows, args, accessory)
 }
 
@@ -304,9 +305,10 @@ pub(crate) fn list_windows_with_scene(windows: Vec<crate::AnyWindowSpec>, args: 
 
 #[cfg(test)]
 pub(crate) fn headless_configured<S: 'static>(app: crate::app::App<S>, args: Args, transparent: bool) {
+    let primary_key = app.primary_window_key().to_owned();
     let options = crate::WindowOptions { transparent, ..app.window_options.clone() };
     let scale = args.scale.unwrap_or(2.0);
-    if let Err(error) = headless_window_spec_keyed("main".into(), app, options, None, false, args, scale) {
+    if let Err(error) = headless_window_spec_keyed(primary_key, app, options, None, false, args, scale) {
         panic!("{}", error.message());
     }
 }
