@@ -486,3 +486,54 @@ mod gpu_reconcile {
         );
     }
 }
+
+#[test]
+fn uncertifiable_scroll_chrome_routes_directly_to_passthrough_without_retry() {
+    fn scaled_outer_view(bar: &Rc<TestNativeBar>, _: &mut Cx<Rc<TestNativeBar>>) -> El {
+        let vp = col()
+            .key("vp")
+            .absolute(16.0, 20.0)
+            .size(200.0, 140.0)
+            .fill(BOX_BG)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24usize).map(|i| {
+                el().key(format!("r-{i}"))
+                    .w_full()
+                    .h(24.0)
+                    .child(text(format!("Line {i:02}")).color(Color::WHITE))
+            }))
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
+            ));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(attach_test_bar(vp, bar.clone()).scale(0.95))
+    }
+
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(bar, scaled_outer_view, (260.0, 190.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(9)).is_none(),
+        "scaled outer scroll_chrome container must pass through instead of capturing eligible content"
+    );
+    let bridge = rt.core().paint.present.as_deref().expect("present bridge active");
+    assert!(
+        bridge.fallback_fresh_ids.is_empty(),
+        "pre-paint scroll_chrome passthrough must not trigger post-paint fallback retries: {:?}",
+        bridge.fallback_fresh_ids
+    );
+    let vp_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("vp"))
+        .expect("vp node");
+    assert_eq!(
+        rt.core().paint.keep.recs[vp_idx].capture_slot,
+        super::keep::BASE_CAPTURE_SLOT,
+        "passthrough scrollport must stay on BASE_CAPTURE_SLOT = 0"
+    );
+}
