@@ -14,6 +14,176 @@ pub use reports::{FrameReports, SavedAttempt};
 /// `App::on_frame_encoded`'s hook.
 pub type OnFrameEncoded = Box<dyn FnMut(&FrameEncoded)>;
 
+/// One asynchronously completed scanout/present timing sample correlated to its `FrameEncoded::seq`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CompletedPresentTime {
+    /// Per-window frame sequence number matching [`FrameEncoded::seq`].
+    pub seq: u64,
+    /// Elapsed microseconds between consecutive presented frames on screen (`None` for the first
+    /// frame or after a cadence gap).
+    pub present_dt_us: Option<u32>,
+    /// Signed microseconds by which actual scanout lagged (positive) or beat (negative) the
+    /// paced target timestamp (`presents_at`), when both are known.
+    pub target_lag_us: Option<i32>,
+}
+
+/// Canonical execution path taken by a frame attempt on the UI/render pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FrameExecPath {
+    #[default]
+    Unknown = 0,
+    PoseOnly = 1,
+    PoseArm = 2,
+    LoopOnly = 3,
+    IdlePaintSkip = 4,
+    ShapeSplice = 5,
+    RetainedSplice = 6,
+    PaintKeep = 7,
+    Commit = 8,
+    DoubleBuildShape = 9,
+    RetainedRetry = 10,
+    DragResizeSync = 11,
+    CpuFirst = 12,
+    QuietUnchanged = 13,
+    SkippedTimeout = 14,
+    SkippedSlotBusy = 15,
+    SkippedDrawableNil = 16,
+    SkippedCovered = 17,
+    SkippedSurface = 18,
+}
+
+impl FrameExecPath {
+    /// Total number of distinct [`FrameExecPath`] variants.
+    pub const COUNT: usize = 19;
+
+    /// Canonical wire names matching discriminant order (`0..COUNT`).
+    pub const NAMES: [&'static str; Self::COUNT] = [
+        "unknown",
+        "pose_only",
+        "pose_arm",
+        "loop_only",
+        "idle_paint_skip",
+        "shape_splice",
+        "retained_splice",
+        "paint_keep",
+        "commit",
+        "double_build_shape",
+        "retained_retry",
+        "drag_resize_sync",
+        "cpu_first",
+        "quiet_unchanged",
+        "skipped_timeout",
+        "skipped_slot_busy",
+        "skipped_drawable_nil",
+        "skipped_covered",
+        "skipped_surface",
+    ];
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PoseOnly,
+            2 => Self::PoseArm,
+            3 => Self::LoopOnly,
+            4 => Self::IdlePaintSkip,
+            5 => Self::ShapeSplice,
+            6 => Self::RetainedSplice,
+            7 => Self::PaintKeep,
+            8 => Self::Commit,
+            9 => Self::DoubleBuildShape,
+            10 => Self::RetainedRetry,
+            11 => Self::DragResizeSync,
+            12 => Self::CpuFirst,
+            13 => Self::QuietUnchanged,
+            14 => Self::SkippedTimeout,
+            15 => Self::SkippedSlotBusy,
+            16 => Self::SkippedDrawableNil,
+            17 => Self::SkippedCovered,
+            18 => Self::SkippedSurface,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
+/// Canonical display-link / pacing admission or skip classification for a frame attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FramePacingCode {
+    #[default]
+    Unknown = 0,
+    Tick = 1,
+    RestedNow = 2,
+    UrgentNow = 3,
+    SlotRetry = 4,
+    QuietUnclaimed = 5,
+    UnpacedAuth = 6,
+    UnpacedDeferred = 7,
+    SkipStale = 8,
+    SkipSubmitGap = 9,
+    SkipTargetGap = 10,
+    SkipDrain = 11,
+}
+
+impl FramePacingCode {
+    /// Total number of distinct [`FramePacingCode`] variants.
+    pub const COUNT: usize = 12;
+
+    /// Canonical wire names matching discriminant order (`0..COUNT`).
+    pub const NAMES: [&'static str; Self::COUNT] = [
+        "unknown",
+        "tick",
+        "rested_now",
+        "urgent_now",
+        "slot_retry",
+        "quiet_unclaimed",
+        "unpaced_auth",
+        "unpaced_deferred",
+        "skip_stale",
+        "skip_submit_gap",
+        "skip_target_gap",
+        "skip_drain",
+    ];
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Tick,
+            2 => Self::RestedNow,
+            3 => Self::UrgentNow,
+            4 => Self::SlotRetry,
+            5 => Self::QuietUnclaimed,
+            6 => Self::UnpacedAuth,
+            7 => Self::UnpacedDeferred,
+            8 => Self::SkipStale,
+            9 => Self::SkipSubmitGap,
+            10 => Self::SkipTargetGap,
+            11 => Self::SkipDrain,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
 /// Per-frame internal render cache hit/miss counts for one `Drawn` frame.
 ///
 /// Zero hits and zero misses means that subsystem did not execute on this frame (for example, an
@@ -64,6 +234,9 @@ pub struct FrameEncoded {
     cache_counts: Option<FrameCacheCounts>,
     gpu_stats: Option<super::gpu::FrameGpuStats>,
     urgent_admitted: bool,
+    exec_path: FrameExecPath,
+    pacing_code: FramePacingCode,
+    paint_passes: u8,
 }
 
 /// What a frame came to.
@@ -168,5 +341,13 @@ impl FrameEncoded {
         /// by advancing the link's target to now. `false` for normal paced or rested frames,
         /// `Unchanged`/`Skipped` frames, and platforms without display-link pacing.
         urgent_admitted: bool;
+        /// Canonical execution path taken by this frame attempt (`FrameExecPath::Unknown` when
+        /// unspecified by the host).
+        exec_path: FrameExecPath;
+        /// Canonical pacing admission or skip code for this frame attempt (`FramePacingCode::Unknown`
+        /// when unspecified by the host).
+        pacing_code: FramePacingCode;
+        /// Number of paint passes executed for this frame (defaults to `1`).
+        paint_passes: u8;
     }
 }
