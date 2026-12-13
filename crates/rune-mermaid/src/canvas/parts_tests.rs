@@ -318,6 +318,48 @@ fn centred_diagram_keeps_its_screen_position_when_width_retargets() {
 }
 
 #[test]
+fn the_rounded_card_follows_the_drawing_through_interrupted_shrinks() {
+    fn view(s: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+        let mut paint = DiagramStyle::neutral(true);
+        paint.max_width = if s.0 { 320.0 } else { 920.0 };
+        paint.line = rune::Color::srgb(0x00ff00);
+        let card = render_streaming(LOOP, &paint, Hover::Off, paint.text).unwrap().key("card");
+        col().w_full().growth(rune::GrowthSpec::default())
+            .child(col().key("reply").w_full().streaming(true)
+                .child(if s.1 { card.scroll_x() } else { card }))
+    }
+    for scroll in [false, true] {
+        let width = if scroll { 480.0 } else { 960.0 };
+        let mut rt = Runtime::new((false, scroll), view, (width, 900.0), Env::new(true, 2.0));
+        for k in 0..=255 {
+            if matches!(k, 1 | 76 | 151 | 157 | 164 | 173) {
+                rt.update(|s, tx| { tx.instant(); s.0 = !s.0; });
+            } else if scroll && k == 120 {
+                rt.update(|_, tx| tx.scroll_to_x("card", 80.0));
+            }
+            rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+            let elements = rt.elements();
+            let get = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            let diagram = get("diagram");
+            if scroll && k == 120 { assert!((diagram.scrolled[0] - 80.0).abs() < 0.5); }
+            // On first expansion the row reveals only part of the card.
+            // After that its own rounded clip must travel with the diagram.
+            let bottom = |e: &ElementInfo| e.rect[1] + e.rect[3];
+            let expected = (bottom(diagram) + crate::canvas::CARD_PAD).min(bottom(get("reply")));
+            let border = rt.instances.iter().find(|i| i.border[3] > 0.0 && i.radii[0] > 0.0).unwrap();
+            assert!((border.rect[3] / 2.0 - expected).abs() < 0.5, "frame {k}: border at {:?}", border.rect);
+            if k >= 75 {
+                let ink = rt.instances.iter().find(|i| i.fill[1] > 0.9 && i.fill[0] < 0.1).unwrap();
+                assert!((ink.clip[3] / 2.0 - expected).abs() < 0.5, "frame {k}: clip at {:?}", ink.clip);
+                assert!(bottom(get("n:D")) < ink.clip[3] / 2.0, "frame {k}: clipped last node");
+                let word = get("n:D.t0");
+                assert!((word.visible[3] - word.rect[3]).abs() < 0.5, "frame {k}: clipped text");
+            }
+        }
+    }
+}
+
+#[test]
 fn routes_keep_their_labels_and_ports_through_both_turns() {
     let rt = Runtime::new((LOOP.to_owned(), false), diagram, (960.0, 800.0), Env::new(true, 1.0));
     let mut run = rune::motion_gate::Run::new(rt, 120.0);

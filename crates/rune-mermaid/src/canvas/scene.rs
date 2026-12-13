@@ -90,6 +90,14 @@ enum Surface<'a> {
 }
 
 impl Scene {
+    // Open the new ranks before closing the old ones. The card's rounded
+    // clip must take the same path as the drawing it frames.
+    fn rank_motion(&self) -> [rune::Spring; 2] {
+        let open = rune::Spring::new(0.14, 0.0);
+        let close = rune::Spring::new(0.40, 0.0);
+        if self.turned { [close, open] } else { [open, close] }
+    }
+
     /// The diagram card. `streaming`: its source is still arriving, so each node, edge and frame
     /// new since the last build comes in on its own ([`Kind::enter`]); otherwise everything shows
     /// the frame it mounts.
@@ -105,6 +113,10 @@ impl Scene {
             .clip_rounded(6.0)
             .animate_layout()
             .transition(still(Transition::opacity()));
+        if streaming {
+            let rank = self.rank_motion();
+            card = card.reflow_motion(FIT).reflow_turn(rank, rank).growth_card(0.0, 2.0 * CARD_PAD);
+        }
         if self.size[0] > room(paint) + 0.5 {
             // Shrunk as far as `min_scale` lets it and still too wide: its sides fade out under
             // the card's padding rather than stopping at a hard edge.
@@ -177,9 +189,7 @@ impl Scene {
         let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
             .filter(|p| card && p.kind == Some(Kind::Node))
             .map(|p| (p.key.as_str(), p)).collect();
-        let open = rune::Spring::new(0.14, 0.0);
-        let close = rune::Spring::new(0.40, 0.0);
-        let rank = if self.turned { [close, open] } else { [open, close] };
+        let rank = self.rank_motion();
         let fitted = |e: El, frame| {
             if !streaming { return e; }
             let e = e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT);
