@@ -140,10 +140,11 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
     );
 
     // 3. UnifiedApi routes: stable -> latest, beta -> beta, with `minimum: true -> required: true`.
+    //    Wire schema: `name` == artifact ("desktop"), `distribution` == app ("acme").
     let unified_stable = serde_json::json!({
         "channel": "latest",
-        "name": "acme",
-        "distribution": "desktop",
+        "name": "desktop",
+        "distribution": "acme",
         "version": "3.0.0",
         "minimum": true,
         "metadata": {
@@ -175,8 +176,8 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
 
     let unified_beta = serde_json::json!({
         "channel": "beta",
-        "name": "acme",
-        "distribution": "desktop",
+        "name": "desktop",
+        "distribution": "acme",
         "version": "3.1.0-beta.2",
         "minimum": false,
         "metadata": {
@@ -266,6 +267,57 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
         panic!("expected Available for beta");
     };
     assert_eq!(beta_cand.offer.version, "3.1.0-beta.2");
+
+    // Swapped name/distribution in UnifiedApi MUST fail verification.
+    let swapped = serde_json::json!({
+        "channel": "beta",
+        "name": "acme",
+        "distribution": "desktop",
+        "version": "3.2.0",
+        "metadata": {
+            "targets": {
+                "linux-x64-zst": { "url": "/cdn/a.tar.zst", "size": 15, "sha256": cs }
+            }
+        }
+    })
+    .to_string();
+    srv.route(
+        "/api/beta/desktop/acme?current=1.2.3",
+        FaultBehavior::Normal {
+            status: 200,
+            headers: Vec::new(),
+            body: swapped.into_bytes(),
+        },
+    );
+    let swap_err = uni_beta
+        .check(&ctx_beta)
+        .expect_err("swapped name/distribution must fail verification");
+    assert!(matches!(swap_err.kind(), UpdateErrorKind::Verification(_)));
+
+    // Schema-less flat Tauri manifest MUST fail closed on ReleaseV1 (require_rollout_percent=true).
+    let flat_tauri = serde_json::json!({
+        "version": "9.9.9",
+        "platforms": {
+            "linux-x64-zst": {
+                "url": srv.url("/release/files/app.tar.zst"),
+                "size": 15,
+                "sha256": cs
+            }
+        }
+    })
+    .to_string();
+    srv.route(
+        "/release/acme/desktop/stable.json",
+        FaultBehavior::Normal {
+            status: 200,
+            headers: Vec::new(),
+            body: flat_tauri.into_bytes(),
+        },
+    );
+    let flat_err = rel_feed
+        .check(&ctx)
+        .expect_err("ReleaseV1 must reject schema-less flat Tauri manifests");
+    assert!(matches!(flat_err.kind(), UpdateErrorKind::Format(_)));
 }
 
 #[test]
@@ -387,7 +439,7 @@ fn installed_sha256_for_notarget_error_and_skip_redundant_sequence_save() {
         FaultBehavior::Normal {
             status: 200,
             headers: Vec::new(),
-            body: linux_json.into_bytes(),
+            body: linux_json.clone().into_bytes(),
         },
     );
     assert_eq!(counting.save_count(), 0);
@@ -402,6 +454,54 @@ fn installed_sha256_for_notarget_error_and_skip_redundant_sequence_save() {
         counting.save_count(),
         1,
         "second check with unchanged sequence must skip redundant store.save()"
+    );
+
+    // Configured manifest_timeout MUST reach Transport::get instead of being shadowed by a default.
+    struct TimeoutCaptureTransport {
+        seen_timeout: std::sync::Mutex<Option<Option<Duration>>>,
+        body: Vec<u8>,
+    }
+    impl Transport for TimeoutCaptureTransport {
+        fn get(
+            &self,
+            req: &HttpRequest,
+        ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
+            *self.seen_timeout.lock().unwrap() = Some(req.timeout);
+            Ok(crate::transport::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Box::new(Cursor::new(self.body.clone())),
+            })
+        }
+    }
+    let cap_transport = Arc::new(TimeoutCaptureTransport {
+        seen_timeout: std::sync::Mutex::new(None),
+        body: linux_json.into_bytes(),
+    });
+    let mut cfg_timeout =
+        UpdaterConfig::new("acme", "1.0.0").with_manifest_timeout(Duration::from_secs(7));
+    cfg_timeout.trust.signature_mode = SignatureMode::Disabled;
+    let engine_timeout = UpdateEngine::new(
+        cfg_timeout,
+        Arc::new(AnomalyFeed::new(
+            "https://releases.example.test/release",
+            "acme",
+            "desktop",
+            "stable",
+        )),
+        cap_transport.clone(),
+        Arc::new(MemoryUpdateStore::new(StoreData {
+            rollout_bucket: Some(5),
+            ..StoreData::default()
+        })),
+    );
+    let _ = engine_timeout
+        .check_feed_required(linux_platform(), &[])
+        .unwrap();
+    assert_eq!(
+        *cap_transport.seen_timeout.lock().unwrap(),
+        Some(Some(Duration::from_secs(7))),
+        "UpdaterConfig::with_manifest_timeout must propagate to Transport::get"
     );
 }
 
@@ -444,6 +544,18 @@ fn resolve_asset_url_redirects_timeouts_and_verified_body_reader_eintr_finish() 
     assert_eq!(
         resolve_https_redirect("https://cdn.example/v1/manifest.json", "next/app.tar.zst").unwrap(),
         "https://cdn.example/v1/next/app.tar.zst"
+    );
+    assert_eq!(
+        resolve_https_redirect("https://cdn.example/v1/app.tar.zst?old=1", "?token=abc").unwrap(),
+        "https://cdn.example/v1/app.tar.zst?token=abc"
+    );
+    assert_eq!(
+        resolve_https_redirect("https://cdn.example/v1/manifest.json", "sub/").unwrap(),
+        "https://cdn.example/v1/sub/"
+    );
+    assert_eq!(
+        resolve_https_redirect("https://cdn.example/v1/manifest.json", "/dir/").unwrap(),
+        "https://cdn.example/dir/"
     );
     for bad_loc in [
         "http://cdn.example/app.tar.zst",

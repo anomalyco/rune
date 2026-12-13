@@ -159,7 +159,7 @@ impl<'a> CheckCtx<'a> {
             .get(&HttpRequest {
                 url: url.to_owned(),
                 headers,
-                timeout: Some(crate::config::DEFAULT_MANIFEST_TIMEOUT),
+                timeout: None,
             })
             .map_err(UpdateError::from)?;
 
@@ -392,12 +392,10 @@ fn normalize_relative_path(raw: &str) -> Result<String, UpdateError> {
             "refusing empty path segment in relative asset URL: {raw}"
         )));
     }
+    let trailing_slash = path_only.ends_with('/');
     let mut parts = Vec::new();
     for seg in path_only.split('/') {
-        if seg == "." {
-            continue;
-        }
-        if seg.is_empty() {
+        if seg == "." || seg.is_empty() {
             continue;
         }
         parts.push(seg);
@@ -408,6 +406,9 @@ fn normalize_relative_path(raw: &str) -> Result<String, UpdateError> {
         )));
     }
     let mut normalized = parts.join("/");
+    if trailing_slash {
+        normalized.push('/');
+    }
     normalized.push_str(suffix);
     Ok(normalized)
 }
@@ -454,6 +455,21 @@ pub fn resolve_asset_url(
             validate_path_segments(path, true)?;
         }
         return Ok(raw_asset.to_owned());
+    }
+    // Query-only relative references (`?token=abc`) replace the query on `manifest_url`
+    // per RFC 3986 section 5.2.2 while keeping the manifest's scheme, authority, and path intact.
+    if raw_asset.starts_with('?') {
+        let base_no_query = manifest_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(manifest_url);
+        let resolved = format!("{base_no_query}{raw_asset}");
+        if !allowed_update_url(&resolved) {
+            return Err(UpdateError::verification(format!(
+                "refusing resolved insecure asset URL: {resolved}"
+            )));
+        }
+        return Ok(resolved);
     }
     // Reject any non-HTTP scheme like `file:`, `javascript:`, `data:` in relative URLs.
     let first_seg = raw_asset.split(['/', '?', '#']).next().unwrap_or(raw_asset);

@@ -27,7 +27,7 @@ impl InstallLocation {
             .or(registered.as_deref())
             .or(default.as_deref())
             .ok_or_else(|| "no folder to install in".to_owned())?;
-        let root = checked_path(target)?;
+        let root = checked_path_for(spec, target)?;
         if owned_by_other_channel(spec, &root) {
             return Err(format!(
                 "{} belongs to another {} install.",
@@ -41,7 +41,7 @@ impl InstallLocation {
 
     /// Re-validates path safety and channel ownership immediately before closing/swapping.
     pub fn revalidate(&self, spec: &ProductSpec) -> Result<(), String> {
-        let root = checked_path(&self.root)?;
+        let root = checked_path_for(spec, &self.root)?;
         if owned_by_other_channel(spec, &root) {
             return Err(format!(
                 "{} belongs to another {} install.",
@@ -75,11 +75,16 @@ fn overlaps_path(loc: &Path, actual: Option<&Path>, root: &Path) -> bool {
         || actual.is_some_and(|dir| inside(dir, root) || inside(root, dir))
 }
 
-fn check_install_contents(spec: &ProductSpec, root: &Path) -> Result<(), String> {
+pub(crate) fn check_install_contents(spec: &ProductSpec, root: &Path) -> Result<(), String> {
+    let has_known_exe = root.join(&spec.exe).is_file()
+        || spec
+            .allowed_existing_exes
+            .iter()
+            .any(|exe| !exe.is_empty() && root.join(exe).is_file());
     if root
         .try_exists()
         .map_err(|e| format!("{}: {e}", root.display()))?
-        && !root.join(&spec.exe).is_file()
+        && !has_known_exe
         && std::fs::read_dir(root)
             .map_err(|e| format!("{}: {e}", root.display()))?
             .next()
@@ -181,14 +186,54 @@ pub fn checked_path(raw: &Path) -> Result<PathBuf, String> {
     if !resolved.is_absolute() || resolved.file_name().is_none() {
         return Err(bad());
     }
-    for protected in folders::protected_folders() {
-        if same_path(&path, &protected) || same_path(&resolved, &protected) {
+    let mut protected_list = folders::protected_folders();
+    for env_key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let dir = PathBuf::from(val);
+            if dir.is_absolute() {
+                protected_list.push(dir);
+            }
+        }
+    }
+    for protected in protected_list {
+        // Reject `path` / `resolved` whenever it equals or is an ancestor of a protected folder
+        // (for example `C:\Users`, `%USERPROFILE%\AppData`, `%LOCALAPPDATA%`, or `%LOCALAPPDATA%\Programs`).
+        if inside(&protected, &path) || inside(&protected, &resolved) {
             return Err(bad());
         }
         if let Ok(phys) = physical(&protected)
-            && (same_path(&path, &phys) || same_path(&resolved, &phys))
+            && (inside(&phys, &path) || inside(&phys, &resolved))
         {
             return Err(bad());
+        }
+    }
+    Ok(resolved)
+}
+
+/// Validates `raw` with [`checked_path`] and additionally refuses any path that equals, contains,
+/// or resides inside `%APPDATA%\<spec.app_id>` or any directory in `spec.protected_data_dirs`.
+pub fn checked_path_for(spec: &ProductSpec, raw: &Path) -> Result<PathBuf, String> {
+    let resolved = checked_path(raw)?;
+    let path = std::path::absolute(raw)
+        .map_err(|_| format!("Unsafe install folder: {}", raw.display()))?;
+    let mut data_dirs = spec.protected_data_dirs.clone();
+    if !spec.app_id.is_empty() {
+        if let Some(roaming) = folders::roaming_app_data() {
+            data_dirs.push(roaming.join(&spec.app_id));
+        }
+        if let Some(val) = std::env::var_os("APPDATA") {
+            let dir = PathBuf::from(val);
+            if dir.is_absolute() {
+                data_dirs.push(dir.join(&spec.app_id));
+            }
+        }
+    }
+    for data_dir in data_dirs {
+        let phys = physical(&data_dir).ok();
+        if overlaps_path(&data_dir, phys.as_deref(), &path)
+            || overlaps_path(&data_dir, phys.as_deref(), &resolved)
+        {
+            return Err(format!("Unsafe install folder: {}", raw.display()));
         }
     }
     Ok(resolved)

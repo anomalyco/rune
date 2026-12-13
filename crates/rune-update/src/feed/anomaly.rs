@@ -202,32 +202,28 @@ impl AnomalyFeed {
         let v: Value = serde_json::from_str(body)
             .map_err(|e| UpdateError::format(format!("malformed unified API JSON: {e}")))?;
 
-        let name = v.get("name").and_then(Value::as_str).unwrap_or(&self.app);
-        if name != self.app {
-            return Err(UpdateError::verification(format!(
-                "wrong app in unified manifest: expected {}, got {name}",
-                self.app
-            )));
-        }
-        let dist = v
-            .get("distribution")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.artifact);
-        if dist != self.artifact {
-            return Err(UpdateError::verification(format!(
-                "wrong distribution in unified manifest: expected {}, got {dist}",
-                self.artifact
-            )));
-        }
+        let ch = req_str(&v, "channel")?;
         let wire_channel = unified_wire_channel(&self.channel);
-        if let Some(ch) = v.get("channel").and_then(Value::as_str)
-            && !ch.is_empty()
-            && ch != self.channel
-            && ch != wire_channel
-        {
+        if ch != self.channel && ch != wire_channel {
             return Err(UpdateError::verification(format!(
                 "wrong channel in unified manifest: expected {} (or {wire_channel}), got {ch}",
                 self.channel
+            )));
+        }
+        // Unified API wire schema: `name` is the artifact/product name (URL segment 3) and
+        // `distribution` is the app/distribution slug (URL segment 4).
+        let name = req_str(&v, "name")?;
+        if name != self.artifact {
+            return Err(UpdateError::verification(format!(
+                "wrong name in unified manifest: expected {}, got {name}",
+                self.artifact
+            )));
+        }
+        let dist = req_str(&v, "distribution")?;
+        if dist != self.app {
+            return Err(UpdateError::verification(format!(
+                "wrong distribution in unified manifest: expected {}, got {dist}",
+                self.app
             )));
         }
 
@@ -241,7 +237,11 @@ impl AnomalyFeed {
                 ));
             }
         };
-        let meta = v.get("metadata");
+        let meta = Some(
+            v.get("metadata")
+                .filter(|m| m.is_object())
+                .ok_or_else(|| UpdateError::format("unified manifest missing metadata object"))?,
+        );
         let meta_required = match meta.and_then(|m| m.get("required")) {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b,

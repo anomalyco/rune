@@ -136,6 +136,10 @@ impl StaticJsonFeed {
             .map_err(|e| UpdateError::format(format!("malformed JSON manifest: {e}")))?;
         let outcome = if v.get("schema").is_some() {
             self.parse_schema_v1(&v, ctx)?
+        } else if self.require_rollout_percent {
+            return Err(UpdateError::format(
+                "manifest missing required schema: 1 field",
+            ));
         } else {
             self.parse_tauri_flat(&v, ctx)?
         };

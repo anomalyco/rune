@@ -336,8 +336,9 @@ impl UpdateEngine {
         let mut file = File::create(&dest).map_err(|e| {
             UpdateError::io(format!("creating download file {}: {e}", dest.display()))
         })?;
+        let mut guard = TempFileGuard::new(dest);
 
-        let res = copy_verified(
+        copy_verified(
             resp.body,
             &mut file,
             payload.size,
@@ -348,20 +349,124 @@ impl UpdateEngine {
                     total: Some(total),
                 });
             },
-        );
+        )?;
+        file.sync_data()
+            .map_err(|e| UpdateError::io(format!("syncing verified download: {e}")))?;
+        drop(file);
+        on_phase(StagePhase::Verifying);
+        Ok(guard.disarm())
+    }
 
-        match res {
-            Ok(_) => {
-                file.sync_data()
-                    .map_err(|e| UpdateError::io(format!("syncing verified download: {e}")))?;
-                on_phase(StagePhase::Verifying);
-                Ok(dest)
+    /// Exclusively creates a unique temporary file (`create_new(true)`, `0o600` on Unix) inside
+    /// `dest_dir`, streams and verifies `payload` into it, and returns an RAII [`TempFileGuard`]
+    /// that unlinks the file on any subsequent error, panic, or drop.
+    #[cfg(all(
+        feature = "tar-zst",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn download_verified_temp_payload(
+        &self,
+        payload: &Payload,
+        dest_dir: &Path,
+        prefix: &str,
+        mut on_phase: impl FnMut(StagePhase),
+    ) -> Result<TempFileGuard, UpdateError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        std::fs::create_dir_all(dest_dir)
+            .map_err(|e| UpdateError::io(format!("creating download dir: {e}")))?;
+        let resp = self
+            .transport
+            .get(&self.download_request(&payload.url))
+            .map_err(UpdateError::from)?;
+        if resp.status != 200 {
+            return Err(UpdateError::io(format!(
+                "payload download failed with HTTP status {}",
+                resp.status
+            )));
+        }
+
+        let pid = std::process::id();
+        let (mut file, guard) = {
+            let mut created = None;
+            for _ in 0..32 {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = dest_dir.join(format!(".{prefix}-{pid}-{seq}.tmp"));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((f, TempFileGuard::new(candidate)));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(UpdateError::io(format!(
+                            "creating temporary download file {}: {e}",
+                            candidate.display()
+                        )));
+                    }
+                }
             }
-            Err(err) => {
-                drop(file);
-                std::fs::remove_file(&dest).ok();
-                Err(err)
-            }
+            created.ok_or_else(|| {
+                UpdateError::io("could not allocate unique temporary download file after 32 tries")
+            })?
+        };
+
+        copy_verified(
+            resp.body,
+            &mut file,
+            payload.size,
+            payload.checksum,
+            |downloaded, total| {
+                on_phase(StagePhase::Downloading {
+                    downloaded,
+                    total: Some(total),
+                });
+            },
+        )?;
+        file.sync_data()
+            .map_err(|e| UpdateError::io(format!("syncing verified download: {e}")))?;
+        drop(file);
+        on_phase(StagePhase::Verifying);
+        Ok(guard)
+    }
+}
+
+/// RAII temporary file guard that unlinks the file on drop unless disarmed.
+pub(crate) struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    #[cfg(all(
+        feature = "tar-zst",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ))]
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or(Path::new(""))
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.path.take().unwrap_or_default()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            std::fs::remove_file(path).ok();
         }
     }
 }

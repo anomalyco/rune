@@ -120,6 +120,7 @@ pub struct UpdaterService {
 impl Drop for UpdaterService {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.finish_quit();
     }
 }
 
@@ -150,6 +151,7 @@ impl UpdaterService {
             observed: observed.clone(),
             stopped: stopped.clone(),
             store: store.clone(),
+            hooks: hooks.clone(),
             initial_delay: config.initial_delay,
             check_interval: config.check_interval,
         };
@@ -533,6 +535,12 @@ impl UpdaterService {
         );
         match &event {
             Event::ApplyFailed(why) => self.apply_error = Some(why.clone()),
+            Event::QuitApproved(a) | Event::QuitCancelled(a) | Event::QuitDeferred(a) => {
+                if self.pending_quit_attempt == Some(*a) {
+                    self.pending_quit_attempt = None;
+                }
+            }
+            Event::Disposed => self.pending_quit_attempt = None,
             Event::StageSucceeded(_) => self.stage_backoff.reset(),
             Event::StageFailed(attempt, err) | Event::StageFallback(attempt, _, err) => {
                 if let Some(version) = self.staging_version(*attempt).map(str::to_owned) {

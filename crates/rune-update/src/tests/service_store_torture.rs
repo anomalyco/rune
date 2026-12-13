@@ -537,3 +537,235 @@ fn open_external_with_hooks_single_preflight_and_fail_closed() {
     assert_eq!(h4.preflights.load(Ordering::Acquire), 1);
     assert!(!os_called_4);
 }
+
+#[test]
+fn service_hooks_override_platform_default_hooks_for_external_install() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ExternalPlatform {
+        system_opens: Arc<Mutex<Vec<String>>>,
+        direct_opens: Arc<AtomicUsize>,
+    }
+    impl Platform for ExternalPlatform {
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn check(&self) -> Result<Option<Target>, String> {
+            Ok(Some(Target::External {
+                version: "2.0.0".to_owned(),
+                url: "  https://example.test/download/app.dmg  ".to_owned(),
+            }))
+        }
+        fn stage(&self, _report: Report<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn external(&self) -> bool {
+            true
+        }
+        fn external_install(&self, _url: &str) -> Result<(), String> {
+            self.direct_opens.fetch_add(1, Ordering::AcqRel);
+            Err("platform DefaultHooks should not override service hooks".to_owned())
+        }
+        fn external_install_system(&self, url: &str) -> Result<(), String> {
+            self.system_opens.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }
+    }
+
+    struct ServiceHooks {
+        preflights: Arc<AtomicUsize>,
+        opens: Arc<AtomicUsize>,
+        mode: Result<ExternalOpen, String>,
+    }
+    impl UpdateHooks for ServiceHooks {
+        fn preflight_external_url(&self, _url: &str) -> Result<(), String> {
+            self.preflights.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn open_external_url(&self, _url: &str) -> Result<ExternalOpen, String> {
+            self.opens.fetch_add(1, Ordering::AcqRel);
+            self.mode.clone()
+        }
+    }
+
+    let mut cfg = UpdaterConfig::new("demo", "1.0.0");
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+
+    // Case 1: Service hooks return ExternalOpen::Handled -> platform system opener NOT called.
+    let sys1 = Arc::new(Mutex::new(Vec::new()));
+    let dir1 = Arc::new(AtomicUsize::new(0));
+    let pre1 = Arc::new(AtomicUsize::new(0));
+    let opn1 = Arc::new(AtomicUsize::new(0));
+    let plat1 = Arc::new(ExternalPlatform {
+        system_opens: sys1.clone(),
+        direct_opens: dir1.clone(),
+    });
+    let hooks1 = Arc::new(ServiceHooks {
+        preflights: pre1.clone(),
+        opens: opn1.clone(),
+        mode: Ok(ExternalOpen::Handled),
+    });
+    let mut svc1 = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat1)),
+        None,
+        Some(hooks1),
+        None,
+        None,
+    );
+    poll_until(&mut svc1, |s| s.snapshot().state == View::Idle);
+    let _ = svc1.check();
+    poll_until(&mut svc1, |s| {
+        matches!(s.snapshot().state, View::DownloadRequired(_))
+    });
+    let t1 = svc1.install();
+    poll_until(&mut svc1, |s| {
+        matches!(s.snapshot().state, View::DownloadRequired(_)) && s.revision() > 3
+    });
+    assert_eq!(svc1.take_answer(t1), Some(Answer::Installed(Ok(()))));
+    assert_eq!(pre1.load(Ordering::Acquire), 1);
+    assert_eq!(opn1.load(Ordering::Acquire), 1);
+    assert_eq!(dir1.load(Ordering::Acquire), 0);
+    assert!(sys1.lock().unwrap().is_empty());
+
+    // Case 2: Service hooks return UseSystemDefault -> platform.external_install_system runs ONCE.
+    let sys2 = Arc::new(Mutex::new(Vec::new()));
+    let dir2 = Arc::new(AtomicUsize::new(0));
+    let pre2 = Arc::new(AtomicUsize::new(0));
+    let opn2 = Arc::new(AtomicUsize::new(0));
+    let plat2 = Arc::new(ExternalPlatform {
+        system_opens: sys2.clone(),
+        direct_opens: dir2.clone(),
+    });
+    let hooks2 = Arc::new(ServiceHooks {
+        preflights: pre2.clone(),
+        opens: opn2.clone(),
+        mode: Ok(ExternalOpen::UseSystemDefault),
+    });
+    let mut svc2 = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat2)),
+        None,
+        Some(hooks2),
+        None,
+        None,
+    );
+    poll_until(&mut svc2, |s| s.snapshot().state == View::Idle);
+    let _ = svc2.check();
+    poll_until(&mut svc2, |s| {
+        matches!(s.snapshot().state, View::DownloadRequired(_))
+    });
+    let t2 = svc2.install();
+    poll_until(&mut svc2, |_s| !sys2.lock().unwrap().is_empty());
+    poll_until(&mut svc2, |s| {
+        matches!(s.snapshot().state, View::DownloadRequired(_))
+    });
+    assert_eq!(svc2.take_answer(t2), Some(Answer::Installed(Ok(()))));
+    assert_eq!(pre2.load(Ordering::Acquire), 1);
+    assert_eq!(opn2.load(Ordering::Acquire), 1);
+    assert_eq!(dir2.load(Ordering::Acquire), 0);
+    assert_eq!(
+        *sys2.lock().unwrap(),
+        vec!["https://example.test/download/app.dmg".to_owned()]
+    );
+}
+
+#[test]
+fn async_quit_requester_cancel_defer_clears_pending_and_drop_joins_ioq() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mut cfg = UpdaterConfig::new("demo", "1.0.0");
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+    cfg.install_on_quit = true;
+
+    let decision_idx = Arc::new(AtomicUsize::new(0));
+    let decision_idx_cb = decision_idx.clone();
+    let ioq_done = Arc::new(AtomicBool::new(false));
+    let ioq_done_plat = ioq_done.clone();
+
+    struct SlowIoqPlatform {
+        ioq_done: Arc<AtomicBool>,
+    }
+    impl Platform for SlowIoqPlatform {
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn check(&self) -> Result<Option<Target>, String> {
+            Ok(Some(Target::Restart("2.0.0".to_owned())))
+        }
+        fn stage(&self, _report: Report<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_install_on_quit(&self) -> bool {
+            true
+        }
+        fn install_on_quit(&self) {
+            thread::sleep(Duration::from_millis(40));
+            self.ioq_done.store(true, Ordering::Release);
+        }
+    }
+
+    let plat = Arc::new(SlowIoqPlatform {
+        ioq_done: ioq_done_plat,
+    });
+    let mut svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat)),
+        None,
+        None,
+        Some(Arc::new(move |_a, cb| {
+            let step = decision_idx_cb.fetch_add(1, Ordering::AcqRel);
+            let dec = if step == 0 {
+                QuitDecision::Cancelled
+            } else {
+                QuitDecision::Deferred
+            };
+            thread::spawn(move || cb(dec));
+        })),
+        None,
+    );
+
+    poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
+    let _ = svc.check();
+    poll_until(&mut svc, |s| {
+        s.snapshot().state == View::Ready("2.0.0".to_owned())
+    });
+
+    // Async QuitDecision::Cancelled clears pending_quit_consent().
+    let t_cancel = svc.install();
+    poll_until(&mut svc, |s| {
+        s.snapshot().state == View::Ready("2.0.0".to_owned()) && s.pending_quit_consent().is_none()
+    });
+    assert!(matches!(
+        svc.take_answer(t_cancel),
+        Some(Answer::Installed(Err(_)))
+    ));
+    assert_eq!(svc.pending_quit_consent(), None);
+
+    // Async QuitDecision::Deferred clears pending_quit_consent().
+    let t_defer = svc.install();
+    poll_until(&mut svc, |s| {
+        s.snapshot().state == View::Ready("2.0.0".to_owned()) && s.pending_quit_consent().is_none()
+    });
+    assert!(matches!(
+        svc.take_answer(t_defer),
+        Some(Answer::Installed(Err(_)))
+    ));
+    assert_eq!(svc.pending_quit_consent(), None);
+
+    // Dropping UpdaterService after quitting() without explicit finish_quit() MUST join IOQ thread.
+    assert!(svc.quitting());
+    drop(svc);
+    assert!(
+        ioq_done.load(Ordering::Acquire),
+        "UpdaterService::drop must join background rune-update-ioq thread"
+    );
+}

@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(any(
     all(feature = "tar-zst", feature = "delta", feature = "packaging"),
-    all(unix, feature = "local-tx")
+    all(unix, feature = "local-tx"),
+    all(windows, feature = "win-install")
 ))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -41,7 +42,8 @@ fn linux_platform() -> crate::model::TargetPlatform {
 
 #[cfg(any(
     all(feature = "tar-zst", feature = "delta", feature = "packaging"),
-    all(unix, feature = "local-tx")
+    all(unix, feature = "local-tx"),
+    all(windows, feature = "win-install")
 ))]
 fn temp_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -334,11 +336,39 @@ fn engine_stage_candidate_chaining_from_version_streaming_and_verified_fallback(
         std::fs::read(out_zst.join("app.bin")).unwrap(),
         b"binary-v3-".repeat(256)
     );
+    let zst_recorded = zst_steps.lock().unwrap();
+    assert!(zst_recorded.contains(&StageStep::Downloading { delta: false }));
     assert!(
-        zst_steps
-            .lock()
-            .unwrap()
-            .contains(&StageStep::Downloading { delta: false })
+        zst_recorded.contains(&StageStep::Unpacking),
+        "streaming .tar.zst must emit StageStep::Unpacking: {zst_recorded:?}"
+    );
+    drop(zst_recorded);
+
+    // C2) .zip streaming downloads to a unique temp file and removes it via RAII even when unpack_zip fails!
+    let zip_parent = dir.join("zip-raii-parent");
+    let zip_out = zip_parent.join("out");
+    let fb_payload = cand.fallback.as_ref().expect("zip fallback payload");
+    let zip_err = engine
+        .stream_or_unpack_archive(
+            fb_payload,
+            &zip_out,
+            Policy::default(),
+            |zip_path, _| {
+                assert!(zip_path.is_file(), "temp zip must exist during unpack_zip");
+                Err(UpdateError::io("simulated zip extract failure"))
+            },
+            &|_, _, _| {},
+        )
+        .expect_err("unpack_zip failure must propagate");
+    assert!(matches!(zip_err.kind(), UpdateErrorKind::Io(_)));
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&zip_parent)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "RAII TempFileGuard must clean up temp zip on error, found {leftover_tmps:?}"
     );
 
     // D) `.tar.zst` failure -> Ed25519-verified `.zip` fallback succeeds.
@@ -539,5 +569,104 @@ fn unix_install_lock_0644_readonly_fallback_acquire_at_and_acquire_in_dir() {
 
     // Restore writable permissions so cleanup succeeds everywhere.
     std::fs::set_permissions(&lock_path, Permissions::from_mode(0o644)).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(all(windows, feature = "win-install"))]
+#[test]
+fn win_install_checked_path_for_accepted_artifacts_and_allowed_existing_exes() {
+    use crate::win_install::{
+        ProductSpec, checked_path, checked_path_for, has_receipt, location::check_install_contents,
+    };
+
+    let dir = temp_dir("win-install-policy");
+    let protected_data = dir.join("user-data");
+    std::fs::create_dir_all(&protected_data).unwrap();
+
+    let spec = ProductSpec::new("Acme", "com.acme.app", "acme.exe", "3.0.0")
+        .with_app_artifact("acme", "desktop-v2")
+        .with_channels("beta", "dev")
+        .with_accepted_artifacts(vec!["desktop-v1".to_owned()])
+        .with_allowed_existing_exes(vec!["acme-legacy.exe".to_owned()])
+        .with_protected_data_dirs(vec![protected_data.clone()]);
+
+    // 1. checked_path rejects protected ancestors (`C:\Users`, `%USERPROFILE%`, `%LOCALAPPDATA%`).
+    assert!(checked_path(std::path::Path::new(r"C:\Users")).is_err());
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let p = PathBuf::from(&profile);
+        assert!(checked_path(&p).is_err(), "must reject USERPROFILE");
+        assert!(
+            checked_path(&p.join("AppData")).is_err(),
+            "must reject USERPROFILE\\AppData"
+        );
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        assert!(
+            checked_path(&PathBuf::from(local)).is_err(),
+            "must reject LOCALAPPDATA"
+        );
+    }
+
+    // 2. checked_path_for rejects `%APPDATA%\<app_id>`, `protected_data_dirs`, and its parent/child,
+    //    while allowing an unrelated clean directory.
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        let app_data = PathBuf::from(roaming).join(&spec.app_id);
+        assert!(
+            checked_path_for(&spec, &app_data).is_err(),
+            "must reject %APPDATA%\\<app_id>"
+        );
+        assert!(
+            checked_path_for(&spec, &app_data.join("sub")).is_err(),
+            "must reject child of %APPDATA%\\<app_id>"
+        );
+    }
+    assert!(checked_path_for(&spec, &protected_data).is_err());
+    assert!(checked_path_for(&spec, &protected_data.join("nested")).is_err());
+    assert!(
+        checked_path_for(&spec, &dir).is_err(),
+        "must reject parent directory containing protected_data_dirs"
+    );
+    let clean_install = dir.join("install-root");
+    std::fs::create_dir_all(&clean_install).unwrap();
+    // Use a spec whose protected_data_dir is sibling, not inside clean_install.
+    assert!(checked_path_for(&spec, &clean_install).is_ok());
+
+    // 3. has_receipt accepts legacy artifact listed in `spec.accepted_artifacts` and rejects unknown.
+    let receipt_v1 = serde_json::json!({
+        "app": "acme",
+        "artifact": "desktop-v1",
+        "channel": "beta",
+        "method": "direct",
+        "root": clean_install.to_string_lossy(),
+    });
+    std::fs::write(clean_install.join("install.json"), receipt_v1.to_string()).unwrap();
+    assert!(
+        has_receipt(&spec, &clean_install),
+        "accepted_artifacts entry must validate"
+    );
+    let receipt_bad = serde_json::json!({
+        "app": "acme",
+        "artifact": "other-artifact",
+        "channel": "beta",
+        "method": "direct",
+        "root": clean_install.to_string_lossy(),
+    });
+    std::fs::write(clean_install.join("install.json"), receipt_bad.to_string()).unwrap();
+    assert!(!has_receipt(&spec, &clean_install));
+
+    // 4. check_install_contents allows non-empty directory containing an `allowed_existing_exes` entry.
+    let legacy_dir = dir.join("legacy-install");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("random.txt"), b"x").unwrap();
+    assert!(
+        check_install_contents(&spec, &legacy_dir).is_err(),
+        "non-empty unrelated dir must be rejected"
+    );
+    std::fs::write(legacy_dir.join("acme-legacy.exe"), b"MZ").unwrap();
+    assert!(
+        check_install_contents(&spec, &legacy_dir).is_ok(),
+        "dir containing allowed_existing_exes entry must be accepted"
+    );
+
     std::fs::remove_dir_all(&dir).ok();
 }

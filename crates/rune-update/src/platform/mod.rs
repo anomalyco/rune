@@ -69,6 +69,13 @@ pub trait Platform: Send + Sync + 'static {
         Err("External installer is unavailable".to_owned())
     }
 
+    /// Opens an already-preflighted external download URL via the OS default opener without
+    /// re-running per-platform hooks (used by [`crate::service::UpdaterService`] after its
+    /// authoritative [`crate::hooks::UpdateHooks`] returned `ExternalOpen::UseSystemDefault`).
+    fn external_install_system(&self, url: &str) -> Result<(), String> {
+        self.external_install(url)
+    }
+
     fn fallback_download_url(&self) -> Option<String> {
         None
     }

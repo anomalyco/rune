@@ -19,7 +19,7 @@ use crate::apply::{MacosApplyArgs, build_macos_apply_argv};
 use crate::config::UpdaterConfig;
 use crate::engine::UpdateEngine;
 use crate::feed::{FeedCandidate, FeedOutcome};
-use crate::hooks::{DefaultHooks, HandoffKind, UpdateHooks};
+use crate::hooks::{DefaultHooks, UpdateHooks};
 use crate::machine::Target;
 use crate::model::{
     DeliveryMode, InstallKind, PayloadFormat, StagePhase, TargetArch, TargetOs, TargetPlatform,
@@ -432,11 +432,6 @@ impl MacPlatform {
             return Err(e);
         }
         rune_core::marks::mark("update.handoff.verified");
-        self.hooks.on_before_handoff(if relaunch {
-            HandoffKind::Relaunch
-        } else {
-            HandoffKind::InstallOnQuit
-        });
 
         let apply_args = self.build_handoff_args(relaunch, std::process::id())?;
         let argv = build_macos_apply_argv(&apply_args);
@@ -750,18 +745,23 @@ impl Platform for MacPlatform {
         true
     }
     fn external_install(&self, url: &str) -> Result<(), String> {
-        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), |clean| {
-            match Command::new("/usr/bin/open").arg(clean).status() {
-                Ok(s) if s.success() => Ok(()),
-                Ok(s) => Err(format!("Could not open the download (open {s})")),
-                Err(e) => Err(format!("Could not open the download: {e}")),
-            }
-        })
+        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), open_external_system)
+    }
+    fn external_install_system(&self, url: &str) -> Result<(), String> {
+        open_external_system(url)
     }
     fn has_staged(&self) -> bool {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
     }
     fn take_last_error(&self) -> Option<String> {
         receipt::take_apply_failure(&self.updates_dir)
+    }
+}
+
+fn open_external_system(clean: &str) -> Result<(), String> {
+    match Command::new("/usr/bin/open").arg(clean).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Could not open the download (open {s})")),
+        Err(e) => Err(format!("Could not open the download: {e}")),
     }
 }

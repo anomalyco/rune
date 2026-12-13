@@ -199,6 +199,8 @@ impl UpdateEngine {
         })?;
         match payload.format {
             PayloadFormat::TarZst => {
+                use std::sync::atomic::{AtomicBool, Ordering};
+
                 let resp = self
                     .transport
                     .get(&self.download_request(&payload.url))
@@ -209,37 +211,44 @@ impl UpdateEngine {
                         resp.status
                     )));
                 }
+                let download_done = AtomicBool::new(false);
                 let mut verified = VerifiedBodyReader::with_progress(
                     resp.body,
                     payload.size,
                     payload.checksum,
                     |done, total| {
                         report(StageStep::Downloading { delta: false }, done, total);
+                        if total > 0 && done >= total {
+                            download_done.store(true, Ordering::Release);
+                        }
                     },
                 );
+                let mut on_unpack_progress = |read_bytes: u64| {
+                    if download_done.load(Ordering::Acquire) {
+                        report(StageStep::Unpacking, read_bytes, payload.size);
+                    }
+                };
                 let unpack_res = crate::tar_zst::unpack_reader_with(
                     &mut verified,
                     out_dir,
                     policy,
-                    crate::tar_zst::Hooks::default(),
+                    crate::tar_zst::Hooks {
+                        on_progress: Some(&mut on_unpack_progress),
+                        ..crate::tar_zst::Hooks::default()
+                    },
                 );
                 let verify_res = verified.finish().map_err(map_verified_io_err);
                 // Prefer surfacing verification/digest errors over downstream decode noise when
                 // the wire stream itself was truncated, over-length, or bit-flipped.
                 verify_res?;
                 unpack_res.map_err(|e| UpdateError::verification(e.to_string()))?;
+                report(StageStep::Unpacking, payload.size, payload.size);
                 Ok(())
             }
             PayloadFormat::Zip => {
                 let dl_dir = out_dir.parent().unwrap_or(out_dir);
-                let stem = out_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("stage");
-                let zip_name = format!(".{stem}.update.zip");
-                let zip_path =
-                    self.download_verified_payload(payload, dl_dir, &zip_name, |phase| {
+                let zip_guard =
+                    self.download_verified_temp_payload(payload, dl_dir, "zip-stage", |phase| {
                         if let StagePhase::Downloading { downloaded, total } = phase {
                             report(
                                 StageStep::Downloading { delta: false },
@@ -249,9 +258,7 @@ impl UpdateEngine {
                         }
                     })?;
                 report(StageStep::Unpacking, 0, 0);
-                let res = unpack_zip(&zip_path, out_dir);
-                std::fs::remove_file(&zip_path).ok();
-                res
+                unpack_zip(zip_guard.path(), out_dir)
             }
             other => Err(UpdateError::unsupported(format!(
                 "unsupported archive payload format for streaming unpack: {other:?}"

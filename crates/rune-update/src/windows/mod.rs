@@ -628,9 +628,31 @@ impl Platform for WindowsPlatform {
     }
 
     fn external_install(&self, url: &str) -> Result<(), String> {
-        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), |_clean| {
-            Err("External installer is unavailable".to_owned())
-        })
+        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), open_external_system)
+    }
+
+    fn external_install_system(&self, url: &str) -> Result<(), String> {
+        open_external_system(url)
+    }
+}
+
+fn open_external_system(clean: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let rundll32 = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("rundll32.exe");
+    match std::process::Command::new(rundll32)
+        .arg("url.dll,FileProtocolHandler")
+        .arg(clean)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+    {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Could not open the download ({s})")),
+        Err(e) => Err(format!("Could not open the download: {e}")),
     }
 }
 
