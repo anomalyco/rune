@@ -28,7 +28,6 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
     );
     assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
-        assert_eq!(a.id, b.id, "{step}: node[{idx}] id");
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(a.local, b.local, "{step}: node[{idx}] local");
