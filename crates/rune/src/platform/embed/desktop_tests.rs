@@ -633,7 +633,7 @@ fn from_window_handle_app_large_state_fits_on_1_mb_stack() {
             let spec = AppSpec::new(
                 "desktop-embed-large-state",
                 (200.0, 120.0),
-                || BigState { bytes: [3; 256 * 1024] },
+                || BigState { _bytes: [3; 256 * 1024] },
                 |_: &BigState, _: &mut Cx<BigState>| el(),
             );
             let app = crate::App::new(spec);
