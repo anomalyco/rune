@@ -331,3 +331,361 @@ fn notify_clock_change_bumps_generation_invalidates_memos_and_invokes_app_hook()
     );
     assert_eq!(*rt.state.seen_gens.borrow(), [0, 1, 2, 3]);
 }
+#[test]
+fn wants_clock_watch_is_false_by_default_and_tracks_on_clock_change_entry_points() {
+    use crate::runtime::{SharedState, shared_runtime_for_spec};
+    use crate::SharedWindowSpec;
+
+    // Plain Runtime starts with clock watch off and stays off after committing a plain view.
+    let mut rt = Runtime::new(0u32, |_, _| el().size(40.0, 20.0), (120.0, 60.0), Env::default());
+    assert!(!rt.core().wants_clock_watch());
+    rt.frame(0.0);
+    assert!(!rt.core().wants_clock_watch());
+
+    // Runtime::on_clock_change / set_on_clock_change toggle wants_clock_watch.
+    rt.on_clock_change(|_, _, _| {});
+    assert!(rt.core().wants_clock_watch());
+    rt.set_on_clock_change(None);
+    assert!(!rt.core().wants_clock_watch());
+    rt.set_on_clock_change(Some(|_, _, _| {}));
+    assert!(rt.core().wants_clock_watch());
+    rt.set_on_clock_change(None);
+    assert!(!rt.core().wants_clock_watch());
+
+    // AppConfig (App::on_clock_change) defaults false and flips true when installed.
+    let plain_spec = AppSpec::new("plain", (120.0, 60.0), || 0u32, |_, _| el().size(20.0, 20.0));
+    let mut plain_rt = App::new(plain_spec).headless_runtime((120.0, 60.0), Env::default());
+    assert!(!plain_rt.core().wants_clock_watch());
+    plain_rt.frame(0.0);
+    assert!(!plain_rt.core().wants_clock_watch());
+
+    let hooked_spec = AppSpec::new("hooked", (120.0, 60.0), || 0u32, |_, _| el().size(20.0, 20.0));
+    let hooked_rt = App::new(hooked_spec)
+        .on_clock_change(|_, _, _| {})
+        .headless_runtime((120.0, 60.0), Env::default());
+    assert!(hooked_rt.core().wants_clock_watch());
+
+    // SharedWindowSpec defaults false and flips true when on_clock_change is installed.
+    let shared = SharedState::new(0u32);
+    let plain_shared =
+        SharedWindowSpec::new("plain-shared", "Plain", (80.0, 60.0), |_: &u32, _: &mut Cx<u32>| el());
+    let plain_shared_rt = shared_runtime_for_spec(
+        &plain_shared,
+        Rc::clone(&shared),
+        (80.0, 60.0),
+        Env::default(),
+        std::sync::Arc::new(|| {}),
+        None,
+        true,
+    );
+    assert!(!plain_shared_rt.core().wants_clock_watch());
+
+    let hooked_shared = SharedWindowSpec::new(
+        "hooked-shared",
+        "Hooked",
+        (80.0, 60.0),
+        |_: &u32, _: &mut Cx<u32>| el(),
+    )
+    .on_clock_change(|_, _, _| {});
+    let hooked_shared_rt = shared_runtime_for_spec(
+        &hooked_shared,
+        shared,
+        (80.0, 60.0),
+        Env::default(),
+        std::sync::Arc::new(|| {}),
+        None,
+        true,
+    );
+    assert!(hooked_shared_rt.core().wants_clock_watch());
+}
+
+#[test]
+fn wants_clock_watch_tracks_cx_clock_generation_across_memo_relayout_retained_and_remount() {
+    use std::borrow::Cow;
+    use crate::{GrowthSpec, RetainedRegion, ScrollSpec, col, row};
+
+    // 1. Direct view read + memo reuse + resize-only Relayout + unmount.
+    struct MemoState {
+        mode: u8, // 0 = none, 1 = direct, 2 = memo
+        unrelated: u32,
+        views: Cell<u32>,
+        memo_builds: Rc<Cell<u32>>,
+    }
+
+    let memo_builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        MemoState {
+            mode: 0,
+            unrelated: 0,
+            views: Cell::new(0),
+            memo_builds: Rc::clone(&memo_builds),
+        },
+        |s: &MemoState, cx: &mut Cx<MemoState>| {
+            s.views.set(s.views.get() + 1);
+            match s.mode {
+                0 => text(format!("off:{}", s.unrelated)).key("body"),
+                1 => text(format!("direct:{}:{}", cx.clock_generation(), s.unrelated)).key("body"),
+                _ => col()
+                    .w_full()
+                    .h_full()
+                    .child(text(format!("u:{}", s.unrelated)).key("u"))
+                    .child(memo("clock-memo", 0u8, || {
+                        s.memo_builds.set(s.memo_builds.get() + 1);
+                        text(format!("gen:{}", cx.clock_generation())).key("m")
+                    })),
+            }
+        },
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+
+    rt.frame(0.0);
+    assert!(!rt.core().wants_clock_watch());
+
+    // Direct read enables clock watch; clearing it turns it back off.
+    rt.update(|s, _| s.mode = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().wants_clock_watch());
+
+    rt.update(|s, _| s.mode = 0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().wants_clock_watch());
+
+    // Memo read enables clock watch and survives memo reuse across an unrelated state change.
+    rt.update(|s, _| s.mode = 2);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(memo_builds.get(), 1);
+    assert!(rt.core().wants_clock_watch());
+
+    rt.update(|s, _| s.unrelated += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(memo_builds.get(), 1, "memo must be reused on unrelated state change");
+    assert!(
+        rt.core().wants_clock_watch(),
+        "reused memo must replay Read::ClockGeneration to preserve wants_clock_watch",
+    );
+
+    // Resize-only Relayout preserves clock_generation_read without re-running view.
+    let views_before = rt.state.views.get();
+    let relayouts_before = rt.stats.relayouts;
+    rt.set_viewport((240.0, 96.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), views_before, "resize must take Relayout");
+    assert_eq!(rt.stats.relayouts, relayouts_before + 1);
+    assert!(rt.core().wants_clock_watch(), "Relayout must preserve clock_generation_read");
+
+    // Unmounting the memo clears wants_clock_watch.
+    rt.update(|s, _| s.mode = 0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().wants_clock_watch());
+
+    // 2. RetainedRegion initial build and CommitKind::Retained splice preserve/latch clock_generation_read.
+    struct RetainedState {
+        region: RetainedRegion,
+        read_clock: bool,
+        phase: u32,
+        views: Cell<u32>,
+        panel_builds: Cell<u32>,
+    }
+
+    let mut ret_rt = Runtime::new(
+        RetainedState {
+            region: RetainedRegion::new(),
+            read_clock: false,
+            phase: 0,
+            views: Cell::new(0),
+            panel_builds: Cell::new(0),
+        },
+        |s: &RetainedState, _cx: &mut Cx<RetainedState>| {
+            s.views.set(s.views.get() + 1);
+            let panel = s
+                .region
+                .view("panel", |s: &RetainedState, cx: &mut Cx<RetainedState>| {
+                    s.panel_builds.set(s.panel_builds.get() + 1);
+                    let label = if s.read_clock {
+                        format!("p{}-g{}", s.phase, cx.clock_generation())
+                    } else {
+                        format!("p{}", s.phase)
+                    };
+                    el().key("panel-body").w_full().h_full().child(text(label).key("lbl"))
+                })
+                .size(160.0, 40.0);
+            col().key("root").w_full().h_full().child(panel)
+        },
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    ret_rt.frame(0.0);
+    assert!(!ret_rt.core().wants_clock_watch());
+
+    // Retained splice flips read_clock on inside the region without rebuilding the outer view.
+    ret_rt.update_retained(|s, tx| {
+        s.read_clock = true;
+        s.phase = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    ret_rt.frame(1.0 / 60.0);
+    assert_eq!(ret_rt.state.views.get(), 1, "retained splice must not re-run outer view");
+    assert_eq!(ret_rt.state.panel_builds.get(), 2);
+    assert_eq!(ret_rt.retained_stats().splices, 1);
+    assert!(
+        ret_rt.core().wants_clock_watch(),
+        "RetainedRegion splice reading Cx::clock_generation must latch wants_clock_watch",
+    );
+
+    // 3. Virtual list CommitKind::Remount preserves clock_generation_read.
+    struct RemountState {
+        views: Cell<u32>,
+    }
+
+    let mut remount_rt = Runtime::new(
+        RemountState { views: Cell::new(0) },
+        |s: &RemountState, cx: &mut Cx<RemountState>| {
+            s.views.set(s.views.get() + 1);
+            col()
+                .w_full()
+                .h_full()
+                .child(memo("hdr-clock", 0u8, || {
+                    text(format!("g:{}", cx.clock_generation())).key("hdr")
+                }))
+                .child(
+                    col()
+                        .key("vp")
+                        .w(200.0)
+                        .h(160.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(
+                            col()
+                                .key("rows")
+                                .w(200.0)
+                                .growth(GrowthSpec::default())
+                                .virtual_overscan(0.5, 0.25)
+                                .virtual_rows(
+                                    100,
+                                    24.0,
+                                    |_: &RemountState, i| Cow::Owned(format!("r{i}")),
+                                    |_: &RemountState, i| {
+                                        row().w(200.0).h(24.0).child(text(format!("row-{i}")))
+                                    },
+                                ),
+                        ),
+                )
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    remount_rt.frame(0.0);
+    for _ in 0..80 {
+        if !remount_rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(remount_rt.core().wants_clock_watch());
+
+    let views0 = remount_rt.state.views.get();
+    let rebuilds0 = remount_rt.stats.rebuilds;
+    let remounts0 = remount_rt.stats.remounts;
+    for _ in 0..8 {
+        remount_rt.wheel(100.0, 100.0, -160.0);
+        remount_rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..80 {
+        if !remount_rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert_eq!(remount_rt.state.views.get(), views0, "scroll must not rebuild root view");
+    assert_eq!(remount_rt.stats.rebuilds, rebuilds0);
+    assert!(remount_rt.stats.remounts > remounts0, "scroll must take CommitKind::Remount");
+    assert!(
+        remount_rt.core().wants_clock_watch(),
+        "CommitKind::Remount must preserve clock_generation_read",
+    );
+}
+
+#[test]
+fn wants_clock_watch_tracks_tx_and_cx_wall_wakes_and_clears_when_drained() {
+    const KEY: WakeKey = WakeKey::new(77);
+    let base = UNIX_EPOCH + Duration::from_secs(1_768_435_200);
+    let base_ms = 1_768_435_200_000_i64;
+
+    // 1. Tx unkeyed and keyed wall-clock wakes (`wake_at_wall_time*` / `wake_at_unix*`).
+    let mut rt = Runtime::new(0u32, |_, _| el().size(40.0, 20.0), (100.0, 40.0), Env::default());
+    rt.set_wall_time(base);
+    rt.frame(0.0);
+    assert!(!rt.core().wants_clock_watch());
+
+    rt.update(|_, tx| tx.wake_at_wall_time(base + Duration::from_secs(30)));
+    rt.frame(0.0);
+    assert!(rt.core().wants_clock_watch());
+    rt.frame(30.0);
+    assert!(!rt.core().wants_clock_watch(), "fired Tx::wake_at_wall_time must clear watch");
+
+    rt.update(|_, tx| tx.wake_at_unix(base_ms + 45_000));
+    rt.frame(0.0);
+    assert!(rt.core().wants_clock_watch());
+    rt.frame(15.0);
+    assert!(!rt.core().wants_clock_watch(), "fired Tx::wake_at_unix must clear watch");
+
+    rt.update(|_, tx| tx.wake_at_wall_time_key(KEY, base + Duration::from_secs(120)));
+    rt.frame(0.0);
+    assert!(rt.core().wants_clock_watch());
+    rt.update(|_, tx| tx.wake_at_unix_key(KEY, base_ms + 90_000));
+    rt.frame(0.0);
+    assert!(rt.core().wants_clock_watch());
+    rt.update(|_, tx| tx.cancel_wake(KEY));
+    rt.frame(0.0);
+    assert!(!rt.core().wants_clock_watch(), "cancelled keyed wall wake must clear watch");
+
+    // 2. Cx::wake_at_wall_time and Cx::wake_at_unix (including memo reuse + unmount).
+    struct ViewWakeState {
+        mode: u8, // 0 = none, 1 = wall_time, 2 = unix_ms
+        unrelated: u32,
+        target: SystemTime,
+        target_ms: i64,
+    }
+
+    let mut cx_rt = Runtime::new(
+        ViewWakeState {
+            mode: 0,
+            unrelated: 0,
+            target: base + Duration::from_secs(60),
+            target_ms: base_ms + 60_000,
+        },
+        |s: &ViewWakeState, cx: &mut Cx<ViewWakeState>| match s.mode {
+            0 => text(format!("off:{}", s.unrelated)),
+            1 => memo("cx-wall", 0u8, || {
+                cx.wake_at_wall_time(s.target);
+                text("wall")
+            }),
+            _ => memo("cx-unix", 0u8, || {
+                cx.wake_at_unix(s.target_ms);
+                text("unix")
+            }),
+        },
+        (120.0, 40.0),
+        Env::default(),
+    );
+    cx_rt.set_wall_time(base);
+    cx_rt.frame(0.0);
+    assert!(!cx_rt.core().wants_clock_watch());
+
+    cx_rt.update(|s, _| s.mode = 1);
+    cx_rt.frame(0.0);
+    assert!(cx_rt.core().wants_clock_watch());
+
+    // Memo reuse keeps Cx::wake_at_wall_time armed.
+    cx_rt.update(|s, _| s.unrelated += 1);
+    cx_rt.frame(10.0);
+    assert!(cx_rt.core().wants_clock_watch());
+
+    // Switching to Cx::wake_at_unix keeps it armed; unmounting clears it.
+    cx_rt.update(|s, _| s.mode = 2);
+    cx_rt.frame(0.0);
+    assert!(cx_rt.core().wants_clock_watch());
+
+    cx_rt.update(|s, _| s.mode = 0);
+    cx_rt.frame(0.0);
+    assert!(!cx_rt.core().wants_clock_watch(), "unmounting Cx wall wake must clear watch");
+}

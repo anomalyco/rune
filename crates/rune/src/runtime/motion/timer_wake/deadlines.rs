@@ -356,7 +356,7 @@ impl FrameState {
         self.keyed_wake_mutations
     }
 
-    #[cfg(test)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn has_wall_wakes(&self) -> bool {
         self.wall_wakes.has_any()

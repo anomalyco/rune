@@ -91,6 +91,7 @@ impl Measurement<'_> {
             edr_headroom_read: None,
             shader_status_reads: None,
             network_status_read: None,
+            clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,

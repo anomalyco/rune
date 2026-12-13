@@ -292,7 +292,7 @@ impl<S: 'static> Runtime<S> {
         self.hooks.on_url_change = on_url_change;
         self.core_mut().host.has_on_network_change = on_network_change.is_some();
         self.hooks.on_network_change = on_network_change;
-        self.hooks.on_clock_change = on_clock_change;
+        self.core_mut().host.has_on_clock_change = on_clock_change.is_some(); self.hooks.on_clock_change = on_clock_change;
         self.hooks.on_file_drag = on_file_drag;
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
@@ -696,6 +696,7 @@ mod tests {
         assert!(rt.hooks.on_network_change.is_some());
         assert!(rt.core().host.has_on_network_change);
         assert!(rt.hooks.on_clock_change.is_some());
+        assert!(rt.core().host.has_on_clock_change);
         assert!(rt.hooks.on_file_drag.is_some());
         assert!(rt.hooks.on_frame_landed.is_some());
         assert!(rt.core().host.has_on_frame_landed);

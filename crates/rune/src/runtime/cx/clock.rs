@@ -2,10 +2,10 @@
 //! [`Cx`](super::Cx).
 
 use super::{Cx, CxCore};
-
 impl CxCore {
     pub(crate) fn clock_generation(&self) -> u64 {
         let generation = self.clock_generation.get();
+        self.clock_generation_read.set(true);
         crate::memo::read_clock_generation(&self.clock_generation, generation);
         generation
     }
@@ -80,5 +80,18 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn wake_at_unix(&self, epoch_ms: i64) {
         self.core.wake_at_unix(epoch_ms);
+    }
+}
+
+impl crate::runtime::RuntimeCore {
+    /// Whether this runtime wants live OS wall-clock and time-zone monitoring (either
+    /// `App::on_clock_change` is registered, the last committed view or a reused `memo` /
+    /// `region` read `Cx::clock_generation`, or at least one wall-clock wake is armed).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn wants_clock_watch(&self) -> bool {
+        self.host.has_on_clock_change
+            || self.host.clock_generation_read
+            || self.frame.has_wall_wakes()
     }
 }

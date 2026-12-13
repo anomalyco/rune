@@ -163,7 +163,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
             Read::NetworkStatus(..) => replayed.network_status = true,
-            Read::ClockGeneration(..) => {}
+            Read::ClockGeneration(..) => replayed.clock_generation = true,
             Read::WallWake(_, deadline_ns) => {
                 replayed.wall_wake = Some(match replayed.wall_wake {
                     Some(cur) => cur.min(*deadline_ns),
@@ -221,6 +221,7 @@ pub(crate) struct Replayed {
     pub(crate) edr_headroom: bool,
     pub(crate) shader_statuses: Vec<u64>,
     pub(crate) network_status: bool,
+    pub(crate) clock_generation: bool,
     pub(crate) wall_wake: Option<i128>,
     pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,

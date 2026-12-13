@@ -262,7 +262,7 @@ impl WallWakeState {
         self.view_deadline = None;
     }
 
-    #[cfg(test)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn has_any(&self) -> bool {
         !self.unkeyed.is_empty() || !self.keyed.is_empty() || self.view_deadline.is_some()

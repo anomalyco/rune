@@ -220,6 +220,10 @@ pub(crate) struct HostState {
     pub(crate) has_on_network_change: bool,
     /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
     pub(crate) clock_generation: Rc<std::cell::Cell<u64>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::clock_generation`.
+    pub(crate) clock_generation_read: bool,
+    /// Whether an `App::on_clock_change` hook is installed (gates lazy desktop watcher).
+    pub(crate) has_on_clock_change: bool,
     /// Current wall-clock timestamp (nanoseconds since `UNIX_EPOCH`) refreshed before every view measure
     /// so `Cx::wall_time` and `Read::WallWake` stay consistent across views and memos.
     pub(crate) wall_now_ns: Rc<std::cell::Cell<i128>>,
@@ -430,6 +434,8 @@ impl HostState {
             network_status_read: false,
             has_on_network_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
+            clock_generation_read: false,
+            has_on_clock_change: false,
             wall_now_ns: Rc::new(std::cell::Cell::new(0)),
             popup_fallback_request_open: None,
             #[cfg(test)]

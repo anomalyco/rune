@@ -94,7 +94,7 @@ impl Windows {
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
             this.network_watch.sync(&this.hosts, &this.proxy);
-            this.clock_watch.start(&this.proxy);
+            this.clock_watch.sync(&this.hosts, &this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -201,6 +201,7 @@ impl Windows {
                 if let Some(status) = this.network_watch.latest() {
                     this.network_status(event_loop, status);
                 }
+                this.clock_watch.sync(&this.hosts, &this.proxy);
             }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);

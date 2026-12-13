@@ -264,3 +264,160 @@ fn linux_clock_watch_detects_localtime_delete_and_move_away() {
     drop(watch);
     drop(std::fs::remove_dir_all(&root));
 }
+#[cfg(not(target_arch = "wasm32"))]
+struct MockClockHost {
+    finished: std::rc::Rc<std::cell::Cell<bool>>,
+    wants: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::window::AnyHost for MockClockHost {
+    fn resumed(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn user_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: crate::window::WakeEvent) {}
+    fn owns(&self, _: winit::window::WindowId) -> bool {
+        false
+    }
+    fn window_event(
+        &mut self,
+        _: &winit::event_loop::ActiveEventLoop,
+        _: winit::window::WindowId,
+        _: winit::event::WindowEvent,
+    ) {
+    }
+    fn finished(&self) -> bool {
+        self.finished.get()
+    }
+    fn wants_clock_watch(&self) -> bool {
+        self.wants.get()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clock_watch_sync_is_lazy_and_shuts_down_when_no_live_host_wants_it() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut watch = ClockWatch::default();
+    let mut starts = 0usize;
+
+    // Empty host list never starts the watcher.
+    let empty: Vec<Option<Box<dyn crate::window::AnyHost>>> = Vec::new();
+    watch.sync_with(&empty, |_| starts += 1);
+    assert!(!watch.started);
+    assert_eq!(starts, 0);
+
+    let finished_a = Rc::new(Cell::new(false));
+    let wants_a = Rc::new(Cell::new(false));
+    let finished_b = Rc::new(Cell::new(true));
+    let wants_b = Rc::new(Cell::new(true));
+    let hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![
+        None,
+        Some(Box::new(MockClockHost {
+            finished: Rc::clone(&finished_a),
+            wants: Rc::clone(&wants_a),
+        })),
+        Some(Box::new(MockClockHost {
+            finished: Rc::clone(&finished_b),
+            wants: Rc::clone(&wants_b),
+        })),
+    ];
+
+    // Live host without clock interest + finished host with interest -> stays stopped.
+    watch.sync_with(&hosts, |_| starts += 1);
+    assert!(!watch.started);
+    assert_eq!(starts, 0);
+
+    // Live host requests clock watch -> starts exactly once; repeated syncs are idempotent.
+    wants_a.set(true);
+    watch.sync_with(&hosts, |_| starts += 1);
+    assert!(watch.started);
+    assert_eq!(starts, 1);
+
+    watch.sync_with(&hosts, |_| starts += 1);
+    assert!(watch.started);
+    assert_eq!(starts, 1);
+
+    // Clearing interest shuts down cleanly.
+    wants_a.set(false);
+    watch.sync_with(&hosts, |_| starts += 1);
+    assert!(!watch.started);
+    assert!(matches!(watch.platform, PlatformClockWatch::None));
+
+    // Re-enabling interest starts cleanly again.
+    wants_a.set(true);
+    watch.sync_with(&hosts, |_| starts += 1);
+    assert!(watch.started);
+    assert_eq!(starts, 2);
+
+    // Host finishing shuts down cleanly even while its wants flag still reads true.
+    finished_a.set(true);
+    watch.sync_with(&hosts, |_| starts += 1);
+    assert!(!watch.started);
+    assert!(matches!(watch.platform, PlatformClockWatch::None));
+
+    // Shutdown is idempotent.
+    watch.shutdown();
+    assert!(!watch.started);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_clock_watch_drop_and_sync_join_worker_thread_synchronously() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    // Direct Drop must signal eventfd and join `rune-clock-watch` before returning.
+    let direct = linux::LinuxClockWatch::new(Arc::new(|_| {}))
+        .expect("LinuxClockWatch initializes timerfd + eventfd cleanly");
+    assert!(direct.has_thread());
+    let direct_stop = direct.stop_fd_weak();
+    assert_eq!(direct_stop.strong_count(), 2, "watcher and worker thread both hold stop_fd");
+    drop(direct);
+    assert!(
+        direct_stop.upgrade().is_none(),
+        "dropping LinuxClockWatch must join the worker thread before returning",
+    );
+
+    // ClockWatch::sync_with starts LinuxClockWatch lazily and joins it on shutdown.
+    let finished = Rc::new(Cell::new(false));
+    let wants = Rc::new(Cell::new(false));
+    let hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![Some(Box::new(
+        MockClockHost {
+            finished: Rc::clone(&finished),
+            wants: Rc::clone(&wants),
+        },
+    ))];
+
+    let mut watch = ClockWatch::default();
+    let mut synced_stop = None;
+    watch.sync_with(&hosts, |this| {
+        let lw = linux::LinuxClockWatch::new(Arc::new(|_| {}))
+            .expect("LinuxClockWatch initializes cleanly");
+        synced_stop = Some(lw.stop_fd_weak());
+        this.platform = PlatformClockWatch::Linux(lw);
+    });
+    assert!(!watch.started);
+    assert!(synced_stop.is_none());
+
+    wants.set(true);
+    watch.sync_with(&hosts, |this| {
+        let lw = linux::LinuxClockWatch::new(Arc::new(|_| {}))
+            .expect("LinuxClockWatch initializes cleanly");
+        synced_stop = Some(lw.stop_fd_weak());
+        this.platform = PlatformClockWatch::Linux(lw);
+    });
+    assert!(watch.started);
+    let stop_weak = synced_stop.expect("watcher started");
+    assert_eq!(stop_weak.strong_count(), 2);
+
+    wants.set(false);
+    watch.sync_with(&hosts, |_| panic!("must shut down rather than restart"));
+    assert!(!watch.started);
+    assert!(matches!(watch.platform, PlatformClockWatch::None));
+    assert!(
+        stop_weak.upgrade().is_none(),
+        "ClockWatch::sync shutdown must join rune-clock-watch synchronously",
+    );
+}

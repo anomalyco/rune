@@ -52,6 +52,10 @@ impl AnyHost for OverlayHost {
         self.core.wake_deadline(self.app.rt())
     }
 
+    fn wants_clock_watch(&self) -> bool {
+        !self.core.closed && !self.core.shared.is_closed() && self.app.rt().wants_clock_watch()
+    }
+
     fn clock_change(&mut self, _event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) {
         if self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
             return;
