@@ -727,7 +727,10 @@ impl RuntimeCore {
             return;
         };
         self.cancel_glide_reveal_for(id);
+        self.interrupt_scroll_coast(Some((id, false)));
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.coast_elastic[1] = false;
+            st.fling_snap[1] = false;
             st.fold_slack();
         } else {
             return;
