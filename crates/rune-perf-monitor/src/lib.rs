@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod activity;
+mod chrome_trace;
 mod config;
 mod export;
 mod export_ring;
@@ -22,6 +23,9 @@ mod stats_window;
 pub mod ui;
 
 pub use activity::Activity;
+pub use chrome_trace::ChromeTraceExport;
+pub use chrome_trace::ChromeTraceRecorder;
+pub use chrome_trace::DEFAULT_TRACE_CAPACITY;
 pub use config::ConfigError;
 pub use config::DEFAULT_EXPORT_CAPACITY;
 pub use config::DEFAULT_QUIET_ATTEMPT_THRESHOLD_US;
@@ -92,6 +96,8 @@ pub use stages::StageGroup;
 pub use stages::StageTimes;
 pub use stages::default_stage_group;
 
+#[cfg(test)]
+mod chrome_trace_tests;
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]

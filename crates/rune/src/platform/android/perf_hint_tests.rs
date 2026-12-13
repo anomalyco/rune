@@ -447,3 +447,48 @@ fn unavailable_session_never_retries_open_on_subsequent_frames_or_touches() {
     assert!(tracker.on_frame_start(t0 + Duration::from_secs(3), 101, Some(202)).is_empty());
     assert!(!tracker.is_active());
 }
+
+#[test]
+fn same_frame_and_prior_completed_gpu_samples_both_report_without_discarding() {
+    let t0 = crate::time::now();
+    let mut tracker = PerfHintTracker::new();
+
+    // Frame 10 arms GPU timing with no completion yet (queued in gpu_ring).
+    let fx1: Vec<_> = tracker
+        .on_frame_complete(t0, true, 101, Some(202), 1_000, 3_000_000, 0, 0, Some(10), &[])
+        .into_iter()
+        .collect();
+    assert!(
+        !fx1.iter().any(|a| matches!(a, PerfHintAction::ReportWorkDuration(_))),
+        "armed frame waiting for GPU sample stays queued in gpu_ring"
+    );
+
+    // Frame 11 completes inline: both prior frame 10 and current frame 11 arrive in completed_gpu.
+    let fx2: Vec<_> = tracker
+        .on_frame_complete(
+            t0 + Duration::from_millis(8),
+            true,
+            101,
+            Some(202),
+            9_000,
+            2_000_000,
+            0,
+            0,
+            Some(11),
+            &[(10, 1_500_000), (11, 2_250_000)],
+        )
+        .into_iter()
+        .collect();
+    let gpu_reports: Vec<i64> = fx2
+        .iter()
+        .filter_map(|a| match a {
+            PerfHintAction::ReportWorkDuration(s) => Some(s.gpu_ns),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gpu_reports,
+        vec![1_500_000, 2_250_000],
+        "both prior-frame and same-frame completed GPU samples must be reported"
+    );
+}

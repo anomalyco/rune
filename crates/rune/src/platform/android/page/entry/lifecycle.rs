@@ -158,6 +158,7 @@ impl<S: 'static> TypedPage<S> {
         let Some(pending) = self.pending.take() else {
             return;
         };
+        let _startup = self.observability.scope_stages(None);
         let dark = effective_dark(self.color_scheme, env.dark);
         let mut rt = match pending {
             PendingPage::Owned {
@@ -376,12 +377,14 @@ impl<S: 'static> TypedPage<S> {
         if active {
             self.ensure_runtime_inner(env.clone(), wake);
             self.sync_env_inner(env);
+            let mut focus_changed = None;
             if let Some(rt) = &mut self.rt {
                 let page_focused = &mut self.focused;
                 rt.with_driver(&mut |core, app| {
                     core.set_live_visible(app, visible);
                     if focused != *page_focused {
                         *page_focused = focused;
+                        focus_changed = Some(focused);
                         core.window_focus(app, focused);
                     }
                 });
@@ -391,8 +394,12 @@ impl<S: 'static> TypedPage<S> {
                 }
                 rt.core_mut().invalidate();
             }
+            if let Some(f) = focus_changed {
+                self.observability.report_focus(f);
+            }
         } else {
             self.handle.set_non_winit_scale(None);
+            let mut lost_focus = false;
             if let Some(rt) = &mut self.rt {
                 #[cfg(target_os = "android")]
                 rt.core_mut().finish_composition();
@@ -400,10 +407,14 @@ impl<S: 'static> TypedPage<S> {
                 rt.with_driver(&mut |core, app| {
                     if *page_focused {
                         *page_focused = false;
+                        lost_focus = true;
                         core.window_focus(app, false);
                     }
                     core.set_live_visible(app, false);
                 });
+            }
+            if lost_focus {
+                self.observability.report_focus(false);
             }
             #[cfg(target_os = "android")]
             self.ime_window.clear();
@@ -429,6 +440,7 @@ impl<S: 'static> TypedPage<S> {
         }
         if let Some(rt) = &mut self.rt {
             self.focused = focused;
+            self.observability.report_focus(focused);
             rt.with_driver(&mut |core, app| {
                 core.window_focus(app, focused);
             });
@@ -443,15 +455,20 @@ impl<S: 'static> TypedPage<S> {
         self.handle.set_ready(false);
         self.handle.set_non_winit_scale(None);
         self.shared.set_visible(false);
+        let mut lost_focus = false;
         if let Some(rt) = &mut self.rt {
             let page_focused = &mut self.focused;
             rt.with_driver(&mut |core, app| {
                 if *page_focused {
                     *page_focused = false;
+                    lost_focus = true;
                     core.window_focus(app, false);
                 }
                 core.set_live_visible(app, false);
             });
+        }
+        if lost_focus {
+            self.observability.report_focus(false);
         }
     }
 
@@ -616,6 +633,10 @@ impl<S: 'static> TypedPage<S> {
         self.damage.reset();
         self.renderer_generation = 0;
         self.renderer_gpu_generation = 0;
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+            t.invalidate_gpu_meta();
+            t.clear_pending();
+        }
         if let Some(rt) = self.rt.as_mut() {
             let core = rt.core_mut();
             core.invalidate_text_atlas();
@@ -631,6 +652,7 @@ impl<S: 'static> TypedPage<S> {
         env: StackEnv,
         wake: &Waker,
         target: Option<crate::time::Instant>,
+        refresh_hz: Option<f64>,
     ) -> Result<EmbedFrame, String> {
         self.ensure_runtime_inner(env, wake);
         let Some(rt) = &mut self.rt else {
@@ -665,20 +687,45 @@ impl<S: 'static> TypedPage<S> {
             self.damage.reset();
             self.renderer_generation = generation;
             self.renderer_gpu_generation = gpu_generation;
+            if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+                t.invalidate_gpu_meta();
+                t.clear_pending();
+            }
         } else if self.renderer_generation != generation {
             if let Some(renderer) = &mut self.renderer {
                 surface.sync_renderer(renderer, rt.core_mut());
             }
             self.damage.reset();
             self.renderer_generation = generation;
+            if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+                t.invalidate_gpu_meta();
+            }
         }
         _ = self.clipboard.receive_core(rt.core_mut());
         _ = self.frame_capture.receive_core(rt.core_mut());
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
         let damage = &mut self.damage;
         let capture_sink = self.frame_capture.sink();
+        let compositor = &mut self.compositor;
+        let frame_reports = &mut self.frame_reports;
+        let observability = &self.observability;
+        let on_frame_drawn = &mut self.on_frame_drawn;
+        let gpu_telemetry = &mut self.gpu_telemetry;
         let outcome = rt.with_runtime_mut(|rt| {
-            surface.draw_page(renderer, damage, clock, &mut self.compositor, rt, target, capture_sink)
+            surface.draw_page(
+                renderer,
+                damage,
+                clock,
+                compositor,
+                rt,
+                target,
+                refresh_hz,
+                capture_sink,
+                frame_reports,
+                observability,
+                on_frame_drawn,
+                gpu_telemetry,
+            )
         });
         surface.apply_prewarm_shaders(renderer, rt.core_mut(), Some(&mut self.prewarm_shaders));
         if renderer.prewarm_shaders() != self.prewarm_shaders.as_slice() {
@@ -723,5 +770,48 @@ impl<S: 'static> TypedPage<S> {
             #[cfg(not(target_os = "android"))]
             crate::clipboard::flush_memory(rt.core_mut());
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn step_headless_frame_inner(
+        &mut self,
+        dt: f64,
+        env: StackEnv,
+        wake: &Waker,
+        target: Option<crate::time::Instant>,
+        refresh_hz: Option<f64>,
+    ) -> bool {
+        self.ensure_runtime_inner(env, wake);
+        let Some(rt) = &mut self.rt else { return false };
+        let mut frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
+        self.frame_reports.set_refresh(refresh_hz);
+        self.frame_reports.latch_input();
+        let started = crate::time::now();
+        let mut animating = false;
+        {
+            let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
+            rt.with_driver(&mut |core, app| { animating = core.frame(app, dt); });
+        }
+        let update_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let encoded = self.frame_reports.stamp();
+        let present_returned = self.frame_reports.stamp();
+        frame_scope.end();
+        self.frame_reports.set_cache_counts(rt.core().cache_counts());
+        let _seq = self.frame_reports.drawn_with_present(
+            encoded,
+            present_returned,
+            target,
+            started,
+            update_ms,
+            false,
+        );
+        if let Some(hook) = self.on_frame_drawn.as_mut() {
+            rt.with_runtime_mut(|rt| hook(rt));
+        }
+        self.frame_reports.end_attempt(saved_attempt);
+        self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.notify_ready_after_draw();
+        animating
     }
 }

@@ -32,6 +32,8 @@ mod document;
 pub(crate) mod editor;
 #[cfg(test)]
 mod editor_tests;
+#[cfg(test)]
+mod frame_hooks_tests;
 pub(crate) mod haptics;
 #[cfg(target_os = "android")]
 mod host;
