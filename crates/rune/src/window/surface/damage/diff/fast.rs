@@ -6,6 +6,7 @@ use super::flat_rect::{
     MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, middle_layers_safe,
     push_sym_diff_strips, shared_opaque_interior,
 };
+use super::layers::{layer_is_spatial, prefix_has_open_spatial_layer};
 use super::{InlineArea, MANY, Scratch, bounds, hash};
 
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
@@ -170,6 +171,16 @@ fn collect_run_pairs(
     }
 }
 
+/// Returns `true` when `old_prefix` underflows or leaves a spatial `Kind::Layer` open across
+/// `old`, or when `old` contains any unchanged spatial `Kind::Layer` that could surround a
+/// changed child and require `expand_changed_layers`.
+fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instance]) -> bool {
+    prefix_has_open_spatial_layer(old_prefix)
+        || old
+            .iter()
+            .any(|inst| inst.kind() == Some(Kind::Layer) && layer_is_spatial(inst))
+}
+
 /// Zero-HashMap fast path for equal-length trimmed slices `old` and `new`.
 ///
 /// When `old.len() == new.len()`, byte-identical indices contribute `+1 - 1 = 0` to multiset counts
@@ -180,7 +191,9 @@ fn collect_run_pairs(
 /// Returns `None` (delegating cleanly to the general multiset diff) whenever:
 /// - mismatched indices reach `FAST_DIFF_MAX`,
 /// - any mismatched entry is `Kind::Layer` or `Kind::LayerEnd` (which can alter enclosing layer
-///   stacks or require full-scope expansion), or
+///   stacks or require full-scope expansion),
+/// - `old_prefix` leaves an open spatial layer (or underflows) or `old` contains an unchanged
+///   spatial `Kind::Layer` (which requires `expand_changed_layers` for changed children), or
 /// - any hash in the mismatched subset cancels to net count `0` (e.g. swaps `[A, B] -> [B, A]` or
 ///   moves across unchanged middle items that require the full order check).
 pub(super) fn try_same_len_fast_diff(
@@ -224,6 +237,9 @@ pub(super) fn try_same_len_fast_diff(
     let m = s.diffs.len();
     if m == 0 {
         return Some((InlineArea::Rects(RectList::new()), 0));
+    }
+    if has_enclosing_or_middle_spatial_layer(old_prefix, old) {
+        return None;
     }
     s.each.clear();
     s.sym_holes.clear();

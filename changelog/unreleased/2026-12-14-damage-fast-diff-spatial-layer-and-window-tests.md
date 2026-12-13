@@ -1,0 +1,1 @@
+- Fix damage planner spatial-layer fast-diff expansion, hinted scroll-delta aliasing on repeating rows, and unprofitable `ScrollBlit` selection over tighter opaque-occluded partial damage, and align `window` / `native_view` unit tests with current module splits and presence motion.

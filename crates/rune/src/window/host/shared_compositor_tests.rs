@@ -915,6 +915,7 @@ fn compositor_mid_session_transition_resets_copy_ring_and_reseeds_before_subrect
             .compositor(DynamicComp { draws_own: Arc::clone(&draws_own) }),
         Arc::new(|| {}),
     );
+    app.rt_mut().track_marks = true;
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
     let targets = [offscreen_copy_dst(&gpu, size, "dyn-bb0"), offscreen_copy_dst(&gpu, size, "dyn-bb1"), offscreen_copy_dst(&gpu, size, "dyn-bb2")];
