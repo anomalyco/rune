@@ -199,13 +199,19 @@ impl TextMeasurer for GridMeasurer {
 
 #[test]
 fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
-    // Scope measurement state to this thread and factor out concurrent process-wide `add_font`
-    // face counts so parallel test threads cannot race `font_epoch()`.
+    // Serialize snapshot reads with a poison-safe test lock and bracket `font_epoch()` with
+    // monotonic `full_faces::count()` checks so a concurrent process-wide `add_font` between the
+    // two reads can never skew the scoped epoch.
+    static FONT_EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _epoch_lock = FONT_EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _fonts_guard = crate::with_fonts(&[INTER], ("Inter", "ui-monospace"));
-    let scoped_epoch = || {
-        let faces = crate::fonts::full_faces::count() as u64;
+    let scoped_epoch = || loop {
+        let before = crate::fonts::full_faces::count() as u64;
         let ep = font_epoch();
-        (ep & 0xFFFF_FFFF_0000_0000) | (ep.wrapping_sub(faces) & 0xFFFF_FFFF)
+        let after = crate::fonts::full_faces::count() as u64;
+        if before == after {
+            return (ep & 0xFFFF_FFFF_0000_0000) | (ep.wrapping_sub(before) & 0xFFFF_FFFF);
+        }
     };
     let global_sys_before = system_fonts_enabled();
     let global_epoch_before = scoped_epoch();

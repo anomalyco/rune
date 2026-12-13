@@ -404,6 +404,8 @@ mod tests {
     fn a_text_system_changes_language_once() {
         let _lang = ThreadLanguageGuard::new();
         let mut ts = TextSystem::default();
+        // Sync `ts.language_epoch` with the active `ThreadLanguageGuard` before setting `ja`.
+        ts.follow_language();
         let ja = Language::parse("ja").ok();
         assert!(ts.set_language(ja));
         assert!(!ts.set_language(ja));
