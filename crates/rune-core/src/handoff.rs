@@ -25,6 +25,7 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -52,8 +53,10 @@ static ENTERED: AtomicBool = AtomicBool::new(false);
 static READY_FD: AtomicI32 = AtomicI32::new(-1);
 static PREV_PID: AtomicU32 = AtomicU32::new(0);
 static UPDATE_WARMED: AtomicBool = AtomicBool::new(false);
+static READY_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Reads update-handoff environment variables while single-threaded at process startup, scrubs
+/// Reads update-handoff environment variables while single-threaded at process startup, caches
+/// and scrubs `RUNE_READY_DIR` (readable via [`ready_dir_cached`] / [`resolve_ready_dir`]), scrubs
 /// both `RUNE_UPDATE_*` and any `legacy_env_prefix` variables (e.g. `Some("OPENCODE_UPDATE")`)
 /// so spawned children never inherit them, secures and writes `'M'` to the readiness pipe fd,
 /// and (on Linux) waits on the `'G'` handover gate if provided.
@@ -79,6 +82,14 @@ fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
     {
         return;
     }
+
+    let ready_dir = crate::env::var_os(READY_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if scrub_env {
+        remove_env_var(READY_DIR_ENV);
+    }
+    let _ = READY_DIR.set(ready_dir);
 
     if let Some(prev) = read_dual_env("PREV_PID", legacy_env_prefix, scrub_env)
         && let Some(pid) = prev
@@ -146,9 +157,11 @@ fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
                 close_fd(fd);
                 exit_immediate(0);
             }
-            if detach_stderr_pipe && !redirect_fd_to_devnull(2) {
-                close_fd(fd);
-                exit_immediate(0);
+            if detach_stderr_pipe {
+                // Strictly after `'G'` the old process has already exited; detaching stderr is
+                // best-effort so a `/dev/null` error never kills a newly promoted app, and
+                // `cloexec = false` keeps fd 2 open across `execve` for spawned children.
+                let _ = redirect_fd_to_devnull(2, false);
             }
         }
 
@@ -196,6 +209,26 @@ pub fn take_prev_pid() -> u32 {
 /// Reads the previous process's PID without clearing it (`0` if absent or already taken).
 pub fn peek_prev_pid() -> u32 {
     PREV_PID.load(Ordering::Acquire)
+}
+
+/// Returns the `RUNE_READY_DIR` path captured at startup by [`enter_main`] (or
+/// [`enter_if_not_yet`]), if one was set.
+///
+/// Returns `None` when startup handoff has not run yet or when `RUNE_READY_DIR` was unset/empty.
+pub fn ready_dir_cached() -> Option<&'static Path> {
+    READY_DIR.get().and_then(Option::as_deref)
+}
+
+/// Resolves the active `RUNE_READY_DIR` path: returns the value cached by [`enter_main`] /
+/// [`enter_if_not_yet`] (even after `enter_main` scrubbed the environment variable), falling back
+/// to reading `RUNE_READY_DIR` from the environment only if startup handoff was never called.
+pub fn resolve_ready_dir() -> Option<Cow<'static, Path>> {
+    if let Some(cached) = READY_DIR.get() {
+        return cached.as_deref().map(Cow::Borrowed);
+    }
+    crate::env::var_os(READY_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(|v| Cow::Owned(PathBuf::from(v)))
 }
 
 /// Builds `<PREFIX>_<SUFFIX>`, trimming any trailing `_` from `prefix`.
@@ -309,20 +342,22 @@ fn read_go_token(fd: libc::c_int) -> bool {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-#[must_use]
-fn redirect_fd_to_devnull(target_fd: libc::c_int) -> bool {
-    // SAFETY: replaces `target_fd` (the supervisor's pre-'M' stderr capture pipe) with `/dev/null`
-    // using `dup3(..., O_CLOEXEC)` so C libraries never hit broken-pipe writes after the
-    // supervisor exits and grandchildren never inherit the redirected descriptor.
+fn redirect_fd_to_devnull(target_fd: libc::c_int, cloexec: bool) -> bool {
+    let dup_flags = if cloexec { libc::O_CLOEXEC } else { 0 };
+    let fd_flags = if cloexec { libc::FD_CLOEXEC } else { 0 };
+    // SAFETY: replaces `target_fd` with `/dev/null` via `dup3` (opening `/dev/null` itself with
+    // `O_CLOEXEC` so the temporary fd never leaks). Passing `cloexec == false` for `STDERR_FILENO`
+    // keeps fd 2 open across `execve` so spawned shells, `git`, and sidecars never start with a
+    // closed stderr descriptor.
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
         if devnull < 0 {
             return false;
         }
         if devnull == target_fd {
-            return libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0;
+            return libc::fcntl(target_fd, libc::F_SETFD, fd_flags) >= 0;
         }
-        let rc = libc::dup3(devnull, target_fd, libc::O_CLOEXEC);
+        let rc = libc::dup3(devnull, target_fd, dup_flags);
         let _ = libc::close(devnull);
         rc >= 0
     }
@@ -404,6 +439,14 @@ impl ReadyReceipt {
             Cow::Borrowed(self.bundle_id.as_str())
         };
         format!("{safe_id}.{}", self.pid)
+    }
+
+    /// Atomically writes the receipt into the process's `RUNE_READY_DIR` (preferring the path
+    /// cached by [`enter_main`] before scrubbing, and falling back to `RUNE_READY_DIR` in the
+    /// environment only if [`enter_main`] was never called). Returns `None` when unset.
+    pub fn write_from_env(&self) -> Option<io::Result<PathBuf>> {
+        let dir = resolve_ready_dir()?;
+        self.write_in(Some(dir.as_os_str()))
     }
 
     /// Atomically writes the receipt into `dir` (creating `dir` with `0700` on macOS/Linux if

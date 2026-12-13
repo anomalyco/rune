@@ -40,6 +40,11 @@ pub(super) fn should_warm_linux_gpu(has_render_node: bool, cpu_first: Option<&Os
     has_render_node && cpu_first != Some(OsStr::new("only"))
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn should_exit_after_appimage_install(env_val: Option<&OsStr>) -> bool {
+    env_val.is_some_and(|v| v == "1")
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn exit_immediate(code: libc::c_int) -> ! {

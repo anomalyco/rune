@@ -72,26 +72,37 @@
 /// Other platforms: always true.
 pub fn single_instance(id: &str) -> bool {
     // A relaunch (`Tx::relaunch`) claims once the process it restarts has let go.
-    #[cfg(target_os = "windows")]
-    {
-        crate::relaunch::wait_for_previous_release();
-        windows::claim(id)
+    let primary = {
+        #[cfg(target_os = "windows")]
+        {
+            crate::relaunch::wait_for_previous_release();
+            windows::claim(id)
+        }
+        #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
+        crate::relaunch::wait_for_previous();
+        #[cfg(target_os = "linux")]
+        {
+            linux::claim(id)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if crate::relaunch::bundled() { true } else { linux::claim(id) }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            let _ = id;
+            true
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if !primary {
+        // Launch was handed to an already-running primary instance and the caller is about to
+        // return `0`; satisfy `'R'` / `$RUNE_READY_DIR` so a racing update does not roll back.
+        crate::platform::ready_signal::note_ready(
+            crate::platform::ready_signal::ReadySource::Forwarded,
+        );
     }
-    #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
-    crate::relaunch::wait_for_previous();
-    #[cfg(target_os = "linux")]
-    {
-        linux::claim(id)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if crate::relaunch::bundled() { true } else { linux::claim(id) }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        let _ = id;
-        true
-    }
+    primary
 }
 
 /// Lets go of the app's single-instance name before the process ends (Windows, Linux): call it

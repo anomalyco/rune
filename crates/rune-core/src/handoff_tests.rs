@@ -515,6 +515,70 @@ mod unix_subprocess_tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_post_g_stderr_redirect_clears_cloexec_for_children() {
+        if crate::env::var(CHILD_MODE).as_deref() == Some("linux_stderr_no_cloexec") {
+            enter_main(None);
+            let (fd_fl, _) = fd_flags(2);
+            assert!(fd_fl >= 0, "fcntl(2, F_GETFD) failed");
+            assert_eq!(
+                fd_fl & libc::FD_CLOEXEC,
+                0,
+                "fd 2 must NOT have FD_CLOEXEC after post-'G' redirect"
+            );
+            let status = Command::new("/bin/sh")
+                .args(["-c", "test -w /dev/fd/2 && echo CHILD_STDERR >&2"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .status()
+                .expect("spawn child shell");
+            assert!(
+                status.success(),
+                "child shell must inherit an open fd 2 across execve: {status}"
+            );
+            signal_ready();
+            return;
+        }
+
+        let (r_ready, w_ready) = make_pipe();
+        let (r_wait, w_wait) = make_pipe();
+        let child = spawn_child(
+            "handoff::tests::unix_subprocess_tests::linux_post_g_stderr_redirect_clears_cloexec_for_children",
+            "linux_stderr_no_cloexec",
+            &[
+                ("RUNE_UPDATE_READY_FD", w_ready.to_string()),
+                ("RUNE_UPDATE_WAIT_FD", r_wait.to_string()),
+                ("RUNE_UPDATE_STDERR_PIPE", "1".to_owned()),
+            ],
+            &[w_ready, r_wait],
+            true,
+        );
+        close_raw(w_ready);
+        close_raw(r_wait);
+
+        let mut ready_reader = file_from_raw(r_ready);
+        let mut wait_writer = file_from_raw(w_wait);
+        let mut b = [0u8; 1];
+        ready_reader.read_exact(&mut b).unwrap();
+        assert_eq!(b[0], b'M');
+        wait_writer.write_all(b"G").unwrap();
+        drop(wait_writer);
+
+        let mut rest = Vec::new();
+        ready_reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"R");
+
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "child failed: {:?}", out.status);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("CHILD_STDERR"),
+            "grandchild stderr should go to /dev/null, not parent pipe: {stderr:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
     #[test]
     fn linux_wait_gate_eof_and_invalid_byte_exit_without_atexit() {
@@ -590,6 +654,99 @@ mod unix_subprocess_tests {
                 !sentinel.exists(),
                 "{tag}: _exit(0) must skip atexit and never continue"
             );
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod ready_dir_subprocess_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    const CHILD_MODE: &str = "RUNE_READY_DIR_TEST_CHILD";
+    const EXPECTED_DIR: &str = "RUNE_READY_DIR_EXPECTED";
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = crate::time::system_now()
+            .duration_since(crate::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "rune-ready-dir-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn run_child(test_name: &str, mode: &str, dir: &Path) {
+        let exe = std::env::current_exe().expect("current test exe");
+        let out = Command::new(exe)
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .env(CHILD_MODE, mode)
+            .env(EXPECTED_DIR, dir)
+            .env(READY_DIR_ENV, dir)
+            .env_remove("RUNE_UPDATE_READY_FD")
+            .env_remove("RUNE_UPDATE_WAIT_FD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run ready-dir child");
+        assert!(
+            out.status.success(),
+            "mode={mode} failed: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn enter_main_scrubs_ready_dir_while_caching_it_for_receipts() {
+        if let Some(mode) = crate::env::var(CHILD_MODE) {
+            let expected = PathBuf::from(crate::env::var_os(EXPECTED_DIR).unwrap());
+            match mode.as_str() {
+                "scrub" => {
+                    enter_main(None);
+                    assert!(
+                        crate::env::var_os(READY_DIR_ENV).is_none(),
+                        "enter_main must scrub RUNE_READY_DIR so children never inherit it"
+                    );
+                    assert_eq!(ready_dir_cached(), Some(expected.as_path()));
+                    assert_eq!(resolve_ready_dir().as_deref(), Some(expected.as_path()));
+                    let receipt =
+                        ReadyReceipt::new(std::process::id(), "com.example.scrub", 9, "0.1.0");
+                    let written = receipt.write_from_env().expect("cached dir").unwrap();
+                    assert!(written.starts_with(&expected));
+                    assert!(written.is_file());
+                }
+                "fallback" => {
+                    assert!(ready_dir_cached().is_none());
+                    assert_eq!(resolve_ready_dir().as_deref(), Some(expected.as_path()));
+                    let receipt =
+                        ReadyReceipt::new(std::process::id(), "com.example.fallback", 9, "0.1.0");
+                    let written = receipt.write_from_env().expect("env fallback").unwrap();
+                    assert!(written.starts_with(&expected));
+                    assert!(written.is_file());
+                }
+                "lazy_no_scrub" => {
+                    enter_if_not_yet(false);
+                    assert!(
+                        crate::env::var_os(READY_DIR_ENV).is_some(),
+                        "scrub_env=false must keep RUNE_READY_DIR intact"
+                    );
+                    assert_eq!(ready_dir_cached(), Some(expected.as_path()));
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        const TEST: &str = "handoff::tests::ready_dir_subprocess_tests::enter_main_scrubs_ready_dir_while_caching_it_for_receipts";
+        for mode in ["scrub", "fallback", "lazy_no_scrub"] {
+            let dir = scratch_dir(mode);
+            run_child(TEST, mode, &dir);
+            std::fs::remove_dir_all(&dir).ok();
         }
     }
 }
