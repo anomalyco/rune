@@ -159,6 +159,8 @@ pub struct BorrowedPass<'a, 'p> {
     /// Non-zero pyramid epoch that `draw_backdrop_blur` may composite directly inside this
     /// partial-damage pass without splitting (`ActivePass::split`).
     cached_blur_epoch: Option<u64>,
+    /// Set once any `draw_backdrop_blur` in this pass sampled the cached pyramid directly.
+    reused_blur: bool,
     /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
     render_state: PassRenderState,
 }
@@ -200,6 +202,8 @@ pub struct OpenPass<'a, 'p> {
     pub cached_blur_epoch: Option<u64>,
     /// Canonicalized `LoadOp::Clear` color bits for an unsplit whole-frame root pass.
     pub root_clear_bits: Option<[u64; 4]>,
+    /// Set once any `draw_backdrop_blur` in this pass sampled the cached pyramid directly.
+    pub reused_blur: bool,
     /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
     render_state: PassRenderState,
 }
@@ -214,6 +218,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 opaque: false,
                 unscaled_viewport: false,
                 cached_blur_epoch: None,
+                reused_blur: false,
                 render_state: PassRenderState::default(),
             },
         }
@@ -229,6 +234,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 opaque: false,
                 unscaled_viewport: false,
                 cached_blur_epoch: None,
+                reused_blur: false,
                 render_state: PassRenderState::default(),
             },
         }
@@ -259,6 +265,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             blur_batch: None,
             cached_blur_epoch: None,
             root_clear_bits: None,
+            reused_blur: false,
             render_state: PassRenderState::default(),
         })
     }
@@ -346,6 +353,26 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     #[inline]
     pub fn is_owned(&self) -> bool {
         matches!(self, ActivePass::Owned(_))
+    }
+
+    /// Notes that this pass sampled the resident backdrop-blur pyramid without re-encoding it.
+    #[inline]
+    pub fn mark_reused_blur(&mut self) {
+        match self {
+            ActivePass::Owned(owned) => owned.reused_blur = true,
+            ActivePass::Borrowed { state } => state.reused_blur = true,
+            ActivePass::Parked => {}
+        }
+    }
+
+    /// Whether any draw in this pass sampled the resident backdrop-blur pyramid without encoding it.
+    #[inline]
+    pub fn reused_blur(&self) -> bool {
+        match self {
+            ActivePass::Owned(owned) => owned.reused_blur,
+            ActivePass::Borrowed { state } => state.reused_blur,
+            ActivePass::Parked => false,
+        }
     }
 
     /// Whether every destination pixel in the target is still guaranteed to have `alpha == 1.0`.

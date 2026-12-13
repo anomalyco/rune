@@ -388,6 +388,16 @@ impl Renderer {
         }
     }
 
+    /// Residency check tuple `(lost_gen, error_gen, device_lost)` for partial-damage blur reuse.
+    #[inline]
+    pub(crate) fn partial_blur_residency_ctx(&self) -> (u64, u64, bool) {
+        let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+        match &self.host_hooks {
+            Some(hooks) => (lost_gen, hooks.error_gen(), hooks.is_lost()),
+            None => (lost_gen, 0, false),
+        }
+    }
+
     /// Builds and stages the composite quad descriptor for layer `index` (`Cached` or `Render`).
     #[inline]
     pub fn write_layer_quad(

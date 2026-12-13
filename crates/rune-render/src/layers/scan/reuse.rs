@@ -6,11 +6,18 @@ use super::{Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, Renderer
 use crate::damaged;
 
 impl Target {
+    /// Clears uncached `Disposition::Render` skip-render metadata while preserving
+    /// `encode_sync` residency confirmation for already-baked `Disposition::Cached` targets.
     #[inline]
-    pub fn invalidate_render_reuse(&mut self) {
+    pub fn clear_uncached_render_reuse(&mut self) {
         self.rendered_sig = None;
         self.rendered_image_mask = 0;
         self.skip_render = false;
+    }
+
+    #[inline]
+    pub fn invalidate_render_reuse(&mut self) {
+        self.clear_uncached_render_reuse();
         self.encode_sync.invalidate();
     }
 }
@@ -272,13 +279,20 @@ impl Renderer {
         self.layers.encode_tracker.prune_finished();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
         for index in 0..self.layers.plan.len() {
-            let Some(Disposition::Render { rect, cache: None }) =
-                self.layers.planner.dispositions.get(index).copied()
-            else {
-                if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
-                    t.invalidate_render_reuse();
+            let rect = match self.layers.planner.dispositions.get(index).copied() {
+                Some(Disposition::Render { rect, cache: None }) => rect,
+                Some(Disposition::Cached { .. }) => {
+                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                        t.clear_uncached_render_reuse();
+                    }
+                    continue;
                 }
-                continue;
+                _ => {
+                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                        t.invalidate_render_reuse();
+                    }
+                    continue;
+                }
             };
             if self.ancestor_skip_render(index) {
                 if let Some(t) = self.layers.targets[index].as_mut() { t.skip_render = true; }

@@ -167,7 +167,10 @@ impl Renderer {
             .with_root_clear_bits(root_clear_bits)
             .with_cached_blur_epoch(cached_blur_epoch);
         self.draw_layer_range(&mut active, format, range, None, hook);
-        active.cached_blur_epoch()
+        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
+        drop(active);
+        if reused_blur { self.record_backdrop_blur_read(encoder); }
+        reused_epoch
     }
 
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
@@ -751,7 +754,10 @@ impl Renderer {
             .with_root_clear_bits(root_clear_bits)
             .with_cached_blur_epoch(cached_blur_epoch);
         self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
-        active.cached_blur_epoch()
+        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
+        drop(active);
+        if reused_blur { self.record_backdrop_blur_read(encoder); }
+        reused_epoch
     }
 }
 

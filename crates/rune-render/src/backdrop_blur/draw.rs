@@ -30,7 +30,7 @@ impl Renderer {
     pub fn has_cached_backdrop_blur(&self, at: u32, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
         let Some(blur) = &self.backdrop_blur else { return false };
         let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return false };
-        blur.record_matches_pyramid(&blur.records[k], format, expected_epoch)
+        blur.record_matches_pyramid(&blur.records[k], format, expected_epoch, self.partial_blur_residency_ctx())
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -170,7 +170,12 @@ impl Renderer {
         }
         let cap = plan::pyramid_cap(need, max_dim);
         let _retention = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
-        blur.ensure_pyramid(device, need, cap);
+        if blur.pyramid.as_ref().is_some_and(|p| p.encode_sync.has_unsubmitted_readers()) {
+            let size = plan::pyramid_target_size(blur.pyramid.as_ref().map(|p| p.size), need, cap);
+            blur.rebuild_pyramid_cold(device, size);
+        } else {
+            blur.ensure_pyramid(device, need, cap);
+        }
         let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
             blur.inputs = inputs;
             blur.surface_positions = surface_positions;
@@ -262,8 +267,10 @@ impl Renderer {
         blur.surface_positions = surface_positions;
         staging.write_buffer(&blur.uniforms, 0, &blur.levels);
         let prefix_sig = self.compute_backdrop_prefix_sig(instances, (vw, vh), byte_source);
+        let image_gen = self.layers.page_bindings.image_mutation_gen();
         if let Some(blur) = &mut self.backdrop_blur {
             blur.prepared_prefix_sig = prefix_sig;
+            blur.prepared_image_gen = image_gen;
         }
     }
 
@@ -326,8 +333,15 @@ impl Renderer {
         if x1 <= x0 || y1 <= y0 { return; }
         let mut reuse_cached = false;
         if let Some(epoch) = pass.cached_blur_epoch() {
-            if target.is_none() && blur.record_matches_pyramid(record, format, epoch) {
+            let residency = if pass.is_owned() {
+                let c = self.live_descriptor_ctx();
+                (c.lost_gen, c.error_gen, c.device_lost)
+            } else {
+                self.partial_blur_residency_ctx()
+            };
+            if target.is_none() && blur.record_matches_pyramid(record, format, epoch, residency) {
                 reuse_cached = true;
+                pass.mark_reused_blur();
             } else if !pass.is_owned() {
                 if crate::gpu_log_enabled() {
                     log_draw_epoch_mismatch(at, format, target.is_some(), epoch, blur);

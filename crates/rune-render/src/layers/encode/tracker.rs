@@ -97,6 +97,9 @@ pub struct TargetEncodeSync {
     /// Live unsubmitted encoders that recorded a render pass into this physical target and
     /// have neither passed through `before_submit` nor dropped/completed.
     unsubmitted: AtomicU32,
+    /// Live unsubmitted encoders that recorded a pass sampling this physical target without
+    /// re-encoding it (e.g. cached backdrop-blur pyramid reuse).
+    unsubmitted_readers: AtomicU32,
 }
 
 impl TargetEncodeSync {
@@ -112,6 +115,21 @@ impl TargetEncodeSync {
     #[inline]
     pub fn has_unsubmitted(&self) -> bool {
         self.unsubmitted.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn has_unsubmitted_readers(&self) -> bool {
+        self.unsubmitted_readers.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub(crate) fn on_read(&self) {
+        self.unsubmitted_readers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn on_read_finish(&self) {
+        self.unsubmitted_readers.fetch_sub(1, Ordering::AcqRel);
     }
 
     #[inline]
@@ -172,6 +190,7 @@ impl TargetEncodeSync {
 struct EncodeToken {
     encoder_key: EncoderKey,
     targets: Vec<(Arc<TargetEncodeSync>, u64)>,
+    readers: Vec<Arc<TargetEncodeSync>>,
     state: AtomicU8,
 }
 
@@ -198,6 +217,9 @@ impl EncodeDropGuard {
             for (sync, _) in &self.token.targets {
                 sync.on_untracked_complete();
             }
+            for sync in &self.token.readers {
+                sync.on_read_finish();
+            }
         }
     }
 }
@@ -211,6 +233,9 @@ impl Drop for EncodeDropGuard {
             ENCODE_PENDING => {
                 for (sync, seq) in &self.token.targets {
                     sync.on_drop_unsubmitted(*seq);
+                }
+                for sync in &self.token.readers {
+                    sync.on_read_finish();
                 }
             }
             ENCODE_SUBMITTED => {
@@ -267,6 +292,33 @@ impl EncodeTracker {
         let token = Arc::new(EncodeToken {
             encoder_key: EncoderKey::from_encoder(encoder),
             targets,
+            readers: Vec::new(),
+            state: AtomicU8::new(ENCODE_PENDING),
+        });
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|t| t.state.load(Ordering::Acquire) == ENCODE_PENDING);
+            pending.push(Arc::clone(&token));
+            self.has_pending.store(true, Ordering::Release);
+        }
+        let mut guard = EncodeDropGuard {
+            token,
+            completed: false,
+        };
+        encoder.on_submitted_work_done(move || {
+            guard.complete();
+        });
+    }
+
+    /// Registers one encoder holding a read dependency on a confirmed physical target (such as a
+    /// reused backdrop-blur pyramid) so later writers allocate a fresh target while this encoder
+    /// remains unsubmitted, preventing out-of-order submission overwrites.
+    pub fn record_reader(&self, encoder: &mut wgpu::CommandEncoder, target: Arc<TargetEncodeSync>) {
+        target.on_read();
+        let token = Arc::new(EncodeToken {
+            encoder_key: EncoderKey::from_encoder(encoder),
+            targets: Vec::new(),
+            readers: vec![target],
             state: AtomicU8::new(ENCODE_PENDING),
         });
         {
@@ -327,6 +379,9 @@ impl EncodeTracker {
         for tok in first_match.iter().chain(&extra_matches) {
             for (sync, seq) in &tok.targets {
                 sync.on_submit(*seq);
+            }
+            for sync in &tok.readers {
+                sync.on_read_finish();
             }
         }
     }

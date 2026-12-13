@@ -278,6 +278,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             blur_batch: _,
             cached_blur_epoch: _,
             root_clear_bits: _,
+            reused_blur,
             render_state: _,
         } = open;
         // The pass ends here: the encoder is free until it re-opens below.
@@ -363,6 +364,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             blur_batch: None,
             cached_blur_epoch: None,
             root_clear_bits: None,
+            reused_blur,
             render_state,
         });
         bd

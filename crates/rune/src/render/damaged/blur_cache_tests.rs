@@ -734,4 +734,91 @@ fn gpu_owned_pass_backdrop_blur_fails_closed_on_clear_draw_over_dropped_encoder_
     let passes_det = r_det.backdrop_blur_encoded_passes();
     let _ = render_whole_owned(&gpu, &mut r_det, atlas, &scene, clear_a, size);
     assert!(r_det.backdrop_blur_encoded_passes() > passes_det, "detached renderer must fail closed");
+    // 6. Out-of-order submission: held unsubmitted reader reusing pyramid A must NOT sample
+    //    pyramid B when a newer frame prepares/encodes/submits pyramid B first.
+    let mut r_ooo = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r_ooo.attach_gpu(&gpu);
+    let scene_a = vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.95, 0.1, 0.1, 1.0]),
+        rounded_blur_inst([20.0, 16.0, 160.0, 88.0], [8.0; 4], 10.0, 0.95),
+        rect_inst([80.0, 48.0, 20.0, 20.0], [0.95, 0.95, 0.95, 1.0]),
+    ];
+    let scene_a_scroll = vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.95, 0.1, 0.1, 1.0]),
+        rounded_blur_inst([20.0, 16.0, 160.0, 88.0], [8.0; 4], 10.0, 0.95),
+        rect_inst([104.0, 48.0, 20.0, 20.0], [0.95, 0.95, 0.95, 1.0]),
+    ];
+    let scene_b = vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.1, 0.95, 0.15, 1.0]),
+        rounded_blur_inst([20.0, 16.0, 160.0, 88.0], [8.0; 4], 10.0, 0.95),
+        rect_inst([80.0, 48.0, 20.0, 20.0], [0.95, 0.95, 0.95, 1.0]),
+    ];
+    let _ = render_whole_owned(&gpu, &mut r_ooo, atlas, &scene_a, clear_a, size);
+    let passes_ooo = r_ooo.backdrop_blur_encoded_passes();
+    // Encode enc_a reusing pyramid A and hold it unsubmitted.
+    let target_a = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT);
+    r_ooo.prepare_ui(&gpu.device, &gpu.queue, atlas, &scene_a_scroll, size);
+    let mut enc_a = gpu.device.create_command_encoder(&Default::default());
+    r_ooo.draw(&mut enc_a, &target_a.view, clear_a);
+    target_a.copy(&mut enc_a);
+    assert_eq!(r_ooo.backdrop_blur_encoded_passes(), passes_ooo, "held enc_a must reuse pyramid A");
+    // Encode and submit newer scene B first (allocates a fresh pyramid while enc_a holds A).
+    let (px_b, _) = render_whole_owned(&gpu, &mut r_ooo, atlas, &scene_b, clear_a, size);
+    assert_eq!(px_b, render_fresh(&gpu, atlas, &scene_b, clear_a, size));
+    // Now submit held enc_a out of order: must still match scene_a_scroll (red), never scene_b (green).
+    r_ooo.submit(&gpu.queue, enc_a);
+    assert_eq!(
+        target_a.read(&gpu.device),
+        render_fresh(&gpu, atlas, &scene_a_scroll, clear_a, size),
+        "out-of-order held reader must preserve pyramid A pixels",
+    );
+
+    // 7. upload_images() WITHOUT prepare() must invalidate cached blur immediately.
+    let mut img_atlas = crate::pixels::ImageAtlas::default();
+    let live_px = crate::pixels::Pixels::new();
+    live_px.set(16, 16, [240, 20, 20, 255].repeat(16 * 16));
+    let placed = img_atlas.place(&live_px, [16.0, 16.0]).expect("place live_px");
+    let mut r_up = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r_up.attach_gpu(&gpu);
+    r_up.upload_images(&gpu.device, &gpu.queue, &mut img_atlas);
+    let up_scene = vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.05, 0.05, 0.08, 1.0]),
+        image_inst([24.0, 16.0, 80.0, 80.0], placed.page, placed.rect),
+        rounded_blur_inst([20.0, 16.0, 160.0, 88.0], [8.0; 4], 10.0, 0.95),
+    ];
+    let _ = render_whole_owned(&gpu, &mut r_up, atlas, &up_scene, clear_a, size);
+    let passes_up = r_up.backdrop_blur_encoded_passes();
+    live_px.set(16, 16, [20, 235, 50, 255].repeat(16 * 16));
+    let _ = img_atlas.place(&live_px, [16.0, 16.0]).expect("re-place live_px");
+    r_up.upload_images(&gpu.device, &gpu.queue, &mut img_atlas);
+    // Draw directly WITHOUT calling prepare_ui() again.
+    let target_up = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT);
+    let mut enc_up = gpu.device.create_command_encoder(&Default::default());
+    r_up.draw(&mut enc_up, &target_up.view, clear_a);
+    target_up.copy(&mut enc_up);
+    r_up.submit(&gpu.queue, enc_up);
+    assert!(r_up.backdrop_blur_encoded_passes() > passes_up, "upload_images without prepare must recompute blur");
+    let mut fresh_up = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    fresh_up.upload_images(&gpu.device, &gpu.queue, &mut img_atlas);
+    assert_eq!(target_up.read(&gpu.device), render_whole_owned(&gpu, &mut fresh_up, atlas, &up_scene, clear_a, size).0);
+
+    // 8. Partial-damage blur reuse fails closed on GPU error_gen bump.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+    let mut r_err = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r_err.attach_gpu(&gpu);
+    r_err.set_retained_damage_policy(RetainedDamagePolicy::Standard);
+    let fg_dirty = [[78u32, 46, 28, 28]];
+    for _ in 0..2 {
+        assert_eq!(render_armed(&gpu, &mut r_err, atlas, &scene, Some(&fg_dirty), clear_a, size).1, Ok(KeptDraw::Whole));
+    }
+    let passes_err = r_err.backdrop_blur_encoded_passes();
+    gpu.bump_error_gen();
+    let mut scene_fg = scene.clone();
+    scene_fg[2].fill = [0.2, 0.9, 0.9, 1.0];
+    let (px_err, d_err) = render_armed(&gpu, &mut r_err, atlas, &scene_fg, Some(&fg_dirty), clear_a, size);
+    assert_eq!(d_err, Err("backdrop blur"), "error_gen bump must fail closed on partial blur reuse");
+    assert!(r_err.backdrop_blur_encoded_passes() > passes_err, "error_gen bump must recompute blur");
+    assert_eq!(px_err, render_fresh(&gpu, atlas, &scene_fg, clear_a, size));
+    }
 }

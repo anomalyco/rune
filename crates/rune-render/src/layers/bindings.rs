@@ -75,6 +75,8 @@ pub struct PageBindings {
     glyph_versions: Vec<u64>,
     /// Strictly increasing version allocator (starts at `1`; `0` means absent/unbound).
     next_version: u64,
+    /// Monotonic counter bumped whenever any image page bind/content version mutates or clears.
+    image_mutation_gen: u64,
     /// Pre-order subtree skip table (`skip_to[i]` = first plan index after layer `i`'s subtree).
     skip_to: Vec<usize>,
     /// Reusable deduplication / membership scratch for image page indices.
@@ -91,6 +93,7 @@ impl Default for PageBindings {
             uploaded_image_slots: Vec::new(),
             glyph_versions: Vec::new(),
             next_version: 1,
+            image_mutation_gen: 0,
             skip_to: Vec::new(),
             image_bits: PageBits::default(),
             glyph_bits: PageBits::default(),
@@ -158,6 +161,17 @@ impl PageBindings {
     #[inline]
     pub fn image_bind_version(&self, page: usize) -> u64 {
         self.image_versions.get(page).copied().unwrap_or(0)
+    }
+
+    /// Monotonic counter advanced on every image page upload, rebind, or clear.
+    #[inline]
+    pub fn image_mutation_gen(&self) -> u64 {
+        self.image_mutation_gen
+    }
+
+    #[inline]
+    fn bump_image_mutation(&mut self) {
+        self.image_mutation_gen = self.image_mutation_gen.wrapping_add(1);
     }
 
     /// Whether `tag` (`ElementShaderTexture::content_tag`) has actually been uploaded to GPU
@@ -235,6 +249,7 @@ impl Layers {
 
     pub fn clear_image_version(&mut self, index: usize) {
         self.page_bindings.image_versions[index] = 0;
+        self.page_bindings.bump_image_mutation();
         if let Some(slots) = self.page_bindings.uploaded_image_slots.get_mut(index) {
             slots.clear();
         }
@@ -251,6 +266,7 @@ impl Layers {
     pub fn bump_image_version(&mut self, index: usize) {
         let v = self.page_bindings.alloc_version();
         self.page_bindings.image_versions[index] = v;
+        self.page_bindings.bump_image_mutation();
         self.bump_image_structural_gen_only();
     }
 
@@ -262,9 +278,11 @@ impl Layers {
     pub fn bump_image_version_preserving_uvs(&mut self, index: usize) {
         let v = self.page_bindings.alloc_version();
         self.page_bindings.image_versions[index] = v;
+        self.page_bindings.bump_image_mutation();
     }
 
     pub fn bump_all_image_content_versions(&mut self) {
+        self.page_bindings.bump_image_mutation();
         for index in 0..self.page_bindings.image_content_versions.len() {
             self.page_bindings.image_content_versions[index] = self.page_bindings.alloc_version();
         }
@@ -275,6 +293,7 @@ impl Layers {
     pub fn bump_image_page_content(&mut self, page: usize) {
         let v = self.page_bindings.alloc_version();
         if let Some(slot) = self.page_bindings.image_content_versions.get_mut(page) { *slot = v; }
+        self.page_bindings.bump_image_mutation();
         self.image_content_gen = self.image_content_gen.wrapping_add(1).max(1);
         let bit = 1u64 << page.min(63);
         for t in self.targets.iter_mut().flatten() {
@@ -352,6 +371,7 @@ impl Layers {
         self.page_bindings.image_versions.clear();
         self.page_bindings.image_content_versions.clear();
         self.page_bindings.uploaded_image_slots.clear();
+        self.page_bindings.bump_image_mutation();
         let _ = self.tiled.evict_image_backed_active(None);
         self.tiled.retained.retain(|rt| rt.target.cached_images.is_empty());
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
@@ -613,7 +633,11 @@ pub fn rebind_target(
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
     // the pages `t` actually draws.
     t.clear_bound_pages();
-    t.invalidate_render_reuse();
+    if t.cache.is_some() {
+        t.clear_uncached_render_reuse();
+    } else {
+        t.invalidate_render_reuse();
+    }
     t.binding = generation;
     t.slab_gen = slab_gen;
     #[cfg(any(test, feature = "test-hooks"))]

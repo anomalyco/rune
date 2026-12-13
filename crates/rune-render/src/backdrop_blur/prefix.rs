@@ -489,6 +489,7 @@ impl Renderer {
         let blur = self.backdrop_blur.as_ref()?;
         if blur.batches.len() != 1
             || blur.prev_unsubmitted_flush
+            || blur.prepared_image_gen != self.layers.page_bindings.image_mutation_gen()
             || !blur.has_backdrop_binding(format)
         {
             return None;
@@ -534,5 +535,17 @@ impl Renderer {
             }
         }
         (visible > 0).then_some(enc.epoch)
+    }
+
+    /// Registers a read dependency on the active backdrop-blur pyramid for `encoder` so later
+    /// frames allocate a fresh pyramid while `encoder` remains unsubmitted, preventing out-of-order
+    /// submission overwrites.
+    #[inline]
+    pub(crate) fn record_backdrop_blur_read(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(pyr) = self.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()) {
+            self.layers
+                .encode_tracker
+                .record_reader(encoder, std::sync::Arc::clone(&pyr.encode_sync));
+        }
     }
 }

@@ -225,6 +225,8 @@ pub struct BackdropBlur {
     pub levels: Vec<u8>,
     /// Fail-closed signature of the prepared single-batch root prefix (`None` when ineligible).
     pub prepared_prefix_sig: Option<BackdropPrefixSig>,
+    /// `PageBindings::image_mutation_gen()` captured when `prepared_prefix_sig` was computed.
+    pub prepared_image_gen: u64,
     /// Whether an earlier `flush_uploads` remained unsubmitted when this frame prepared.
     pub prev_unsubmitted_flush: bool,
     /// Lazily allocated colour-matrix composite pipelines and uniforms (none on plain blurs).
@@ -284,6 +286,7 @@ impl BackdropBlur {
             surface_positions: Vec::new(),
             levels: Vec::new(),
             prepared_prefix_sig: None,
+            prepared_image_gen: 0,
             prev_unsubmitted_flush: false,
             filter: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -330,6 +333,7 @@ impl BackdropBlur {
         self.batch_regions = Vec::new();
         self.levels = Vec::new();
         self.prepared_prefix_sig = None;
+        self.prepared_image_gen = 0;
         self.prev_unsubmitted_flush = false;
     }
 
@@ -529,12 +533,34 @@ impl BackdropBlur {
         });
     }
 
-    fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
-        if self.batches.len() != 1 || !self.has_backdrop_binding(format) { return false; }
+    fn record_matches_pyramid(
+        &self,
+        record: &Record,
+        format: wgpu::TextureFormat,
+        expected_epoch: u64,
+        (lost_gen, error_gen, device_lost): (u64, u64, bool),
+    ) -> bool {
+        if self.batches.len() != 1
+            || self.prev_unsubmitted_flush
+            || device_lost
+            || !self.has_backdrop_binding(format)
+        {
+            return false;
+        }
         let Some(pyramid) = &self.pyramid else { return false };
+        if !pyramid.encode_sync.is_confirmed() {
+            return false;
+        }
         let guard = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());
         let Some(enc) = guard.as_ref() else { return false };
-        if enc.in_layer || enc.format != format || enc.epoch != expected_epoch { return false; }
+        if enc.in_layer
+            || enc.format != format
+            || enc.epoch != expected_epoch
+            || enc.lost_gen != lost_gen
+            || enc.error_gen != error_gen
+        {
+            return false;
+        }
         let key = record.cache_key();
         enc.records.binary_search_by_key(&key.at, |r| r.at).ok().is_some_and(|i| enc.records[i] == key)
     }
@@ -622,6 +648,7 @@ impl BackdropBlur {
                 pass.draw(0..3, 0..1);
             }
         }
+        let prefix_sig = (!pyramid.encode_sync.has_unsubmitted_readers()).then_some(prefix_sig).flatten();
         let seq = encode_tracker.alloc_seq();
         pyramid.encode_sync.on_record(seq);
         encode_tracker.record_encoder(encoder, vec![(std::sync::Arc::clone(&pyramid.encode_sync), seq)]);
