@@ -1,0 +1,1 @@
+- `input` / `damage`: route scaled tooltip fades through outline glyph emission and motion-only wakes instead of allocating single-use `glyph_atlas` masks or `Duration::ZERO` poll timers, and broaden horizontal `ScrollBlit` matching for centered/clipped/bordered sliding panes.

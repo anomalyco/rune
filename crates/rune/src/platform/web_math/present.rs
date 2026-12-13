@@ -169,6 +169,7 @@ pub(crate) struct WebPoseArmGate {
     pub(crate) has_element_shaders: bool,
     pub(crate) has_layer_masks: bool,
     pub(crate) has_materials: bool,
+    pub(crate) has_continuous_pose_blocker: bool,
     pub(crate) has_pending_captures: bool,
     pub(crate) has_pending_input_or_stale: bool,
 }
@@ -187,6 +188,7 @@ pub(crate) fn can_attempt_web_pose_arm(gate: WebPoseArmGate) -> bool {
         && !gate.has_element_shaders
         && !gate.has_layer_masks
         && !gate.has_materials
+        && !gate.has_continuous_pose_blocker
         && !gate.has_pending_captures
         && !gate.has_pending_input_or_stale
 }

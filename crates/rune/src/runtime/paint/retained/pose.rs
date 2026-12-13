@@ -80,7 +80,8 @@ impl RuntimeCore {
             {
                 return Err(PoseRejectReason::NoArmedLayer);
             }
-            let can_lazy_arm = bridge.contents.len() == 1
+            let can_lazy_arm = !self.has_continuous_pose_blocker()
+                && bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && self.viewport_allows_lazy_pose_arm(viewport_id, new_offset, &bridge.contents[0]);
             if let Some(bridge) = self.paint.present.as_deref_mut() {
@@ -212,6 +213,7 @@ impl RuntimeCore {
             if self.has_dirty_versioned_shape() {
                 self.commit.dirty = true;
             }
+            self.schedule_rewind_resync_at(self.now_clock());
         }
     }
 
@@ -509,13 +511,22 @@ impl RuntimeCore {
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
+                if let Some(rewind) = self.motion.rewind() {
+                    rewind.mark_needs_resync();
+                }
                 if let Some(ws) = wheel_step {
                     if let Some((id, next_clock)) = ws.deferred_hand {
                         self.note_hand_scroll_frame(id, next_clock);
                     }
-                    if ws.landed && self.has_dirty_versioned_shape() {
-                        self.commit.dirty = true;
+                    if ws.landed {
+                        if self.has_dirty_versioned_shape() {
+                            self.commit.dirty = true;
+                        }
+                        self.schedule_rewind_resync_at(self.now_clock());
                     }
+                } else if !self.touch_coast_animating() {
+                    let due = self.now_clock() + super::wheel_pose::DIRECT_WHEEL_REWIND_SETTLE;
+                    self.schedule_rewind_resync_at(due);
                 }
                 if let Some(frame) = latched_frame.as_deref() {
                     self.sync_captured_drawn_rects_for_frame(frame, Some(&plan));

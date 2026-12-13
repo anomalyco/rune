@@ -35,7 +35,7 @@ impl WindowPool {
             target_key,
             scale,
             dark,
-            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(),
+            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(), consent: quit::PoolConsent::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
@@ -201,9 +201,22 @@ impl WindowPool {
                 if is_capture && let Some(p) = changes.place { capture_place = Some(p); }
                 if changes.front && self.windows[i].visible() { self.bring_to_front(i); }
                 if changes.keys && self.windows[i].can_key() { self.focus(Some(i)); }
-                if changes.quit {
-                    self.begin_quit(crate::QuitReason::User, t);
+                if let Some(after) = changes.quit {
+                    self.handle_programmatic_quit(after, t);
                     if self.exited() { return Ok(capture_place); }
+                } else {
+                    if let Some(consent) = changes.handle_consent {
+                        self.handle_app_consent(consent, t);
+                        if self.exited() { return Ok(capture_place); }
+                    }
+                    if let Some(consent) = changes.tx_consent {
+                        self.handle_tx_consent(consent, t);
+                        if self.exited() { return Ok(capture_place); }
+                    }
+                    if changes.user_close_request && !self.quitting() {
+                        self.close_requested_at(i, t);
+                        if self.exited() { return Ok(capture_place); }
+                    }
                 }
                 i += 1;
             }

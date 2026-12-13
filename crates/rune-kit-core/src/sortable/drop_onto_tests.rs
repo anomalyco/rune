@@ -292,22 +292,24 @@ fn hit_testing_bands_25_50_25_headers_collapsed_and_viewport_clip() {
     let flags = vec![vec![true, true], vec![true]];
     let dragged = vec!["a".to_owned()];
 
+    let midpoint = SortableHitPolicy::Midpoint;
+
     // Group header keeps precedence over items.
     assert!(matches!(
-        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 168.0),
+        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 168.0, midpoint),
         ResolvedDragTarget::Gap { target: Some(SortableTarget { on_header: true, .. }), .. }
     ));
 
     // Self-target in middle band of dragged item falls back to gap reorder.
     assert!(matches!(
-        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 44.0),
+        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 44.0, midpoint),
         ResolvedDragTarget::Gap { noop: true, .. }
     ));
 
     // Mixed-height row "b" ([64, 144], h=80): top [64, 84), mid [84, 124), bottom [124, 144].
     for top_y in [64.0, 74.0, 83.9] {
         assert_eq!(
-            resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, top_y),
+            resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, top_y, midpoint),
             ResolvedDragTarget::Gap {
                 target: Some(SortableTarget {
                     group: Some("g1".into()),
@@ -322,14 +324,14 @@ fn hit_testing_bands_25_50_25_headers_collapsed_and_viewport_clip() {
     }
     for mid_y in [84.0, 104.0, 123.9] {
         assert_eq!(
-            resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, mid_y),
+            resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, mid_y, midpoint),
             ResolvedDragTarget::OntoItem { target_id: "b".into(), target_group: Some("g1".into()) },
             "y={mid_y} must be middle 50% band (onto b)"
         );
     }
     for bot_y in [124.0, 134.0, 144.0] {
         assert_eq!(
-            resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, bot_y),
+            resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, bot_y, midpoint),
             ResolvedDragTarget::Gap {
                 target: Some(SortableTarget {
                     group: Some("g1".into()),
@@ -345,13 +347,13 @@ fn hit_testing_bands_25_50_25_headers_collapsed_and_viewport_clip() {
 
     // Inter-item gap [60, 64] resolves to gap reorder, not drop-onto.
     assert!(matches!(
-        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 62.0),
+        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 62.0, midpoint),
         ResolvedDragTarget::Gap { .. }
     ));
 
     // Collapsed group's stale item rect is never targeted for drop-onto.
     assert!(matches!(
-        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 204.0),
+        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, 204.0, midpoint),
         ResolvedDragTarget::Gap { .. }
     ));
 
@@ -359,13 +361,13 @@ fn hit_testing_bands_25_50_25_headers_collapsed_and_viewport_clip() {
     let mut clipped = layout.clone();
     clipped.viewport_rect = Some([0.0, 0.0, 200.0, 90.0]);
     assert!(matches!(
-        resolve_drag_target_with_drop_onto(&clipped, Some("g1"), 0, "a", &dragged, &flags, 104.0),
+        resolve_drag_target_with_drop_onto(&clipped, Some("g1"), 0, "a", &dragged, &flags, 104.0, midpoint),
         ResolvedDragTarget::Gap { .. }
     ));
 
     // Non-finite pointer_y safely yields no target.
     assert_eq!(
-        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, f32::NAN),
+        resolve_drag_target_with_drop_onto(&layout, Some("g1"), 0, "a", &dragged, &flags, f32::NAN, midpoint),
         ResolvedDragTarget::Gap { target: None, noop: true }
     );
 }

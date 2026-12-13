@@ -1,5 +1,7 @@
 //! Native and programmatic close requests and application quit hooks.
 
+use crate::window::DriverBridge;
+
 use super::{ActiveEventLoop, CloseDecision, Host, Life, Shell, WindowApp, close_request_core, quit_request_core};
 
 impl Host {
@@ -27,6 +29,23 @@ impl Host {
         );
         match decision {
             CloseDecision::Close => {
+                if closes
+                    && self.app.rt().shell_request.is_none()
+                    && should_ask_quit_consent_on_last_window_close(
+                        crate::quit::quitting(),
+                        event_loop.exiting(),
+                        self.keep_running,
+                        self.keeps_loop,
+                        crate::quit::cleanup::live_main_hosts(),
+                        crate::quit::has_quit_request_hooks(),
+                    )
+                {
+                    self.ends_app = false;
+                    self.clipboard.flush_core(self.app.rt_mut());
+                    if crate::quit::request_last_window_close(self.slot) {
+                        return;
+                    }
+                }
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 self.cancel_wayland_flash();
                 self.close(event_loop);
@@ -63,7 +82,9 @@ impl Host {
             event_loop.exiting(),
             reason,
         )?;
+        let hook_called_quit = matches!(self.app.rt().shell_request, Some(Shell::Quit | Shell::Relaunch));
         self.shell(event_loop);
+        let response = if hook_called_quit { crate::QuitResponse::Quit } else { response };
         if response == crate::QuitResponse::Defer
             && !self.life.finished()
             && !event_loop.exiting()
@@ -128,6 +149,96 @@ impl Host {
         }
         self.close(event_loop);
     }
+
+    /// Begins programmatic quit (`Windows::exiting` carries out its effects), cancels any open
+    /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
+    /// event loop unless suppressed.
+    pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
+        self.quit_from_with_reason(event_loop, after, crate::QuitReason::User);
+    }
+
+    pub(in crate::window::host) fn quit_from_with_reason(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        after: crate::quit::After,
+        reason: crate::QuitReason,
+    ) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.try_defer_quit_for_wayland_flash(event_loop, after) {
+            return;
+        }
+        let exit_now = crate::quit::request_programmatic_quit_with_reason(after, reason);
+        if exit_now || crate::quit::quitting() || crate::quit::cleanup::has_pending_quit() {
+            self.app.popup_cancel(&mut self.popup);
+            self.app.file_dialog_cancel(&mut self.file_dialog);
+            self.app.share_cancel();
+            self.app.user_presence_cancel();
+        }
+        if exit_now {
+            event_loop.exit();
+        }
+    }
+
+    pub(in crate::window::host::lifecycle) fn apply_handle_quit_consent(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        consent: crate::app::HandleQuitConsent,
+    ) {
+        match consent {
+            crate::app::HandleQuitConsent::Request { after, reason } => {
+                if let Some((merged_reason, merged_after)) =
+                    crate::quit::request_app_quit(reason, after)
+                {
+                    self.quit_from_with_reason(event_loop, merged_after, merged_reason);
+                }
+            }
+            crate::app::HandleQuitConsent::Handoff { reason, on_decision } => {
+                if let Some(cb) = on_decision.into_inner() {
+                    crate::quit::request_quit_then(reason, cb);
+                }
+            }
+            crate::app::HandleQuitConsent::Cancel => {
+                crate::quit::cancel_quit();
+            }
+        }
+    }
+
+    pub(in crate::window::host::lifecycle) fn apply_tx_quit_consent(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        consent: crate::quit::QuitConsentTx,
+    ) {
+        match consent {
+            crate::quit::QuitConsentTx::Request { after, reason } => {
+                if let Some((merged_reason, merged_after)) =
+                    crate::quit::request_app_quit(reason, after)
+                {
+                    self.quit_from_with_reason(event_loop, merged_after, merged_reason);
+                }
+            }
+            crate::quit::QuitConsentTx::Cancel => {
+                crate::quit::cancel_quit();
+            }
+        }
+    }
+}
+
+/// Pure policy deciding whether an allowed `WindowEvent::CloseRequested` on this host must
+/// route through `App::on_quit_request` (`ConsentAction::CloseLastWindow`) before closing.
+pub(in crate::window) const fn should_ask_quit_consent_on_last_window_close(
+    quitting: bool,
+    exiting: bool,
+    keep_running: bool,
+    keeps_loop: bool,
+    live_main_hosts: usize,
+    has_quit_request_hooks: bool,
+) -> bool {
+    !quitting
+        && !exiting
+        && !keep_running
+        && keeps_loop
+        && live_main_hosts == 1
+        && has_quit_request_hooks
 }
 
 /// Pure policy deciding whether `Host::close` defers hiding and destroying the last main window

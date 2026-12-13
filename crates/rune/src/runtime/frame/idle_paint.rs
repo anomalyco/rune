@@ -139,8 +139,14 @@ impl RuntimeCore {
         true
     }
 
-    /// Universal preconditions shared by zero-patch idle skips and quiet loop/icon/caret patching.
-    fn idle_paint_base_eligible(&self, allow_slide_moved: bool, allow_caret_pulse: bool) -> bool {
+    /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and
+    /// quiet loop/icon/caret patching.
+    fn idle_paint_base_eligible(
+        &self,
+        allow_slide_moved: bool,
+        allow_caret_pulse: bool,
+        allow_tooltip_fade: bool,
+    ) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
             || !self.pointer.active_tracks_empty()
@@ -186,9 +192,10 @@ impl RuntimeCore {
             && !self.pointer.any_button_down()
             && !self.pointer_captured()
             && !self.pointer.hover_delays.waiting()
-            && !self.tooltip_waiting()
-            && !self.pointer.help_wait_due(self.clock)
-            && !self.pointer.help_leaving()
+            && (allow_tooltip_fade
+                || (!self.tooltip_waiting()
+                    && !self.pointer.help_wait_due(self.clock)
+                    && !self.pointer.help_leaving()))
             && !self.pointer.press_repeat_waiting()
             && !self.drag_ends_pending()
             && !self.pointer.autoscroll_armed()
@@ -224,13 +231,33 @@ impl RuntimeCore {
                             .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
-        self.idle_paint_base_eligible(false, false)
+        self.idle_paint_base_eligible(false, false, false)
             && !self.motion.loops_active()
             && loop_wake_ok
             && !self.paint.fast.had_painted_loop
             && !self.paint.animated_icons()
             && !self.paint.animated_icons_shown()
             && self.paint.icon_anim_wake().is_none()
+    }
+
+    /// Whether the frame is otherwise idle except for an active tooltip fade whose instances sit
+    /// strictly at the tail of `self.instances`, allowing an overlay-only redraw without `build()`.
+    fn tooltip_fade_only_eligible(&self) -> bool {
+        let (start, end) = self.pointer.help_instance_range();
+        let fade = if self.reduced_motion { [0.0; 2] } else { self.help_look().fade };
+        !self.reduced_motion
+            && self.pointer.tooltip_fade_overlay_active(self.clock, fade)
+            && !self.pointer.native_help(self.commit.defaults.help.is_some())
+            && !self.pointer.help_wait_due(self.clock)
+            && start <= end
+            && end == self.instances.len()
+            && self.idle_paint_base_eligible(false, false, true)
+            && !self.motion.loops_active()
+            && !self.paint.fast.had_painted_loop
+            && !self.paint.animated_icons()
+            && !self.paint.animated_icons_shown()
+            && self.paint.icon_anim_wake().is_none()
+            && self.slack_hold_wake_at().is_none()
     }
 
     fn compute_idle_paint_stamp(&self) -> IdlePaintStamp {
@@ -447,6 +474,9 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
+            if self.scene.changed().is_empty() && self.tooltip_fade_only_eligible() {
+                return self.try_repaint_tooltip_overlay(prev);
+            }
             return self.try_skip_quiet_loop_build(prev);
         }
         let all_images_current = self.images.all_shown_current();
@@ -558,6 +588,63 @@ impl RuntimeCore {
         IdleBuildSkip::Skipped { animating: false }
     }
 
+    /// Repaints only the trailing tooltip overlay slice via [`RuntimeCore::update_help`] when a
+    /// quiet-screen tooltip fade is the sole changing visual, skipping full-tree `build()`.
+    fn try_repaint_tooltip_overlay(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
+        if !self.paint.fast.frame_quiet
+            || !self.images.all_shown_current()
+            || !matches!(
+                self.paint.passive_shape_mode,
+                crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
+            )
+            || self.has_dirty_shape_for_mode()
+        {
+            return IdleBuildSkip::Rebuild;
+        }
+        let cur = self.compute_idle_paint_stamp();
+        if cur != prev {
+            return IdleBuildSkip::Rebuild;
+        }
+        let (base_len, end_len) = self.pointer.help_instance_range();
+        if base_len > end_len || end_len != self.instances.len() {
+            return IdleBuildSkip::Rebuild;
+        }
+        let prev_images = self.images.copies;
+        self.instances.truncate(base_len);
+        self.update_help();
+        if self.images.copies != prev_images {
+            self.images.end_frame();
+        }
+        if self.track_marks {
+            self.marks.resize(self.instances.len(), 0);
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due()
+            && blink_due > self.clock
+        {
+            self.wake_for_caret_blink(blink_due);
+        }
+        if let Some(after) = self.text.mask_cache_frame(false) {
+            self.schedule_wakes([after]);
+        }
+        self.paint.fast.invalidate_upload_prefix();
+        self.paint.record_idle_skip_hits(self.tree.nodes.len());
+        self.motion.set_anim_sources(0);
+        self.motion.record_rewind_unchanged(
+            self.clock,
+            self.viewport,
+            &self.tree.nodes,
+            &self.paint,
+        );
+        let next_eligible = !self.text.atlas.missed_this_frame()
+            && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible());
+        self.paint.fast.idle_stamp = next_eligible.then(|| self.compute_idle_paint_stamp());
+        #[cfg(test)]
+        {
+            self.paint.fast.idle_build_skips += 1;
+        }
+        IdleBuildSkip::Skipped { animating: false }
+    }
+
     fn try_skip_quiet_loop_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
         let has_dirty_shapes = self.has_dirty_shape_for_mode();
         if !self.paint.fast.frame_quiet
@@ -566,7 +653,7 @@ impl RuntimeCore {
                 self.paint.passive_shape_mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
-            || !self.idle_paint_base_eligible(true, true)
+            || !self.idle_paint_base_eligible(true, true, false)
             || !self.quiet_scene_and_moved_clean()
             || !self.quiet_loop_slots_eligible()
         {
@@ -625,9 +712,9 @@ impl RuntimeCore {
             || (self.edit.caret_blink.is_pulsing()
                 && (self.motion.anim_sources() & !quiet_allowed_sources) == 0);
         let eligible = base_ok
-            && ((!animating && self.idle_paint_eligible())
+            && ((!animating && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible()))
                 || (only_quiet_anim
-                    && self.idle_paint_base_eligible(false, true)
+                    && self.idle_paint_base_eligible(false, true, false)
                     && self.quiet_loop_slots_eligible()));
         self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }

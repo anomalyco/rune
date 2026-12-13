@@ -136,6 +136,9 @@ impl WindowFrame<'_> {
         self.host.meter.presented();
         if !self.state.hidden {
             self.host.note_desktop_frame_presented(now, submitted);
+            crate::platform::ready_signal::note_ready(
+                crate::platform::ready_signal::ReadySource::Presented,
+            );
         }
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {

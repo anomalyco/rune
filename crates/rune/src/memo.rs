@@ -171,6 +171,10 @@ struct Entry {
     retained_region: u64,
     /// Nesting depth when built, used to evict enclosing parents before nested children on ties.
     depth: u16,
+    /// `true` once reused in a later commit or re-inserted from the recently-evicted ghost ring.
+    promoted: bool,
+    /// Low 32 bits of `keep_epoch` when built/promoted (ignores same-commit retry passes).
+    commit: u32,
 }
 
 struct ColdEvictItem {
@@ -217,6 +221,7 @@ pub(crate) struct MemoCache {
     nested_scratch: Vec<(EntryKey, u64)>,
     live_ids_scratch: crate::runtime::HashSet<u64>,
     cold_evict_scratch: Vec<ColdEvictItem>,
+    ghost: retention::GhostRing,
     pub(crate) present_len: usize,
     pass: u64,
     last_since: u64,
@@ -262,6 +267,7 @@ impl MemoCache {
         self.nested_scratch = Vec::new();
         self.live_ids_scratch = crate::runtime::HashSet::default();
         self.cold_evict_scratch = Vec::new();
+        self.ghost.clear();
         self.remount_clean_scrollport = None;
         self.present_len = 0;
         self.last_since = 0;
@@ -273,7 +279,7 @@ impl MemoCache {
     #[inline]
     pub(crate) fn clear_parked(&mut self) {
         self.parked.clear();
-        self.park_staging.clear();
+        self.park_staging = Vec::new();
         self.park_staging_commit = None;
     }
 
@@ -286,8 +292,6 @@ impl MemoCache {
         self.entries.values().any(|e| e.built.has_pixels)
             || self.digest_entries.values().any(|e| e.built.has_pixels)
     }
-
-
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
     pub(crate) fn emptied(&self) -> MemoCache {
@@ -529,18 +533,12 @@ fn with_scope_field<R>(value: u64, slot: fn(&mut Scope) -> &mut u64, f: impl FnO
 }
 
 #[inline]
-pub(crate) fn in_retained_region<R>(region_id: u64, f: impl FnOnce() -> R) -> R {
-    with_scope_field(region_id, |s| &mut s.retained_region, f)
-}
+pub(crate) fn in_retained_region<R>(region_id: u64, f: impl FnOnce() -> R) -> R { with_scope_field(region_id, |s| &mut s.retained_region, f) }
 
-pub(crate) fn virtual_row_tag(list_path: &str, row_key: &str) -> u64 {
-    hash_of(&(list_path, row_key)).max(1)
-}
+pub(crate) fn virtual_row_tag(list_path: &str, row_key: &str) -> u64 { hash_of(&(list_path, row_key)).max(1) }
 
 #[inline]
-pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R {
-    with_scope_field(tag, |s| &mut s.virtual_row, f)
-}
+pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { with_scope_field(tag, |s| &mut s.virtual_row, f) }
 
 fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bool) {
     let mut nested = std::mem::take(&mut cache.nested_scratch);
@@ -554,7 +552,7 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
         }
     }
     if !nested.is_empty() {
-        keep_nested_rows(cache, &mut nested, pass);
+        keep_nested_rows(cache, &mut nested, pass, cache.keep_epoch as u32, false);
     }
     cache.nested_scratch = nested;
 }
@@ -753,7 +751,7 @@ fn memo_inner(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, build: 
 }
 
 /// Marks the memos built inside a reused one as used, so they survive to its next build.
-fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass: u64) {
+fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass: u64, keep_epoch: u32, promote: bool) {
     while let Some((id, virtual_row)) = ids.pop() {
         let entry = match &id {
             EntryKey::Named(name) => cache.entries.get_mut(name),
@@ -763,6 +761,10 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
             && e.pass != pass
         {
             e.pass = pass;
+            if promote && e.commit != keep_epoch {
+                e.promoted = true;
+                e.commit = keep_epoch;
+            }
             retention::revive_entry(&mut cache.gauges, e);
             e.virtual_row = virtual_row;
             ids.extend(e.nested.iter().map(|nested| (nested.clone(), virtual_row)));

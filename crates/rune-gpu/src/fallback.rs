@@ -210,10 +210,17 @@ pub enum LazyGlChoice<T> {
 /// whenever it is hardware or explicitly pinned (`probe_gl` is never called, so healthy Vulkan
 /// machines never load `libEGL`). Only when the primary pass yields software Vulkan or an error
 /// (and `allow_gl` is true) does it invoke `probe_gl`, enforcing:
-/// `hardware Vulkan > hardware GL/GLES > software Vulkan > software GL > CPU`.
+/// `hardware Vulkan > hardware GL/GLES > software Vulkan > (software GL when allow_software_gl) > CPU`.
+///
+/// When `allow_software_gl` is `false` and the primary Vulkan pass failed (`Err(vk_err)`), a
+/// software GL adapter (`is_software(&gl)`, e.g. Mesa `llvmpipe`/`softpipe`/`swrast`) is rejected
+/// and `Err(vk_err)` is returned so callers with a `CpuPainter` fallback avoid wgpu GLES software
+/// rasterizers unless explicitly requested. Hardware GL and software Vulkan (`lavapipe`) are
+/// unaffected.
 pub fn pick_with_lazy_gl<T, E>(
     primary: Result<T, E>,
     allow_gl: bool,
+    allow_software_gl: bool,
     is_pinned: impl Fn(&T) -> bool,
     is_software: impl Fn(&T) -> bool,
     probe_gl: impl FnOnce() -> Result<T, E>,
@@ -234,8 +241,8 @@ pub fn pick_with_lazy_gl<T, E>(
                 return Err(vk_err);
             }
             match probe_gl() {
-                Ok(gl) => Ok(LazyGlChoice::Gl(gl)),
-                Err(_) => Err(vk_err),
+                Ok(gl) if allow_software_gl || !is_software(&gl) => Ok(LazyGlChoice::Gl(gl)),
+                _ => Err(vk_err),
             }
         }
     }

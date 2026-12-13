@@ -217,6 +217,37 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Sets the key identifying this app's primary window (defaults to `"main"`).
+    ///
+    /// Flows to [`Runtime::window_key`](crate::Runtime::window_key),
+    /// [`Cx::window_key`](crate::Cx::window_key), [`Tx::window_key`](crate::Tx::window_key),
+    /// [`WindowHandle::key`](crate::WindowHandle::key),
+    /// [`FrameStageEvent::window`](crate::FrameStageEvent::window),
+    /// [`FrameEncoded::window`](crate::FrameEncoded::window),
+    /// [`FramePresented::window`](crate::FramePresented::window), and per-window diagnostics.
+    /// Useful on web when an app mounts onto a `<canvas id="…">` via [`Self::canvas_id`] and
+    /// shares code with sibling [`WebIsland`](crate::WebIsland) canvases keyed by their canvas id.
+    ///
+    /// Passing an empty or whitespace-only string clears the override and falls back to `"main"`.
+    /// When wrapping an `App` in [`WindowSpec::from_app`](crate::WindowSpec::from_app), that
+    /// spec's explicit key takes precedence.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Island", (480.0, 320.0), || (), |_, _| el()))
+    ///     .canvas_id("island")
+    ///     .window_key("island")
+    ///     .run();
+    /// ```
+    pub fn window_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.window_key = (!key.trim().is_empty()).then_some(key);
+        let resolved = self.window_key.as_deref().unwrap_or(crate::app::DEFAULT_WINDOW_KEY);
+        self.saved_state.rebind_staged_key(resolved);
+        self
+    }
+
     /// Override the desktop application id this window reports (Wayland `app_id`, X11 `WM_CLASS`,
     /// and Wayland `xdg_activation_v1` token requests) so compositor window rules can match this
     /// window independently of the process-wide [`crate::set_app_id`].

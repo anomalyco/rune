@@ -131,6 +131,8 @@ pub(crate) struct Host {
     pub(in crate::window) pacing_config: PacingConfig,
     /// Shown, hidden or closed for good; `win` holds the window while it has one.
     pub(in crate::window) life: Life,
+    /// Index of this host in `Windows::hosts`.
+    pub(in crate::window) slot: usize,
     /// False for windows `App::window` added: they live as long as the loop, never keep it.
     pub(in crate::window) keeps_loop: bool,
     pub(in crate::window) geometry: SpecGeometry,

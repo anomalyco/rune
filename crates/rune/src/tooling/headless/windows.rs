@@ -45,7 +45,10 @@ impl Drop for OpenedGuard {
 pub(super) struct WindowChanges {
     pub(super) front: bool,
     pub(super) keys: bool,
-    pub(super) quit: bool,
+    pub(super) quit: Option<crate::quit::After>,
+    pub(super) tx_consent: Option<crate::quit::QuitConsentTx>,
+    pub(super) handle_consent: Option<crate::app::HandleQuitConsent>,
+    pub(super) user_close_request: bool,
     pub(super) place: Option<crate::windows::PlaceRequest>,
 }
 
@@ -61,6 +64,7 @@ pub(crate) struct HostedWindow {
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) menus: crate::native_menu::MenuGuard,
     pub(super) transparent: bool,
+    pub(super) cpu_first: crate::CpuFirst,
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) app_options: crate::WindowOptions,
     pub(super) keep_running: bool,
@@ -148,7 +152,7 @@ impl HostedWindow {
         let transparent = options.transparent;
         let on_top = options.always_on_top;
         app.window_options = options.clone();
-        let (chrome, titlebar, fit_height, resize_anchor, color_scheme) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme);
+        let (chrome, titlebar, fit_height, resize_anchor, color_scheme, cpu_first) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme, app.cpu_first);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
         let initial_gpu = app.gpu.take().map(Arc::new);
         let (frame_sink, gpu_frame_sink) = (app.frame_sink.take(), app.gpu_frame_sink.take());
@@ -238,6 +242,7 @@ impl HostedWindow {
             shortcuts,
             menus,
             transparent,
+            cpu_first,
             resize_anchor,
             app_options: options,
             keep_running,
@@ -271,6 +276,10 @@ impl HostedWindow {
         self.app.rt_mut().set_window_origin((opened[0], opened[1]));
     }
 
+    pub(super) fn effective_cpu_first(&self) -> crate::CpuFirst {
+        self.cpu_first.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref())
+    }
+
     pub(super) fn visible(&self) -> bool { self.life.shown() }
     pub(super) fn finished(&self) -> bool { self.life.finished() }
     pub(super) fn can_key(&self) -> bool { self.life.shown() && !self.app_options.click_through }
@@ -297,13 +306,6 @@ impl HostedWindow {
         self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish_visible();
-    }
-
-    pub(super) fn close_requested(&mut self) {
-        if !self.life.closes(self.keep_running, true) { return; }
-        if self.app.run_close_request() == crate::CloseResponse::Close {
-            self.finish_close(false);
-        }
     }
 
     pub(super) fn close(&mut self) {
@@ -367,6 +369,12 @@ impl HostedWindow {
         if let Some((x, y)) = requests.logical_position {
             self.app.rt_mut().set_window_origin((x as f32, y as f32));
         }
+        if let Some(after) = requests.quit {
+            changes.quit = Some(changes.quit.map_or(after, |prev| prev.max(after)));
+        }
+        if let Some(consent) = requests.quit_consent {
+            changes.handle_consent = Some(consent);
+        }
         if let Some(req) = requests.window {
             self.request(req, &mut changes, quitting);
         }
@@ -429,11 +437,27 @@ impl HostedWindow {
         if !is_capture {
             for _ in 0..PASSES {
                 let user_close = self.app.rt_mut().take_user_close_request();
+                if let Some(next) = self.app.rt_mut().take_quit_consent() {
+                    changes.tx_consent = Some(match changes.tx_consent {
+                        Some(prev) => prev.merge(next),
+                        None => next,
+                    });
+                }
                 match self.app.rt_mut().shell_request.take() {
                     Some(Shell::Close) if !quitting => self.close(),
-                    Some(Shell::Quit) => { changes.quit = true; break; }
-                    Some(Shell::Close | Shell::Relaunch) => {}
-                    None if user_close && !quitting => self.close_requested(),
+                    Some(Shell::Quit) => {
+                        changes.quit = Some(changes.quit.map_or(crate::quit::After::Exit, |prev| prev.max(crate::quit::After::Exit)));
+                        break;
+                    }
+                    Some(Shell::Relaunch) => {
+                        changes.quit = Some(crate::quit::After::Relaunch);
+                        break;
+                    }
+                    Some(Shell::Close) => {}
+                    None if user_close && !quitting => {
+                        changes.user_close_request = true;
+                        break;
+                    }
                     None => {}
                 }
                 if self.life.shown() {
@@ -444,15 +468,29 @@ impl HostedWindow {
                     self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
                     self.app.rt_mut().refuse_user_presence();
                 }
-                if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() {
+                if self.app.rt().shell_request.is_none()
+                    && !self.app.rt().has_quit_consent()
+                    && !self.app.rt().has_user_close_request()
+                {
                     break;
                 }
             }
         } else {
+            if let Some(next) = self.app.rt_mut().take_quit_consent() {
+                changes.tx_consent = Some(match changes.tx_consent {
+                    Some(prev) => prev.merge(next),
+                    None => next,
+                });
+            }
             match self.app.rt_mut().shell_request.take() {
                 Some(Shell::Close) if !quitting => self.close(),
-                Some(Shell::Quit) => changes.quit = true,
-                Some(Shell::Close | Shell::Relaunch) | None => {}
+                Some(Shell::Quit) => {
+                    changes.quit = Some(changes.quit.map_or(crate::quit::After::Exit, |prev| prev.max(crate::quit::After::Exit)));
+                }
+                Some(Shell::Relaunch) => {
+                    changes.quit = Some(crate::quit::After::Relaunch);
+                }
+                Some(Shell::Close) | None => {}
             }
         }
         changes
@@ -460,15 +498,17 @@ impl HostedWindow {
 
     pub(super) fn pending(&self) -> bool {
         self.shared_core.asks_window()
+            || self.shared_core.has_quit_or_consent()
             || self.app.has_updates()
             || self.app.has_pending_shared_windows()
             || { #[cfg(not(target_arch = "wasm32"))] { self.has_pending_overlays() } #[cfg(target_arch = "wasm32")] { false } }
             || self.app.rt().shell_request.is_some()
+            || self.app.rt().has_quit_consent()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
     }
 
-    pub(super) fn step_background(&mut self, dt: f64, real_t: f64, scale: f32, desktop: &VirtualDesktop, quitting: bool) {
-        if self.finished() { return; }
+    pub(super) fn step_background(&mut self, dt: f64, real_t: f64, scale: f32, desktop: &VirtualDesktop, quitting: bool) -> bool {
+        if self.finished() { return false; }
         take_window_frame(self.app.rt_mut(), &mut self.frame_anim, real_t, &mut self.limits);
         if !self.idle {
             step_window_frame(self.app.rt_mut(), &mut self.frame_anim, real_t, scale);
@@ -491,9 +531,7 @@ impl HostedWindow {
         if let Some(place) = self.shared_core.take_place().or(self.early_place.take()) {
             self.apply_place(desktop, &place, real_t);
         }
-        if self.app.rt_mut().take_user_close_request() && !quitting {
-            self.close_requested();
-        }
+        self.app.rt_mut().take_user_close_request() && !quitting
     }
 
     pub(super) fn run_on_ready(&mut self) {
@@ -518,6 +556,7 @@ pub(super) struct WindowPool {
     pub(super) wake: HeadlessWake,
     pub(super) script_prefs: crate::tooling::LivePrefs,
     quit: quit::PoolQuit,
+    consent: quit::PoolConsent,
 }
 
 pub(super) fn fire_in_pool<E>(pool: &WindowPool, f: impl Fn(&HostedWindow) -> Result<(), E>) -> Result<(), E> {

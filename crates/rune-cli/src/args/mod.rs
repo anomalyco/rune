@@ -62,6 +62,7 @@ pub struct NewArgs {
     pub rev: Option<String>,
     pub git: Option<String>,
     pub rune_path: Option<PathBuf>,
+    pub android: bool,
     pub force: bool,
     pub no_git: bool,
     pub no_lockfile: bool,

@@ -127,17 +127,25 @@ pub(super) fn rec_touches_mask(
 }
 
 impl RuntimeCore {
-    /// Resets current-frame `PaintKeep` recording buffers before a same-frame fresh fallback retry
-    /// without swapping away the previous frame's kept buffers.
+    /// Resets current-frame `PaintKeep` recording buffers before a same-frame fallback retry
+    /// without swapping away the previous frame's kept buffers. Preserves `PaintKeep` for clean
+    /// subtrees outside the retried retained layer(s) whenever Pass 1 was already `k.on`.
     pub(in crate::runtime) fn keep_reset_retry(&mut self) {
+        let n = self.tree.nodes.len();
         let k = &mut self.paint.keep;
+        let preserve_keep = k.on
+            && k.recording
+            && k.scan_flags.len() == n
+            && k.own_at.len() == n
+            && k.end.len() == n
+            && k.old.len() == n;
         k.page_track.reset_retry(&self.text.atlas);
         k.has_outlines = false;
         k.cycles.begin(self.commit.commits);
         k.recs.clear();
-        k.recs.resize(self.tree.nodes.len(), PaintRec::default());
+        k.recs.resize(n, PaintRec::default());
         k.shift.clear();
-        k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
+        k.shift.resize(n, shift::ShiftRec::default());
         k.rec_extras.clear();
         k.pages.clear();
         k.images.clear();
@@ -151,11 +159,68 @@ impl RuntimeCore {
         k.cold_remap.fill(0);
         k.sticky_remap.fill(0);
         k.cur_nodes_gen = None;
-        k.cur_max_id = 0;
+        if !preserve_keep {
+            k.cur_max_id = 0;
+        }
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;
         k.base_cache = None;
-        k.off_once = true;
+        k.in_retry = preserve_keep;
+        if !preserve_keep {
+            k.off_once = true;
+        }
+    }
+
+    /// Re-validates Pass 1's `scan_flags` on a same-frame retained fallback retry pass: invalidates
+    /// any pages evicted during Pass 1 and clears `SCAN_CLEAN` strictly on the retried retained
+    /// layer subtree(s) and their ancestors, leaving unrelated clean subtrees reusable.
+    pub(super) fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
+        let n = self.tree.nodes.len();
+        let (present, keep) = (&self.paint.present, &mut self.paint.keep);
+        if evicted_pages != 0 {
+            for i in 0..n {
+                if (keep.scan_flags[i] & SCAN_CLEAN) == 0 {
+                    continue;
+                }
+                let o = keep.old[i];
+                if o != NONE
+                    && rec_touches_mask(
+                        &keep.prev[o as usize],
+                        &keep.prev_rec_extras,
+                        &keep.prev_pages,
+                        evicted_pages,
+                    )
+                {
+                    keep.scan_flags[i] &= !SCAN_CLEAN;
+                }
+            }
+        }
+        if let Some(bridge) = present.as_deref()
+            && !bridge.fallback_fresh_ids.is_empty()
+        {
+            for i in 0..n {
+                let is_retried = self.tree.nodes[i]
+                    .cold
+                    .get()
+                    .and_then(|c| c.retained_layer.as_deref())
+                    .is_some_and(|spec| {
+                        bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == spec.id)
+                    });
+                if is_retried {
+                    let end = (keep.end[i] as usize).min(n).max(i + 1);
+                    for f in &mut keep.scan_flags[i..end] {
+                        *f &= !SCAN_CLEAN;
+                    }
+                }
+            }
+        }
+        for i in (0..n).rev() {
+            if (keep.scan_flags[i] & SCAN_CLEAN) == 0
+                && let Some(p) = self.tree.nodes[i].parent()
+            {
+                keep.scan_flags[p] &= !SCAN_CLEAN;
+            }
+        }
     }
 }

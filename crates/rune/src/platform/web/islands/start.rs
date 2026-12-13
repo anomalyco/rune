@@ -293,7 +293,7 @@ impl IslandManager {
                 crate::text::register_lazy_font_with(font);
             }
             let on_demand_proxy = proxy.clone();
-            super::super::full_faces::install_on_demand(true, move || {
+            super::super::full_faces::install_on_demand(true, Some(window_key.clone()), move || {
                 on_demand_proxy.send_event(Wake::App).ok();
                 on_demand_proxy.send_event(Wake::Islands).ok();
             });
@@ -347,6 +347,7 @@ impl IslandManager {
                 let h = {
                     let _island = target_ref.enter();
                     let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::View);
+                    let _startup = observability.scope_stages(None);
                     app.content_height()
                 };
                 app.rt_mut().set_viewport((w, h), scale);
@@ -487,6 +488,7 @@ impl IslandManager {
                 window_key, window_handle, owns_gpu_device, shares_gpu_device, gpu_device_lost: false, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 lifecycle,
+                quit_consent: Default::default(),
                 _network,
                 #[cfg(debug_assertions)]
                 _dev_state,

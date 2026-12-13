@@ -130,8 +130,16 @@ fn hash_clipboard_image(
     {
         return Some(hash_image_rgba(keys, *w, *h, bytes));
     }
-    let rgba = rune_image::png_rgba8(image.png()).ok()?;
-    Some(hash_image_rgba(keys, rgba.width(), rgba.height(), rgba.as_raw()))
+    #[cfg(feature = "png")]
+    {
+        let rgba = rune_image::png_rgba8(image.png()).ok()?;
+        Some(hash_image_rgba(keys, rgba.width(), rgba.height(), rgba.as_raw()))
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let _ = (keys, image);
+        None
+    }
 }
 
 #[cfg(any(x11, test))]

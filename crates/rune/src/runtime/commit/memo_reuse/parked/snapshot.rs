@@ -449,7 +449,9 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     let max_bytes = memo.parked.byte_budget();
     let mut staged_nodes: usize = memo.park_staging.iter().map(|e| e.nodes.len()).sum();
     let mut staged_bytes: usize = memo.park_staging.iter().map(|e| e.estimated_bytes).sum();
-    let mut covered: Vec<(usize, usize)> = Vec::new();
+    // `candidates` is sorted by ascending `start`, so `end <= max_covered_end` is an O(1) exact
+    // containment check against all previously parked spans without an O(M^2) vector scan.
+    let mut max_covered_end = 0usize;
     let old_live = &old_nodes[..old_present_len];
 
     for (key, start, len) in candidates {
@@ -460,7 +462,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             break;
         }
         let end = start + len;
-        if covered.iter().any(|&(cs, ce)| start >= cs && end <= ce) {
+        if end <= max_covered_end {
             continue;
         }
         let Some(flat) = (match key {
@@ -486,7 +488,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
         ) {
             staged_nodes += parked.nodes.len();
             staged_bytes = staged_bytes.saturating_add(parked.estimated_bytes);
-            covered.push((start, end));
+            max_covered_end = max_covered_end.max(end);
             memo.park_staging.push(parked);
         }
     }

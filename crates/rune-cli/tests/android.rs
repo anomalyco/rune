@@ -143,6 +143,19 @@ fn cli_parses_android_build_run_and_rejects_invalid_args() {
     assert!(parse(&svec(&["rune", "android", "build", "--serial", "abc"])).is_err());
     assert!(parse(&svec(&["rune", "android", "build", "--no-launch"])).is_err());
     assert!(parse(&svec(&["rune", "android", "build", "--release=true"])).is_err());
+    assert!(parse(&svec(&["rune", "android", "build", "--keep-debug-symbols=true"])).is_err());
+    assert!(parse(&svec(&["rune", "android", "run", "--keep-debug-symbols=false"])).is_err());
+
+    let keep_build = parse(&svec(&["rune", "android", "build", "--keep-debug-symbols"])).unwrap();
+    match keep_build {
+        Command::Android(AndroidCommand::Build(args)) => assert!(args.keep_debug_symbols),
+        other => panic!("expected Android Build, got {other:?}"),
+    }
+    let keep_run = parse(&svec(&["rune", "android", "run", "--keep-debug-symbols"])).unwrap();
+    match keep_run {
+        Command::Android(AndroidCommand::Run(args)) => assert!(args.build.keep_debug_symbols),
+        other => panic!("expected Android Run, got {other:?}"),
+    }
 }
 
 #[test]
@@ -393,6 +406,7 @@ fn rune_binary_android_help_lists_build_run_and_key_flags() {
     assert!(text.contains("--split-per-abi"));
     assert!(text.contains("--keystore"));
     assert!(text.contains("--res"));
+    assert!(text.contains("--keep-debug-symbols"));
     assert!(text.contains("--compress-native-libs"));
     assert!(text.contains("--minify"));
     assert!(text.contains("--proguard-rules"));

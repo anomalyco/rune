@@ -14,6 +14,19 @@ impl RuntimeCore {
         self.shell_request.take()
     }
 
+    /// Takes and clears a pending consent-gated quit, relaunch, or cancel request.
+    #[inline]
+    pub(crate) fn take_quit_consent(&mut self) -> Option<crate::quit::QuitConsentTx> {
+        self.quit_consent.take()
+    }
+
+    /// Whether a consent-gated quit, relaunch, or cancel request is pending.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_quit_consent(&self) -> bool {
+        self.quit_consent.is_some()
+    }
+
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
@@ -218,6 +231,12 @@ impl RuntimeCore {
         }
         self.latch_drop_finishes(tx);
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
+        if let Some(next) = tx.take_cold(|cold| &mut cold.quit_consent) {
+            self.quit_consent = Some(match self.quit_consent {
+                Some(prev) => prev.merge(next),
+                None => next,
+            });
+        }
         self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
         self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
         if let Some(max) = tx.take_cold(|cold| &mut cold.hold_frame) {

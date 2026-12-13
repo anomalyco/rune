@@ -255,7 +255,15 @@ impl RuntimeCore {
         let srgb = self.paint.srgb_blend;
         self.paint.glyph_scratch.clear();
         self.text.set_glyph_inks(ink, &[]);
+        let prev_emit = self.text.emit();
+        let outline_scaled = (k - 1.0).abs() > 1e-4 && self.text.draws_outlines();
+        if outline_scaled {
+            self.text.set_emit(self.text.moving_emit());
+        }
         self.text.glyphs_for_layout_scaled(layout, origin, k, false, &mut self.paint.glyph_scratch);
+        if outline_scaled {
+            self.text.set_emit(prev_emit);
+        }
         for q in &self.paint.glyph_scratch {
             self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
         }

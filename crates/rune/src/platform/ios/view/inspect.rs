@@ -43,11 +43,14 @@ mod active {
 
     pub(super) struct IosInspectController {
         endpoint: Option<LoopbackEndpoint>,
+        window_key: String,
         bridge: Option<MobileInspectBridge>,
     }
 
     impl IosInspectController {
-        pub(super) fn from_launch(explicit: Option<String>, waker: &Waker) -> Self {
+        pub(super) fn from_launch(app: &mut dyn IosApp, waker: &Waker) -> Self {
+            let explicit = app.take_inspect_socket();
+            let window_key = app.inspect_key().to_owned();
             let env_var = crate::env::var("RUNE_INSPECT_SOCKET");
             let resolved = resolve_mobile_inspect_endpoint(
                 crate::tooling::dev_tooling_enabled(),
@@ -57,6 +60,7 @@ mod active {
             );
             let mut ctrl = Self {
                 endpoint: None,
+                window_key,
                 bridge: None,
             };
             match resolved {
@@ -83,7 +87,7 @@ mod active {
                 endpoint,
                 crate::tooling::dev_tooling_enabled(),
                 waker.clone(),
-                Some("main".to_owned()),
+                Some(self.window_key.clone()),
             ) {
                 Ok(bridge) => {
                     let label = bridge
@@ -280,16 +284,16 @@ pub(super) struct IosInspectController {
 }
 
 impl IosInspectController {
-    pub(super) fn from_launch(explicit: Option<String>, waker: &Waker) -> Self {
+    pub(super) fn from_launch(app: &mut dyn IosApp, waker: &Waker) -> Self {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         {
             Self {
-                inner: active::IosInspectController::from_launch(explicit, waker),
+                inner: active::IosInspectController::from_launch(app, waker),
             }
         }
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
         {
-            _ = (explicit, waker);
+            _ = (app.take_inspect_socket(), waker);
             Self {}
         }
     }

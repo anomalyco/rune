@@ -14,6 +14,7 @@ pub(super) fn parse_new(args: &[String]) -> Result<Command, CliError> {
     let mut rev = None;
     let mut git = None;
     let mut rune_path = None;
+    let mut android = false;
     let mut force = false;
     let mut no_git = false;
     let mut no_lockfile = false;
@@ -31,6 +32,12 @@ pub(super) fn parse_new(args: &[String]) -> Result<Command, CliError> {
                 rune_path = Some(PathBuf::from(value_or_next(
                     args, &mut i, "--path", inline,
                 )?))
+            }
+            "--android" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--android does not take a value"));
+                }
+                android = true;
             }
             "--force" => force = true,
             "--no-git" => no_git = true,
@@ -70,6 +77,7 @@ pub(super) fn parse_new(args: &[String]) -> Result<Command, CliError> {
         rev,
         git,
         rune_path,
+        android,
         force,
         no_git,
         no_lockfile,

@@ -239,13 +239,17 @@ impl RuntimeCore {
         let was_idle = self.paint.fast.idle_stamp.is_some();
         self.paint.fast.invalidate_idle();
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
-        // Preserve `PaintKeep` reuse across the Hold -> Live promotion whenever the Hold pass did
-        // not mutate interaction tracks or land unseen virtual entrances. Without advancing
-        // `keep.frame`, `keep_begin` sees `second == true` and repaints the entire window from
-        // scratch.
-        if self.paint.fast.can_reuse_keep_same_frame() {
-            self.paint.advance_keep_frame();
+        // Preserve `PaintKeep` reuse across the Hold -> Live fallback `build()`. If the Hold pass
+        // mutated interaction tracks or landed off-screen virtual entrances, present those scene
+        // deltas and record them in `PaintKeep::moved` before advancing `keep.frame` so only
+        // touched nodes repaint instead of disabling `PaintKeep` (`second == true`) window-wide.
+        if !self.paint.fast.can_reuse_keep_same_frame() {
+            let prev_changed = self.scene.paint_changed().len();
+            self.scene.present();
+            self.paint
+                .record_moved(self.scene.paint_changed()[prev_changed..].iter().copied());
         }
+        self.paint.advance_keep_frame();
         self.paint.keep.frame_hits = 0;
         self.paint.keep.frame_misses = 0;
         let build_anim = self.build();

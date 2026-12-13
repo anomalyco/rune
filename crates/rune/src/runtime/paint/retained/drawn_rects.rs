@@ -373,6 +373,7 @@ impl RuntimeCore {
     pub(crate) fn wants_pending_pose_arm(&self) -> bool {
         !self.has_pending_input()
             && !self.stale()
+            && !self.has_continuous_pose_blocker()
             && self.paint.present.as_deref().is_some_and(|b| {
                 b.wants_lazy_pose_arm() && !b.already_attempted_arm_for_current_rev()
             })

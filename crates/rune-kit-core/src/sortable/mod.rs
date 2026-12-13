@@ -37,6 +37,8 @@ mod focus_and_return_tests;
 #[cfg(test)]
 mod ghost_and_bounds_tests;
 #[cfg(test)]
+mod hit_policy_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod machine_tests;
@@ -58,7 +60,8 @@ pub use auto_scroll::{
 };
 pub use labels::SortableLabel;
 pub use layout::{
-    KeyboardStep, SortableGroupLayout, SortableItemLayout, SortableLayout, resolve_pointer_target, step_keyboard_target,
+    KeyboardStep, SortableGroupLayout, SortableItemLayout, SortableLayout, resolve_pointer_target,
+    resolve_pointer_target_with_policy, step_keyboard_target,
 };
 pub use list::{
     DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableHandle,
@@ -66,7 +69,7 @@ pub use list::{
     item_key, scroll_viewport_key,
 };
 pub use machine::{
-    SortableCancelXPolicy, SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove,
-    SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget,
+    SortableCancelXPolicy, SortableDropOnto, SortableEffect, SortableEvent, SortableHitPolicy, SortableKeyboardMode,
+    SortableMove, SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget,
 };
 pub use measure::{watch_ghost_host, watch_scroll_viewport};

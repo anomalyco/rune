@@ -60,7 +60,7 @@ pub use check::{
     ScrollSample, Snap, Track, ViewportWitness, WitnessSet, check, check_json, dump, rule,
     semantic_id_of, short,
 };
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 pub use check::sheet;
 pub use gate::{Allow, AllowRow, Cell, Job, Report, allowed, gate, gate_rows, report, report_rows, run};
 pub use metrics::{CellMetrics, metrics};

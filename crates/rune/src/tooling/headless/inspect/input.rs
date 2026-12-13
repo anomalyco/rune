@@ -238,7 +238,7 @@ fn dispatch_headless_input_inner(
             }
             Kind::CloseRequest => {
                 if !pool.quitting() {
-                    pool.windows[cur_idx].close_requested();
+                    pool.close_requested_at(cur_idx, now_t);
                 }
                 dispatched += 1;
                 if pool.windows[cur_idx].finished() {

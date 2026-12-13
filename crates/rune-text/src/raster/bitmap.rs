@@ -1,10 +1,9 @@
 //! Embedded bitmap glyphs (`sbix`, `CBDT`/`CBLC`, `EBDT`/`EBLC`) decoded through `skrifa`.
 //!
 //! `sbix` (Apple Color Emoji) and `CBDT` (Noto Color Emoji) carry PNG-encoded or 32-bit BGRA
-//! strikes, and `EBDT` carries 1/2/4/8-bit alpha strikes. On native targets (and `wasm32` with
-//! the `png` feature), PNG strikes decode through `rune-image` and scale to the requested pixel
-//! size; on `wasm32` without `png`, PNG strikes return `None` so minimal web builds link no
-//! Rust PNG codec.
+//! strikes, and `EBDT` carries 1/2/4/8-bit alpha strikes. With the `png` feature enabled, PNG
+//! strikes decode through `rune-image` and scale to the requested pixel size; without `png`, PNG
+//! strikes return `None` so minimal builds link no Rust PNG codec.
 
 use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, BitmapStrikes, MaskData, Origin};
 use skrifa::instance::Size;
@@ -133,12 +132,12 @@ pub(crate) fn rasterize_alpha(
     Some((alpha, Placement { left, top, width: dst_w, height: dst_h }))
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     rune_image::png_rgba_bytes(bytes)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
+#[cfg(not(feature = "png"))]
 fn decode_png(_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     None
 }

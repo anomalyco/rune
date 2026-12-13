@@ -6,12 +6,14 @@
 
 /// Converts a frame delay in milliseconds to seconds using browser timing rules:
 /// delays of 10 ms or less display for 100 ms so "as fast as possible" files do not spin.
+#[cfg_attr(not(any(test, feature = "gif", feature = "webp", feature = "png", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn frame_duration_secs(ms: f64) -> f64 {
     if !ms.is_finite() || ms <= 10.0 { 0.1 } else { ms / 1000.0 }
 }
 
 /// Scans a GIF's block structure for cumulative frame end times without LZW decompression.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg_attr(not(any(test, feature = "gif")), allow(dead_code))]
 pub(super) fn scan_gif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         return None;
@@ -74,6 +76,7 @@ pub(super) fn scan_gif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg_attr(not(any(test, feature = "gif")), allow(dead_code))]
 fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> usize {
     loop {
         let Some(&len) = bytes.get(pos) else {
@@ -93,6 +96,7 @@ fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> usize {
 /// Scans an animated WebP's RIFF `ANMF` chunks for cumulative frame end times without
 /// decoding VP8/VP8L bitstreams.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg_attr(not(any(test, feature = "webp")), allow(dead_code))]
 pub(super) fn scan_webp_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;
@@ -123,6 +127,7 @@ pub(super) fn scan_webp_ends(bytes: &[u8]) -> Option<Vec<f64>> {
 
 /// Scans an APNG's `fcTL` chunks for cumulative frame end times without decompressing IDAT/fdAT.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg_attr(not(any(test, feature = "png")), allow(dead_code))]
 pub(super) fn scan_apng_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;

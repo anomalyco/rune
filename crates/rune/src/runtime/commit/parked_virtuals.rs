@@ -17,6 +17,9 @@ use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
 use crate::runtime::HashMap;
 
 /// Maximum number of recently-unmounted virtual tables retained across tabs.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 64;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
 
 /// Upper bound on total row keys held across all parked virtual tables.

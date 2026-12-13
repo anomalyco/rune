@@ -17,6 +17,8 @@ use super::{Desk, Files, Focus, Member, Pointer};
 /// be opened dynamically via `rune::open_window` (in which case window 0 takes `--scene`).
 /// `accessory` is `RunOptions::accessory`: reopening brings back no window.
 pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args: Args, accessory: bool) -> Result<(), StartError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::tooling::enter_process_headless_handoff();
     let _opened = crate::tooling::OpenedGuard::new();
     let launched = crate::time::now();
     let backdrop = args.desktop.clone().expect("--desktop");
@@ -378,6 +380,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             for (shot, px) in readback.try_ready(&gpu.device).map_err(StartError::Headless)? { deliver(shot, px)?; }
         }
         in_flight.pace(&gpu.device);
+        #[cfg(not(target_arch = "wasm32"))]
+        if k == 0 {
+            crate::tooling::signal_process_headless_ready();
+        }
         if let Some(base) = &args.tree {
             let at_snap = k == snap_frame;
             let has_extra = tree_frames.iter().any(|&(f, _)| f == k);
