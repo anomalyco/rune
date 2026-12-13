@@ -397,9 +397,9 @@ mod placeholder {
         let mut field = text_input(&TextEdit::new(""), style()).placeholder(HINT, Color::WHITE);
         let inp = field.cold.input.as_deref().unwrap();
         let spec = field.text.as_deref_mut().unwrap();
-        let full = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0), false, false);
+        let full = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0), false, false, false);
         spec.max_lines = 2;
-        let clamped = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0), false, false);
+        let clamped = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0), false, false, false);
         assert!(full > clamped, "unclamped {full} should exceed 2-line clamp {clamped}");
         assert_eq!(clamped, 36.0);
     }
@@ -644,10 +644,10 @@ mod placeholder {
             .placeholder(PLACEHOLDER, Color::WHITE);
         let inp = field.cold.input.as_deref().unwrap();
         let spec = field.text.as_deref_mut().unwrap();
-        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(30.0), false, true), 60.0);
-        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(0.0), true, true), 180.0);
+        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(30.0), false, true, false), 60.0);
+        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(0.0), true, true, false), 180.0);
         spec.max_lines = 2;
-        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(30.0), false, true), 40.0);
+        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(30.0), false, true, false), 40.0);
     }
 
     #[test]
@@ -703,6 +703,11 @@ mod placeholder {
             }),
             "custom measurer must never be called with secure field placeholder text: {:?}",
             *seen.borrow(),
+        );
+        assert_eq!(
+            rt.core().text.cached_layout_count(),
+            0,
+            "secure multiline placeholders must not populate the shared layout cache",
         );
     }
 }
