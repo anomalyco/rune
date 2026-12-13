@@ -1,11 +1,20 @@
 //! Data model, identifiers, styling enums, and typed change events for [`NodeGraph`](super::NodeGraph).
 
 use std::fmt;
+use std::rc::Rc;
 
-use rune::Color;
+use rune::{Color, Path};
 
 /// Default node dimensions `[width, height]` in world points when not specified.
 pub const DEFAULT_NODE_SIZE: [f32; 2] = [196.0, 96.0];
+
+/// Default fallback dimensions `[width, height]` in world points for an empty auto-sized group.
+pub const DEFAULT_GROUP_SIZE: [f32; 2] = [240.0, 140.0];
+
+/// Custom edge routing callback returning a world-space [`Path`] for an edge, or `None` to fall
+/// back to the edge's built-in [`EdgeStyle`].
+pub type EdgeRouter =
+    Rc<dyn Fn([f32; 2], PortSide, [f32; 2], PortSide, &GraphEdge) -> Option<Path>>;
 
 /// Default visual radius of a connection port handle in world points.
 pub const DEFAULT_PORT_RADIUS: f32 = 5.0;
@@ -289,6 +298,72 @@ impl PortEndpoint {
     }
 }
 
+/// Inset padding added around member bounds when auto-sizing a group [`GraphNode`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupPadding {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl Default for GroupPadding {
+    fn default() -> Self {
+        Self { top: 40.0, right: 16.0, bottom: 16.0, left: 16.0 }
+    }
+}
+
+impl GroupPadding {
+    /// Creates uniform padding on all four sides (clamped to non-negative finite world points).
+    pub fn uniform(pad: f32) -> Self {
+        let p = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+        Self { top: p, right: p, bottom: p, left: p }
+    }
+
+    /// Creates explicit `(top, right, bottom, left)` padding in world points.
+    pub fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        Self { top: clean(top), right: clean(right), bottom: clean(bottom), left: clean(left) }
+    }
+}
+
+/// Auto-sized group configuration stored per group node ID on [`NodeGraphState`](super::NodeGraphState).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupLayout {
+    /// Inset padding added around member bounds when fitting the group.
+    pub padding: GroupPadding,
+    /// Fallback `[width, height]` in world points used when the group has no non-dragged members.
+    pub fallback_size: [f32; 2],
+}
+
+impl Default for GroupLayout {
+    fn default() -> Self {
+        Self { padding: GroupPadding::default(), fallback_size: DEFAULT_GROUP_SIZE }
+    }
+}
+
+impl GroupLayout {
+    /// Creates a group layout with explicit `padding` and `fallback_size`.
+    pub fn new(padding: GroupPadding, fallback_size: [f32; 2]) -> Self {
+        let w = if fallback_size[0].is_finite() {
+            fallback_size[0].max(24.0)
+        } else {
+            DEFAULT_GROUP_SIZE[0]
+        };
+        let h = if fallback_size[1].is_finite() {
+            fallback_size[1].max(24.0)
+        } else {
+            DEFAULT_GROUP_SIZE[1]
+        };
+        Self { padding, fallback_size: [w, h] }
+    }
+
+    /// Creates a group layout with explicit `padding` and [`DEFAULT_GROUP_SIZE`] fallback size.
+    pub fn with_padding(padding: GroupPadding) -> Self {
+        Self { padding, fallback_size: DEFAULT_GROUP_SIZE }
+    }
+}
+
 /// One positioned node in a [`NodeGraphState`](super::NodeGraphState).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphNode {
@@ -297,10 +372,11 @@ pub struct GraphNode {
     pub subtitle: Option<String>,
     /// Position in world points, or relative to [`Self::parent`] when nested.
     pub position: [f32; 2],
-    /// Dimensions `[width, height]` in world points.
+    /// Dimensions `[width, height]` in world points. For auto-sized groups registered on
+    /// [`NodeGraphState`](super::NodeGraphState), this tracks the derived bounds when non-empty.
     pub size: [f32; 2],
-    /// Optional parent node identifier for future/app-managed nested groups. When set,
-    /// [`Self::position`] is interpreted relative to the parent's world position.
+    /// Optional parent node identifier. When set, [`Self::position`] is interpreted relative to
+    /// the parent's world position.
     pub parent: Option<GraphNodeId>,
     pub ports: Vec<PortSpec>,
     pub draggable: bool,
@@ -317,6 +393,19 @@ impl GraphNode {
         position: [f32; 2],
     ) -> Self {
         Self::new_inner(id.into(), title.into(), position)
+    }
+
+    /// Creates a node pre-sized to [`DEFAULT_GROUP_SIZE`] for registering with
+    /// [`NodeGraphState::add_group`](super::NodeGraphState::add_group).
+    #[inline]
+    pub fn group(
+        id: impl Into<GraphNodeId>,
+        title: impl Into<String>,
+        position: [f32; 2],
+    ) -> Self {
+        let mut node = Self::new_inner(id.into(), title.into(), position);
+        node.size = DEFAULT_GROUP_SIZE;
+        node
     }
 
     fn new_inner(id: GraphNodeId, title: String, position: [f32; 2]) -> Self {
@@ -475,15 +564,41 @@ impl GraphEdge {
 pub enum GridStyle {
     /// Plain themed surface without a grid.
     None,
-    /// Repeating world-space dots spaced by `spacing` world points.
+    /// Repeating world-space dots spaced uniformly by `spacing` world points.
     Dots { spacing: f32 },
-    /// Repeating world-space horizontal and vertical lines spaced by `spacing` world points.
+    /// Repeating world-space horizontal and vertical lines spaced uniformly by `spacing` world points.
     Lines { spacing: f32 },
+    /// Repeating world-space dots spaced independently by `[x, y]` world points.
+    DotsXy { spacing: [f32; 2] },
+    /// Repeating world-space vertical (`spacing[0]`) and horizontal (`spacing[1]`) lines spaced
+    /// independently in world points.
+    LinesXy { spacing: [f32; 2] },
 }
 
 impl Default for GridStyle {
     fn default() -> Self {
         Self::Dots { spacing: DEFAULT_GRID_SPACING }
+    }
+}
+
+impl GridStyle {
+    /// Creates a dot grid with independent `[x, y]` spacing in world points.
+    pub fn dots_xy(spacing: [f32; 2]) -> Self {
+        Self::DotsXy { spacing }
+    }
+
+    /// Creates a line grid with independent `[x, y]` spacing in world points.
+    pub fn lines_xy(spacing: [f32; 2]) -> Self {
+        Self::LinesXy { spacing }
+    }
+
+    /// Returns this grid's `[x, y]` spacing in world points, or `None` for [`Self::None`].
+    pub fn spacing_xy(self) -> Option<[f32; 2]> {
+        match self {
+            Self::None => None,
+            Self::Dots { spacing } | Self::Lines { spacing } => Some([spacing, spacing]),
+            Self::DotsXy { spacing } | Self::LinesXy { spacing } => Some(spacing),
+        }
     }
 }
 
@@ -562,6 +677,8 @@ pub struct NodeMove {
 pub enum NodeGraphChange {
     /// One or more nodes began moving, updated mid-drag, committed, or cancelled back to `from`.
     MoveNodes { phase: ChangePhase, moves: Vec<NodeMove> },
+    /// One or more nodes were reparented into `parent` (`None` = root canvas).
+    Reparent { nodes: Vec<GraphNodeId>, parent: Option<GraphNodeId> },
     /// A validated edge was created between an output port and an input port.
     Connect { edge: GraphEdge },
     /// One or more nodes were deleted along with any incident edges.

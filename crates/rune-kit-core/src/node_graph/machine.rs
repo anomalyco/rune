@@ -32,6 +32,8 @@ pub enum NodeGraphPhase {
         /// World-space offset applied to every entry in `origins`.
         delta: [f32; 2],
         moved: bool,
+        /// Highlighted candidate parent group under the pointer when accepted by the validator.
+        drop_target: Option<GraphNodeId>,
     },
     /// Pointer dragging a draft connection wire starting from `from`.
     Connecting {
@@ -70,6 +72,14 @@ impl NodeGraphPhase {
             _ => None,
         }
     }
+
+    /// Returns the currently highlighted drop-target group during a node drag, if any.
+    pub fn drop_target(&self) -> Option<&GraphNodeId> {
+        match self {
+            Self::DraggingNodes { drop_target, moved: true, .. } => drop_target.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Input event fed into [`step_phase`].
@@ -98,6 +108,8 @@ pub enum NodeGraphEvent {
         travel_px: [f32; 2],
         world_delta: [f32; 2],
     },
+    /// Updates the live validated drop-target group highlight during a node drag.
+    SetDropTarget(Option<GraphNodeId>),
     NodeUp,
     NodeCancel,
 
@@ -221,19 +233,22 @@ pub fn step_phase(phase: &mut NodeGraphPhase, event: NodeGraphEvent) -> Effects<
                 origins,
                 delta: [0.0, 0.0],
                 moved: false,
+                drop_target: None,
             };
             Effects::none()
         }
         (
-            NodeGraphPhase::DraggingNodes { anchor, origins, delta, moved },
+            NodeGraphPhase::DraggingNodes { anchor, origins, delta, moved, drop_target },
             NodeGraphEvent::NodeMove { travel_px, world_delta },
         ) => {
             if !moved && travel_px[0].hypot(travel_px[1]) < DRAG_THRESHOLD {
-                *phase = NodeGraphPhase::DraggingNodes { anchor, origins, delta, moved };
+                *phase =
+                    NodeGraphPhase::DraggingNodes { anchor, origins, delta, moved, drop_target };
                 return Effects::none();
             }
             if moved && world_delta == delta {
-                *phase = NodeGraphPhase::DraggingNodes { anchor, origins, delta, moved };
+                *phase =
+                    NodeGraphPhase::DraggingNodes { anchor, origins, delta, moved, drop_target };
                 return Effects::none();
             }
             let origins_out = origins.clone();
@@ -242,6 +257,7 @@ pub fn step_phase(phase: &mut NodeGraphPhase, event: NodeGraphEvent) -> Effects<
                 origins,
                 delta: world_delta,
                 moved: true,
+                drop_target,
             };
             if moved {
                 Effects::one(NodeGraphEffect::MoveUpdate {
@@ -253,6 +269,24 @@ pub fn step_phase(phase: &mut NodeGraphPhase, event: NodeGraphEvent) -> Effects<
                     origins: origins_out,
                     delta: world_delta,
                 })
+            }
+        }
+        (
+            NodeGraphPhase::DraggingNodes { anchor, origins, delta, moved: true, drop_target },
+            NodeGraphEvent::SetDropTarget(next_target),
+        ) => {
+            let changed = drop_target != next_target;
+            *phase = NodeGraphPhase::DraggingNodes {
+                anchor,
+                origins,
+                delta,
+                moved: true,
+                drop_target: next_target,
+            };
+            if changed {
+                Effects::one(NodeGraphEffect::SyncOverlay)
+            } else {
+                Effects::none()
             }
         }
         (NodeGraphPhase::DraggingNodes { origins, delta, moved: true, .. }, NodeGraphEvent::NodeUp) => {

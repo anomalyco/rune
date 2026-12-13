@@ -25,10 +25,10 @@ mod canvas;
 
 pub use canvas::Canvas;
 pub use rune_headless::zoom_pan::{
-    CanvasBounds, DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, DRAG_THRESHOLD, ZOOM_STEP, ZoomPan,
-    ZoomPanEffect, ZoomPanEvent, ZoomPanGeom, ZoomPanGesture, ZoomPanKeyAction, ZoomPanView,
-    bind_canvas, clamp_axis, decode_zoom_pan_key, magnify_zoom_factor, step_gesture,
-    step_gesture_with_threshold, wheel_zoom_factor,
+    CanvasBounds, DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, DRAG_THRESHOLD, WheelMode, ZOOM_STEP,
+    ZoomPan, ZoomPanEffect, ZoomPanEvent, ZoomPanGeom, ZoomPanGesture, ZoomPanKeyAction,
+    ZoomPanView, bind_canvas, bind_canvas_with_wheel_mode, clamp_axis, decode_zoom_pan_key,
+    magnify_zoom_factor, step_gesture, step_gesture_with_threshold, wheel_zoom_factor,
 };
 
 #[cfg(test)]

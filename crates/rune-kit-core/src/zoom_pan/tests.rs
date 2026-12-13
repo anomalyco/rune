@@ -1,9 +1,9 @@
-use rune::{GesturePhase, Tx, WheelEvent};
+use rune::{Cx, El, Env, GesturePhase, Mods, Runtime, Tx, WheelEvent, el};
 use rune::machine::Effects;
 
 use super::{
-    CanvasBounds, ZoomPan, ZoomPanEffect as Effect, ZoomPanEvent as Event, ZoomPanGeom as Geom,
-    ZoomPanGesture as Gesture, ZoomPanView as View, step_gesture as step,
+    Canvas, CanvasBounds, WheelMode, ZoomPan, ZoomPanEffect as Effect, ZoomPanEvent as Event,
+    ZoomPanGeom as Geom, ZoomPanGesture as Gesture, ZoomPanView as View, step_gesture as step,
 };
 
 /// A 784 × 600 tree in a 320 × 480 pane.
@@ -117,4 +117,46 @@ fn touch_wheel_claims_zero_delta_and_clamped_pans_while_mouse_wheel_declines() {
     assert!(close(z.content_rect()[0], 0.0));
     assert!(!z.handle_wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0), &mut Tx::default()));
     assert!(z.handle_wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
+}
+
+#[test]
+fn canvas_wheel_mode_zoom_routes_plain_wheel_to_zoom_and_shift_or_touch_to_pan() {
+    struct App {
+        zoom: ZoomPan,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        el().size(400.0, 300.0).child(
+            Canvas::new(|a: &mut App| &mut a.zoom, [800.0, 600.0], el().size(800.0, 600.0))
+                .wheel_mode(WheelMode::Zoom)
+                .build(&s.zoom, [400.0, 300.0]),
+        )
+    }
+
+    let mut rt = Runtime::new(App { zoom: ZoomPan::new() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let initial_scale = rt.state.zoom.scale();
+
+    // Plain mouse wheel zooms around pointer.
+    rt.wheel_event(WheelEvent::new(0.0, 24.0).at(200.0, 150.0));
+    rt.frame(1.0 / 60.0);
+    let zoomed = rt.state.zoom.scale();
+    assert!(zoomed > initial_scale);
+
+    // Shift+wheel pans without changing scale.
+    let pan_before = rt.state.zoom.resolved().1;
+    rt.wheel_event(
+        WheelEvent::new(20.0, -10.0)
+            .at(200.0, 150.0)
+            .mods(Mods { shift: true, ..Mods::default() }),
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(close(rt.state.zoom.scale(), zoomed));
+    assert_ne!(rt.state.zoom.resolved().1, pan_before);
+
+    // Two-finger touch scroll pans without changing scale.
+    let pan_touch_before = rt.state.zoom.resolved().1;
+    rt.wheel_event(WheelEvent::new(-15.0, 10.0).at(200.0, 150.0).touch(true));
+    rt.frame(1.0 / 60.0);
+    assert!(close(rt.state.zoom.scale(), zoomed));
+    assert_ne!(rt.state.zoom.resolved().1, pan_touch_before);
 }
