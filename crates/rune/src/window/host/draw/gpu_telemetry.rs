@@ -148,6 +148,14 @@ impl WindowGpuTelemetry {
             snap.display_link_skips_target_gap = dl.display_link_skips_target_gap;
             snap.display_link_skips_drain = dl.display_link_skips_drain;
             snap.transactional_presents = dl.transactional_presents;
+            snap.drain_floor_us = dl.drain.drain_floor_us;
+            snap.drain_plateau_us = dl.drain.drain_plateau_us;
+            snap.drain_last_pre_skip_lag_us = dl.drain.drain_last_pre_skip_lag_us;
+            snap.drain_last_post_skip_lag_us = dl.drain.drain_last_post_skip_lag_us;
+            snap.drain_probes_improved = dl.drain.drain_probes_improved;
+            snap.drain_probes_unchanged = dl.drain.drain_probes_unchanged;
+            snap.drain_probes_inconclusive = dl.drain.drain_probes_inconclusive;
+            snap.drain_floor_latches = dl.drain.drain_floor_latches;
             let sc = self.scanout_base.saturating_add(self.scanout_last);
             let late = sc.missed_over_1p5x.saturating_add(sc.bunched_under_2ms);
             snap.scanout_dropped = sc.metal_skipped_drawables;

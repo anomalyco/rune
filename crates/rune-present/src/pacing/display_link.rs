@@ -8,6 +8,7 @@ mod rules;
 
 use std::time::Duration;
 
+pub use super::drain::DrainDiagnostics;
 use super::drain::{DrainPhase, PresentDrain, TickDecision};
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
@@ -294,6 +295,22 @@ impl DisplayLinkCore {
             .record_submitted(drawable_seq, target, cpu_work, self.period);
     }
 
+    pub fn note_submitted_with_interval(
+        &mut self,
+        drawable_seq: u64,
+        target: Instant,
+        cpu_work: Duration,
+        tick_interval: Option<Duration>,
+    ) {
+        self.drain.record_submitted_with_interval(
+            drawable_seq,
+            target,
+            cpu_work,
+            self.period,
+            tick_interval,
+        );
+    }
+
     pub fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
         self.drain
             .record_presented(drawable_seq, presented_at, self.period);
@@ -309,6 +326,11 @@ impl DisplayLinkCore {
 
     pub fn reset_display_drain(&mut self) {
         self.drain.reset_for_display();
+    }
+
+    #[inline]
+    pub const fn drain_diagnostics(&self) -> DrainDiagnostics {
+        self.drain.diagnostics()
     }
 
     #[doc(hidden)]

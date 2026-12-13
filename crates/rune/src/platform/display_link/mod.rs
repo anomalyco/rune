@@ -37,7 +37,7 @@ use self::callback::{Callback, INITIAL_PERIOD_NS};
 use self::timing::millihertz_period_ns;
 pub(crate) use super::display_link_machine::Opportunity;
 use super::display_link_machine::{
-    ClaimRollback, DisplayLinkCore, LinkEffect, PacingSkip, PromotionWatchdog,
+    ClaimRollback, DisplayLinkCore, DrainDiagnostics, LinkEffect, PacingSkip, PromotionWatchdog,
     PromotionWatchdogEvent, pacing_of, step_promotion_watchdog,
 };
 use super::macos::display_link_recovery::{
@@ -85,6 +85,7 @@ pub(crate) struct DisplayLinkStats {
     pub display_link_skips_target_gap: u64,
     pub display_link_skips_drain: u64,
     pub transactional_presents: u64,
+    pub drain: DrainDiagnostics,
     pub last_pacing_code: crate::frame::stage::FramePacingCode,
     pending_gate_skips: [u32; 4],
 }
@@ -204,6 +205,7 @@ impl DisplayLinkStats {
             transactional_presents: self
                 .transactional_presents
                 .saturating_add(other.transactional_presents),
+            drain: self.drain.saturating_add(other.drain),
             last_pacing_code: other.last_pacing_code,
             pending_gate_skips: [0; 4],
         }
@@ -228,6 +230,14 @@ impl DisplayLinkStats {
         snap.display_link_skips_target_gap = self.display_link_skips_target_gap;
         snap.display_link_skips_drain = self.display_link_skips_drain;
         snap.transactional_presents = self.transactional_presents;
+        snap.drain_floor_us = self.drain.drain_floor_us;
+        snap.drain_plateau_us = self.drain.drain_plateau_us;
+        snap.drain_last_pre_skip_lag_us = self.drain.drain_last_pre_skip_lag_us;
+        snap.drain_last_post_skip_lag_us = self.drain.drain_last_post_skip_lag_us;
+        snap.drain_probes_improved = self.drain.drain_probes_improved;
+        snap.drain_probes_unchanged = self.drain.drain_probes_unchanged;
+        snap.drain_probes_inconclusive = self.drain.drain_probes_inconclusive;
+        snap.drain_floor_latches = self.drain.drain_floor_latches;
         snap
     }
 }
@@ -259,6 +269,7 @@ pub(crate) struct DisplayLink {
     stats: DisplayLinkStats,
     cadence_watchdog: ProMotionWatchdog,
     last_cpu_work: Option<Duration>,
+    pub(super) last_tick_interval: Option<Duration>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -403,6 +414,7 @@ impl DisplayLink {
             stats: DisplayLinkStats::default(),
             cadence_watchdog: ProMotionWatchdog::new(),
             last_cpu_work: None,
+            last_tick_interval: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -439,6 +451,7 @@ impl DisplayLink {
         self.last_claim = None;
         self.prev_watchdog_tick = None;
         self.last_cpu_work = None;
+        self.last_tick_interval = None;
         self.cadence_watchdog.reset_streak();
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
@@ -450,6 +463,7 @@ impl DisplayLink {
 
     fn record_attachment_failure(&mut self, what: &str, status: i32) {
         self.last_claim = None;
+        self.last_tick_interval = None;
         let now = crate::time::now();
         for effect in step_attachment(&mut self.attachment, AttachmentEvent::Failed { status }) {
             match effect {
@@ -664,8 +678,10 @@ impl DisplayLink {
         cpu_work: Duration,
     ) {
         self.last_cpu_work = Some(cpu_work);
+        let tick_interval = self.last_tick_interval.take();
         self.sync_period();
-        self.core.note_submitted(drawable_seq, target, cpu_work);
+        self.core
+            .note_submitted_with_interval(drawable_seq, target, cpu_work, tick_interval);
     }
 
     pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
@@ -675,6 +691,7 @@ impl DisplayLink {
 
     pub(crate) fn note_transactional_frame(&mut self) {
         self.last_cpu_work = None;
+        self.last_tick_interval = None;
         self.cadence_watchdog.reset_streak();
         self.core.note_transactional_frame();
         self.stats.record_transactional();
@@ -691,7 +708,9 @@ impl DisplayLink {
 
     #[inline]
     pub(crate) fn stats(&self) -> DisplayLinkStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.drain = self.core.drain_diagnostics();
+        stats
     }
 
     #[inline]
@@ -723,7 +742,7 @@ impl DisplayLink {
     #[inline]
     pub(crate) fn pacing_snapshot(&self, now: Instant) -> crate::frame::stage::PacingFastPathSnapshot {
         let core = self.synced_core();
-        self.stats
+        self.stats()
             .to_snapshot(self.id, core.hw_period(), core.frame_period_at(now))
     }
 }
