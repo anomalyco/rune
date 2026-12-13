@@ -485,7 +485,7 @@ impl tracks::MotionState {
             scene.launch(to, start, LayoutAnim::new(spring).screen());
             // By default the words lead and the box fades in behind them.
             let fill = nodes[i].vis.fill;
-            if fill.a > 0.0 || from_fill.is_some() {
+            if fill.a > 0.0 {
                 scene.set(to, P_FILL, from_fill.unwrap_or_else(|| fill.alpha(0.0)));
                 scene.animate(to, P_FILL, fill, spring);
             }

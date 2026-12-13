@@ -372,3 +372,17 @@ fn a_missed_or_reduced_launch_never_applies_the_source_fill() {
         assert_eq!(gate.get(), 1.0);
     }
 }
+
+#[test]
+fn a_launch_fill_does_not_paint_a_transparent_layout_wrapper() {
+    let mut rt = preview(Some(Color::WHITE), Color::TRANSPARENT);
+    rt.update(|s, tx| { s.sent = true; tx.launch("preview", "bubble"); });
+    for k in 0..180 {
+        let moving = rt.frame(1.0 / 120.0);
+        let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("bubble")).unwrap();
+        if k == 0 { assert!(bubble.rect[1] > 160.0); }
+        assert_eq!(bubble.fill.a, 0.0, "frame {k}");
+        if !moving { return; }
+    }
+    panic!("launch never landed");
+}
