@@ -329,7 +329,7 @@ thread_local! {
 
 fn unregister_fresh(old: Option<MadeFrom>) {
     let Some(old) = old else { return };
-    let _ = FRESH_NODE_LISTS.try_with(|cell| {
+    let Ok(()) = FRESH_NODE_LISTS.try_with(|cell| {
         let mut entries = cell.borrow_mut();
         entries.retain(|e| {
             !(e.at == old.at && e.len == old.len && e.nodes_gen == old.nodes_gen)
@@ -338,14 +338,16 @@ fn unregister_fresh(old: Option<MadeFrom>) {
         if entries.is_empty() && entries.capacity() > 32 {
             entries.shrink_to(16);
         }
-    });
+    }) else {
+        return;
+    };
 }
 
 fn register_fresh(made: MadeFrom, lists: &Rc<NodeLists>) {
     if made.len == 0 {
         return;
     }
-    let _ = FRESH_NODE_LISTS.try_with(|cell| {
+    let Ok(()) = FRESH_NODE_LISTS.try_with(|cell| {
         let mut entries = cell.borrow_mut();
         entries.retain(|e| !(e.at == made.at && e.len == made.len) && e.lists.strong_count() > 0);
         entries.push(FreshEntry {
@@ -354,7 +356,9 @@ fn register_fresh(made: MadeFrom, lists: &Rc<NodeLists>) {
             nodes_gen: made.nodes_gen,
             lists: Rc::downgrade(lists),
         });
-    });
+    }) else {
+        return;
+    };
 }
 
 /// Looks up the active thread's fresh `NodeLists` and `nodes_gen` for `nodes` in O(1) when
