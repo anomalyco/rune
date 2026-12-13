@@ -34,6 +34,7 @@ use rune_update::windows::plain::{self, FAULT_SWAP_THREE_STEP_PLACE_NEW};
 use rune_update::windows::receipt::ApplyLog;
 use rune_update::windows::supervisor::{
     self, FAULT_WIN_PUBLISH_SHARING_VIOLATION, RENAME_TRIES, SupervisorConfig,
+    TEST_UNINSTALL_KEY_ENV,
 };
 use rune_update::windows::txf::{FAULT_WIN_TXF_UNSUPPORTED, Mode};
 use rune_update::windows::{
@@ -137,15 +138,33 @@ fn spawn_quiet(exe: &Path, args: &[&str]) -> Child {
         .expect("spawn child")
 }
 
+fn isolated_reg_key(tag: &str) -> String {
+    format!(r"Software\RuneUpdateTest\{tag}-{}", std::process::id())
+}
+
+fn isolated_cfg(reg_base: &str) -> SupervisorConfig {
+    #[cfg_attr(not(feature = "win-install"), allow(unused_mut))]
+    let mut cfg = SupervisorConfig::default();
+    #[cfg(feature = "win-install")]
+    {
+        cfg.registry_base = Some(reg_base.to_owned());
+    }
+    #[cfg(not(feature = "win-install"))]
+    let _ = reg_base;
+    cfg
+}
+
 fn run_helper_cmd(
     helper: &Path,
     argv: &[std::ffi::OsString],
     cwd: &Path,
     ready_dir: Option<&Path>,
+    reg_base: &str,
 ) {
     let mut cmd = Command::new(helper);
     cmd.args(argv)
         .current_dir(cwd)
+        .env(TEST_UNINSTALL_KEY_ENV, reg_base)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -238,8 +257,8 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     // (b) Full supervisor KTM TxF swap + isolated HKCU DisplayVersion auto-refresh + relaunch.
     let staged_v2 = stage_probe_dir(&root, "ready-v2", exe_name, "2.0.0", "happy");
 
-    #[cfg(feature = "win-install")]
-    let test_reg_base = format!(r"Software\RuneUpdateTest\c3-single-{}", std::process::id());
+    let test_reg_base = isolated_reg_key("c3-single");
+    let iso_cfg = isolated_cfg(&test_reg_base);
     #[cfg(feature = "win-install")]
     let spec =
         rune_update::win_install::ProductSpec::new("MyApp", "test.myapp.c3", exe_name, "1.0.0");
@@ -295,13 +314,7 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     let args_v2 = mk_apply_args(
         0, &root, &staged_v2, exe_name, "2.0.0", &updates, &sandbox, true,
     );
-    #[cfg_attr(not(feature = "win-install"), allow(unused_mut))]
-    let mut cfg = SupervisorConfig::default();
-    #[cfg(feature = "win-install")]
-    {
-        cfg.registry_base = Some(test_reg_base.clone());
-    }
-    assert_eq!(supervisor::run_apply_args(&args_v2, &cfg), 0);
+    assert_eq!(supervisor::run_apply_args(&args_v2, &iso_cfg), 0);
     assert!(
         !updates
             .join(format!("ready-{}", std::process::id()))
@@ -314,27 +327,23 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
             .contains("2.0.0 is in place (transacted)")
     );
     #[cfg(feature = "win-install")]
-    {
-        assert_eq!(
-            rune_update::win_install::registry::read_display_version_under(
-                &test_reg_base,
-                &spec.app_id
-            )
-            .as_deref(),
-            Some("2.0.0")
-        );
-        rune_update::win_install::registry::remove_entry_under(&test_reg_base, &spec.app_id);
-        let _ = windows_registry::CURRENT_USER.remove_tree(&test_reg_base);
-    }
+    assert_eq!(
+        rune_update::win_install::registry::read_display_version_under(
+            &test_reg_base,
+            &spec.app_id
+        )
+        .as_deref(),
+        Some("2.0.0")
+    );
 
-    // (c) WinTxfUnsupported -> Mode::Plain swap.
+    // (c) WinTxfUnsupported -> Mode::Plain swap (relaunch=false updates HKCU to 3.0.0).
     let staged_v3 = stage_probe_dir(&root, "ready-v3", exe_name, "3.0.0", "happy");
     let args_v3 = mk_apply_args(
         0, &root, &staged_v3, exe_name, "3.0.0", &updates, &sandbox, false,
     );
     assert_eq!(
         with_fault_plan(txf_off_plan("enlist"), || {
-            supervisor::run_apply_args(&args_v3, &SupervisorConfig::default())
+            supervisor::run_apply_args(&args_v3, &iso_cfg)
         }),
         0
     );
@@ -374,36 +383,36 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
     assert!(!old_aside.exists());
 
-    // (f) Post-swap early-crash rollback (RUNE_READY_DIR unset -> supervisor uses <updates>\ready-<pid>,
-    // detects nonzero crash code 42, rolls back 3.0.0 -> root, records apply-error.json, cleans ready dir!).
-    let staged_crash =
-        stage_probe_dir(&root, "ready-v5-crash", exe_name, "5.0.0", "crash_before_m");
-    let args_crash = mk_apply_args(
-        0,
-        &root,
-        &staged_crash,
-        exe_name,
-        "5.0.0",
-        &updates,
-        &sandbox,
-        true,
-    );
-    assert_eq!(
-        supervisor::run_apply_args(&args_crash, &SupervisorConfig::default()),
-        1
-    );
-    assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
-    let err_msg =
-        receipt::take_apply_failure(&updates, "3.0.0", None).expect("apply-error.json recorded");
-    assert!(
-        err_msg.contains("5.0.0") && err_msg.contains("before signaling ready"),
-        "got: {err_msg}"
-    );
-    assert!(
-        !updates
-            .join(format!("ready-{}", std::process::id()))
-            .exists()
-    );
+    // (f) Post-swap early-crash AND exit-0-without-receipt rollback (RUNE_READY_DIR unset ->
+    // supervisor creates <updates>\ready-<pid>, rolls back 3.0.0 -> root, keeps HKCU at 3.0.0!).
+    for (tag, ver, mode) in [
+        ("ready-v5-crash", "5.0.0", "crash_before_m"),
+        ("ready-v5-no-receipt", "5.1.0", "install_on_quit"),
+    ] {
+        let st = stage_probe_dir(&root, tag, exe_name, ver, mode);
+        let a = mk_apply_args(0, &root, &st, exe_name, ver, &updates, &sandbox, true);
+        assert_eq!(supervisor::run_apply_args(&a, &iso_cfg), 1);
+        assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
+        let msg = receipt::take_apply_failure(&updates, "3.0.0", None).expect("apply-error.json");
+        assert!(
+            msg.contains(ver) && msg.contains("before signaling ready"),
+            "got: {msg}"
+        );
+        assert!(
+            !updates
+                .join(format!("ready-{}", std::process::id()))
+                .exists()
+        );
+        #[cfg(feature = "win-install")]
+        assert_eq!(
+            rune_update::win_install::registry::read_display_version_under(
+                &test_reg_base,
+                &spec.app_id
+            )
+            .as_deref(),
+            Some("3.0.0")
+        );
+    }
 
     // (g) FailBeforeSwap honors retire_stage=true for a safe `.ready-*` sibling on publish failure.
     let staged_bad = beside(&root, "ready-v6-retire");
@@ -419,15 +428,17 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
         &sandbox,
         false,
     );
-    assert_eq!(
-        supervisor::run_apply_args(&args_bad, &SupervisorConfig::default()),
-        1
-    );
+    assert_eq!(supervisor::run_apply_args(&args_bad, &iso_cfg), 1);
     assert!(
         !staged_bad.exists(),
         "FailBeforeSwap retire_stage must remove failed .ready-* stage"
     );
 
+    #[cfg(feature = "win-install")]
+    {
+        rune_update::win_install::registry::remove_entry_under(&test_reg_base, &spec.app_id);
+        let _ = windows_registry::CURRENT_USER.remove_tree(&test_reg_base);
+    }
     std::fs::remove_dir_all(&sandbox).ok();
 }
 
@@ -504,7 +515,8 @@ fn windows_thin_launcher_exe_plus_dll_swap_and_helper_dll() {
         &sandbox,
         true,
     ));
-    run_helper_cmd(&helper_exe, &argv, &updates, Some(&ready_dir));
+    let thin_reg = isolated_reg_key("c3-thin");
+    run_helper_cmd(&helper_exe, &argv, &updates, Some(&ready_dir), &thin_reg);
     let _ = dummy_parent.wait();
     assert!(helper_dll.is_file());
     assert_eq!(
@@ -525,7 +537,13 @@ fn windows_thin_launcher_exe_plus_dll_swap_and_helper_dll() {
     let argv_ioq = build_windows_apply_argv(&mk_apply_args(
         0, &root, &staged_v3, exe_name, "3.0.0", &updates, &sandbox, false,
     ));
-    run_helper_cmd(&helper_exe, &argv_ioq, &updates, Some(&ready_ioq));
+    run_helper_cmd(
+        &helper_exe,
+        &argv_ioq,
+        &updates,
+        Some(&ready_ioq),
+        &thin_reg,
+    );
     assert_eq!(
         run_version(&root.join(exe_name)),
         "rune-thin-probe 3.0.0 (dev)"
@@ -726,16 +744,19 @@ fn windows_multi_profile_pid_tagged_ready_and_dead_helper_exe_dll_sweep() {
 
     let store = MemoryUpdateStore::default();
     let prefixes = vec!["opencode-update-helper-".to_owned()];
-    sweep::sweep(
-        &root,
-        &updates,
-        "2.0.0",
-        exe_name,
-        Some(dll_name),
-        &prefixes,
-        Some(&store),
-        None,
-    );
+    let run_sweep = || {
+        sweep::sweep(
+            &root,
+            &updates,
+            "2.0.0",
+            exe_name,
+            Some(dll_name),
+            &prefixes,
+            Some(&store),
+            None,
+        )
+    };
+    run_sweep();
     assert!(!oc_dead_exe.exists() && !oc_dead_dll.exists());
     assert!(!rn_dead_exe.exists() && !rn_dead_dll.exists());
     assert!(!download_dead.exists() && !staging_dead.exists() && !old_dead.exists());
@@ -744,31 +765,13 @@ fn windows_multi_profile_pid_tagged_ready_and_dead_helper_exe_dll_sweep() {
     // Remove live helper files so `helper_running == false` while `live_pid` still owns `ready_live_old`.
     std::fs::remove_file(&live_h_exe).unwrap();
     std::fs::remove_file(&live_h_dll).unwrap();
-    sweep::sweep(
-        &root,
-        &updates,
-        "2.0.0",
-        exe_name,
-        Some(dll_name),
-        &prefixes,
-        Some(&store),
-        None,
-    );
+    run_sweep();
     assert!(ready_live_old.is_dir() && ready_dead_new.is_dir());
     #[cfg(feature = "win-install")]
     assert!(!ready_dead_old.exists());
 
     kill_and_reap(&mut live_child);
-    sweep::sweep(
-        &root,
-        &updates,
-        "2.0.0",
-        exe_name,
-        Some(dll_name),
-        &prefixes,
-        Some(&store),
-        None,
-    );
+    run_sweep();
     #[cfg(feature = "win-install")]
     assert!(!ready_live_old.exists());
     assert!(ready_dead_new.is_dir());
@@ -862,7 +865,8 @@ fn blade_defender_authenticode_and_non_txf_volume_stress() {
     let argv = build_windows_apply_argv(&mk_apply_args(
         0, &root, &staged, exe_name, "2.0.0", &updates, &sandbox, false,
     ));
-    run_helper_cmd(&helper_exe, &argv, &updates, None);
+    let stress_reg = isolated_reg_key("c3-stress");
+    run_helper_cmd(&helper_exe, &argv, &updates, None, &stress_reg);
     let handoff_ms = now().saturating_duration_since(started).as_millis();
     assert_eq!(
         run_version(&root.join(exe_name)),

@@ -40,6 +40,10 @@ pub const COMPANION_DLL_ENV: &str = "RUNE_UPDATE_COMPANION_DLL";
 
 /// `FaultSite::Custom` key injecting `ERROR_SHARING_VIOLATION` during publish retries.
 pub const FAULT_WIN_PUBLISH_SHARING_VIOLATION: &str = "win_publish_sharing_violation";
+/// Test-only environment variable overriding the `HKCU` Uninstall registry base key so torture
+/// tests and helper subprocesses never enumerate the real Windows Uninstall hive.
+#[cfg(any(test, feature = "test-hooks"))]
+pub const TEST_UNINSTALL_KEY_ENV: &str = "RUNE_UPDATE_TEST_UNINSTALL_KEY";
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 /// Default wait budget for the exiting parent process (120 seconds).
@@ -96,10 +100,20 @@ pub fn run_if_asked(_data_dir: impl FnOnce() -> Option<PathBuf>) {
     let companion_dll = std::env::var_os(COMPANION_DLL_ENV)
         .and_then(|v| v.into_string().ok())
         .filter(|s| !s.is_empty());
-    let cfg = SupervisorConfig {
+    #[cfg_attr(
+        not(all(feature = "win-install", any(test, feature = "test-hooks"))),
+        allow(unused_mut)
+    )]
+    let mut cfg = SupervisorConfig {
         companion_dll,
         ..SupervisorConfig::default()
     };
+    #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
+    {
+        cfg.registry_base = std::env::var_os(TEST_UNINSTALL_KEY_ENV)
+            .and_then(|v| v.into_string().ok())
+            .filter(|s| !s.is_empty());
+    }
     std::process::exit(run_apply_args(&args, &cfg));
 }
 
@@ -169,7 +183,6 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                         }
                         receipt::clear_apply_failure(&args.updates);
                         log.line(&format!("{} is in place ({})", args.version, mode.label()));
-                        refresh_uninstall_entry(args, cfg, &log);
                         event = HandoffEvent::Published(SwapToken {
                             old_dir: old_dir.clone(),
                             mode,
@@ -306,6 +319,9 @@ fn finalize_cleanup(
     old_dir: &Path,
     log: &ApplyLog,
 ) {
+    // Refresh HKCU DisplayVersion strictly after readiness (or quit-only swap) succeeds so an
+    // early-crash rollback never leaves the failed version registered in Windows Uninstall.
+    refresh_uninstall_entry(args, cfg, log);
     match plain::retire_retrying(old_dir, Some(&args.exe)) {
         Ok(m) => log.line(&format!("retired previous bundle ({})", m.label())),
         Err(e) => log.line(&format!("previous bundle kept for later launch: {e}")),
@@ -326,10 +342,14 @@ fn finalize_cleanup(
 fn refresh_uninstall_entry(args: &WindowsApplyArgs, cfg: &SupervisorConfig, log: &ApplyLog) {
     #[cfg(feature = "win-install")]
     {
-        let base_key = cfg
-            .registry_base
-            .as_deref()
-            .unwrap_or(crate::win_install::UNINSTALL_KEY);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let env_base = std::env::var_os(TEST_UNINSTALL_KEY_ENV)
+            .and_then(|v| v.into_string().ok())
+            .filter(|s| !s.is_empty());
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let env_base: Option<String> = None;
+        let isolated_base = cfg.registry_base.as_deref().or(env_base.as_deref());
+        let base_key = isolated_base.unwrap_or(crate::win_install::UNINSTALL_KEY);
         let resolved = cfg
             .product
             .clone()
@@ -347,7 +367,7 @@ fn refresh_uninstall_entry(args: &WindowsApplyArgs, cfg: &SupervisorConfig, log:
                 )
             });
         if let Some(updated) = resolved {
-            let res = match cfg.registry_base.as_deref() {
+            let res = match isolated_base {
                 Some(base) => crate::win_install::refresh_under(base, &updated, &args.root),
                 None => crate::win_install::refresh(&updated, &args.root),
             };
@@ -435,8 +455,11 @@ fn wait_new_ready(child: &mut Child, ready_dir: &Path, timeout: Duration) -> Res
             return Ok(());
         }
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
+                // Re-check once after exit in case the receipt landed right before termination.
+                if has_ready_receipt(ready_dir, &pid_suffix) {
+                    return Ok(());
+                }
                 return Err(format!(
                     "replacement exited with {status} before signaling ready"
                 ));
@@ -732,9 +755,14 @@ pub fn hand_off_staged(
         cmd.env(COMPANION_DLL_ENV, dll_name);
     }
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(plan) = crate::fault::current_plan() {
-        let plan_path = updates.join(format!("fault-plan-{pid}.json"));
-        plan.propagate_to_command(&mut cmd, &plan_path).ok();
+    {
+        if let Some(key) = std::env::var_os(TEST_UNINSTALL_KEY_ENV).filter(|v| !v.is_empty()) {
+            cmd.env(TEST_UNINSTALL_KEY_ENV, key);
+        }
+        if let Some(plan) = crate::fault::current_plan() {
+            let plan_path = updates.join(format!("fault-plan-{pid}.json"));
+            plan.propagate_to_command(&mut cmd, &plan_path).ok();
+        }
     }
 
     let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
