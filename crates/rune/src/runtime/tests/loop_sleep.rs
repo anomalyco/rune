@@ -239,7 +239,7 @@ fn paced_rotation_wakes_on_its_own_timer_turns_icon_and_keeps_default_continuous
     let mut frames = 0usize;
     let mut prev_turn = icon_turn(&rt);
     while let Some(due) = rt.wake_deadline() {
-        if due > 1.0 + 1e-9 { break; }
+        if due > 1.0 + 1e-6 { break; }
         let dt = due - rt.clock;
         assert!(!rt.frame(dt), "paced rotation stays timer-driven on frame {frames}");
         frames += 1;
