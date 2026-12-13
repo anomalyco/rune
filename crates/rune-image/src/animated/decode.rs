@@ -4,11 +4,11 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use image::{AnimationDecoder, ImageDecoder};
+use crate::image_crate::{self as image, AnimationDecoder, ImageDecoder};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::StreamMotion;
-use super::{AnimatedDecode, BUDGET, Motion, eager_frame_bytes, fits_eager_budget, scan};
+use super::{AnimatedDecode, BUDGET, Kind, Motion, eager_frame_bytes, fits_eager_budget, scan};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::Mip;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -16,27 +16,20 @@ use crate::mips::{build_mip0, mip_chain_eager};
 use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain_with_options};
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, MipChain, icc, scaled_dimensions};
 
-/// Which animated format `bytes` sniff as for Rust decoding. A web build hands GIF and WebP to
-/// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    Gif,
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    WebP,
-    Png,
-}
-
 fn sniff(bytes: &[u8]) -> Option<Kind> {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
     if bytes.starts_with(b"GIF8") {
         return Some(Kind::Gif);
     }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
     if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(Kind::WebP);
     }
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(Kind::Png)
+    #[cfg(feature = "png")]
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(Kind::Png);
+    }
+    None
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -64,13 +57,16 @@ pub(crate) fn open_frames(
     let error = |e: image::ImageError| ImageError(e.to_string());
     let img_limits = decoder_limits(limits, scaled);
     let cursor = Cursor::new(bytes);
+    #[allow(unreachable_patterns)]
     match kind {
+        #[cfg(feature = "gif")]
         Kind::Gif => {
             let mut decoder = image::codecs::gif::GifDecoder::new(cursor).map_err(error)?;
             decoder.set_limits(img_limits).map_err(error)?;
             let size = decoder.dimensions();
             Ok((decoder.into_frames(), size))
         }
+        #[cfg(feature = "webp")]
         Kind::WebP => {
             let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).map_err(error)?;
             decoder.set_limits(img_limits).map_err(error)?;
@@ -78,11 +74,16 @@ pub(crate) fn open_frames(
             let size = decoder.dimensions();
             Ok((decoder.into_frames(), size))
         }
+        #[cfg(feature = "png")]
         Kind::Png => {
             let decoder = image::codecs::png::PngDecoder::with_limits(cursor, img_limits).map_err(error)?;
             let size = decoder.dimensions();
             let decoder = decoder.apng().map_err(error)?;
             Ok((decoder.into_frames(), size))
+        }
+        _ => {
+            let _ = (cursor, img_limits, error);
+            Err(ImageError("animated image codec is disabled".into()))
         }
     }
 }
@@ -139,8 +140,9 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
     let error = |e: image::ImageError| ImageError(e.to_string());
     let img_limits = decoder_limits(limits, true);
     let cursor = Cursor::new(bytes);
+    #[allow(unreachable_patterns)]
     let (size, icc_profile, orientation, mut frames) = match kind {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
         Kind::Gif => {
             let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(cursor) else {
                 return AnimatedFirstFrame::NotAnimated;
@@ -152,7 +154,7 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
             let icc_profile = decoder.icc_profile().ok().flatten();
             (size, icc_profile, image::metadata::Orientation::NoTransforms, decoder.into_frames())
         }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
         Kind::WebP => {
             let Ok(mut decoder) = image::codecs::webp::WebPDecoder::new(cursor) else {
                 return AnimatedFirstFrame::NotAnimated;
@@ -176,6 +178,7 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
             }
             (size, icc_profile, orientation, decoder.into_frames())
         }
+        #[cfg(feature = "png")]
         Kind::Png => {
             let Ok(mut decoder) = image::codecs::png::PngDecoder::with_limits(cursor, img_limits) else {
                 return AnimatedFirstFrame::NotAnimated;
@@ -196,6 +199,7 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
             };
             (size, icc_profile, orientation, decoder.into_frames())
         }
+        _ => return AnimatedFirstFrame::NotAnimated,
     };
     let (w, h) = size;
     if !limits.source_fits_alloc(w, h, 4) {
@@ -246,8 +250,9 @@ pub(crate) fn decode_with_limits(
     let cursor = Cursor::new(Arc::clone(bytes));
     // Each format's own loop count: a GIF's says how often it repeats after its first play, a
     // WebP's and an APNG's how often it plays (as browsers count them).
+    #[allow(unreachable_patterns)]
     let (size, icc_profile, mut frames, plays) = match kind {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
         Kind::Gif => {
             let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(cursor) else {
                 return AnimatedDecode::NotAnimated;
@@ -257,7 +262,7 @@ pub(crate) fn decode_with_limits(
             let plays = finite(decoder.loop_count()).map(|n| n.saturating_add(1));
             (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
         }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
         Kind::WebP => {
             let Ok(mut decoder) = image::codecs::webp::WebPDecoder::new(cursor) else {
                 return AnimatedDecode::NotAnimated;
@@ -272,6 +277,7 @@ pub(crate) fn decode_with_limits(
             let plays = finite(decoder.loop_count());
             (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
         }
+        #[cfg(feature = "png")]
         Kind::Png => {
             let Ok(mut decoder) = image::codecs::png::PngDecoder::with_limits(cursor, img_limits) else {
                 return AnimatedDecode::NotAnimated;
@@ -283,6 +289,7 @@ pub(crate) fn decode_with_limits(
             let plays = finite(decoder.loop_count());
             (size, icc_profile, decoder.into_frames(), plays)
         }
+        _ => return AnimatedDecode::NotAnimated,
     };
     let (w, h) = size;
     let (out_w, out_h) = match max_px {
@@ -339,10 +346,15 @@ pub(crate) fn decode_with_limits(
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if let Some(threshold) = stream_threshold {
         if !alive() { return AnimatedDecode::Cancelled; }
+        #[allow(unreachable_patterns)]
         let scanned_ends = match kind {
+            #[cfg(feature = "gif")]
             Kind::Gif => scan::scan_gif_ends(bytes),
+            #[cfg(feature = "webp")]
             Kind::WebP => scan::scan_webp_ends(bytes),
+            #[cfg(feature = "png")]
             Kind::Png => scan::scan_apng_ends(bytes),
+            _ => None,
         };
         if let Some(ends) = scanned_ends
             && ends.len() >= 2

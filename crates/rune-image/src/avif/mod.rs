@@ -7,7 +7,7 @@ use crate::{ImageError, ImageLimits};
 mod codec;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "avif")), allow(dead_code))]
 mod limits;
-mod orientation;
+pub(crate) mod orientation;
 
 /// An AVIF brand an ISO-BMFF `ftyp` box declares.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,7 +63,7 @@ pub(super) fn rgba_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32
     let orientation = orientation::parse_orientation(bytes).unwrap_or_default();
     let (w, h, mut pixels) = codec::decode_avif(bytes, limits)?;
     super::icc::convert_rgba_to_srgb(icc, &mut pixels);
-    crate::scaled::apply_orientation_rgba(w, h, pixels, orientation.to_image_orientation())
+    orientation.apply_rgba(w, h, pixels)
 }
 
 #[cfg(not(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown")))))]

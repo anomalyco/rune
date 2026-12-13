@@ -704,15 +704,15 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
     let size = args.desktop.as_ref().map(|path| -> Result<(f64, f64), String> { match args.size {
         Some((w, h)) => Ok((f64::from(w), f64::from(h))),
         None => {
-            #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+            #[cfg(feature = "png")]
             {
                 let (w, h) = ::image::image_dimensions(path).map_err(|e| path_error(path, &e))?;
                 Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
-            #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+            #[cfg(not(feature = "png"))]
             {
                 let _ = (path, scale);
-                Err("desktop backdrop images require native or the `png` feature".to_owned())
+                Err("desktop backdrop images require rune's `png` feature".to_owned())
             }
         }
     }}).transpose()?;

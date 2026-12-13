@@ -1,0 +1,97 @@
+//! Compile, manifest, and runtime guards for Rune's opt-out raster codec features
+//! (`png`, `jpeg`, `gif`, `webp`, `bmp`, `ico`, `icc`).
+
+#[test]
+fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
+    let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune/Cargo.toml");
+    let image_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-image/Cargo.toml"
+    ))
+    .expect("read crates/rune-image/Cargo.toml");
+    let transfer_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-transfer/Cargo.toml"
+    ))
+    .expect("read crates/rune-transfer/Cargo.toml");
+
+    let rune_default = rune_manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("default = ["))
+        .expect("crates/rune/Cargo.toml default line");
+    let image_default = image_manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("default = ["))
+        .expect("crates/rune-image/Cargo.toml default line");
+
+    for feat in ["png", "jpeg", "gif", "webp", "bmp", "ico", "icc"] {
+        assert!(
+            rune_default.contains(&format!(r#""{feat}""#)),
+            "rune default must include `{feat}`: {rune_default}"
+        );
+        assert!(
+            image_default.contains(&format!(r#""{feat}""#)),
+            "rune-image default must include `{feat}`: {image_default}"
+        );
+    }
+
+    assert!(
+        rune_manifest.contains(
+            r#"png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]"#
+        ),
+        "rune `png` feature must forward to rune-image, rune-text, rune-transfer, and optional image/png"
+    );
+    for feat in ["jpeg", "gif", "webp", "bmp", "ico", "icc"] {
+        assert!(
+            rune_manifest.contains(&format!(r#"{feat} = ["rune-image/{feat}"]"#)),
+            "rune `{feat}` feature must forward to `rune-image/{feat}`"
+        );
+    }
+
+    assert!(
+        transfer_manifest.contains(r#"png = ["rune-image/png", "dep:image", "dep:png", "arboard?/image-data"]"#),
+        "rune-transfer `png` feature must gate arboard/image-data via `arboard?/image-data`"
+    );
+    for line in transfer_manifest.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("arboard = {") {
+            assert!(
+                !trimmed.contains("image-data"),
+                "arboard dependency must not unconditionally enable image-data: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stored_png_clipboard_and_drag_encoding_works_independent_of_png_feature() {
+    let rgba = [255u8, 0, 128, 255, 10, 20, 30, 128];
+    let cb = rune::ClipboardImage::from_rgba(2, 1, &rgba).expect("encode clipboard RGBA");
+    assert_eq!(cb.size(), (2, 1));
+    assert!(cb.png().starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let drag = rune::DragImage::rgba(2, 1, &rgba).expect("encode drag RGBA");
+    assert!(drag.png_data().starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[cfg(not(feature = "png"))]
+#[test]
+fn png_disabled_returns_unsupported_errors_for_tray_and_image_decode() {
+    use std::sync::Arc;
+
+    let rgba = [255u8, 0, 0, 255];
+    let png = rune::ClipboardImage::from_rgba(1, 1, &rgba).expect("stored PNG").png().to_vec();
+
+    assert_eq!(rune::TrayIcon::from_png(&png), Err(rune::TrayError::Unsupported));
+    assert_eq!(rune::TrayIcon::from_png_resized(&png, 16), Err(rune::TrayError::Unsupported));
+
+    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let img = cache.load(png.clone());
+    let err = img.wait().expect_err("PNG load must fail without `png` feature");
+    assert!(err.0.contains("`png`"), "expected `png` feature hint: {err}");
+
+    let cover_err = rune::raster_rgba_cover(&png, 16, rune::ImageLimits::new())
+        .expect_err("cover PNG must fail without `png` feature");
+    assert!(cover_err.0.contains("`png`"), "expected `png` feature hint: {cover_err}");
+}

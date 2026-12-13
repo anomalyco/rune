@@ -7,9 +7,11 @@
 use crate::drag_out::DragImage;
 
 /// Hard pixel dimension cap for an X11 floating drag preview window.
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) const MAX_ICON_DIM: u32 = 2048;
 
 /// Hard decoded byte cap for an X11 drag preview window (16 MiB).
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) const MAX_ICON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Decoded premultiplied BGRA8 icon ready to upload to a 32-bit ARGB (or 24-bit BGRX) X11 pixmap.
@@ -24,6 +26,7 @@ pub(crate) struct PreparedX11Icon {
 }
 
 /// Converts straight RGBA8 pixels to premultiplied BGRA8 (X11 32-bit TrueColor LSB-first).
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
     crate::pixels::to_bgra_premul(rgba)
 }
@@ -36,37 +39,45 @@ pub(crate) fn prepare_x11_icon(
     press: (f32, f32),
     window_scale: f32,
 ) -> Option<PreparedX11Icon> {
-    let decoded = image::load_from_memory(image.png_data()).ok()?.to_rgba8();
-    let (w, h) = decoded.dimensions();
-    if w == 0 || h == 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM {
-        return None;
-    }
-    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    if byte_len > MAX_ICON_BYTES {
-        return None;
-    }
-    let scale = if window_scale.is_finite() && window_scale > 0.0 { window_scale } else { 1.0 };
-    let natural_points = (w as f32 / scale, h as f32 / scale);
-    let (hx, hy) = match image.hotspot_point() {
-        Some((x, y)) => (
-            (x * scale).round().clamp(0.0, w as f32) as i16,
-            (y * scale).round().clamp(0.0, h as f32) as i16,
-        ),
-        None => {
-            let [fx, fy, fw, fh] = image.frame(bounds, press, natural_points);
-            (
-                (((press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i16,
-                (((press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i16,
-            )
+    #[cfg(feature = "png")]
+    {
+        let decoded = crate::image::png_rgba8(image.png_data()).ok()?;
+        let (w, h) = decoded.dimensions();
+        if w == 0 || h == 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM {
+            return None;
         }
-    };
-    let bgra_premul = rgba_to_premultiplied_bgra(decoded.as_raw());
-    Some(PreparedX11Icon {
-        width: w as u16,
-        height: h as u16,
-        bgra_premul,
-        hotspot: (hx, hy),
-    })
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if byte_len > MAX_ICON_BYTES {
+            return None;
+        }
+        let scale = if window_scale.is_finite() && window_scale > 0.0 { window_scale } else { 1.0 };
+        let natural_points = (w as f32 / scale, h as f32 / scale);
+        let (hx, hy) = match image.hotspot_point() {
+            Some((x, y)) => (
+                (x * scale).round().clamp(0.0, w as f32) as i16,
+                (y * scale).round().clamp(0.0, h as f32) as i16,
+            ),
+            None => {
+                let [fx, fy, fw, fh] = image.frame(bounds, press, natural_points);
+                (
+                    (((press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i16,
+                    (((press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i16,
+                )
+            }
+        };
+        let bgra_premul = rgba_to_premultiplied_bgra(decoded.as_raw());
+        Some(PreparedX11Icon {
+            width: w as u16,
+            height: h as u16,
+            bgra_premul,
+            hotspot: (hx, hy),
+        })
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let _ = (image, bounds, press, window_scale);
+        None
+    }
 }
 
 /// Pure X11 visual entry for picking a 32-bit ARGB or 24-bit BGRX visual without a live X server.

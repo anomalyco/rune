@@ -1,0 +1,240 @@
+//! Unit tests for granular opt-out raster codec features (`png`, `jpeg`, `gif`, `webp`, `bmp`,
+//! `ico`, `icc`) and pure-Rust `cICP` gamut tagging + AVIF D4 orientation transforms.
+
+use crate::ColorGamut;
+use crate::icc::{self, RgbColorAction, RgbaColorAction};
+
+/// Builds a minimal valid-framing PNG datastream containing `IHDR`, optional extra chunks,
+/// empty `IDAT`, and `IEND` using pure Rust (zero external codec dependencies).
+fn build_minimal_png(extra_pre_idat: &[(&[u8; 4], &[u8])], extra_post_idat: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0, 0, 0, 0]); // CRC ignored by header/cICP scanners
+    };
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&4u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&4u32.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    for (kind, data) in extra_pre_idat {
+        push_chunk(&mut out, kind, data);
+    }
+    push_chunk(&mut out, b"IDAT", &[]);
+    for (kind, data) in extra_post_idat {
+        push_chunk(&mut out, kind, data);
+    }
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn pure_rust_cicp_gamut_tagging_works_independent_of_icc_feature() {
+    assert_eq!(icc::cicp_gamut(12, 13, 0, true), Some(ColorGamut::DisplayP3));
+    assert_eq!(icc::cicp_gamut(12, 1, 0, true), Some(ColorGamut::DisplayP3));
+    assert_eq!(icc::cicp_gamut(9, 13, 0, true), Some(ColorGamut::Bt2020));
+    assert_eq!(icc::cicp_gamut(1, 13, 0, true), Some(ColorGamut::Srgb));
+    assert_eq!(icc::cicp_gamut(12, 13, 0, false), None);
+    assert_eq!(icc::cicp_gamut(12, 13, 1, true), None);
+    assert_eq!(icc::cicp_gamut(12, 16, 0, true), None);
+
+    let p3_png = build_minimal_png(&[(b"cICP", &[12, 13, 0, 1])], &[]);
+    assert_eq!(icc::png_cicp_gamut(&p3_png), Some(ColorGamut::DisplayP3));
+
+    let bt2020_png = build_minimal_png(&[(b"cICP", &[9, 13, 0, 1])], &[]);
+    assert_eq!(icc::png_cicp_gamut(&bt2020_png), Some(ColorGamut::Bt2020));
+
+    let srgb_png = build_minimal_png(&[(b"cICP", &[1, 13, 0, 1])], &[]);
+    assert_eq!(icc::png_cicp_gamut(&srgb_png), Some(ColorGamut::Srgb));
+
+    let post_idat = build_minimal_png(&[], &[(b"cICP", &[12, 13, 0, 1])]);
+    assert_eq!(icc::png_cicp_gamut(&post_idat), None);
+
+    assert!(matches!(
+        icc::classify_rgba(None, Some(ColorGamut::DisplayP3)),
+        RgbaColorAction::Keep(ColorGamut::DisplayP3)
+    ));
+    assert!(matches!(
+        icc::classify_rgb(None, Some(ColorGamut::Bt2020)),
+        RgbColorAction::Keep(ColorGamut::Bt2020)
+    ));
+
+    let mut rgba = [200u8, 40, 20, 255];
+    assert_eq!(icc::apply_rgba(None, Some(ColorGamut::DisplayP3), &mut rgba), ColorGamut::DisplayP3);
+    assert_eq!(rgba, [200, 40, 20, 255]);
+
+    let mut rgb = [200u8, 40, 20];
+    assert_eq!(icc::apply_rgb(None, Some(ColorGamut::Bt2020), &mut rgb), ColorGamut::Bt2020);
+    assert_eq!(rgb, [200, 40, 20]);
+}
+
+#[cfg(not(feature = "icc"))]
+#[test]
+fn icc_disabled_skips_embedded_profiles_while_preserving_cicp() {
+    let fake_icc = [0xAAu8; 64];
+    let mut rgba = [100u8, 150, 200, 255];
+    assert_eq!(icc::apply_rgba(Some(&fake_icc), None, &mut rgba), ColorGamut::Srgb);
+    assert_eq!(rgba, [100, 150, 200, 255]);
+
+    assert_eq!(
+        icc::apply_rgba(Some(&fake_icc), Some(ColorGamut::DisplayP3), &mut rgba),
+        ColorGamut::DisplayP3
+    );
+    assert_eq!(rgba, [100, 150, 200, 255]);
+
+    icc::convert_rgba_to_srgb(Some(&fake_icc), &mut rgba);
+    assert_eq!(rgba, [100, 150, 200, 255]);
+}
+
+#[test]
+fn avif_orientation_pure_rust_apply_rgba_handles_all_d4_transforms() {
+    use crate::avif::orientation::AvifOrientation;
+
+    // 2x3 image with unique pixels:
+    // (0,0)=1  (1,0)=2
+    // (0,1)=3  (1,1)=4
+    // (0,2)=5  (1,2)=6
+    let src = vec![
+        1, 0, 0, 255, 2, 0, 0, 255,
+        3, 0, 0, 255, 4, 0, 0, 255,
+        5, 0, 0, 255, 6, 0, 0, 255,
+    ];
+    let tags = |px: &[u8]| px.as_chunks::<4>().0.iter().map(|p| p[0]).collect::<Vec<_>>();
+
+    // Identity
+    let (w, h, out) = AvifOrientation::IDENTITY.apply_rgba(2, 3, src.clone()).unwrap();
+    assert_eq!((w, h, tags(&out)), (2, 3, vec![1, 2, 3, 4, 5, 6]));
+
+    // 90° CW (irot = 3 -> 270° CCW = 90° CW):
+    // 5 3 1
+    // 6 4 2
+    let mut rot90 = AvifOrientation::IDENTITY;
+    rot90.apply_irot(3);
+    let (w, h, out) = rot90.apply_rgba(2, 3, src.clone()).unwrap();
+    assert_eq!((w, h, tags(&out)), (3, 2, vec![5, 3, 1, 6, 4, 2]));
+
+    // 180° (irot = 2):
+    // 6 5 / 4 3 / 2 1
+    let mut rot180 = AvifOrientation::IDENTITY;
+    rot180.apply_irot(2);
+    let (w, h, out) = rot180.apply_rgba(2, 3, src.clone()).unwrap();
+    assert_eq!((w, h, tags(&out)), (2, 3, vec![6, 5, 4, 3, 2, 1]));
+
+    // 270° CW (irot = 1 -> 90° CCW):
+    // 2 4 6
+    // 1 3 5
+    let mut rot270 = AvifOrientation::IDENTITY;
+    rot270.apply_irot(1);
+    let (w, h, out) = rot270.apply_rgba(2, 3, src.clone()).unwrap();
+    assert_eq!((w, h, tags(&out)), (3, 2, vec![2, 4, 6, 1, 3, 5]));
+
+    // Horizontal flip (imir = 1):
+    // 2 1 / 4 3 / 6 5
+    let mut fliph = AvifOrientation::IDENTITY;
+    fliph.apply_imir(1);
+    let (w, h, out) = fliph.apply_rgba(2, 3, src.clone()).unwrap();
+    assert_eq!((w, h, tags(&out)), (2, 3, vec![2, 1, 4, 3, 6, 5]));
+
+    // Vertical flip (imir = 0):
+    // 5 6 / 3 4 / 1 2
+    let mut flipv = AvifOrientation::IDENTITY;
+    flipv.apply_imir(0);
+    let (w, h, out) = flipv.apply_rgba(2, 3, src).unwrap();
+    assert_eq!((w, h, tags(&out)), (2, 3, vec![5, 6, 3, 4, 1, 2]));
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "png")))]
+#[test]
+fn disabled_png_codec_reports_feature_name() {
+    let png = build_minimal_png(&[], &[]);
+    let err = crate::decode(&png).err().expect("PNG should fail without `png`");
+    assert!(err.0.contains("`png`"), "expected `png` in error: {err}");
+    let cover_err = crate::raster_rgba_cover(&png, 16, crate::ImageLimits::new())
+        .expect_err("cover PNG should fail without `png`");
+    assert!(cover_err.0.contains("`png`"), "expected `png` in cover error: {cover_err}");
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "jpeg")))]
+#[test]
+fn disabled_jpeg_codec_reports_feature_name() {
+    let jpeg = [0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+    let err = crate::decode(&jpeg).err().expect("JPEG should fail without `jpeg`");
+    assert!(err.0.contains("`jpeg`"), "expected `jpeg` in error: {err}");
+    let cover_err = crate::raster_rgba_cover(&jpeg, 16, crate::ImageLimits::new())
+        .expect_err("cover JPEG should fail without `jpeg`");
+    assert!(cover_err.0.contains("`jpeg`"), "expected `jpeg` in cover error: {cover_err}");
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "gif")))]
+#[test]
+fn disabled_gif_codec_reports_feature_name() {
+    let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+    let err = crate::decode(gif).err().expect("GIF should fail without `gif`");
+    assert!(err.0.contains("`gif`"), "expected `gif` in error: {err}");
+    let cover_err = crate::raster_rgba_cover(gif, 16, crate::ImageLimits::new())
+        .expect_err("cover GIF should fail without `gif`");
+    assert!(cover_err.0.contains("`gif`"), "expected `gif` in cover error: {cover_err}");
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "webp")))]
+#[test]
+fn disabled_webp_codec_reports_feature_name() {
+    let webp = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
+    let err = crate::decode(webp).err().expect("WebP should fail without `webp`");
+    assert!(err.0.contains("`webp`"), "expected `webp` in error: {err}");
+    let cover_err = crate::raster_rgba_cover(webp, 16, crate::ImageLimits::new())
+        .expect_err("cover WebP should fail without `webp`");
+    assert!(cover_err.0.contains("`webp`"), "expected `webp` in cover error: {cover_err}");
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "bmp")))]
+#[test]
+fn disabled_bmp_codec_reports_feature_name() {
+    let bmp = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00";
+    let err = crate::decode(bmp).err().expect("BMP should fail without `bmp`");
+    assert!(err.0.contains("`bmp`"), "expected `bmp` in error: {err}");
+    let cover_err = crate::raster_rgba_cover(bmp, 16, crate::ImageLimits::new())
+        .expect_err("cover BMP should fail without `bmp`");
+    assert!(cover_err.0.contains("`bmp`"), "expected `bmp` in cover error: {cover_err}");
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "ico")))]
+#[test]
+fn disabled_ico_codec_reports_feature_name() {
+    let ico = [0x00u8, 0x00, 0x01, 0x00, 0x01, 0x00];
+    let err = crate::decode(&ico).err().expect("ICO should fail without `ico`");
+    assert!(err.0.contains("`ico`"), "expected `ico` in error: {err}");
+    let cover_err = crate::raster_rgba_cover(&ico, 16, crate::ImageLimits::new())
+        .expect_err("cover ICO should fail without `ico`");
+    assert!(cover_err.0.contains("`ico`"), "expected `ico` in cover error: {cover_err}");
+}
+
+#[test]
+fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune-image/Cargo.toml");
+    let default_line = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("default = ["))
+        .expect("default feature line");
+    for feat in ["png", "jpeg", "gif", "webp", "bmp", "ico", "icc"] {
+        assert!(
+            default_line.contains(&format!(r#""{feat}""#)),
+            "feature `{feat}` must remain enabled in rune-image default: {default_line}"
+        );
+        assert!(
+            manifest.lines().any(|l| l.trim_start().starts_with(&format!("{feat} = ["))),
+            "feature `{feat}` must be declared in crates/rune-image/Cargo.toml"
+        );
+    }
+    for dep in ["image = {", "jpeg-decoder = {", "moxcms = {"] {
+        let line = manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with(dep))
+            .unwrap_or_else(|| panic!("missing dependency `{dep}`"));
+        assert!(line.contains("optional = true"), "`{dep}` must be optional: {line}");
+    }
+}

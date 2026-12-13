@@ -15,6 +15,7 @@ pub(crate) use index::*;
 const MAX_CHAIN_LEN: usize = 64;
 const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ICON_FILE_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")))), allow(dead_code))]
 const MAX_ICON_SIDE: u32 = 1024;
 
 /// A decoded icon: raster width and height, the SVG intrinsic size when there is one, and
@@ -216,18 +217,42 @@ pub(crate) fn decode_icon_file(file: &Path, raster_px: u32) -> Result<IconRaster
         let (w, h, intrinsic, rgba) = svg_rgba_with_size(&bytes, raster_px).map_err(DecodeFailure::from)?;
         return Ok((w, h, Some(intrinsic), rgba));
     }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format().map_err(|e| path_error(file, &e))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_ICON_SIDE);
-    limits.max_image_height = Some(MAX_ICON_SIDE);
-    limits.max_alloc = Some(MAX_ICON_FILE_BYTES);
-    reader.limits(limits);
-    let img = reader.decode().map_err(|e| path_error(file, &e))?.into_rgba8();
-    if img.width() > MAX_ICON_SIDE || img.height() > MAX_ICON_SIDE {
-        return Err(too_large_icon(file));
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if let Some(err) = crate::decode::disabled_codec_error(&bytes) {
+        return Err(path_error(file, &err));
     }
-    Ok((img.width(), img.height(), None, img.into_raw()))
+    #[cfg(any(
+        feature = "png",
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+        )
+    ))]
+    {
+        let mut reader = crate::image_crate::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format().map_err(|e| path_error(file, &e))?;
+        let mut limits = crate::image_crate::Limits::default();
+        limits.max_image_width = Some(MAX_ICON_SIDE);
+        limits.max_image_height = Some(MAX_ICON_SIDE);
+        limits.max_alloc = Some(MAX_ICON_FILE_BYTES);
+        reader.limits(limits);
+        let img = reader.decode().map_err(|e| path_error(file, &e))?.into_rgba8();
+        if img.width() > MAX_ICON_SIDE || img.height() > MAX_ICON_SIDE {
+            return Err(too_large_icon(file));
+        }
+        Ok((img.width(), img.height(), None, img.into_raw()))
+    }
+    #[cfg(not(any(
+        feature = "png",
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+        )
+    )))]
+    {
+        let _ = raster_px;
+        Err(path_error(file, &"unsupported image format (no raster image codecs enabled)"))
+    }
 }
 
 pub(crate) fn themed_icon_rgba_in(
@@ -267,6 +292,7 @@ fn path_error(path: &Path, e: &dyn std::fmt::Display) -> DecodeFailure {
 }
 
 /// `<path> is too large for an icon` as a decode failure.
+#[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")))), allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn too_large_icon(path: &Path) -> DecodeFailure {

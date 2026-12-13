@@ -1,7 +1,9 @@
 //! The picture a drag shows under the pointer ([`DragImage`]).
 
 #[cfg(not(target_arch = "wasm32"))]
-use rune_core::color::{Color, srgb_decode, srgb_encode};
+use rune_core::color::Color;
+#[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
+use rune_core::color::{srgb_decode, srgb_encode};
 
 use super::encode_png;
 
@@ -124,18 +126,26 @@ impl DragImage {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub fn over(&self, backing: Color) -> Option<Self> {
-        let mut rgba = rune_image::png_rgba8(&self.png).ok()?;
-        let bg = [backing.r, backing.g, backing.b];
-        for p in rgba.pixels_mut() {
-            let a = p[3] as f32 / 255.0;
-            for c in 0..3 {
-                let v = srgb_decode(p[c] as f32 / 255.0) * a + bg[c] * (1.0 - a);
-                p[c] = (srgb_encode(v) * 255.0).round().clamp(0.0, 255.0) as u8;
+        #[cfg(feature = "png")]
+        {
+            let mut rgba = rune_image::png_rgba8(&self.png).ok()?;
+            let bg = [backing.r, backing.g, backing.b];
+            for p in rgba.pixels_mut() {
+                let a = p[3] as f32 / 255.0;
+                for c in 0..3 {
+                    let v = srgb_decode(p[c] as f32 / 255.0) * a + bg[c] * (1.0 - a);
+                    p[c] = (srgb_encode(v) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                p[3] = 255;
             }
-            p[3] = 255;
+            let png = encode_png(rgba.width(), rgba.height(), rgba.as_raw())?;
+            // Every other field is `Copy`, so the old PNG bytes are never cloned.
+            Some(Self { png, size: self.size, placement: self.placement })
         }
-        let png = encode_png(rgba.width(), rgba.height(), rgba.as_raw())?;
-        // Every other field is `Copy`, so the old PNG bytes are never cloned.
-        Some(Self { png, size: self.size, placement: self.placement })
+        #[cfg(not(feature = "png"))]
+        {
+            let _ = backing;
+            None
+        }
     }
 }

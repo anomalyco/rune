@@ -194,21 +194,30 @@ impl Backend for arboard::Clipboard {
         let image = if all {
             match super::windows::win32::read_image() {
                 super::windows::win32::ImageRead::Image(img) => Some(img),
-                super::windows::win32::ImageRead::Unsupported => self.get_image().ok().and_then(|i| {
-                    u32::try_from(i.width)
-                        .ok()
-                        .zip(u32::try_from(i.height).ok())
-                        .and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes))
-                }),
+                super::windows::win32::ImageRead::Unsupported => {
+                    #[cfg(feature = "png")]
+                    {
+                        self.get_image().ok().and_then(|i| {
+                            u32::try_from(i.width)
+                                .ok()
+                                .zip(u32::try_from(i.height).ok())
+                                .and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes))
+                        })
+                    }
+                    #[cfg(not(feature = "png"))]
+                    {
+                        None
+                    }
+                }
                 super::windows::win32::ImageRead::None => None,
             }
         } else {
             None
         };
-        #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
+        #[cfg(all(unix, not(any(target_os = "ios", target_os = "android")), feature = "png"))]
         let image = all.then(|| self.get_image().ok()).flatten()
             .and_then(|i| u32::try_from(i.width).ok().zip(u32::try_from(i.height).ok()).and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes)));
-        #[cfg(not(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
+        #[cfg(not(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")), feature = "png"))))]
         let image: Option<ClipboardImage> = None;
         let files = if all { self.get().file_list().unwrap_or_default() } else { Vec::new() };
         #[cfg(target_os = "windows")]
@@ -332,10 +341,15 @@ fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<
                 let _ = cb;
                 super::windows::win32::write_image(png, width, height, &rgba)
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(not(target_os = "windows"), feature = "png"))]
             {
                 let _ = png;
                 cb.set_image(arboard::ImageData { width: width as usize, height: height as usize, bytes: rgba }).map_err(error)
+            }
+            #[cfg(all(not(target_os = "windows"), not(feature = "png")))]
+            {
+                let _ = (cb, png, width, height, rgba, error);
+                Err("clipboard image writing on X11 requires rune's `png` feature".into())
             }
         }
         OneForm::Html(html, text) => cb.set().html(html, Some(text)).map_err(error),
@@ -359,8 +373,15 @@ fn extract_image_rgba<'a>(
     {
         return Ok((*w, *h, std::borrow::Cow::Borrowed(bytes)));
     }
-    let rgba = image.to_rgba().ok_or_else(|| "failed to decode clipboard image".to_string())?;
-    Ok((rgba.width(), rgba.height(), std::borrow::Cow::Owned(rgba.into_raw())))
+    #[cfg(feature = "png")]
+    {
+        let rgba = image.to_rgba().ok_or_else(|| "failed to decode clipboard image".to_string())?;
+        Ok((rgba.width(), rgba.height(), std::borrow::Cow::Owned(rgba.into_raw())))
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        Err("clipboard image decoding requires rune's `png` feature".to_string())
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]

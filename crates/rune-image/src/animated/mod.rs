@@ -17,7 +17,10 @@ pub(crate) mod clock;
 pub(crate) mod control;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod control_tests;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
 mod decode;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod pause_tests;
@@ -31,10 +34,28 @@ pub(crate) mod web;
 mod worker;
 
 pub use control::AnimationControl;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
 pub(super) use decode::{AnimatedFirstFrame, decode_first_frame_rgba, decode_with_limits};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) use decode::{CodecFrames, Kind, decode_frame_mips, open_frames};
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png")
+))]
+pub(super) use decode::{CodecFrames, decode_frame_mips, open_frames};
+
+/// Which animated format `bytes` sniff as for Rust decoding. A web build hands GIF and WebP to
+/// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Kind {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    Gif,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    WebP,
+    Png,
+}
 
 use super::{Decoded, ImageError, ImageLimits, Mip, MipChain};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -320,13 +341,22 @@ pub(crate) enum AnimatedDecode {
     /// Nobody holds the image handle anymore; stop without falling back or waking.
     Cancelled,
     /// Animation decoding finished (either animated or fell back to frame 0 still, or failed).
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "png",
+            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+        )),
+        allow(dead_code)
+    )]
     Done(Result<Decoded, ImageError>),
 }
 
-/// Without the `png` feature on `wasm32`, animated formats decode in the browser (WebCodecs
-/// `ImageDecoder` where available, falling back to `createImageBitmap`'s first frame).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
+/// Without any Rust animated codec enabled (`gif`, `webp`, or `png` on native; `png` on
+/// `wasm32`), animated decoding defers to the still/disabled-codec path (or the browser on web).
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+)))]
 pub(super) fn decode_with_limits(
     _bytes: &Arc<[u8]>,
     _max_px: Option<u32>,

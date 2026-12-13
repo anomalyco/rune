@@ -6,6 +6,14 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "png", feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+))]
+pub(crate) use ::image as image_crate;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "png"))]
+pub(crate) use ::wasm_image as image_crate;
+
 pub(crate) mod animated;
 mod app_icon;
 mod atlas;
@@ -35,10 +43,11 @@ mod gzip;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
 mod header;
 mod heif;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod icc;
-#[cfg(test)]
+#[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
+#[cfg(test)]
+mod codec_feature_tests;
 mod image;
 mod jxl;
 pub(crate) mod ktx2;
@@ -79,10 +88,10 @@ pub use color_info::{
     pq_eotf, pq_inv_eotf,
 };
 pub use cover::raster_rgba_cover;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

@@ -389,10 +389,14 @@ fn push_unique_source(
 /// Shared handle for a memory-bounded streamed animation.
 pub(crate) struct StreamMotion {
     pub(super) id: u64,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) kind: Kind,
     pub(super) bytes: Arc<[u8]>,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) max_px: Option<u32>,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) limits: ImageLimits,
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) transform: Option<icc::Transform>,
     ends: Vec<f64>,
     valid_frames: AtomicUsize,
@@ -403,6 +407,7 @@ pub(crate) struct StreamMotion {
 }
 
 impl StreamMotion {
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     pub(super) fn new(
         kind: Kind,
         bytes: Arc<[u8]>,
@@ -618,44 +623,51 @@ impl StreamMotion {
             let mip = mips.first()?;
             return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (mut frames, _) = super::open_frames(
-                self.kind,
-                Arc::clone(&self.bytes),
-                self.limits,
-                self.max_px.is_some(),
-            )
-            .ok()?;
-            for _ in 0..index {
-                frames.next()?.ok()?;
-            }
-            let mut buf = frames.next()?.ok()?.into_buffer();
-            if let Some(transform) = &self.transform {
-                transform.apply_rgba(&mut buf);
-            }
-            let (w, h) = (buf.width(), buf.height());
-            let max_source_side = if self.max_px.is_some() {
-                self.limits.max_source_side()
-            } else {
-                self.limits.max_side()
-            };
-            let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
-                w,
-                h,
-                buf.into_raw(),
-                self.max_px,
-                max_source_side,
-            )
-            .ok()?;
-            for p in raw.as_chunks_mut::<4>().0 {
-                if p[3] == 0 {
-                    *p = [0; 4];
+        #[cfg(any(feature = "gif", feature = "webp", feature = "png"))]
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (mut frames, _) = super::open_frames(
+                    self.kind,
+                    Arc::clone(&self.bytes),
+                    self.limits,
+                    self.max_px.is_some(),
+                )
+                .ok()?;
+                for _ in 0..index {
+                    frames.next()?.ok()?;
                 }
-            }
-            Some((w, h, raw))
-        }))
-        .ok()
-        .flatten()
+                let mut buf = frames.next()?.ok()?.into_buffer();
+                if let Some(transform) = &self.transform {
+                    transform.apply_rgba(&mut buf);
+                }
+                let (w, h) = (buf.width(), buf.height());
+                let max_source_side = if self.max_px.is_some() {
+                    self.limits.max_source_side()
+                } else {
+                    self.limits.max_side()
+                };
+                let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
+                    w,
+                    h,
+                    buf.into_raw(),
+                    self.max_px,
+                    max_source_side,
+                )
+                .ok()?;
+                for p in raw.as_chunks_mut::<4>().0 {
+                    if p[3] == 0 {
+                        *p = [0; 4];
+                    }
+                }
+                Some((w, h, raw))
+            }))
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png")))]
+        {
+            None
+        }
     }
 
     /// Drops held decoded frames, bumps the generation, and asks the worker to close any older
