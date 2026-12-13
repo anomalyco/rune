@@ -83,9 +83,7 @@ impl WindowMonitor {
         if self.capture.is_frozen() {
             return;
         }
-        if let Some(ring) = self.export_ring.active_mut() {
-            ring.record_gate_skip(code);
-        }
+        self.export_ring.record_gate_skip(code);
     }
 
     pub(super) fn observe_encoded_full(&mut self, input: EncodedInput) {
@@ -116,8 +114,11 @@ impl WindowMonitor {
         self.last_host_attribution = Some(host_attr);
 
         let is_drawn = outcome == FrameOutcome::Drawn;
-        self.last_attempt_seq = Some(seq);
-        self.last_attempt_was_drawn = is_drawn;
+        self.last_attempt = if is_drawn {
+            super::LastAttempt::Drawn(seq)
+        } else {
+            super::LastAttempt::Undrawn(seq)
+        };
 
         let exec_path = if exec_path != FrameExecPath::Unknown {
             exec_path
@@ -249,12 +250,11 @@ impl WindowMonitor {
         // recent attempt was `Unchanged` or `Skipped` (or if no attempt has been recorded yet).
         let (effective_seq, allow_drawn_mutation) = match target_seq {
             Some(seq) => (Some(seq), true),
-            None => {
-                let Some(last_seq) = self.last_attempt_seq else {
-                    return;
-                };
-                (Some(last_seq), self.last_attempt_was_drawn)
-            }
+            None => match self.last_attempt {
+                super::LastAttempt::None => return,
+                super::LastAttempt::Drawn(seq) => (Some(seq), true),
+                super::LastAttempt::Undrawn(seq) => (Some(seq), false),
+            },
         };
 
         let mut matched_seq = effective_seq;
@@ -363,6 +363,82 @@ impl WindowMonitor {
             } else if grew {
                 self.sync_gauge();
             }
+        }
+    }
+
+    pub(crate) fn record_post_frame_a11y_spans(
+        &mut self,
+        target_seq: Option<u64>,
+        extra: crate::spans::HostSpanSummary,
+    ) {
+        if self.capture.is_frozen() {
+            return;
+        }
+        if extra.len == 0
+            && extra.omitted_us == 0
+            && extra.poll_count == 0
+            && extra.top_system.is_none()
+        {
+            return;
+        }
+        let seq = match target_seq {
+            Some(s) => match self.last_attempt {
+                super::LastAttempt::Drawn(last) if last == s => s,
+                _ if self.frames.last().is_some_and(|f| f.seq == s) => s,
+                _ => return,
+            },
+            None => match self.last_attempt {
+                super::LastAttempt::Drawn(last) => last,
+                super::LastAttempt::None | super::LastAttempt::Undrawn(_) => return,
+            },
+        };
+
+        if let Some(HostAttribution::Available(base)) = self.last_host_attribution {
+            self.last_host_attribution = Some(HostAttribution::Available(
+                crate::spans::merge_summaries(base, extra),
+            ));
+        }
+        if let Some(HostAttribution::Available(base)) = self.last_drawn_host_attribution {
+            self.last_drawn_host_attribution = Some(HostAttribution::Available(
+                crate::spans::merge_summaries(base, extra),
+            ));
+        }
+        if let Some((s, sum_slot)) = self.frame_host_spans.last_mut()
+            && *s == seq
+        {
+            *sum_slot = Some(sum_slot.map_or(extra, |base| {
+                crate::spans::merge_summaries(base, extra)
+            }));
+        }
+
+        let mut grew = false;
+        let updated_export = self.export_ring.active_mut().and_then(|ring| {
+            let (held, ring_grew) = ring.backfill_host_spans(seq, extra);
+            grew |= ring_grew;
+            held
+        });
+
+        if let Some(peak) = self.held_peak.as_mut()
+            && peak.sample.seq == seq
+        {
+            peak.host_spans = Some(peak.host_spans.map_or(extra, |base| {
+                crate::spans::merge_summaries(base, extra)
+            }));
+            if let Some(held) = updated_export {
+                peak.export_frame = Some(held);
+            } else if let Some(held) = peak.export_frame.as_mut() {
+                let mut local_sys = Vec::new();
+                if let Some(prev) = held.top_system {
+                    local_sys.push(prev);
+                    held.frame.set_top_system_idx(1, false);
+                }
+                held.frame.merge_host_spans(extra, &mut local_sys);
+                held.top_system = held.frame.top_system_from(&local_sys);
+            }
+        }
+
+        if grew {
+            self.sync_gauge();
         }
     }
 }

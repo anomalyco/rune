@@ -382,6 +382,45 @@ impl ExportRing {
         self.gate_skips.record(code);
     }
 
+    #[inline]
+    fn with_gate_skips(mut self, gate_skips: GateSkipCounts) -> Self {
+        self.gate_skips = gate_skips;
+        self
+    }
+
+    /// Backfills post-encoded host sub-spans (such as post-frame `FrameStage::A11y` spans)
+    /// onto the retained frame matching `seq`.
+    pub(crate) fn backfill_host_spans(
+        &mut self,
+        seq: u64,
+        extra: crate::spans::HostSpanSummary,
+    ) -> (Option<HeldExportFrame>, bool) {
+        let count = self.items.len();
+        if self.len == 0 || count == 0 {
+            return (None, false);
+        }
+        let prev_cap = self.top_systems.capacity();
+        for offset in (0..self.len).rev() {
+            let idx = (self.head + offset) % count;
+            if self.items[idx].seq == seq {
+                self.items[idx].merge_host_spans(extra, &mut self.top_systems);
+                let frame = self.items[idx];
+                let top_system = frame.top_system_from(&self.top_systems);
+                let whole_why = frame.whole_why_from(&self.whole_reasons);
+                let grew = self.top_systems.capacity() != prev_cap;
+                return (
+                    Some(HeldExportFrame {
+                        frame,
+                        top_system,
+                        whole_why,
+                    }),
+                    grew,
+                );
+            }
+        }
+        (None, false)
+    }
+
     /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`)
     /// and updated total main-thread work/breach flag onto the retained frame matching `seq` (or
     /// the newest frame when `seq` is `None`).
@@ -506,7 +545,10 @@ impl ExportRing {
 pub(crate) enum ExportRingState {
     #[default]
     Inactive,
-    Dormant { capacity: usize },
+    Dormant {
+        capacity: usize,
+        gate_skips: GateSkipCounts,
+    },
     Active(Box<ExportRing>),
     PreservedWhileFrozen(Box<ExportRing>),
 }
@@ -527,14 +569,31 @@ impl ExportRingState {
             RingEvent::SetRecording { active: true, visible, capacity, .. } => {
                 let prev = std::mem::take(self);
                 *self = match prev {
-                    Self::Inactive | Self::Dormant { .. } => {
+                    Self::Inactive => {
                         if capacity == 0 {
                             Self::Inactive
                         } else if visible {
                             ExportRing::try_new(capacity)
                                 .map_or(Self::Inactive, |r| Self::Active(Box::new(r)))
                         } else {
-                            Self::Dormant { capacity }
+                            Self::Dormant {
+                                capacity,
+                                gate_skips: GateSkipCounts::default(),
+                            }
+                        }
+                    }
+                    Self::Dormant { gate_skips, .. } => {
+                        if capacity == 0 {
+                            Self::Inactive
+                        } else if visible {
+                            ExportRing::try_new(capacity).map_or(Self::Inactive, |r| {
+                                Self::Active(Box::new(r.with_gate_skips(gate_skips)))
+                            })
+                        } else {
+                            Self::Dormant {
+                                capacity,
+                                gate_skips,
+                            }
                         }
                     }
                     Self::Active(ring) | Self::PreservedWhileFrozen(ring) => Self::Active(ring),
@@ -552,17 +611,22 @@ impl ExportRingState {
             RingEvent::HideUnfrozen => {
                 let prev = std::mem::take(self);
                 *self = match prev {
-                    Self::Active(ring) if ring.is_empty() => {
-                        Self::Dormant { capacity: ring.capacity() }
-                    }
+                    Self::Active(ring) if ring.is_empty() => Self::Dormant {
+                        capacity: ring.capacity(),
+                        gate_skips: ring.gate_skips(),
+                    },
                     other => other,
                 };
             }
             RingEvent::Show => {
                 let prev = std::mem::take(self);
                 *self = match prev {
-                    Self::Dormant { capacity } => ExportRing::try_new(capacity)
-                        .map_or(Self::Inactive, |r| Self::Active(Box::new(r))),
+                    Self::Dormant {
+                        capacity,
+                        gate_skips,
+                    } => ExportRing::try_new(capacity).map_or(Self::Inactive, |r| {
+                        Self::Active(Box::new(r.with_gate_skips(gate_skips)))
+                    }),
                     other => other,
                 };
             }
@@ -571,11 +635,16 @@ impl ExportRingState {
                 let prev = std::mem::take(self);
                 *self = match prev {
                     Self::PreservedWhileFrozen(_) => Self::Inactive,
-                    Self::Active(ring) if !visible && ring.is_empty() => {
-                        Self::Dormant { capacity: ring.capacity() }
-                    }
-                    Self::Dormant { capacity } if visible => ExportRing::try_new(capacity)
-                        .map_or(Self::Inactive, |r| Self::Active(Box::new(r))),
+                    Self::Active(ring) if !visible && ring.is_empty() => Self::Dormant {
+                        capacity: ring.capacity(),
+                        gate_skips: ring.gate_skips(),
+                    },
+                    Self::Dormant {
+                        capacity,
+                        gate_skips,
+                    } if visible => ExportRing::try_new(capacity).map_or(Self::Inactive, |r| {
+                        Self::Active(Box::new(r.with_gate_skips(gate_skips)))
+                    }),
                     other => other,
                 };
             }
@@ -583,13 +652,19 @@ impl ExportRingState {
                 let prev = std::mem::take(self);
                 *self = match prev {
                     Self::Inactive => Self::Inactive,
-                    Self::Dormant { capacity } => Self::Dormant { capacity },
+                    Self::Dormant { capacity, .. } => Self::Dormant {
+                        capacity,
+                        gate_skips: GateSkipCounts::default(),
+                    },
                     Self::Active(mut ring) => {
                         if visible {
                             ring.clear();
                             Self::Active(ring)
                         } else {
-                            Self::Dormant { capacity: ring.capacity() }
+                            Self::Dormant {
+                                capacity: ring.capacity(),
+                                gate_skips: GateSkipCounts::default(),
+                            }
                         }
                     }
                     Self::PreservedWhileFrozen(_) => Self::Inactive,
@@ -599,11 +674,34 @@ impl ExportRingState {
     }
 
     #[inline]
+    pub(crate) fn record_gate_skip(&mut self, code: FramePacingCode) {
+        match self {
+            Self::Active(ring) => ring.record_gate_skip(code),
+            Self::Dormant { gate_skips, .. } => gate_skips.record(code),
+            Self::Inactive | Self::PreservedWhileFrozen(_) => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn gate_skips(&self) -> GateSkipCounts {
+        match self {
+            Self::Active(ring) | Self::PreservedWhileFrozen(ring) => ring.gate_skips(),
+            Self::Dormant { gate_skips, .. } => *gate_skips,
+            Self::Inactive => GateSkipCounts::default(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn active_or_materialize_mut(&mut self) -> (Option<&mut ExportRing>, bool) {
         let mut materialized = false;
-        if let Self::Dormant { capacity } = *self {
-            *self = ExportRing::try_new(capacity)
-                .map_or(Self::Inactive, |r| Self::Active(Box::new(r)));
+        if let Self::Dormant {
+            capacity,
+            gate_skips,
+        } = *self
+        {
+            *self = ExportRing::try_new(capacity).map_or(Self::Inactive, |r| {
+                Self::Active(Box::new(r.with_gate_skips(gate_skips)))
+            });
             materialized = matches!(self, Self::Active(_));
         }
         let ring = match self {

@@ -189,11 +189,21 @@ fn spike_better(a: &ExportFrame, b: &ExportFrame) -> bool {
     a.work_us() > b.work_us() || (a.work_us() == b.work_us() && a.seq > b.seq)
 }
 
+/// Counts metadata richness so deduplication prefers a retained export / held-peak frame over a
+/// stripped-down `FrameSample` fallback even when neither carries host spans.
+#[inline]
+fn spike_richness(f: &ExportFrame) -> u8 {
+    (u8::from(f.host_valid()) << 3)
+        | (u8::from(f.has_gpu_stats() || f.gpu_us().is_some()) << 2)
+        | (u8::from(f.has_diag_cols()) << 1)
+        | u8::from(f.stage_valid())
+}
+
 /// Inserts `cand` into bounded top-`MAX_SPIKES` list in `O(MAX_SPIKES)` time, deduplicating by `seq`.
 /// With `pin_last`, a candidate ranked below a full list replaces the final slot instead.
 fn insert_spike(spikes: &mut Vec<ExportFrame>, cand: ExportFrame, pin_last: bool) {
     if let Some(ex) = spikes.iter_mut().find(|s| s.seq == cand.seq) {
-        if !ex.host_valid() && cand.host_valid() {
+        if spike_richness(&cand) > spike_richness(ex) {
             *ex = cand;
         }
         return;

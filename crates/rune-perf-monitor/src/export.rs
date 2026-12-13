@@ -417,7 +417,7 @@ pub(crate) fn build_export(
         omitted_quiet_attempts: ring_ref.map_or(0, |r| r.omitted_quiet_attempts()),
         omitted_unchanged: ring_ref.map_or(0, |r| r.omitted_unchanged()),
         omitted_skipped: ring_ref.map_or(0, |r| r.omitted_skipped()),
-        gate_skips: ring_ref.map_or_else(GateSkipCounts::default, |r| r.gate_skips()),
+        gate_skips: monitor.export_gate_skips(),
         memo_cache: ring_ref.map_or_else(CacheCounts::default, |r| r.memo_cache()),
         paint_cache: ring_ref.map_or_else(CacheCounts::default, |r| r.paint_cache()),
         host_unavailable_count: ring_ref.map_or(0, |r| r.host_unavailable_count()),

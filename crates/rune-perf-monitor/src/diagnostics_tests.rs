@@ -171,39 +171,43 @@ fn bug5_post_frame_a11y_none_seq_does_not_mutate_stale_drawn_frame_after_unchang
 }
 
 #[test]
-fn bug6_post_redraw_a11y_host_spans_are_accepted_instead_of_dropped() {
+fn bug6_post_encoded_and_post_redraw_a11y_host_spans_are_accepted_instead_of_dropped() {
     let base = rune::time::now();
     let table = HostSpanTable::new(&["view_build", "a11y_diff"]).unwrap();
-    let mut mon = WindowMonitor::new(MonitorConfig::default())
-        .unwrap()
-        .with_host_span_table(table);
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_host_span_table(table);
     mon.set_visible(true);
     mon.set_export_recording(true);
     let spans = mon.host_spans();
     let view_span = HostSpanId::new(0).unwrap();
     let a11y_span = HostSpanId::new(1).unwrap();
 
-    // Redraw runs with a view_build span, then Redraw closes.
+    // Real desktop host sequence: Redraw::End -> Encoded (transitions scratch to Idle) ->
+    // Host::a11y_turn emits FrameStage::A11y Begin/End with a11y_diff host span!
     mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
     mon.observe_stage_parts(t(base, 100), FrameStage::Runtime, StageBoundary::Begin, Some(1));
     spans.record_host_span_at(view_span, t(base, 150), t(base, 450), || {});
     mon.observe_stage_parts(t(base, 500), FrameStage::Runtime, StageBoundary::End, Some(1));
     mon.observe_stage_parts(t(base, 600), FrameStage::Redraw, StageBoundary::End, Some(1));
-
-    // Post-Redraw FrameStage::A11y runs BEFORE Encoded and records an a11y_diff host span.
-    mon.observe_stage_parts(t(base, 700), FrameStage::A11y, StageBoundary::Begin, Some(1));
-    spans.record_host_span_at(a11y_span, t(base, 720), t(base, 1_120), || {});
-    mon.observe_stage_parts(t(base, 1_200), FrameStage::A11y, StageBoundary::End, Some(1));
-
     mon.observe_encoded_parts(
-        t(base, 1_250),
+        t(base, 650),
         1,
         FrameOutcome::Drawn,
+        Some(5.0),
         Some(1.0),
-        Some(0.2),
         None,
         None,
     );
+
+    // Post-encoded A11y runs while HostSpanScratch is Idle and backfills onto Drawn seq 1.
+    mon.observe_stage_parts(t(base, 700), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    spans.record_host_span_at(a11y_span, t(base, 720), t(base, 1_120), || {});
+    mon.observe_stage_parts(t(base, 1_200), FrameStage::A11y, StageBoundary::End, Some(1));
 
     let attr = mon.last_drawn_host_attribution().expect("attribution");
     let crate::HostAttribution::Available(sum) = attr else {
@@ -214,9 +218,200 @@ fn bug6_post_redraw_a11y_host_spans_are_accepted_instead_of_dropped() {
         .entries()
         .iter()
         .find(|e| e.stage_idx == a11y_idx && e.span_id == 1)
-        .expect("post-Redraw a11y/a11y_diff host span must be preserved");
+        .expect("post-encoded a11y/a11y_diff host span must be backfilled");
     assert_eq!(a11y_entry.us, 400);
     assert_eq!(sum.stage_attributed_us[usize::from(a11y_idx)], 400);
+    assert!(
+        mon.host_spans_for_seq(1)
+            .expect("frame_host_spans updated")
+            .entries()
+            .iter()
+            .any(|e| e.stage_idx == a11y_idx && e.span_id == 1 && e.us == 400)
+    );
+
+    let raw = mon
+        .capture_export_at(t(base, 1_300), ExportMeta::default(), None, "off")
+        .to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("valid JSON");
+    assert!(
+        parsed
+            .get("summary")
+            .get("topHostSpans")
+            .as_arr()
+            .iter()
+            .any(|s| s.get("stage").as_str() == "a11y" && s.get("span").as_str() == "a11y_diff"),
+        "post-encoded a11y/a11y_diff span must appear in summary.topHostSpans"
+    );
+    assert_eq!(
+        parsed.get("spikes").as_arr()[0]
+            .get("hostSpansMs")
+            .get("a11y/a11y_diff")
+            .as_f64(),
+        0.4
+    );
+
+    // Subsequent Unchanged attempt followed by off-frame A11y(seq = None) MUST NOT mutate seq 1!
+    mon.observe_encoded_parts(
+        t(base, 2_000),
+        2,
+        FrameOutcome::Unchanged,
+        None,
+        None,
+        None,
+        None,
+    );
+    mon.observe_stage_parts(t(base, 2_100), FrameStage::A11y, StageBoundary::Begin, None);
+    spans.record_host_span_at(a11y_span, t(base, 2_120), t(base, 2_920), || {});
+    mon.observe_stage_parts(t(base, 3_000), FrameStage::A11y, StageBoundary::End, None);
+    let seq1_after = mon.host_spans_for_seq(1).expect("seq 1 preserved");
+    let after_entry = seq1_after
+        .entries()
+        .iter()
+        .find(|e| e.stage_idx == a11y_idx && e.span_id == 1)
+        .expect("seq 1 a11y span unchanged");
+    assert_eq!(after_entry.us, 400);
+}
+
+#[test]
+fn richer_held_peak_survives_spike_dedup_after_ring_eviction_and_dormant_gate_skips_persist() {
+    let base = rune::time::now();
+    // 1. Dormant ring preserves early GateSkip counts before first frame and across materialization.
+    let mut dormant_mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    dormant_mon.set_export_recording(true);
+    dormant_mon.set_trace_recording(true);
+    assert!(!dormant_mon.is_export_ring_allocated());
+    dormant_mon.observe(FrameObservation::GateSkip(FramePacingCode::SkipStale));
+    dormant_mon.observe(FrameObservation::GateSkip(FramePacingCode::SkipDrain));
+    assert!(!dormant_mon.is_export_ring_allocated());
+
+    let dormant_json = JsonParser::parse(
+        &dormant_mon
+            .capture_export_at(t(base, 500), ExportMeta::default(), None, "off")
+            .to_json_string(),
+    )
+    .expect("valid JSON");
+    let gs = dormant_json.get("summary").get("ring").get("gateSkips");
+    assert_eq!(gs.get("total").as_f64(), 2.0);
+    assert_eq!(gs.get("stale").as_f64(), 1.0);
+    assert_eq!(gs.get("drain").as_f64(), 1.0);
+
+    // Materialize ring via a real FrameReports breach frame with rich GPU + exec_path metadata and
+    // NO host span table (`host_valid() == false`).
+    let mon = Rc::new(RefCell::new(dormant_mon));
+    let gate: FrameGate = mon.borrow().gate();
+    let sink = mon.clone();
+    let obs = HostObservability::new(
+        WindowObservability {
+            on_frame_observation: Some(ObservationRegistration {
+                gate,
+                hook: Box::new(move |ev| sink.borrow_mut().observe(ev)),
+            }),
+            ..Default::default()
+        },
+        Some("main"),
+    );
+    let mut reports = FrameReports::with_observability(
+        None,
+        obs.wants_stages(),
+        obs.observation_slot(),
+        Some("main"),
+    );
+    mon.borrow_mut().set_visible(true);
+
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        scope.end();
+        reports.set_gpu_stats(FrameGpuStats::new(
+            Some(1_100),
+            55,
+            3,
+            100,
+            Some("surface forces whole"),
+        ));
+        reports.set_exec_path(FrameExecPath::Commit);
+        reports.set_pacing_code(FramePacingCode::Tick);
+        reports.drawn_with_present(
+            Some(t(base, 10_000)),
+            Some(t(base, 10_200)),
+            None,
+            t(base, 1_000),
+            7.0,
+            false,
+        );
+        reports.end_attempt(saved);
+    }
+
+    // Push 6 calm frames to evict seq 0 from the 4-slot export ring while seq 0 stays in BOTH
+    // `recent_breaches` and `held_peak`.
+    for i in 1..=6u64 {
+        mon.borrow_mut().observe_encoded_parts(
+            t(base, 20_000 + i * 1_000),
+            i,
+            FrameOutcome::Drawn,
+            Some(1.0),
+            Some(0.5),
+            None,
+            None,
+        );
+    }
+
+    let parsed = JsonParser::parse(
+        &mon.borrow()
+            .capture_export_at(t(base, 30_000), ExportMeta::default(), None, "off")
+            .to_json_string(),
+    )
+    .expect("valid JSON");
+    // Dormant GateSkip counts survived materialization into the active ring.
+    assert_eq!(
+        parsed
+            .get("summary")
+            .get("ring")
+            .get("gateSkips")
+            .get("total")
+            .as_f64(),
+        2.0
+    );
+    // Richer held_peak metadata must survive deduplication against recent_breaches fallback.
+    let spike = parsed
+        .get("spikes")
+        .as_arr()
+        .iter()
+        .find(|s| s.get("seq").as_f64() == 0.0)
+        .expect("evicted held peak seq 0 in spikes");
+    assert_eq!(spike.get("drawCalls").as_f64(), 55.0);
+    assert_eq!(spike.get("wholeWhy").as_str(), "surface forces whole");
+    assert_eq!(spike.get("path").as_str(), "commit");
+    assert_eq!(spike.get("pacing").as_str(), "tick");
+    assert_eq!(spike.get("presentWaitMs").as_f64(), 0.2);
+
+    // 2. Armed trigger freeze re-syncs cached gauge bytes after allocating frozen gauges snapshot.
+    let mut armed = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    armed.set_visible(true);
+    armed.control(crate::Control::Arm, t(base, 0));
+    armed.observe_encoded_parts(
+        t(base, 1_000),
+        1,
+        FrameOutcome::Drawn,
+        Some(7.0),
+        Some(1.0),
+        None,
+        None,
+    );
+    assert_eq!(armed.snapshot(t(base, 1_000)).capture(), crate::Capture::Frozen);
+    if procwatch::gauges_enabled() {
+        assert_eq!(armed.cached_gauge_bytes(), armed.retained_bytes());
+    }
 }
 
 #[test]

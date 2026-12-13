@@ -541,4 +541,60 @@ impl ExportFrame {
             .copied()
             .map(unpack_host_span)
     }
+
+    /// Merges a post-encoded [`crate::spans::HostSpanSummary`] (such as post-frame
+    /// `FrameStage::A11y` host spans) into this frame's packed top-8 host spans, poll count,
+    /// and top system.
+    pub(crate) fn merge_host_spans(
+        &mut self,
+        extra: crate::spans::HostSpanSummary,
+        top_systems: &mut Vec<&'static str>,
+    ) {
+        let mut base = crate::spans::HostSpanSummary {
+            entries: [HostSpanEntry::default(); EXPORT_TOP_SPANS],
+            len: self.host_span_len.min(EXPORT_TOP_SPANS as u8),
+            omitted_us: if self.host_valid() {
+                self.omitted_host_us()
+            } else {
+                0
+            },
+            poll_count: self.poll_count,
+            top_system: self.top_system_from(top_systems),
+            top_system_us: self.top_system_us(),
+            ..Default::default()
+        };
+        if self.host_valid() {
+            for (dst, src) in base.entries.iter_mut().zip(self.host_spans_iter()) {
+                *dst = src;
+            }
+        } else {
+            base.len = 0;
+        }
+        let merged = crate::spans::merge_summaries(base, extra);
+        let mut saturated = (self.flags & EXPORT_FLAG_SATURATED) != 0;
+        let span_len = usize::from(merged.len).min(EXPORT_TOP_SPANS);
+        self.host_spans_packed = [0u32; EXPORT_TOP_SPANS];
+        for (dst, &src) in self.host_spans_packed[..span_len]
+            .iter_mut()
+            .zip(&merged.entries[..span_len])
+        {
+            *dst = pack_host_span(src, &mut saturated);
+        }
+        self.host_span_len = span_len as u8;
+        self.omitted_host_us_raw = pack_u24(merged.omitted_us, &mut saturated);
+        self.poll_count = merged.poll_count;
+        if merged.top_system.is_some() && merged.top_system_us > self.top_system_us() {
+            let idx = intern_top_system_into(top_systems, merged.top_system, &mut saturated);
+            self.top_system_idx = idx;
+            self.top_system_us_raw = if idx == 0 {
+                [0; 3]
+            } else {
+                pack_u24(merged.top_system_us, &mut saturated)
+            };
+        }
+        self.flags |= EXPORT_FLAG_HOST_VALID;
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
+    }
 }

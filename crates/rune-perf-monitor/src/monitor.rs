@@ -11,8 +11,8 @@ mod snapshot;
 pub use snapshot::WindowSnapshot;
 
 #[cfg(test)]
-use rune::FrameStage;
-use rune::{FrameCacheCounts, FrameGate, FrameObservation, FrameOutcome, SurfaceCounts};
+use rune::{FrameOutcome, FrameStage};
+use rune::{FrameCacheCounts, FrameGate, FrameObservation, SurfaceCounts};
 use rune_perf::live::{BinRange, CacheCounts, LatencyHistogram};
 
 use crate::activity::ActivityTracker;
@@ -106,6 +106,15 @@ impl CaptureState {
     }
 }
 
+/// Explicit outcome class of the most recently encoded frame attempt on this window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LastAttempt {
+    #[default]
+    None,
+    Drawn(u64),
+    Undrawn(u64),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HeldPeak {
     pub(super) sample: FrameSample,
@@ -124,8 +133,7 @@ pub struct WindowMonitor {
     pub(super) spans: HostSpanHandle,
     pub(super) last_host_attribution: Option<HostAttribution>,
     pub(super) last_drawn_host_attribution: Option<HostAttribution>,
-    pub(super) last_attempt_seq: Option<u64>,
-    pub(super) last_attempt_was_drawn: bool,
+    pub(super) last_attempt: LastAttempt,
     pub(super) frame_host_spans: Ring<(u64, Option<HostSpanSummary>)>,
     last_refresh_hz: Option<f64>,
     fast_paths: Option<Box<FastPathObserver>>,
@@ -166,8 +174,7 @@ impl WindowMonitor {
             spans,
             last_host_attribution: None,
             last_drawn_host_attribution: None,
-            last_attempt_seq: None,
-            last_attempt_was_drawn: false,
+            last_attempt: LastAttempt::None,
             frame_host_spans: Ring::new(PLOT_CAPACITY),
             last_refresh_hz: None,
             fast_paths: None,
@@ -245,6 +252,12 @@ impl WindowMonitor {
             self.last_gauge_bytes = bytes;
             self.gauge.set(bytes);
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn cached_gauge_bytes(&self) -> usize {
+        self.last_gauge_bytes
     }
 
     /// Builder attaching an immutable allowlisted [`HostSpanTable`] before recording begins.
@@ -415,6 +428,8 @@ impl WindowMonitor {
             frozen_at: at,
             gauges: gauge_breakdown().into_boxed_slice(),
         };
+        // Re-sync after storing the boxed gauge snapshot so triggered freezes report it accurately.
+        self.sync_gauge();
     }
 
     /// Updates whether any performance UI is visible for this window.
@@ -461,7 +476,9 @@ impl WindowMonitor {
                 if let Some((target_seq, dur)) = self.attempt.on_stage(stage_ev) {
                     self.record_post_frame_a11y(target_seq, dur);
                 }
-                self.spans.on_stage(stage_ev);
+                if let Some((target_seq, summary)) = self.spans.on_stage(stage_ev) {
+                    self.record_post_frame_a11y_spans(target_seq, summary);
+                }
             }
             FrameObservation::Interrupted => {
                 self.attempt.on_interrupted();
@@ -527,8 +544,7 @@ impl WindowMonitor {
                 self.reset_live_trackers();
                 self.last_host_attribution = None;
                 self.last_drawn_host_attribution = None;
-                self.last_attempt_seq = None;
-                self.last_attempt_was_drawn = false;
+                self.last_attempt = LastAttempt::None;
                 self.frame_host_spans.clear();
                 self.export_ring.step(RingEvent::Clear { visible });
                 if let Some(trace) = self.trace.as_deref_mut() {
@@ -613,6 +629,9 @@ impl WindowMonitor {
     pub(crate) fn export_ring_ref(&self) -> Option<&ExportRing> {
         self.export_ring.readable()
     }
+    pub(crate) fn export_gate_skips(&self) -> crate::export_ring::GateSkipCounts {
+        self.export_ring.gate_skips()
+    }
     pub(crate) fn stats_window_len(&self) -> usize {
         self.stats_window.len()
     }
@@ -684,7 +703,9 @@ impl WindowMonitor {
         if let Some((target_seq, dur)) = self.attempt.on_stage_parts(at, stage, boundary, seq) {
             self.record_post_frame_a11y(target_seq, dur);
         }
-        self.spans.on_stage_parts(at, stage, boundary, seq);
+        if let Some((target_seq, summary)) = self.spans.on_stage_parts(at, stage, boundary, seq) {
+            self.record_post_frame_a11y_spans(target_seq, summary);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
