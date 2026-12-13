@@ -252,10 +252,11 @@ pub(crate) use surface::{
     upgrade_metal_copy_src,
 };
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use surface::PresentedSurface;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
-    PresentedSurface, SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size,
-    max_surface_dim,
+    SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim,
 };
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(

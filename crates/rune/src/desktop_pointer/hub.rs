@@ -36,6 +36,10 @@ pub(crate) enum DispatchMode {
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     Direct,
     /// Backend pushes from an OS hook/reader thread into [`SampleRing`] and wakes the event loop.
+    #[cfg_attr(
+        not(any(test, target_os = "windows", all(target_os = "linux", x11))),
+        allow(dead_code)
+    )]
     Queued,
 }
 

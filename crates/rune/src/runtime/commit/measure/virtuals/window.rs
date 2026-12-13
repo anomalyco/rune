@@ -37,7 +37,6 @@ impl Measurement<'_> {
         } else {
             old_scroll.map_or(0.0, |s| s.offset)
         };
-        let mut offset = raw_scroll_offset;
         // A new viewport has no size yet: its bound from the tree, else the window's.
         let first = if horizontal {
             if scroll_bound_w.is_finite() { scroll_bound_w } else { self.viewport.0 }
@@ -174,12 +173,11 @@ impl Measurement<'_> {
         // The viewport's own pin moves its offset; the list windows where that leaves it.
         let held = pinned;
         let prior_list_extent = v.extent();
-        let (list_offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
+        let (mut offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
             self.nodes, self.path_ids, self.node_index, self.motion, v, raw_scroll_offset, held,
             tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
-        offset = list_offset;
         let source = el.cold.virtual_rows.as_ref();
         let state = self.app.states_ref();
         if source.is_some() {

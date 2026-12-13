@@ -151,7 +151,7 @@ impl Host {
     /// Returns `false` if skipped due to re-entrancy.
     #[cfg(target_os = "macos")]
     fn draw_in_sync_resize_transaction(&mut self) -> bool {
-        let Some(mut guard) = SyncResizeGuard::enter(self) else {
+        let Some(guard) = SyncResizeGuard::enter(self) else {
             return false;
         };
         guard.host.draw(true);
