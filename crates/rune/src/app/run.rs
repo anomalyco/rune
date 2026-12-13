@@ -150,31 +150,10 @@ impl<S: 'static> App<S> {
         if args.headless() {
             #[cfg(any(feature = "tooling", debug_assertions))]
             {
-                let headless = match scope {
-                    crate::tooling::RunScope::Scoped => Some(crate::tooling::HeadlessScopeGuard::enter()),
-                    crate::tooling::RunScope::Process => {
-                        #[cfg(not(test))]
-                        rune_core::headless::set_headless(true);
-                        #[cfg(test)]
-                        rune_core::headless::set_headless_for_thread(Some(true));
-                        #[cfg(all(not(test), feature = "media"))]
-                        crate::audio::set_headless_audio(true);
-                        #[cfg(all(test, feature = "media"))]
-                        crate::audio::set_headless_audio_for_thread(Some(true));
-                        None
-                    }
-                };
-                if matches!(scope, crate::tooling::RunScope::Process) {
-                    rune_core::handoff::enter_if_not_yet(false);
-                    crate::platform::ready_signal::run_starts();
-                }
+                let headless = crate::tooling::enter_headless_scope(scope);
                 crate::render::discard_prewarm();
                 crate::tooling::try_headless(self, args)?;
-                if matches!(scope, crate::tooling::RunScope::Process) {
-                    crate::platform::ready_signal::note_ready(
-                        crate::platform::ready_signal::ReadySource::Headless,
-                    );
-                }
+                crate::tooling::signal_process_headless_ready();
                 Ok(headless.as_ref().and_then(crate::tooling::HeadlessScopeGuard::report))
             }
             #[cfg(not(any(feature = "tooling", debug_assertions)))]

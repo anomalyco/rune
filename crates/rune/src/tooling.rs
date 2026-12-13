@@ -564,20 +564,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
     if args.headless() {
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
-            let headless = match scope {
-                RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
-                RunScope::Process => {
-                    #[cfg(not(test))]
-                    rune_core::headless::set_headless(true);
-                    #[cfg(test)]
-                    rune_core::headless::set_headless_for_thread(Some(true));
-                    #[cfg(all(not(test), feature = "media"))]
-                    crate::audio::set_headless_audio(true);
-                    #[cfg(all(test, feature = "media"))]
-                    crate::audio::set_headless_audio_for_thread(Some(true));
-                    None
-                }
-            };
+            let headless = enter_headless_scope(scope);
             crate::render::discard_prewarm();
             let _opened = OpenedGuard::new();
             let script = try_read_script(&args).map_err(StartError::Headless)?;
@@ -585,6 +572,8 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
             headless_window(factory(&displays), &displays, args, options, cpu_first)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
             Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
         #[cfg(not(any(feature = "tooling", debug_assertions)))]

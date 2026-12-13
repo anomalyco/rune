@@ -146,8 +146,9 @@ fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
                 close_fd(fd);
                 exit_immediate(0);
             }
-            if detach_stderr_pipe {
-                let _ = redirect_fd_to_devnull(2);
+            if detach_stderr_pipe && !redirect_fd_to_devnull(2) {
+                close_fd(fd);
+                exit_immediate(0);
             }
         }
 
@@ -308,6 +309,7 @@ fn read_go_token(fd: libc::c_int) -> bool {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
+#[must_use]
 fn redirect_fd_to_devnull(target_fd: libc::c_int) -> bool {
     // SAFETY: replaces `target_fd` (the supervisor's pre-'M' stderr capture pipe) with `/dev/null`
     // using `dup3(..., O_CLOEXEC)` so C libraries never hit broken-pipe writes after the
