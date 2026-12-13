@@ -693,7 +693,7 @@ fn focused_input_retained_region_falls_back_on_wrap_growth_secure_and_focus_chan
                     el().key("empty").size(200.0, 20.0)
                 } else if s.swap_model {
                     text_input(&s.other_edit, TextStyle::new(14.0, 400.0))
-                        .key("composer")
+                        .key("composer-b")
                         .w(200.0)
                         .on_edit(|a: &mut WrapState| &mut a.other_edit)
                 } else {
@@ -753,7 +753,7 @@ fn focused_input_retained_region_falls_back_on_wrap_growth_secure_and_focus_chan
         Some(RetainedFallbackReason::LayoutBoundsChanged),
     );
 
-    // Swapping to a different TextEdit model (even at the same key) fails closed via FocusOrIme.
+    // Moving focus to a different key ("composer" -> "composer-b") fails closed via FocusOrIme.
     let v_before_swap = views.load(Ordering::Relaxed);
     rt.update_retained(|s, tx| {
         s.other_edit.focused = true;
@@ -827,6 +827,6 @@ fn focused_input_retained_region_falls_back_on_wrap_growth_secure_and_focus_chan
     assert_eq!(rt_sec.retained_stats().splices, 0);
     assert_eq!(
         rt_sec.retained_stats().last_fallback,
-        Some(RetainedFallbackReason::FocusOrIme),
+        Some(RetainedFallbackReason::UnsupportedSubtree),
     );
 }

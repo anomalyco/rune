@@ -46,20 +46,10 @@ impl RuntimeCore {
         if lists.scrolls.is_empty() {
             return;
         }
-        let retained_only = !self.commit.dirty
-            && !self.commit.relayout
-            && self.commit.pending_settle() == commit::PendingSettle::None
-            && self.commit.retained.has_pending_live();
         let mut keeps = Vec::new();
         for &s in &lists.scrolls {
             let n = &self.tree.nodes[s];
             if !n.scroll_edges.anchor || n.scroll_edges.no_anchor || !n.scroll_axes.y() {
-                continue;
-            }
-            if retained_only
-                && self.commit.retained.enclosing_id(n.path.as_str()).is_none()
-                && !self.commit.retained.has_under(n.path.as_str())
-            {
                 continue;
             }
             if !self.scroll.anchor_holds(&self.tree.nodes, s) {

@@ -7,8 +7,7 @@
 //! stacks, scrolled virtual lists, and `virtual_items` are spliceable), and overlaps no other
 //! plan.
 use super::eligibility::{
-    ExpectedFocusedInput, begin_splice_focus_plan, has_interior_scrollport, node_base_spliceable,
-    node_input_eligible, path_eq_or_under, record_splice_focus_plan,
+    has_interior_scrollport, node_base_spliceable, node_input_eligible, path_eq_or_under,
 };
 use super::*;
 
@@ -21,9 +20,6 @@ impl Measurement<'_> {
         old_len: usize,
         plans: &[SplicePlan],
     ) -> Result<SplicePlan, RetainedFallbackReason> {
-        if plans.is_empty() {
-            begin_splice_focus_plan();
-        }
         let Some(entry) = self.retained.mounted.get(&region_id) else {
             return Err(RetainedFallbackReason::ParentMissing);
         };
@@ -104,7 +100,7 @@ impl Measurement<'_> {
         {
             subtree_end += 1;
         }
-        let mut old_focused_input: Option<ExpectedFocusedInput> = None;
+        let mut old_focused_input: Option<String> = None;
         let mut region_has_virtual = false;
         for (offset, n) in self.nodes[old_idx + 1..subtree_end].iter().enumerate() {
             if self.retained.path_to_id.contains_key(n.path.as_str()) {
@@ -119,7 +115,7 @@ impl Measurement<'_> {
                 return Err(reason);
             }
             let idx = old_idx + 1 + offset;
-            if let Some(inp) = n.input.as_deref() {
+            if n.input.is_some() {
                 if container_input_blocked
                     || !node_input_eligible(n)
                     || focused_in_region != Some(n.path.as_str())
@@ -143,10 +139,7 @@ impl Measurement<'_> {
                     }
                     anc = pn.parent();
                 }
-                old_focused_input = Some(ExpectedFocusedInput {
-                    path: n.path.to_string(),
-                    history: inp.edit.weak_history(),
-                });
+                old_focused_input = Some(n.path.to_string());
             }
             if n.virtual_items() {
                 region_has_virtual = true;
@@ -174,7 +167,6 @@ impl Measurement<'_> {
         {
             return Err(RetainedFallbackReason::NestedRetained);
         }
-        record_splice_focus_plan(&entry.path, old_focused_input);
         Ok(SplicePlan {
             id: region_id,
             path: entry.path.clone(),
@@ -187,6 +179,7 @@ impl Measurement<'_> {
             builder: entry.builder.clone(),
             child: None,
             window_size_read: cx::WindowSizeRead::NONE,
+            expected_focused_input: old_focused_input,
             windowed_virtuals: Vec::new(),
             #[cfg(debug_assertions)]
             snapshot: Vec::new(),

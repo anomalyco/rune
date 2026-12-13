@@ -1,9 +1,7 @@
 //! Subtree eligibility checks, bounds comparisons, and input-preserving node moves for
 //! isolated [`RetainedRegion`](crate::RetainedRegion) splices.
 
-use std::cell::RefCell;
 use std::ops::Range;
-use std::sync::Weak;
 
 use crate::el::ElFlags;
 use crate::memo::retained::{EnvStamp, RetainedFallbackReason};
@@ -60,74 +58,6 @@ pub(super) fn has_interior_scrollport(nodes: &[Node], container_idx: usize, idx:
     false
 }
 
-/// Identity of the sole currently focused, non-secure, non-composing `TextInput` permitted to
-/// survive an isolated `RetainedRegion` splice when its path and `TextEdit` model remain identical.
-#[derive(Clone)]
-pub(super) struct ExpectedFocusedInput {
-    pub(super) path: String,
-    pub(super) history: Weak<crate::edit::History>,
-}
-
-#[derive(Default)]
-struct SpliceFocusState {
-    by_region: HashMap<String, Option<ExpectedFocusedInput>>,
-    active_region: Option<String>,
-}
-
-thread_local! {
-    static SPLICE_FOCUS: RefCell<SpliceFocusState> = RefCell::new(SpliceFocusState::default());
-}
-
-pub(super) fn begin_splice_focus_plan() {
-    SPLICE_FOCUS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.by_region.clear();
-        st.active_region = None;
-    });
-}
-
-pub(super) fn record_splice_focus_plan(
-    region_path: &str,
-    expected: Option<ExpectedFocusedInput>,
-) {
-    SPLICE_FOCUS.with(|cell| {
-        cell.borrow_mut()
-            .by_region
-            .insert(region_path.to_owned(), expected);
-    });
-}
-
-fn set_active_splice_region(region_path: &str) {
-    SPLICE_FOCUS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        if st.by_region.contains_key(region_path) {
-            st.active_region = Some(region_path.to_owned());
-        }
-    });
-}
-
-fn take_active_splice_focus() -> Option<(String, Option<ExpectedFocusedInput>)> {
-    SPLICE_FOCUS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        let path = st.active_region.take()?;
-        let expected = st.by_region.get(path.as_str()).cloned().flatten();
-        Some((path, expected))
-    })
-}
-
-fn matches_expected_focused_input(n: &Node) -> bool {
-    let Some(inp) = n.input.as_deref() else {
-        return false;
-    };
-    SPLICE_FOCUS.with(|cell| {
-        cell.borrow().by_region.values().any(|exp| {
-            exp.as_ref().is_some_and(|e| {
-                n.path.as_str() == e.path && inp.edit.matches_history(&e.history)
-            })
-        })
-    })
-}
-
 pub(super) fn node_base_spliceable(n: &Node) -> bool {
     !n.ime_cursor()
         && !n.is_secure()
@@ -152,21 +82,25 @@ pub(super) fn node_input_eligible(n: &Node) -> bool {
         })
 }
 
-pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
+pub(super) fn node_subtree_spliceable(n: &Node, expected_focused_input: Option<&str>) -> bool {
     if !node_base_spliceable(n) {
         return false;
     }
     if n.input.is_some() {
-        return node_input_eligible(n) && matches_expected_focused_input(n);
+        return node_input_eligible(n) && expected_focused_input == Some(n.path.as_str());
     }
     true
 }
 
-pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
-    let active = take_active_splice_focus();
-    let (mut path_buf, expected) = match active {
-        Some((region_path, exp)) => (region_path, exp),
-        None => (String::new(), None),
+pub(super) fn el_splice_blocker(
+    el: &El,
+    region_path: &str,
+    expected_focused_input: Option<&str>,
+) -> Option<RetainedFallbackReason> {
+    let mut path_buf = if expected_focused_input.is_some() {
+        region_path.to_owned()
+    } else {
+        String::new()
     };
     let mut matched_expected = false;
     if let Some(reason) = el_splice_blocker_inner(
@@ -175,12 +109,12 @@ pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
         false,
         false,
         &mut path_buf,
-        expected.as_ref(),
+        expected_focused_input,
         &mut matched_expected,
     ) {
         return Some(reason);
     }
-    if expected.is_some() && !matched_expected {
+    if expected_focused_input.is_some() && !matched_expected {
         return Some(RetainedFallbackReason::FocusOrIme);
     }
     None
@@ -193,11 +127,11 @@ fn el_splice_blocker_inner(
     has_interior_scroll: bool,
     ancestor_input_blocked: bool,
     path_buf: &mut String,
-    expected: Option<&ExpectedFocusedInput>,
+    expected_focused_input: Option<&str>,
     matched_expected: &mut bool,
 ) -> Option<RetainedFallbackReason> {
     let prev_len = path_buf.len();
-    if expected.is_some() {
+    if expected_focused_input.is_some() {
         super::super::path::push_segment(path_buf, el.key.as_deref(), child_idx);
     }
     let result = (|| {
@@ -210,7 +144,7 @@ fn el_splice_blocker_inner(
             }
             self_input_blocked |= c.a11y.secure || c.focus.disabled;
             if let Some(inp) = c.input.as_deref() {
-                let Some(exp) = expected else {
+                let Some(exp_path) = expected_focused_input else {
                     return Some(RetainedFallbackReason::FocusOrIme);
                 };
                 if self_input_blocked
@@ -219,8 +153,7 @@ fn el_splice_blocker_inner(
                     || inp.edit.is_secure()
                     || inp.edit.is_composing()
                     || *matched_expected
-                    || path_buf.as_str() != exp.path
-                    || !inp.edit.matches_history(&exp.history)
+                    || path_buf.as_str() != exp_path
                 {
                     return Some(RetainedFallbackReason::FocusOrIme);
                 }
@@ -237,7 +170,11 @@ fn el_splice_blocker_inner(
             if (c.virtual_estimate.is_some() || c.virtual_rows.is_some()) && !has_interior_scroll {
                 return Some(RetainedFallbackReason::UnsupportedSubtree);
             }
-            if expected.is_some() && (c.virtual_estimate.is_some() || c.virtual_rows.is_some() || c.virtual_items.is_some()) {
+            if expected_focused_input.is_some()
+                && (c.virtual_estimate.is_some()
+                    || c.virtual_rows.is_some()
+                    || c.virtual_items.is_some())
+            {
                 return Some(RetainedFallbackReason::FocusOrIme);
             }
             own_scroll = c.scroll.is_some();
@@ -256,7 +193,7 @@ fn el_splice_blocker_inner(
             if shared.has_retained {
                 return Some(RetainedFallbackReason::NestedRetained);
             }
-            if shared.focused_input && expected.is_none() {
+            if shared.focused_input && expected_focused_input.is_none() {
                 return Some(RetainedFallbackReason::FocusOrIme);
             }
             if shared.has_portal || shared.has_overlay_target {
@@ -270,7 +207,7 @@ fn el_splice_blocker_inner(
                     child_scroll,
                     self_input_blocked,
                     path_buf,
-                    expected,
+                    expected_focused_input,
                     matched_expected,
                 ) {
                     return Some(reason);
@@ -284,7 +221,7 @@ fn el_splice_blocker_inner(
                 child_scroll,
                 self_input_blocked,
                 path_buf,
-                expected,
+                expected_focused_input,
                 matched_expected,
             ) {
                 return Some(reason);
@@ -301,7 +238,6 @@ pub(super) fn repair_child_keys(
     parent_path: &str,
     key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) {
-    set_active_splice_region(parent_path);
     if crate::input::key_diagnostics::clean(child) {
         return;
     }

@@ -504,7 +504,10 @@ impl RuntimeCore {
                                     }
                                 }
                                 KeptDotKind::Ca(cand) => {
-                                    if cand.after_instance >= p.base_end {
+                                    if cand.after_instance > p.base_end
+                                        || (cand.after_instance == p.base_end
+                                            && (old_len > 0 || kd.node > p.node_idx))
+                                    {
                                         cand.after_instance =
                                             (cand.after_instance as isize + delta) as usize;
                                     }

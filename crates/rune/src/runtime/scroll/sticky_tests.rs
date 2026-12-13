@@ -951,7 +951,14 @@ fn indexed_anchor_keeps_and_finish_keeps_parity_with_retained_and_growth() {
     let off0 = rt.scroll.scrolls[&rt.node("vp").unwrap().id].offset;
     assert!((off0 - 160.0).abs() < 1.0);
 
-    // 1. Unrelated RetainedRegion splice skips anchor capture and preserves scroll offset.
+    let settle = |rt: &mut Runtime<AnchorRetainedState>, dt: f64| {
+        let frames = (2.0 / dt).ceil() as usize;
+        for _ in 0..frames {
+            rt.frame(dt);
+        }
+    };
+
+    // 1. Unrelated RetainedRegion splice preserves scroll offset and releases any resting keep.
     rt.update_retained(|s, tx| {
         s.badge_tick = 1;
         tx.instant();

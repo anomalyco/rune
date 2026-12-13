@@ -775,6 +775,66 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
         fresh.frame(DT);
         assert_instances_bit_identical(&rt, &fresh, "post-shift copy frame with kept DotCycle");
     }
+
+    // Zero-length shape growing immediately AFTER a CA DotCycle (sharing `after_instance == base_end`)
+    // must NOT shift the preceding CA candidate's `after_instance`.
+    fn after_ca_view(s: &State, _: &mut Cx<State>) -> El {
+        let extra = Rc::clone(&s.extra_bar);
+        col()
+            .key("root")
+            .size(180.0, 80.0)
+            .fill(BG)
+            .child(
+                el().key("dc-before")
+                    .size(16.0, 16.0)
+                    .pixel_snap(false)
+                    .dot_cycle(DotCycle {
+                        view: 16.0,
+                        color: Color::WHITE,
+                        fps: 30.0,
+                        dots: DOTS,
+                        essential: false,
+                    }),
+            )
+            .child(el().key("zero-after").size(120.0, 24.0).shape_with_rev(
+                Rc::clone(&s.rev),
+                move |[_w, h], _, sh| {
+                    if extra.get() {
+                        sh.rect([40.0, 0.0, 12.0, h], BAR_A)
+                    } else {
+                        sh
+                    }
+                },
+            ))
+    }
+    let rev_z = Rc::new(Cell::new(0u64));
+    let extra_z = Rc::new(Cell::new(false));
+    let mut rt_z = Runtime::new(
+        State { rev: Rc::clone(&rev_z), extra_bar: Rc::clone(&extra_z) },
+        after_ca_view,
+        (180.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_z.core_mut().paint.set_native_dot_cycles(true);
+    rt_z.core_mut().set_paint_keep_force_copy(true);
+    rt_z.frame(0.0);
+    let before_after_inst = match &rt_z.core().paint.keep.dot_cycles[0].kind {
+        crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind::Ca(c) => c.after_instance,
+        _ => panic!("expected CA dot_cycle candidate"),
+    };
+    extra_z.set(true);
+    rev_z.set(1);
+    assert!(rt_z.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt_z.core().last_repaint_spliced());
+    let after_after_inst = match &rt_z.core().paint.keep.dot_cycles[0].kind {
+        crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind::Ca(c) => c.after_instance,
+        _ => panic!("expected CA dot_cycle candidate"),
+    };
+    assert_eq!(
+        after_after_inst, before_after_inst,
+        "zero-length shape growing after CA DotCycle must not shift preceding after_instance"
+    );
+    rt_z.frame(DT);
 }
 
 #[test]
