@@ -446,6 +446,13 @@ impl RetainedState {
         }
     }
 
+    /// Whether non-scroll partial-damage arming is suppressed while unfocused (no retained
+    /// texture allocated). Unfocused scroll-blit arming (`ArmScroll`) remains allowed.
+    #[inline]
+    pub fn is_suppressed_unfocused(&self) -> bool {
+        matches!(self, Self::ColdUnfocused { .. } | Self::PrimingUnfocused { .. } | Self::PrimedUnfocused { .. })
+    }
+
     /// Whether the window has been continuously unfocused for at least
     /// [`UNFOCUSED_RETAINED_RELEASE_AFTER`] (`2 s`).
     #[inline]
@@ -519,12 +526,7 @@ impl RetainedState {
     ) -> (RetainedEffect, Option<Retained>) {
         match event {
             RetainedEvent::Arm { spec, armed_pixels } => {
-                if matches!(
-                    self,
-                    Self::ColdUnfocused { .. }
-                        | Self::PrimingUnfocused { .. }
-                        | Self::PrimedUnfocused { .. }
-                ) {
+                if self.is_suppressed_unfocused() {
                     return (RetainedEffect::None, None);
                 }
                 if let Some(since) = self.unfocused_since()
@@ -744,8 +746,8 @@ impl RetainedState {
     }
 
     /// Advances the idle counter on an allocated ping-pong scroll backing texture after a
-    /// non-scroll partial frame, retiring it once [`super::SCROLL_BACK_IDLE_FRAMES`] consecutive
-    /// non-scroll frames have elapsed.
+    /// non-scroll armed draw (partial or whole catch-up), retiring it once
+    /// [`super::SCROLL_BACK_IDLE_FRAMES`] consecutive non-scroll frames have elapsed.
     #[inline]
     pub fn tick_scroll_back_idle(&mut self) -> Option<super::scroll_blit::ScrollBack> {
         let (r, _) = self.as_allocated_mut()?;

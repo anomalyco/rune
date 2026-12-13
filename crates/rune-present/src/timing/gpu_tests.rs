@@ -42,6 +42,7 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
         "new size, colour or swap chain",
         "scroll",
         "scroll blit",
+        "unfocused",
     ] {
         r.record_reason(reason);
     }
@@ -52,12 +53,12 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     assert_eq!(r.reordered, 1);
     assert_eq!(r.layer_or_effect, 4);
     assert_eq!(r.surface_forces_whole, 11);
-    assert_eq!(r.kept_behind_or_init, 11);
+    assert_eq!(r.kept_behind_or_init, 12);
     assert_eq!(r.glyph_atlas, 4);
     assert_eq!(r.image, 1);
     assert_eq!(r.retained_pose, 2);
     assert_eq!(r.other, 1);
-    assert_eq!(r.total(), 39);
+    assert_eq!(r.total(), 40);
 
     let mut next = r;
     next.record_reason("most of it changed");
@@ -84,6 +85,11 @@ fn damage_whole_reasons_buckets_area_gates_as_most_changed_and_tbdr_size_as_surf
     assert_eq!(r.most_changed, 2);
     assert_eq!(r.surface_forces_whole, 1);
     assert_eq!(r.total(), 3);
+
+    r.record_reason("unfocused");
+    assert_eq!(r.kept_behind_or_init, 1);
+    assert_eq!(r.surface_forces_whole, 1);
+    assert_eq!(r.total(), 4);
 }
 
 #[test]
