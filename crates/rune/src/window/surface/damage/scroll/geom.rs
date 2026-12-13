@@ -12,7 +12,7 @@ use crate::render::{
 use super::super::diff::{bounds, clip_bounds, intersect_rect};
 
 /// Antialiasing safety margin in device pixels.
-const AA_MARGIN: f32 = 1.0;
+pub(super) const AA_MARGIN: f32 = 1.0;
 
 #[inline]
 pub(super) fn words(i: &Instance) -> &[u32; INSTANCE_WORDS] {
@@ -20,7 +20,7 @@ pub(super) fn words(i: &Instance) -> &[u32; INSTANCE_WORDS] {
 }
 
 #[inline]
-fn all_finite(v: [f32; 4]) -> bool {
+pub(super) fn all_finite(v: [f32; 4]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && v[3].is_finite()
 }
 
@@ -320,17 +320,6 @@ pub(super) fn hash_noclip(i: &Instance) -> u64 {
     h
 }
 
-/// FNV-1a hash of a flat opaque `Kind::Rect`'s non-`rect` style (`radii`, `fill`, `border`,
-/// `params`, `uv`, `clip`, `fade`).
-#[inline]
-pub(super) fn hash_flat_style(i: &Instance) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &w in &words(i)[4..] {
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 /// Whether `new_inst` is `old_inst` with every geometric point translated by `(dx, dy)` (clip
 /// excluded), bit for bit.
 #[inline]
@@ -354,14 +343,6 @@ pub(super) fn moved_by(new_inst: &Instance, old_inst: &Instance, dx: i32, dy: i3
                 || k == word::CLIP_Y1
                 || wa[k] == ws[k]
         })
-}
-
-/// Whether every clip edge of `a` either stayed equal to `b` or shifted by `(dx, dy)`.
-#[inline]
-pub(super) fn clip_edges_compatible(a: [f32; 4], b: [f32; 4], dx: i32, dy: i32) -> bool {
-    let (fdx, fdy) = (dx as f32, dy as f32);
-    let ok = |ae: f32, be: f32, d: f32| ae == be || ae == be + d;
-    ok(a[0], b[0], fdx) && ok(a[1], b[1], fdy) && ok(a[2], b[2], fdx) && ok(a[3], b[3], fdy)
 }
 
 #[inline]

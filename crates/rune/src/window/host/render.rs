@@ -552,7 +552,7 @@ pub(super) fn prepare_window_render(
                             &rt.instances,
                             blit,
                             &draw,
-                            rt.clear_color(),
+                            rt.clear_color_for([size.0 as f32, size.1 as f32]),
                             size,
                             l.config.format,
                             copy_dst,

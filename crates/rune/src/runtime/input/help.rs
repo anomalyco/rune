@@ -169,11 +169,29 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn help_occluders(&self) -> &[Option<crate::runtime::Occluder>; 2] { &self.help.drawn_surfaces }
 
+    /// Remaining seconds in an active tooltip fade-in or fade-out, or `None` when settled.
+    #[inline]
+    fn tooltip_fade_remaining(&self, clock: f64, fade: [f64; 2]) -> Option<f64> {
+        let opening = match self.help.state {
+            Tip::Open { since, .. } if clock < since + fade[0] => Some(since + fade[0] - clock),
+            _ => None,
+        };
+        let leaving = self
+            .help
+            .leaving
+            .as_ref()
+            .and_then(|(_, at)| (clock < *at + fade[1]).then_some(*at + fade[1] - clock));
+        match (opening, leaving) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
     /// The open tooltip fades in, or a closed one fades out, so frames keep coming.
     #[inline]
     fn tooltip_fading(&self, clock: f64, fade: [f64; 2]) -> bool {
-        let opening = matches!(self.help.state, Tip::Open { since, .. } if clock < since + fade[0]);
-        opening || self.help.leaving.as_ref().is_some_and(|(_, at)| clock < at + fade[1])
+        self.tooltip_fade_remaining(clock, fade).is_some()
     }
 
     /// Next wake deadline on the runtime clock for a waiting tooltip, or `None`.
@@ -264,7 +282,8 @@ impl RuntimeCore {
 
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
     pub(in crate::runtime) fn tooltip_waiting(&self) -> bool {
-        self.pointer.tooltip_waiting(self.clock, self.help_look().fade)
+        let fade = if self.reduced_motion { [0.0; 2] } else { self.help_look().fade };
+        self.pointer.tooltip_waiting(self.clock, fade)
     }
 
     /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` / `TextHelp::delay` when set.
@@ -619,7 +638,11 @@ impl RuntimeCore {
                 }
             }
         }
-        if self.pointer.tooltip_fading(self.clock, look.fade) { self.schedule_wakes([std::time::Duration::ZERO]); }
+        if motion
+            && let Some(remaining) = self.pointer.tooltip_fade_remaining(self.clock, look.fade)
+        {
+            self.wake_for_clock(self.clock + remaining.min(crate::frame::clock::RESUME_STEP));
+        }
     }
 }
 

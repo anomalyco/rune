@@ -356,3 +356,121 @@ fn help_changes_and_over_ref_match_element_link_forced_and_suppressed_transition
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row A tip"));
     assert!(!rt.core().help_changes());
 }
+
+#[test]
+fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_atlas_churn() {
+    use crate::render::KIND_GLYPH;
+    use crate::text::outline::{Emit, Support};
+    use crate::FontSmoothing;
+
+    fn fading_view(reduced: &bool, cx: &mut Cx<bool>) -> El {
+        cx.reduced_motion(*reduced);
+        cx.help_look(HelpLook::system(true).delay(0.5).fade(0.15, 0.15, 0.96));
+        col()
+            .size(400.0, 200.0)
+            .child(el().key("btn").size(160.0, 32.0).help("Fade outline tooltip"))
+    }
+
+    let mut rt = Runtime::new(false, fading_view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    rt.text.atlas.outlines.set_support(Support::Drawn);
+    assert!(rt.text.draws_outlines(), "WindfoilChromium + Support::Drawn must draw outlines");
+    rt.frame(0.0);
+
+    // Rest on the button past the 0.5 s delay so the tooltip starts its scaled fade-in.
+    rt.pointer_move(40.0, 16.0);
+    rt.frame(0.01);
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Fade outline tooltip"));
+
+    let atlas_before_fade = rt.text.atlas.rasterized();
+    let commits_before_fade = rt.commit.commits;
+
+    // Mid fade-in frames (scale in 0.96..1.0): outline glyphs only, zero glyph_atlas churn,
+    // zero view commits, and motion-only wakes (no Duration::ZERO poll timer).
+    for step in 1..=8 {
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.text.emit(), Emit::Atlas, "step {step}: draw_tip_text must restore Emit");
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!glyphs.is_empty(), "step {step}: fading tooltip must emit glyphs");
+        assert!(
+            glyphs.iter().all(|g| g.radii[3] > 0.0),
+            "step {step}: scaled tooltip fade (k != 1.0) must emit outline glyphs",
+        );
+        assert_eq!(
+            rt.text.atlas.rasterized(),
+            atlas_before_fade,
+            "step {step}: scaled tooltip fade must not allocate single-use glyph_atlas masks",
+        );
+        assert_eq!(
+            rt.commit.commits, commits_before_fade,
+            "step {step}: tooltip fade must not trigger app view commits",
+        );
+        assert!(
+            rt.frame.wake_deadlines().is_empty(),
+            "step {step}: tooltip fade must not insert unkeyed Duration::ZERO poll timers",
+        );
+        assert_eq!(
+            rt.core().poll_wake_deadline(),
+            None,
+            "step {step}: tooltip fade must keep poll_wake_deadline clear",
+        );
+        let motion_due = rt
+            .core()
+            .motion
+            .loop_wake()
+            .map(|w| w.0)
+            .unwrap_or_else(|| panic!("step {step}: active tooltip fade must arm motion wake"));
+        assert!(
+            motion_due > rt.clock && motion_due <= rt.clock + crate::frame::clock::RESUME_STEP + 1e-6,
+            "step {step}: tooltip fade wake {motion_due} must stay bounded to one frame step",
+        );
+        assert_eq!(rt.wake_deadline(), Some(motion_due));
+    }
+
+    // Finish fade-in: k == 1.0 lands on crisp atlas masks and clears all wakes.
+    rt.frame(0.20);
+    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!settled_glyphs.is_empty());
+    assert!(
+        settled_glyphs.iter().all(|g| g.radii[3] == 0.0),
+        "settled tooltip (k == 1.0) must land back on Emit::Atlas masks",
+    );
+    assert_eq!(rt.core().poll_wake_deadline(), None);
+    assert_eq!(rt.core().motion.loop_wake(), None);
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Dismiss to start scaled fade-out: again outline glyphs only, zero atlas churn, no poll wake.
+    let atlas_before_out = rt.text.atlas.rasterized();
+    let commits_before_out = rt.commit.commits;
+    rt.core_mut().dismiss_help();
+    rt.frame(0.05);
+    let out_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!out_glyphs.is_empty(), "fading-out tooltip must still emit glyphs");
+    assert!(
+        out_glyphs.iter().all(|g| g.radii[3] > 0.0),
+        "scaled tooltip fade-out (k != 1.0) must emit outline glyphs",
+    );
+    assert_eq!(rt.text.atlas.rasterized(), atlas_before_out);
+    assert_eq!(rt.commit.commits, commits_before_out);
+    assert!(rt.frame.wake_deadlines().is_empty());
+    assert_eq!(rt.core().poll_wake_deadline(), None);
+    assert!(rt.core().motion.loop_wake().is_some());
+
+    // Finish fade-out: wakes clear completely.
+    rt.frame(0.20);
+    assert_eq!(rt.wake_deadline(), None);
+    assert!(!rt.core().tooltip_waiting());
+
+    // Reduced motion: opens at full scale with zero fade wakes armed.
+    let mut reduced = Runtime::new(true, fading_view, (400.0, 200.0), Env::new(true, 1.0));
+    reduced.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    reduced.text.atlas.outlines.set_support(Support::Drawn);
+    reduced.frame(0.0);
+    reduced.pointer_move(40.0, 16.0);
+    reduced.frame(0.01);
+    reduced.frame(0.50);
+    assert_eq!(reduced.help_tooltip().map(|(t, _)| t), Some("Fade outline tooltip"));
+    assert_eq!(reduced.wake_deadline(), None, "reduced motion must not arm tooltip fade wakes");
+    assert!(!reduced.core().tooltip_waiting());
+}
