@@ -339,6 +339,7 @@ pub(super) fn resize_capture_target(
     state.finish_readbacks(sink)?;
     state.wp = new_wp;
     state.hp = new_hp;
+    state.target_rendered_frame = None;
     state.shutter_accum.clear();
     let args = state.args;
     if let Some(g) = state.gpu.as_mut() {
@@ -350,6 +351,8 @@ pub(super) fn resize_capture_target(
         g.alpha = win.transparent.then(|| {
             crate::render::surface_alpha::AlphaSurface::new(&g.gpu.device, g.target_format, (new_wp, new_hp))
         });
+    } else if let Some(c) = state.cpu.as_mut() {
+        c.resize(win.size, scale, new_wp, new_hp, args)?;
     }
     Ok(())
 }
@@ -383,6 +386,8 @@ pub(super) fn rebind_capture_target(
     let has_comp = win.app.has_compositor();
     state.size = win.size;
     state.transparent = win.transparent;
+    state.cpu_first = win.effective_cpu_first();
+    state.target_rendered_frame = None;
     state.limits = win.limits;
     state.frame_anim = win.frame_anim;
     state.idle = win.idle;
@@ -396,9 +401,19 @@ pub(super) fn rebind_capture_target(
         Some(&win.key),
     );
     state.reports.set_refresh(Some(fps));
-    let need_gpu = new_gpu_sink.is_some() || sink.has_sink() || has_comp || new_initial_gpu.is_some();
-    if state.gpu.is_none() && need_gpu {
-        state.ensure_gpu(win.app.as_mut(), new_initial_gpu, new_gpu_sink)?;
+    let need_hard_gpu = new_gpu_sink.is_some() || has_comp || new_initial_gpu.is_some();
+    if state.gpu.is_none() && need_hard_gpu {
+        state.cpu = None;
+        state.ensure_gpu_with_policy(win.app.as_mut(), new_initial_gpu, new_gpu_sink, true)?;
+    } else if state.gpu.is_none() && state.cpu.is_none() && sink.has_sink() {
+        state.ensure_pixel_backend(win.app.as_mut())?;
+    } else if let Some(c) = state.cpu.as_mut() {
+        let (new_wp, new_hp) = dims_px(win.size, scale);
+        state.wp = new_wp;
+        state.hp = new_hp;
+        c.resize(win.size, scale, new_wp, new_hp, args)?;
+        c.forget();
+        c.attach_runtime(win.app.rt_mut());
     } else if state.gpu.is_some() {
         state.finish_readbacks(sink)?;
         let (new_wp, new_hp) = {

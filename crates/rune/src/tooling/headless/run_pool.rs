@@ -6,6 +6,8 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     static HEADLESS_GPU_INITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HEADLESS_CPU_INITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HEADLESS_RASTER_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -16,6 +18,26 @@ pub(super) fn note_headless_gpu_init() {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn headless_gpu_init_count() -> usize {
     HEADLESS_GPU_INITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn note_headless_cpu_init() {
+    HEADLESS_CPU_INITS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn headless_cpu_init_count() -> usize {
+    HEADLESS_CPU_INITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn note_headless_raster_frame() {
+    HEADLESS_RASTER_FRAMES.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn headless_raster_frame_count() -> usize {
+    HEADLESS_RASTER_FRAMES.with(std::cell::Cell::get)
 }
 
 /// Whether a headless run is a `--tree`-only structure run that can bypass GPU adapter, device,
@@ -102,18 +124,42 @@ pub(super) fn run_headless_pool(
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
     let rt_srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
+    let cpu_first = cap_win
+        .or_else(|| pool.windows.first())
+        .map_or(crate::CpuFirst::Auto, HostedWindow::effective_cpu_first);
+    let is_hdr = gpu_sink.as_ref().is_some_and(|d| {
+        d.encode().is_hdr()
+            || d.requested_format().is_some_and(crate::tooling::record::is_high_depth_format)
+    });
+    let cpu_eligible = frame::headless_cpu_eligible(
+        has_any_comp,
+        gpu_sink.is_some(),
+        initial_gpu.is_some(),
+        args.cpu_boot.is_some(),
+        is_hdr,
+    );
 
-    let (gpu_state, init_ms, (wp, hp)) = if skip_gpu_upfront(
+    let (gpu_state, cpu_state, init_ms, (wp, hp)) = if skip_gpu_upfront(
         &args,
         has_sink,
         gpu_sink.is_some(),
         has_any_comp,
         initial_gpu.is_some(),
     ) {
-        (None, 0.0, dims_px(size, scale))
+        (None, None, 0.0, dims_px(size, scale))
+    } else if cpu_eligible && cpu_first == crate::CpuFirst::Only {
+        let t0 = crate::time::now();
+        let (cpu_state, (wp, hp)) = frame::HeadlessCpu::try_new(size, scale, &args)
+            .map_err(StartError::Headless)?;
+        if let Some(cap) = pool.capture {
+            cpu_state.attach_runtime(pool.windows[cap].app.rt_mut());
+        }
+        (None, Some(cpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
     } else {
         let t0 = crate::time::now();
-        let (gpu_state, srgb_blend, (wp, hp)) = frame::HeadlessGpu::try_new(
+        let allow_fallback_to_cpu = cpu_eligible && cpu_first != crate::CpuFirst::Off;
+        let allow_software_gl = frame::allow_headless_software_gl(allow_fallback_to_cpu);
+        match frame::HeadlessGpu::try_new_with_policy(
             initial_gpu,
             features,
             gpu_sink,
@@ -122,14 +168,27 @@ pub(super) fn run_headless_pool(
             scale,
             transparent,
             &args,
-        )
-        .map_err(StartError::Headless)?;
-        if let Some(cap) = pool.capture {
-            let rt = pool.windows[cap].app.rt_mut();
-            rt.set_srgb_blend(srgb_blend);
-            gpu_state.renderer.attach_text(&mut rt.text.atlas);
+            allow_software_gl,
+        ) {
+            Ok((gpu_state, srgb_blend, (wp, hp))) => {
+                if let Some(cap) = pool.capture {
+                    let rt = pool.windows[cap].app.rt_mut();
+                    rt.set_srgb_blend(srgb_blend);
+                    gpu_state.renderer.attach_text(&mut rt.text.atlas);
+                }
+                (Some(gpu_state), None, t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
+            }
+            Err(gpu_err) if allow_fallback_to_cpu && !allow_software_gl => {
+                let (cpu_state, (wp, hp)) = frame::HeadlessCpu::try_new(size, scale, &args)
+                    .map_err(StartError::Headless)?;
+                frame::report_headless_cpu_fallback(&gpu_err);
+                if let Some(cap) = pool.capture {
+                    cpu_state.attach_runtime(pool.windows[cap].app.rt_mut());
+                }
+                (None, Some(cpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
+            }
+            Err(gpu_err) => return Err(StartError::Headless(gpu_err)),
         }
-        (Some(gpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
     };
     let writer = crate::tooling::record::Writer::new((wp, hp));
 
@@ -210,7 +269,10 @@ pub(super) fn run_headless_pool(
         tree_frames: tree_frames.clone(),
         dt, virtual_clock_s: 0.0, shutter_accum: shutter::ShutterAccumulator::new(),
         desktop: &desktop,
+        cpu_first,
         gpu: gpu_state,
+        cpu: cpu_state,
+        target_rendered_frame: None,
         gpu_only_frames: 0,
         reports,
         trace,
@@ -352,6 +414,8 @@ pub(super) fn run_headless_pool(
             }
             if let Some(g) = state.gpu.as_mut() && let Some((ov, _)) = g.overlay.as_mut() {
                 feed_keycap_overlay(ov, e, x, y);
+            } else if let Some(c) = state.cpu.as_mut() && let Some(ov) = c.overlay.as_mut() {
+                feed_keycap_overlay(ov, e, x, y);
             }
             pool.drain_opened(&args, &desktop, Some(k), false)?;
         }
@@ -423,7 +487,8 @@ pub(super) fn run_headless_pool(
                     state: &mut state, app: win.app.as_mut(), shared_core: &win.shared_core,
                     shortcuts: &win.shortcuts, menus: &mut win.menus, deliver: &mut deliver,
                     k, first_frame, real_t, frame_start, script_had_events: next_ev != script_before,
-                    requested_place, want_pixels: false, first_pixels: false, encoded_stamp: None, frame_scope,
+                    requested_place, want_pixels: false, first_pixels: false, encoded_stamp: None,
+                    pending_cpu_frame: None, frame_scope,
                     #[cfg(feature = "frame-profile")] fp_alloc0: alloc0,
                     #[cfg(feature = "frame-profile")] fp_commits0: commits0,
                     #[cfg(feature = "frame-profile")] fp_cpu0: cpu0,

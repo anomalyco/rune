@@ -61,6 +61,7 @@ pub(crate) struct HostedWindow {
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) menus: crate::native_menu::MenuGuard,
     pub(super) transparent: bool,
+    pub(super) cpu_first: crate::CpuFirst,
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) app_options: crate::WindowOptions,
     pub(super) keep_running: bool,
@@ -148,7 +149,7 @@ impl HostedWindow {
         let transparent = options.transparent;
         let on_top = options.always_on_top;
         app.window_options = options.clone();
-        let (chrome, titlebar, fit_height, resize_anchor, color_scheme) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme);
+        let (chrome, titlebar, fit_height, resize_anchor, color_scheme, cpu_first) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme, app.cpu_first);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
         let initial_gpu = app.gpu.take().map(Arc::new);
         let (frame_sink, gpu_frame_sink) = (app.frame_sink.take(), app.gpu_frame_sink.take());
@@ -238,6 +239,7 @@ impl HostedWindow {
             shortcuts,
             menus,
             transparent,
+            cpu_first,
             resize_anchor,
             app_options: options,
             keep_running,
@@ -269,6 +271,10 @@ impl HostedWindow {
         #[cfg(not(target_arch = "wasm32"))] if self.start_overlay_on_desktop(desktop) { return; }
         let opened = desktop.open_at(self.app_options.position, self.size);
         self.app.rt_mut().set_window_origin((opened[0], opened[1]));
+    }
+
+    pub(super) fn effective_cpu_first(&self) -> crate::CpuFirst {
+        self.cpu_first.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref())
     }
 
     pub(super) fn visible(&self) -> bool { self.life.shown() }

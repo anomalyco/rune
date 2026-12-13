@@ -75,7 +75,6 @@ pub(super) fn write(
 pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPool, k: usize) -> Result<(), String> {
     if k >= state.snap_frame || state.args.at.is_some() || state.args.at_mark.is_some() { return Ok(()); }
     let Some(cap) = pool.capture else { return Ok(()) };
-    let rt = pool.windows[cap].app.rt();
     if let Some(path) = &state.args.snap {
         let mut px = if state.active_shutter().is_some()
             && state.shutter_accum.sample_count() > 0
@@ -83,12 +82,9 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
         {
             state.shutter_accum.resolve_srgb_rgba8()
         } else {
-            let g = state.gpu.as_ref().ok_or_else(|| "internal error: --snap requires GPU resources".to_owned())?;
-            let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
-            g.target.copy(&mut encoder);
-            g.gpu.queue.submit([encoder.finish()]);
-            crate::tooling::record::decode_readback_to_srgb_rgba8(g.target.read(&g.gpu.device), g.target_format, g.alpha.is_none())
+            state.capture_last_frame_srgb_rgba8(&mut pool.windows[cap], k)?
         };
+        let rt = pool.windows[cap].app.rt();
         if state.args.chrome_overlay
             && let Some(lights) = rt.headless_chrome_current().traffic_light_rects_in(state.size.0, crate::labels::rtl())
         {
@@ -100,6 +96,7 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
         crate::render::write_png(path, rect[2], rect[3], &crate::tooling::crop::crop(&px, state.wp, rect))
             .map_err(|e| crate::tooling::path_error(path, &e))?;
     }
+    let rt = pool.windows[cap].app.rt();
     if let Some(path) = &state.args.tree {
         let mut tree = crate::tooling::tree_json_core(rt, k as f64 * state.dt);
         if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }

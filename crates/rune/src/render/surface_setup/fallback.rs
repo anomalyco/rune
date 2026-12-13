@@ -33,6 +33,7 @@ impl Gpu {
             crate::gpu::pick::compositor_pci(),
             wanted,
             translucent,
+            true,
             &mut make_surface,
             &mut fallback,
             |s| Some(s),
@@ -50,14 +51,16 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
-        Self::for_surface_setup_from_policy(early, true, wanted, translucent, make_surface, setup)
+        Self::for_surface_setup_from_policy(early, true, wanted, translucent, true, make_surface, setup)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::render) fn for_surface_setup_from_policy<'w, T>(
         early: Option<(Gpu, Renderer)>,
         allow_fallback: bool,
         wanted: wgpu::Features,
         translucent: bool,
+        allow_software_gl: bool,
         mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
@@ -123,6 +126,7 @@ impl Gpu {
             true,
             wanted,
             translucent,
+            allow_software_gl,
             make_surface,
             setup,
         )
@@ -136,11 +140,12 @@ impl Gpu {
         allow_stale_refresh: bool,
         wanted: wgpu::Features,
         translucent: bool,
+        allow_software_gl: bool,
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
         gpu_events::starting();
-        let fallback = Self::instance_fallback(&instance);
+        let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
         let policy_override = (!allow_fallback).then_some(crate::gpu::fallback::Policy::Pinned);
         let (gpu, surface, value) = Self::try_setup_on_with_fallback_inner(
             instance,
@@ -149,6 +154,7 @@ impl Gpu {
             !allow_stale_refresh,
             wanted,
             translucent,
+            allow_software_gl,
             make_surface,
             fallback,
             |s| Some(s),
@@ -180,6 +186,7 @@ impl Gpu {
             false,
             wanted,
             translucent,
+            true,
             make_surface,
             fallback_instance,
             surface_ref,
@@ -188,13 +195,14 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_setup_on_with_fallback_inner<S, T>(
+    pub(super) fn try_setup_on_with_fallback_inner<S, T>(
         mut instance: wgpu::Instance,
         mut surface: S,
         policy_override: Option<crate::gpu::fallback::Policy>,
         mut refreshed_stale: bool,
         wanted: wgpu::Features,
         translucent: bool,
+        allow_software_gl: bool,
         mut make_surface: impl FnMut(&wgpu::Instance) -> Result<S, String>,
         mut fallback_instance: impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
         surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
@@ -206,7 +214,14 @@ impl Gpu {
         loop {
             let mut slot = Some(surface);
             let picked = Self::pick_first_adapter_for_setup(
-                &mut instance, &mut slot, &mut tried_linux_gl, policy_override, translucent, &mut make_surface, &surface_ref,
+                &mut instance,
+                &mut slot,
+                &mut tried_linux_gl,
+                policy_override,
+                translucent,
+                allow_software_gl,
+                &mut make_surface,
+                &surface_ref,
             );
             let (adapter, policy, compositor) = match picked {
                 Ok(picked) => {
@@ -230,7 +245,7 @@ impl Gpu {
                     }
                     let allow_widen = policy_override != Some(Policy::Pinned)
                         && Self::env_fallback_policy() == Policy::Automatic;
-                    if !widened && let Some(next) = fallback_instance(err.kind, allow_widen, &err.message) {
+                    if !widened && !tried_linux_gl && let Some(next) = fallback_instance(err.kind, allow_widen, &err.message) {
                         widened = true;
                         instance = match next {
                             InstanceFallback::Widen(inst) | InstanceFallback::SwitchBackend(inst) => inst,
@@ -307,6 +322,7 @@ impl Gpu {
                         compositor,
                         wanted,
                         translucent,
+                        allow_software_gl,
                         &mut make_surface,
                         &mut chain_fallback,
                         &surface_ref,
@@ -344,11 +360,14 @@ impl Gpu {
         compositor: Option<String>,
         wanted: wgpu::Features,
         translucent: bool,
+        allow_software_gl: bool,
         make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<S, String>,
         fallback_instance: &mut impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
         surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
         setup: &mut impl FnMut(&Gpu, &S) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, S, T), SurfaceSetupError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = allow_software_gl;
         use crate::gpu::fallback::{self, Candidate, Decision, Effect, Event, Failure, Policy, State};
         let surface = match pending_surface.take() {
             Some(surface) => surface,
@@ -462,6 +481,15 @@ impl Gpu {
                                 compositor.as_deref(),
                                 translucent,
                             );
+                            #[cfg(target_os = "linux")]
+                            let ordered: Vec<usize> = if !allow_software_gl {
+                                ordered
+                                    .into_iter()
+                                    .filter(|&i| !(candidates[i].backend == wgpu::Backend::Gl && candidates[i].is_software()))
+                                    .collect()
+                            } else {
+                                ordered
+                            };
                             pending_surface = Some(surface);
                             state = State::need_fallbacks(message);
                             next_event = Some(Event::Candidates(ordered));
