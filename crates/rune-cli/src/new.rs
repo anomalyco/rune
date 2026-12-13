@@ -234,23 +234,22 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     fs::create_dir_all(&src_dir)
         .map_err(|err| error_fmt(format_args!("failed to create {}: {err}", src_dir.display())))?;
 
-    let raw_title = display_title(&pkg_name);
-    let title = if raw_title.is_empty() {
-        pkg_name.as_str()
-    } else {
-        raw_title.as_str()
-    };
-
     write_file(&target_dir.join("Cargo.toml"), &manifest)?;
     write_file(&target_dir.join("rune.toml"), &render_rune_toml(&pkg_name))?;
     if let Some(android_manifest) = android_manifest {
+        let raw_title = display_title(&pkg_name);
+        let title = if raw_title.is_empty() {
+            pkg_name.as_str()
+        } else {
+            raw_title.as_str()
+        };
         write_file(&src_dir.join("app.rs"), &render_shared_app_rs(title))?;
         write_file(&src_dir.join("view.rs"), RENDER_ANDROID_VIEW_RS)?;
         write_file(&src_dir.join("main.rs"), RENDER_ANDROID_MAIN_RS)?;
         write_file(&src_dir.join("lib.rs"), RENDER_ANDROID_LIB_RS)?;
         write_file(&target_dir.join("AndroidManifest.xml"), &android_manifest)?;
     } else {
-        let main_rs = render_main_rs(title);
+        let main_rs = render_main_rs(&display_title(&pkg_name));
         write_file(&src_dir.join("main.rs"), &main_rs)?;
         write_file(&src_dir.join("view.rs"), RENDER_VIEW_RS)?;
     }
