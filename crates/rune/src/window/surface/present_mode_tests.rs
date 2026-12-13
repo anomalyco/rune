@@ -888,6 +888,11 @@ fn win32_compositor_clock_precedence_latency_and_copy_ring_matrix() {
         "RUNE_VSYNC=0 beats RUNE_WIN32_COMPOSITOR_CLOCK=1"
     );
     assert_eq!(
+        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(true), true, 2, true),
+        AutoVsync,
+        "RUNE_VSYNC=1 beats RUNE_WIN32_COMPOSITOR_CLOCK=1 and must not promote to Mailbox"
+    );
+    assert_eq!(
         resolve_present_mode_with_compositor_clock(dx12, false, true, None, Some(Fifo), Some(false), true, 2, true),
         Fifo,
         "RUNE_PRESENT_MODE beats RUNE_VSYNC and RUNE_WIN32_COMPOSITOR_CLOCK=1"

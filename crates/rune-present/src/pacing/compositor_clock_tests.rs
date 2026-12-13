@@ -139,6 +139,47 @@ fn mixed_refresh_120hz_dwm_throttles_60hz_window_to_60hz_via_target_gap() {
 }
 
 #[test]
+fn mixed_refresh_144hz_dwm_throttles_60hz_window_without_overshoot() {
+    let t0 = clock_now();
+    let dwm_144hz = Duration::from_nanos(1_000_000_000 / 144); // ~6.944 ms
+    let mut pacer = CompositorPacer::new(Some(60.0));
+
+    let (first, _) = pacer.claim(1, false, t0);
+    assert_eq!(first, CompositorAdmission::RestedNow);
+    pacer.note_presented(Some(1), t0 + Duration::from_millis(1));
+
+    // Simulate 1.0 s of 144 Hz DWM ticks (144 ticks after t0): must not overshoot 60 Hz (no 72 FPS).
+    let mut admitted = 0usize;
+    let mut skipped_target_gap = 0usize;
+    for step in 1u64..=144 {
+        let now = t0 + dwm_144hz.saturating_mul(step as u32);
+        let tick_seq = 1 + step;
+        let (adm, _) = pacer.claim(tick_seq, true, now);
+        match adm {
+            CompositorAdmission::Tick { tick_seq } => {
+                assert_eq!(
+                    pacer.evaluate_flip_guard(Some(tick_seq), now),
+                    FlipSequentialDecision::PRESERVING
+                );
+                pacer.note_presented(Some(tick_seq), now + Duration::from_millis(1));
+                admitted += 1;
+            }
+            CompositorAdmission::Wait(CompositorSkip::TargetGap) => {
+                skipped_target_gap += 1;
+            }
+            other => panic!("unexpected admission on 144 Hz step {step}: {other:?}"),
+        }
+    }
+
+    assert!(
+        admitted <= 60,
+        "144 Hz DWM clock on 60 Hz monitor must not exceed 60 presents/sec (got {admitted})"
+    );
+    assert_eq!(admitted, 60, "phase-locked pacer should track 60 Hz cleanly");
+    assert_eq!(skipped_target_gap, 84);
+}
+
+#[test]
 fn quiet_unchanged_display_tick_unclaims_and_stops_immediately_without_coasting() {
     let t0 = clock_now();
     let period = Duration::from_nanos(1_000_000_000 / 60);

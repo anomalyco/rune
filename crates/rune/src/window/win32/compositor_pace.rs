@@ -74,7 +74,6 @@ pub(crate) struct CompositorPaceInner<C: ClockSource> {
     seen_error_seq: u64,
     pending_rollback: Option<CompositorPacerRollback>,
     current_flip_decision: FlipSequentialDecision,
-    current_frame_tick: Option<u64>,
     current_frame_admitted: bool,
     deferred_quiet: bool,
 }
@@ -97,7 +96,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             seen_error_seq: 0,
             pending_rollback: None,
             current_flip_decision: FlipSequentialDecision::PRESERVING,
-            current_frame_tick: None,
             current_frame_admitted: false,
             deferred_quiet: false,
         }
@@ -156,7 +154,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.seen_error_seq = c.error_seq;
         self.pending_rollback = None;
         self.current_flip_decision = FlipSequentialDecision::PRESERVING;
-        self.current_frame_tick = None;
         self.current_frame_admitted = false;
         self.deferred_quiet = false;
     }
@@ -168,7 +165,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.pacer.stop();
         self.pending_rollback = None;
         self.current_flip_decision = FlipSequentialDecision::PRESERVING;
-        self.current_frame_tick = None;
         self.current_frame_admitted = false;
         self.deferred_quiet = false;
     }
@@ -293,7 +289,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         if self.poll_clock_health() || !self.is_enabled_and_usable() {
             self.current_flip_decision = FlipSequentialDecision::FORCE_WHOLE;
             self.current_frame_admitted = false;
-            self.current_frame_tick = None;
             self.pending_rollback = None;
             return CompositorAdmission::Wait(CompositorSkip::Fallback);
         }
@@ -303,7 +298,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             CompositorAdmission::Wait(_) => {
                 self.pending_rollback = None;
                 self.current_frame_admitted = false;
-                self.current_frame_tick = None;
                 if self.pacer.is_active() && !self.ensure_subscribed() {
                     return CompositorAdmission::Wait(CompositorSkip::Fallback);
                 }
@@ -313,7 +307,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             | CompositorAdmission::Tick { .. }
             | CompositorAdmission::UrgentNow => {
                 self.current_flip_decision = self.pacer.evaluate_flip_guard(Some(tick_seq), now);
-                self.current_frame_tick = Some(tick_seq);
                 self.pending_rollback = Some(rollback);
                 self.current_frame_admitted = true;
                 admission
@@ -329,7 +322,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         let _ = self.pacer.take_urgent();
         let tick_seq = self.clock.counters().tick_seq;
         self.current_flip_decision = self.pacer.evaluate_flip_guard(Some(tick_seq), now);
-        self.current_frame_tick = Some(tick_seq);
         self.pending_rollback = None;
         self.current_frame_admitted = true;
     }
@@ -341,19 +333,18 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             self.pacer.unclaim(rollback);
         }
         self.current_frame_admitted = false;
-        self.current_frame_tick = None;
         self.deferred_quiet = false;
     }
 
-    /// Records a completed GPU presentation at `at`.
+    /// Records a completed GPU presentation at `at`, sampling the shared compositor clock's
+    /// **actual** current tick at presentation time so a slow frame crossing vblank `T -> T + 1`
+    /// records `T + 1` (preventing a second preserving/dirty-rect present in tick `T + 1`).
     pub(crate) fn note_presented(&mut self, at: Instant) {
         self.pending_rollback = None;
         self.deferred_quiet = false;
         if self.enabled {
-            let tick = self.current_frame_tick.take();
-            self.pacer.note_presented(tick, at);
-        } else {
-            self.current_frame_tick = None;
+            let actual_tick = self.clock.counters().tick_seq;
+            self.pacer.note_presented(Some(actual_tick), at);
         }
         self.current_frame_admitted = false;
         self.current_flip_decision = FlipSequentialDecision::PRESERVING;
@@ -422,7 +413,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.pacer.stop();
         self.pending_rollback = None;
         self.current_frame_admitted = false;
-        self.current_frame_tick = None;
         self.deferred_quiet = false;
     }
 }

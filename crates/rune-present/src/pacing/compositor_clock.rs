@@ -37,12 +37,19 @@ pub fn period_from_hz(hz: Option<f64>) -> Duration {
     }
 }
 
-/// Minimum inter-claim spacing (`75%` of `period`, clamped to at least 1 ms) enforced on
-/// mixed-refresh setups (e.g. a 60 Hz window on a 120 Hz + 60 Hz Win11 DWM desktop) so odd
-/// higher-frequency compositor ticks are skipped cleanly while absorbing OS scheduling jitter.
+/// Early-wake jitter tolerance (`10%` of `period`) used with phase-locked `next_due` pacing so
+/// native refresh ticks with normal OS scheduling jitter are never dropped while higher-Hz mixed
+/// DWM clocks (120/144/165/240 Hz on a 60 Hz monitor) never overshoot the monitor's refresh rate.
+pub fn tick_jitter_margin(period: Duration) -> Duration {
+    period / 10
+}
+
+/// Minimum inter-claim spacing (`90%` of `period`, clamped to at least 1 ms) when no phase-locked
+/// deadline is active yet.
 pub fn min_tick_gap(period: Duration) -> Duration {
-    let three_quarters = (period / 4).saturating_mul(3);
-    three_quarters.max(Duration::from_millis(1))
+    period
+        .saturating_sub(tick_jitter_margin(period))
+        .max(Duration::from_millis(1))
 }
 
 /// Operating mode of [`CompositorPacer`].
@@ -220,6 +227,7 @@ pub struct CompositorPacerRollback {
     state: CompositorPacerState,
     last_claimed_tick: Option<u64>,
     last_claim_at: Option<Instant>,
+    next_due: Option<Instant>,
     urgent: UrgentAdmission,
 }
 
@@ -230,6 +238,7 @@ pub struct CompositorPacer {
     period: Duration,
     last_claimed_tick: Option<u64>,
     last_claim_at: Option<Instant>,
+    next_due: Option<Instant>,
     last_presented_at: Option<Instant>,
     urgent: UrgentAdmission,
     failure_streak: u8,
@@ -245,6 +254,7 @@ impl CompositorPacer {
             period: period_from_hz(display_hz),
             last_claimed_tick: None,
             last_claim_at: None,
+            next_due: None,
             last_presented_at: None,
             urgent: UrgentAdmission::Idle,
             failure_streak: 0,
@@ -295,7 +305,11 @@ impl CompositorPacer {
     /// Updates the monitor refresh-rate floor used for mixed-refresh throttling and rested-wake
     /// detection.
     pub fn set_display_hz(&mut self, display_hz: Option<f64>) {
-        self.period = period_from_hz(display_hz);
+        let next_period = period_from_hz(display_hz);
+        if self.period != next_period {
+            self.period = next_period;
+            self.next_due = None;
+        }
     }
 
     /// Arms one-shot urgent admission so the next [`Self::claim`] may bypass `Wait` once.
@@ -338,6 +352,7 @@ impl CompositorPacer {
             state: self.state,
             last_claimed_tick: self.last_claimed_tick,
             last_claim_at: self.last_claim_at,
+            next_due: self.next_due,
             urgent: self.urgent,
         }
     }
@@ -347,7 +362,17 @@ impl CompositorPacer {
         self.state = rollback.state;
         self.last_claimed_tick = rollback.last_claimed_tick;
         self.last_claim_at = rollback.last_claim_at;
+        self.next_due = rollback.next_due;
         self.urgent = rollback.urgent;
+    }
+
+    fn advance_phase_due(&mut self, now: Instant) {
+        let next = self
+            .next_due
+            .and_then(|due| due.checked_add(self.period))
+            .filter(|&n| n > now)
+            .or_else(|| now.checked_add(self.period));
+        self.next_due = next;
     }
 
     /// Evaluates one frame admission against the shared clock's current `clock_tick_seq`.
@@ -361,14 +386,17 @@ impl CompositorPacer {
         if self.state == CompositorPacerState::Fallback {
             return (CompositorAdmission::Wait(CompositorSkip::Fallback), rollback);
         }
-        let min_gap = min_tick_gap(self.period);
+        let jitter = tick_jitter_margin(self.period);
         let rested = self.is_rested(now);
         let tick_advanced = self
             .last_claimed_tick
             .is_none_or(|prev| clock_tick_seq > prev);
-        let gap_ok = self
-            .last_claim_at
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= min_gap);
+        let gap_ok = match self.next_due {
+            Some(due) => due.saturating_duration_since(now) <= jitter,
+            None => self
+                .last_claim_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= min_tick_gap(self.period)),
+        };
         if self
             .last_claimed_tick
             .is_some_and(|prev| clock_tick_seq > prev)
@@ -383,12 +411,14 @@ impl CompositorPacer {
                 self.state = CompositorPacerState::Active;
                 self.last_claimed_tick = Some(clock_tick_seq);
                 self.last_claim_at = Some(now);
+                self.next_due = now.checked_add(self.period);
                 return (CompositorAdmission::RestedNow, rollback);
             }
             if tick_advanced && gap_ok {
                 self.state = CompositorPacerState::Active;
                 self.last_claimed_tick = Some(clock_tick_seq);
                 self.last_claim_at = Some(now);
+                self.advance_phase_due(now);
                 return (
                     CompositorAdmission::Tick {
                         tick_seq: clock_tick_seq,
@@ -400,6 +430,7 @@ impl CompositorPacer {
                 self.state = CompositorPacerState::Active;
                 self.last_claimed_tick = Some(clock_tick_seq);
                 self.last_claim_at = Some(now);
+                self.next_due = now.checked_add(self.period);
                 return (CompositorAdmission::UrgentNow, rollback);
             }
             // Not rested and no new eligible tick yet: enter Active so the caller subscribes and
@@ -417,6 +448,7 @@ impl CompositorPacer {
         if tick_advanced && gap_ok {
             self.last_claimed_tick = Some(clock_tick_seq);
             self.last_claim_at = Some(now);
+            self.advance_phase_due(now);
             (
                 CompositorAdmission::Tick {
                     tick_seq: clock_tick_seq,
@@ -426,10 +458,12 @@ impl CompositorPacer {
         } else if !from_display_tick && rested {
             self.last_claimed_tick = Some(clock_tick_seq);
             self.last_claim_at = Some(now);
+            self.next_due = now.checked_add(self.period);
             (CompositorAdmission::RestedNow, rollback)
         } else if urgent {
             self.last_claimed_tick = Some(clock_tick_seq);
             self.last_claim_at = Some(now);
+            self.next_due = now.checked_add(self.period);
             (CompositorAdmission::UrgentNow, rollback)
         } else {
             let skip = if !tick_advanced {
@@ -450,9 +484,18 @@ impl CompositorPacer {
         self.flip_guard.evaluate(current_tick, now, self.period)
     }
 
-    /// Records a completed presentation at `at` for optional `tick_seq`.
+    /// Records a completed presentation at `at` for the actual compositor `tick_seq` sampled at
+    /// presentation time. Advancing `last_claimed_tick` to `max(last_claimed_tick, tick_seq)`
+    /// ensures a slow frame admitted on tick `T` that finishes and presents on tick `T + 1`
+    /// cannot permit a second non-urgent present in tick `T + 1`.
     pub fn note_presented(&mut self, tick_seq: Option<u64>, at: Instant) {
         self.last_presented_at = Some(at);
+        if let Some(actual_tick) = tick_seq {
+            self.last_claimed_tick = Some(
+                self.last_claimed_tick
+                    .map_or(actual_tick, |prev| prev.max(actual_tick)),
+            );
+        }
         self.flip_guard.note_presented(tick_seq, at);
     }
 
@@ -532,6 +575,7 @@ impl CompositorPacer {
         self.state = CompositorPacerState::Idle;
         self.last_claimed_tick = None;
         self.last_claim_at = None;
+        self.next_due = None;
         self.last_presented_at = None;
         let _ = self.take_urgent();
         self.failure_streak = 0;

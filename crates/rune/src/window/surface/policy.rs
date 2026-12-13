@@ -302,12 +302,7 @@ pub(crate) fn resolve_present_mode_with_compositor_clock(
             return if !forced_vsync {
                 wgpu::PresentMode::AutoNoVsync
             } else {
-                default_vsync_present_mode(
-                    modes,
-                    frame_callback_paced,
-                    frame_latency,
-                    win32_mailbox,
-                )
+                default_vsync_present_mode(modes, frame_callback_paced, frame_latency, false)
             };
         }
     }

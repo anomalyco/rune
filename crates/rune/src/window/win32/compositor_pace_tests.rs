@@ -214,3 +214,62 @@ fn timeout_streak_degrades_to_fallback_and_drops_subscription() {
         CompositorAdmission::Wait(CompositorSkip::Fallback)
     );
 }
+
+#[test]
+fn slow_frame_crossing_vblank_records_actual_present_tick_and_guards_same_tick_reentry() {
+    let (clock, mut pace) = new_win11_pace();
+    let t0 = crate::time::now();
+    let period = Duration::from_nanos(1_000_000_000 / 60);
+
+    // Frame 1 admitted on tick T=10 at t0.
+    clock.0.tick_seq.store(10, Ordering::Release);
+    assert_eq!(
+        pace.claim_frame(false, t0, Some(60.0)),
+        CompositorAdmission::RestedNow
+    );
+    assert!(pace.allows_preserving_copy_ring());
+    assert!(!pace.forces_whole_present());
+
+    // Frame 1 runs slow across the vblank boundary and presents during tick T+1=11!
+    clock.0.tick_seq.store(11, Ordering::Release);
+    let t_present = t0 + Duration::from_millis(18);
+    pace.note_presented(t_present);
+
+    // A non-urgent frame on tick 11 immediately after must NOT double-present in tick 11.
+    let t_immediate = t_present + Duration::from_millis(1);
+    assert_eq!(
+        pace.claim_frame(true, t_immediate, Some(60.0)),
+        CompositorAdmission::Wait(CompositorSkip::SameTick)
+    );
+
+    // Even if forced via UrgentNow on tick 11, FlipSequentialGuard must fail closed to
+    // CopyRingTarget::NonPreserving and whole Present(0, 0) because Frame 1 presented in tick 11!
+    pace.admit_once();
+    assert_eq!(
+        pace.claim_frame(false, t_immediate, Some(60.0)),
+        CompositorAdmission::UrgentNow
+    );
+    assert!(!pace.allows_preserving_copy_ring());
+    assert!(pace.forces_whole_present());
+    assert_eq!(
+        copy_ring_target_with_count_and_pacing(
+            Some(3),
+            9,
+            wgpu::PresentMode::Mailbox,
+            true,
+            pace.allows_preserving_copy_ring()
+        ),
+        CopyRingTarget::NonPreserving
+    );
+    pace.note_presented(t_immediate + Duration::from_millis(1));
+
+    // On tick T+2=12 one period later, preserving copy-ring and Present1 dirty rects resume.
+    clock.0.tick_seq.store(12, Ordering::Release);
+    let t_next = t_immediate + period;
+    assert_eq!(
+        pace.claim_frame(true, t_next, Some(60.0)),
+        CompositorAdmission::Tick { tick_seq: 12 }
+    );
+    assert!(pace.allows_preserving_copy_ring());
+    assert!(!pace.forces_whole_present());
+}

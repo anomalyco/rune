@@ -162,7 +162,13 @@ impl OverlayCore {
         {
             pacing.admit_once();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        if urgent && !self.frameless() && !self.backoff.waiting(now)
+            && let Some(live) = self.surface.live_mut()
+        {
+            live.compositor_pace.admit_once();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = urgent;
         if self.frameless() {
             self.reset_frame_hold();
