@@ -368,17 +368,36 @@ impl CommitState {
         self.sync_layout_gauge();
     }
 
+    /// Estimated retained CPU heap bytes across Taffy layout storage, apply scratch, and
+    /// layout-read tables.
+    #[inline]
+    fn layout_estimated_bytes(&self) -> usize {
+        self.layout
+            .storage_stats()
+            .total_retained_bytes
+            .saturating_add(self.apply_scratch.estimated_bytes())
+            .saturating_add(self.layout_seen.estimated_bytes())
+    }
+
+    /// Estimated retained CPU heap bytes across layout arenas and mounted/parked virtual lists.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn layout_and_virtuals_bytes(&self) -> usize {
+        self.layout_estimated_bytes().saturating_add(
+            parked_virtuals::virtuals_estimated_bytes(
+                &self.virtuals,
+                &self.recent_virtuals,
+                &self.virtual_culled,
+                &self.virtual_inputs,
+            ),
+        )
+    }
+
     /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
         if procwatch::gauges_enabled() {
-            self.gauges.set_layout(
-                self.layout
-                    .storage_stats()
-                    .total_retained_bytes
-                    .saturating_add(self.apply_scratch.estimated_bytes())
-                    .saturating_add(self.layout_seen.estimated_bytes()),
-            );
+            self.gauges.set_layout(self.layout_estimated_bytes());
         }
         self.sync_virtuals_gauge();
     }

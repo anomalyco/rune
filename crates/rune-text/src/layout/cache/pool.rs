@@ -165,6 +165,11 @@ impl LayoutPool {
         Some((layout, cap))
     }
 
+    #[inline]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.slots.len()

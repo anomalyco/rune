@@ -456,6 +456,14 @@ impl IslandManager {
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
             let doc_focused = web_sys::window().and_then(|w| w.document()).is_none_or(|d| d.has_focus().unwrap_or(true));
+            app.rt_mut().set_gpu_resources_hosted(true);
+            let window_handle = crate::WindowHandle::new(&window_key);
+            let primary_id = slot.independent_shared.then(|| slot.shared.id());
+            let _memory = super::super::memory::Registration::register(
+                primary_id,
+                Some(slot.id),
+                Rc::downgrade(&slot.running),
+            );
             let mut run = Running {
                 draw, app, shared: slot.shared.clone(), proxy: proxy.clone(),
                 resize_redraw: slot.resize_redraw.clone(),
@@ -464,7 +472,7 @@ impl IslandManager {
                 rest: crate::window::Rest::default(),
                 suspended: initial_suspended, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
-                window_key, owns_gpu_device, on_ready, frame_reports, observability,
+                window_key, window_handle, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 lifecycle,
                 _network,
@@ -472,6 +480,7 @@ impl IslandManager {
                 _dev_state,
                 _font_watch, _location_watch, panic_target: target_ref, _gpu_panic_cleanup: None, _menus: menus, shortcuts, input,
                 web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
+                _memory,
             };
             run.sync_gpu_panic_state();
             run.note_redraw_requested();

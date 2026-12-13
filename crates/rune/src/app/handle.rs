@@ -151,6 +151,27 @@ impl<S: 'static> AppHandle<S> {
         handle
     }
 
+    /// Samples this app's primary web canvas memory footprint on demand (GPU resources,
+    /// configured canvas surface, per-island CPU runtime estimate, sharing flags, and app-wide
+    /// shared resources reported once).
+    ///
+    /// Returns `None` on native targets, before the primary web canvas starts, or after it closes
+    /// or unmounts. Costs nothing on frames where it is not called. If called re-entrantly while a
+    /// frame is actively drawing, falls back to the last published snapshot (if any).
+    pub fn memory(&self) -> Option<super::IslandMemory> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.shared.core.is_closed() {
+                return None;
+            }
+            crate::platform::web::sample_primary_memory(self.shared.core.id())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            None
+        }
+    }
+
     /// Change the state from this thread: `f` runs on the UI thread, in call order, even while no
     /// window shows, and the next frame commits it with the motion its `Tx` asks for.
     pub fn update(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {

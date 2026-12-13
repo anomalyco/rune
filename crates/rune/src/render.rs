@@ -36,7 +36,6 @@ pub(crate) mod gpu_events;
 pub mod residency {
     pub use rune_render::residency::*;
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn publish_frame_residency_if_enabled(
         renderer: &super::Renderer,

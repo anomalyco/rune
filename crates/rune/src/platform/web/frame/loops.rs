@@ -444,6 +444,7 @@ impl Running {
                 needs_redraw = true;
             }
         }
+        self.publish_gpu_snapshots();
         needs_redraw
     }
 
@@ -523,6 +524,7 @@ impl Running {
                 invalidated = true;
             }
         }
+        self.publish_gpu_snapshots();
         (needs_redraw, invalidated)
     }
 
@@ -697,6 +699,7 @@ impl Running {
     /// queued. Every path that lands a frame's requests goes through here.
     pub(in crate::platform::web) fn commit_requests(&mut self, window: &Window) {
         self.apply_frame_requests(window);
+        self.apply_gpu_resource_requests(window);
         if !web_math::raf_wake::web_timer_wake_covered(
             self.raf_wake,
             !self.shared.is_visible(),

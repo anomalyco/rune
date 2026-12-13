@@ -106,7 +106,6 @@ impl CompanionStore {
         self.gpu_residency.get()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(in crate::runtime) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
         self.gpu_residency.set(snapshot);
@@ -117,7 +116,6 @@ impl CompanionStore {
         self.gpu_resources.get()
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn set_gpu_resources(&self, usage: Option<crate::render::GpuResourceUsage>) {
         self.gpu_resources.set(usage);
@@ -128,7 +126,6 @@ impl CompanionStore {
         self.gpu_resources_hosted.get()
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn set_gpu_resources_hosted(&self, hosted: bool) {
         self.gpu_resources_hosted.set(hosted);
@@ -139,7 +136,6 @@ impl CompanionStore {
         self.release_damage_copy.set(true);
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn take_release_damage_copy(&self) -> bool {
         self.release_damage_copy.replace(false)
@@ -160,13 +156,11 @@ impl CompanionStore {
         self.gpu_resource_reads.borrow_mut().extend(reads);
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn has_pending_gpu_resource_reads(&self) -> bool {
         !self.gpu_resource_reads.borrow().is_empty()
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn take_gpu_resource_reads(&self) -> Vec<crate::el::GpuResourcesRead> {
         std::mem::take(&mut *self.gpu_resource_reads.borrow_mut())

@@ -479,6 +479,13 @@ impl Browser {
             initial_in_canvas,
             initial_overlays,
         );
+        app.rt_mut().set_gpu_resources_hosted(true);
+        let window_handle = crate::WindowHandle::new("main");
+        let _memory = super::memory::Registration::register(
+            Some(self.shared.id()),
+            None,
+            std::rc::Rc::downgrade(&self.running),
+        );
         let mut run = Running {
             draw,
             app,
@@ -507,6 +514,7 @@ impl Browser {
             cpu_blocked_on_gpu: false,
             last_presented: None,
             window_key: "main".into(),
+            window_handle,
             owns_gpu_device,
             band: None,
             size: physical,
@@ -527,6 +535,7 @@ impl Browser {
             _menus: menus,
             shortcuts,
             prewarm_shaders,
+            _memory,
         };
         run.sync_gpu_panic_state();
         *self.running.borrow_mut() = Some(run);

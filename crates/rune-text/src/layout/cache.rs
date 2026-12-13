@@ -192,6 +192,12 @@ impl<T> Cache<T> {
         (self.bytes.min(usize::MAX as u64) as usize).saturating_add(self.map_bytes())
     }
 
+    /// Recycled `parley::Layout` pool capacity currently held by this cache.
+    #[inline]
+    pub(crate) fn recycled_bytes(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.bytes())
+    }
+
     #[inline]
     fn sync_gauge(&mut self) {
         self.gauge.set(self.heap_bytes());

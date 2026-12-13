@@ -615,12 +615,12 @@ impl FrameHost for WebFrameHost<'_> {
             // In a task of its own: a click or key that came with the first frame is handled
             // first, not after what the app starts once it shows (about 9 ms in OpenCode's).
             if let Some(mut ready) = self.r.on_ready.take() {
-                let key = self.r.window_key.clone();
+                let handle = self.r.window_handle.clone();
                 let target = self.r.panic_target.clone();
                 after(Duration::ZERO, move || {
                     let _island = target.enter();
                     let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
-                    ready(&crate::WindowHandle::new(&key));
+                    ready(&handle);
                 });
             }
             page_fonts::share_later(self.r.fonts, self.r.shared.clone());
@@ -629,6 +629,9 @@ impl FrameHost for WebFrameHost<'_> {
                 proxy.send_event(Wake::App).ok();
                 proxy.send_event(Wake::Islands).ok();
             });
+        }
+        if self.drawn {
+            self.r.publish_frame_gpu_snapshots_if_enabled();
         }
         if self.drawn && !self.r.app.rt().is_panicked() {
             self.r.app.inspect_frame();
@@ -673,10 +676,11 @@ impl FrameHost for WebFrameHost<'_> {
             let rt = self.r.app.rt_mut();
             for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
         }
-        if self.r.app.rt_mut().apply_pending_cold_trim()
-            && let Some(side) = self.r.draw.gpu_mut()
-        {
-            side.renderer.trim_spare_to_warm();
+        if self.r.app.rt_mut().apply_pending_cold_trim() {
+            if let Some(side) = self.r.draw.gpu_mut() {
+                side.renderer.trim_spare_to_warm();
+            }
+            self.r.publish_gpu_snapshots();
         }
         let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.handover_completed || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented();
         if urgent_redraw {

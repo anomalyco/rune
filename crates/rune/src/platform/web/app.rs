@@ -197,6 +197,13 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| { let _ = rt.window_focus(app, focused); });
     }
 
+    pub(super) fn deliver_gpu_resource_reads(
+        &mut self,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool {
+        self.driver(|rt, app| rt.deliver_gpu_resource_reads(app, usage))
+    }
+
     pub(super) fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
         self.driver(|rt, app| rt.set_network_status(app, status))
     }

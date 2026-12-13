@@ -91,8 +91,10 @@ impl Browser {
         if side.backend == wgpu::Backend::BrowserWebGpu {
             self.shared_webgpu = None;
         }
+        let lost_epoch = side.gpu.device_key().as_u64();
         side.gpu.device.destroy();
         drop(side);
+        r.clear_gpu_residency(Some(lost_epoch));
         r.sync_gpu_panic_state();
         r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
@@ -202,8 +204,10 @@ impl Browser {
                         r.last_presented = None;
                         web_sys::console::warn_1(&format!("rune: the WebGPU device was lost ({why}); waiting to re-acquire").into());
                         crate::marks::mark("web.gpu.lost");
+                        let lost_epoch = side.gpu.device_key().as_u64();
                         side.gpu.device.destroy();
                         drop(side);
+                        r.clear_gpu_residency(Some(lost_epoch));
                         r.note_retained_present_device_lost();
                         r.app.release_compositor_gpu();
                         r.in_canvas.release_gpu();
