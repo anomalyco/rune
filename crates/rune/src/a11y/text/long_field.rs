@@ -245,7 +245,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                 if elided_misspelled.len() > 1 {
                     elided_misspelled.sort_unstable();
                     elided_misspelled.dedup_by(|next, prev| {
-                        if next.0 < prev.1 {
+                        if next.0 <= prev.1 {
                             prev.1 = prev.1.max(next.1);
                             true
                         } else {

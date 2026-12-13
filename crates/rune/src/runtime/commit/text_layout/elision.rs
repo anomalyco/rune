@@ -48,7 +48,7 @@ impl Elision {
 
     /// The content byte at drawn byte `i`. Past the ellipsis is the end of what it hides.
     pub(crate) fn content(self, i: usize) -> usize {
-        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail + (i - self.after()) }
+        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail.saturating_add(i - self.after()) }
     }
 
     /// The drawn byte at content byte `i`. A hidden byte lands before the ellipsis, or after it
@@ -111,14 +111,14 @@ impl Elision {
         } else if start < after {
             self.head
         } else {
-            self.tail + (start - after)
+            self.tail.saturating_add(start - after)
         };
         let b = if end <= self.head {
             end
         } else if end <= after {
             self.tail
         } else {
-            self.tail + (end - after)
+            self.tail.saturating_add(end - after)
         };
         (a, b.max(a))
     }

@@ -338,6 +338,14 @@ impl WalkCache {
                     copied.walk.shift[0] + shift_delta[0],
                     copied.walk.shift[1] + shift_delta[1],
                 ];
+                if !zero_shift
+                    && let Some(ref mut clip) = copied.walk.clip
+                {
+                    clip.x0 -= shift_delta[0];
+                    clip.y0 -= shift_delta[1];
+                    clip.x1 -= shift_delta[0];
+                    clip.y1 -= shift_delta[1];
+                }
                 self.next.slots.push(copied);
                 self.kid_prints.push(0);
                 self.slot_is_new.push(false);
@@ -375,6 +383,14 @@ impl WalkCache {
                     copied_w.shift[0] + shift_delta[0],
                     copied_w.shift[1] + shift_delta[1],
                 ];
+                if !zero_shift
+                    && let Some(ref mut clip) = copied_w.clip
+                {
+                    clip.x0 -= shift_delta[0];
+                    clip.y0 -= shift_delta[1];
+                    clip.x1 -= shift_delta[0];
+                    clip.y1 -= shift_delta[1];
+                }
                 self.next.scrollers.push((i + (old_elem - o), copied_w));
             }
         }

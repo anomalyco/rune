@@ -281,7 +281,7 @@ fn mutations_inside_and_outside_a11y_clip_and_scrolls_match_full_scan() {
             .size(320.0, 320.0)
             .child(scroller)
             .child(el().size(20.0, 20.0).live_offset(&s.pan_outside));
-        for i in 0..40 {
+        for i in 0..41 {
             root = root.child(text(format!("Tail {i}")).h(14.0));
         }
         root
