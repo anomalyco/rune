@@ -44,6 +44,8 @@ pub enum RasterFormat {
     Exr,
     /// KTX2 block-compressed texture container.
     Ktx2,
+    /// HEIF/HEIC ISO-BMFF container (excluding AVIF).
+    Heif,
 }
 
 /// Bounded raster header metadata returned by [`probe_raster`] and [`probe_raster_with_format`]
@@ -58,8 +60,8 @@ pub struct RasterInfo {
     /// Declared pixel dimensions `[width, height]` in the encoded raster header.
     pub encoded_size: [u32; 2],
     /// Upright display pixel dimensions `[width, height]` after orientation transforms (including
-    /// swapped axes for quarter-turn EXIF or AVIF `irot` rotations), or `None` when orientation
-    /// cannot be determined from bounded headers alone.
+    /// swapped axes for quarter-turn EXIF or AVIF/HEIF `irot` rotations), or `None` when
+    /// orientation cannot be determined from bounded headers alone.
     pub upright_size: Option<[u32; 2]>,
 }
 
@@ -71,8 +73,8 @@ pub struct RasterInfo {
 /// when unset, except that setting `max_source_pixels` without tightening `max_alloc` or setting
 /// `max_source_alloc` lifts the default 256 MiB allocation cap to match streaming and DCT-scaled
 /// decoders). Supports PNG (including APNG), JPEG, WebP, GIF, BMP, ICO/CUR, AVIF, JPEG XL,
-/// OpenEXR, and KTX2; returns an error for malformed, truncated, oversized, zero-sized, or
-/// unsupported headers (including SVG). Use [`probe_raster_with_format`] when you also need the
+/// HEIF/HEIC, OpenEXR, and KTX2; returns an error for malformed, truncated, oversized, zero-sized,
+/// or unsupported headers (including SVG). Use [`probe_raster_with_format`] when you also need the
 /// detected [`RasterFormat`].
 ///
 /// Success validates only bounded container and codec headers and does not decode or verify the
@@ -107,7 +109,8 @@ pub fn probe_raster(bytes: &[u8], limits: ImageLimits) -> Result<RasterInfo, Ima
 /// truncated, oversized, zero-sized, or unsupported inputs (including SVG). Supports PNG
 /// (including APNG as [`RasterFormat::Png`]), JPEG, WebP (including animated WebP as
 /// [`RasterFormat::Webp`]), GIF, BMP, ICO/CUR (as [`RasterFormat::Ico`]), AVIF (stills and `avis`
-/// sequences as [`RasterFormat::Avif`]), JPEG XL, OpenEXR, and KTX2.
+/// sequences as [`RasterFormat::Avif`]), JPEG XL, HEIF/HEIC (as [`RasterFormat::Heif`]),
+/// OpenEXR, and KTX2.
 ///
 /// Format detection comes from the bounded header check and does **not** decode or validate the
 /// full pixel payload.
@@ -191,6 +194,7 @@ fn upright_size_for_validated(format: RasterFormat, bytes: &[u8], w: u32, h: u32
             Some([w, h])
         }
         RasterFormat::Avif => crate::avif::upright_size(bytes, w, h),
+        RasterFormat::Heif => crate::heif::upright_size(bytes, w, h),
         // JPEG XL (ImageMetadata orientation) and KTX2 require deeper codestream inspection that
         // can vary by decoder; omit upright_size.
         RasterFormat::Jxl | RasterFormat::Ktx2 => None,
