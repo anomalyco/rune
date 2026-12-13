@@ -200,7 +200,8 @@ impl RuntimeCore {
         }
     }
 
-    /// Schedules a trailing full-frame hover refresh when a pose-only scroll burst ends.
+    /// Schedules a trailing full-frame hover refresh (and passive HUD shape flush when any
+    /// passive versioned shape was deferred across `PoseOnly`) when a pose-only scroll burst ends.
     pub(in crate::runtime) fn finish_retained_pose_wheel_burst(&mut self) {
         let needs_hover = self.paint.present.as_deref_mut().is_some_and(|b| {
             b.set_pending_pose_wheel(false);
@@ -208,6 +209,9 @@ impl RuntimeCore {
         });
         if needs_hover {
             self.pointer.hover_dirty = true;
+            if self.has_dirty_versioned_shape() {
+                self.commit.dirty = true;
+            }
         }
     }
 
@@ -382,10 +386,18 @@ impl RuntimeCore {
             || self
                 .poll_wake_deadline()
                 .is_some_and(|due| due <= now_clock);
+        let retained_range = if self.tree.has_versioned_shapes() {
+            bridge
+                .armed_pose_layer()
+                .and_then(|armed| self.tree.node_index.get(&armed.root_node).copied())
+                .map(|root| root..self.tree.subtree_end(root) + 1)
+        } else {
+            None
+        };
         if self.needs_commit()
             || self.has_pending_input()
             || self.live_pending()
-            || self.has_dirty_versioned_shape()
+            || self.has_dirty_active_or_retained_shape(retained_range)
             || self.has_pending_frame_captures()
             || self.has_pending_after_presented()
             || self.has_pending_subtree_captures()
@@ -497,10 +509,13 @@ impl RuntimeCore {
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
-                if let Some(ws) = wheel_step
-                    && let Some((id, next_clock)) = ws.deferred_hand
-                {
-                    self.note_hand_scroll_frame(id, next_clock);
+                if let Some(ws) = wheel_step {
+                    if let Some((id, next_clock)) = ws.deferred_hand {
+                        self.note_hand_scroll_frame(id, next_clock);
+                    }
+                    if ws.landed && self.has_dirty_versioned_shape() {
+                        self.commit.dirty = true;
+                    }
                 }
                 if let Some(frame) = latched_frame.as_deref() {
                     self.sync_captured_drawn_rects_for_frame(frame, Some(&plan));

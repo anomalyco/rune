@@ -28,6 +28,7 @@ pub(super) struct WheelEasePoseRollback {
 pub(super) struct WheelEasePoseStep {
     pub(super) rollback: WheelEasePoseRollback,
     pub(super) deferred_hand: Option<(NodeId, f64)>,
+    pub(super) landed: bool,
 }
 
 struct PreviewedWheelEase {
@@ -559,6 +560,7 @@ impl RuntimeCore {
                 Ok(Some(WheelEasePoseStep {
                     rollback,
                     deferred_hand,
+                    landed: preview.lands,
                 }))
             }
             Err(reason) => {
@@ -596,14 +598,19 @@ impl RuntimeCore {
                         now_s,
                     );
                 }
-                if reason == PoseRejectReason::OutsidePaintedCoverage {
-                    bridge.request_same_gesture_rearm();
-                } else {
-                    bridge.clear_lazy_pose_arm();
-                }
                 if invalidate_bridge {
                     let _ =
                         bridge.invalidate_pose(reason, Some(rb.prev_presenter_offset), Vec2::ZERO);
+                }
+                if matches!(
+                    reason,
+                    PoseRejectReason::OutsidePaintedCoverage
+                        | PoseRejectReason::AtlasOrBindingChanged
+                        | PoseRejectReason::SubmitFailed
+                ) {
+                    bridge.request_same_gesture_rearm();
+                } else {
+                    bridge.clear_lazy_pose_arm();
                 }
             }
         }
@@ -629,6 +636,25 @@ impl RuntimeCore {
         self.wake_for_scroll_hold(earliest_hold_due);
     }
 
+    /// Returns `true` when a persistent per-frame blocker is active that would immediately reject
+    /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
+    #[inline]
+    fn has_continuous_pose_blocker(&self) -> bool {
+        self.reduced_motion
+            || self.settled
+            || self.time_scale <= 0.0
+            || self.has_dirty_active_shape()
+            || self.live_pending()
+            || (self.motion.anim_sources() & !AnimSource::SCROLL) != 0
+            || self.edit.caret_blink.is_pulsing()
+            || !self.surfaces.is_empty()
+            || !self.paint.element_shaders.is_empty()
+            || !self.paint.layer_masks.is_empty()
+            || !self.paint.layer_drop_shadows.is_empty()
+            || !self.paint.backdrop_filters.is_empty()
+            || !self.paint.materials.is_empty()
+    }
+
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
     /// wheel, `WheelEase`, `TouchCoast`, or presenter frame fell back to `Full` at the frame gate.
     pub(crate) fn record_pose_gate_rejection(
@@ -640,10 +666,12 @@ impl RuntimeCore {
         comp_or_srgb: bool,
     ) {
         let active_runtime_glide = self.wheel_ease_pose_active() || self.touch_coast_animating();
+        let continuous_blocker = self.has_continuous_pose_blocker();
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
-        if !bridge.can_take_pose_only_frame() && !wheel_only && !active_runtime_glide {
+        let can_take_pose = bridge.can_take_pose_only_frame();
+        if !can_take_pose && !wheel_only && !active_runtime_glide {
             return;
         }
         let reason = match runtime_pose {
@@ -662,18 +690,85 @@ impl RuntimeCore {
             // Already counted during wheel dispatch by `route_wheel_*` / `note_wheel_rejected_for_pose`.
             return;
         }
-        if reason == PoseRejectReason::OutsidePaintedCoverage {
-            bridge.request_same_gesture_rearm();
-        }
-        if active_runtime_glide
-            && matches!(
-                bridge.pose_state(),
-                crate::present::PoseFastPathState::Armed(_)
-            )
-        {
-            let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
-        } else {
-            bridge.record_pose_rejection(reason);
+        let was_armed = matches!(
+            bridge.pose_state(),
+            crate::present::PoseFastPathState::Armed(_)
+        );
+        let active_wheel_gesture = active_runtime_glide || wheel_only || can_take_pose;
+        match classify_pose_gate_rejection(PoseGateRejectInput {
+            reason,
+            was_armed,
+            active_wheel_gesture,
+            continuous_blocker,
+        }) {
+            PoseGateRejectAction::DisarmAndRearm => {
+                let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+                bridge.request_same_gesture_rearm();
+            }
+            PoseGateRejectAction::Disarm => {
+                bridge.clear_lazy_pose_arm();
+                let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+            }
+            PoseGateRejectAction::RecordOnly { rearm } => {
+                if rearm {
+                    bridge.request_same_gesture_rearm();
+                }
+                bridge.record_pose_rejection(reason);
+            }
         }
     }
 }
+
+/// Explicit gate-rejection disposition for an armed retained pose layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoseGateRejectAction {
+    /// No armed layer to disarm; record rejection telemetry (and keep coverage re-arm when needed).
+    RecordOnly { rearm: bool },
+    /// Structural or continuous-blocker rejection while armed: disarm without requesting
+    /// same-gesture re-arm so persistent blockers never thrash `ArmAndDraw -> Disarm`.
+    Disarm,
+    /// Transient non-structural or painted-coverage rejection while armed during an active
+    /// scroll gesture: disarm and request bounded same-gesture re-arm (`POSE_MAX_REARM_COMMITS`)
+    /// so the next eligible commit resumes `PoseOnly`.
+    DisarmAndRearm,
+}
+
+/// Inputs to [`classify_pose_gate_rejection`].
+#[derive(Clone, Copy, Debug)]
+struct PoseGateRejectInput {
+    reason: PoseRejectReason,
+    was_armed: bool,
+    active_wheel_gesture: bool,
+    continuous_blocker: bool,
+}
+
+#[inline]
+fn classify_pose_gate_rejection(input: PoseGateRejectInput) -> PoseGateRejectAction {
+    if input.reason == PoseRejectReason::OutsidePaintedCoverage {
+        return if input.was_armed && input.active_wheel_gesture {
+            PoseGateRejectAction::DisarmAndRearm
+        } else {
+            PoseGateRejectAction::RecordOnly { rearm: true }
+        };
+    }
+    if !input.was_armed {
+        return PoseGateRejectAction::RecordOnly { rearm: false };
+    }
+    let transient = matches!(
+        input.reason,
+        PoseRejectReason::UnrelatedDirtyOrCommit
+            | PoseRejectReason::PostCompositeOverlay
+            | PoseRejectReason::CompositorOrEffectPass
+            | PoseRejectReason::AtlasOrBindingChanged
+    );
+    if input.active_wheel_gesture && transient && !input.continuous_blocker {
+        PoseGateRejectAction::DisarmAndRearm
+    } else if input.active_wheel_gesture {
+        PoseGateRejectAction::Disarm
+    } else {
+        PoseGateRejectAction::RecordOnly { rearm: false }
+    }
+}
+
+#[cfg(test)]
+mod tests;
