@@ -800,11 +800,32 @@ fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
     e.key_in_on(&key(Key::Left, cmd_shift), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (1, 0, Downstream));
 
+    // Unextended Cmd+Left / Cmd+Right with an active selection preserve move_h selection collapse.
+    e.set_selection(1, 4);
+    e.key_in_on(&key(Key::Left, cmd), some_flow, KeyPlatform::Mac);
+    assert_eq!((e.anchor, e.focus, e.affinity), (1, 1, Downstream));
+    e.set_selection(1, 4);
+    e.key_in_on(&key(Key::Right, cmd), some_flow, KeyPlatform::Mac);
+    assert_eq!((e.anchor, e.focus, e.affinity), (4, 4, Downstream));
+
     e.set_caret(0);
     e.key_in_on(&key(Key::Text("e".into()), ctrl), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (3, 3, Upstream));
     e.key_in_on(&key(Key::Text("a".into()), ctrl), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
+
+    // Ctrl+K at a soft-wrap end (Upstream) must not delete the next visual line's first char,
+    // while Ctrl+K before an explicit newline still deletes the newline.
+    e.set_caret(3);
+    e.affinity = Upstream;
+    e.key_in_on(&key(Key::Text("k".into()), ctrl), some_flow, KeyPlatform::Mac);
+    assert_eq!(e.text, "abcdef");
+    assert_eq!((e.anchor, e.focus, e.affinity), (3, 3, Upstream));
+
+    let mut nl = TextEdit::new("abc\ndef");
+    nl.set_caret(3);
+    nl.key_in_on(&key(Key::Text("k".into()), ctrl), None, KeyPlatform::Mac);
+    assert_eq!(nl.text, "abcdef");
 
     // EditCmd::MoveToEndOfLine / MoveToBeginningOfLine preserve soft-wrap affinity.
     e.set_caret(1);
@@ -840,6 +861,7 @@ fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
     let some_flow = Some(flow);
     let shift = Mods { shift: true, ..Mods::default() };
     let cmd = Mods { cmd: true, ..Mods::default() };
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
     let mut e = TextEdit::new(text).with_line_home_end(true);
 
     // End on line 0 lands at (wrap, Upstream) on visual line 0; Home returns to (0, Downstream).
@@ -871,12 +893,19 @@ fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
     assert_eq!((e.anchor, e.focus, e.affinity), (1, 0, Downstream));
     assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
 
-    // Cmd+Right/Cmd+Left and EditCmd line-edge commands also preserve affinity on Parley layouts.
+    // Cmd+Right/Cmd+Left, Ctrl+E/Ctrl+A, and EditCmd line-edge commands also preserve affinity on Parley layouts.
     e.set_caret(0);
     e.key_in_on(&key(Key::Right, cmd), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Upstream));
     e.key_in_on(&key(Key::Left, cmd), some_flow, KeyPlatform::Mac);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
+
+    e.key_in_on(&key(Key::Text("e".into()), ctrl), some_flow, KeyPlatform::Mac);
+    assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Upstream));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
+    e.key_in_on(&key(Key::Text("a".into()), ctrl), some_flow, KeyPlatform::Mac);
+    assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
+    assert_eq!(flow.visual_line(e.focus, e.affinity), (0, total));
 
     e.apply_command(EditCmd::MoveToEndOfLine { extend: false }, some_flow, false, None, 10);
     assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Upstream));

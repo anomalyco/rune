@@ -207,7 +207,13 @@ impl TextEdit {
                     }
                     let (a, b) = self.range();
                     let end = if a == b { self.line_edge(layout, true) } else { b };
-                    let to = if end > a { end } else if a < self.text.len() { next_char(&self.text, a) } else { a };
+                    let to = if end > a {
+                        end
+                    } else if a < self.text.len() && self.text.as_bytes()[a] == b'\n' {
+                        next_char(&self.text, a)
+                    } else {
+                        a
+                    };
                     if to > a { self.replace((a, to), "", EditKind::DeleteRun); }
                     return out;
                 }
@@ -377,7 +383,7 @@ impl TextEdit {
                 let right = ev.key == Key::Right;
                 if line {
                     let to = self.line_edge_with_affinity(layout, right);
-                    self.set_with_affinity(to, m.shift);
+                    self.move_h(to, m.shift, right, layout);
                 } else if let Some(to) = self.visual_step_on(layout, right, word, platform) {
                     self.move_h(to, m.shift, right, layout);
                 } else {
