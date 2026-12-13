@@ -85,7 +85,8 @@ fn headless_gate_replays_timed_commits_inside_the_drain() {
         let dir = std::path::PathBuf::from(dir);
         let script = dir.join("tap.json");
         let tree = dir.join("tree.json");
-        std::fs::write(&script, r#"[{"t":0.05,"type":"tap","key":"switch"}]"#).unwrap();
+        // A press commits on release. The default 80 ms hold would outlast this run.
+        std::fs::write(&script, r#"[{"t":0.025,"type":"tap","key":"switch","hold":0.025}]"#).unwrap();
         let spec = AppSpec::new("gate-drain", (64.0, 64.0), || false, |on: &bool, _: &mut Cx<bool>| {
             el().key("switch").size(48.0, 48.0)
                 .fill(if *on { Color::WHITE } else { Color::BLACK })
