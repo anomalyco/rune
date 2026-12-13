@@ -67,8 +67,7 @@ impl Host {
     }
 
     /// The focus a window gains or loses before the rest of its event: false when the event
-    /// must stop here as the launcher's first unnotified frame, a stale panel, or a native blur
-    /// before the window was focused does.
+    /// must stop here as the launcher's first unnotified frame or a stale panel does.
     pub(in crate::window) fn on_focus_prologue(&mut self, event_loop: &ActiveEventLoop, focused: bool) -> bool {
         // winit queues an initial false from its hidden source window before
         // adoption. It must not dismiss an already-key panel on first open.
@@ -100,20 +99,23 @@ impl Host {
         if let Some((_, renderer)) = &mut self.gpu {
             renderer.core.on_window_focus(focused);
         }
-        if !Self::should_deliver_native_focus(self.app.rt().window_has_focus(), focused) {
-            self.app.keys_lost();
-            return false;
-        }
-        self.observability.report_focus(focused);
         #[cfg(target_os = "windows")]
         if !focused { self.cancel_direct_manipulation(); }
-        // Deliver independently of drawable availability, including hide/occlusion.
-        self.app.window_focus(focused);
-        // The key window's App takes the menu bar, so its items act in this window.
-        if focused { self.menus.claim(); }
-        #[cfg(target_os = "windows")]
-        if focused { self.sync_windows_menu_theme(); }
-        self.shell(event_loop);
+        if Self::should_deliver_native_focus(self.app.rt().window_has_focus(), focused) {
+            self.observability.report_focus(focused);
+            // Deliver independently of drawable availability, including hide/occlusion.
+            self.app.window_focus(focused);
+            // The key window's App takes the menu bar, so its items act in this window.
+            if focused { self.menus.claim(); }
+            #[cfg(target_os = "windows")]
+            if focused { self.sync_windows_menu_theme(); }
+            self.shell(event_loop);
+        } else {
+            // Clear unfocused held keys/IME without firing `App::on_focus(false)` or
+            // `El::on_window_focus(false)`, while still returning `true` so `on_focus(false)`
+            // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
+            self.app.keys_lost();
+        }
         true
     }
 

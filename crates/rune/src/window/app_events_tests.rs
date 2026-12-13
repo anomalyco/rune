@@ -835,4 +835,27 @@ fn native_focus_gate_suppresses_initial_and_duplicate_unfocused_events_until_fir
     assert_eq!(rt.state.app_focus, [true, false, true]);
     assert_eq!(rt.state.el_focus, [true, false, true]);
     assert_eq!(take_shell_action(rt.core_mut()), ShellCloseAction::None);
+
+    // 7. Programmatic close/hide while focused (before any blur arrives) resets tracked focus
+    //    state so a replacement/reopened window receiving an initial MapNotify Focused(false)
+    //    never blur-closes, and still receives Focused(true) once the WM focuses it.
+    rt.keys_lost();
+    rt.core_mut().reset_window_focus();
+    assert!(!rt.window_focused());
+    assert!(!deliver_native_focus(&mut rt, false));
+    assert_eq!(rt.state.app_focus, [true, false, true]);
+    assert_eq!(rt.state.el_focus, [true, false, true]);
+    assert_eq!(take_shell_action(rt.core_mut()), ShellCloseAction::None);
+
+    assert!(deliver_native_focus(&mut rt, true));
+    assert!(rt.window_focused());
+    assert_eq!(rt.state.app_focus, [true, false, true, true]);
+    assert_eq!(rt.state.el_focus, [true, false, true, true]);
+    assert_eq!(take_shell_action(rt.core_mut()), ShellCloseAction::None);
+
+    assert!(deliver_native_focus(&mut rt, false));
+    assert!(!rt.window_focused());
+    assert_eq!(rt.state.app_focus, [true, false, true, true, false]);
+    assert_eq!(rt.state.el_focus, [true, false, true, true, false]);
+    assert_eq!(take_shell_action(rt.core_mut()), ShellCloseAction::ProgrammaticClose);
 }

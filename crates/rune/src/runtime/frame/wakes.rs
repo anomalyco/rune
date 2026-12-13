@@ -255,6 +255,15 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn window_has_focus(&self) -> bool { self.host.window_focused == Some(true) }
 
+    /// Clears the tracked native focus state when a window hides, closes, or is replaced
+    /// without delivering a blur, so a reopened or replacement window starts unfocused and
+    /// suppresses any initial pre-focus `Focused(false)` until it actually gains focus.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_window_focus(&mut self) {
+        self.host.window_focused = None;
+        self.pointer.hover_paused = false;
+    }
+
     /// The window gets no more keys: it lost focus or hid, which may never report a blur. The
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
     /// until the window has focus again (or until unfocused input leaves held keys/modifiers
