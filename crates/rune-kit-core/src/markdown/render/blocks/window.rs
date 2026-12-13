@@ -13,7 +13,9 @@ use std::rc::Rc;
 use rune::{El, col, el};
 
 use super::copy::{block_has_selectable_text, copy_windowed_range};
-use super::estimate::{estimate_top_block_height, estimates_version_digest, top_level_margin_top};
+use super::estimate::{
+    estimate_top_block_height, estimates_version_digest, style_estimates_digest, top_level_margin_top,
+};
 use super::stack::RenderFrame;
 use super::{cap_prose_width, is_prose_block};
 use crate::budget::Budget;
@@ -25,10 +27,10 @@ use crate::markdown::{
 
 /// Minimum top-level block count before [`Markdown::windowed`] virtualizes a document's top-level
 /// block sequence.
-pub(in crate::markdown) const WINDOW_BLOCKS_MIN: usize = 32;
+pub(crate) const WINDOW_BLOCKS_MIN: usize = 32;
 
 /// Settled blocks per frozen `Rc` chunk in [`MirroredBlocks`], matching `ChunkIndex`'s 32-block
-/// leaf size so streaming verification checks one summary digest per chunk.
+/// leaf size so streaming verification checks one rolling prefix digest in `O(1)`.
 const MIRROR_CHUNK: usize = super::super::LEAF_SIZE;
 
 /// Per-runtime byte budget for [`WindowPlanCache`].
@@ -57,21 +59,15 @@ fn default_block_key_rc(i: usize) -> Rc<str> {
 }
 
 fn hash_sources_slice(sources: &[Source]) -> (u64, u64) {
-    if sources.is_empty() {
-        return (0, 0);
-    }
+    if sources.is_empty() { return (0, 0); }
     let mut h = memo::PairHasher::new();
     sources.len().hash(&mut h);
-    for s in sources {
-        (&s.lang, s.len, s.coloured, s.open).hash(&mut h);
-    }
+    for s in sources { (&s.lang, s.len, s.coloured, s.open).hash(&mut h); }
     h.finish128()
 }
 
 fn hash_tasks_slice(tasks: &[Option<(TaskState, usize)>]) -> (u64, u64) {
-    if tasks.is_empty() {
-        return (0, 0);
-    }
+    if tasks.is_empty() { return (0, 0); }
     let mut h = memo::PairHasher::new();
     tasks.hash(&mut h);
     h.finish128()
@@ -80,6 +76,14 @@ fn hash_tasks_slice(tasks: &[Option<(TaskState, usize)>]) -> (u64, u64) {
 #[inline]
 fn fallback_block_digest(b: &Block, map: &BlockMap) -> (u64, u64) {
     memo::precompute_block(b, Some(map)).digest
+}
+
+/// Persistent per-block height estimate cache shared across pure streaming appends (`O(1)`
+/// amortized growth) and truncated on edits or style/width changes.
+#[derive(Default)]
+struct BlockEstCache {
+    style_ver: (u64, u64),
+    values: Vec<f32>,
 }
 
 /// Immutable per-block snapshot shared across commits inside [`MirroredBlocks`].
@@ -166,9 +170,12 @@ fn own_block_dir(b: &Block) -> Option<rune::Direction> {
 struct MirroredChunk {
     blocks: Rc<[Rc<MirroredBlock>]>,
     leaf_digest: Option<(u64, u64)>,
+    /// Rolling 128-bit digest of `chunks[0..=c].leaf_digest` matching `ChunkIndex::leaf_prefix_hash`.
+    prefix_leaf_hash: Option<(u64, u64)>,
     first_start: usize,
     last_start: usize,
-    heap_bytes: usize,
+    /// Cumulative heap bytes of `chunks[0..=c]` so prefix byte accounting is `O(1)`.
+    prefix_bytes: usize,
 }
 
 /// Chunked `Rc`-shared top-level block mirror decoupled from `cache::Parsed`.
@@ -183,14 +190,16 @@ pub(super) struct MirroredBlocks {
     settled_blocks: usize,
     has_custom_keys: bool,
     streaming: bool,
-    /// Bumps whenever existing block keys change or the block count shrinks.
+    /// Bumps on non-append prefix edits, key changes, or shrinks (staying constant across pure
+    /// streaming tail appends and open-tail token growth).
     prefix_epoch: u64,
     /// Bumps whenever any existing block's content changes (same-width edit or open-tail growth),
-    /// invalidating `virtual_row_estimates_version` while staying constant on pure tail appends.
+    /// invalidating `virtual_row_heights_version` while staying constant on pure tail appends.
     est_epoch: u64,
     /// Bumps when any settled prefix block changes or the document shrinks, invalidating stale
     /// `virtual_document_copy` selections while preserving selections across pure streaming appends.
     doc_edit_epoch: u64,
+    est_cache: Rc<RefCell<BlockEstCache>>,
     heap_bytes: usize,
 }
 
@@ -216,12 +225,12 @@ impl MirroredBlocks {
         None
     }
 
-    pub(super) fn first_selectable_block(&self) -> Option<usize> {
-        (0..self.len).find(|&i| self.block(i).is_some_and(block_has_selectable_text))
+    pub(super) fn first_selectable_block(&self, cfg: &Markdown) -> Option<usize> {
+        (0..self.len).find(|&i| self.block(i).is_some_and(|b| block_has_selectable_text(b, cfg)))
     }
 
-    pub(super) fn last_selectable_block(&self) -> Option<usize> {
-        (0..self.len).rev().find(|&i| self.block(i).is_some_and(block_has_selectable_text))
+    pub(super) fn last_selectable_block(&self, cfg: &Markdown) -> Option<usize> {
+        (0..self.len).rev().find(|&i| self.block(i).is_some_and(|b| block_has_selectable_text(b, cfg)))
     }
 }
 
@@ -273,6 +282,48 @@ fn block_matches_prev(
         && prev.tasks_digest == hash_tasks_slice(local_tasks)
 }
 
+fn freeze_tail_chunk(
+    out_chunks: &mut Vec<MirroredChunk>,
+    tail: &mut Vec<Rc<MirroredBlock>>,
+    tail_bytes: &mut usize,
+    settled_blocks: usize,
+    leaves: &[super::super::chunks::ChunkSummary],
+) {
+    if tail.len() != MIRROR_CHUNK || (out_chunks.len() + 1) * MIRROR_CHUNK > settled_blocks {
+        return;
+    }
+    let frozen = std::mem::replace(tail, Vec::with_capacity(MIRROR_CHUNK));
+    let chunk_idx = out_chunks.len();
+    let first_start = frozen.first().map_or(0, |b| b.start);
+    let last_start = frozen.last().map_or(0, |b| b.start);
+    let cbytes = *tail_bytes;
+    *tail_bytes = 0;
+    let prev_prefix_bytes = out_chunks.last().map_or(0, |c| c.prefix_bytes);
+    let leaf_digest = leaves.get(chunk_idx).map(|l| l.leaf_digest());
+    let prev_leaf_hash = out_chunks.last().and_then(|c| c.prefix_leaf_hash);
+    let prefix_leaf_hash = match (out_chunks.is_empty(), prev_leaf_hash, leaf_digest) {
+        (true, _, Some(ld)) => {
+            let mut h = memo::PairHasher::new();
+            ((0u64, 0u64), ld).hash(&mut h);
+            Some(h.finish128())
+        }
+        (false, Some(prev_h), Some(ld)) => {
+            let mut h = memo::PairHasher::new();
+            (prev_h, ld).hash(&mut h);
+            Some(h.finish128())
+        }
+        _ => None,
+    };
+    out_chunks.push(MirroredChunk {
+        blocks: Rc::from(frozen.into_boxed_slice()),
+        leaf_digest,
+        prefix_leaf_hash,
+        first_start,
+        last_start,
+        prefix_bytes: prev_prefix_bytes + cbytes,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_mirrored_blocks(
     slot_key: Option<(u64, u64)>, blocks: &[Block], pre: Option<&[Rc<memo::PreBlock>]>,
@@ -296,26 +347,34 @@ fn sync_mirrored_blocks(
         let common = p.len.min(blocks.len());
         let mut cursor_i = 0usize;
 
-        // Fast path: verify 32-block chunks in O(1) per chunk via incremental `ChunkIndex` leaves.
+        // O(1) streaming prefix verification via `ChunkIndex`'s rolling leaf prefix hash, falling
+        // back to per-chunk scan only when an earlier settled chunk diverged.
         if streaming && !has_custom_keys && !p.has_custom_keys && let Some(ci) = chunks {
             let leaves = ci.leaves();
             let max_chunks = p.chunks.len().min(leaves.len()).min(common / MIRROR_CHUNK);
-            let mut matched_chunks = 0usize;
-            for c in 0..max_chunks {
-                let first_i = c * MIRROR_CHUNK;
-                let last_i = first_i + MIRROR_CHUNK - 1;
-                let first_start = starts.get(first_i).copied().unwrap_or(0);
-                let last_start = starts.get(last_i).copied().unwrap_or(0);
-                if p.chunks[c].leaf_digest == Some(leaves[c].leaf_digest())
-                    && p.chunks[c].first_start == first_start
-                    && p.chunks[c].last_start == last_start
-                {
-                    matched_chunks += 1;
-                } else {
-                    break;
+            if max_chunks > 0
+                && let Some(prev_ph) = p.chunks[max_chunks - 1].prefix_leaf_hash
+                && ci.leaf_prefix_hash(max_chunks) == Some(prev_ph)
+                && starts.get(max_chunks * MIRROR_CHUNK - 1) == Some(&p.chunks[max_chunks - 1].last_start)
+                && starts.first() == Some(&p.chunks[0].first_start)
+            {
+                cursor_i = max_chunks * MIRROR_CHUNK;
+            } else {
+                let mut matched_chunks = 0usize;
+                for c in 0..max_chunks {
+                    let first_i = c * MIRROR_CHUNK;
+                    let last_i = first_i + MIRROR_CHUNK - 1;
+                    if p.chunks[c].leaf_digest == Some(leaves[c].leaf_digest())
+                        && starts.get(first_i) == Some(&p.chunks[c].first_start)
+                        && starts.get(last_i) == Some(&p.chunks[c].last_start)
+                    {
+                        matched_chunks += 1;
+                    } else {
+                        break;
+                    }
                 }
+                cursor_i = matched_chunks * MIRROR_CHUNK;
             }
-            cursor_i = matched_chunks * MIRROR_CHUNK;
         }
 
         let (mut src_at, mut diff_at, mut task_at) = if cursor_i > 0 {
@@ -362,29 +421,48 @@ fn sync_mirrored_blocks(
                 || (0..p.len).all(|i| p.block(i).is_some_and(|b| b.key.as_ref() == key_str(i).as_ref())));
     }
 
-    let (prefix_epoch, est_epoch, doc_edit_epoch, mut out_chunks, mut tail, mut heap_bytes) = match &prev {
+    let (prefix_epoch, est_epoch, doc_edit_epoch, mut out_chunks, mut tail, mut tail_bytes, est_cache) = match &prev {
         Some(p) => {
             let full_prev_unchanged = blocks.len() >= p.len && reuse_count >= p.len;
             let settled_unchanged = blocks.len() >= p.len && reuse_count >= p.settled_blocks;
-            let pe = if keys_unchanged { p.prefix_epoch } else { p.prefix_epoch.wrapping_add(1) };
+            let pe = if keys_unchanged && settled_unchanged { p.prefix_epoch } else { p.prefix_epoch.wrapping_add(1) };
             let ee = if full_prev_unchanged { p.est_epoch } else { p.est_epoch.wrapping_add(1) };
             let de = if settled_unchanged { p.doc_edit_epoch } else { p.doc_edit_epoch.wrapping_add(1) };
             let keep_chunks = (reuse_count / MIRROR_CHUNK).min(p.chunks.len());
             let tail_keep = reuse_count.saturating_sub(keep_chunks * MIRROR_CHUNK);
             let kept_chunks = p.chunks[..keep_chunks].to_vec();
-            let kept_tail = p.tail[..tail_keep.min(p.tail.len())].to_vec();
-            let mut bytes = size_of::<MirroredBlocks>();
-            for c in &kept_chunks { bytes += c.heap_bytes; }
-            for b in &kept_tail { bytes += size_of::<Rc<MirroredBlock>>() + b.heap_bytes; }
-            (pe, ee, de, kept_chunks, kept_tail, bytes)
+            let kept_tail = if tail_keep == 0 {
+                Vec::with_capacity(MIRROR_CHUNK)
+            } else if keep_chunks < p.chunks.len() {
+                // `reuse_count` diverged inside frozen chunk `keep_chunks`: slice its leading blocks.
+                p.chunks[keep_chunks].blocks[..tail_keep].to_vec()
+            } else {
+                p.tail[..tail_keep.min(p.tail.len())].to_vec()
+            };
+            let tbytes = kept_tail.iter().map(|b| size_of::<Rc<MirroredBlock>>() + b.heap_bytes).sum();
+            let next_est = if full_prev_unchanged {
+                Rc::clone(&p.est_cache)
+            } else {
+                let old = p.est_cache.borrow();
+                let keep_est = reuse_count.min(old.values.len());
+                Rc::new(RefCell::new(BlockEstCache {
+                    style_ver: old.style_ver,
+                    values: old.values[..keep_est].to_vec(),
+                }))
+            };
+            (pe, ee, de, kept_chunks, kept_tail, tbytes, next_est)
         }
         None => (
             1, 1, 1,
             Vec::with_capacity(blocks.len() / MIRROR_CHUNK),
             Vec::with_capacity(MIRROR_CHUNK),
-            size_of::<MirroredBlocks>(),
+            0usize,
+            Rc::new(RefCell::new(BlockEstCache::default())),
         ),
     };
+
+    let leaves = chunks.map(ChunkIndex::leaves).unwrap_or(&[]);
+    freeze_tail_chunk(&mut out_chunks, &mut tail, &mut tail_bytes, settled_blocks, leaves);
 
     let start_idx = out_chunks.len() * MIRROR_CHUNK + tail.len();
     let (mut src_at, mut diff_at, mut task_at, mut prev_dir) = if start_idx > 0 {
@@ -422,32 +500,18 @@ fn sync_mirrored_blocks(
         diff_at += diff_n;
         task_at += task_n;
         prev_dir = blk.inherited_dir;
-        heap_bytes += size_of::<Rc<MirroredBlock>>() + blk.heap_bytes;
+        tail_bytes += size_of::<Rc<MirroredBlock>>() + blk.heap_bytes;
         tail.push(blk);
+        freeze_tail_chunk(&mut out_chunks, &mut tail, &mut tail_bytes, settled_blocks, leaves);
     }
 
-    let leaves = chunks.map(ChunkIndex::leaves).unwrap_or(&[]);
-    while tail.len() >= MIRROR_CHUNK && (out_chunks.len() + 1) * MIRROR_CHUNK <= settled_blocks {
-        let rest = tail.split_off(MIRROR_CHUNK);
-        let frozen = std::mem::replace(&mut tail, rest);
-        let chunk_idx = out_chunks.len();
-        let first_start = frozen.first().map_or(0, |b| b.start);
-        let last_start = frozen.last().map_or(0, |b| b.start);
-        let cbytes =
-            frozen.len() * size_of::<Rc<MirroredBlock>>() + frozen.iter().map(|b| b.heap_bytes).sum::<usize>();
-        let leaf_digest = leaves.get(chunk_idx).map(|l| l.leaf_digest());
-        out_chunks.push(MirroredChunk {
-            blocks: Rc::from(frozen.into_boxed_slice()),
-            leaf_digest,
-            first_start,
-            last_start,
-            heap_bytes: cbytes,
-        });
-    }
+    let heap_bytes = size_of::<MirroredBlocks>()
+        + out_chunks.last().map_or(0, |c| c.prefix_bytes)
+        + tail_bytes;
 
     let mirrored = Rc::new(MirroredBlocks {
         chunks: out_chunks, tail, len: blocks.len(), settled_blocks, has_custom_keys, streaming,
-        prefix_epoch, est_epoch, doc_edit_epoch, heap_bytes,
+        prefix_epoch, est_epoch, doc_edit_epoch, est_cache, heap_bytes,
     });
     if let (Some(k), Some(cache)) = (slot_key, cache) {
         cache.borrow_mut().docs.insert(k, Rc::clone(&mirrored), mirrored.heap_bytes);
@@ -470,12 +534,12 @@ struct WindowedBlocks {
     cfg: Markdown,
     style: MarkdownStyle,
     blocks: Rc<MirroredBlocks>,
+    style_est_ver: (u64, u64),
     doc_id: Option<u64>,
     fence_doc: Option<u64>,
     tail_para_closed: bool,
     settled_greedy_tail: bool,
     copy_src: Option<Rc<CopySourceOwner>>,
-    est_cache: RefCell<Vec<f32>>,
 }
 
 impl WindowedBlocks {
@@ -504,15 +568,27 @@ impl WindowedBlocks {
 
     fn estimate_block(&self, i: usize) -> Option<f32> {
         let blk = self.blocks.block(i)?;
-        if let Some(&cached) = self.est_cache.borrow().get(i) && cached.is_finite() {
-            return Some(cached);
+        {
+            let cache = self.blocks.est_cache.borrow();
+            if cache.style_ver == self.style_est_ver
+                && let Some(&cached) = cache.values.get(i)
+                && cached.is_finite()
+            {
+                return Some(cached);
+            }
         }
         let prev = self.blocks.prev_non_skipped(i);
         let top = if blk.skipped_empty_code { 0.0 } else { top_level_margin_top(&blk.block, i, prev, &self.style) };
         let h = estimate_top_block_height(&blk.block, &blk.map, top, blk.skipped_empty_code, &self.cfg, &self.style);
-        let mut cache = self.est_cache.borrow_mut();
-        if cache.len() <= i { cache.resize(self.blocks.len, f32::NAN); }
-        cache[i] = h;
+        let mut cache = self.blocks.est_cache.borrow_mut();
+        if cache.style_ver != self.style_est_ver {
+            cache.values.clear();
+            cache.style_ver = self.style_est_ver;
+        }
+        if cache.values.len() <= i {
+            cache.values.resize(i + 1, f32::NAN);
+        }
+        cache.values[i] = h;
         Some(h)
     }
 
@@ -612,7 +688,8 @@ impl Renderer<'_> {
         let block_count = mirrored.len;
         let uniform_est = (self.s.body.line_px() * 2.0 + self.s.paragraph_margin[1]).max(1.0);
         let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch);
-        let est_ver = estimates_version_digest(mirrored.est_epoch, mirrored.prefix_epoch, self.cfg, self.s);
+        let style_est_ver = style_estimates_digest(self.cfg, self.s);
+        let est_ver = estimates_version_digest(mirrored.est_epoch, mirrored.prefix_epoch, style_est_ver);
         let copy_rev = hash_of((
             8u8, self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, mirrored.doc_edit_epoch, self.copy_source,
         )).max(1);
@@ -621,18 +698,25 @@ impl Renderer<'_> {
             cfg: self.cfg.clone_for_virtual(),
             style: self.s.clone(),
             blocks: mirrored,
+            style_est_ver,
             doc_id: self.doc_id,
             fence_doc: self.fence_doc,
             tail_para_closed: self.tail_para_closed,
             settled_greedy_tail: self.settled_greedy_tail,
             copy_src,
-            est_cache: RefCell::new(Vec::new()),
         });
         let key_snap = Rc::clone(&snap);
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);
         let copy_snap = snap;
 
+        // Use `virtual_row_heights_erased` + `virtual_row_heights_version` paired with
+        // `virtual_rows_append_only` + `virtual_rows_prefix_version`:
+        // - Pure streaming tail appends keep `prefix_ver` and `est_ver` unchanged, querying only
+        //   newly appended suffix heights in O(1) while preserving all measured prefix heights.
+        // - Width/style changes and same-width edits to previously measured off-screen blocks bump
+        //   `est_ver` (and `prefix_ver` on settled edits), clearing stale off-screen measured
+        //   heights for every block whose height changed while leaving untouched rows measured.
         let mut vblocks = col()
             .key("vblocks")
             .w_full()
@@ -647,8 +731,8 @@ impl Renderer<'_> {
             .virtual_rows_version(prefix_ver)
             .virtual_rows_prefix_version(prefix_ver)
             .virtual_rows_append_only()
-            .virtual_row_estimates_erased(move |_, i| est_snap.estimate_block(i))
-            .virtual_row_estimates_version(est_ver);
+            .virtual_row_heights_erased(move |_, i| est_snap.estimate_block(i))
+            .virtual_row_heights_version(est_ver);
 
         if self.selectable {
             vblocks = vblocks.virtual_document_copy(copy_rev, move |range| copy_snap.copy_range(range));

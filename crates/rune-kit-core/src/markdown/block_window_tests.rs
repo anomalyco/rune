@@ -576,3 +576,256 @@ fn windowed_blocks_supports_all_constructors_and_custom_block_keys() {
     assert!(els.iter().any(|e| e.key.as_deref() == Some("intro-block")));
     assert!(!els.iter().any(|e| e.key.as_deref() == Some("b49")));
 }
+#[test]
+fn mid_document_edit_inside_frozen_chunk_preserves_all_80_blocks_parity() {
+    struct State {
+        src: String,
+        style: MarkdownStyle,
+        windowed: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .size(380.0, 180.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    Markdown::new(s.src.as_str())
+                        .key("chunk-edit-doc")
+                        .selectable(true)
+                        .windowed(s.windowed)
+                        .render(&s.style),
+                ),
+        )
+    }
+
+    let initial = make_paragraphs(80);
+    let edited = initial.replacen(
+        "Paragraph block 060 body text.",
+        "Paragraph block 060 EDITED inside frozen chunk 1.",
+        1,
+    );
+    assert_ne!(initial, edited);
+    let style = MarkdownStyle::neutral(true).text_width(380.0);
+
+    // 1. Render initial 80-block windowed doc (freezes chunks 0..32 and 32..64; tail 64..80),
+    // then edit block 60 (inside frozen chunk 1) in place.
+    let mut win_rt = Runtime::new(
+        State { src: initial, style: style.clone(), windowed: true },
+        view,
+        (380.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut win_rt);
+
+    win_rt.update(|s, _| s.src = edited.clone());
+    settle(&mut win_rt);
+
+    // Verify rendered blocks in chunk 1 (`b32..b63`, especially `b32`, `b47`, `b60`) and tail (`b64`, `b79`).
+    for &(key, expected_text) in &[
+        ("b32", "Paragraph block 032 body text."),
+        ("b47", "Paragraph block 047 body text."),
+        ("b60", "Paragraph block 060 EDITED inside frozen chunk 1."),
+        ("b64", "Paragraph block 064 body text."),
+        ("b79", "Paragraph block 079 body text."),
+    ] {
+        win_rt.update(|_, tx| tx.scroll_key_to(key, 0.0));
+        settle(&mut win_rt);
+        let els = win_rt.elements();
+        assert!(
+            els.iter().any(|e| e.text.as_deref() == Some(expected_text)),
+            "expected mounted `{key}` to render `{expected_text}` cleanly after frozen-chunk edit"
+        );
+    }
+
+    // Full-document copy of edited windowed doc must match unwindowed doc byte-for-byte.
+    win_rt.update(|_, tx| tx.select_all_text("chunk-edit-doc"));
+    win_rt.frame(1.0 / 60.0);
+    let win_copied = copy_cmd(&mut win_rt);
+
+    let mut eager_rt = Runtime::new(
+        State { src: edited, style, windowed: false },
+        view,
+        (380.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut eager_rt);
+    eager_rt.update(|_, tx| tx.select_all_text("chunk-edit-doc"));
+    eager_rt.frame(1.0 / 60.0);
+    let eager_copied = copy_cmd(&mut eager_rt);
+
+    assert_eq!(win_copied, eager_copied, "edited 80-block windowed copy must match unwindowed doc byte-for-byte");
+}
+
+#[test]
+fn offscreen_previously_measured_block_invalidates_height_on_same_width_edit() {
+    struct State {
+        src: String,
+        style: MarkdownStyle,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .size(340.0, 160.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(Markdown::new(s.src.as_str()).key("measured-edit").windowed(true).render(&s.style)),
+        )
+    }
+
+    let initial = make_paragraphs(80);
+    let style = MarkdownStyle::neutral(true).text_width(340.0);
+    let mut rt = Runtime::new(
+        State { src: initial.clone(), style },
+        view,
+        (340.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // 1. Scroll down to `b60` so Rune mounts and records its exact `measured[60]` height.
+    rt.update(|_, tx| tx.scroll_key_to("b60", 0.0));
+    settle(&mut rt);
+    let b60_before = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("b60"))
+        .expect("b60 mounted and measured");
+
+    // 2. Scroll back to the top so `b60` is now off-screen while retaining `measured[60]`.
+    rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+    settle(&mut rt);
+    let els_top = rt.elements();
+    assert!(!els_top.iter().any(|e| e.key.as_deref() == Some("b60")), "b60 must be off-screen");
+    let h_before = els_top.iter().find(|e| e.key.as_deref() == Some("vblocks")).expect("vblocks").rect[3];
+
+    // 3. Edit off-screen `b60` at the same width into a tall multi-line paragraph.
+    let tall = "Paragraph block 060 expanded into a much taller multi-line paragraph with many words so that even though block 060 was previously measured while mounted, editing it off-screen at the exact same document width immediately clears its stale measured height and grows the virtual block stack.";
+    let edited = initial.replacen("Paragraph block 060 body text.", tall, 1);
+    rt.update(|s, _| s.src = edited);
+    settle(&mut rt);
+
+    let els_after = rt.elements();
+    assert!(!els_after.iter().any(|e| e.key.as_deref() == Some("b60")), "b60 stays off-screen");
+    let h_after = els_after.iter().find(|e| e.key.as_deref() == Some("vblocks")).expect("vblocks").rect[3];
+    assert!(
+        h_after > h_before + 40.0,
+        "off-screen same-width edit must invalidate stale measured[60] height: before={h_before}, after={h_after}"
+    );
+
+    // 4. Scrolling back to `b60` measures its new taller height cleanly.
+    rt.update(|_, tx| tx.scroll_key_to("b60", 0.0));
+    settle(&mut rt);
+    let b60_after = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("b60"))
+        .expect("edited b60 mounted");
+    assert!(
+        b60_after.rect[3] > b60_before.rect[3] + 40.0,
+        "edited b60 must measure taller: before={:?}, after={:?}",
+        b60_before.rect,
+        b60_after.rect
+    );
+}
+
+#[test]
+fn partial_list_and_quote_endpoints_and_missing_image_alt_text_copy_cleanly() {
+    let mut doc = String::from("# Start\n\n");
+    // Block 1: multi-item list (partial start inside item 1!).
+    doc.push_str("- First list alpha\n- Second list beta tail\n- Third list gamma\n\n");
+    // Block 2..36: mixed blocks including a missing image with alt text at block 10 and a 40-row table at block 20.
+    for i in 2..40 {
+        if i == 10 {
+            doc.push_str("![Diagram alt caption ten](missing-diagram.png)\n\n");
+        } else if i == 20 {
+            doc.push_str("| H1 | H2 |\n| --- | --- |\n");
+            for r in 0..40 {
+                writeln!(doc, "| t-{r:02} | v-{r:02} |").unwrap();
+            }
+            doc.push('\n');
+        } else if i == 39 {
+            // Final block: multi-paragraph blockquote (partial end inside second paragraph!).
+            doc.push_str("> Quote first line.\n>\n> Quote second target end.\n");
+        } else {
+            writeln!(doc, "Middle paragraph {i:02}.\n").unwrap();
+        }
+    }
+
+    let style = MarkdownStyle::neutral(false).text_width(400.0);
+
+    // 1. Full-document copy with `MissingImage::AltText` matches unwindowed doc identically.
+    let run_full_copy = |windowed: bool| -> String {
+        let mut rt = Runtime::new(
+            (doc.clone(), style.clone(), windowed),
+            |(src, s, win): &(String, MarkdownStyle, bool), _| {
+                col()
+                    .key("vp")
+                    .size(400.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        Markdown::new(src.as_str())
+                            .key("md")
+                            .selectable(true)
+                            .missing_image(MissingImage::AltText)
+                            .windowed(*win)
+                            .render(s),
+                    )
+            },
+            (400.0, 160.0),
+            Env::new(false, 1.0),
+        );
+        settle(&mut rt);
+        rt.update(|_, tx| tx.select_all_text("md"));
+        rt.frame(1.0 / 60.0);
+        copy_cmd(&mut rt)
+    };
+
+    let win_full = run_full_copy(true);
+    let eager_full = run_full_copy(false);
+    assert!(win_full.contains("Diagram alt caption ten"), "MissingImage::AltText must appear in copy:\n{win_full}");
+    assert_eq!(win_full, eager_full, "windowed MissingImage::AltText full copy must match eager copy");
+
+    // 2. Partial cross-block selection starting mid-list (`b1`, item `i1`) and ending mid-quote (`b39`, `b1`)
+    // spans unmounted blocks, the missing image alt text, and the unmounted 40-row table via virtual_document_copy.
+    let mut rt = Runtime::new(
+        (doc, style),
+        |(src, s): &(String, MarkdownStyle), _| {
+            col()
+                .key("vp")
+                .size(400.0, 160.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    Markdown::new(src.as_str())
+                        .key("md")
+                        .selectable(true)
+                        .missing_image(MissingImage::AltText)
+                        .windowed(true)
+                        .render(s),
+                )
+        },
+        (400.0, 160.0),
+        Env::new(false, 1.0),
+    );
+    settle(&mut rt);
+    let vblocks_path = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vblocks"))
+        .expect("vblocks path")
+        .path;
+    let start = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/i1/#1/b0", "Second ".len());
+    let end = VirtualSelectionEndpoint::new(&vblocks_path, "b39", "#0/#1/b1", "Quote second".len());
+    assert!(rt.set_virtual_selection(start, end));
+    let partial = copy_cmd(&mut rt);
+    assert!(partial.starts_with("list beta tail\n- Third list gamma"), "{partial}");
+    assert!(partial.contains("Diagram alt caption ten"), "{partial}");
+    assert!(partial.contains("t-00\tv-00"), "{partial}");
+    assert!(partial.contains("t-39\tv-39"), "{partial}");
+    assert!(partial.contains("Quote first line."), "{partial}");
+    assert!(partial.ends_with("Quote second"), "{partial}");
+    assert!(!partial.contains("First list alpha"), "{partial}");
+    assert!(!partial.contains("target end."), "{partial}");
+}

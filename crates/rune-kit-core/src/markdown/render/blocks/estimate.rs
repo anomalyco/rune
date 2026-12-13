@@ -434,22 +434,12 @@ pub(super) fn estimate_top_block_height(
     if total.is_finite() { total.clamp(1.0, 1_000_000.0) } else { style.body.line_px().max(1.0) }
 }
 
-/// Version digest covering every width, style, layout, and content-edit input that
-/// [`estimate_top_block_height`] depends on.
-///
-/// Stays invariant across pure streaming tail block appends (so Rune's `virtual_rows_append_only`
-/// queries only newly appended suffix estimates in `O(1)`), while bumping immediately on width or
-/// style changes AND on same-width non-append content edits (`est_epoch`).
-pub(super) fn estimates_version_digest(
-    est_epoch: u64,
-    prefix_epoch: u64,
-    cfg: &Markdown,
-    style: &MarkdownStyle,
-) -> (u64, u64) {
+/// Style- and layout-only digest covering every width, font, margin, and wrapping setting that
+/// [`estimate_top_block_height`] depends on (independent of `est_epoch`/`prefix_epoch` so
+/// persistent per-block estimate caches stay valid across pure streaming appends and partial edits).
+pub(super) fn style_estimates_digest(cfg: &Markdown, style: &MarkdownStyle) -> (u64, u64) {
     let mut h = PairHasher::new();
     (
-        est_epoch,
-        prefix_epoch,
         cfg.wrap_anywhere,
         cfg.scroll_wide,
         cfg.wrap_code,
@@ -502,5 +492,21 @@ pub(super) fn estimates_version_digest(
         style.table_outline.is_some(),
     )
         .hash(&mut h);
+    h.finish128()
+}
+
+/// Version digest covering every width, style, layout, and content-edit input that
+/// [`estimate_top_block_height`] depends on.
+///
+/// Stays invariant across pure streaming tail block appends (so Rune's `virtual_rows_append_only`
+/// queries only newly appended suffix heights in `O(1)`), while bumping immediately on width or
+/// style changes AND on same-width non-append content edits (`est_epoch`).
+pub(super) fn estimates_version_digest(
+    est_epoch: u64,
+    prefix_epoch: u64,
+    style_ver: (u64, u64),
+) -> (u64, u64) {
+    let mut h = PairHasher::new();
+    (est_epoch, prefix_epoch, style_ver).hash(&mut h);
     h.finish128()
 }

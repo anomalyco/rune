@@ -10,7 +10,7 @@ use super::super::*;
 use super::chunks::{BlockCursor, ChunkIndex};
 use super::{Renderer, collapsed_bottom, collapsed_top, rendered_keys};
 use stack::RenderFrame;
-pub(super) use window::WINDOW_BLOCKS_MIN;
+pub(crate) use window::WINDOW_BLOCKS_MIN;
 
 impl Renderer<'_> {
     /// `blocks` in a column, spaced by their collapsed margins. A heading's bottom margin alone

@@ -9,7 +9,7 @@ mod code;
 mod inline;
 mod source_copy;
 
-pub(super) use blocks::WINDOW_BLOCKS_MIN;
+pub(crate) use blocks::WINDOW_BLOCKS_MIN;
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};

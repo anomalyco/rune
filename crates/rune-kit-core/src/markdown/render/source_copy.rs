@@ -209,6 +209,15 @@ fn strip_chunk_prefix(path: &str) -> &str {
     tail
 }
 
+#[inline]
+fn strip_window_prefix(path: &str, windowed: bool) -> &str {
+    if windowed {
+        path.strip_prefix("vblocks/").unwrap_or(path)
+    } else {
+        path
+    }
+}
+
 pub(in crate::markdown) fn source_copy(
     src: &str,
     starts: &[usize],
@@ -217,16 +226,9 @@ pub(in crate::markdown) fn source_copy(
     windowed: bool,
     sel: &rune::TextSelection,
 ) -> Option<String> {
-    let strip_window = |path: &str| -> &str {
-        if windowed {
-            path.strip_prefix("vblocks/").unwrap_or(path)
-        } else {
-            path
-        }
-    };
     // The longest key that is the path or its first segments: an app's key may hold a `/`.
     let block_of = |path: &str| {
-        let path = strip_window(path);
+        let path = strip_window_prefix(path, windowed);
         if chunked {
             let rel = strip_chunk_prefix(path);
             return parse_prefixed_index(first_segment(rel), 'b').filter(|&b| b < starts.len());
