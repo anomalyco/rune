@@ -56,6 +56,7 @@ fn default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits() {
         Env::new(true, 1.0),
     );
     settle(&mut rt);
+    rt.check_live_only(false);
     let settled = builds.get();
 
     // Sweep pointer across enabled and disabled rows and leave the popup.

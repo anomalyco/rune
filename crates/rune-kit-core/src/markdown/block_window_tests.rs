@@ -21,7 +21,15 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 fn copy_cmd<S: 'static>(rt: &mut Runtime<S>) -> String {
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
-    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            logo: cfg!(target_os = "macos"),
+            ..Mods::default()
+        },
+    });
     rt.frame(1.0 / 60.0);
     clipboard.text().expect("clipboard text").to_string()
 }

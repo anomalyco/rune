@@ -728,6 +728,8 @@ fn runtime_hover_and_press_stateless_zero_view_commits() {
     let mut rt = Runtime::new((), view, (320.0, 420.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.settle_all();
+    rt.frame(0.0);
+    rt.check_live_only(false);
     let before = RUNS.load(Ordering::Relaxed);
 
     let r = el_info(&rt, "zp-5").rect;

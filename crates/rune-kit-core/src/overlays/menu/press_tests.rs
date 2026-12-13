@@ -156,8 +156,9 @@ fn pointer_click_opens_submenu_in_same_frame_and_keeps_focus_on_row() {
     // Settle entrance motion, then verify clicking an already-open submenu row keeps it open
     // without rebuilding the view.
     rt.settle_all();
-    rt.frame(0.0);
     rt.check_live_only(false);
+    rt.frame(0.0);
+    rt.frame(0.0);
     let (builds, skips) = (rt.state.builds.get(), rt.live_only_events());
     rt.pointer_down(ex, ey);
     rt.pointer_up(ex, ey);

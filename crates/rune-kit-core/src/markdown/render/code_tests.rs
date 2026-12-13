@@ -141,6 +141,10 @@ fn certified_syntax_spans_handles_weighted_heading_theme_and_reuses_streaming_fr
     use crate::markdown::render::test_renderer;
     use crate::syntax::{Syntax, SyntaxTheme};
 
+    let _hook_guard = crate::markdown::justify_tests::MARKDOWN_HOOK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let weighted = SyntaxTheme::neutral(true).with_weight(Syntax::Heading, 700.0);
     let style = MarkdownStyle::neutral(true).syntax_theme(weighted);
 
@@ -203,6 +207,10 @@ fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certifie
     use crate::markdown::parser::parse_doc;
     use crate::markdown::render::test_renderer;
     use crate::syntax::{Syntax, SyntaxTheme};
+
+    let _hook_guard = crate::markdown::justify_tests::MARKDOWN_HOOK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let unweighted = SyntaxTheme::neutral(true);
     assert!(!unweighted.has_weights());

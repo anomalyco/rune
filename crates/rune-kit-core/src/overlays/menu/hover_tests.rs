@@ -106,7 +106,7 @@ fn submenu_row_hover_uses_live_only_when_no_submenu_changes() {
     rt.pointer_move(700.0, 400.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.builds.get(), b, "hover leave must not commit");
-    assert_eq!(rt.live_only_events(), skips + 1, "hover leave must call tx.live_only()");
+    assert!(rt.live_only_events() > skips, "hover leave must call tx.live_only()");
 
     // Dwelling on the closed submenu trigger still opens its submenu after the hover delay.
     let (ex, ey) = center(&rt, "export");

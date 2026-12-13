@@ -2,7 +2,8 @@
 
 use rune::{Cx, Env, Runtime, col};
 
-use super::render::{ParaJustify, capture_para_justifies};
+use super::justify_tests::capture_frame;
+use super::render::ParaJustify;
 use super::*;
 
 const PARA: &str = "Locking lines while text streams in loses most of total-fit's advantage. Justification needs the whole paragraph, so finished text sets each paragraph with total-fit, and streaming text holds each paragraph until it ends, then reveals it line by line in its final positions.";
@@ -59,7 +60,7 @@ fn removing_earlier_streamed_unkeyed_sibling_never_bleeds_greedy_to_static_sibli
     );
 
     // Frame 0: active streamed unkeyed doc uses Greedy; identical static unkeyed sibling uses TotalFit.
-    let (drew0, log0) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew0, log0) = capture_frame(&mut rt, 0.0);
     assert!(drew0);
     assert_eq!(
         log0,
@@ -78,7 +79,7 @@ fn removing_earlier_streamed_unkeyed_sibling_never_bleeds_greedy_to_static_sibli
         s.flip_static = true;
         tx.instant();
     });
-    let (drew1, log1) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew1, log1) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew1);
     assert_eq!(
         log1,
@@ -132,7 +133,7 @@ fn explicit_identity_persists_greedy_on_settle_while_unkeyed_never_bleeds() {
         Env::new(true, 1.0),
     );
 
-    let (drew0, log0) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew0, log0) = capture_frame(&mut rt, 0.0);
     assert!(drew0);
     assert_eq!(
         log0,
@@ -152,7 +153,7 @@ fn explicit_identity_persists_greedy_on_settle_while_unkeyed_never_bleeds() {
         s.flip_static = true;
         tx.instant();
     });
-    let (drew1, log1) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew1, log1) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew1);
     assert_eq!(
         log1,
@@ -171,7 +172,7 @@ fn explicit_identity_persists_greedy_on_settle_while_unkeyed_never_bleeds() {
         s.stream_src = SETTLED_PARA.to_owned();
         tx.instant();
     });
-    let (drew2, log2) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew2, log2) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew2);
     assert_eq!(
         log2,
@@ -220,7 +221,7 @@ fn same_key_in_distinct_memo_scopes_stays_isolated_when_sibling_hits_cache() {
         Env::new(true, 1.0),
     );
 
-    let (drew0, log0) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew0, log0) = capture_frame(&mut rt, 0.0);
     assert!(drew0);
     assert_eq!(
         log0,
@@ -235,7 +236,7 @@ fn same_key_in_distinct_memo_scopes_stays_isolated_when_sibling_hits_cache() {
         s.streaming = false;
         tx.instant();
     });
-    let (drew1, log1) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew1, log1) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew1);
     assert_eq!(
         log1,
@@ -248,7 +249,7 @@ fn same_key_in_distinct_memo_scopes_stays_isolated_when_sibling_hits_cache() {
         s.static_ver += 1;
         tx.instant();
     });
-    let (drew2, log2) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew2, log2) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew2);
     assert_eq!(
         log2,

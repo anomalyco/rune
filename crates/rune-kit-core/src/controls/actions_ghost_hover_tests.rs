@@ -34,11 +34,12 @@ fn contrast_ratio(fg: Color, bg: Color) -> f32 {
 }
 
 fn settle<S: 'static>(rt: &mut Runtime<S>, t: &mut f64) {
-    *t += 0.016;
-    rt.frame(*t);
-    rt.settle_all();
-    *t += 0.016;
-    rt.frame(*t);
+    for _ in 0..60 {
+        *t += 1.0 / 60.0;
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
 }
 
 #[test]
@@ -299,7 +300,8 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     assert_eq!(icon_color(&rt, "gm-forced-pressed"), Some(ICON_BASE));
     assert_eq!(icon_color(&rt, "gm-forced-pressed-no-fill"), Some(ICON_BASE));
 
-    let (runs_before, gen_before) = (rt.state.view_runs.get(), rune::commit_generation());
+    rt.check_live_only(false);
+    let (runs_before, commits_before) = (rt.state.view_runs.get(), rt.stats.commits);
 
     // Hovering the enclosing row reveals `gm-revealed` without prematurely lighting any button icon.
     let (rx, ry) = rt.find("row-label").unwrap();
@@ -395,10 +397,11 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     assert_eq!(icon_color(&rt, "gm-live"), Some(ICON_MUTED));
 
     assert_eq!(
-        (rt.state.view_runs.get(), rune::commit_generation()),
-        (runs_before, gen_before),
+        (rt.state.view_runs.get(), rt.stats.commits),
+        (runs_before, commits_before),
         "pointer hover and press tinting must commit zero views"
     );
+    rt.check_live_only(true);
 
     // Keyboard focus inside the enclosing `hover_group` row must not prematurely light the icon.
     rt.key(KeyEvent::from(Key::Tab));
@@ -415,8 +418,8 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     rt.pointer_move(bx, by);
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
-    t += 0.016;
-    rt.frame(t);
+    t += 1.0 / 60.0;
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.presses, 1);
     assert_eq!(rt.state.disabled_presses, 0);
 }

@@ -416,6 +416,7 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     assert_eq!(rt.state.combo.active(), Some("opt-0"));
     assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-0"));
 
+    rt.check_live_only(false);
     let settled = builds.get();
 
     // Sweeping the pointer across enabled and disabled options causes zero view commits and leaves
