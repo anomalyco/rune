@@ -657,7 +657,8 @@ fn capability_fallback_matrix_never_selects_unsupported_mode_across_backends() {
     use wgpu::TextureFormat as F;
 
     let backends: &[(&str, wgpu::Backend, &[wgpu::PresentMode])] = &[
-        ("DX12", wgpu::Backend::Dx12, &[Fifo, Immediate]),
+        ("DX12", wgpu::Backend::Dx12, &[Mailbox, Fifo, Immediate]),
+        ("DX12-no-mailbox", wgpu::Backend::Dx12, &[Fifo, Immediate]),
         ("Metal-desktop", wgpu::Backend::Metal, &[Fifo, Immediate]),
         ("Metal-iOS", wgpu::Backend::Metal, &[Fifo]),
         ("Vulkan-full", wgpu::Backend::Vulkan, &[Fifo, Mailbox, FifoRelaxed, Immediate]),
@@ -708,6 +709,13 @@ fn capability_fallback_matrix_never_selects_unsupported_mode_across_backends() {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
         };
+        // Default (unset) unpaced DX12/Metal/Vulkan keeps AutoVsync even when Mailbox is offered.
+        let default_cfg = surface_config_from_caps_with_policy(
+            &caps, backend, (800, 600), true, false, false, WideColorBlend::Linear,
+            true, None, None, None, true, 2,
+        )
+        .expect("default surface config");
+        assert_eq!(default_cfg.present_mode, AutoVsync, "{label}: default unpaced keeps AutoVsync");
         for requested in [AutoVsync, AutoNoVsync, Immediate, Mailbox, FifoRelaxed, Fifo] {
             let cfg = surface_config_from_caps_with_policy(
                 &caps, backend, (800, 600), true, false, false, WideColorBlend::Linear,
