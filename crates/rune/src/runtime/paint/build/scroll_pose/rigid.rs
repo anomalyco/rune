@@ -163,7 +163,7 @@ impl RuntimeCore {
     /// `give_way` converging to `st.laid()`, where `SnapPhase` holds constant), `RigidGlide`
     /// aligns `corr` to the resting target pixel grid during early motion; pinned viewports keep
     /// `from_corr` locked while `SnapPhase` absorbs the pinned reflow so `rc == from_corr` at rest.
-    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
+    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState, inherited_y: bool) -> (bool, bool, bool, bool) {
         let n = &self.tree.nodes[i];
         let id = n.id;
         let stack_moving = self.viewport_growth_moving(i);
@@ -205,7 +205,7 @@ impl RuntimeCore {
             && !hand_y
             && !user_hand_y
             && !(stack_moving && growth_tracks_scroll)
-            && self.scene.store().active_len() == 0;
+            && (inherited_y || self.scene.store().active_len() == 0);
         (y_driven, reflow_only_y, hold_corr_y, target_y_end)
     }
 
@@ -215,7 +215,7 @@ impl RuntimeCore {
         i: usize,
         st: &ScrollState,
     ) -> (bool, bool, bool, bool) {
-        self.scroll_rigid_motion_y(i, st)
+        self.scroll_rigid_motion_y(i, st, false)
     }
 
     /// Whether any enclosing vertical scroll viewport above node `i` snapped Y to `Rest` on this
@@ -292,8 +292,12 @@ impl RuntimeCore {
                     }
                 }
             } else {
+                // At scroll zero an idle viewport's raw Y delta belongs to its gliding
+                // ancestor. An unrelated scene animation must not start a second glide:
+                // when it ends, that track would ease toward a still-moving pixel grid.
+                let inherited_y = pcold.rigid_gliding[1] && scroll_drawn_y == Some(0.0);
                 let (y_driven, reflow_only_y, hold_corr_y, target_y_end) =
-                    self.scroll_rigid_motion_y(i, st);
+                    self.scroll_rigid_motion_y(i, st, inherited_y);
                 let direct_y = n.scroll.is_some() && st.user_hand_moving();
                 let target_raw_y = if target_y_end
                     && let Some(drawn_now) = scroll_drawn_y

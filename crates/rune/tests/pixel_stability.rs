@@ -279,3 +279,51 @@ fn shorter_folding_column_beside_taller_sibling_stays_pixel_locked() {
         }
     }
 }
+
+#[test]
+fn idle_nested_scroll_follows_pinned_fold() {
+    // The two lines ride the same pinned scroll. Only the second sits in an idle
+    // scrollport. An unrelated fade ends while the fold is still moving.
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let line = || col().size(180.0, 28.0).clip_soft(0.0).child(text("Shell command").color(Color::WHITE));
+        let pair = row().key("pair").w_full().h(40.0).child(line()).child(
+            col().key("inner").size(180.0, 40.0).scroll(ScrollSpec { stick_bottom: false })
+                .child(col().w_full().child(line()).child(el().h(80.0))),
+        );
+        let fold = col().key("fold").instant_changes().w_full().fold_glide(rune::Spring::new(0.55, 0.0))
+            .child(el().instant_changes().w_full().h(if *open { 152.0 } else { 32.0 }));
+        let fade = el().key("fade").animated_changes().size(12.0, 12.0).fill(Color::WHITE)
+            .opacity(if *open { 1.0 } else { 0.1 })
+            .opacity_motion(rune::Anim::new(rune::Curve::linear(0.66)));
+        col().size(400.0, 360.0).scroll(ScrollSpec::stick_bottom()).child(
+            col().key("stack").w_full().whole_rows().growth(GrowthSpec::default())
+                .child(el().w_full().h(500.0)).child(pair).child(fold).child(fade),
+        )
+    }
+
+    for scale in [1.25, 1.5, 2.0] {
+        let mut rt = Runtime::new(false, view, (400.0, 360.0), Env::new(true, scale));
+        rt.text.set_font_smoothing(rune::text::FontSmoothing::On);
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        let mut fractional = false;
+        for (open, frames) in [(true, 145), (false, 145), (true, 20), (false, 145)] {
+            rt.update(move |s, _| *s = open);
+            for f in 0..frames {
+                rt.frame(1.0 / 120.0);
+                assert_eq!(rt.paint_keep_mismatches(), 0);
+                // With atlas text the rect alone misses quarter-pixel turns: compare
+                // mask page and UV as well as placement and both clip edges.
+                let mut lines = [vec![], vec![]];
+                for i in rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+                    let side = usize::from(i.rect[0] >= 180.0 * scale);
+                    lines[side].push((i.rect[1], i.params[2], i.uv, i.clip[1], i.clip[3]));
+                    fractional |= i.clip[1].fract() != 0.0;
+                }
+                assert!(!lines[0].is_empty());
+                assert_eq!(lines[0], lines[1], "scale={scale} open={open} frame={f}");
+            }
+        }
+        assert!(fractional, "expected a subpixel scroll at {scale}x");
+    }
+}
