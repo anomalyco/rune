@@ -73,6 +73,14 @@ use crate::{ElementInfo, Runtime};
 /// A frame's pixels, for [`Run::pixels`]: width, height and 8-bit sRGB RGBA rows.
 pub type Pixels = (u32, u32, Vec<u8>);
 
+/// Vertical thumb geometry attached via `El::data` for observer-driven scrollbars.
+#[doc(hidden)]
+pub struct VerticalThumbMetrics {
+    pub min_thumb: f32,
+    pub device_pixels: f32,
+    pub clear_border: f32,
+}
+
 /// A runtime being recorded: every [`step`](Run::step) frames it on the virtual clock and samples
 /// its element tree, what each element paints and the composited window into `rec`.
 pub struct Run<S: 'static> {
@@ -150,7 +158,7 @@ impl Sampler {
 
     /// Clears what the last frame left, before `rt.frame`.
     pub fn before<S>(&mut self, rt: &mut Runtime<S>) {
-        rt.core_mut().clear_commit_why();
+        rt.core_mut().begin_motion_gate_frame();
     }
 
     /// Samples the frame `rt` just took; `awake` is what `rt.frame` returned.
@@ -173,7 +181,7 @@ fn run_idle(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime
 }
 
 fn run_step_frame(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, rec: &mut Recording, dt: f64) {
-    core.clear_commit_why();
+    core.begin_motion_gate_frame();
     let played = app.playground_played();
     let t0 = crate::time::now();
     let awake = core.frame(app, dt);

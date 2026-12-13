@@ -543,3 +543,31 @@ fn motion_gate_thumb_and_viewport_phase_pass_for_native_clear_border_and_xy_scro
         .collect();
     assert!(xy_errs.is_empty(), "2-axis horizontal pulse must not trigger thumb-phase: {xy_errs:?}");
 }
+
+#[test]
+fn native_xy_thumb_uses_the_vertical_styles_clear_border_minimum_and_scale() {
+    use rune::motion_gate::{Run, ViewportWitness};
+
+    fn view(_: &(), _: &mut rune::Cx<()>) -> El {
+        let style = ScrollBarStyle::native(Color::WHITE, Color::WHITE).inside().always_visible();
+        col()
+            .key("canvas")
+            .size(220.0, 160.0)
+            .scroll_xy()
+            .child(el().size(900.0, 2000.0))
+            .scroll_bars_xy_styled(style.min_thumb(40.0).device_pixels(2.0), style.horizontal())
+    }
+
+    let rt = rune::Runtime::new((), view, (220.0, 160.0), rune::Env::new(true, 2.0));
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.2);
+    run.watch_viewport(ViewportWitness::new("canvas"));
+    run.step();
+    run.act("scroll", |rt| rt.update(|_, tx| tx.scroll_to("canvas", 0.0, 420.0)));
+    run.step_n(4);
+    let sample = &run.rec.scroll_tracks[0][0];
+    assert_eq!(sample.thumb_spec, Some((40.0, 2.0, 2.0)));
+    assert!(sample.painted_thumb.is_some());
+    let findings = run.finish();
+    assert!(!findings.iter().any(|f| f.kind == "thumb-phase"), "{findings:?}");
+}

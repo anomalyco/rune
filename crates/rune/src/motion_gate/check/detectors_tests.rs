@@ -824,6 +824,57 @@ fn selector_and_viewport_boundaries_reject_substring_prefixes_and_external_ancho
 }
 
 #[test]
+fn scoped_anchor_ignores_sibling_motion_and_cannot_rekey_into_a_sibling() {
+    let mut rec = Recording::new((500.0, 400.0), 120.0);
+    rec.frames = 4;
+    for k in 0..4 {
+        rec.scroll_tracks.push(vec![
+            ScrollSample {
+                input_delta_y: if k == 0 { 0.0 } else { 10.0 },
+                ..ScrollSample::basic("#0/left", k as f32 * 10.0, 100.0, false)
+            },
+            ScrollSample::basic("#0/right", 0.0, 100.0, false),
+        ]);
+    }
+    let title = |y| {
+        let rect = [16.0, y, 100.0, 20.0];
+        make_snap(rect, rect, 1.0, 0)
+    };
+    add_track(&mut rec, "#0/left/title", None, vec![(0, title(80.0)), (1, title(70.0))]);
+    add_track(&mut rec, "#0/right/title", None, vec![(2, title(60.0)), (3, title(90.0))]);
+    add_track(&mut rec, "#0/left-header/title", None, (0..4).map(|k| (k, title(12.0))).collect());
+    rec.watch_anchor(AnchorWitness::new("reader", "title").in_viewport("left"));
+    let findings: Vec<_> = check(&rec)
+        .into_iter()
+        .filter(|f| matches!(f.kind, "anchor-break" | "lost-visible-anchor"))
+        .map(|f| (f.kind, f.frame))
+        .collect();
+    assert_eq!(findings, [("lost-visible-anchor", 2)]);
+}
+
+#[test]
+fn unpinned_shrink_clamps_after_input_and_keep_but_still_detects_drift() {
+    let mut rec = Recording::new((500.0, 400.0), 120.0);
+    for (offset_y, max_y, input_delta_y, committed_keep_y) in [
+        (200.0, 300.0, 0.0, 0.0),
+        (150.0, 150.0, 0.0, 0.0),
+        (100.0, 100.0, -30.0, 10.0),
+        (60.0, 90.0, -20.0, -20.0),
+    ] {
+        rec.frames += 1;
+        rec.scroll_samples(vec![ScrollSample {
+            input_delta_y,
+            committed_keep_y,
+            ..ScrollSample::basic("vp", offset_y, max_y, false)
+        }]);
+    }
+    rec.watch_viewport(ViewportWitness::new("vp"));
+    assert!(!kinds(&rec).contains(&"viewport-phase"), "{:?}", check(&rec));
+    rec.scroll_tracks[2][0].offset_y = 95.0;
+    assert!(check(&rec).iter().any(|f| f.kind == "viewport-phase" && f.frame == 2));
+}
+
+#[test]
 fn malformed_json_non_finite_hz_and_zero_tick_drain_are_hardened() {
     // 1. Overflow / mismatched `grid_pool` and `luma_pool` dimensions fail cleanly with `Err`.
     for bad_json in [

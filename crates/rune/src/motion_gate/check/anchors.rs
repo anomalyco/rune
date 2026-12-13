@@ -32,20 +32,28 @@ fn find_viewport<'a>(
     track_path: &str,
 ) -> Option<&'a ScrollSample> {
     let list = rec.scroll_tracks.get(k)?;
-    if let Some(sel) = vp_sel {
-        return list.iter().find(|s| {
-            let sem = super::semantic_id_of(&s.path, None, None, None);
-            matches_selector(&s.path, &sem, sel)
-        });
-    }
     let clean = track_path.trim_end_matches(" (leaving)");
     list.iter()
         .filter(|s| {
-            clean == s.path
-                || (clean.starts_with(&s.path)
-                    && clean.as_bytes().get(s.path.len()) == Some(&b'/'))
+            clean.strip_prefix(&s.path).is_some_and(|rest| rest.starts_with('/'))
+                || (vp_sel.is_none() && clean == s.path)
+        })
+        .filter(|s| {
+            vp_sel.is_none_or(|sel| {
+                matches_selector(&s.path, "", sel)
+                    || matches_selector(&s.path, &super::semantic_id_of(&s.path, None, None, None), sel)
+            })
         })
         .max_by_key(|s| s.path.len())
+}
+
+fn in_scope(rec: &Recording, w: &AnchorWitness, k: usize, path: &str) -> bool {
+    let Some(sel) = w.viewport.as_deref() else { return true };
+    // Path-only recordings have no scroll samples. Still require a complete ancestor segment.
+    if rec.scroll_tracks.is_empty() {
+        return path.rsplit_once('/').is_some_and(|(parent, _)| path_has_subpath(parent, sel));
+    }
+    find_viewport(rec, k, Some(sel), path).is_some()
 }
 
 fn is_exempt(
@@ -184,7 +192,7 @@ fn find_successor(
             let same_sel = matches_selector(&cand.path, &cand.semantic_id, &w.selector)
                 && (cs.rect[2] - prev.rect[2]).abs() <= 2.0
                 && (cs.rect[3] - prev.rect[3]).abs() <= 2.0;
-            same_words || same_sem || same_sel
+            (same_words || same_sem || same_sel) && in_scope(rec, w, k, &cand.path)
         })
         .min_by(|(_, a), (_, b)| {
             let da = (a.at(k).unwrap().rect[1] - prev.rect[1]).abs();
@@ -218,7 +226,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 if k >= rec.frames || k <= rec.start || !in_frame_range(k, w.frames) {
                     continue;
                 }
-                if !seen_eff(&prev, size) {
+                if !seen_eff(&prev, size) || !in_scope(rec, w, prev_k, &t.path) {
                     continue;
                 }
                 let direct_cur = t.at(k).copied();

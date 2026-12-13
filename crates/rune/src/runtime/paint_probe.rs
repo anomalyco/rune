@@ -435,12 +435,16 @@ impl RuntimeCore {
                 }
             }
 
-            let thumb_spec = n
-                .cold
-                .get()
-                .and_then(|c| c.rare.get())
-                .and_then(|r| r.scroll_chrome.as_ref())
-                .and_then(|d| d.vertical_thumb_metrics(self.clock));
+            let thumb_spec = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| {
+                r.scroll_chrome
+                    .as_ref()
+                    .and_then(|d| d.vertical_thumb_metrics(self.clock))
+                    .or_else(|| {
+                        r.data.iter()
+                            .find_map(|d| d.downcast_ref::<crate::motion_gate::VerticalThumbMetrics>())
+                            .map(|m| (m.min_thumb, m.device_pixels, m.clear_border))
+                    })
+            });
 
             let touch_y = self
                 .pointer

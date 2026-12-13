@@ -97,7 +97,10 @@ fn check_one_viewport(rec: &Recording, w: &ViewportWitness, out: &mut Vec<Findin
             let has_keep_or_extent = cur.committed_keep_y.abs() > 0.01
                 || (!cur.user_scrolling && cur.input_delta_y.abs() <= 0.01 && d_max.abs() > 0.01);
             if has_keep_or_extent && !user_input_between(rec, k, k) {
-                let expected_d_off = cur.input_delta_y + cur.committed_keep_y;
+                // A shrinking extent can move a detached reader to the new end without a keep.
+                let expected = (p.offset_y + cur.input_delta_y + cur.committed_keep_y)
+                    .clamp(0.0, cur.max_y.max(0.0));
+                let expected_d_off = expected - p.offset_y;
                 let residual = d_off - expected_d_off;
                 if residual.abs() > vp_tol {
                     out.push(Finding {
@@ -105,7 +108,7 @@ fn check_one_viewport(rec: &Recording, w: &ViewportWitness, out: &mut Vec<Findin
                         element: short(&cur.path),
                         frame: k,
                         detail: format!(
-                            "unpinned Δoffset {:+.3} pt deviated from input+keep {:+.3} pt (in={:+.3}, keep={:+.3}, Δmax={:+.3}) by {:+.3} pt",
+                            "unpinned Δoffset {:+.3} pt deviated from clamped input+keep {:+.3} pt (in={:+.3}, keep={:+.3}, Δmax={:+.3}) by {:+.3} pt",
                             d_off, expected_d_off, cur.input_delta_y, cur.committed_keep_y, d_max, residual,
                         ),
                     });
