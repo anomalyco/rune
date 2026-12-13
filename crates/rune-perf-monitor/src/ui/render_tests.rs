@@ -555,7 +555,6 @@ fn headless_runtime_auto_collapses_small_viewports_and_caps_bottom_full_height()
 
 #[test]
 fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row() {
-    use std::f32::consts::FRAC_PI_2;
 
     let base = launch_origin();
     let mut feed = PerfProcessFeed::manual().with_origin(base);
@@ -685,17 +684,18 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
         }
     }
 
-    // RightTape: 8 pt radius, rich rt-mem tooltip, and RTL chevron mirroring.
+    // RightTape: 8 pt radius, rich rt-mem tooltip, and layer-free directional chevron geometry.
     rt.state.panel.set_layout(PerfLayout::RightTape);
     rt.state.rtl = false;
     rt.invalidate();
     rt.frame(0.0);
-    // Recreate clean LTR and RTL runtimes so initial pose rotation is read without spring lag.
-    for (rtl, layout, expected_rot) in [
-        (false, PerfLayout::RightTape, -FRAC_PI_2),
-        (false, PerfLayout::RightFull, FRAC_PI_2),
-        (true, PerfLayout::RightTape, FRAC_PI_2),
-        (true, PerfLayout::RightFull, -FRAC_PI_2),
+    // Verify toggle chevrons use direct directional polylines with zero pose rotation and zero
+    // turned offscreen GPU layers across LTR/RTL and RightTape/RightFull layouts.
+    for (rtl, layout) in [
+        (false, PerfLayout::RightTape),
+        (false, PerfLayout::RightFull),
+        (true, PerfLayout::RightTape),
+        (true, PerfLayout::RightFull),
     ] {
         let mut p = PerfPanelState::default()
             .with_origin(base)
@@ -720,8 +720,17 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
             .expect("right toggle glyph pose")
             .rotation();
         assert!(
-            (rot - expected_rot).abs() < 1e-3,
-            "rtl={rtl} layout={layout:?}: expected rot {expected_rot}, got {rot}"
+            rot.abs() < 1e-3,
+            "rtl={rtl} layout={layout:?}: directional chevron must not rotate, got {rot}"
+        );
+        let turned_layers = dir_rt
+            .instances()
+            .iter()
+            .filter(|i| i.kind() == Some(rune::render::Kind::Layer) && i.layer_transform().is_some())
+            .count();
+        assert_eq!(
+            turned_layers, 0,
+            "rtl={rtl} layout={layout:?}: toggle chevron must not allocate a turned GPU layer"
         );
         if layout == PerfLayout::RightTape && !rtl {
             let elems = dir_rt.elements();

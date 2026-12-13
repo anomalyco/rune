@@ -2,10 +2,25 @@
 
 use rune::{Color, LineCap, Shape};
 
-/// Pure-vector symmetric upward chevron drawn via [`Shape`] (no SVG/resvg required).
-pub(super) fn chevron_shape(size: f32, color: Color) -> Shape {
+/// Cardinal orientation for [`chevron_shape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChevronDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Pure-vector symmetric chevron drawn via [`Shape`] in the requested cardinal direction
+/// (no SVG/resvg or rotated GPU layer required).
+pub(super) fn chevron_shape(size: f32, color: Color, dir: ChevronDir) -> Shape {
     let s = size / 16.0;
-    let pts = vec![[4.5 * s, 9.5 * s], [8.0 * s, 6.5 * s], [11.5 * s, 9.5 * s]];
+    let pts = match dir {
+        ChevronDir::Up => vec![[4.5 * s, 9.5 * s], [8.0 * s, 6.5 * s], [11.5 * s, 9.5 * s]],
+        ChevronDir::Down => vec![[4.5 * s, 6.5 * s], [8.0 * s, 9.5 * s], [11.5 * s, 6.5 * s]],
+        ChevronDir::Left => vec![[9.5 * s, 4.5 * s], [6.5 * s, 8.0 * s], [9.5 * s, 11.5 * s]],
+        ChevronDir::Right => vec![[6.5 * s, 4.5 * s], [9.5 * s, 8.0 * s], [6.5 * s, 11.5 * s]],
+    };
     Shape::new().stroke_with(pts, false, 1.15, LineCap::Round, color)
 }
 
@@ -141,3 +156,7 @@ pub(super) fn dock_bottom_shape(size: f32, color: Color) -> Shape {
             color,
         )
 }
+
+#[cfg(test)]
+#[path = "icons_tests.rs"]
+mod tests;

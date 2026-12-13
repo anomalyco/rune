@@ -2,7 +2,6 @@
 //! [`Shape`] icons for [`super::PerfPanel`] (requires no SVG/resvg feature).
 
 use std::collections::hash_map::DefaultHasher;
-use std::f32::consts::{FRAC_PI_2, PI};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -10,8 +9,8 @@ use std::rc::Rc;
 mod icons;
 
 use icons::{
-    bolt_shape, chevron_shape, close_shape, copy_shape, dock_bottom_shape, dock_right_shape,
-    download_shape, pause_shape, play_shape, reset_shape,
+    ChevronDir, bolt_shape, chevron_shape, close_shape, copy_shape, dock_bottom_shape,
+    dock_right_shape, download_shape, pause_shape, play_shape, reset_shape,
 };
 use rune::{Color, Direction, El, Shape, Side, Tx, col, el, row, text};
 
@@ -447,24 +446,19 @@ fn toggle_and_close_buttons<S: 'static>(
         let compact = layout.is_compact();
         let horizontal = layout.is_right();
         let next_layout = layout.toggle_compact();
-        // Symmetric up-chevron base: bottom rotates 0 (up) <-> PI (down); right rotates
-        // -PI/2 (left, inward) <-> +PI/2 (right, outward) and mirrors in RTL.
-        let angle = match (horizontal, compact) {
-            (false, true) => 0.0,
-            (false, false) => PI,
-            (true, true) => -FRAC_PI_2,
-            (true, false) => FRAC_PI_2,
+        // Directional pure-vector chevron: bottom points up (expand) <-> down (collapse);
+        // right points left (expand inward) <-> right (collapse outward), avoiding `.rotate`
+        // so the toggle glyph allocates zero offscreen GPU layers and adds no damage hazard.
+        let dir = match (horizontal, compact) {
+            (false, true) => ChevronDir::Up,
+            (false, false) => ChevronDir::Down,
+            (true, true) => ChevronDir::Left,
+            (true, false) => ChevronDir::Right,
         };
-        let mut chev_glyph = el()
+        let chev_glyph = el()
             .key([edge_key, "-toggle-glyph"].concat())
             .size(icon_size, icon_size)
-            .origin(0.5, 0.5)
-            .rotate(angle)
-            .motion(rune::tok::motion::SNAP)
-            .shape(chevron_shape(icon_size, ctx.theme.icon_weak));
-        if horizontal {
-            chev_glyph = chev_glyph.mirror_in_rtl();
-        }
+            .shape(chevron_shape(icon_size, ctx.theme.icon_weak, dir));
         Some(
             icon_button(
                 &[edge_key, "-toggle"].concat(),
