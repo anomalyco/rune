@@ -199,7 +199,7 @@ impl HostedWindow {
                 .rt_mut()
                 .refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
         }
-        Some(WindowChanges { front, keys, quit: false, place: None })
+        Some(WindowChanges { front, keys, ..WindowChanges::default() })
     }
 
     pub(super) fn z_rank(&self) -> u8 {

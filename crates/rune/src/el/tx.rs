@@ -23,6 +23,7 @@ mod keymap;
 mod keys;
 mod pick;
 mod press;
+mod quit;
 mod rects;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]

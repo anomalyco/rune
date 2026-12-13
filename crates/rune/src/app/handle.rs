@@ -94,6 +94,37 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn relaunch(&self) { self.shared.core.relaunch(); }
 
+    /// Request an application quit routed through every live window's
+    /// [`App::on_quit_request`](crate::App::on_quit_request) hook with
+    /// [`QuitReason::User`](crate::QuitReason::User).
+    #[inline]
+    pub fn request_quit(&self) { self.shared.core.request_quit(); }
+
+    /// Request an application quit followed by a relaunch, routed through every live window's
+    /// [`App::on_quit_request`](crate::App::on_quit_request) hook with
+    /// [`QuitReason::User`](crate::QuitReason::User).
+    #[inline]
+    pub fn request_relaunch(&self) { self.shared.core.request_relaunch(); }
+
+    /// Request application quit consent for `reason` (for example
+    /// [`QuitReason::Update`](crate::QuitReason::Update)) and invoke `on_decision` once with
+    /// `true` when all live windows allow (keeping windows live until the caller invokes
+    /// [`AppHandle::quit`] or [`Tx::quit`]), or `false` on cancellation, OS session end, or a
+    /// superseding request.
+    pub fn request_quit_then(
+        &self,
+        reason: crate::QuitReason,
+        on_decision: impl FnOnce(bool) + Send + 'static,
+    ) {
+        self.shared.core.request_quit_then(reason, Box::new(on_decision));
+    }
+
+    /// Cancel a pending deferred quit/relaunch/update-handoff request or an approved handoff,
+    /// returning quit consent to idle and firing any pending [`Self::request_quit_then`] callback
+    /// with `false`.
+    #[inline]
+    pub fn cancel_quit(&self) { self.shared.core.cancel_quit(); }
+
     /// macOS: show or hide the app's Dock icon (and app menu) while it runs, switching between
     /// the regular and accessory activation policies. Does nothing elsewhere.
     #[inline]

@@ -1,20 +1,28 @@
 use super::*;
 
 #[test]
-fn quit_reason_merge_prefers_session_end_over_user_over_unknown() {
+fn quit_reason_merge_prefers_session_end_over_update_over_user_over_unknown() {
     use QuitReason::*;
-    assert!(!User.is_session_end());
-    assert!(SessionEnd.is_session_end());
-    assert!(!Unknown.is_session_end());
+    assert!(!User.is_session_end() && !User.is_update());
+    assert!(!Update.is_session_end() && Update.is_update());
+    assert!(SessionEnd.is_session_end() && !SessionEnd.is_update());
+    assert!(!Unknown.is_session_end() && !Unknown.is_update());
 
     assert_eq!(Unknown.merge(Unknown), Unknown);
     assert_eq!(Unknown.merge(User), User);
     assert_eq!(User.merge(Unknown), User);
     assert_eq!(User.merge(User), User);
+    assert_eq!(Unknown.merge(Update), Update);
+    assert_eq!(Update.merge(Unknown), Update);
+    assert_eq!(User.merge(Update), Update);
+    assert_eq!(Update.merge(User), Update);
+    assert_eq!(Update.merge(Update), Update);
     assert_eq!(Unknown.merge(SessionEnd), SessionEnd);
     assert_eq!(SessionEnd.merge(Unknown), SessionEnd);
     assert_eq!(User.merge(SessionEnd), SessionEnd);
     assert_eq!(SessionEnd.merge(User), SessionEnd);
+    assert_eq!(Update.merge(SessionEnd), SessionEnd);
+    assert_eq!(SessionEnd.merge(Update), SessionEnd);
     assert_eq!(SessionEnd.merge(SessionEnd), SessionEnd);
 }
 
