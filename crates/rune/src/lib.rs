@@ -204,15 +204,49 @@ pub use gpu::metal::bench::dispatch_overhead as __metal_dispatch_overhead;
 pub use gradient::Gradient;
 pub use growth::{GROWTH, StreamEdge, edge};
 pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
-pub use image::{
-    AnimationControl, BUDGET_HEAD_THRESHOLD, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba,
-    GpuBudget, GpuStats, HeifError, Image, ImageCache, ImageError, ImageFilter, ImageId,
-    ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
-    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterFormat, RasterInfo,
-    RgbaError, SanitizedSvg, SurfaceFit, SurfacePlace, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
-    admit_icon_svg, heif_available, heif_release, probe_raster, probe_raster_with_format,
-    raster_rgba_cover, sanitize_svg,
-};
+pub use image::AnimationControl;
+pub use image::BUDGET_HEAD_THRESHOLD;
+pub use image::BlockFormat;
+pub use image::Blocks;
+pub use image::ColorGamut;
+pub use image::ColorInfo;
+pub use image::FrameRgba;
+pub use image::GpuBudget;
+pub use image::GpuStats;
+pub use image::HeifError;
+pub use image::Image;
+pub use image::ImageCache;
+pub use image::ImageError;
+pub use image::ImageFilter;
+pub use image::ImageId;
+pub use image::ImageLimits;
+pub use image::Lottie;
+pub use image::LottieCache;
+pub use image::LottieCacheConfig;
+pub use image::LottieCacheStats;
+pub use image::LottieId;
+pub use image::LottieStatus;
+pub use image::LottieUrlPolicy;
+pub use image::PageImage;
+pub use image::PdfPreview;
+pub use image::PdfPreviewError;
+pub use image::PixelsWrap;
+pub use image::RasterFormat;
+pub use image::RasterInfo;
+pub use image::RgbaError;
+pub use image::SanitizedSvg;
+pub use image::SurfaceFit;
+pub use image::SurfacePlace;
+pub use image::SvgDiagnostic;
+pub use image::SvgDiagnosticKind;
+pub use image::SvgLimits;
+pub use image::admit_icon_svg;
+pub use image::heif_available;
+pub use image::heif_release;
+pub use image::probe_raster;
+pub use image::probe_raster_with_format;
+pub use image::raster_rgba_cover;
+pub use image::sanitize_svg;
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
 };

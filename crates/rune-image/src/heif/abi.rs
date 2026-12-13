@@ -9,7 +9,7 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::ops::Deref;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, TryLockError};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, TryLockError};
 
 use super::HeifError;
 
@@ -130,6 +130,7 @@ type ImageGetPlaneReadonlyFn =
 /// Resolved `libheif` 1.x function table backed by a releasable dynamic library handle.
 pub(super) struct LibHeif {
     handle: *mut c_void,
+    initialized: bool,
     deinit: Option<HeifDeinitFn>,
     pub(super) have_decoder_for_format: HaveDecoderForFormatFn,
     pub(super) context_alloc: ContextAllocFn,
@@ -158,12 +159,25 @@ pub(super) struct LibHeif {
     pub(super) image_get_plane_readonly: ImageGetPlaneReadonlyFn,
 }
 
+impl LibHeif {
+    /// Whether [`release`] can unload this handle without leaving `libheif`'s `heif_init`
+    /// reference count unbalanced.
+    fn can_release(&self) -> bool {
+        !self.initialized || self.deinit.is_some()
+    }
+}
+
 impl Drop for LibHeif {
     fn drop(&mut self) {
         if self.handle.is_null() {
             return;
         }
-        if let Some(deinit) = self.deinit {
+        if self.initialized {
+            let Some(deinit) = self.deinit else {
+                // `heif_init` succeeded without a matching `heif_deinit`; keep the library
+                // resident rather than unloading with an unbalanced init refcount.
+                return;
+            };
             // SAFETY: `heif_init(NULL)` succeeded when `self` was created and exclusive
             // ownership (`RwLockWriteGuard` in `release` or unshared owner) guarantees no
             // concurrent `libheif` calls are in flight.
@@ -264,14 +278,18 @@ pub(super) fn load() -> Result<LibGuard, HeifError> {
 }
 
 /// Non-blocking unload of `libheif` when no decode or probe currently holds a read lock.
+///
+/// Returns `false` without unloading if `heif_init` succeeded without a matching `heif_deinit`
+/// symbol, so `libheif`'s internal initialization reference count is never left unbalanced.
 pub(super) fn release() -> bool {
     let mut guard = match LIBHEIF.try_write() {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return false,
     };
-    if !matches!(*guard, LibState::Loaded(_)) {
-        return false;
+    match &*guard {
+        LibState::Loaded(lib) if lib.can_release() => {}
+        _ => return false,
     }
     let prev = std::mem::replace(&mut *guard, LibState::Unloaded);
     // Drop under the write lock so `heif_deinit` + `dlclose`/`FreeLibrary` cannot race with a
@@ -281,13 +299,24 @@ pub(super) fn release() -> bool {
 }
 
 /// Probes whether system `libheif` can load and has an HEVC decoder plugin, caching the boolean
-/// result in an `AtomicU8` so subsequent calls never re-`dlopen` `libheif` even after [`release`].
+/// result in an `AtomicU8` so subsequent calls take a single atomic load without re-`dlopen`ing
+/// `libheif`, even after [`release`]. Cold initialization is serialized by a lightweight mutex so
+/// concurrent first calls cannot race with [`release`] and reopen `libheif` after caching.
 pub(super) fn hevc_decoder_available() -> bool {
     const UNKNOWN: u8 = 0;
     const UNAVAILABLE: u8 = 1;
     const AVAILABLE: u8 = 2;
 
     static CACHE: AtomicU8 = AtomicU8::new(UNKNOWN);
+    static PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+    match CACHE.load(Ordering::Acquire) {
+        AVAILABLE => return true,
+        UNAVAILABLE => return false,
+        _ => {}
+    }
+
+    let _probe_guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match CACHE.load(Ordering::Acquire) {
         AVAILABLE => return true,
         UNAVAILABLE => return false,
@@ -349,6 +378,7 @@ unsafe fn resolve_table(handle: *mut c_void) -> Result<LibHeif, String> {
     let mut table = unsafe {
         LibHeif {
             handle: ptr::null_mut(),
+            initialized: false,
             deinit: None,
             have_decoder_for_format: sym_req(handle, c"heif_have_decoder_for_format")?,
             context_alloc: sym_req(handle, c"heif_context_alloc")?,
@@ -402,13 +432,16 @@ unsafe fn resolve_table(handle: *mut c_void) -> Result<LibHeif, String> {
         }
     };
 
+    let mut initialized = false;
     if let Some(heif_init) = init {
         // SAFETY: `heif_init(NULL)` initializes libheif's modular decoder plugins once on load.
         let err = unsafe { heif_init(ptr::null_mut()) };
         if err.code != HEIF_ERROR_OK {
             return Err(format!("heif_init failed: {}", error_message(err)));
         }
+        initialized = true;
     }
+    table.initialized = initialized;
     table.deinit = deinit;
     table.handle = handle;
     Ok(table)

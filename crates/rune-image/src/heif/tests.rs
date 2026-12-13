@@ -548,10 +548,7 @@ fn build_heic(w: u32, h: u32, extra_props: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 #[test]
 fn probe_raster_recognizes_heif_meta_ispe_grid_v1_and_meta_after_mdat() {
     let heic = build_heic(4032, 3024, &[]);
-    let expected = RasterInfo {
-        encoded_size: [4032, 3024],
-        upright_size: Some([4032, 3024]),
-    };
+    let expected = RasterInfo { encoded_size: [4032, 3024], upright_size: Some([4032, 3024]) };
     assert_eq!(probe_raster(&heic, ImageLimits::new()), Ok(expected));
     assert_eq!(
         probe_raster_with_format(&heic, ImageLimits::new()),
@@ -567,7 +564,8 @@ fn probe_raster_recognizes_heif_meta_ispe_grid_v1_and_meta_after_mdat() {
     ipco_body.extend_from_slice(&ispe_box(4032, 3024)); // prop 2: grid primary ispe
     ipco_body.extend_from_slice(&bmff_box(b"irot", &[3])); // prop 3: 270 CCW (90 CW)
     ipco_body.extend_from_slice(&ispe_box(320, 240)); // prop 4: thumbnail ispe
-    ipco_body.extend_from_slice(&bmff_box(b"clap", &[0u8; 32])); // prop 5: thumbnail clap only
+    let valid_clap = clap_payload([300, 1, 220, 1, 0, 1, 0, 1]);
+    ipco_body.extend_from_slice(&bmff_box(b"clap", &valid_clap)); // prop 5: thumbnail clap only
     ipco_body.extend_from_slice(&ispe_box(2016, 1512)); // prop 6: gainmap ispe
     let ipco = bmff_box(b"ipco", &ipco_body);
 
@@ -680,7 +678,8 @@ fn heif_orientation_irot_imir_and_clap_compute_upright_size() {
     );
 
     // Primary item with `clap` clean-aperture crop reports upright_size: None while preserving encoded_size.
-    let cropped = build_heic(640, 480, &[(b"clap", &[0u8; 32]), (b"irot", &[1])]);
+    let valid_clap = clap_payload([600, 1, 440, 1, 0, 1, 0, 1]);
+    let cropped = build_heic(640, 480, &[(b"clap", &valid_clap), (b"irot", &[1])]);
     assert_eq!(
         probe_raster_with_format(&cropped, ImageLimits::new()),
         Ok((
@@ -919,5 +918,73 @@ fn heif_available_and_release_lifecycle() {
         assert!(!heif_release());
         assert!(!heif_available());
         assert!(!heif_release());
+    }
+}
+
+fn clap_payload(fields: [u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, v) in fields.into_iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn heif_header_rejects_out_of_range_ipma_indices_bad_clap_and_unsupported_ipma_flags() {
+    let limits = ImageLimits::new();
+    let ftyp = ftyp_box(b"heic", &[*b"mif1", *b"heic"]);
+    let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    let ipco = bmff_box(b"ipco", &ispe_box(320, 240));
+
+    // 1. Out-of-range ipma property indices: index 0 and index > properties.len() (both 7-bit & 15-bit).
+    let make_ipma_case = |flags: u32, assocs: &[u16]| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.push(assocs.len() as u8);
+        for &idx in assocs {
+            if (flags & 1) != 0 {
+                body.extend_from_slice(&idx.to_be_bytes());
+            } else {
+                body.push(idx as u8);
+            }
+        }
+        let iprp = bmff_box(b"iprp", &[ipco.clone(), full_box(b"ipma", 0, flags, &body)].concat());
+        [ftyp.clone(), full_box(b"meta", 0, 0, &[pitm.clone(), iprp].concat())].concat()
+    };
+    for bad in [
+        make_ipma_case(0, &[1, 0]),      // 7-bit prop_index == 0
+        make_ipma_case(0, &[1, 2]),      // 7-bit prop_index > properties.len()
+        make_ipma_case(1, &[1, 0]),      // 15-bit prop_index == 0
+        make_ipma_case(1, &[1, 99]),     // 15-bit prop_index > properties.len()
+        make_ipma_case(2, &[1]),         // unsupported ipma flags = 2
+        make_ipma_case(3, &[1]),         // unsupported ipma flags = 3
+        make_ipma_case(0x00ff_fffe, &[1]),
+    ] {
+        assert!(
+            matches!(parse_with_limits(&bad, limits), Err(HeifError::InvalidInput(_))),
+            "malformed ipma index or flags must fail with InvalidInput"
+        );
+        assert!(probe_raster(&bad, limits).is_err());
+    }
+
+    // 2. Malformed clap payloads: wrong lengths (!= 32) and zero denominators in any of 4 slots.
+    let bad_claps: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0u8; 31],
+        vec![0u8; 33],
+        clap_payload([300, 0, 200, 1, 0, 1, 0, 1]).to_vec(),
+        clap_payload([300, 1, 200, 0, 0, 1, 0, 1]).to_vec(),
+        clap_payload([300, 1, 200, 1, 0, 0, 0, 1]).to_vec(),
+        clap_payload([300, 1, 200, 1, 0, 1, 0, 0]).to_vec(),
+    ];
+    for payload in &bad_claps {
+        let heic = build_heic(320, 240, &[(b"clap", payload)]);
+        assert!(
+            matches!(parse_with_limits(&heic, limits), Err(HeifError::InvalidInput(_))),
+            "malformed clap payload (len={}) must fail with InvalidInput",
+            payload.len()
+        );
+        assert!(probe_raster(&heic, limits).is_err());
     }
 }

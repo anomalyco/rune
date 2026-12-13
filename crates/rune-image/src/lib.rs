@@ -104,7 +104,9 @@ pub use gpu_upload::{
     PublishedTail, STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
     unregister_gpu_uploader,
 };
-pub use heif::{HeifError, heif_available, heif_release};
+pub use heif::HeifError;
+pub use heif::heif_available;
+pub use heif::heif_release;
 pub use image::Image;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};

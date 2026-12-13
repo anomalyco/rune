@@ -192,9 +192,12 @@ fn parse_meta(
     let mut has_clap = false;
 
     for &(item_id, prop_idx) in &associations {
+        let Some(&prop) = properties.get(prop_idx) else {
+            return Err(HeifError::InvalidInput("ipma property index out of range".into()));
+        };
         let is_primary = item_id == primary_id;
-        match properties.get(prop_idx) {
-            Some(&Property::Ispe(w, h)) => {
+        match prop {
+            Property::Ispe(w, h) => {
                 associated_ispes.push((is_primary, w, h));
                 if is_primary {
                     primary_ispe = Some(match primary_ispe {
@@ -207,9 +210,9 @@ fn parse_meta(
                     });
                 }
             }
-            Some(&Property::Irot(angle)) if is_primary => orientation.apply_irot(angle),
-            Some(&Property::Imir(axis)) if is_primary => orientation.apply_imir(axis),
-            Some(&Property::Clap) if is_primary => has_clap = true,
+            Property::Irot(angle) if is_primary => orientation.apply_irot(angle),
+            Property::Imir(axis) if is_primary => orientation.apply_imir(axis),
+            Property::Clap if is_primary => has_clap = true,
             _ => {}
         }
     }
@@ -289,10 +292,28 @@ fn parse_ipco(
                 };
                 Property::Imir(byte & 0x01)
             }
-            b"clap" => Property::Clap,
+            b"clap" => {
+                validate_clap(p.payload)?;
+                Property::Clap
+            }
             _ => Property::Other,
         };
         properties.push(prop);
+    }
+    Ok(())
+}
+
+fn validate_clap(payload: &[u8]) -> Result<(), HeifError> {
+    if payload.len() != 32 {
+        return Err(HeifError::InvalidInput("invalid clap property length".into()));
+    }
+    let mut d = payload;
+    for _ in 0..4 {
+        let _num = read_u32(&mut d)?;
+        let den = read_u32(&mut d)?;
+        if den == 0 {
+            return Err(HeifError::InvalidInput("clap property has zero denominator".into()));
+        }
     }
     Ok(())
 }
@@ -305,6 +326,9 @@ fn parse_ipma(
     let (version, flags, mut d) = split_fullbox(data)?;
     if version > 1 {
         return Err(HeifError::InvalidInput("unsupported ipma version".into()));
+    }
+    if flags & !1 != 0 {
+        return Err(HeifError::InvalidInput("unsupported ipma flags".into()));
     }
     let entry_count = usize::try_from(read_u32(&mut d)?)
         .map_err(|_| HeifError::InvalidInput("ipma entry count overflow".into()))?;
@@ -337,9 +361,10 @@ fn parse_ipma(
             } else {
                 u16::from(read_u8(&mut d)? & 0x7f)
             };
-            if prop_index != 0 {
-                associations.push((item_id, usize::from(prop_index - 1)));
+            if prop_index == 0 {
+                return Err(HeifError::InvalidInput("ipma property index 0 is invalid".into()));
             }
+            associations.push((item_id, usize::from(prop_index - 1)));
         }
     }
     Ok(())
