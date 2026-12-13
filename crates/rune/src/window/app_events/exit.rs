@@ -140,6 +140,7 @@ pub(in crate::window) fn exiting_hosts(
     mut send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
 ) -> ExitStep {
     crate::quit::set_has_quit_request_hooks(false);
+    crate::quit::reset_quit_request();
     crate::quit::cleanup::reset_globals();
     let error_exit = is_error_exit(flags.has_startup_error, flags.has_display_error, flags.loop_exiting, flags.quitting);
     if !error_exit {

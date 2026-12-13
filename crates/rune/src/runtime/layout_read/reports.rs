@@ -8,6 +8,8 @@ use super::*;
 struct LayoutGate {
     commit_gen: u64,
     nodes_gen: u64,
+    retained_splices: u64,
+    no_exiting: bool,
     live_layout_gen: u64,
     scroll_hash: u64,
     scale_bits: u32,
@@ -15,6 +17,8 @@ struct LayoutGate {
     zoom_bits: u32,
     viewport_bits: (u32, u32),
     quiet: bool,
+    observer_count: usize,
+    observer_sig: u64,
 }
 
 #[derive(Default)]
@@ -22,11 +26,35 @@ struct DrawnGate {
     active: bool,
     commit_gen: u64,
     nodes_gen: u64,
+    retained_splices: u64,
+    no_exiting: bool,
     live_layout_gen: u64,
     scale_bits: u32,
     quiet: bool,
     any_springing: bool,
+    observer_sig: u64,
     rects: Vec<Option<[u32; 4]>>,
+}
+
+/// Compact identity + epoch (+ optional target-rect) signature across an observer list so
+/// isolated `CommitKind::Retained` splices that touch zero observers keep observer gates valid.
+#[inline]
+pub(in crate::runtime) fn observer_nodes_sig(
+    observers: &[usize],
+    nodes: &[Node],
+    include_target: bool,
+) -> u64 {
+    let mut h = rune_motion::Fx::default();
+    observers.len().hash(&mut h);
+    for &i in observers {
+        let n = &nodes[i];
+        n.id.0.hash(&mut h);
+        n.epoch.hash(&mut h);
+        if include_target {
+            n.target.map(f32::to_bits).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +157,9 @@ pub(in crate::runtime) struct VisibleGate {
     pub(in crate::runtime) active: bool,
     pub(in crate::runtime) commit_gen: u64,
     pub(in crate::runtime) nodes_gen: u64,
+    pub(in crate::runtime) retained_splices: u64,
+    pub(in crate::runtime) no_exiting: bool,
+    pub(in crate::runtime) observer_sig: u64,
     pub(in crate::runtime) page_top_bits: u32,
     pub(in crate::runtime) page_view_bits: u32,
     pub(in crate::runtime) vp_w_bits: u32,
@@ -219,25 +250,46 @@ impl RuntimeCore {
         }
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
+        let retained_splices = self.commit.retained.stats.splices;
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
         let live_layout_gen = self.frame.live_layout_gen;
         let quiet = !self.layout_feedback_open();
         let scale = self.env.scale.to_bits();
+        let mut cached_sig: Option<u64> = None;
         {
             let gate = &self.tree.report_gates.drawn;
-            if gate.active
+            let exact_tree = gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen;
+            let base_ok = gate.active
                 && !gate.any_springing
-                && gate.commit_gen == commit_gen
-                && gate.nodes_gen == nodes_gen
                 && gate.live_layout_gen == live_layout_gen
                 && gate.scale_bits == scale
                 && gate.quiet == quiet
-                && gate.rects.len() == observers.on_drawn_layout.len()
+                && gate.rects.len() == observers.on_drawn_layout.len();
+            let retained_hit = base_ok
+                && !exact_tree
+                && no_exiting
+                && gate.no_exiting
+                && commit_gen != gate.commit_gen
+                && commit_gen.wrapping_sub(gate.commit_gen)
+                    == retained_splices.wrapping_sub(gate.retained_splices)
+                && *cached_sig.get_or_insert_with(|| {
+                    observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, true)
+                }) == gate.observer_sig;
+            if base_ok
+                && (exact_tree || retained_hit)
                 && observers
                     .on_drawn_layout
                     .iter()
                     .zip(&gate.rects)
                     .all(|(&i, &prev)| self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) == prev)
             {
+                if retained_hit {
+                    let gate = &mut self.tree.report_gates.drawn;
+                    gate.commit_gen = commit_gen;
+                    gate.nodes_gen = nodes_gen;
+                    gate.retained_splices = retained_splices;
+                }
                 return false;
             }
         }
@@ -288,14 +340,20 @@ impl RuntimeCore {
             queued = true;
         }
         self.commit.set_drawn_fired(fired, last);
+        let observer_sig = cached_sig.unwrap_or_else(|| {
+            observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, true)
+        });
         let gate = &mut self.tree.report_gates.drawn;
         gate.active = true;
         gate.commit_gen = commit_gen;
         gate.nodes_gen = nodes_gen;
+        gate.retained_splices = retained_splices;
+        gate.no_exiting = no_exiting;
         gate.live_layout_gen = live_layout_gen;
         gate.scale_bits = scale;
         gate.quiet = quiet;
         gate.any_springing = any_springing;
+        gate.observer_sig = observer_sig;
         gate.rects.clear();
         gate.rects.extend(
             observers
@@ -406,25 +464,76 @@ impl RuntimeCore {
         let scale = self.env.scale.to_bits();
         let scroll_hash =
             *scroll_hash.get_or_insert_with(|| scroll_offsets_hash(&self.scroll.scrolls));
-        let stamp = LayoutGate {
-            commit_gen: self.commit.commit_gen(),
-            nodes_gen: self.tree.nodes_gen(),
-            live_layout_gen: self.frame.live_layout_gen,
-            scroll_hash,
-            scale_bits: scale,
-            origin_bits: (ox.to_bits(), oy.to_bits()),
-            zoom_bits: k.to_bits(),
-            viewport_bits: (self.viewport.0.to_bits(), self.viewport.1.to_bits()),
-            quiet,
-        };
+        let commit_gen = self.commit.commit_gen();
+        let nodes_gen = self.tree.nodes_gen();
+        let retained_splices = self.commit.retained.stats.splices;
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
+        let live_layout_gen = self.frame.live_layout_gen;
+        let origin_bits = (ox.to_bits(), oy.to_bits());
+        let zoom_bits = k.to_bits();
+        let viewport_bits = (self.viewport.0.to_bits(), self.viewport.1.to_bits());
         let prev_gate = if screen {
             self.tree.report_gates.screen
         } else {
             self.tree.report_gates.layout
         };
-        if prev_gate == Some(stamp) {
-            return false;
+        let mut cached_sig: Option<u64> = None;
+        if let Some(mut prev) = prev_gate
+            && prev.live_layout_gen == live_layout_gen
+            && prev.scroll_hash == scroll_hash
+            && prev.scale_bits == scale
+            && prev.origin_bits == origin_bits
+            && prev.zoom_bits == zoom_bits
+            && prev.viewport_bits == viewport_bits
+            && prev.quiet == quiet
+        {
+            if prev.commit_gen == commit_gen && prev.nodes_gen == nodes_gen {
+                return false;
+            }
+            let retained_hit = no_exiting
+                && prev.no_exiting
+                && commit_gen != prev.commit_gen
+                && commit_gen.wrapping_sub(prev.commit_gen)
+                    == retained_splices.wrapping_sub(prev.retained_splices)
+                && prev.observer_count == observers.len()
+                && (!self.tree.has_above
+                    || observers.iter().all(|&i| {
+                        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+                            .all(|p| self.tree.nodes[p].above.is_none())
+                    }))
+                && *cached_sig
+                    .get_or_insert_with(|| observer_nodes_sig(observers, &self.tree.nodes, true))
+                    == prev.observer_sig;
+            if retained_hit {
+                prev.commit_gen = commit_gen;
+                prev.nodes_gen = nodes_gen;
+                prev.retained_splices = retained_splices;
+                if screen {
+                    self.tree.report_gates.screen = Some(prev);
+                } else {
+                    self.tree.report_gates.layout = Some(prev);
+                }
+                return false;
+            }
         }
+        let observer_sig = cached_sig
+            .unwrap_or_else(|| observer_nodes_sig(observers, &self.tree.nodes, true));
+        let stamp = LayoutGate {
+            commit_gen,
+            nodes_gen,
+            retained_splices,
+            no_exiting,
+            live_layout_gen,
+            scroll_hash,
+            scale_bits: scale,
+            origin_bits,
+            zoom_bits,
+            viewport_bits,
+            quiet,
+            observer_count: observers.len(),
+            observer_sig,
+        };
         #[cfg(test)]
         if screen {
             self.tree.report_gates.screen_layout_passes += 1;

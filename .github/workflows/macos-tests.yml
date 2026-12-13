@@ -77,3 +77,4 @@ jobs:
       - run: cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
       - run: cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
       - run: cargo test -p psychoscript-panel --no-fail-fast
+      - run: cargo test --locked -p rune-update --all-features --no-fail-fast

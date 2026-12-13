@@ -18,10 +18,10 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 use crate::runtime::rect::intersect;
 
-/// Minimum and maximum vertical overscan (in viewports) captured around a `virtual_rows` viewport.
-/// Clamping virtual lists to their mounted window prevents `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0`)
-/// from rasterizing multi-screen off-screen content beyond the virtual window.
-const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_VP: f32 = 0.5;
+/// Maximum vertical overscan (in viewports) and floor (in points) captured around a `virtual_rows`
+/// viewport. Clamping virtual lists to their own mounted overscan (`<= 1.0` vp) prevents
+/// `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0`) from rasterizing multi-screen off-screen content beyond
+/// the virtual window and avoids per-frame `cull_rect_px` thrash when virtual overscan `< 0.5` vp.
 const POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP: f32 = 1.0;
 const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_PT: f32 = 64.0;
 
@@ -100,10 +100,7 @@ impl RuntimeCore {
         let Ok(Some((_, v))) = self.structural_virtual_list_for_viewport(node_index) else {
             return None;
         };
-        let overscan_vp = v.overscan_vp().clamp(
-            POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_VP,
-            POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP,
-        );
+        let overscan_vp = v.overscan_vp().clamp(0.0, POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP);
         let cur = v.mounted_row_range();
         let rows = v.row_count();
         let pad = v.pad_start_f64();
@@ -196,10 +193,21 @@ impl RuntimeCore {
             )
         };
         let (cull_y0, cull_y1) = if pop_scrolls_y {
-            (
-                (oy + win_min_y.min(baked_offset.y)) * scale,
-                (oy + win_max_y.max(baked_offset.y + vh)) * scale,
-            )
+            if virtual_window_y.is_some() {
+                // Keep virtual-list screen-space cull bounds anchored to the viewport + bounded
+                // overscan rather than mounted content edges (`mounted_lo`/`mounted_hi`), which
+                // shift in screen pixels on every scroll frame and thrash `cull_same == false`.
+                // `proven_interval` above remains strictly clamped to mounted rows.
+                (
+                    (base_bounds.y - overscan_y) * scale,
+                    (base_bounds.y + vh + overscan_y) * scale,
+                )
+            } else {
+                (
+                    (oy + win_min_y.min(baked_offset.y)) * scale,
+                    (oy + win_max_y.max(baked_offset.y + vh)) * scale,
+                )
+            }
         } else {
             (
                 (oy + win_min_y) * scale - non_scroll_pad,
@@ -280,6 +288,9 @@ impl RuntimeCore {
         } else {
             return;
         };
+        if open_child_clip {
+            self.paint.keep.retained.begin_open_capture();
+        }
         self.paint.keep.cycles.begin_retained_capture();
         if open_child_clip && let Some(mut inh) = self.paint.inh_scratch.get(node_index).copied() {
             self.paint.set_inh_clips(

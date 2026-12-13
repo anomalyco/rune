@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use super::check::{Finding, RULES, Recording, check, dump};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
 use super::check::sheet;
 
 /// A finding that is the design: `(kind, element contains, cell contains, why)`, the first three
@@ -157,7 +157,7 @@ pub(crate) fn evidence(cell: &str, rec: &Recording, out: Option<String>) {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
     if let Some(spec) = rune_core::env::var("MOTION_GATE_SHEET") {
         let mut p = spec.split('|');
         if let (Some(c), Some(Ok(at))) = (p.next(), p.next().map(str::parse))

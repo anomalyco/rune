@@ -334,6 +334,16 @@ impl Drop for ScopedRunGuard {
     }
 }
 
+/// Whether the current thread is inside a scoped fallible `try_run*` headless call rather than a
+/// process-level headless invocation.
+#[cfg_attr(
+    any(target_arch = "wasm32", test, not(any(feature = "tooling", debug_assertions))),
+    allow(dead_code)
+)]
+pub(crate) fn is_scoped() -> bool {
+    SCOPED_RUN.with(std::cell::Cell::get).is_some()
+}
+
 /// The headless run this process is rendering, or None in a window. Set before the app's
 /// state is created, so `init`, `setup`, views and handlers can read it; a `run_windows`
 /// factory runs too early to see it.

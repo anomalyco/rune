@@ -383,7 +383,8 @@ mod ui_thread {
     /// a blocking `flash(true)` wait and the quit has been queued for `Windows::cleanup`.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(crate) fn is_session_end_reason() -> bool {
-        crate::quit::quit_request_asking_reason()
+        crate::quit::quit_request_asking()
+            .map(|(reason, _, _)| reason)
             .or_else(crate::quit::quit_reason)
             .is_some_and(crate::QuitReason::is_session_end)
     }

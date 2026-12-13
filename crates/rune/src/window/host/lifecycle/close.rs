@@ -9,7 +9,7 @@ mod request;
 #[cfg(test)]
 pub(in crate::window) use release::should_park_released_gpu;
 #[cfg(test)]
-pub(in crate::window) use request::quit_cleanup_hook_core;
+pub(in crate::window) use request::{quit_cleanup_hook_core, should_ask_quit_consent_on_last_window_close};
 pub(in crate::window) use request::should_defer_close_for_quit_cleanup;
 
 impl Host {

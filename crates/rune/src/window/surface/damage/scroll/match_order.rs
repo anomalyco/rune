@@ -5,14 +5,14 @@
 
 use crate::render::{Instance, Kind};
 
-use super::super::diff::flat_rect::{
-    is_flat_opaque_rect, same_flat_rect_style, shared_opaque_interior,
-    shared_shifted_opaque_interior,
-};
 use super::super::diff::{area_u64, bounds, hash, intersect_rect, join};
+use super::flat::{
+    hash_scroll_flat_style, is_scroll_opaque_rect, same_scroll_opaque_rect_style,
+    scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior,
+};
 use super::geom::{
     backdrop_blur_expanded_bounds, clamp_blit_dst, edge_disjoint_layer_pad, expand_rect_clamped,
-    hash_flat_style, hash_noclip, hazard_expanded_bounds, is_scroll_safe_layer,
+    hash_noclip, hazard_expanded_bounds, is_scroll_safe_layer,
     is_stationary_enclosing_scroll_layer, moved_by, shift_rect_clamped, stationary_invariant,
     visit_layer_scope_bounds,
 };
@@ -105,8 +105,8 @@ pub(super) fn match_middle_instances(
         }
         s.by_key.push((hash_noclip(inst), i as u32));
         s.by_exact.push((hash(inst), i as u32));
-        if is_flat_opaque_rect(inst) {
-            s.by_flat.push((hash_flat_style(inst), i as u32));
+        if is_scroll_opaque_rect(inst) {
+            s.by_flat.push((hash_scroll_flat_style(inst), i as u32));
         }
     }
     s.by_key.sort_unstable();
@@ -135,8 +135,8 @@ pub(super) fn match_middle_instances(
             }
             (Some(si), None) => Some((si, MatchKind::Shifted)),
             (None, Some(ei)) => Some((ei, MatchKind::Stationary)),
-            (None, None) if is_flat_opaque_rect(inst) => {
-                let fk = hash_flat_style(inst);
+            (None, None) if is_scroll_opaque_rect(inst) => {
+                let fk = hash_scroll_flat_style(inst);
                 let at = s.by_flat.partition_point(|e| e.0 < fk);
                 let mut best: Option<(usize, u64)> = None;
                 for &(k, idx) in s.by_flat[at..].iter().take(MAX_MATCH_PROBE) {
@@ -144,11 +144,12 @@ pub(super) fn match_middle_instances(
                         break;
                     }
                     let i = idx as usize;
-                    if s.old_claimed[i] || !same_flat_rect_style(&old[i], inst) {
+                    if s.old_claimed[i] || !same_scroll_opaque_rect_style(&old[i], inst) {
                         continue;
                     }
-                    if let Some(inter) = shared_shifted_opaque_interior(&old[i], inst, dx, dy, size)
-                        .or_else(|| shared_opaque_interior(&old[i], inst, size))
+                    if let Some(inter) =
+                        scroll_shared_shifted_opaque_interior(&old[i], inst, dx, dy, size)
+                            .or_else(|| scroll_shared_opaque_interior(&old[i], inst, size))
                     {
                         let a = area_u64(inter);
                         if a >= 1024 && best.is_none_or(|b| a > b.1) {

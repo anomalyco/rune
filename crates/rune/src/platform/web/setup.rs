@@ -184,6 +184,7 @@ impl Browser {
             None
         };
         let mut pending = self.app.take().expect("one canvas initialization");
+        let window_key = std::mem::take(&mut pending.window_key);
         #[cfg(debug_assertions)]
         let dev_state_key = pending.dev_state_key.take();
         let fit_height = pending.fit_height;
@@ -199,7 +200,7 @@ impl Browser {
             crate::text::register_lazy_font_with(font);
         }
         let on_demand_proxy = self.proxy.clone();
-        full_faces::install_on_demand(!self.document, move || {
+        full_faces::install_on_demand(!self.document, Some(window_key.clone()), move || {
             on_demand_proxy.send_event(Wake::App).ok();
             on_demand_proxy.send_event(Wake::Islands).ok();
         });
@@ -270,7 +271,7 @@ impl Browser {
             on_frame_encoded,
             observability.wants_stages(),
             observability.observation_slot(),
-            None,
+            Some(&window_key),
         );
         // A page brings its own fonts for its mirror; an app's are the page's (`page_fonts`).
         let page_fonts = if document { &[][..] } else { spec_fonts };
@@ -289,6 +290,7 @@ impl Browser {
             let h = {
                 let _island = target_ref.enter();
                 let _phase = panic_hook::enter_phase(crate::PanicPhase::View);
+                let _startup = observability.scope_stages(None);
                 app.content_height()
             };
             app.rt_mut().set_viewport((w, h), scale);
@@ -473,7 +475,7 @@ impl Browser {
         let _location_watch =
             location::LocationWatch::start(std::rc::Rc::downgrade(&self.running), window.clone());
         let in_canvas = windows::WebWindows::new(
-            "main",
+            &window_key,
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
             scale,
             dark,
@@ -485,7 +487,7 @@ impl Browser {
             initial_overlays,
         );
         app.rt_mut().set_gpu_resources_hosted(true);
-        let window_handle = crate::WindowHandle::new("main");
+        let window_handle = crate::WindowHandle::new(&window_key);
         let _memory = super::memory::Registration::register(
             Some(self.shared.id()),
             None,
@@ -518,7 +520,7 @@ impl Browser {
             presented: false,
             cpu_blocked_on_gpu: false,
             last_presented: None,
-            window_key: "main".into(),
+            window_key: window_key.clone(),
             window_handle,
             owns_gpu_device,
             shares_gpu_device,
@@ -532,6 +534,7 @@ impl Browser {
             fonts: page_fonts,
             cursor,
             lifecycle,
+            quit_consent: Default::default(),
             _network,
             #[cfg(debug_assertions)]
             _dev_state,
@@ -560,7 +563,7 @@ impl Browser {
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
                 rune_core::diagnostic::DiagnosticSeverity::Degraded,
                 rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
-                Some("main"),
+                Some(window_key.as_str()),
                 format!("the page draws on the CPU ({why})"),
             );
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &why);

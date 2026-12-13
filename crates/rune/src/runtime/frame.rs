@@ -18,6 +18,7 @@ mod wakes;
 pub(in crate::runtime) struct EndOfFrameRequests {
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
+    pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
 
@@ -30,6 +31,7 @@ impl EndOfFrameRequests {
         Self {
             open_urls: std::mem::take(&mut cold.open_urls),
             open_paths: std::mem::take(&mut cold.open_paths),
+            look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
     }
@@ -41,22 +43,29 @@ impl EndOfFrameRequests {
         };
         self.open_urls.extend(std::mem::take(&mut cold.open_urls));
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
         self.open_urls.extend(other.open_urls);
         self.open_paths.extend(other.open_paths);
+        self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
 
     pub(in crate::runtime) fn restore_into(self, tx: &mut Tx) {
-        if self.open_urls.is_empty() && self.open_paths.is_empty() && self.haptics.is_empty() {
+        if self.open_urls.is_empty()
+            && self.open_paths.is_empty()
+            && self.look_ups.is_empty()
+            && self.haptics.is_empty()
+        {
             return;
         }
         let cold = tx.cold_mut();
         cold.open_urls.extend(self.open_urls);
         cold.open_paths.extend(self.open_paths);
+        cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
 }
@@ -379,8 +388,7 @@ impl RuntimeCore {
         deferred.restore_into(tx);
         let tracing = self.tracing();
         self.motion.capture_flights(
-            &self.tree.nodes,
-            &self.tree.tables,
+            &self.tree,
             &mut self.paint,
             &mut self.text,
             self.env.scale,

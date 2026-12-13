@@ -14,7 +14,7 @@ use crate::render::upload::prefix::{
     MAX_UPLOAD_CLEAN_SPANS, PrefixExclusionRanges, UploadCleanSpan, span_disjoint_from_ranges,
 };
 
-use super::certify::exported_inh_exact_eq;
+use super::certify::{exported_inh_exact_eq, has_layer_or_effect_inst};
 use super::*;
 
 /// Minimum contiguous instance count required to emit an interior clean span (`32` instances).
@@ -22,6 +22,10 @@ pub(super) const MIN_CLEAN_SPAN_INSTANCES: usize = 32;
 
 /// Maximum interior clean spans collected by the tree walk (`16` inline stack slots).
 pub(super) const MAX_INTERIOR_CLEAN_SPANS: usize = MAX_UPLOAD_CLEAN_SPANS;
+
+/// Maximum pre-child box instances compared on an open container during interior span discovery
+/// (matching `certify.rs` / `retained.rs`, e.g. a 1-quad panel background).
+const MAX_ANCESTOR_BOX_INSTANCES: usize = 8;
 
 /// Fixed-capacity traversal stack depth (zero heap allocations).
 const MAX_SPAN_WALK_DEPTH: usize = 64;
@@ -78,6 +82,32 @@ struct WalkFrame {
 }
 
 #[inline]
+pub(super) fn classify_layer_and_effect(slice: &[Instance]) -> (bool, bool, bool) {
+    let mut depth = 0i32;
+    let mut has_layer = false;
+    let mut has_effect = false;
+    for inst in slice {
+        match inst.kind() {
+            Some(crate::render::Kind::Layer) => {
+                depth += 1;
+                has_layer = true;
+            }
+            Some(crate::render::Kind::LayerEnd) => {
+                depth -= 1;
+                if depth < 0 {
+                    return (true, true, false);
+                }
+            }
+            Some(crate::render::Kind::Effect | crate::render::Kind::BackdropBlur) => {
+                has_effect = true;
+            }
+            _ => {}
+        }
+    }
+    (has_layer, has_effect, depth == 0)
+}
+
+#[inline]
 fn record_best_span(
     best: &mut [(UploadCleanSpan, bool); MAX_INTERIOR_CLEAN_SPANS],
     best_len: &mut usize,
@@ -117,15 +147,82 @@ fn flush_open_span(
     }
 }
 
+/// Inserts `span` (`len >= MIN_CLEAN_SPAN_INSTANCES`) into sorted `spans[..*span_count]`, evicting
+/// the shortest entry when full, and updates `prefix_has_layers`.
+pub(super) fn merge_clean_span(
+    spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS],
+    span_count: &mut u8,
+    span: UploadCleanSpan,
+    has_layers: bool,
+    prefix_has_layers: &mut bool,
+) {
+    if span.len() < MIN_CLEAN_SPAN_INSTANCES {
+        return;
+    }
+    let count = (*span_count as usize).min(MAX_INTERIOR_CLEAN_SPANS);
+    if count < MAX_INTERIOR_CLEAN_SPANS {
+        spans[count] = span;
+        *span_count = (count + 1) as u8;
+        spans[..*span_count as usize].sort_unstable_by_key(|s| s.start);
+        *prefix_has_layers |= has_layers;
+        return;
+    }
+    let mut min_idx = 0usize;
+    let mut min_len = spans[0].len();
+    for (idx, sp) in spans.iter().enumerate().skip(1) {
+        if sp.len() < min_len {
+            min_idx = idx;
+            min_len = sp.len();
+        }
+    }
+    if span.len() > min_len {
+        spans[min_idx] = span;
+        spans.sort_unstable_by_key(|s| s.start);
+        *prefix_has_layers |= has_layers;
+    }
+}
+
 impl RuntimeCore {
     /// Collects exact sorted, disjoint `[start, end)` exclusion intervals for every custom layer
     /// draw (widened to its enclosing `SELF_LAYER` scope), failing closed on capacity overflow or
     /// lifted-root ambiguity so `collect_interior_clean_spans` admits clean spans between draws.
-    fn collect_custom_draw_exclusions(&self) -> PrefixExclusionRanges {
+    fn collect_custom_draw_exclusions(
+        &self,
+        coord_shift: usize,
+        retained_slot: Option<(usize, usize, bool)>,
+    ) -> PrefixExclusionRanges {
         let mut out = PrefixExclusionRanges::EMPTY;
         let k = &self.paint.keep;
         let mut note = |idx: u32| {
             let i = idx as usize;
+            if coord_shift > 0
+                && let Some((ret_start, ret_end, ret_at_depth_zero)) = retained_slot
+            {
+                if i >= ret_end {
+                    let base_i = i - coord_shift;
+                    if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(base_i) {
+                        out.push(lo + coord_shift, (hi + coord_shift).max(i + 1));
+                    } else if k.has_lifted {
+                        out.mark_overflow();
+                    } else {
+                        out.push(i, i + 1);
+                    }
+                } else if i >= ret_start {
+                    if ret_at_depth_zero {
+                        out.push(ret_start, ret_end);
+                    } else {
+                        out.mark_overflow();
+                    }
+                } else if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
+                    let hi_comp = if hi > ret_start { hi + coord_shift } else { hi };
+                    out.push(lo, hi_comp.max(i + 1));
+                } else if k.has_lifted {
+                    out.mark_overflow();
+                } else {
+                    out.push(i, i + 1);
+                }
+                return;
+            }
             if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
                 out.push(lo, hi.max(i + 1));
             } else if k.has_lifted {
@@ -155,6 +252,7 @@ impl RuntimeCore {
         out.finalize();
         out
     }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn collect_interior_clean_spans(
         &self,
@@ -162,6 +260,32 @@ impl RuntimeCore {
         tree_order: bool,
         win_start: usize,
         win_end: usize,
+        custom_bounds: (usize, usize),
+        loop_dirty_bounds: (usize, usize),
+        proof_compared: &mut u64,
+    ) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool) {
+        self.collect_interior_clean_spans_shifted(
+            n,
+            tree_order,
+            win_start,
+            win_end,
+            0,
+            None,
+            custom_bounds,
+            loop_dirty_bounds,
+            proof_compared,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_interior_clean_spans_shifted(
+        &self,
+        n: usize,
+        tree_order: bool,
+        win_start: usize,
+        win_end: usize,
+        coord_shift: usize,
+        retained_slot: Option<(usize, usize, bool)>,
         custom_bounds: (usize, usize),
         loop_dirty_bounds: (usize, usize),
         proof_compared: &mut u64,
@@ -174,12 +298,22 @@ impl RuntimeCore {
         let Some(root_first) = self.first_paint_child(tree_order, None, n) else {
             return (out_spans, 0, false);
         };
+        let live = self
+            .paint
+            .present
+            .as_deref()
+            .filter(|b| b.has_base_stream())
+            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
 
-        let custom_exclusions = self.collect_custom_draw_exclusions();
+        let custom_exclusions = self.collect_custom_draw_exclusions(coord_shift, retained_slot);
         let custom_exact = custom_exclusions.as_exact_slice();
         let (custom_lo, mut custom_hi) = custom_bounds;
         if custom_exact.is_none() && custom_hi > 0 && custom_lo < custom_hi {
-            if let Some((_, hi)) = self.enclosing_layer_bounds_for_instance(custom_hi - 1) {
+            if coord_shift > 0 {
+                if k.has_lifted || retained_slot.is_some_and(|(rs, _, _)| custom_hi > rs) {
+                    custom_hi = self.instances.len();
+                }
+            } else if let Some((_, hi)) = self.enclosing_layer_bounds_for_instance(custom_hi - 1) {
                 custom_hi = custom_hi.max(hi);
             } else if k.has_lifted {
                 custom_hi = self.instances.len();
@@ -261,30 +395,34 @@ impl RuntimeCore {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             };
-            if frame.parent_old != NONE
-                && (was.up == 0
-                    || o < was.up as usize
-                    || o - was.up as usize != frame.parent_old as usize)
+            if (frame.parent_old == NONE && was.up != 0)
+                || (frame.parent_old != NONE
+                    && (was.up == 0
+                        || o < was.up as usize
+                        || o - was.up as usize != frame.parent_old as usize))
             {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             }
 
+            let c0 = i0.saturating_add(coord_shift);
+            let c1 = i1.saturating_add(coord_shift);
             if i0 >= last_accepted_end
                 && i1 <= frame.layer_end_limit
-                && !hits_excluded(i0, i1)
+                && c1 <= u32::MAX as usize
+                && !hits_excluded(c0, c1)
                 && self.subtree_is_unshifted_keep_copy(i, o_raw, frame.layer_end_limit)
             {
                 let span_has_layer =
                     frame.in_layer_depth > 0 || (k.shift[i].flags & shift::HAS_LAYER) != 0;
                 if let Some((os, oe, ol, od)) = open
-                    && oe as usize == i0
+                    && oe as usize == c0
                     && od == frame.in_layer_depth
                 {
-                    open = Some((os, i1 as u32, ol || span_has_layer, od));
+                    open = Some((os, c1 as u32, ol || span_has_layer, od));
                 } else {
                     flush_open_span(&mut open, &mut best, &mut best_len);
-                    open = Some((i0 as u32, i1 as u32, span_has_layer, frame.in_layer_depth));
+                    open = Some((c0 as u32, c1 as u32, span_has_layer, frame.in_layer_depth));
                 }
                 last_accepted_end = i1;
                 continue;
@@ -321,6 +459,53 @@ impl RuntimeCore {
                         flush_open_span(&mut open, &mut best, &mut best_len);
                     }
                 } else {
+                    // Compare up to `MAX_ANCESTOR_BOX_INSTANCES` pre-child instances (for example a
+                    // 1-quad panel background) directly so clean containers do not fracture
+                    // contiguous sibling spans into sub-32 fragments.
+                    let child_inst0 = k.recs[first_child].inst[0] as usize;
+                    let own_len = child_inst0.saturating_sub(i0);
+                    if own_len > 0 {
+                        let own_c1 = child_inst0.saturating_add(coord_shift);
+                        if own_len <= MAX_ANCESTOR_BOX_INSTANCES
+                            && i0 >= last_accepted_end
+                            && child_inst0 <= i1
+                            && child_inst0 <= frame.layer_end_limit
+                            && (was.inst[0] as usize) == i0
+                            && child_inst0 <= (was.inst[1] as usize)
+                            && own_c1 <= u32::MAX as usize
+                            && !hits_excluded(c0, own_c1)
+                            && let (Some(cur_own), Some(prev_own)) = (
+                                live.get(i0..child_inst0),
+                                k.instances.get(i0..child_inst0),
+                            )
+                            && !has_layer_or_effect_inst(cur_own)
+                            && !has_layer_or_effect_inst(prev_own)
+                        {
+                            *proof_compared += own_len as u64;
+                            if crate::render::upload::same(cur_own, prev_own) {
+                                let span_has_layer = frame.in_layer_depth > 0;
+                                if let Some((os, oe, ol, od)) = open
+                                    && oe as usize == c0
+                                    && od == frame.in_layer_depth
+                                {
+                                    open = Some((os, own_c1 as u32, ol || span_has_layer, od));
+                                } else {
+                                    flush_open_span(&mut open, &mut best, &mut best_len);
+                                    open = Some((
+                                        c0 as u32,
+                                        own_c1 as u32,
+                                        span_has_layer,
+                                        frame.in_layer_depth,
+                                    ));
+                                }
+                                last_accepted_end = child_inst0;
+                            } else {
+                                flush_open_span(&mut open, &mut best, &mut best_len);
+                            }
+                        } else {
+                            flush_open_span(&mut open, &mut best, &mut best_len);
+                        }
+                    }
                     stack[depth] = WalkFrame {
                         node: first_child,
                         parent_end: end,
@@ -343,5 +528,62 @@ impl RuntimeCore {
             any_layers |= has_layers;
         }
         (out_spans, best_len as u8, any_layers)
+    }
+
+    /// Scans post-retained base ranges `[ret_end..suffix_start)` when `cur_s.inserted == prev_s.inserted`
+    /// and merges any certified stationary spans into `clean_spans`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn merge_post_retained_clean_spans(
+        &self,
+        n: usize,
+        tree_order: bool,
+        base_len: usize,
+        ret_slot: (usize, usize, bool),
+        comp_window: (usize, usize),
+        custom_bounds: (usize, usize),
+        loop_dirty_bounds: (usize, usize),
+        clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS],
+        span_count: &mut u8,
+        prefix_has_layers: &mut bool,
+        proof_compared: &mut u64,
+    ) {
+        let (ret_start, inserted, ret_at_depth_zero) = ret_slot;
+        let ret_end = ret_start + inserted;
+        let post_comp_start = comp_window.0.max(ret_end);
+        let post_comp_end = comp_window.1;
+        if post_comp_end.saturating_sub(post_comp_start) < MIN_CLEAN_SPAN_INSTANCES {
+            return;
+        }
+        let k = &self.paint.keep;
+        let post_base_start = post_comp_start - inserted;
+        let post_base_cap = if k.has_lifted {
+            k.recs.first().map_or(0, |r| r.inst[1] as usize)
+        } else {
+            base_len
+        };
+        let post_base_end = (post_comp_end - inserted)
+            .min(post_base_cap)
+            .min(base_len)
+            .min(k.instances.len());
+        let (post_spans, post_count, post_has_layers) = self.collect_interior_clean_spans_shifted(
+            n,
+            tree_order,
+            post_base_start,
+            post_base_end,
+            inserted,
+            Some((ret_start, ret_end, ret_at_depth_zero)),
+            custom_bounds,
+            loop_dirty_bounds,
+            proof_compared,
+        );
+        for &sp in &post_spans[..post_count as usize] {
+            merge_clean_span(
+                clean_spans,
+                span_count,
+                sp,
+                post_has_layers,
+                prefix_has_layers,
+            );
+        }
     }
 }

@@ -450,6 +450,29 @@ impl PresentBridge {
             || self.has_uncomposited_frame()
     }
 
+    /// Returns `true` when retained presentation state prevents certifying an `UploadPrefixProof`
+    /// over stationary non-retained chrome prefixes, suffixes, or interior clean spans.
+    ///
+    /// Unlike [`Self::has_busy_layers`], active presenter animation (`is_animating()`) alone does
+    /// not invalidate stationary base-stream prefixes, suffixes, or interior clean spans:
+    /// `single_retained_sig_for_frame` records moving retained layers with
+    /// `stationary_direct = false` so `compute_retained_certified_upload_prefix` leaves the moving
+    /// retained slice itself uncertified while still certifying stationary chrome before and after
+    /// it, and GPU `PoseOnly` bursts clear the renderer's `shadow_stamp` fail-closed in
+    /// `arm_pose_ui` / `disarm_pose`.
+    #[inline]
+    pub fn has_upload_prefix_blocker(&self) -> bool {
+        if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
+            return true;
+        }
+        if self.contents.is_empty() {
+            return false;
+        }
+        !self.has_base_stream
+            || self.last_composited_frame_id.is_none()
+            || self.has_uncomposited_frame()
+    }
+
     /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
     #[inline]
     pub fn has_captured_id(&self, id: RetainedLayerId) -> bool {

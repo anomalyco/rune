@@ -46,7 +46,7 @@ fn a_pair_fails_on_windows_when_either_side_is_not_an_image() {
     assert!(set_app_icon_choice(AppIcon::Pair { light: b"not an image".to_vec(), dark: png() }).is_err());
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "png"))]
 #[test]
 fn windows_set_app_icon_populates_small_and_big_buffers_for_large_png() {
     let mut out = std::io::Cursor::new(Vec::new());
@@ -272,9 +272,17 @@ mod linux {
     fn an_icon_must_be_an_image_and_reaches_each_new_window() {
         assert!(set_app_icon(b"not an image".to_vec()).is_err());
         assert!(set_app_icon_choice(AppIcon::Pair { light: png(16), dark: b"not an image".to_vec() }).is_err());
-        assert!(set_app_icon(png(16)).is_ok());
-        assert_eq!(LINUX.lock().unwrap().as_ref().map(Vec::len), Some((LINUX_SIZE * LINUX_SIZE * 4) as usize));
-        assert!(with_icon(winit::window::WindowAttributes::default()).window_icon.is_some());
+        #[cfg(feature = "png")]
+        {
+            assert!(set_app_icon(png(16)).is_ok());
+            assert_eq!(LINUX.lock().unwrap().as_ref().map(Vec::len), Some((LINUX_SIZE * LINUX_SIZE * 4) as usize));
+            assert!(with_icon(winit::window::WindowAttributes::default()).window_icon.is_some());
+        }
+        #[cfg(not(feature = "png"))]
+        {
+            let err = set_app_icon(png(16)).expect_err("set_app_icon requires `png`");
+            assert!(err.contains("`png`"), "unexpected error: {err}");
+        }
         assert!(set_app_icon_choice(AppIcon::Bundle).is_ok());
         assert!(with_icon(winit::window::WindowAttributes::default()).window_icon.is_none());
     }

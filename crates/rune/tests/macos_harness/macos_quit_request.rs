@@ -134,6 +134,7 @@ mod mac {
             Some("hook_defers_then_tx_quit") => case_hook_defers_then_tx_quit(),
             Some("tx_quit_inside_hook") => case_tx_quit_inside_hook(),
             Some("two_hosts_order_and_short_circuit") => case_two_hosts_order_and_short_circuit(),
+            Some("app_initiated_no_spurious_mac_reply") => case_app_initiated_no_spurious_mac_reply(),
             _ => parent(),
         }
     }
@@ -178,6 +179,18 @@ mod mac {
             (
                 "two_hosts_order_and_short_circuit",
                 &["AFTER_T1=h1,h2", "AFTER_T2=h1,h2,h1", "QUIT_TOTAL=2"][..],
+            ),
+            (
+                "app_initiated_no_spurious_mac_reply",
+                &[
+                    "ASK_REASON=Update:DIRTY=true",
+                    "DECISION_1=false",
+                    "ASK_REASON=Update:DIRTY=false",
+                    "DECISION_2=true",
+                    "MAC_REPLIES_BEFORE_QUIT=0",
+                    "QUIT_REASON=Some(Update)",
+                    "MAC_REPLIES_FINAL=0",
+                ][..],
             ),
         ] {
             let (status, log) = run_child(case);
@@ -424,5 +437,123 @@ mod mac {
         });
         assert!(res.is_ok(), "run_windows_with failed: {res:?}");
         assert_eq!(QUIT_COUNT.load(Ordering::SeqCst), 2);
+    }
+
+    static REPLY_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_REPLY_IMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" {
+        fn class_getInstanceMethod(class: *const objc2::runtime::AnyClass, sel: objc2::runtime::Sel) -> *mut c_void;
+        fn method_getImplementation(method: *mut c_void) -> *const c_void;
+        fn method_setImplementation(method: *mut c_void, imp: *const c_void) -> *const c_void;
+    }
+
+    extern "C" fn spy_reply_to_should_terminate(this: *mut AnyObject, cmd: objc2::runtime::Sel, should_terminate: objc2::runtime::Bool) {
+        REPLY_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+        let orig = ORIG_REPLY_IMP.load(Ordering::SeqCst);
+        if orig != 0 {
+            // SAFETY: `orig` is the original IMP for `-[NSApplication replyToApplicationShouldTerminate:]`.
+            let f: extern "C" fn(*mut AnyObject, objc2::runtime::Sel, objc2::runtime::Bool) =
+                unsafe { std::mem::transmute(orig) };
+            f(this, cmd, should_terminate);
+        }
+    }
+
+    struct ReplySpyGuard {
+        method: *mut c_void,
+        orig: *const c_void,
+    }
+
+    impl Drop for ReplySpyGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the original `-[NSApplication replyToApplicationShouldTerminate:]`
+            // implementation unconditionally, even on panic/unwind.
+            unsafe {
+                let _ = method_setImplementation(self.method, self.orig);
+            }
+            ORIG_REPLY_IMP.store(0, Ordering::SeqCst);
+        }
+    }
+
+    fn install_reply_spy(app: &NSApplication) -> ReplySpyGuard {
+        // SAFETY: main-thread swizzle on NSApplication's replyToApplicationShouldTerminate: in
+        // this isolated child test process so we can assert zero spurious calls when MacReply::None.
+        unsafe {
+            let cls = (app as *const NSApplication as *const AnyObject).as_ref().unwrap().class();
+            let method = class_getInstanceMethod(cls, objc2::sel!(replyToApplicationShouldTerminate:));
+            assert!(!method.is_null(), "replyToApplicationShouldTerminate: method missing");
+            let orig = method_getImplementation(method);
+            ORIG_REPLY_IMP.store(orig as usize, Ordering::SeqCst);
+            let spy = spy_reply_to_should_terminate
+                as extern "C" fn(*mut AnyObject, objc2::runtime::Sel, objc2::runtime::Bool);
+            let _ = method_setImplementation(method, spy as *const c_void);
+            ReplySpyGuard { method, orig }
+        }
+    }
+
+    fn case_app_initiated_no_spurious_mac_reply() {
+        rune::orderly_exit();
+        let decisions = std::sync::Arc::new(Mutex::new(Vec::<bool>::new()));
+        let app = App::new(AppSpec::new("app-init-no-reply", (120.0, 80.0), || false, |_, _| el()))
+            .args(Vec::<String>::new())
+            .accessory()
+            .windowless()
+            .on_quit_request_with_reason(|dirty, reason, _| {
+                eprintln!("ASK_REASON={reason:?}:DIRTY={dirty}");
+                if *dirty { QuitResponse::Defer } else { QuitResponse::Allow }
+            })
+            .on_quit(|_, _| {
+                eprintln!("QUIT_REASON={:?}", rune::quit_reason());
+                QUIT_COUNT.fetch_add(1, Ordering::SeqCst);
+            });
+        thread_local! {
+            static ACTIVE_SPY: std::cell::RefCell<Option<ReplySpyGuard>> = const { std::cell::RefCell::new(None) };
+        }
+        struct ClearSpy;
+        impl Drop for ClearSpy {
+            fn drop(&mut self) {
+                ACTIVE_SPY.with(|s| drop(s.borrow_mut().take()));
+            }
+        }
+        let _clear_spy = ClearSpy;
+        let handle = app.handle();
+        let drive = handle.clone();
+        let dec = std::sync::Arc::clone(&decisions);
+        after_resumed(&handle, move || {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let ns = check_hidden_app(mtm);
+            ACTIVE_SPY.with(|s| *s.borrow_mut() = Some(install_reply_spy(&ns)));
+
+            // 1. Dirty deferral + cancel via request_quit_then(Update) -> zero AppKit replies.
+            drive.update(|dirty, _| *dirty = true);
+            let d1 = std::sync::Arc::clone(&dec);
+            drive.request_quit_then(rune::QuitReason::Update, move |ok| {
+                d1.lock().unwrap().push(ok);
+                eprintln!("DECISION_1={ok}");
+            });
+            let h2 = drive.clone();
+            let dec2 = std::sync::Arc::clone(&dec);
+            on_default_mode(move || {
+                h2.cancel_quit();
+                // 2. Clean handoff -> on_decision(true), still zero AppKit replies, then handle.quit().
+                h2.update(|dirty, _| *dirty = false);
+                let h3 = h2.clone();
+                let d2 = std::sync::Arc::clone(&dec2);
+                h2.request_quit_then(rune::QuitReason::Update, move |ok| {
+                    d2.lock().unwrap().push(ok);
+                    eprintln!("DECISION_2={ok}");
+                    eprintln!("MAC_REPLIES_BEFORE_QUIT={}", REPLY_CALL_COUNT.load(Ordering::SeqCst));
+                    assert_eq!(REPLY_CALL_COUNT.load(Ordering::SeqCst), 0);
+                    h3.quit();
+                });
+            });
+        });
+        app.run();
+        drop(_clear_spy);
+        let replies = REPLY_CALL_COUNT.load(Ordering::SeqCst);
+        eprintln!("MAC_REPLIES_FINAL={replies}");
+        assert_eq!(replies, 0, "app-initiated request_quit_then must never call replyToApplicationShouldTerminate:");
+        assert_eq!(*decisions.lock().unwrap(), vec![false, true]);
+        assert_eq!(QUIT_COUNT.load(Ordering::SeqCst), 1);
     }
 }

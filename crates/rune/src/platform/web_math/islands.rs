@@ -155,6 +155,7 @@ pub(crate) struct SharedIslandRuntime<S: 'static> {
     seen_version: u64,
     poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
     on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
@@ -194,6 +195,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             seen_version,
             poll,
             on_key,
+            on_quit_request: None,
             on_quit: None,
             on_rest: None,
             on_active_trim: None,
@@ -254,6 +256,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             seen_version,
             poll: None,
             on_key: island.on_key,
+            on_quit_request: None,
             on_quit: None,
             on_rest: None,
             on_active_trim: None,
@@ -265,6 +268,25 @@ impl<S: 'static> SharedIslandRuntime<S> {
             #[cfg(debug_assertions)]
             dev_state: None,
         }
+    }
+
+    /// Builds a sibling island runtime and its [`crate::frame::stage::HostObservability`], scoping
+    /// startup text setup under `island`'s stage hooks (`seq == None`, `window == Some(canvas_id)`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn start_sibling(
+        state: Rc<SharedStateCell<S>>, defaults: SharedIslandDefaults, island: &mut WebIsland<S>,
+        viewport: (f32, f32), env: Env, live_wake: Waker, redraw_key: Option<RedrawKey<S>>,
+    ) -> (Self, crate::frame::stage::HostObservability) {
+        let observability = crate::frame::stage::new_host_observability(
+            island.take_window_observability(),
+            Some(&island.canvas_id),
+        );
+        let sibling = {
+            let _startup = observability.scope_stages(None);
+            Self::new_sibling(state, defaults, island, viewport, env, live_wake)
+                .with_redraw_key(redraw_key)
+        };
+        (sibling, observability)
     }
 
     /// Builds a sibling island runtime sharing this island's `Rc<SharedStateCell<S>>` with its
@@ -600,7 +622,16 @@ impl<S: 'static> SharedIslandRuntime<S> {
         self.rt().view_reads_unchanged()
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn with_on_quit_request(mut self, f: Option<crate::app::QuitRequestHook<S>>) -> Self { self.on_quit_request = f; self }
     pub(crate) fn with_on_quit(mut self, f: Option<fn(&mut S, &mut Tx)>) -> Self { self.on_quit = f; self }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn has_quit_request(&self) -> bool { self.on_quit_request.is_some() }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
+        Some(self.in_turn_scope(|rt| rt.run_on_quit_request_unscoped(hook, reason)))
+    }
     pub(crate) fn with_on_rest(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_rest = f; self }
     pub(crate) fn with_on_active_trim(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_active_trim = f; self }
     pub(crate) fn with_redraw_key(mut self, f: Option<RedrawKey<S>>) -> Self { self.redraw_key = f; self }
@@ -634,12 +665,70 @@ impl<S: 'static> SharedIslandRuntime<S> {
     /// Runs the primary app's [`App::on_quit`](crate::App::on_quit) hook synchronously under a
     /// scoped quitting state so `rune::quitting()` is true during the callback and clears on
     /// return (safe if the page is later restored from bfcache).
-    pub(crate) fn run_on_quit(&mut self) -> bool {
-        let Some(f) = self.on_quit else { return false };
-        self.in_turn_scope(|rt| rt.run_on_quit_unscoped(f))
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn run_on_quit_request_unscoped(
+        &mut self,
+        hook: crate::app::QuitRequestHook<S>,
+        reason: crate::QuitReason,
+    ) -> crate::QuitResponse {
+        let mut mutated = false;
+        let mut resp = crate::QuitResponse::Quit;
+        {
+            let core = self
+                .core
+                .as_mut()
+                .expect("shared island core is lent to a temporary Runtime<S>");
+            let hooks = self
+                .hooks
+                .as_mut()
+                .expect("shared island hooks are lent to a temporary Runtime<S>");
+            let state_cell = &self.state;
+            let poll = self.poll;
+            let on_key = self.on_key;
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+                let mut state = state_cell.borrow_mut();
+                let mut app = AppRefMut {
+                    state: &mut *state,
+                    poll,
+                    on_key,
+                    hooks,
+                    state_mutated: Some(&mut mutated),
+                };
+                let (mut one, stall) = core.begin_update(&app);
+                if core.panic_recovery_enabled() {
+                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.call(app.state, reason, &mut one))) {
+                        Ok(r) => { resp = r; core.finish_update(&mut app, stall, one, true, false); }
+                        Err(payload) => {
+                            drop(one);
+                            stall.end_named("an `on_quit_request` hook");
+                            core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                            mutated = true;
+                        }
+                    }
+                } else {
+                    resp = hook.call(app.state, reason, &mut one);
+                    core.finish_update(&mut app, stall, one, true, false);
+                }
+            });
+        }
+        if mutated {
+            self.seen_version = self.state.bump();
+        }
+        resp
     }
 
-    fn run_on_quit_unscoped(&mut self, f: fn(&mut S, &mut Tx)) -> bool {
+    pub(crate) fn run_on_quit(&mut self) -> bool {
+        self.run_on_quit_with_reason(crate::QuitReason::User)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) -> bool {
+        let Some(f) = self.on_quit else { return false };
+        self.in_turn_scope(|rt| rt.run_on_quit_unscoped(f, reason))
+    }
+
+    fn run_on_quit_unscoped(&mut self, f: fn(&mut S, &mut Tx), reason: crate::QuitReason) -> bool {
         let mut mutated = false;
         {
             let core = self
@@ -653,7 +742,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             let state_cell = &self.state;
             let poll = self.poll;
             let on_key = self.on_key;
-            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
                 let mut state = state_cell.borrow_mut();
                 let mut app = AppRefMut {
                     state: &mut *state,
@@ -707,6 +796,9 @@ impl<S: 'static> SharedIslandRuntime<S> {
 #[cfg(test)]
 #[path = "islands_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "islands/observability_tests.rs"]
+mod observability_tests;
 #[cfg(test)]
 #[path = "islands/redraw_tests.rs"]
 mod redraw_tests;

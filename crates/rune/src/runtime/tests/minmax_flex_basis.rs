@@ -51,6 +51,46 @@ fn max_w_frac_caps_width_dynamically_across_container_resizes() {
 }
 
 #[test]
+fn max_w_full_and_max_h_full_cap_to_parent_across_resizes() {
+    assert_eq!(el().max_w_full().style, el().max_w_frac(1.0).style);
+    assert_eq!(el().max_h_full().style, el().max_h_frac(1.0).style);
+    let mut ip = el();
+    ip.set_max_w_full().set_max_h_full();
+    assert_eq!(ip.style, el().max_w_full().max_h_full().style);
+    assert_eq!(ip.style.max_size().width, percent(1.0));
+    assert_eq!(ip.style.max_size().height, percent(1.0));
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut chip_ip = el().key("chip_ip").self_start().w(300.0).h(24.0);
+        chip_ip.set_max_w_full();
+        let mut tall_ip = el().key("tall_ip").w(20.0).h(260.0);
+        tall_ip.set_max_h_full();
+
+        col()
+            .w_full()
+            .h_full()
+            .child(el().key("chip").self_start().w(300.0).h(24.0).max_w_full())
+            .child(chip_ip)
+            .child(el().key("tall").w(20.0).h(260.0).max_h_full())
+            .child(tall_ip)
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 150.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_close(rect_of(&rt, "chip")[2], 200.0, "max_w_full caps self_start chip to 200");
+    assert_close(rect_of(&rt, "chip_ip")[2], 200.0, "set_max_w_full caps self_start chip to 200");
+    assert_close(rect_of(&rt, "tall")[3], 150.0, "max_h_full caps height to 150");
+    assert_close(rect_of(&rt, "tall_ip")[3], 150.0, "set_max_h_full caps height to 150");
+
+    rt.set_viewport((400.0, 320.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_close(rect_of(&rt, "chip")[2], 300.0, "chip returns to natural width 300 when parent is 400");
+    assert_close(rect_of(&rt, "chip_ip")[2], 300.0, "chip_ip returns to natural width 300");
+    assert_close(rect_of(&rt, "tall")[3], 260.0, "tall returns to natural height 260 when parent is 320");
+    assert_close(rect_of(&rt, "tall_ip")[3], 260.0, "tall_ip returns to natural height 260");
+}
+
+#[test]
 fn min_w_frac_min_h_frac_and_max_h_frac_clamp_across_resizes() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut min_w_ip = el().key("min_w_ip").w(50.0).h(20.0);

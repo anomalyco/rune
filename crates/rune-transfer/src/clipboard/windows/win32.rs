@@ -212,6 +212,7 @@ pub(in crate::clipboard) fn write_offer(
                 if png_fmt != 0 && !bytes.is_empty() {
                     prepared.push((png_fmt, bytes.clone()));
                 }
+                #[cfg(feature = "png")]
                 if let Ok(rgba) = rune_image::png_rgba8(&bytes)
                     && let Some(dib) = pack_dibv5(rgba.width(), rgba.height(), &rgba.into_raw())
                 {

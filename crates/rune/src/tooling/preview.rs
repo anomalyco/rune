@@ -164,6 +164,7 @@ pub fn capture_app<S: 'static>(
     }
 
     let _scope = super::HeadlessScopeGuard::enter();
+    let primary_key = app.primary_window_key().to_owned();
     let (fit_height, document) = (app.fit_content_height, app.web_document);
     let dark = theme == PreviewTheme::Dark;
     let (spec, state, _shared, mut runtime) = app.try_into_parts(scene)?;
@@ -176,7 +177,7 @@ pub fn capture_app<S: 'static>(
         std::sync::Arc::new(|| {}),
         Some(runtime),
     );
-    rt.core_mut().set_window_key(Some("main"));
+    rt.core_mut().set_window_key(Some(&primary_key));
     let (core, mut driver) = rt.split_mut();
     core.host.set_fit_height(fit_height);
     if document {

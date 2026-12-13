@@ -14,9 +14,9 @@ pub enum Shell {
     Relaunch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Shell {
     /// What follows the app's exit for this request, when it quits.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn after(self) -> Option<crate::quit::After> {
         match self {
             Shell::Close => None,
@@ -89,21 +89,6 @@ impl Tx {
     /// `App::on_close_request` before closing. Programmatic app code calls `Self::close_window`.
     pub(crate) fn request_user_close(&mut self) {
         self.cold_mut().user_close_request = true;
-    }
-
-    /// Quit the app after this handler, whether or not it keeps running without a window. Every
-    /// open window's `App::on_quit` runs as it ends; no `on_close` does.
-    pub fn quit(&mut self) {
-        let cold = self.cold_mut();
-        cold.shell = cold.shell.max(Some(Shell::Quit));
-    }
-
-    /// Quit the app as [`Tx::quit`] does, then start it again, with the same arguments, once
-    /// this process has exited, as Electron's `app.relaunch()` and `app.quit()` do: a menu's
-    /// Restart, or an update put in place. A system shutdown or logoff that ends the app first
-    /// doesn't start it again.
-    pub fn relaunch(&mut self) {
-        self.cold_mut().shell = Some(Shell::Relaunch);
     }
 
     /// Minimize this window after this handler, as its minimize button would (winit's
@@ -660,8 +645,9 @@ impl Tx {
 
     /// The key of the window this handler or hook is running in: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`Cx::window_key`](crate::Cx::window_key) and
     /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///

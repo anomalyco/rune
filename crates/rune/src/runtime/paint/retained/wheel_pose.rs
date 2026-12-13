@@ -12,6 +12,10 @@ use crate::runtime::scroll_nudge::Nudge;
 use crate::runtime::scroll_touch::TouchScroll;
 use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
 
+/// Trailing settle window (seconds) after an unphased direct-wheel `PoseOnly` frame before
+/// scheduling one non-`view()` `build()` pass to resync an active `Rewind` tape.
+pub(super) const DIRECT_WHEEL_REWIND_SETTLE: f64 = 0.15;
+
 pub(super) struct WheelEasePoseRollback {
     id: NodeId,
     layer_id: RetainedLayerId,
@@ -74,7 +78,8 @@ impl RuntimeCore {
             {
                 return false;
             }
-            let can_lazy_arm = bridge.contents.len() == 1
+            let can_lazy_arm = !self.has_continuous_pose_blocker()
+                && bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && (self.viewport_allows_lazy_pose_arm(
                     viewport_id,
@@ -172,7 +177,9 @@ impl RuntimeCore {
         viewport_id: NodeId,
         target_y: Option<f64>,
     ) {
-        if !self.viewport_allows_passthrough_pose_prearm(viewport_id, target_y) {
+        if self.has_continuous_pose_blocker()
+            || !self.viewport_allows_passthrough_pose_prearm(viewport_id, target_y)
+        {
             return;
         }
         let Some(bridge) = self.paint.present.as_deref_mut() else {
@@ -322,8 +329,7 @@ impl RuntimeCore {
         if (self.motion.anim_sources() & !AnimSource::SCROLL) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.motion.rewind().is_some()
-            || !self.scroll.requests.is_empty()
+        if !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active()
             || self.autoscroll_cursor().is_some()
             || matches!(
@@ -620,26 +626,43 @@ impl RuntimeCore {
     /// mounted `scroll_chrome` drivers without clobbering unrelated loop or caret wakes.
     pub(super) fn sync_retained_scroll_hold_wake(&mut self) {
         let now = self.now_clock();
+        let earliest_hold_due = self.earliest_retained_scroll_hold_due(now);
+        self.wake_for_scroll_hold(earliest_hold_due);
+    }
+
+    pub(super) fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
         let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(now))
             .flatten();
         let chrome_hold_due = self.earliest_chrome_hold_wake_at(now);
-        let earliest_hold_due = self
-            .scroll
+        self.scroll
             .scrolls
             .values()
             .flat_map(|st| [st.nudge.due(), st.hand.due()])
             .flatten()
             .chain(phased_hold_due)
             .chain(chrome_hold_due)
-            .min_by(f64::total_cmp);
-        self.wake_for_scroll_hold(earliest_hold_due);
+            .min_by(f64::total_cmp)
+    }
+
+    /// Arms `scroll_hold_wake` at `due` (preserving any earlier scroll/chrome hold wake and
+    /// independent of distant unrelated `loop_wake`s) so an active unpaused `Rewind` resyncs via
+    /// one trailing non-`view()` `build()` pass.
+    #[inline]
+    pub(super) fn schedule_rewind_resync_at(&mut self, due: f64) {
+        if self.motion.rewind().is_some_and(|r| !r.is_paused()) && !self.needs_commit() {
+            let now = self.now_clock();
+            let target = self
+                .earliest_retained_scroll_hold_due(now)
+                .map_or(due, |existing| existing.min(due));
+            self.wake_for_scroll_hold(Some(target));
+        }
     }
 
     /// Returns `true` when a persistent per-frame blocker is active that would immediately reject
     /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
     #[inline]
-    fn has_continuous_pose_blocker(&self) -> bool {
+    pub(crate) fn has_continuous_pose_blocker(&self) -> bool {
         self.reduced_motion
             || self.settled
             || self.time_scale <= 0.0
@@ -650,9 +673,11 @@ impl RuntimeCore {
             || !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_masks.is_empty()
+            || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.paint.layer_drop_shadows.is_empty()
             || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
+            || self.has_post_composite_overlays()
     }
 
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible

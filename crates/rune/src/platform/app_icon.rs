@@ -109,7 +109,7 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let bytes = match icon {
+        match icon {
             AppIcon::Bundle => {
                 let resource = *RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
                 let prev = std::mem::replace(
@@ -119,36 +119,57 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
                 drop(prev);
                 return Ok(());
             }
-            AppIcon::Image(bytes) => bytes,
+            #[cfg(feature = "png")]
+            AppIcon::Image(bytes) => {
+                let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
+                let (w, h) = image.dimensions();
+                let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
+                let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
+                drop(prev);
+            }
+            #[cfg(feature = "png")]
             AppIcon::Pair { light, dark } => {
                 image::load_from_memory(&dark).map_err(|e| icon_err(&e))?;
-                light
+                let image = image::load_from_memory(&light).map_err(|e| icon_err(&e))?.into_rgba8();
+                let (w, h) = image.dimensions();
+                let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
+                let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
+                drop(prev);
             }
-        };
-        let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
-        let (w, h) = image.dimensions();
-        let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
-        let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
-        drop(prev);
+            #[cfg(not(feature = "png"))]
+            AppIcon::Image(_) | AppIcon::Pair { .. } => {
+                return Err("set_app_icon_choice: decoding icon images needs rune's `png` feature".into());
+            }
+        }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        let bytes = match icon {
+        match icon {
             AppIcon::Bundle => {
                 let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(prev);
                 return Ok(());
             }
-            AppIcon::Image(bytes) => bytes,
+            #[cfg(feature = "png")]
+            AppIcon::Image(bytes) => {
+                let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
+                let pixels = linux_pixels(&image);
+                let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
+                drop(prev);
+            }
+            #[cfg(feature = "png")]
             AppIcon::Pair { light, dark } => {
                 image::load_from_memory(&dark).map_err(|e| icon_err(&e))?;
-                light
+                let image = image::load_from_memory(&light).map_err(|e| icon_err(&e))?.into_rgba8();
+                let pixels = linux_pixels(&image);
+                let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
+                drop(prev);
             }
-        };
-        let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
-        let pixels = linux_pixels(&image);
-        let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
-        drop(prev);
+            #[cfg(not(feature = "png"))]
+            AppIcon::Image(_) | AppIcon::Pair { .. } => {
+                return Err("set_app_icon_choice: decoding icon images needs rune's `png` feature".into());
+            }
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = icon;
@@ -156,7 +177,7 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
 }
 
 /// `set_app_icon_choice`'s decode error, built off the hot path only when the bytes don't decode.
-#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(all(feature = "png", any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
 #[cold]
 #[inline(never)]
 fn icon_err(e: &dyn std::fmt::Display) -> String {
@@ -181,6 +202,7 @@ pub fn set_app_icon_resource(id: u16) {
 #[derive(Clone)]
 enum WindowsIcon {
     /// Pixels at the two sizes, from `set_app_icon`.
+    #[cfg_attr(not(feature = "png"), allow(dead_code))]
     Pixels { small: Vec<u8>, big: Vec<u8> },
     /// The executable's icon resource, from `set_app_icon_resource`.
     Resource(u16),
@@ -194,6 +216,7 @@ static RESOURCE: Mutex<Option<u16>> = Mutex::new(None);
 #[cfg(target_os = "windows")]
 const SMALL: u32 = 32;
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(feature = "png"), allow(dead_code))]
 const BIG: u32 = 256;
 /// The big icon taken from the exe's resources: the largest size an icon resource keeps as a
 /// bitmap. Its 256 px image is a PNG, which `LoadImageW` decodes through WIC (`WindowsCodecs.dll`
@@ -226,7 +249,7 @@ static LINUX: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 const LINUX_SIZE: u32 = 256;
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(feature = "png", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn linux_pixels(image: &image::RgbaImage) -> Vec<u8> {
     let (w, h) = image.dimensions();
     resize::resize_icon_rgba(w, h, image.as_raw(), LINUX_SIZE, LINUX_SIZE)
@@ -290,7 +313,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::
 mod mac;
 #[cfg(target_os = "macos")]
 use mac::apply;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
+#[cfg(any(feature = "png", test))]
 pub(crate) mod resize;
 
 #[cfg(test)]

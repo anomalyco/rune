@@ -11,7 +11,8 @@ use crate::el::{
     A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
     DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
     PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
-    SelectionCopy, SystemContextMenuActionFn, SystemContextMenuBuildFn, VirtualDocumentCopy,
+    SelectionCopy, SelectionMenuBuildFn, SelectionMenuPickFn, SystemContextMenuActionFn,
+    SystemContextMenuBuildFn, VirtualDocumentCopy,
     VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
 
@@ -225,6 +226,8 @@ pub(crate) struct HandlersRare {
     pub long_press: Option<Box<LongPressSpec>>,
     /// `El::system_context_menu` (boxed so elements without one pay 8 bytes).
     pub system_context_menu: Option<Box<SystemContextMenuSpec>>,
+    /// `El::selection_menu` (boxed so elements without one pay 8 bytes).
+    pub selection_menu: Option<Box<SelectionMenuSpec>>,
     /// `El::key_context*` / `El::on_action*` (boxed so elements without keymap data pay 8 bytes).
     pub keymap: Option<Box<crate::el::handlers::keymap::KeymapElSpec>>,
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
@@ -357,6 +360,21 @@ impl SystemContextMenuSpec {
     pub(crate) fn same(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.build, &other.build)
             && std::rc::Rc::ptr_eq(&self.on_action, &other.on_action)
+    }
+}
+
+/// Selectable-text context menu customization (`El::selection_menu`), boxed inside
+/// `Cold<HandlersRare>` so elements without one pay one pointer.
+#[derive(Clone)]
+pub(crate) struct SelectionMenuSpec {
+    pub build: SelectionMenuBuildFn,
+    pub on_pick: SelectionMenuPickFn,
+}
+
+impl SelectionMenuSpec {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.build, &other.build)
+            && std::rc::Rc::ptr_eq(&self.on_pick, &other.on_pick)
     }
 }
 
@@ -563,6 +581,7 @@ impl Empty for HandlersRare {
         edge_drags: None,
         long_press: None,
         system_context_menu: None,
+        selection_menu: None,
         keymap: None,
         control_click_presses: false,
         on_drag_start: None,

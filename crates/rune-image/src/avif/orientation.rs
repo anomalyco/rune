@@ -20,7 +20,7 @@ pub(super) const MAX_ASSOCIATIONS: usize = 4_096;
 /// `flip_h` is `true`. Every ordered sequence of `irot` and `imir` properties reduces uniquely
 /// to one of the 8 elements of `D4`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct AvifOrientation {
+pub(crate) struct AvifOrientation {
     /// Clockwise 90-degree quarter-turns applied first (`0..=3`).
     cw_turns: u8,
     /// Horizontal (left-to-right) flip applied after rotation.
@@ -29,12 +29,12 @@ pub(super) struct AvifOrientation {
 
 impl AvifOrientation {
     /// Identity transform (no rotation or mirroring).
-    pub(super) const IDENTITY: Self = Self { cw_turns: 0, flip_h: false };
+    pub(crate) const IDENTITY: Self = Self { cw_turns: 0, flip_h: false };
 
     /// Composes an `irot` property (ISO/IEC 23008-12 §6.5.10) after the current transform.
     ///
     /// `angle` (2 LSBs, `0..=3`) specifies `angle * 90°` **counter-clockwise**.
-    pub(super) fn apply_irot(&mut self, angle: u8) {
+    pub(crate) fn apply_irot(&mut self, angle: u8) {
         let cw = (4 - (angle & 0x03)) & 0x03;
         self.cw_turns = if self.flip_h {
             (self.cw_turns + 4 - cw) & 0x03
@@ -47,7 +47,7 @@ impl AvifOrientation {
     ///
     /// `axis` (1 LSB): `0` flips top-to-bottom (vertical mirror); `1` flips left-to-right
     /// (horizontal mirror).
-    pub(super) fn apply_imir(&mut self, axis: u8) {
+    pub(crate) fn apply_imir(&mut self, axis: u8) {
         if (axis & 0x01) == 0 {
             // Top-to-bottom flip equals FlipH ∘ Rot180, and Rot180 commutes with FlipH.
             self.cw_turns = (self.cw_turns + 2) & 0x03;
@@ -65,24 +65,73 @@ impl AvifOrientation {
         if self.swaps_axes() { [h, w] } else { [w, h] }
     }
 
-    /// Converts this `D4` transform into [`image::metadata::Orientation`], matching
-    /// `DynamicImage::apply_orientation` (`Rotate90FlipH` = rotate 90° CW then flip horizontally;
-    /// `Rotate270FlipH` = rotate 270° CW then flip horizontally).
-    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+    /// Applies this `D4` transform directly to a straight-alpha RGBA8 buffer in pure Rust,
+    /// without depending on the optional `image` crate.
     #[cfg_attr(
         not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))),
         allow(dead_code)
     )]
-    pub(super) const fn to_image_orientation(self) -> image::metadata::Orientation {
+    pub(crate) fn apply_rgba(
+        self,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+    ) -> Result<(u32, u32, Vec<u8>), crate::ImageError> {
+        let turns = self.cw_turns & 0x03;
+        if turns == 0 && !self.flip_h {
+            return Ok((w, h, rgba));
+        }
+        let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+        if expected != Some(rgba.len()) {
+            return Err(crate::ImageError("RGBA image dimensions or byte length are invalid".into()));
+        }
+        let [dw, dh] = self.upright_dimensions(w, h);
+        let mut out = vec![0u8; rgba.len()];
+        let (wu, hu, dwu) = (w as usize, h as usize, dw as usize);
+        for y in 0..hu {
+            for x in 0..wu {
+                let (dx, dy) = match (turns, self.flip_h) {
+                    (1, false) => (hu - 1 - y, x),
+                    (2, false) => (wu - 1 - x, hu - 1 - y),
+                    (3, false) => (y, wu - 1 - x),
+                    (0, true) => (wu - 1 - x, y),
+                    (1, true) => (y, x),
+                    (2, true) => (x, hu - 1 - y),
+                    (3, true) => (hu - 1 - y, wu - 1 - x),
+                    _ => unreachable!(),
+                };
+                let src = (y * wu + x) * 4;
+                let dst = (dy * dwu + dx) * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+        Ok((dw, dh, out))
+    }
+
+    /// Converts this `D4` transform into [`image::metadata::Orientation`], matching
+    /// `DynamicImage::apply_orientation` (`Rotate90FlipH` = rotate 90° CW then flip horizontally;
+    /// `Rotate270FlipH` = rotate 270° CW then flip horizontally).
+    #[cfg(all(
+        test,
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+            )
+        )
+    ))]
+    pub(super) const fn to_image_orientation(self) -> crate::image_crate::metadata::Orientation {
+        use crate::image_crate::metadata::Orientation;
         match (self.cw_turns & 0x03, self.flip_h) {
-            (0, false) => image::metadata::Orientation::NoTransforms,
-            (1, false) => image::metadata::Orientation::Rotate90,
-            (2, false) => image::metadata::Orientation::Rotate180,
-            (_, false) => image::metadata::Orientation::Rotate270,
-            (0, true) => image::metadata::Orientation::FlipHorizontal,
-            (1, true) => image::metadata::Orientation::Rotate90FlipH,
-            (2, true) => image::metadata::Orientation::FlipVertical,
-            (_, true) => image::metadata::Orientation::Rotate270FlipH,
+            (0, false) => Orientation::NoTransforms,
+            (1, false) => Orientation::Rotate90,
+            (2, false) => Orientation::Rotate180,
+            (_, false) => Orientation::Rotate270,
+            (0, true) => Orientation::FlipHorizontal,
+            (1, true) => Orientation::Rotate90FlipH,
+            (2, true) => Orientation::FlipVertical,
+            (_, true) => Orientation::Rotate270FlipH,
         }
     }
 }

@@ -36,7 +36,7 @@ mod transparency;
 pub(in crate::window) use show::flash_applies_in_life;
 
 #[cfg(test)]
-pub(in crate::window) use close::{quit_cleanup_hook_core, should_defer_close_for_quit_cleanup, should_park_released_gpu};
+pub(in crate::window) use close::{quit_cleanup_hook_core, should_ask_quit_consent_on_last_window_close, should_defer_close_for_quit_cleanup, should_park_released_gpu};
 
 /// What `Host::shell` does with the pending shell, user-close, and minimize requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,24 +383,6 @@ impl Host {
         }
     }
 
-    /// Begins programmatic quit (`Windows::exiting` carries out its effects), cancels any open
-    /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
-    /// event loop unless suppressed.
-    pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.try_defer_quit_for_wayland_flash(event_loop, after) {
-            return;
-        }
-        let exit_now = crate::quit::request_programmatic_quit(after);
-        self.app.popup_cancel(&mut self.popup);
-        self.app.file_dialog_cancel(&mut self.file_dialog);
-        self.app.share_cancel();
-        self.app.user_presence_cancel();
-        if exit_now {
-            event_loop.exit();
-        }
-    }
-
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
@@ -447,6 +429,12 @@ impl Host {
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
             return;
+        }
+        if let Some(consent) = requests.quit_consent {
+            self.apply_handle_quit_consent(event_loop, consent);
+            if self.life.finished() || event_loop.exiting() || crate::quit::cleanup::has_pending_quit() {
+                return;
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(visible) = requests.dock {
@@ -623,12 +611,18 @@ impl Host {
         }
         for _ in 0..8 {
             if !native_dialogs { self.refuse_offscreen_in_shell(); }
+            let consent = self.app.rt_mut().take_quit_consent();
             match take_shell_action(self.app.rt_mut()) {
                 ShellCloseAction::Quit(after) => self.quit_from(event_loop, after),
-                ShellCloseAction::ProgrammaticClose => self.close_programmatic(event_loop),
-                ShellCloseAction::UserCloseRequest => self.close_requested_with_native_dialogs(event_loop, native_dialogs),
-                ShellCloseAction::Minimize => self.minimize(),
-                ShellCloseAction::None => {}
+                other => {
+                    if let Some(consent) = consent { self.apply_tx_quit_consent(event_loop, consent); }
+                    match other {
+                        ShellCloseAction::ProgrammaticClose => self.close_programmatic(event_loop),
+                        ShellCloseAction::UserCloseRequest => self.close_requested_with_native_dialogs(event_loop, native_dialogs),
+                        ShellCloseAction::Minimize => self.minimize(),
+                        ShellCloseAction::Quit(_) | ShellCloseAction::None => {}
+                    }
+                }
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if self.deferred_flash_close.is_pending() || crate::platform::wayland::flash::has_deferred_quit() {
@@ -644,6 +638,7 @@ impl Host {
             }
             if self.gpu_loss_failed() {
                 if self.app.rt().shell_request.is_none()
+                    && !self.app.rt().has_quit_consent()
                     && !self.app.rt().has_user_close_request()
                     && !self.app.rt().host.minimize.field()
                 {
@@ -668,6 +663,8 @@ impl Host {
                 if self.app.popup_open(&mut self.popup, window, paints) && let Some(w) = shown { w.request_redraw(); }
                 if !self.file_dialog.virtual_dialogs() && self.file_dialog.open_core(self.app.rt_mut(), window.map(|w| &**w)) && let Some(w) = shown { w.request_redraw(); }
                 if crate::share::show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
+                #[cfg(target_os = "macos")]
+                if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
                 if self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
             } else {
                 self.refuse_offscreen_in_shell();
@@ -675,6 +672,7 @@ impl Host {
             // A callback that ran (a menu that couldn't open) may have asked to close, quit or
             // minimize.
             if self.app.rt().shell_request.is_none()
+                && !self.app.rt().has_quit_consent()
                 && !self.app.rt().has_user_close_request()
                 && !self.app.rt().host.minimize.field()
             {

@@ -401,7 +401,9 @@ pub(super) fn prepare_window_render(
     let compositor_active = is_compositor_active(host.app.as_ref());
     let (part, whole_why) = if pose_arming {
         if let Some(l) = host.win.as_mut() {
-            l.damage.reset();
+            let rt = host.app.rt();
+            let (clear, atlas, swap) = (rt.clear_color_for([size.0 as f32, size.1 as f32]), damage::GlyphAtlas::of(&rt.text.atlas), l.swap_generation());
+            let _ = l.damage.plan(None, &rt.instances, size, clear, swap, atlas, rt.fade_stops(), false);
         }
         profile.set_whole_why("retained pose arm");
         (None, Some("retained pose arm"))
@@ -550,7 +552,7 @@ pub(super) fn prepare_window_render(
                             &rt.instances,
                             blit,
                             &draw,
-                            rt.clear_color(),
+                            rt.clear_color_for([size.0 as f32, size.1 as f32]),
                             size,
                             l.config.format,
                             copy_dst,

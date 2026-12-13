@@ -110,9 +110,12 @@ fn last_stamp_stats() -> StampStats {
 }
 
 /// Compact signature of node-authored urgent accessibility states (`El::a11y_focused`,
-/// `El::a11y_modal`, and active live regions from `El::live_region` or implicit live roles
-/// such as `alert`/`status`/`log`) so background `poll()` commits that change proxy focus,
-/// caller-owned modals, or live-region text flush immediately (0 ms).
+/// `El::a11y_modal`, active live regions from `El::live_region` or implicit live roles such as
+/// `alert`/`status`/`log`, and interactive control state/value properties: `expanded`, `checked`,
+/// `selected`/`a11y_selected`, `disabled`, `a11y_value`, slider/numeric `range`,
+/// `active_descendant`, `aria-current`, `busy`, `invalid`, `required`, `multiselectable`) so
+/// commits updating interactive controls or live regions flush immediately (0 ms) even during
+/// active motion or background poll bursts.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
     urgent_a11y_props_hash_nodes(view.nodes())
@@ -121,17 +124,56 @@ pub(super) fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
 fn urgent_a11y_props_hash_nodes(nodes: &[Node]) -> u64 {
     let mut h = 0u64;
     for (idx, n) in nodes.iter().enumerate() {
-        let (proxy_focused, proxy_modal) = n
-            .a11y
-            .more
-            .as_deref()
-            .map_or((false, false), |m| (m.proxy.focused, m.proxy.modal));
+        let more = n.a11y.more.as_deref();
+        let (
+            proxy_focused,
+            proxy_modal,
+            proxy_selected,
+            has_value,
+            has_range,
+            has_active,
+            has_current,
+            busy,
+            invalid,
+            required,
+            multiselectable,
+        ) = more.map_or(
+            (false, false, None, false, false, false, false, false, false, false, false),
+            |m| {
+                (
+                    m.proxy.focused,
+                    m.proxy.modal,
+                    m.proxy.selected,
+                    m.value.is_some(),
+                    m.range.is_some(),
+                    m.active.is_some(),
+                    m.current.is_some(),
+                    m.busy,
+                    m.invalid(),
+                    m.required(),
+                    m.multiselectable(),
+                )
+            },
+        );
         let live = n
             .a11y
             .live
             .or_else(|| super::super::roles::default_live(n.role()))
             .filter(|&l| l != crate::LiveRegion::Off);
-        if !proxy_focused && !proxy_modal && live.is_none() {
+        let has_interactive_state = n.a11y.expanded.is_some()
+            || n.a11y.checked.is_some()
+            || n.focus.selected
+            || n.a11y.disabled
+            || proxy_selected.is_some()
+            || has_value
+            || has_range
+            || has_active
+            || has_current
+            || busy
+            || invalid
+            || required
+            || multiselectable;
+        if !proxy_focused && !proxy_modal && live.is_none() && !has_interactive_state {
             continue;
         }
         let live_bits = match live {
@@ -139,8 +181,60 @@ fn urgent_a11y_props_hash_nodes(nodes: &[Node]) -> u64 {
             Some(crate::LiveRegion::Polite) => 1 << 2,
             Some(crate::LiveRegion::Assertive) => 2 << 2,
         };
-        let flags = u64::from(proxy_focused) | (u64::from(proxy_modal) << 1) | live_bits;
+        let exp_bits = match n.a11y.expanded {
+            None => 0u64,
+            Some(false) => 1 << 4,
+            Some(true) => 2 << 4,
+        };
+        let chk_bits = match n.a11y.checked {
+            None => 0u64,
+            Some(crate::el::Checked::False) => 1 << 6,
+            Some(crate::el::Checked::True) => 2 << 6,
+            Some(crate::el::Checked::Mixed) => 3 << 6,
+        };
+        let psel_bits = match proxy_selected {
+            None => 0u64,
+            Some(false) => 1 << 8,
+            Some(true) => 2 << 8,
+        };
+        let flags = u64::from(proxy_focused)
+            | (u64::from(proxy_modal) << 1)
+            | live_bits
+            | exp_bits
+            | chk_bits
+            | psel_bits
+            | (u64::from(n.focus.selected) << 10)
+            | (u64::from(n.a11y.disabled) << 11)
+            | (u64::from(busy) << 12)
+            | (u64::from(invalid) << 13)
+            | (u64::from(required) << 14)
+            | (u64::from(multiselectable) << 15);
         h = mix(mix(h, n.id.0), flags);
+        if let Some(m) = more {
+            if let Some(v) = m.value.as_deref() {
+                h = mix(h, hash_str(v));
+            }
+            if let Some(r) = m.range {
+                h = mix(
+                    mix(mix(h, r.value.to_bits()), r.min.to_bits()),
+                    r.max.to_bits(),
+                );
+            }
+            if let Some(a) = m.active.as_deref() {
+                h = mix(h, hash_str(a));
+            }
+            if let Some(c) = m.current {
+                let c_tag = match c {
+                    crate::Current::Page => 1u64,
+                    crate::Current::Step => 2,
+                    crate::Current::Location => 3,
+                    crate::Current::Date => 4,
+                    crate::Current::Time => 5,
+                    crate::Current::True => 6,
+                };
+                h = mix(h, c_tag);
+            }
+        }
         if live.is_some() {
             let mut j = idx;
             while j < nodes.len() {

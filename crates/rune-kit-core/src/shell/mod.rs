@@ -8,6 +8,7 @@
 //! The module uses only rune's and rune-kit's public API.
 
 mod dock;
+mod master_detail;
 mod navigation_stack;
 mod pane;
 mod reorder;
@@ -18,6 +19,7 @@ mod tab_strip;
 mod titlebar;
 mod toolbar;
 
+pub use master_detail::MasterDetail;
 pub use dock::{
     DEFAULT_EDGE_FRACTION, DEFAULT_LEAF_SPLIT_RATIO, DEFAULT_MAX_RATIO, DEFAULT_MIN_RATIO,
     DEFAULT_OUTER_EDGE_FRACTION, DEFAULT_SPLIT_RATIO, Dock, DockAxis, DockBranch, DockDropPreview,
@@ -38,7 +40,7 @@ pub use reorder::{Reorder, ReorderLanding};
 pub use sidebar::{INDENT, ROW_HEIGHT, RowStatus, Sidebar, SidebarHeader, SidebarRow, SidebarSection};
 pub use split::{Page, SidebarToggle, SplitView};
 pub use split_pane::{MinApplies, SplitAxis, SplitPane};
-pub use tab_strip::{BAND_PAST, TabBreak, TabDensity, TabDragMode, TabDragPhase, TabDragState, TabGroup, TabGroupDragMode, TabGroupDragPhase, TabGroupReorder, TabGroupTearMove, TabGroupTearOut, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabSlot, TabStrip, TabTearMove, TabTearOut, TabWords, TearOutSpec};
+pub use tab_strip::{BAND_PAST, TabBreak, TabDensity, TabDragMode, TabDragPhase, TabDragState, TabDropOnto, TabGroup, TabGroupDragMode, TabGroupDragPhase, TabGroupReorder, TabGroupTearMove, TabGroupTearOut, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabSlot, TabStrip, TabTearMove, TabTearOut, TabWords, TearOutSpec};
 pub use titlebar::WindowTitlebar;
 pub use toolbar::{TOOLBAR_HEIGHT, Toolbar, toolbar_height};
 

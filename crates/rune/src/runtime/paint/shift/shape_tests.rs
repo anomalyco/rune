@@ -766,3 +766,114 @@ fn canvas_with_vector_thumbnails_hit_loop_step_scroll_fast_path_on_fractional_gl
         assert_eq!(checked.paint_keep_mismatches(), 0);
     }
 }
+
+#[test]
+fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_has_scroll_err() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                400,
+                48.0,
+                |_: &(), i| format!("msg-{i}").into(),
+                |_: &(), i| {
+                    let shape_leaf = canvas_with(|_, _| {
+                        Shape::new().rect([1.25, 2.25, 16.0, 12.0], Color::WHITE)
+                    })
+                    .key(format!("unboxed-leaf-{i}"))
+                    .size(24.0, 20.0);
+                    let clean_body = col()
+                        .key(format!("clean-body-{i}"))
+                        .size(160.0, 38.0)
+                        .gap(4.0)
+                        .border(1.0, Color::WHITE.alpha(0.3))
+                        .child(
+                            text(format!("Message paragraph #{i}"))
+                                .key(format!("clean-para-{i}"))
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(Color::WHITE),
+                        )
+                        .child(
+                            el().key(format!("clean-badge-{i}"))
+                                .size(64.0, 12.0)
+                                .fill(rgb(0.25, 0.45, 0.75)),
+                        );
+                    row()
+                        .w_full()
+                        .h(48.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .child(shape_leaf)
+                        .child(clean_body)
+                },
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(240.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let scale = 1.25_f32;
+    let mut strict = Runtime::new((), view, (260.0, 240.0), Env::new(true, scale));
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new((), view, (260.0, 240.0), Env::new(true, scale));
+    let mut fresh = Runtime::new((), view, (260.0, 240.0), Env::new(true, scale));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.set_system_reduced_motion(false);
+        settle(r);
+        // Jump past 8,192 pt at 1.25x so `deep_scroll_y` engages `has_scroll_err && recompute_drawn_y`.
+        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 10_000.0));
+        settle(r);
+    }
+    copy.paint.keep.force_copy = true;
+
+    // Scroll by an exact integer physical-pixel step (-16.0 pt @ 1.25x = -20.0 px) under
+    // `has_scroll_err && recompute_drawn_y`: ancestor rows descend along the spine to repaint
+    // `unboxed-leaf-*` fresh while clean sibling subtrees (`clean-body-*`) shift-copy!
+    let mut saw_sibling_shift = false;
+    for step in 0..4 {
+        step_trio(&mut strict, &mut copy, &mut fresh, 130.0, 120.0, -16.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
+        assert_matches_fresh(&mut copy, &mut fresh, &format!("unboxed-siblings step={step}"));
+        if copy.paint.keep.last_kept > 0 {
+            saw_sibling_shift = true;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let shifted_plan = strict.tree.nodes.iter().enumerate().find_map(|(idx, n)| {
+                n.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("clean-body-"))
+                    .then(|| strict.paint.keep.verify_shift[idx])
+                    .flatten()
+                    .filter(|p| p.mode == ShiftMode::Visible)
+            });
+            let plan = shifted_plan.unwrap_or_else(|| {
+                panic!("step={step}: clean sibling subtree must shift-copy while unboxed shape leaf paints fresh")
+            });
+            assert!(
+                plan.has_scroll_err && plan.recompute_drawn_y,
+                "step={step}: test must exercise compensated has_scroll_err && recompute_drawn_y path"
+            );
+            let any_leaf_shifted = strict.tree.nodes.iter().enumerate().any(|(idx, n)| {
+                n.key.as_deref().is_some_and(|k| k.starts_with("unboxed-leaf-"))
+                    && strict.paint.keep.verify_shift[idx]
+                        .is_some_and(|p| p.mode == ShiftMode::Visible)
+            });
+            assert!(
+                !any_leaf_shifted,
+                "step={step}: unboxed shape leaf itself must never shift-copy under has_scroll_err"
+            );
+        }
+    }
+    assert!(
+        saw_sibling_shift,
+        "clean siblings inside a row containing an unshiftable shape must shift-copy under has_scroll_err"
+    );
+}

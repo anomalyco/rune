@@ -140,8 +140,7 @@ impl RuntimeCore {
             if self.tree.built && follow_tx.cold().is_some_and(|cold| !cold.text_flights.is_empty() || !cold.launches.is_empty()) {
                 let tracing = self.tracing();
                 self.motion.capture_flights(
-                    &self.tree.nodes,
-                    &self.tree.tables,
+                    &self.tree,
                     &mut self.paint,
                     &mut self.text,
                     self.env.scale,

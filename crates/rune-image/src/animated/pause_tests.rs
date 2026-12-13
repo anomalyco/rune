@@ -70,7 +70,6 @@ fn pause_holds_frame_suppresses_deadlines_and_resumes_without_burst_skip() {
     assert!(!atlas.set_animated_images_paused(true));
 
     // Advance far across many loop periods while paused: frame 1 stays held, zero copies, zero deadline.
-    #[cfg(debug_assertions)]
     let copies_at_pause = atlas.copies;
     for t in [1.5, 2.0, 5.0, 100.0, 10_000.0] {
         let (p, next) = atlas.place_at(img.pixels(), [4.0, 4.0], Some(t)).unwrap();
@@ -78,7 +77,6 @@ fn pause_holds_frame_suppresses_deadlines_and_resumes_without_burst_skip() {
         assert_eq!(pixel_at(&atlas, p), GREEN, "held frame must not flicker or advance at t={t}");
         assert_eq!(next, None, "paused image must schedule no wake deadline at t={t}");
     }
-    #[cfg(debug_assertions)]
     assert_eq!(atlas.copies, copies_at_pause, "paused repaints must copy zero pixels");
 
     // Resume after 10_000s paused: state flips once, repeat resume is idempotent no-op.

@@ -47,6 +47,7 @@ pub(crate) struct Cache<T> {
     gauge: procwatch::Lease,
     hints: Option<Box<LayoutHints>>,
     recycle: Option<Box<LayoutPool>>,
+    ghost: Option<Box<evict::ShapeGhostRing>>,
 }
 
 impl<T> Default for Cache<T> {
@@ -54,6 +55,7 @@ impl<T> Default for Cache<T> {
         Self {
             hints: None,
             recycle: None,
+            ghost: None,
             map: HashMap::default(),
             bytes: 0,
             gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
@@ -240,7 +242,13 @@ impl<T> Cache<T> {
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, k: u64, v: Entry<T>) -> Option<Entry<T>> {
+    pub(crate) fn insert(&mut self, k: u64, mut v: Entry<T>) -> Option<Entry<T>> {
+        if !v.is_promoted()
+            && v.shape != 0
+            && self.ghost.as_deref().is_some_and(|g| g.contains(v.shape))
+        {
+            v.prepared |= PROMOTED_BIT;
+        }
         let added = v.cost as u64;
         let prev = self.map.insert(k, v);
         if let Some(old) = &prev {
@@ -277,6 +285,7 @@ impl<T> Cache<T> {
     pub(crate) fn clear(&mut self) {
         self.hints = None;
         self.recycle = None;
+        self.ghost = None;
         self.map.clear();
         self.bytes = 0;
         self.sync_gauge();
@@ -389,6 +398,7 @@ impl LayoutHints {
 impl Cache<Rc<Layout<Ink>>> {
     fn clear_hints(&mut self) {
         self.hints = None;
+        self.ghost = None;
     }
 
     pub(super) fn clear_recycled(&mut self) {

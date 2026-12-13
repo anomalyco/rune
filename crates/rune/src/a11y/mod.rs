@@ -444,24 +444,33 @@ impl AccessibilityLink {
             throttle.reset();
             return None;
         }
-        let motion = rt.a11y_motion_active();
-        let streaming = rt.a11y_streaming_active();
         let view = rt.semantic_view();
+        let streaming = tree::streaming_active(view);
+        let motion = view.non_streaming_motion_active();
+        let dirty = tree::dirty_state(view);
         let settling_motion = !motion
             && !streaming
             && matches!(
                 *throttle,
-                throttle::State::Cooldown { .. } | throttle::State::Holding { .. }
+                throttle::State::Defer { .. }
+                    | throttle::State::Cooldown { .. }
+                    | throttle::State::Holding { .. }
             );
         let event = if !motion
             && !streaming
             && !settling_motion
             && tree::is_background_poll_commit(view)
         {
-            let urgent = tree::poll_commit_urgent(view);
-            throttle::Event::PollCommit { now, urgent }
+            throttle::Event::PollCommit {
+                now,
+                urgent: dirty.urgent_semantic_dirty,
+            }
         } else {
-            let urgent = *throttle != throttle::State::Rest && rt.a11y_urgent();
+            let urgent = if motion {
+                dirty.urgent_semantic_dirty
+            } else {
+                *throttle != throttle::State::Rest && tree::urgent(view)
+            };
             throttle::Event::Turn { now, motion, streaming, urgent }
         };
         let mut sync = false;
@@ -472,6 +481,31 @@ impl AccessibilityLink {
             return None;
         }
         self.update(rt)
+    }
+
+    /// Runs paced tree building and `dispatch`, recording the full combined
+    /// `update_paced_with_interval + dispatch` duration into `last_sync_dur` so
+    /// [`throttle::adaptive_interval`] reflects total accessibility work.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn sync_paced_with(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        throttle: &mut throttle::State,
+        last_sync_dur: &mut std::time::Duration,
+        mut now_fn: impl FnMut() -> crate::time::Instant,
+        dispatch: impl FnOnce(&crate::runtime::RuntimeCore, TreeUpdate),
+    ) -> bool {
+        let interval = throttle::adaptive_interval(*last_sync_dur);
+        let sync_start = now_fn();
+        if let Some(update) = self.update_paced_with_interval(rt, throttle, sync_start, interval) {
+            dispatch(rt, update);
+            let finished_at = now_fn();
+            *last_sync_dur = finished_at.saturating_duration_since(sync_start);
+            throttle.record_sync_finished(finished_at);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -602,10 +636,18 @@ impl Adapter {
         throttle
     }
 
-    /// Sends the tree's changes since the last update, pacing non-urgent updates during active
-    /// scroll, drag, streaming, or back-to-back poll commits using an adaptive post-dispatch
-    /// cooldown (`SYNC_INTERVAL.max(last_sync_dur * 2)` capped at [`throttle::MAX_ADAPTIVE_INTERVAL`]).
+    /// True while geometry-only updates are deferred in [`throttle::State::Defer`] waiting for
+    /// active motion to settle.
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.throttle.is_deferred()
+    }
+
+    /// Sends the tree's changes since the last update, deferring geometry-only updates while
+    /// non-streaming motion runs (bounded by [`throttle::MOTION_MAX_DEFER`]) and pacing
+    /// streaming / background poll commits using an adaptive post-sync cooldown measured over
+    /// the full tree-build + platform-dispatch duration.
     pub(crate) fn sync_core(&mut self, rt: &mut crate::runtime::RuntimeCore) {
+        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         let now = crate::time::now();
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         if self.inner.try_deactivate_idle(now) {
@@ -615,17 +657,29 @@ impl Adapter {
             self.last_sync_dur = std::time::Duration::ZERO;
             return;
         }
-        let interval = throttle::adaptive_interval(self.last_sync_dur);
-        if let Some(update) = self
-            .link
-            .update_paced_with_interval(rt, &mut self.throttle, now, interval)
-        {
-            let dispatch_start = crate::time::now();
-            self.dispatch(rt, update);
-            let finished_at = crate::time::now();
-            self.last_sync_dur = finished_at.saturating_duration_since(dispatch_start);
-            self.throttle.record_sync_finished(finished_at);
-        } else {
+        let synced = self.link.sync_paced_with(
+            rt,
+            &mut self.throttle,
+            &mut self.last_sync_dur,
+            crate::time::now,
+            |rt, update| {
+                #[cfg(all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                ))]
+                self.inner.update(update);
+                #[cfg(all(feature = "accessibility", target_os = "windows"))]
+                self.inner.notify(rt.a11y_changes(), rt.a11y_motion_active(), crate::time::now());
+                #[cfg(not(all(feature = "accessibility", target_os = "windows")))]
+                let _ = rt;
+                #[cfg(not(all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )))]
+                let _ = update;
+            },
+        );
+        if !synced {
             #[cfg(all(feature = "accessibility", target_os = "windows"))]
             if rt.a11y_motion_active() {
                 self.inner.defer_pending_events_for_motion();
@@ -647,10 +701,10 @@ impl Adapter {
             return;
         }
         self.throttle.reset();
+        let sync_start = crate::time::now();
         if let Some(update) = self.link.update(rt) {
-            let dispatch_start = crate::time::now();
             self.dispatch(rt, update);
-            self.last_sync_dur = crate::time::now().saturating_duration_since(dispatch_start);
+            self.last_sync_dur = crate::time::now().saturating_duration_since(sync_start);
         } else {
             #[cfg(all(feature = "accessibility", target_os = "windows"))]
             if rt.a11y_motion_active() {

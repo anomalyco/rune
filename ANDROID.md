@@ -69,20 +69,47 @@ bash scripts/android-run.sh --abi arm64-v8a    # arm64 device or emulator
 adb logcat -s Rune
 ```
 
-### Opt-in compact release APKs (download size vs. installed size)
+### Debug symbols, APK size, and opt-in compact packaging (download size vs. installed size)
 
-By default—including under `--release`—both `rune android build`/`run` and `scripts/android-run.sh` store `lib/<abi>/*.so` **uncompressed and 16 KiB-aligned** (`zipalign -P 16 4`) and run `d8`. Uncompressed page-aligned native libraries let Android `mmap` `.so` code directly from the APK without extracting a second copy onto device storage during installation (keeping installed storage smaller and preserving Android 15+ 16 KiB page-size direct-mapping compatibility), at the cost of a larger `.apk` download artifact.
+By default—for both debug and `--release` builds—`rune android build`/`run` and `scripts/android-run.sh`:
+
+- **Strip `.debug_*` (DWARF) sections from a staged copy of `lib/<abi>/*.so`** via the NDK's `llvm-strip --strip-debug` before packaging, while leaving the unstripped `target/<triple>/<profile>/lib<stem>.so` untouched on the host for `lldb`, `ndk-stack`, and `llvm-symbolizer` (keeping `.symtab` and `.eh_frame` intact; if `llvm-strip` is absent or fails, packaging warns and falls back to the unstripped `.so`). Pass `--keep-debug-symbols` (or `keep_debug_symbols = true`, independent of `--compact`) to package the unstripped `.so` directly.
+- **Store `lib/<abi>/*.so` uncompressed and 16 KiB-aligned** (`zipalign -P 16 4`) and run `d8`, letting Android `mmap` native code directly from the APK without extracting a second copy onto device storage during installation (keeping installed storage smaller and preserving Android 15+ 16 KiB page-size direct-mapping compatibility).
+
+| Mode | APK packaging | `target/` `.so` (host symbolication) | Tradeoff |
+| --- | --- | --- | --- |
+| Default | Staged `llvm-strip --strip-debug`, uncompressed 16 KiB-aligned `.so`, `d8` | Untouched (full symbols) | Small APK and small installed footprint; direct `mmap` from APK; full host symbolication |
+| `--compact` | Staged `llvm-strip --strip-debug`, level-9 deflated `.so` + R8 DEX, `extractNativeLibs="true"` | Untouched (full symbols) | Smallest APK download; Android extracts `.so` to app storage at install time |
+| `--keep-debug-symbols` | Unstripped `.so` in APK (can add ~800+ MiB of DWARF on untrimmed dev builds) | Untouched (full symbols) | Keeps DWARF inside the APK; silences the oversized `.so` build note |
+
+#### Cutting `target/` disk usage and link time on dev builds
+
+Standalone apps created outside this repository inherit Cargo's default `[profile.dev]` (`debug = 2` for every dependency), which can produce an ~800+ MiB unstripped `.so` in `target/` before staging strips it. When an unstripped `.so` exceeds 250 MiB (and `--keep-debug-symbols` is not set), `rune android` prints a note recommending the same dev profile split used by this repository's root `Cargo.toml`:
+
+```toml
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+```
+
+That drops DWARF from dependencies (`rune`, `wgpu`, `parley`, …) to shrink `target/` and speed up linking while keeping app-crate `file:line` tables for host symbolication (and `core::panic::Location` panic file/line strings, `.symtab` function names, `debug_assert!`, and logcat remain intact).
+
+#### Opt-in compact packaging flags
 
 When minimizing APK download size matters more than direct-from-APK mapping, opt in with composable flags (or the `--compact` shorthand):
 
 - `--compress-native-libs` (`compress_native_libs = true`): deflates `lib/<abi>/*.so` and `classes*.dex` at maximum compression (level 9) and stages a copy of `AndroidManifest.xml` with `android:extractNativeLibs="true"` on `<application>` if omitted. If `AndroidManifest.xml` explicitly sets `android:extractNativeLibs="false"`, packaging stops with an error rather than overriding your manifest decision. Compressed libraries reduce `.apk` download size substantially, but Android extracts them into app storage at install time (increasing installed disk footprint and install time instead of `mmap`ing directly from the APK).
 - `--minify` (`minify = true`) + repeatable `--proguard-rules <file>` (`proguard_rules = [...]`): shrinks and optimizes `classes*.dex` with R8 (`com.android.tools.r8.R8` from `build-tools/lib/d8.jar`, warning and falling back to `d8` if R8 or `java` is unavailable), combining `aapt2 link --proguard` manifest rules, Rune's shipped `crates/rune/android/proguard-rules.pro` (keeping `dev.rune.**` for JNI/callbacks and suppressing compile-only `org.jetbrains.annotations.**` warnings), and any consumer rules. Shrinking DEX does not change native-library extraction or `mmap` behavior.
-- `--compact` (`compact = true`): shorthand enabling both `--compress-native-libs` and `--minify`.
+- `--compact` (`compact = true`): shorthand enabling both `--compress-native-libs` and `--minify` (independent of `--keep-debug-symbols`).
+- `--keep-debug-symbols` (`keep_debug_symbols = true`): skip staged `llvm-strip --strip-debug` and package the unstripped `.so`.
 
 ```sh
 # Cross-platform CLI (`rune android build`)
 rune android build --release --abi arm64-v8a --compact
 rune android build --release --abi arm64-v8a --minify --proguard-rules android/proguard-rules.pro
+rune android build --abi arm64-v8a --keep-debug-symbols
 
 # Repo helper script (`scripts/android-run.sh`)
 bash scripts/android-run.sh --build-only --release --abi arm64-v8a --compact
@@ -96,6 +123,7 @@ compact = true
 # Or enable each tradeoff independently:
 # compress_native_libs = true
 # minify = true
+# keep_debug_symbols = true
 proguard_rules = ["android/proguard-rules.pro"]
 ```
 

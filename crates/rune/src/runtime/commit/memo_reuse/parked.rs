@@ -20,23 +20,26 @@ pub(super) use splice::{try_splice_parked_memo, try_splice_parked_sibling_range}
 
 /// Maximum number of parked flattened subtrees retained across inactive tabs.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 256;
+pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 1_024;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const MAX_PARKED_SUBTREES: usize = 16;
 
 /// Upper bound on total nodes held across all parked flattened subtrees.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::runtime) const MAX_PARKED_NODES: usize = 65_536;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const MAX_PARKED_NODES: usize = 16_384;
 
 /// Upper bound on approximate Rust-heap backing bytes held across all parked flattened subtrees.
-/// Paired with `MemoCache`'s `3 MiB` `COLD_MAX_BYTES` on native desktop so `rune.runtime.memo.cold`
-/// stays under `6 MiB` (`4 MiB` on mobile/web).
+/// Paired with `MemoCache`'s `16 MiB` `COLD_MAX_BYTES` on native desktop (`4 MiB` combined on
+/// mobile/web).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 3 << 20;
+pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 12 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const MAX_PARKED_BYTES: usize = 2 << 20;
 
-/// Minimum subtree node count worth parking (tiny subtrees are cheaper to flatten directly).
-pub(in crate::runtime) const MIN_PARK_LEN: usize = 16;
+/// Minimum subtree node count worth parking (allows compact 4–9 node code/diff row memos to park).
+pub(in crate::runtime) const MIN_PARK_LEN: usize = 4;
 
 /// Sentinel Taffy slot written into parked nodes while detached from `CommitState::layout`.
 pub(in crate::runtime) const PARKED_TAFFY_SENTINEL: SlotId = SlotId(u32::MAX);
@@ -423,3 +426,7 @@ impl ParkedSubtrees {
 #[cfg(test)]
 #[path = "parked_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "parked_row_tests.rs"]
+mod row_tests;

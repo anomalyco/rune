@@ -316,6 +316,7 @@ pub use shell::DockNode;
 pub use shell::DockOutcome;
 pub use shell::DockPath;
 pub use shell::DockZoneConfig;
+pub use shell::MasterDetail;
 pub use shell::MinApplies;
 pub use shell::NAV_BAR_HEIGHT;
 pub use shell::NavigationDirection;
@@ -340,13 +341,14 @@ pub use shell::SidebarSection;
 pub use shell::SplitAxis;
 pub use shell::SplitPane;
 pub use shell::SplitView;
+pub use shell::TabDropOnto;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
 pub use shell::WindowTitlebar;
 #[cfg(feature = "sortable")]
 pub use sortable::{
     AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableCancelXPolicy, SortableDragPresentation, SortableDropOnto,
-    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableItem,
+    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableHitPolicy, SortableItem,
     SortableItemLayout, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove,
     SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget, watch_ghost_host,
     watch_scroll_viewport,

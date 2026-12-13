@@ -479,6 +479,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_path_requests(&mut self) -> Vec<crate::PathRequest> { self.core_mut().host.take_path_requests() }
 
+    /// Takes and clears system Look Up requests queued by [`Tx::look_up`](crate::Tx::look_up)
+    /// (recorded in headless runs and tests, presented natively on macOS and iOS).
+    #[inline(always)]
+    pub fn take_look_up_requests(&mut self) -> Vec<crate::LookUpRequest> { self.core_mut().host.take_look_up_requests() }
+
     #[cfg(feature = "hot")]
     #[inline(always)]
     pub(crate) fn hot_scrolls(&self) -> Vec<(String, f64)> { self.core().hot_scrolls() }

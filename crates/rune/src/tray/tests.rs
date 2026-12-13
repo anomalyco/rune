@@ -598,7 +598,7 @@ fn scaled_icon_size_preserves_aspect_ratio_and_clamps_to_at_least_one() {
     assert_eq!(scaled_icon_size(32, 32, 0), (0, 0));
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 fn encode_test_png(width: u32, height: u32, color: ::png::ColorType, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = ::png::Encoder::new(&mut out, width, height);
@@ -610,7 +610,7 @@ fn encode_test_png(width: u32, height: u32, color: ::png::ColorType, data: &[u8]
     out
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 #[test]
 fn tray_icon_from_png_decodes_rgba_rgb_and_transparent_pixels() {
     let rgba = vec![
@@ -641,7 +641,7 @@ fn tray_icon_from_png_decodes_rgba_rgb_and_transparent_pixels() {
     assert_eq!(rgb_icon.rgba, vec![12, 34, 56, 255, 200, 210, 220, 255]);
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 #[test]
 fn tray_icon_from_png_resized_downscales_upscales_keeps_aspect_and_avoids_dark_halos() {
     // 64x64: left half opaque white, right half fully transparent black.
@@ -715,7 +715,7 @@ fn tray_icon_from_png_resized_downscales_upscales_keeps_aspect_and_avoids_dark_h
     assert_eq!(clear.rgba, vec![0u8; 8 * 8 * 4]);
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 #[test]
 fn tray_icon_from_png_rejects_invalid_bytes_and_out_of_range_sizes() {
     let valid_png = encode_test_png(4, 4, ::png::ColorType::Rgba, &[255; 4 * 4 * 4]);
@@ -733,6 +733,13 @@ fn tray_icon_from_png_rejects_invalid_bytes_and_out_of_range_sizes() {
         TrayIcon::from_png_resized(&valid_png, MAX_PNG_SIDE + 1),
         Err(TrayError::Backend(_))
     ));
+}
+
+#[cfg(not(feature = "png"))]
+#[test]
+fn tray_icon_from_png_returns_unsupported_without_png_feature() {
+    assert_eq!(TrayIcon::from_png(b"not a png"), Err(TrayError::Unsupported));
+    assert_eq!(TrayIcon::from_png_resized(b"not a png", 32), Err(TrayError::Unsupported));
 }
 
 #[test]

@@ -562,7 +562,7 @@ impl RuntimeCore {
             }
             if !x_moving && !y_moving { return Err("motion: a scroll"); }
             let s = sl.s;
-            if self.scroll_slot_snap_mode_changed((axes_x, axes_y), next_x.motion, next_mode, sl.rigid_gliding, s) {
+            if self.scroll_slot_snap_mode_changed(sl.node_id, (axes_x, axes_y), next_x.motion, next_mode, sl.rigid_gliding, s) {
                 return Err("motion: a scroll");
             }
             let (next_drawn_y64, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };

@@ -76,6 +76,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         edge_drags,
         long_press,
         system_context_menu,
+        selection_menu,
         keymap,
         control_click_presses,
         on_drag_start,
@@ -185,6 +186,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && match (&a.system_context_menu, system_context_menu) {
+            (None, None) => true,
+            (Some(sa), Some(sb)) => sa.same(sb),
+            _ => false,
+        }
+        && match (&a.selection_menu, selection_menu) {
             (None, None) => true,
             (Some(sa), Some(sb)) => sa.same(sb),
             _ => false,

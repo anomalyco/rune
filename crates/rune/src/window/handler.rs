@@ -398,6 +398,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(event, WindowEvent::CloseRequested) && crate::quit::fast_exit_hook().is_some()
                 && !crate::quit::cleanup::has_hooks()
+                && !crate::quit::has_quit_request_hooks()
                 && !this.hosts.iter().flatten().any(|h| !h.owns(id) && !h.finished() && h.keeps_loop())
                 && let Some(host) = this.hosts.iter_mut().flatten().find(|h| h.owns(id) && h.keeps_loop())
             {

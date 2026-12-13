@@ -1,0 +1,661 @@
+//! Windows bundle identity (`BundleId`), handle-bound SHA-256 hashing, 128-bit `FileIdInfo`
+//! tracking (with `win_disable_file_id_info` fault hook simulating FAT32/exFAT), and process exit
+//! probing.
+
+use std::io::Read as _;
+use std::os::windows::{
+    fs::{MetadataExt as _, OpenOptionsExt as _},
+    io::AsRawHandle as _,
+};
+use std::path::Path;
+use std::{fs, io};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx,
+    },
+    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+};
+
+pub use crate::tx::windows::remove_file_safe;
+
+/// `FaultSite::Custom` key forcing `file_id_128` to return `None` (simulating FAT32 / exFAT).
+pub const FAULT_WIN_DISABLE_FILE_ID_INFO: &str = "win_disable_file_id_info";
+
+/// Identifies a verified Windows bundle across same-volume renames on NTFS, ReFS (128-bit
+/// `FileIdInfo`), and filesystems without stable file IDs (`exe_len` + `exe_sha256`, plus
+/// optional companion `dll_len` + `dll_sha256` for packaged thin-launcher builds).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleId {
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub exe_len: u64,
+    #[serde(default)]
+    pub exe_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dll_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dll_sha256: Option<String>,
+}
+
+/// Computes the full [`BundleId`] of `dir` for `exe_name` and optional `companion_dll`.
+pub fn identify(dir: &Path, exe_name: &str, companion_dll: Option<&str>) -> io::Result<BundleId> {
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !dir_meta.is_dir() {
+        return Err(io::Error::other(
+            "bundle directory is missing or a reparse point",
+        ));
+    }
+    let exe = dir.join(exe_name);
+    let meta = fs::symlink_metadata(&exe)?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(io::Error::other(
+            "bundle executable is missing or a reparse point",
+        ));
+    }
+    let (exe_len, exe_sha256) = hash_file(&exe)?;
+    let (dll_path, dll_len, dll_sha256) = match companion_dll {
+        Some(dll_name) => {
+            let dll = dir.join(dll_name);
+            match fs::symlink_metadata(&dll) {
+                Ok(dll_meta) => {
+                    if dll_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                        || !dll_meta.is_file()
+                    {
+                        return Err(io::Error::other(
+                            "bundle library is not a regular file or is a reparse point",
+                        ));
+                    }
+                    let (len, sha) = hash_file(&dll)?;
+                    (Some(dll), Some(len), Some(sha))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None, None),
+                Err(e) => return Err(e),
+            }
+        }
+        None => (None, None, None),
+    };
+    let file_id = bundle_file_id(dir, &exe, dll_path.as_deref());
+    Ok(BundleId {
+        file_id,
+        exe_len,
+        exe_sha256,
+        dll_len,
+        dll_sha256,
+    })
+}
+
+/// Strict bundle identity verification (never accepts a legacy pre-DLL receipt for a thin-launcher
+/// bundle carrying a companion DLL).
+pub fn matches_id(
+    dir: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    expected: &BundleId,
+) -> bool {
+    matches_id_inner(dir, exe_name, companion_dll, expected, None)
+}
+
+/// Like [`matches_id`], but permits a legacy pre-DLL receipt (`dll_len == None && dll_sha256 == None`)
+/// to match a thin-launcher directory when the companion DLL's PE version positively equals
+/// `expected_version`.
+pub fn matches_id_for_version(
+    dir: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    expected: &BundleId,
+    expected_version: &str,
+) -> bool {
+    matches_id_inner(
+        dir,
+        exe_name,
+        companion_dll,
+        expected,
+        Some(expected_version),
+    )
+}
+
+fn normalize_version(v: &str) -> &str {
+    let trimmed = v.trim();
+    trimmed.strip_prefix('v').unwrap_or(trimmed)
+}
+
+fn matches_id_inner(
+    dir: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    expected: &BundleId,
+    expected_version: Option<&str>,
+) -> bool {
+    let exe = dir.join(exe_name);
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let Ok(exe_meta) = fs::symlink_metadata(&exe) else {
+        return false;
+    };
+    if (dir_meta.file_attributes() | exe_meta.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !dir_meta.is_dir()
+        || !exe_meta.is_file()
+    {
+        return false;
+    }
+    if expected.exe_len != 0 && exe_meta.len() != expected.exe_len {
+        return false;
+    }
+
+    let dll_path = companion_dll.map(|name| dir.join(name));
+    let dll_meta = match dll_path.as_deref() {
+        Some(dll) => match fs::symlink_metadata(dll) {
+            Ok(m) => {
+                if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !m.is_file() {
+                    return false;
+                }
+                Some(m)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return false,
+        },
+        None => None,
+    };
+
+    let expects_dll = expected.dll_len.is_some() || expected.dll_sha256.is_some();
+    if expects_dll {
+        let Some(dm) = &dll_meta else {
+            return false;
+        };
+        if let Some(want_len) = expected.dll_len
+            && dm.len() != want_len
+        {
+            return false;
+        }
+    }
+
+    // A legacy pre-DLL receipt cannot match a thin-launcher bundle on `exe_sha256` alone because
+    // thin-launcher `.exe` binaries are frozen across releases: require the companion DLL's PE
+    // version to positively match `expected_version`.
+    let legacy_thin = !expects_dll && dll_meta.is_some();
+    let legacy_version_ok = || {
+        let Some(want_ver) = expected_version
+            .map(normalize_version)
+            .filter(|v| !v.is_empty())
+        else {
+            return false;
+        };
+        read_bundle_version(dir, exe_name, companion_dll)
+            .as_deref()
+            .map(normalize_version)
+            == Some(want_ver)
+    };
+
+    if let Some(want) = &expected.file_id {
+        let live_dll = dll_meta.is_some().then_some(dll_path.as_deref()).flatten();
+        if !legacy_thin && bundle_file_id(dir, &exe, live_dll).as_ref() == Some(want) {
+            return true;
+        }
+        if legacy_thin
+            && (bundle_file_id(dir, &exe, live_dll).as_ref() == Some(want)
+                || bundle_file_id(dir, &exe, None).as_ref() == Some(want))
+            && legacy_version_ok()
+        {
+            return true;
+        }
+    }
+
+    if expected.exe_sha256.is_empty()
+        || !hash_file(&exe)
+            .is_ok_and(|(len, sha)| len == expected.exe_len && sha == expected.exe_sha256)
+    {
+        return false;
+    }
+    if legacy_thin {
+        return legacy_version_ok();
+    }
+    if !expects_dll {
+        return true;
+    }
+    let Some(dll) = dll_path.as_deref() else {
+        return false;
+    };
+    let Some(want_dll_len) = expected.dll_len else {
+        return false;
+    };
+    let Some(want_dll_sha) = expected.dll_sha256.as_deref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    hash_file(dll).is_ok_and(|(len, sha)| len == want_dll_len && sha == want_dll_sha)
+}
+
+/// Computes the 2- or 3-segment `file_id` (`dir/exe` or `dir/exe/dll`) currently on disk.
+pub fn current_file_id(dir: &Path, exe_name: &str, companion_dll: Option<&str>) -> Option<String> {
+    let exe = dir.join(exe_name);
+    let dll_path = match companion_dll {
+        Some(name) => {
+            let dll = dir.join(name);
+            match fs::symlink_metadata(&dll) {
+                Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && m.is_file() => {
+                    Some(dll)
+                }
+                Ok(_) => return None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            }
+        }
+        None => None,
+    };
+    bundle_file_id(dir, &exe, dll_path.as_deref())
+}
+
+fn bundle_file_id(dir: &Path, exe: &Path, dll: Option<&Path>) -> Option<String> {
+    let dir_id = file_id_128(dir)?;
+    let exe_id = file_id_128(exe)?;
+    match dll {
+        Some(dll) => Some(format!("{dir_id}/{exe_id}/{}", file_id_128(dll)?)),
+        None => Some(format!("{dir_id}/{exe_id}")),
+    }
+}
+
+#[allow(unsafe_code)]
+fn file_id_128(path: &Path) -> Option<String> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if crate::fault::check_site(&crate::fault::FaultSite::Custom(
+        FAULT_WIN_DISABLE_FILE_ID_INFO.to_owned(),
+    ))
+    .is_some()
+    {
+        return None;
+    }
+
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: `f` is a valid open handle and `FILE_ID_INFO` matches `FileIdInfo`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `GetFileInformationByHandleEx` succeeded and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    if info.FileId.Identifier == [0u8; 16] {
+        return None;
+    }
+    let hex = crate::model::encode_hex(&info.FileId.Identifier);
+    Some(format!("{:016x}:{hex}", info.VolumeSerialNumber))
+}
+
+/// Handle-bound SHA-256 hash of a regular non-reparse file (`FILE_FLAG_OPEN_REPARSE_POINT`).
+pub fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(io::Error::other(
+            "bundle binary is not a regular file or is a reparse point",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    let hex = crate::model::encode_hex(&hasher.finalize());
+    Ok((total, hex))
+}
+
+/// Returns `true` only once `pid` has exited (`WAIT_OBJECT_0` or `ERROR_INVALID_PARAMETER`).
+#[allow(unsafe_code)]
+pub fn process_gone(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: queries synchronization state only and closes the handle once before returning.
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: `h` is a valid owned `PROCESS_SYNCHRONIZE` handle closed right after waiting.
+    let done = unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 };
+    // SAFETY: `h` is owned by this function and closed once.
+    unsafe { CloseHandle(h) };
+    done
+}
+
+/// Reads the bundle's PE version (checking `companion_dll` ahead of `exe_name`), delegating to
+/// [`crate::win_install::bundle_version`] when `win-install` is enabled.
+#[cfg(feature = "win-install")]
+pub fn read_bundle_version(
+    dir: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+) -> Option<String> {
+    crate::win_install::bundle_version(dir, exe_name, companion_dll)
+}
+
+#[cfg(not(feature = "win-install"))]
+pub fn read_bundle_version(
+    dir: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+) -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[allow(unsafe_code)]
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(file: *const u16, handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(file: *const u16, handle: u32, len: u32, data: *mut c_void) -> i32;
+        fn VerQueryValueW(
+            block: *const c_void,
+            sub_block: *const u16,
+            buffer: *mut *const c_void,
+            len: *mut u32,
+        ) -> i32;
+    }
+
+    #[allow(unsafe_code)]
+    fn read_pe(path: &Path) -> Option<String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut dummy = 0u32;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `dummy` is writable.
+        let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &raw mut dummy) };
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        // SAFETY: `wide` is NUL-terminated and `data` owns `size` writable bytes.
+        if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+            return None;
+        }
+        for field in ["ProductVersion", "FileVersion"] {
+            let sub = format!(r"\StringFileInfo\040904b0\{field}");
+            let query: Vec<u16> = sub.encode_utf16().chain([0]).collect();
+            let mut ptr: *const c_void = core::ptr::null();
+            let mut len = 0u32;
+            // SAFETY: `data` is initialized by `GetFileVersionInfoW` and `query` is NUL-terminated.
+            if unsafe {
+                VerQueryValueW(
+                    data.as_ptr().cast(),
+                    query.as_ptr(),
+                    &raw mut ptr,
+                    &raw mut len,
+                )
+            } == 0
+                || ptr.is_null()
+                || len == 0
+            {
+                continue;
+            }
+            let base = data.as_ptr().addr();
+            let start = ptr.addr();
+            let byte_len = (len as usize).checked_mul(2)?;
+            if start < base || start.checked_add(byte_len)? > base + data.len() {
+                continue;
+            }
+            let slice = &data[start - base..start - base + byte_len];
+            let units: Vec<u16> = slice
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let nul = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            if let Ok(text) = String::from_utf16(&units[..nul]) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    let dir_meta = fs::symlink_metadata(dir).ok()?;
+    if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !dir_meta.is_dir() {
+        return None;
+    }
+    if let Some(dll_name) = companion_dll {
+        let dll = dir.join(dll_name);
+        match fs::symlink_metadata(&dll) {
+            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && m.is_file() => {
+                return read_pe(&dll);
+            }
+            Ok(_) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    let exe = dir.join(exe_name);
+    let m = fs::symlink_metadata(&exe).ok()?;
+    if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !m.is_file() {
+        return None;
+    }
+    read_pe(&exe)
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Runs `<exe> --version` and verifies its stdout banner against `expected_version` and
+/// `build_channel` (`R-04` / `R-17`).
+pub fn verify_version_banner(
+    exe: &Path,
+    app_slug: &str,
+    app_name: &str,
+    expected_version: &str,
+    build_channel: crate::model::BuildChannel,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("could not run {} --version: {e}", exe.display()))?;
+    let began = rune_core::time::now();
+    let budget = std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!("{} --version exited with {status}", exe.display()));
+                }
+                let mut raw = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    stdout.read_to_string(&mut raw).ok();
+                }
+                let reported = raw.trim();
+                let ch = build_channel.as_str();
+                let expected_slug = format!("{app_slug} {expected_version} ({ch})");
+                let expected_name = format!("{app_name} {expected_version} ({ch})");
+                if reported == expected_slug || reported == expected_name {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "reconstructed binary reported '{reported}', expected '{expected_slug}'"
+                ));
+            }
+            Ok(None) if rune_core::time::now().saturating_duration_since(began) >= budget => {
+                child.kill().ok();
+                child.wait().ok();
+                return Err(format!("{} --version timed out", exe.display()));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return Err(format!("waiting on {} --version: {e}", exe.display())),
+        }
+    }
+}
+
+/// Flushes every `.exe` and `.dll` under `dir` to disk so subsequent image loads avoid stalls.
+pub fn flush(dir: &Path) {
+    let mut files = Vec::new();
+    binaries(dir, &mut files);
+    for path in &files {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.sync_all())
+            .ok();
+    }
+}
+
+/// Warms a staged executable (and its companion DLL) by running `<exe> --version` once (10 s cap).
+pub fn first_start(exe: &Path) {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    else {
+        return;
+    };
+    let began = rune_core::time::now();
+    let budget = std::time::Duration::from_secs(10);
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if rune_core::time::now().saturating_duration_since(began) >= budget {
+            child.kill().ok();
+            child.wait().ok();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+pub(crate) fn binaries(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let is_dir = e.file_type().is_ok_and(|ft| {
+            if ft.is_symlink() {
+                e.path().is_dir()
+            } else {
+                ft.is_dir()
+            }
+        });
+        if is_dir {
+            binaries(&e.path(), out);
+        } else {
+            let name = e.file_name();
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("dll"))
+            {
+                out.push(e.path());
+            }
+        }
+    }
+}
+
+/// Unpacks a `.zip` via Windows `System32\tar.exe -xf -` (stdin + `current_dir`, CJK-safe).
+pub(crate) fn unpack_zip(zip: &Path, into: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Command;
+
+    let archive = fs::File::open(zip).map_err(|e| format!("could not open update archive: {e}"))?;
+    let tar = std::env::var_os("SystemRoot")
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:Windows"),
+            std::path::PathBuf::from,
+        )
+        .join("System32")
+        .join("tar.exe");
+    let out = Command::new(tar)
+        .args(["-xf", "-"])
+        .current_dir(into)
+        .stdin(archive)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("failed to run tar.exe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "could not unpack zip archive: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn locate(unpacked: &Path, exe_name: &str) -> Result<std::path::PathBuf, String> {
+    if unpacked.join(exe_name).is_file() {
+        return Ok(unpacked.to_path_buf());
+    }
+    let dirs: Vec<std::path::PathBuf> = fs::read_dir(unpacked)
+        .map_err(|e| format!("could not read unpacked dir: {e}"))?
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|ft| {
+                if ft.is_symlink() {
+                    e.path().is_dir()
+                } else {
+                    ft.is_dir()
+                }
+            })
+        })
+        .map(|e| e.path())
+        .collect();
+    match dirs.as_slice() {
+        [one] if one.join(exe_name).is_file() => Ok(one.clone()),
+        _ => Err(format!("the update archive has no {exe_name}")),
+    }
+}
+
+pub(crate) fn unpack_payload(
+    format: crate::model::PayloadFormat,
+    archive: &Path,
+    into: &Path,
+    exe_name: &str,
+) -> Result<(), String> {
+    match format {
+        crate::model::PayloadFormat::TarZst => {
+            #[cfg(feature = "tar-zst")]
+            {
+                crate::tar_zst::unpack_file(archive, into, crate::tar_zst::Policy::default())
+                    .map_err(|e| format!("could not unpack tar.zst archive: {e}"))?;
+                Ok(())
+            }
+            #[cfg(not(feature = "tar-zst"))]
+            {
+                let _ = (archive, into);
+                Err("tar-zst feature is disabled".to_owned())
+            }
+        }
+        crate::model::PayloadFormat::Zip => unpack_zip(archive, into),
+        crate::model::PayloadFormat::RawBinary => fs::copy(archive, into.join(exe_name))
+            .map(|_| ())
+            .map_err(|e| format!("could not place raw binary: {e}")),
+        other => Err(format!("unsupported Windows payload format: {other:?}")),
+    }
+}

@@ -329,24 +329,39 @@ impl Host {
                     }
                 } else {
                     #[cfg(target_os = "linux")]
-                    let (gpu, surface, configured) = match Gpu::for_surface_setup_with_latch(
-                        self.terminal_loss.latch(), features, transparent, make_surface, setup_surface,
-                    ) {
-                        Ok(ok) => ok,
-                        Err(err) => {
-                            if  !self.is_terminal_gpu_policy()
-                                && self.effective_cpu_first().transparent_gpu_fallback(
-                                    visible,
-                                    transparent,
-                                    crate::gpu::pick::env_policy(),
-                                    err.kind,
-                                )
-                                && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, own_frame }).is_ok()
-                            {
-                                crate::marks::mark("cpu_first.transparent_fallback");
-                                return Ok(None);
+                    let (gpu, surface, configured) = {
+                        let cpu_fallback_eligible = !self.is_terminal_gpu_policy()
+                            && self.effective_cpu_first().transparent_gpu_fallback(
+                                visible,
+                                transparent,
+                                crate::gpu::pick::env_policy(),
+                                crate::gpu::fallback::Failure::DeviceCreate,
+                            );
+                        let allow_software_gl = Gpu::allow_lazy_software_gl(cpu_fallback_eligible);
+                        match Gpu::for_surface_setup_with_latch_policy(
+                            self.terminal_loss.latch(),
+                            features,
+                            transparent,
+                            allow_software_gl,
+                            make_surface,
+                            setup_surface,
+                        ) {
+                            Ok(ok) => ok,
+                            Err(err) => {
+                                if !self.is_terminal_gpu_policy()
+                                    && self.effective_cpu_first().transparent_gpu_fallback(
+                                        visible,
+                                        transparent,
+                                        crate::gpu::pick::env_policy(),
+                                        err.kind,
+                                    )
+                                    && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, own_frame }).is_ok()
+                                {
+                                    crate::marks::mark("cpu_first.transparent_fallback");
+                                    return Ok(None);
+                                }
+                                return Err(format_window_setup_error(err));
                             }
-                            return Err(format_window_setup_error(err));
                         }
                     };
                     #[cfg(target_os = "windows")]
