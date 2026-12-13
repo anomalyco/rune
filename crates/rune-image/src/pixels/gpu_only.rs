@@ -1,0 +1,136 @@
+//! Resident CPU buffer storage and `rune.image.caches` lease deduplication for GPU-only [`super::Pixels`].
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use super::FrameInner;
+
+struct SharedLeaseEntry {
+    refs: usize,
+    _lease: procwatch::Lease,
+}
+
+/// Process-wide refcounted lease dedup table keyed by `Arc<[u8]>` data pointer address so sharing
+/// one `Arc<[u8]>` across multiple GPU-only `Pixels` handles charges `IMAGE_CACHES_GAUGE` once per
+/// backing allocation and releases the lease when the last handle drops or uploads it.
+///
+/// Always dropped *before* its paired `Arc<[u8]>` so the address key cannot be reused by the
+/// allocator before removal.
+struct SharedRgbaLease {
+    key: usize,
+}
+
+impl SharedRgbaLease {
+    fn table() -> &'static Mutex<HashMap<usize, SharedLeaseEntry>> {
+        static TABLE: OnceLock<Mutex<HashMap<usize, SharedLeaseEntry>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn acquire(rgba: &Arc<[u8]>) -> Self {
+        let key = rgba.as_ptr() as usize;
+        let mut map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&key) {
+            entry.refs += 1;
+        } else {
+            map.insert(
+                key,
+                SharedLeaseEntry {
+                    refs: 1,
+                    _lease: crate::IMAGE_CACHES_GAUGE.track(rgba.len()),
+                },
+            );
+        }
+        Self { key }
+    }
+
+    #[cfg(test)]
+    fn leased_bytes(&self) -> usize {
+        let map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&self.key).map_or(0, |e| e._lease.bytes())
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_for(rgba: &Arc<[u8]>) -> (usize, usize) {
+        let key = rgba.as_ptr() as usize;
+        let map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).map_or((0, 0), |e| (e.refs, e._lease.bytes()))
+    }
+}
+
+impl Drop for SharedRgbaLease {
+    fn drop(&mut self) {
+        let mut map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                map.remove(&self.key);
+                if map.is_empty() && map.capacity() > 16 {
+                    map.shrink_to(0);
+                }
+            }
+        }
+    }
+}
+
+enum GpuOnlyRgbaStorage {
+    /// Owned `Vec<u8>` charged by full heap `capacity()`.
+    Owned(Vec<u8>, procwatch::Lease),
+    /// Shared `Arc<[u8]>`: lease field is listed first so it drops before the `Arc` frees memory.
+    Shared(SharedRgbaLease, Arc<[u8]>),
+}
+
+/// Resident CPU straight-alpha RGBA8 buffer for a GPU-only [`super::Pixels`] frame. Tracks its
+/// retained CPU bytes against [`crate::IMAGE_CACHES_GAUGE`] until dropped after GPU upload, and
+/// holds a weak back-reference to its owning [`FrameInner`] so upload completion releases only the
+/// exact uploaded allocation.
+pub(crate) struct GpuOnlyRgbaBytes {
+    buf: GpuOnlyRgbaStorage,
+    owner: Weak<FrameInner>,
+}
+
+impl GpuOnlyRgbaBytes {
+    pub(crate) fn from_vec(rgba: Vec<u8>, owner: Weak<FrameInner>) -> Arc<Self> {
+        let lease = crate::IMAGE_CACHES_GAUGE.track(rgba.capacity());
+        Arc::new(Self {
+            buf: GpuOnlyRgbaStorage::Owned(rgba, lease),
+            owner,
+        })
+    }
+
+    pub(crate) fn from_shared(rgba: Arc<[u8]>, owner: Weak<FrameInner>) -> Arc<Self> {
+        let lease = SharedRgbaLease::acquire(&rgba);
+        Arc::new(Self {
+            buf: GpuOnlyRgbaStorage::Shared(lease, rgba),
+            owner,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match &self.buf {
+            GpuOnlyRgbaStorage::Owned(v, _) => v.as_slice(),
+            GpuOnlyRgbaStorage::Shared(_, s) => s.as_ref(),
+        }
+    }
+
+    /// Drops this uploaded buffer from its owning [`super::Pixels`] handle if that handle still
+    /// points to this exact allocation, freeing the CPU bytes and gauge lease outside locks.
+    pub(crate) fn release(self: &Arc<Self>) {
+        if let Some(inner) = self.owner.upgrade() {
+            inner.release_gpu_only_rgba(self);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn leased_bytes(&self) -> usize {
+        match &self.buf {
+            GpuOnlyRgbaStorage::Owned(_, lease) => lease.bytes(),
+            GpuOnlyRgbaStorage::Shared(lease, _) => lease.leased_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn shared_lease_entry(rgba: &Arc<[u8]>) -> (usize, usize) {
+    SharedRgbaLease::entry_for(rgba)
+}

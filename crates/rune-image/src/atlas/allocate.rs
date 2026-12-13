@@ -23,6 +23,8 @@ impl ImageAtlas {
         if is_shelf_req && let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
             !p.shown && !p.touched && p.is_shelf() && !p.shelves.is_empty() && !self.page_pinned(i)
         }) {
+            let mut reloads = Vec::new();
+            self.collect_page_gpu_only_reloads(i, false, &mut reloads);
             self.slots.drop_page(&mut self.pages, i);
             let page = &mut self.pages[i];
             page.reset_shelves();
@@ -30,6 +32,7 @@ impl ImageAtlas {
             self.rebuild_budget_indices();
             self.dirty_whole = true;
             self.mark_page_dirty(i);
+            Self::notify_gpu_only_reloads(reloads);
             return Some((i, x, y));
         }
         if !reclaim_stale { return None; }
@@ -41,12 +44,15 @@ impl ImageAtlas {
                 && !(budget_active && (p.is_standalone_image() || p.is_tail_page()))
                 && !self.page_pinned(i)
         }) {
+            let mut reloads = Vec::new();
+            self.collect_page_gpu_only_reloads(i, false, &mut reloads);
             self.slots.drop_page(&mut self.pages, i);
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
             let (x, y) = self.pages[i].allocate(w, h).unwrap();
             self.rebuild_budget_indices();
             self.dirty_whole = true;
             self.mark_page_dirty(i);
+            Self::notify_gpu_only_reloads(reloads);
             return Some((i, x, y));
         }
         if !is_shelf_req { return None; }
@@ -60,15 +66,19 @@ impl ImageAtlas {
                 .map(|(&k, s)| (k, s.live.strong_count() > 0, s.last_frame))
                 .collect();
             evictable.sort_unstable_by_key(|&(k, alive, last)| (alive, last, k));
+            let mut reloads = Vec::new();
             for (key, _, _) in evictable {
                 if let Some(s) = self.remove_indexed_slot(&key) {
+                    Self::collect_gpu_only_reload(&s, &mut reloads);
                     self.pages[s.page].free_rect(s.x, s.y, s.w);
                     if let Some((x, y)) = self.pages[s.page].allocate(w, h) {
                         self.mark_page_dirty(s.page);
+                        Self::notify_gpu_only_reloads(reloads);
                         return Some((s.page, x, y));
                     }
                 }
             }
+            Self::notify_gpu_only_reloads(reloads);
         }
         None
     }

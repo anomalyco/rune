@@ -35,7 +35,7 @@ mod pending;
 mod tail;
 
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
-pub(crate) use pending::{DeferredGpuOnlyRelease, PendingData, PendingWrite};
+pub(crate) use pending::{DeferredGpuOnlyRelease, DeferredGpuOnlyTarget, PendingData, PendingWrite};
 pub use tail::{SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions, tail_page_logical_bytes};
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
@@ -492,35 +492,40 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
+    pub(crate) fn record_deferred_gpu_only(&mut self, slot: [u32; 4], target: DeferredGpuOnlyTarget) {
+        let [x, y, w, h] = slot;
+        self.deferred_gpu_only_releases.retain(|e| {
+            e.is_alive() && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
+        });
+        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
+            x, y, w, h, uploaded: false, target,
+        });
+    }
+
     pub(crate) fn record_cpu_gpu_only_write(
         &mut self,
         slot: [u32; 4],
         handle: &std::sync::Arc<crate::GpuOnlyImage>,
         decoded: &std::sync::Arc<crate::Decoded>,
     ) {
-        let [x, y, w, h] = slot;
-        self.deferred_gpu_only_releases.retain(|e| {
-            e.decoded.strong_count() > 0 && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
-        });
-        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
-            x,
-            y,
-            w,
-            h,
-            uploaded: false,
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Decoded {
             handle: std::sync::Arc::clone(handle),
             decoded: std::sync::Arc::downgrade(decoded),
         });
     }
 
+    pub(crate) fn record_cpu_gpu_only_pixels_write(
+        &mut self,
+        slot: [u32; 4],
+        bytes: &std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>,
+    ) {
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Pixels(std::sync::Arc::downgrade(bytes)));
+    }
+
     pub(crate) fn mark_deferred_gpu_only_uploaded(&mut self, y0: u32, y1: u32) {
         self.deferred_gpu_only_releases.retain_mut(|e| {
-            if e.decoded.strong_count() == 0 {
-                return false;
-            }
-            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 {
-                e.uploaded = true;
-            }
+            if !e.is_alive() { return false; }
+            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 { e.uploaded = true; }
             true
         });
     }
@@ -529,7 +534,7 @@ impl ImagePage {
         let height = self.height;
         self.deferred_gpu_only_releases.retain_mut(|e| {
             e.uploaded = false;
-            e.decoded.strong_count() > 0 && e.y.saturating_add(e.h) <= height
+            e.is_alive() && e.y.saturating_add(e.h) <= height
         });
     }
 
