@@ -79,7 +79,7 @@ pub mod windows;
 #[cfg(all(windows, feature = "authenticode"))]
 pub mod authenticode;
 
-#[cfg(any(all(windows, feature = "win-install"), feature = "win-resources"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub mod win_install;
 
 /// Returns `true` on desktop targets where native in-app staging and binary patching are supported.

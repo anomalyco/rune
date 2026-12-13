@@ -628,8 +628,9 @@ impl Platform for WindowsPlatform {
     }
 
     fn external_install(&self, url: &str) -> Result<(), String> {
-        self.hooks.preflight_external_url(url)?;
-        self.hooks.open_external_url(url)
+        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), |_clean| {
+            Err("External installer is unavailable".to_owned())
+        })
     }
 }
 

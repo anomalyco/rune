@@ -1,20 +1,61 @@
-//! High-level feed check, cryptographic trust verification, and verified payload download engine.
+//! High-level feed check, cryptographic trust verification, verified payload download, and
+//! zero-temp-file streaming staging engine.
 
 #![forbid(unsafe_code)]
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::config::UpdaterConfig;
+use crate::config::{DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, UpdaterConfig};
 use crate::feed::{CheckCtx, Feed, FeedCandidate, FeedOutcome, ManifestCache};
-use crate::model::{DeltaPatch, Payload, StagePhase, TargetPlatform, UpdateError};
+use crate::model::{
+    DeltaPatch, InstallKind, LinuxPkgKind, Payload, StagePhase, TargetArch, TargetOs,
+    TargetPlatform, UpdateError,
+};
 use crate::store::{StoreData, UpdateStore};
-use crate::transport::{HttpRequest, Transport, copy_verified};
+use crate::transport::{HttpRequest, HttpResponse, Transport, TransportError, copy_verified};
 use crate::trust::{PatchSigningMeta, TargetSigningMeta};
 
+pub mod stage;
+
+pub use stage::DeltaBase;
+
+/// Default timeout for release manifest HTTP checks (60 seconds).
+pub const MANIFEST_TIMEOUT: Duration = DEFAULT_MANIFEST_TIMEOUT;
+
+/// Default timeout for full or delta payload streaming downloads (1 hour).
+pub const DOWNLOAD_TIMEOUT: Duration = DEFAULT_DOWNLOAD_TIMEOUT;
+
+/// Internal transport adapter ensuring every feed request carries the configured `User-Agent` and
+/// manifest timeout without altering caller-supplied headers.
+struct ConfiguredTransport<'a> {
+    inner: &'a dyn Transport,
+    user_agent: String,
+    default_timeout: Duration,
+}
+
+impl Transport for ConfiguredTransport<'_> {
+    fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let mut headers = req.headers.clone();
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        {
+            headers.push(("User-Agent".to_owned(), self.user_agent.clone()));
+        }
+        let configured = HttpRequest {
+            url: req.url.clone(),
+            headers,
+            timeout: Some(req.timeout.unwrap_or(self.default_timeout)),
+        };
+        self.inner.get(&configured)
+    }
+}
+
 /// Coordinates feed checks, Ed25519 + monotonic-sequence validation, and streaming verified
-/// payload downloads without owning any UI or OS-specific bundle layout logic.
+/// payload downloads/staging without owning any UI or OS-specific bundle layout logic.
 pub struct UpdateEngine {
     config: UpdaterConfig,
     feed: Arc<dyn Feed>,
@@ -47,6 +88,28 @@ impl UpdateEngine {
         &self.cache
     }
 
+    /// Returns the shared [`UpdateStore`] handle owned by this engine so platform backends can
+    /// persist installed-release digests and receipts in the same store.
+    pub fn store(&self) -> &Arc<dyn UpdateStore> {
+        &self.store
+    }
+
+    pub fn transport(&self) -> &Arc<dyn Transport> {
+        &self.transport
+    }
+
+    pub fn feed(&self) -> &Arc<dyn Feed> {
+        &self.feed
+    }
+
+    pub(crate) fn download_request(&self, url: &str) -> HttpRequest {
+        HttpRequest {
+            url: url.to_owned(),
+            headers: vec![("User-Agent".to_owned(), self.config.effective_user_agent())],
+            timeout: Some(self.config.effective_download_timeout()),
+        }
+    }
+
     /// Returns the installation's persisted rollout bucket (`0..100`), deriving and persisting a
     /// uniform bucket on first run so fresh installs never default to `0` (100% canary enrollment).
     fn get_or_init_rollout_bucket(&self, store_data: &mut StoreData) -> Result<u8, UpdateError> {
@@ -70,13 +133,15 @@ impl UpdateEngine {
     ) -> Result<FeedOutcome, UpdateError> {
         let mut store_data = self.store.load()?;
         let rollout_bucket = self.get_or_init_rollout_bucket(&mut store_data)?;
-        let installed_sha256 = store_data
-            .installed_release
-            .as_ref()
-            .map(|r| r.sha256.as_str());
+        let installed_sha256 = store_data.installed_sha256_for(&self.config.current_version);
+        let configured_transport = ConfiguredTransport {
+            inner: self.transport.as_ref(),
+            user_agent: self.config.effective_user_agent(),
+            default_timeout: self.config.effective_manifest_timeout(),
+        };
 
         let ctx = CheckCtx {
-            transport: self.transport.as_ref(),
+            transport: &configured_transport,
             platform,
             current_version: &self.config.current_version,
             installed_sha256,
@@ -94,8 +159,75 @@ impl UpdateEngine {
         Ok(outcome)
     }
 
+    /// Queries the configured [`Feed`] and treats [`FeedOutcome::NoTarget`] as an explicit error
+    /// instead of silently reporting up-to-date.
+    pub fn check_feed_required(
+        &self,
+        platform: TargetPlatform,
+        preferred_targets: &[&str],
+    ) -> Result<FeedOutcome, UpdateError> {
+        let outcome = self.check_feed(platform, preferred_targets)?;
+        if matches!(outcome, FeedOutcome::NoTarget) {
+            return Err(UpdateError::format(format!(
+                "manifest for channel '{}' has no target for {}",
+                self.config.feed_channel,
+                platform.target_key()
+            )));
+        }
+        Ok(outcome)
+    }
+
+    /// Resolves an external manual-download URL for `target_slug` from the configured [`Feed`].
+    pub fn external_download_url(&self, target_slug: &str) -> Option<String> {
+        let os = TargetOs::current().unwrap_or(TargetOs::Linux);
+        let arch = TargetArch::current().unwrap_or(TargetArch::X86_64);
+        let install = match os {
+            TargetOs::Macos => InstallKind::MacosApp,
+            TargetOs::Windows => InstallKind::WindowsBundle,
+            TargetOs::Linux => InstallKind::Linux(LinuxPkgKind::Unknown),
+        };
+        let ctx = CheckCtx {
+            transport: self.transport.as_ref(),
+            platform: TargetPlatform { os, arch, install },
+            current_version: &self.config.current_version,
+            installed_sha256: None,
+            build_channel: self.config.build_channel,
+            feed_channel: &self.config.feed_channel,
+            rollout_bucket: 0,
+            preferred_targets: &[],
+            cache: Some(&self.cache),
+        };
+        self.feed.external_artifact_url(&ctx, target_slug)
+    }
+
+    /// Resolves an external download URL, preferring [`Feed::external_artifact_url`] for
+    /// `target_slug` and falling back to the candidate's fallback or primary payload URL.
+    pub fn external_download_url_for(
+        &self,
+        cand: Option<&FeedCandidate>,
+        target_slug: &str,
+        prefer_fallback: bool,
+    ) -> Option<String> {
+        if let Some(url) = self.external_download_url(target_slug) {
+            return Some(url);
+        }
+        let c = cand?;
+        if prefer_fallback
+            && let Some(ref fb) = c.fallback
+            && !fb.url.is_empty()
+        {
+            return Some(fb.url.clone());
+        }
+        c.offer
+            .payload
+            .as_ref()
+            .map(|p| p.url.clone())
+            .filter(|u| !u.is_empty())
+    }
+
     /// Verifies a candidate's target signature and monotonic `sequence` against `TrustPolicy`,
-    /// persisting the new sequence high-water mark only *after* cryptographic verification passes.
+    /// persisting the new sequence high-water mark only *after* cryptographic verification passes
+    /// and skipping redundant disk writes when `prev_seq` already equals the verified state.
     pub fn verify_candidate(
         &self,
         cand: &FeedCandidate,
@@ -119,11 +251,37 @@ impl UpdateEngine {
                 .trust
                 .verify_target(meta, payload.signature.as_deref(), prev_seq)?;
 
-        if let Some(seq_state) = next_seq {
+        if let Some(seq_state) = next_seq
+            && prev_seq != Some(&seq_state)
+        {
             let mut data = self.store.load()?;
             data.last_sequence = Some(seq_state);
             self.store.save(&data)?;
         }
+        Ok(())
+    }
+
+    /// Verifies a fallback payload's Ed25519 target signature against `TrustPolicy` without
+    /// re-checking monotonic sequence against the primary payload's digest from the same release.
+    pub fn verify_fallback_payload(
+        &self,
+        cand: &FeedCandidate,
+        fallback_target_key: &str,
+        payload: &Payload,
+    ) -> Result<(), UpdateError> {
+        let meta = TargetSigningMeta {
+            app: &cand.app,
+            artifact: &cand.artifact,
+            channel: &cand.channel,
+            sequence: cand.offer.sequence.unwrap_or(0),
+            version: &cand.offer.version,
+            target_key: fallback_target_key,
+            size: payload.size,
+            checksum: payload.checksum,
+        };
+        self.config
+            .trust
+            .verify_target(meta, payload.signature.as_deref(), None)?;
         Ok(())
     }
 
@@ -166,11 +324,7 @@ impl UpdateEngine {
         let dest = dest_dir.join(filename);
         let resp = self
             .transport
-            .get(&HttpRequest {
-                url: payload.url.clone(),
-                headers: Vec::new(),
-                timeout: None,
-            })
+            .get(&self.download_request(&payload.url))
             .map_err(UpdateError::from)?;
         if resp.status != 200 {
             return Err(UpdateError::io(format!(

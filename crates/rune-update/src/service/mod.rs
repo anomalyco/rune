@@ -113,7 +113,8 @@ pub struct UpdaterService {
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
     handoff_quit: bool,
-    install_on_quit_started: bool,
+    install_on_quit_active: bool,
+    quit_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for UpdaterService {
@@ -149,7 +150,6 @@ impl UpdaterService {
             observed: observed.clone(),
             stopped: stopped.clone(),
             store: store.clone(),
-            hooks: hooks.clone(),
             initial_delay: config.initial_delay,
             check_interval: config.check_interval,
         };
@@ -194,7 +194,8 @@ impl UpdaterService {
             auto_check: AutoCheckState::default(),
             stage_backoff: StageBackoff::Ready,
             handoff_quit: false,
-            install_on_quit_started: false,
+            install_on_quit_active: false,
+            quit_handle: None,
         };
         if !init_ok {
             service.dispatch(Event::Unavailable);
@@ -314,13 +315,14 @@ impl UpdaterService {
     /// Whether quitting while a verified update is staged will apply it passively on exit without
     /// relaunching (`R-08`: strictly separate from [`Self::handoff_quit`]).
     pub fn installs_on_quit(&self) -> bool {
-        !self.handoff_quit
-            && !machine::is_relaunch_handoff_active(&self.state)
-            && machine::can_install_on_quit(&self.state)
-            && self
-                .platform
-                .get()
-                .is_some_and(|p| self.install_on_quit_opt_in && p.installs_on_quit())
+        self.install_on_quit_active
+            || (!self.handoff_quit
+                && !machine::is_relaunch_handoff_active(&self.state)
+                && machine::can_install_on_quit(&self.state)
+                && self
+                    .platform
+                    .get()
+                    .is_some_and(|p| self.install_on_quit_opt_in && p.supports_install_on_quit()))
     }
 
     pub fn relaunches(&self) -> bool {
@@ -368,6 +370,7 @@ impl UpdaterService {
     /// or a relaunch handoff quit is pending.
     pub fn poll(&mut self) -> bool {
         let before = self.revision;
+        let had_pending_quit = self.pending_quit_attempt.is_some();
         loop {
             match self.messages.try_recv() {
                 Ok(Message::Started(platform, event)) => {
@@ -411,26 +414,58 @@ impl UpdaterService {
             self.own.insert(t);
             self.dispatch(Event::InstallRequested(t));
         }
-        self.revision != before || self.handoff_quit
+        self.revision != before
+            || self.handoff_quit
+            || (!had_pending_quit && self.pending_quit_attempt.is_some())
     }
 
     /// Called when the host application is quitting. Only launches passive install-on-quit when
     /// no relaunch handoff is active and a verified staged bundle sits idle in `Ready`.
+    ///
+    /// Latches `installs_on_quit()` to `true` across subsequent teardown calls, invokes
+    /// [`UpdateHooks::on_before_handoff`] synchronously on the caller thread, and runs
+    /// `platform.install_on_quit()` on a dedicated background thread (`"rune-update-ioq"`) joined
+    /// via [`Self::finish_quit`] or [`Self::take_quit_handle`].
     pub fn quitting(&mut self) -> bool {
         self.stopped.store(true, Ordering::Release);
         let mut started_ioq = false;
-        if !self.install_on_quit_started
+        if !self.install_on_quit_active
             && self.installs_on_quit()
             && self.hooks.holds_profile() != ProfileLease::NotHeld
             && let Some(platform) = self.platform.get().cloned()
         {
-            self.install_on_quit_started = true;
+            self.install_on_quit_active = true;
             started_ioq = true;
             self.hooks.on_before_handoff(HandoffKind::InstallOnQuit);
-            platform.install_on_quit();
+            let platform_bg = platform.clone();
+            match std::thread::Builder::new()
+                .name("rune-update-ioq".to_owned())
+                .spawn(move || platform_bg.install_on_quit())
+            {
+                Ok(handle) => self.quit_handle = Some(handle),
+                Err(err) => {
+                    self.hooks.on_log(
+                        true,
+                        &format!("failed to spawn install-on-quit thread ({err}); running inline"),
+                    );
+                    platform.install_on_quit();
+                }
+            }
         }
         self.dispatch(Event::Disposed);
         started_ioq
+    }
+
+    /// Joins the background `"rune-update-ioq"` install-on-quit worker thread, if running.
+    pub fn finish_quit(&mut self) {
+        if let Some(handle) = self.quit_handle.take() {
+            handle.join().ok();
+        }
+    }
+
+    /// Detaches and returns the background `"rune-update-ioq"` thread handle, if running.
+    pub fn take_quit_handle(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.quit_handle.take()
     }
 
     fn observe(&mut self) {
@@ -557,7 +592,10 @@ impl UpdaterService {
                 self.send(Job::Stage(a));
             }
             Effect::AskQuit(a) => {
-                self.pending_quit_attempt = Some(a);
+                if self.pending_quit_attempt != Some(a) {
+                    self.pending_quit_attempt = Some(a);
+                    self.revision += 1;
+                }
                 if let Some(requester) = self.quit_requester.clone() {
                     let tx = self.msg_tx.clone();
                     let wakers = self.wakers.clone();
@@ -582,7 +620,8 @@ impl UpdaterService {
                 self.send(Job::Install(a));
             }
             Effect::External(a, url) => self.send(Job::External(a, url)),
-            Effect::Cancel(_) | Effect::Log(_, _) => {}
+            Effect::Cancel(_) => {}
+            Effect::Log(is_error, msg) => self.hooks.on_log(is_error, &msg),
             Effect::PersistSet(version) => {
                 self.send(Job::PersistReady(version));
             }

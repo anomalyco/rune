@@ -22,7 +22,7 @@ pub mod electron_yaml;
 pub mod github;
 pub mod static_json;
 
-pub use anomaly::AnomalyFeed;
+pub use anomaly::{AnomalyFeed, AnomalyProtocol};
 #[cfg(all(
     feature = "electron-yaml",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
@@ -93,6 +93,7 @@ pub struct FeedCandidate {
     pub channel: String,
     pub target_key: String,
     pub fallback: Option<Payload>,
+    pub fallback_target_key: Option<String>,
     pub alternate_sha256s: Vec<String>,
     pub required: bool,
     pub rollout_percent: u8,
@@ -158,7 +159,7 @@ impl<'a> CheckCtx<'a> {
             .get(&HttpRequest {
                 url: url.to_owned(),
                 headers,
-                timeout: None,
+                timeout: Some(crate::config::DEFAULT_MANIFEST_TIMEOUT),
             })
             .map_err(UpdateError::from)?;
 
@@ -234,6 +235,11 @@ impl<'a> CheckCtx<'a> {
 pub trait Feed: Send + Sync {
     fn id(&self) -> &str;
     fn check(&self, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError>;
+
+    /// Optional external download URL for manual browser installation of `target_slug`.
+    fn external_artifact_url(&self, _ctx: &CheckCtx<'_>, _target_slug: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Strips ASCII control bytes (`< 0x20` and `0x7f`) from an `ETag` header value.
@@ -310,44 +316,106 @@ fn has_control_or_backslash(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
 }
 
-fn has_encoded_traversal(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'%' {
-            let pair = [
-                bytes[i + 1].to_ascii_lowercase(),
-                bytes[i + 2].to_ascii_lowercase(),
-            ];
-            if matches!(&pair, b"2e" | b"2f" | b"5c" | b"00" | b"0a" | b"0d" | b"25") {
-                return true;
-            }
-        }
-        i += 1;
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    false
 }
 
-fn validate_path_segments(path: &str) -> Result<(), UpdateError> {
-    let path_only = path.split(['?', '#']).next().unwrap_or(path);
-    if has_encoded_traversal(path_only) {
-        return Err(UpdateError::verification(format!(
-            "refusing percent-encoded path traversal in asset URL: {path}"
-        )));
+fn pct_decode_once(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn contains_forbidden_decoded(decoded: &str) -> bool {
+    decoded
+        .bytes()
+        .any(|b| matches!(b, b'/' | b'\\' | 0x00 | 0x0a | 0x0d))
+}
+
+fn validate_path_segments(path: &str, allow_single_dot: bool) -> Result<(), UpdateError> {
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
     for seg in path_only.split('/') {
-        if seg == "." || seg == ".." {
+        if seg == ".." {
             return Err(UpdateError::verification(format!(
                 "refusing path traversal segment in asset URL: {path}"
             )));
+        }
+        if seg == "." && !allow_single_dot {
+            return Err(UpdateError::verification(format!(
+                "refusing path traversal segment in asset URL: {path}"
+            )));
+        }
+        if seg.contains('%') {
+            let once = pct_decode_once(seg);
+            let twice = pct_decode_once(&once);
+            if contains_forbidden_decoded(&once)
+                || contains_forbidden_decoded(&twice)
+                || once == ".."
+                || twice == ".."
+                || once == "."
+                || twice == "."
+            {
+                return Err(UpdateError::verification(format!(
+                    "refusing percent-encoded path traversal in asset URL: {path}"
+                )));
+            }
         }
     }
     Ok(())
 }
 
-/// Resolves an asset URL from a manifest against `manifest_url`, refusing schemes other than
-/// `https://` (or debug loopback `http://`), userinfo (`@`), backslashes, control chars,
-/// `.`/`..` segments, and percent-encoded traversal.
+fn normalize_relative_path(raw: &str) -> Result<String, UpdateError> {
+    let (path_only, suffix) = match raw.find(['?', '#']) {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (raw, ""),
+    };
+    if path_only.contains("//") {
+        return Err(UpdateError::verification(format!(
+            "refusing empty path segment in relative asset URL: {raw}"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in path_only.split('/') {
+        if seg == "." {
+            continue;
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(UpdateError::verification(format!(
+            "refusing empty relative asset URL: {raw}"
+        )));
+    }
+    let mut normalized = parts.join("/");
+    normalized.push_str(suffix);
+    Ok(normalized)
+}
+
+/// Resolves an asset URL from a manifest against `manifest_url`, trimming surrounding whitespace,
+/// normalizing leading `./` single-dot segments, and refusing schemes other than `https://` (or
+/// debug loopback `http://`), userinfo (`@`), backslashes, control chars, `..` segments, and
+/// percent-encoded traversal or path separators.
 pub fn resolve_asset_url(
     manifest_url: &str,
     raw_asset: &str,
@@ -358,10 +426,16 @@ pub fn resolve_asset_url(
             "refusing insecure manifest URL: {manifest_url}"
         )));
     }
-    if raw_asset.is_empty() || has_control_or_backslash(raw_asset) {
+    if has_control_or_backslash(raw_asset) {
         return Err(UpdateError::verification(format!(
             "refusing invalid asset URL: {raw_asset:?}"
         )));
+    }
+    let raw_asset = raw_asset.trim();
+    if raw_asset.is_empty() {
+        return Err(UpdateError::verification(
+            "refusing empty asset URL".to_owned(),
+        ));
     }
     if raw_asset.starts_with("//") {
         return Err(UpdateError::verification(format!(
@@ -377,7 +451,7 @@ pub fn resolve_asset_url(
         if let Some((_, after_scheme)) = raw_asset.split_once("://")
             && let Some((_, path)) = after_scheme.split_once('/')
         {
-            validate_path_segments(path)?;
+            validate_path_segments(path, true)?;
         }
         return Ok(raw_asset.to_owned());
     }
@@ -389,7 +463,7 @@ pub fn resolve_asset_url(
         )));
     }
 
-    validate_path_segments(raw_asset)?;
+    validate_path_segments(raw_asset, true)?;
 
     let (scheme, rest) = manifest_url
         .split_once("://")
@@ -413,11 +487,12 @@ pub fn resolve_asset_url(
         }
         format!("{scheme}://{authority}{raw_asset}")
     } else {
+        let normalized = normalize_relative_path(raw_asset)?;
         let dir = match manifest_path.rsplit_once('/') {
             Some((prefix, _)) if !prefix.is_empty() => format!("/{prefix}/"),
             _ => "/".to_owned(),
         };
-        format!("{scheme}://{authority}{dir}{raw_asset}")
+        format!("{scheme}://{authority}{dir}{normalized}")
     };
 
     if !allowed_update_url(&resolved) {

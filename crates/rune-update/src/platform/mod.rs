@@ -82,6 +82,25 @@ pub trait Platform: Send + Sync + 'static {
     }
 }
 
+/// Validates `url` through [`crate::hooks::UpdateHooks::preflight_external_url`] strictly once,
+/// then dispatches to [`crate::hooks::UpdateHooks::open_external_url`], invoking `os_opener` only
+/// when the hook returns `Ok(ExternalOpen::UseSystemDefault)`.
+pub fn open_external_with_hooks(
+    url: &str,
+    hooks: &dyn crate::hooks::UpdateHooks,
+    os_opener: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let clean = url.trim();
+    if clean.is_empty() {
+        return Err("External download URL is empty".to_owned());
+    }
+    hooks.preflight_external_url(clean)?;
+    match hooks.open_external_url(clean)? {
+        crate::hooks::ExternalOpen::Handled => Ok(()),
+        crate::hooks::ExternalOpen::UseSystemDefault => os_opener(clean),
+    }
+}
+
 /// Constructs the active OS platform updater backend, or `None` on non-desktop targets or when
 /// the running build is not self-updatable.
 pub fn make_platform(exe: &Path, config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {

@@ -11,7 +11,6 @@ use std::time::Duration;
 use rune_core::Waker;
 use rune_core::time::{Instant, now};
 
-use crate::hooks::UpdateHooks;
 use crate::machine::{Attempt, Event};
 use crate::platform::{Platform, StageStep};
 use crate::store::UpdateStore;
@@ -82,7 +81,6 @@ pub(super) struct Worker {
     pub(super) observed: Arc<AtomicBool>,
     pub(super) stopped: Arc<AtomicBool>,
     pub(super) store: Arc<dyn UpdateStore>,
-    pub(super) hooks: Arc<dyn UpdateHooks>,
     pub(super) initial_delay: Duration,
     pub(super) check_interval: Duration,
 }
@@ -210,12 +208,9 @@ impl Worker {
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
-                let event = match self.hooks.preflight_external_url(&url) {
+                let event = match platform.external_install(&url) {
+                    Ok(()) => Event::ExternalSucceeded(a),
                     Err(e) => Event::ExternalFailed(a, e),
-                    Ok(()) => match platform.external_install(&url) {
-                        Ok(()) => Event::ExternalSucceeded(a),
-                        Err(e) => Event::ExternalFailed(a, e),
-                    },
                 };
                 if self.send(Message::Event(event)) {
                     ControlFlow::Continue(())

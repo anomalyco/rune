@@ -48,6 +48,16 @@ impl Default for DiffOptions {
     }
 }
 
+impl DiffOptions {
+    /// Returns diff options configured for the legacy `ocpatch-v1` (`OCPTCH01`) wire format.
+    pub fn ocpatch_v1() -> Self {
+        Self {
+            format: PatchFormat::OcPatchV1,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffStats {
     pub copied_files: usize,

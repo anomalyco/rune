@@ -750,15 +750,13 @@ impl Platform for MacPlatform {
         true
     }
     fn external_install(&self, url: &str) -> Result<(), String> {
-        self.hooks.preflight_external_url(url)?;
-        if self.hooks.open_external_url(url).is_ok() {
-            return Ok(());
-        }
-        match Command::new("/usr/bin/open").arg(url).status() {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("Could not open the download (open {s})")),
-            Err(e) => Err(format!("Could not open the download: {e}")),
-        }
+        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), |clean| {
+            match Command::new("/usr/bin/open").arg(clean).status() {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => Err(format!("Could not open the download (open {s})")),
+                Err(e) => Err(format!("Could not open the download: {e}")),
+            }
+        })
     }
     fn has_staged(&self) -> bool {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
