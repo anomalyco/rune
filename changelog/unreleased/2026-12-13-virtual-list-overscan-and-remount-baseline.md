@@ -1,0 +1,1 @@
+- Virtual list unpinned scroll jumps now arm deferred overscan fill so idle frames complete the full overscan window within `FILL_FRAMES`, and bounded virtual-remount baseline propagation now matches Taffy 0.15 by clamping scroll-container child baselines only for row flex ancestors.

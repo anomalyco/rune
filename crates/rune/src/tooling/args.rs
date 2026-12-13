@@ -257,7 +257,8 @@ impl Args {
     /// flags and leaves every argument untouched for the app (`extra_args`).
     #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
-        unwrap_parsed(Args::try_parse_process_argv(argv, dev_tooling))
+        Args::try_parse_process_argv(argv, dev_tooling)
+            .unwrap_or_else(|e| panic!("unexpected tooling args error: {}", e.message()))
     }
 
     #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
@@ -453,7 +454,7 @@ pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
         Ok(value) => value,
         Err(StartError::Help) => {
             eprintln!("{}", *HELP);
-            std::process::exit(0);
+            exit_process(0, "--help")
         }
         Err(error) => die(&error.message()),
     }
@@ -461,5 +462,15 @@ pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
 
 pub(crate) fn die(msg: &str) -> ! {
     eprintln!("{msg}");
-    std::process::exit(2)
+    exit_process(2, msg)
+}
+
+#[cfg(test)]
+fn exit_process(code: i32, msg: &str) -> ! {
+    panic!("tooling args exit({code}): {msg}")
+}
+
+#[cfg(not(test))]
+fn exit_process(code: i32, _msg: &str) -> ! {
+    std::process::exit(code)
 }

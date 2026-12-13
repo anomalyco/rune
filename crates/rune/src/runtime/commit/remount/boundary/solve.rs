@@ -93,19 +93,25 @@ fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_
     while let Some(parent_idx) = nodes[child_idx].parent() {
         let child_taffy = nodes[child_idx].taffy;
         let parent_taffy = nodes[parent_idx].taffy;
+        let parent_bl = taffy.box_layout(parent_taffy);
+        let parent_inner_h = (parent_bl.h - parent_bl.inset[1] - parent_bl.inset[3]).max(0.0);
         let (child_pos, child_ov_y, child_rel_y, child_bl, child_base) = {
             let cst = taffy.style(child_taffy);
             let ins = cst.inset();
-            let rel_y = if cst.position() == Position::Relative {
-                let top = ins.top.into_raw();
-                let bot = ins.bottom.into_raw();
-                if top.tag() == CompactLength::LENGTH_TAG && top.value().is_finite() {
-                    top.value()
-                } else if bot.tag() == CompactLength::LENGTH_TAG && bot.value().is_finite() {
-                    -bot.value()
-                } else {
-                    0.0
+            let resolve_rel = |raw: CompactLength| -> Option<f32> {
+                if !raw.value().is_finite() {
+                    return None;
                 }
+                match raw.tag() {
+                    CompactLength::LENGTH_TAG => Some(raw.value()),
+                    CompactLength::PERCENT_TAG => Some(raw.value() * parent_inner_h),
+                    _ => None,
+                }
+            };
+            let rel_y = if cst.position() == Position::Relative {
+                resolve_rel(ins.top.into_raw())
+                    .or_else(|| resolve_rel(ins.bottom.into_raw()).map(|v| -v))
+                    .unwrap_or(0.0)
             } else {
                 0.0
             };
@@ -138,10 +144,18 @@ fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_
         {
             break;
         }
-        let inner_baseline = if child_ov_y.is_scroll_container() {
-            child_base.unwrap_or(child_bl.h).min(child_bl.h).max(0.0)
-        } else {
-            child_base.unwrap_or(child_bl.h)
+        // Match Taffy 0.15 compute_flexbox_layout: only row flex containers clamp a
+        // scroll-container child's first baseline to [0.0, child_bl.h]; column containers
+        // propagate child_base.unwrap_or(child_bl.h) unclamped.
+        let inner_baseline = {
+            let baseline = child_base.unwrap_or(child_bl.h);
+            if matches!(parent_dir, FlexDirection::Row | FlexDirection::RowReverse)
+                && child_ov_y.is_scroll_container()
+            {
+                baseline.min(child_bl.h).max(0.0)
+            } else {
+                baseline
+            }
         };
         let baseline_y = if child_rel_y != 0.0 {
             child_bl.y - child_rel_y
