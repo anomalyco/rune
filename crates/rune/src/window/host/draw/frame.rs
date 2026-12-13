@@ -207,7 +207,24 @@ impl FrameHost for WindowFrame<'_> {
                         },
                     )
                 };
+                let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
+                if let Some(pacing) = l.native.pacing.as_mut() {
+                    if obs_on {
+                        pacing.drain_gate_skips(|code| {
+                            self.host.frame_reports.deliver_gate_skip(code);
+                        });
+                    } else {
+                        pacing.drain_gate_skips(|_| {});
+                    }
+                }
                 let Some(target) = opp.target() else {
+                    if obs_on
+                        && let Some(log) = l.native.present_log.as_ref()
+                    {
+                        log.drain_obs_presented(|pt| {
+                            self.host.frame_reports.deliver_presented_time(pt);
+                        });
+                    }
                     return Gate::Skip;
                 };
                 (target, opp.urgent_admitted())

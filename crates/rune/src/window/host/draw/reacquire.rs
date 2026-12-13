@@ -201,11 +201,34 @@ impl WindowFrame<'_> {
             );
         }
         self.state.frame_scope.end();
+        gpu_telemetry::drain_display_link_gate_skips(self.host);
+        let pacing_code = self.current_pacing_code();
+        self.host.frame_reports.set_pacing_code(pacing_code);
+        self.host.frame_reports.set_paint_passes(0);
         if missed == Missed::Unconfigured {
+            gpu_telemetry::record_acquire_miss(self.host, gpu_telemetry::AcquireMissKind::Surface);
+            self.host
+                .frame_reports
+                .set_exec_path(crate::frame::stage::FrameExecPath::SkippedSurface);
             self.host.missed_frame(Missed::Unconfigured, stepped);
             return;
         }
         if self.state.hidden {
+            let (miss_kind, exec_path) = match missed {
+                Missed::Timeout => (
+                    Some(gpu_telemetry::AcquireMissKind::Timeout),
+                    crate::frame::stage::FrameExecPath::SkippedTimeout,
+                ),
+                Missed::Occluded => (None, crate::frame::stage::FrameExecPath::SkippedCovered),
+                Missed::Outdated | Missed::Unconfigured => (
+                    Some(gpu_telemetry::AcquireMissKind::Surface),
+                    crate::frame::stage::FrameExecPath::SkippedSurface,
+                ),
+            };
+            if let Some(kind) = miss_kind {
+                gpu_telemetry::record_acquire_miss(self.host, kind);
+            }
+            self.host.frame_reports.set_exec_path(exec_path);
             if let Some(l) = self.host.win.as_mut() {
                 l.first_frame.missed();
                 l.backoff_step(BackoffEvent::HiddenMissed {
@@ -225,6 +248,13 @@ impl WindowFrame<'_> {
                 Some(TimeoutCause::SlotBusy) => {
                     #[cfg(feature = "frame-profile")]
                     crate::frame::live_log::slot_busy();
+                    gpu_telemetry::record_acquire_miss(
+                        self.host,
+                        gpu_telemetry::AcquireMissKind::SlotBusy,
+                    );
+                    self.host
+                        .frame_reports
+                        .set_exec_path(crate::frame::stage::FrameExecPath::SkippedSlotBusy);
                     self.host.handle_macos_slot_pressure(
                         self.state.target,
                         self.state.urgent_admitted,
@@ -235,6 +265,13 @@ impl WindowFrame<'_> {
                 Some(TimeoutCause::NextDrawableNil) => {
                     #[cfg(feature = "frame-profile")]
                     crate::frame::live_log::next_drawable_nil();
+                    gpu_telemetry::record_acquire_miss(
+                        self.host,
+                        gpu_telemetry::AcquireMissKind::DrawableNil,
+                    );
+                    self.host
+                        .frame_reports
+                        .set_exec_path(crate::frame::stage::FrameExecPath::SkippedDrawableNil);
                     if let Some(l) = self.host.win.as_mut() {
                         l.native
                             .slot_wake
@@ -243,10 +280,97 @@ impl WindowFrame<'_> {
                     self.host.missed_frame_with_log(missed, stepped, false);
                     return;
                 }
-                Some(TimeoutCause::Other) | None => {}
+                Some(TimeoutCause::Other) | None => {
+                    gpu_telemetry::record_acquire_miss(
+                        self.host,
+                        gpu_telemetry::AcquireMissKind::Timeout,
+                    );
+                    self.host
+                        .frame_reports
+                        .set_exec_path(crate::frame::stage::FrameExecPath::SkippedTimeout);
+                    self.host.missed_frame(missed, stepped);
+                    return;
+                }
+            }
+        }
+        match missed {
+            Missed::Timeout => {
+                gpu_telemetry::record_acquire_miss(
+                    self.host,
+                    gpu_telemetry::AcquireMissKind::Timeout,
+                );
+                self.host
+                    .frame_reports
+                    .set_exec_path(crate::frame::stage::FrameExecPath::SkippedTimeout);
+            }
+            Missed::Occluded => {
+                self.host
+                    .frame_reports
+                    .set_exec_path(crate::frame::stage::FrameExecPath::SkippedCovered);
+            }
+            Missed::Outdated | Missed::Unconfigured => {
+                gpu_telemetry::record_acquire_miss(
+                    self.host,
+                    gpu_telemetry::AcquireMissKind::Surface,
+                );
+                self.host
+                    .frame_reports
+                    .set_exec_path(crate::frame::stage::FrameExecPath::SkippedSurface);
             }
         }
         self.host.missed_frame(missed, stepped);
+    }
+
+    pub(super) fn current_pacing_code(&self) -> crate::frame::stage::FramePacingCode {
+        #[cfg(target_os = "macos")]
+        {
+            if self.state.deferred {
+                return crate::frame::stage::FramePacingCode::UnpacedDeferred;
+            }
+            if let Some(code) = self
+                .host
+                .win
+                .as_ref()
+                .and_then(|l| l.native.pacing.as_ref())
+                .map(|p| p.last_pacing_code())
+                .filter(|&c| c != crate::frame::stage::FramePacingCode::Unknown)
+            {
+                return code;
+            }
+            if self.state.urgent_admitted {
+                return crate::frame::stage::FramePacingCode::UrgentNow;
+            }
+            crate::frame::stage::FramePacingCode::UnpacedAuth
+        }
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
+        {
+            if self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| l.native.settle_pace.get().current_wake_deferred())
+            {
+                crate::frame::stage::FramePacingCode::UnpacedDeferred
+            } else {
+                crate::frame::stage::FramePacingCode::UnpacedAuth
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            crate::frame::stage::FramePacingCode::Unknown
+        }
     }
 
     pub(super) fn sync_after_step_inner(&mut self, info: &mut StepInfo) {

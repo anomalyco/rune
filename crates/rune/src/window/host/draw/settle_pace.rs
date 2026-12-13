@@ -139,6 +139,23 @@ mod machine {
             )),
             allow(dead_code)
         )]
+        #[inline]
+        pub(crate) fn current_wake_deferred(&self) -> bool {
+            matches!(self.current_wake, FrameWakeKind::SelfDeferred { .. })
+        }
+
+        #[cfg_attr(
+            not(any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                ),
+            )),
+            allow(dead_code)
+        )]
         pub(crate) fn cached_grid(&self) -> Option<VSyncGrid> {
             self.grid
         }

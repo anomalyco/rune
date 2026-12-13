@@ -3,8 +3,20 @@
 //! Pure stage-observability machinery lives in `rune-present`; this module wires Rune's text
 //! profiling hook installation and `frame::profile::Phase -> FrameStage` emission.
 
+#[allow(unused_imports)]
+pub use rune_present::pose::{
+    PoseDirtySubreason, PoseNoArmedReason, PoseRejectReason, PoseTelemetry,
+};
+#[allow(unused_imports)]
+pub use rune_present::timing::encoded::{
+    CompletedPresentTime, FrameExecPath, FramePacingCode,
+};
 pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub use rune_present::timing::fast_paths::FrameFastPaths;
+pub use rune_present::timing::fast_paths::PacingFastPathSnapshot;
+pub use rune_present::timing::fast_paths::PaintKeepFastPathSnapshot;
+pub use rune_present::timing::fast_paths::PaintKeepMissReason;
+pub use rune_present::timing::fast_paths::PoseFastPathSnapshot;
 pub use rune_present::timing::fast_paths::RemountBlockerCounts;
 pub use rune_present::timing::fast_paths::RemountFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadFastPathSnapshot;
@@ -21,7 +33,7 @@ pub use rune_present::timing::stage::{
 pub(crate) use rune_present::timing::stage::{
     FrameStageScope, HostObservability, ObservationRegistration, ObservationSlot,
     OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, StageGuard, StageRegistration,
-    StageScopeGuard, WindowObservability, active, emit, mask_outer_scope,
+    StageScopeGuard, WindowObservability, active, emit, mask_outer_scope, obs_active,
 };
 
 /// Creates a `HostObservability` and installs Rune's text-stage hook whenever stage or
