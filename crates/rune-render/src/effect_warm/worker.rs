@@ -100,9 +100,9 @@ fn build_isolation(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_affine(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, layer_format: wgpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::affine::AffinePipelines> {
+fn build_affine(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: wgpu::TextureFormat, layer_format: wgpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::affine::AffinePipelines> {
     let affine = checked_build(device, || {
-        let mut a = layers::affine::AffinePipelines::new(device, bind_layout);
+        let mut a = layers::affine::AffinePipelines::new(device, bind_layout, uber_key);
         a.ensure(device, format, BlendMode::Normal);
         if layer_format != format && !cancelled() { a.ensure(device, layer_format, BlendMode::Normal); }
         a.drop_shader_module();
@@ -113,9 +113,9 @@ fn build_affine(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout, form
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_mask(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, layer_format: wgpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::mask::MaskPipelines> {
+fn build_mask(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: wgpu::TextureFormat, layer_format: wgpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::mask::MaskPipelines> {
     let mask = checked_build(device, || {
-        let mut m = layers::mask::MaskPipelines::new(device, bind_layout);
+        let mut m = layers::mask::MaskPipelines::new(device, bind_layout, uber_key);
         m.ensure(device, format, BlendMode::Normal);
         if layer_format != format && !cancelled() { m.ensure(device, layer_format, BlendMode::Normal); }
         m.drop_shader_module();
@@ -211,12 +211,13 @@ fn build_layer_blur(
 fn build_scroll_fade_blur(
     device: &wgpu::Device,
     bind_layout: &wgpu::BindGroupLayout,
+    uber_key: crate::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
     layer_format: wgpu::TextureFormat,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
     let sfb = checked_build(device, || {
-        let mut sfb = layers::scroll_fade_blur::ScrollFadeBlurPipelines::new(device, bind_layout);
+        let mut sfb = layers::scroll_fade_blur::ScrollFadeBlurPipelines::new(device, bind_layout, uber_key);
         sfb.ensure_pass1(device, layer_format);
         if cancelled() {
             return None;
@@ -379,13 +380,13 @@ fn run_worker(job: WarmJob) {
             part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         } else if effect == PrewarmEffects::AFFINE {
             shader = None;
-            part.affine = build_affine(&device, &bind_layout, format, layer_format, &cancelled);
+            part.affine = build_affine(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         } else if effect == PrewarmEffects::MASK {
             shader = None;
-            part.mask = build_mask(&device, &bind_layout, format, layer_format, &cancelled);
+            part.mask = build_mask(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         } else {
             shader = None;
-            part.scroll_fade_blur = build_scroll_fade_blur(&device, &bind_layout, format, layer_format, &cancelled);
+            part.scroll_fade_blur = build_scroll_fade_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         }
         // Handed over at once: a frame that waits for this effect waits no longer than its build.
         if cancelled() || sender.send(part).is_err() { break; }

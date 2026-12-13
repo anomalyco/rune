@@ -641,6 +641,93 @@ fn renderers_load_the_precompiled_uber_shader() {
 }
 
 #[test]
+fn layer_effect_dxbc_is_fresh() {
+    capture();
+    let Some(gpu) = crate::render::Gpu::test_headless() else { return };
+    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    verify_paired_dxbc(
+        PairedDxbcExpect {
+            name: "affine",
+            vs_entry: "vs",
+            fs_entry: "fs",
+            wgsl: &crate::render::affine_layer_wgsl(),
+            abi_now: crate::render::variant::windfoil_abi_hash(),
+            blobs: super::AFFINE,
+            fresh: super::AFFINE_FRESH,
+            rec_wgsl: super::AFFINE_DXBC_WGSL_BLAKE3,
+            rec_vs: super::AFFINE_DXBC_VS_BLAKE3,
+            rec_fs: super::AFFINE_DXBC_FS_BLAKE3,
+            rec_abi: super::AFFINE_DXBC_ABI_FNV64,
+        },
+        || renderer.make_affine_layer(&gpu.device),
+    );
+    verify_paired_dxbc(
+        PairedDxbcExpect {
+            name: "layer_mask",
+            vs_entry: "vs",
+            fs_entry: "fs",
+            wgsl: &crate::render::layer_mask_wgsl(),
+            abi_now: crate::render::layer_mask_abi_hash(),
+            blobs: super::LAYER_MASK,
+            fresh: super::LAYER_MASK_FRESH,
+            rec_wgsl: super::LAYER_MASK_DXBC_WGSL_BLAKE3,
+            rec_vs: super::LAYER_MASK_DXBC_VS_BLAKE3,
+            rec_fs: super::LAYER_MASK_DXBC_FS_BLAKE3,
+            rec_abi: super::LAYER_MASK_DXBC_ABI_FNV64,
+        },
+        || renderer.make_layer_mask(&gpu.device),
+    );
+    verify_paired_dxbc(
+        PairedDxbcExpect {
+            name: "scroll_fade_blur_pass1",
+            vs_entry: "vs",
+            fs_entry: "fs",
+            wgsl: &crate::render::scroll_fade_blur_pass1_wgsl(),
+            abi_now: crate::render::scroll_fade_blur_pass1_abi_hash(),
+            blobs: super::SCROLL_FADE_BLUR_PASS1,
+            fresh: super::SCROLL_FADE_BLUR_PASS1_FRESH,
+            rec_wgsl: super::SCROLL_FADE_BLUR_PASS1_DXBC_WGSL_BLAKE3,
+            rec_vs: super::SCROLL_FADE_BLUR_PASS1_DXBC_VS_BLAKE3,
+            rec_fs: super::SCROLL_FADE_BLUR_PASS1_DXBC_FS_BLAKE3,
+            rec_abi: super::SCROLL_FADE_BLUR_PASS1_DXBC_ABI_FNV64,
+        },
+        || renderer.make_scroll_fade_blur_pass1(&gpu.device),
+    );
+    verify_paired_dxbc(
+        PairedDxbcExpect {
+            name: "scroll_fade_blur_composite",
+            vs_entry: "vs",
+            fs_entry: "fs",
+            wgsl: &crate::render::scroll_fade_blur_composite_wgsl(),
+            abi_now: crate::render::scroll_fade_blur_composite_abi_hash(),
+            blobs: super::SCROLL_FADE_BLUR_COMPOSITE,
+            fresh: super::SCROLL_FADE_BLUR_COMPOSITE_FRESH,
+            rec_wgsl: super::SCROLL_FADE_BLUR_COMPOSITE_DXBC_WGSL_BLAKE3,
+            rec_vs: super::SCROLL_FADE_BLUR_COMPOSITE_DXBC_VS_BLAKE3,
+            rec_fs: super::SCROLL_FADE_BLUR_COMPOSITE_DXBC_FS_BLAKE3,
+            rec_abi: super::SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64,
+        },
+        || renderer.make_scroll_fade_blur_composite(&gpu.device),
+    );
+}
+
+#[test]
+fn layer_effect_dxbc_loads_and_respects_disable_toggle() {
+    let Some(gpu) = crate::render::Gpu::test_headless() else { return };
+    let cases: [(&str, bool, fn(&wgpu::Device, &str) -> Option<super::Shaders>, String); 4] = [
+        ("affine", super::AFFINE_FRESH, super::affine, crate::render::affine_layer_wgsl()),
+        ("layer_mask", super::LAYER_MASK_FRESH, super::layer_mask, crate::render::layer_mask_wgsl()),
+        ("scroll_fade_blur_pass1", super::SCROLL_FADE_BLUR_PASS1_FRESH, super::scroll_fade_blur_pass1, crate::render::scroll_fade_blur_pass1_wgsl()),
+        ("scroll_fade_blur_composite", super::SCROLL_FADE_BLUR_COMPOSITE_FRESH, super::scroll_fade_blur_composite, crate::render::scroll_fade_blur_composite_wgsl()),
+    ];
+    for (name, fresh, load, wgsl) in cases {
+        assert!(fresh, "{name} DXBC must be fresh");
+        assert!(load(&gpu.device, &wgsl).is_some(), "{name} DXBC must load");
+        assert!(super::with_dxbc_enabled(false, || load(&gpu.device, &wgsl)).is_none(), "{name} must honor disable toggle");
+    }
+}
+
+#[test]
 fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
     use crate::render::variant::{
         DXBC_PINNED, PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE,

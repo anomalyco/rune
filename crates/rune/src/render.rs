@@ -212,7 +212,21 @@ pub use rune_render::backdrop_blur::filter::backdrop_filter_composite_abi_hash;
 pub use rune_render::backdrop_blur::filter_composite_wgsl;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::layers::affine::source as affine_layer_wgsl;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::mask::{layer_mask_abi_hash, source as layer_mask_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::scroll_fade_blur::{
+    composite_source as scroll_fade_blur_composite_wgsl,
+    pass1_source as scroll_fade_blur_pass1_wgsl,
+    scroll_fade_blur_composite_abi_hash,
+    scroll_fade_blur_pass1_abi_hash,
+};
 pub(crate) use rune_render::BlurCohortSlot;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
@@ -341,6 +355,26 @@ impl Renderer {
     #[doc(hidden)]
     pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
         self.core.make_backdrop_filter_composite(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        self.core.make_affine_layer(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        self.core.make_layer_mask(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        self.core.make_scroll_fade_blur_pass1(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        self.core.make_scroll_fade_blur_composite(device);
     }
 }
 

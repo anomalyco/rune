@@ -261,6 +261,7 @@ impl Renderer {
         all.clear();
         self.uploads.lists = all;
         self.uploads.occlusion.invalidate();
+        self.uploads.invalidate_run_bounds();
 
         if !self.layers.plan_disjoint_from_pose_range(
             plan.retained_start as usize,

@@ -314,6 +314,73 @@ pub fn source() -> String {
     [super::super::uber_wgsl::CLIP, "\n", WGSL].concat()
 }
 
+/// Group 1 bind-group layout entries for linear-gradient alpha-masked layer compositing.
+pub const fn mask_bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: NonZeroU64::new(size_of::<MaskUniforms>() as u64),
+        },
+        count: None,
+    }]
+}
+
+/// Pipeline ABI hash for the linear-mask layer composite pass under Windfoil (group 0 Windfoil
+/// bindings + group 1 `mask_bind_entries` + `uber_vertex_layout` + `uber_primitive`).
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub const fn layer_mask_abi_hash() -> u64 {
+    let group0 = crate::variant::windfoil_bind_entries();
+    let group1 = mask_bind_entries();
+    crate::metallib::multi_group_descriptor_hash(
+        &[group0.as_slice(), group1.as_slice()],
+        &crate::metallib::uber_vertex_layout(),
+        crate::metallib::uber_primitive(),
+        0,
+    )
+}
+
+/// Compiles the linear-mask layer composite pipeline directly from WGSL (bypassing DXBC), for
+/// `regen_dxbc` and `dxbc_tests`.
+pub(crate) fn compile_wgsl_now(
+    device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) {
+    let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("linear mask bind layout"),
+        entries: &mask_bind_entries(),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("linear mask layer composite"),
+        bind_group_layouts: &[Some(bind_layout), Some(&mask_layout)],
+        immediate_size: 0,
+    });
+    let wgsl = source();
+    let shaders =
+        crate::dxbc::Shaders::from_wgsl(device, Some("linear mask layer composite"), &wgsl);
+    let _ = shaders.create_render_pipeline(
+        device,
+        &crate::dxbc::RenderPipelineSpec {
+            label: Some("linear mask layer composite"),
+            layout: Some(&layout),
+            vertex_entry: Some("vs"),
+            vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+            primitive: super::super::metallib::uber_primitive(),
+            fragment_entry: Some("fs"),
+            fragment_constants: &[],
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(super::super::blend_mode_state(BlendMode::Normal)),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            cache: None,
+        },
+    );
+}
+
 fn make_uniform_slab(
     device: &wgpu::Device,
     mask_layout: &wgpu::BindGroupLayout,
@@ -345,9 +412,14 @@ fn make_uniform_slab(
 /// Lazily compiled per-`(format, blend)` composite pipelines and dynamic-offset uniform slab for
 /// linear-gradient alpha-masked layers.
 pub struct MaskPipelines {
+    uber_key: crate::pipelines::cache::UberKey,
     layout: wgpu::PipelineLayout,
     mask_layout: wgpu::BindGroupLayout,
-    shader: Option<crate::dxbc::TrackedShader>,
+    shader: Option<crate::dxbc::Shaders>,
+    #[cfg(target_os = "windows")]
+    shaders_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    last_built_precompiled: bool,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
@@ -362,19 +434,14 @@ impl MaskPipelines {
         self.uniforms.size()
     }
 
-    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        bind_layout: &wgpu::BindGroupLayout,
+        uber_key: crate::pipelines::cache::UberKey,
+    ) -> Self {
         let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("linear mask bind layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(size_of::<MaskUniforms>() as u64),
-                },
-                count: None,
-            }],
+            entries: &mask_bind_entries(),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("linear mask layer composite"),
@@ -386,9 +453,14 @@ impl MaskPipelines {
         let capacity = 8;
         let (uniforms, bind_group) = make_uniform_slab(device, &mask_layout, stride, capacity);
         Self {
+            uber_key,
             layout,
             mask_layout,
             shader: None,
+            #[cfg(target_os = "windows")]
+            shaders_precompiled: false,
+            #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+            last_built_precompiled: false,
             entries: Vec::new(),
             stride,
             capacity,
@@ -410,6 +482,10 @@ impl MaskPipelines {
 
     pub fn drop_shader_module(&mut self) {
         self.shader = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.shaders_precompiled = false;
+        }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -417,33 +493,96 @@ impl MaskPipelines {
         self.shader.is_some()
     }
 
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    pub fn used_precompiled_dxbc(&self) -> bool {
+        self.last_built_precompiled
+    }
+
+    fn ensure_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.shader.is_some() {
+            return;
+        }
+        let wgsl = source();
+        #[cfg(target_os = "windows")]
+        let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
+            && matches!(self.uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true })
+        {
+            crate::dxbc::layer_mask(device, &wgsl)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (precompiled, _, _) = (None::<crate::dxbc::Shaders>, format, self.uber_key);
+        #[cfg(target_os = "windows")]
+        {
+            self.shaders_precompiled = precompiled.is_some();
+        }
+        #[allow(
+            clippy::unnecessary_literal_unwrap,
+            reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
+        )]
+        let shaders = precompiled.unwrap_or_else(|| {
+            crate::dxbc::Shaders::from_wgsl(device, Some("linear mask layer composite"), &wgsl)
+        });
+        self.shader = Some(shaders);
+    }
+
     pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
-        let shader = self.shader.get_or_insert_with(|| {
-            let wgsl = source();
-            crate::dxbc::TrackedShader::from_wgsl(device, Some("linear mask layer composite"), &wgsl)
-        });
+        self.ensure_shaders(device, format);
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let pipeline = shader.create_render_pipeline(
-            device,
-            &crate::dxbc::RenderPipelineSpec {
-                label: Some("linear mask layer composite"),
-                layout: Some(&self.layout),
-                vertex_entry: Some("vs"),
-                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-                primitive: super::super::metallib::uber_primitive(),
-                fragment_entry: Some("fs"),
-                fragment_constants: &[],
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(super::super::blend_mode_state(blend)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                cache: pipeline_cache.as_deref(),
-            },
-        );
+        let make = |shaders: &crate::dxbc::Shaders| {
+            shaders.create_render_pipeline(
+                device,
+                &crate::dxbc::RenderPipelineSpec {
+                    label: Some("linear mask layer composite"),
+                    layout: Some(&self.layout),
+                    vertex_entry: Some("vs"),
+                    vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+                    primitive: super::super::metallib::uber_primitive(),
+                    fragment_entry: Some("fs"),
+                    fragment_constants: &[],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(super::super::blend_mode_state(blend)),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    cache: pipeline_cache.as_deref(),
+                },
+            )
+        };
+        #[cfg(target_os = "windows")]
+        if self.shaders_precompiled {
+            let shaders = self.shader.as_ref().expect("mask shaders ensured");
+            if let Some(pipeline) = crate::dxbc::checked(
+                device,
+                "linear mask layer composite",
+                "compiling WGSL",
+                || make(shaders),
+            ) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.last_built_precompiled = true;
+                }
+                super::super::pipelines::cache::note_pipeline_compiled(device);
+                self.entries.push((format, blend, pipeline));
+                return;
+            }
+            let wgsl = source();
+            self.shader = Some(crate::dxbc::Shaders::from_wgsl(
+                device,
+                Some("linear mask layer composite"),
+                &wgsl,
+            ));
+            self.shaders_precompiled = false;
+        }
+        #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+        {
+            self.last_built_precompiled = false;
+        }
+        let pipeline = make(self.shader.as_ref().expect("mask shaders ensured"));
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.entries.push((format, blend, pipeline));
     }
@@ -543,7 +682,7 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let warmed: Option<MaskPipelines> = None;
         let cache = self.layers.mask.get_or_insert_with(|| {
-            warmed.unwrap_or_else(|| MaskPipelines::new(device, &self.bind_layout))
+            warmed.unwrap_or_else(|| MaskPipelines::new(device, &self.bind_layout, self.uber_key))
         });
         for &mode in &modes[..len] {
             cache.ensure(device, main_fmt, mode);

@@ -18,6 +18,7 @@ pub(super) struct WriteInstancesOutcome {
     pub(super) matched_ui: bool,
     pub(super) layers_touched: bool,
     pub(super) same_layer_structure: bool,
+    pub(super) uploaded_any: bool,
     pub(super) installed_proof: Option<prefix::UploadPrefixProof>,
     pub(super) batch_resume: Option<(usize, usize)>,
 }
@@ -399,6 +400,7 @@ impl Renderer {
                 same_layer_structure: was_batched
                     && !diff.layer_structure_changed
                     && has_layer_scopes,
+                uploaded_any: diff.uploaded_instances > 0,
                 installed_proof,
                 batch_resume,
             };
@@ -725,6 +727,7 @@ impl Renderer {
                 && was_batched
                 && !diff.layer_structure_changed
                 && has_layer_scopes,
+            uploaded_any: diff.uploaded_instances > 0,
             installed_proof,
             batch_resume,
         }
