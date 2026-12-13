@@ -205,7 +205,9 @@ impl Renderer {
             {
                 continue;
             }
-            let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
+            let parent_proj = parent_key
+                .and_then(|(_, slot)| self.layers.slabs.projection_binding(slot))
+                .or_else(|| l_stops.map(|_| (&*self.globals, self.globals.size() - slab::PROJ_BYTES)));
             let globals_buf = if l_stops.is_some() {
                 t.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
             } else {

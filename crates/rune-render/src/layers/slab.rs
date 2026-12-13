@@ -538,9 +538,10 @@ fn bind_group_inner(
     let image_view = crate::pipelines::descriptors::sampled_image_view_mip(images, mip);
     let image_plain = crate::pipelines::descriptors::plain_image_view_mip(device, images, alias_plain, mip);
     let outline_view = outlines.map(|t| t.create_view(&Default::default()));
-    debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + PROJ_BYTES);
-    let fallback_offset = globals.size() - PROJ_BYTES;
-    let (buffer, offset) = target.unwrap_or((globals, fallback_offset));
+    let (buffer, offset) = target.unwrap_or_else(|| {
+        debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + PROJ_BYTES);
+        (globals, globals.size() - PROJ_BYTES)
+    });
     let entries = [
         wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },

@@ -332,7 +332,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
 
     let gpu = Gpu::test_headless();
     let vec_gpu_mean = gpu.as_ref().map(|gpu| {
-        let mut ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut ren = Renderer::try_create(&gpu.device, OFFSCREEN_FORMAT, false).expect("srgb renderer");
         assert!(ren.srgb_blend());
         let target = Offscreen::new(&gpu.device, DW, DH);
         ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_vec);
