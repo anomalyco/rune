@@ -155,8 +155,8 @@ fn live_inspect_resize_positive_and_negative_multi_step_land_at_exact_target() {
 fn live_inspect_resize_matches_headless_step_resize_every_step() {
     let events = parse_input_events(
         r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"events":[
-            {"type":"resize","dw":150,"dh":-80,"dur":0.2},
-            {"type":"resize","dw":-90,"dh":140,"dur":0.15}
+            {"t":0.0,"type":"resize","dw":150,"dh":-80,"dur":0.2},
+            {"t":0.5,"type":"resize","dw":-90,"dh":140,"dur":0.15}
         ]}}"#,
     );
     let mut live_rt = new_runtime((1000.0, 700.0), 1.5);
@@ -190,9 +190,9 @@ fn live_inspect_resize_chained_batches_reanchor_each_gesture() {
     // Chained resize gestures inside a single batch.
     let batch1 = parse_input_events(
         r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"events":[
-            {"type":"resize","dw":100,"dh":50,"dur":0.2},
-            {"type":"resize","dw":-40,"dh":70,"dur":0.2},
-            {"type":"resize","dw":0,"dh":-120,"dur":0.1}
+            {"t":0.0,"type":"resize","dw":100,"dh":50,"dur":0.2},
+            {"t":0.5,"type":"resize","dw":-40,"dh":70,"dur":0.2},
+            {"t":1.0,"type":"resize","dw":0,"dh":-120,"dur":0.1}
         ]}}"#,
     );
     {
@@ -272,4 +272,21 @@ fn live_inspect_resize_clamps_bounds_handles_lazy_anchor_and_os_rounding() {
         rt_paced.core_mut().set_viewport((w.round(), h.round()), 1.0);
     }
     assert_eq!(rt_paced.core().window_viewport(), (1380.0, 880.0));
+
+    // 5. Overflowing f64->f32 infinity deltas still emit (0, 0) on step 0 to reset the anchor.
+    let overflow_events = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":10,"method":"input","params":{"type":"resize","dw":1e300,"dh":-1e300,"dur":0.1}}"#,
+    );
+    assert!(matches!(overflow_events.first().map(|e| &e.kind), Some(Kind::Resize(dw, dh)) if (*dw, *dh) == (0.0, 0.0)));
+    rt.core_mut().set_viewport((500.0, 400.0), 1.0);
+    inspect.resize_from = Some((123.0, 456.0));
+    let first_requested = {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        dispatch_inspect_window_batch(&mut adapter, 0, &overflow_events)
+            .expect("overflowing resize batch succeeds");
+        adapter.requested.first().copied()
+    };
+    assert_eq!(first_requested, Some((500.0, 400.0)));
+    assert_eq!(inspect.resize_from, Some((500.0, 400.0)));
+    assert_eq!(rt.core().window_viewport(), (MAX_RESIZE_DIMENSION, 1.0));
 }
