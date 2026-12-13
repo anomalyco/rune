@@ -355,3 +355,246 @@ fn runtime_titlebar_double_tap_respects_touch_and_mouse_slops() {
     assert_eq!(band_rt.take_titlebar_action(), None);
     band_rt.touch(4, TouchPhase::Ended, 145.0, 20.0, 1.12);
 }
+
+#[test]
+fn double_click_interval_exposes_to_cx_and_tx_and_invalidates_memos() {
+    assert!(std::mem::size_of::<crate::Tx>() <= 400, "Tx must remain <= 400 bytes");
+    let default_tx = crate::Tx::default();
+    assert!(default_tx.cold.is_none());
+    assert_eq!(default_tx.double_click_interval(), 0.5);
+    assert_eq!(default_tx.press_clicks(), 0);
+
+    #[derive(Default)]
+    struct State {
+        cx_seen: std::rc::Rc<std::cell::Cell<f64>>,
+        memo_builds: std::rc::Rc<std::cell::Cell<usize>>,
+        tx_intervals: Vec<f64>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        let interval = cx.double_click_interval();
+        s.cx_seen.set(interval);
+        let builds = s.memo_builds.clone();
+        col().size(160.0, 80.0).child(crate::memo("dci-memo", 0u32, move || {
+            builds.set(builds.get() + 1);
+            el().key("btn").size(120.0, 40.0).on_press(|s: &mut State, tx: &mut crate::Tx| {
+                s.tx_intervals.push(tx.double_click_interval());
+            })
+        }))
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (160.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.cx_seen.get(), 0.5);
+    assert_eq!(rt.state.memo_builds.get(), 1);
+    rt.update(|s, tx| s.tx_intervals.push(tx.double_click_interval()));
+    assert_eq!(rt.state.tx_intervals.pop(), Some(0.5));
+
+    // Re-setting the same interval is a no-op and does not rebuild memos.
+    assert!(!rt.core_mut().set_system_double_click_interval(0.5));
+    rt.frame(0.0);
+    assert_eq!(rt.state.memo_builds.get(), 1);
+
+    // Updating to a new finite positive interval invalidates memos and updates both Cx and Tx.
+    assert!(rt.core_mut().set_system_double_click_interval(0.3));
+    rt.frame(0.0);
+    assert_eq!(rt.state.cx_seen.get(), 0.3);
+    assert_eq!(rt.state.memo_builds.get(), 2);
+    rt.update(|s, tx| s.tx_intervals.push(tx.double_click_interval()));
+    assert_eq!(rt.state.tx_intervals.pop(), Some(0.3));
+    let (bx, by) = rt.find("btn").unwrap();
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.state.tx_intervals.pop(), Some(0.3));
+    assert!(!rt.core_mut().set_system_double_click_interval(0.3));
+    rt.frame(0.0);
+    assert_eq!(rt.state.memo_builds.get(), 2);
+
+    // Non-finite and non-positive values sanitize back to 0.5 s.
+    assert!(rt.core_mut().set_system_double_click_interval(f64::NAN));
+    rt.frame(0.0);
+    assert_eq!(rt.state.cx_seen.get(), 0.5);
+    assert_eq!(rt.state.memo_builds.get(), 3);
+    rt.update(|s, tx| s.tx_intervals.push(tx.double_click_interval()));
+    assert_eq!(rt.state.tx_intervals.pop(), Some(0.5));
+    assert!(!rt.core_mut().set_system_double_click_interval(0.0));
+    assert!(!rt.core_mut().set_system_double_click_interval(-0.25));
+    assert!(!rt.core_mut().set_system_double_click_interval(f64::INFINITY));
+}
+
+#[test]
+fn tx_press_clicks_counts_consecutive_pointer_presses_and_zeroes_non_pointer_handlers() {
+    #[derive(Default)]
+    struct State {
+        events: Vec<(&'static str, u32)>,
+        outside: Vec<(&'static str, u32)>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().size(320.0, 320.0).padding(8.0).gap(6.0)
+            .child(
+                el().key("btn").size(140.0, 36.0)
+                    .focusable(true).press_on_return()
+                    .on_press(|s: &mut State, tx: &mut crate::Tx| s.events.push(("press", tx.press_clicks())))
+                    .on_double_press(|s: &mut State, tx: &mut crate::Tx| s.events.push(("double", tx.press_clicks())))
+                    .on_middle_press(|s: &mut State, tx: &mut crate::Tx| s.events.push(("middle", tx.press_clicks())))
+                    .on_press_with(crate::Mods::ALT, |s: &mut State, tx: &mut crate::Tx| {
+                        s.events.push(("mod", tx.press_clicks()));
+                    })
+                    .on_hover_change(|s: &mut State, _, tx| s.outside.push(("hover", tx.press_clicks()))),
+            )
+            .child(
+                el().key("bg").size(140.0, 36.0)
+                    .on_background_press(|s: &mut State, tx: &mut crate::Tx| {
+                        s.events.push(("bg", tx.press_clicks()));
+                    }),
+            )
+            .child(
+                el().key("down").size(140.0, 36.0)
+                    .press_on_down()
+                    .on_press(|s: &mut State, tx: &mut crate::Tx| s.events.push(("down", tx.press_clicks()))),
+            )
+            .child(
+                el().key("sec").size(140.0, 36.0)
+                    .focusable(true)
+                    .on_secondary_press(|s: &mut State, _, tx| s.events.push(("sec", tx.press_clicks())))
+                    .on_drag(|s: &mut State, _, tx| s.outside.push(("drag", tx.press_clicks()))),
+            )
+            .child(
+                crate::el::text("Click guide here")
+                    .key("doc")
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .link(crate::Link::new(6..11, "guide"))
+                    .on_link(|s: &mut State, _, tx| s.events.push(("link", tx.press_clicks())))
+                    .on_link_secondary(|s: &mut State, _, _, tx| s.events.push(("link_sec", tx.press_clicks()))),
+            )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (320.0, 320.0), Env::new(true, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.core_mut().set_system_double_click_interval(0.3);
+    rt.frame(0.0);
+
+    let btn = rt.find("btn").unwrap();
+    let bg = rt.find("bg").unwrap();
+    let down = rt.find("down").unwrap();
+    let sec = rt.find("sec").unwrap();
+    let link = rt.core().find_link("guide").unwrap();
+
+    // 1. on_press + on_double_press count 1, 2 (plus double=2), 3, then expire to 1.
+    mouse_click(&mut rt, btn, 0.0);
+    mouse_click(&mut rt, btn, 0.1);
+    mouse_click(&mut rt, btn, 0.2);
+    mouse_click(&mut rt, btn, 0.8);
+    assert_eq!(rt.state.events, [("press", 1), ("press", 2), ("double", 2), ("press", 3), ("press", 1)]);
+    rt.state.events.clear();
+
+    // 2. on_background_press counts 1, 2, 3.
+    mouse_click(&mut rt, bg, 1.5);
+    mouse_click(&mut rt, bg, 1.6);
+    mouse_click(&mut rt, bg, 1.7);
+    assert_eq!(rt.state.events, [("bg", 1), ("bg", 2), ("bg", 3)]);
+    rt.state.events.clear();
+
+    // 3. press_on_down counts 1, 2 at down time.
+    for t in [2.5, 2.6] {
+        rt.frame.test_clock_mut().unwrap().seek(t);
+        rt.pointer_move(down.0, down.1);
+        rt.pointer_down(down.0, down.1);
+        rt.frame(0.0);
+        rt.pointer_up(down.0, down.1);
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.events, [("down", 1), ("down", 2)]);
+    rt.state.events.clear();
+
+    // 4. on_middle_press counts 1, 2.
+    for t in [3.5, 3.6] {
+        rt.frame.test_clock_mut().unwrap().seek(t);
+        rt.button_down(btn.0, btn.1, PointerButton::Middle);
+        rt.button_up(btn.0, btn.1, PointerButton::Middle);
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.events, [("middle", 1), ("middle", 2)]);
+    rt.state.events.clear();
+
+    // 5. on_press_with counts 1, 2 on consecutive Alt+clicks.
+    for t in [4.5, 4.6] {
+        rt.frame.test_clock_mut().unwrap().seek(t);
+        rt.physical_input(crate::PhysicalInput::Modifiers(crate::Mods::ALT));
+        rt.pointer_move(btn.0, btn.1);
+        rt.pointer_down(btn.0, btn.1);
+        rt.pointer_up(btn.0, btn.1);
+        rt.physical_input(crate::PhysicalInput::Modifiers(crate::Mods::NONE));
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.events, [("mod", 1), ("mod", 2)]);
+    rt.state.events.clear();
+
+    // 6. on_secondary_press counts 1, 2 for mouse; touch secondary reports 1 and resets mouse run.
+    for t in [5.5, 5.6] {
+        rt.frame.test_clock_mut().unwrap().seek(t);
+        rt.secondary_down(sec.0, sec.1);
+        rt.secondary_up(sec.0, sec.1);
+        rt.frame(0.0);
+    }
+    rt.frame.test_clock_mut().unwrap().seek(5.7);
+    rt.core_mut().secondary_down_touch(sec.0, sec.1);
+    rt.secondary_up(sec.0, sec.1);
+    rt.frame(0.0);
+    rt.frame.test_clock_mut().unwrap().seek(5.75);
+    rt.secondary_down(sec.0, sec.1);
+    rt.secondary_up(sec.0, sec.1);
+    rt.frame(0.0);
+    assert_eq!(rt.state.events, [("sec", 1), ("sec", 2), ("sec", 1), ("sec", 1)]);
+    rt.state.events.clear();
+
+    // 7. on_link and on_link_secondary count consecutive clicks on the link.
+    mouse_click(&mut rt, link, 6.5);
+    mouse_click(&mut rt, link, 6.6);
+    for t in [6.7, 6.75] {
+        rt.frame.test_clock_mut().unwrap().seek(t);
+        rt.secondary_down(link.0, link.1);
+        rt.secondary_up(link.0, link.1);
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.events, [("link", 1), ("link", 2), ("link_sec", 1), ("link_sec", 2)]);
+    rt.state.events.clear();
+
+    // 8. Keyboard, assistive technology, and outside press handlers all report press_clicks() == 0.
+    rt.update(|s, tx| {
+        s.outside.push(("update", tx.press_clicks()));
+        tx.focus("btn", true);
+    });
+    rt.frame(0.0);
+    rt.key(crate::KeyEvent { key: crate::Key::Text(" ".into()), mods: crate::Mods::default() });
+    rt.frame(0.0);
+    rt.key(crate::KeyEvent { key: crate::Key::Enter, mods: crate::Mods::default() });
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.focus("sec", true));
+    rt.frame(0.0);
+    rt.key(crate::KeyEvent { key: crate::Key::ContextMenu, mods: crate::Mods::default() });
+    rt.frame(0.0);
+
+    let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
+    let doc_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
+    rt.core_mut().queue_a11y_press(btn_path.to_string());
+    rt.core_mut().queue_a11y_link(doc_path.to_string(), 0);
+    assert!(rt.accessibility_action("sec", accesskit::Action::ShowContextMenu, None));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.events,
+        [("press", 0), ("press", 0), ("sec", 0), ("press", 0), ("link", 0), ("sec", 0)]
+    );
+
+    // Drag on `sec` sees press_clicks() == 0 (it uses Drag::clicks instead).
+    mouse_click(&mut rt, sec, 8.0);
+    assert!(!rt.state.outside.is_empty());
+    assert!(
+        rt.state.outside.iter().all(|&(_, clicks)| clicks == 0),
+        "non-press handlers must see press_clicks() == 0: {:?}",
+        rt.state.outside
+    );
+}

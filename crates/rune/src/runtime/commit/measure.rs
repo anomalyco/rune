@@ -231,6 +231,7 @@ impl Measurement<'_> {
             system_languages: self.system_languages.clone(),
             system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
+            double_click_interval: self.double_click_interval,
             pointer_locked: self.pointer_locked,
             pointer_mode: self.pointer_mode,
             reduced_motion: self.system_reduced_motion,

@@ -80,7 +80,7 @@ impl OverlayCore {
                     rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
                     let has_contrast = rt.system_contrast().is_some();
                     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
-                    rt.double_click_interval = crate::platform::preferences::double_click_interval();
+                    rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
                     rt.set_system_caret_blink(crate::platform::caret_blink::current());
                     rt.sync_os_hour_cycle(crate::platform::hour_cycle::cached());
                 }
