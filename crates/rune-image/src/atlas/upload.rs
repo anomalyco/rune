@@ -54,6 +54,14 @@ enum UploadLiveOutcome {
     RgbaGpuOnlyReloadNeeded(Arc<FrameInner>),
 }
 
+struct PageReadback {
+    rgba: Vec<u8>,
+    missing_slots: Vec<crate::slots::SlotKey>,
+    deferred_gpu_only: Vec<([u32; 4], crate::shelf::DeferredGpuOnlyTarget)>,
+    decoded_reloads: Vec<Arc<GpuOnlyImage>>,
+    pixel_reloads: Vec<Arc<FrameInner>>,
+}
+
 /// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
 pub(super) struct AnimTrack {
     pub(super) start: f64,
@@ -245,9 +253,37 @@ impl ImageAtlas {
                                 self.request_standalone_reload(index);
                             }
                         } else {
-                            let buf = self.read_page_rgba(index);
-                            *self.pages[index].data_mut() = buf;
-                            self.request_reload_missing_gpu_only_slots(index);
+                            let rb = self.read_page_rgba_tracked(index);
+                            let had_pending = !self.pages[index].pending.is_empty();
+                            let any_missing = !rb.missing_slots.is_empty();
+                            {
+                                let page = &mut self.pages[index];
+                                *page.data_mut() = rb.rgba;
+                                page.pending.clear();
+                                if had_pending && page.dirty.is_none() {
+                                    page.dirty = Some((0, page.height));
+                                }
+                                for (slot_rect, target) in rb.deferred_gpu_only {
+                                    page.record_deferred_gpu_only(slot_rect, target);
+                                }
+                                if any_missing {
+                                    page.full_upload = true;
+                                    page.gpu_uploaded = false;
+                                    page.dirty = Some((0, page.height));
+                                }
+                            }
+                            for key in rb.missing_slots {
+                                if let Some(slot) = self.slots.get_mut(&key) {
+                                    slot.generation = 0;
+                                }
+                            }
+                            if any_missing {
+                                self.mark_page_dirty(index);
+                            }
+                            for handle in rb.decoded_reloads {
+                                handle.request_reload();
+                            }
+                            Self::notify_gpu_only_reloads(rb.pixel_reloads);
                         }
                     }
                 }
@@ -315,41 +351,6 @@ impl ImageAtlas {
         for inner in inners {
             inner.request_gpu_only_reload();
         }
-    }
-
-    fn request_reload_missing_gpu_only_slots(&mut self, page_index: usize) {
-        let mut pixel_reloads = Vec::new();
-        for slot in self.slots.values_mut() {
-            if slot.page != page_index {
-                continue;
-            }
-            let Some(inner) = slot.live.upgrade() else { continue };
-            enum Missing {
-                None,
-                Decoded(Arc<GpuOnlyImage>),
-                Pixels,
-            }
-            let missing = {
-                let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-                match &frame.data {
-                    FrameData::GpuOnly { handle, decoded: None } => Missing::Decoded(Arc::clone(handle)),
-                    FrameData::RgbaGpuOnly { bytes: None, .. } => Missing::Pixels,
-                    _ => Missing::None,
-                }
-            };
-            match missing {
-                Missing::None => {}
-                Missing::Decoded(handle) => {
-                    slot.generation = 0;
-                    handle.request_reload();
-                }
-                Missing::Pixels => {
-                    slot.generation = 0;
-                    pixel_reloads.push(inner);
-                }
-            }
-        }
-        Self::notify_gpu_only_reloads(pixel_reloads);
     }
 
     /// Clears pending upload state on an inactive or oversized page.
@@ -508,7 +509,25 @@ impl ImageAtlas {
         if page.is_block() { return self.read_block_page_rgba(index); }
         if page.is_standalone_rgba() { return self.read_standalone_page_rgba(index); }
         if !page.data().is_empty() { return page.data().to_vec(); }
+        let rb = self.read_page_rgba_tracked(index);
+        for handle in rb.decoded_reloads {
+            handle.request_reload();
+        }
+        Self::notify_gpu_only_reloads(rb.pixel_reloads);
+        rb.rgba
+    }
+
+    /// Reconstructs an active shelf/raw page with `data().is_empty()` while recording every slot
+    /// whose `gpu_only` CPU bytes were already released and every resident `gpu_only` buffer copied
+    /// into the reconstructed page so callers can invalidate missing slots and preserve deferred
+    /// CPU-release tracking without being fooled by synchronous `on_reload` callbacks.
+    fn read_page_rgba_tracked(&self, index: usize) -> PageReadback {
+        let page = &self.pages[index];
         let mut out = vec![0u8; page.pixel_bytes()];
+        let mut missing_slots = Vec::new();
+        let mut deferred_gpu_only = Vec::new();
+        let mut decoded_reloads = Vec::new();
+        let mut pixel_reloads = Vec::new();
         let stride = page.width as usize * 4;
         let blit = |out: &mut [u8], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]| {
             let row_bytes = w as usize * 4;
@@ -518,19 +537,46 @@ impl ImageAtlas {
                 out[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
             }
         };
-        let mut copy_slot = |slot: &Slot, level: usize| {
+        let mut copy_slot = |key: crate::slots::SlotKey, slot: &Slot| {
             if slot.page == index && slot.x + slot.w <= page.width && slot.y + slot.h <= page.height
                 && !page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h))
             {
-                self.with_live_slot_bytes(slot, level, |b| blit(&mut out, slot.x, slot.y, slot.w, slot.h, b));
+                match Self::read_live_slot(slot, key.1, false, |b| blit(&mut out, slot.x, slot.y, slot.w, slot.h, b)) {
+                    LiveSlotResult::GpuOnlyMissing(handle) => {
+                        missing_slots.push(key);
+                        decoded_reloads.push(handle);
+                    }
+                    LiveSlotResult::RgbaGpuOnlyMissing(inner) => {
+                        missing_slots.push(key);
+                        pixel_reloads.push(inner);
+                    }
+                    LiveSlotResult::GpuOnlyUploaded(handle, decoded, _) => {
+                        deferred_gpu_only.push((
+                            [slot.x, slot.y, slot.w, slot.h],
+                            crate::shelf::DeferredGpuOnlyTarget::Decoded {
+                                handle,
+                                decoded: Arc::downgrade(&decoded),
+                            },
+                        ));
+                    }
+                    LiveSlotResult::RgbaGpuOnlyUploaded(rgba, _) => {
+                        deferred_gpu_only.push((
+                            [slot.x, slot.y, slot.w, slot.h],
+                            crate::shelf::DeferredGpuOnlyTarget::Pixels(Arc::downgrade(&rgba)),
+                        ));
+                    }
+                    LiveSlotResult::None => {}
+                    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                    LiveSlotResult::StreamFallbackFrame(_) => {}
+                }
             }
         };
         if self.gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image() {
-            for &key @ (_, level) in &self.unmanaged_slots {
-                if let Some(slot) = self.slots.get(&key) { copy_slot(slot, level); }
+            for &key in &self.unmanaged_slots {
+                if let Some(slot) = self.slots.get(&key) { copy_slot(key, slot); }
             }
         } else {
-            for (&(_, level), slot) in self.slots.iter() { copy_slot(slot, level); }
+            for (&key, slot) in self.slots.iter() { copy_slot(key, slot); }
         }
         for p in &page.pending {
             if p.data.is_patch()
@@ -542,17 +588,27 @@ impl ImageAtlas {
                 && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
             {
                 blit(&mut out, p.x, p.y, p.w, p.h, bytes);
+                match &p.data {
+                    crate::shelf::PendingData::Frame(FrameData::GpuOnly { handle, decoded: Some(decoded) }) => {
+                        deferred_gpu_only.push((
+                            [p.slot_x, p.slot_y, p.slot_w, p.slot_h],
+                            crate::shelf::DeferredGpuOnlyTarget::Decoded {
+                                handle: Arc::clone(handle),
+                                decoded: Arc::downgrade(decoded),
+                            },
+                        ));
+                    }
+                    crate::shelf::PendingData::Frame(FrameData::RgbaGpuOnly { bytes: Some(rgba), .. }) => {
+                        deferred_gpu_only.push((
+                            [p.slot_x, p.slot_y, p.slot_w, p.slot_h],
+                            crate::shelf::DeferredGpuOnlyTarget::Pixels(Arc::downgrade(rgba)),
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
-        out
-    }
-
-    fn with_live_slot_bytes(&self, slot: &Slot, level: usize, f: impl FnOnce(&[u8])) {
-        match Self::read_live_slot(slot, level, false, f) {
-            LiveSlotResult::GpuOnlyMissing(handle) => handle.request_reload(),
-            LiveSlotResult::RgbaGpuOnlyMissing(inner) => inner.request_gpu_only_reload(),
-            _ => {}
-        }
+        PageReadback { rgba: out, missing_slots, deferred_gpu_only, decoded_reloads, pixel_reloads }
     }
 
     #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables, unused_assignments))]
@@ -595,9 +651,7 @@ impl ImageAtlas {
                 UploadLiveOutcome::GpuOnlyReloadNeeded
             }
             LiveSlotResult::RgbaGpuOnlyUploaded(rgba, frame_gen) => {
-                if slot.generation == 0 {
-                    slot.generation = frame_gen;
-                }
+                slot.generation = frame_gen;
                 UploadLiveOutcome::RgbaGpuOnlyUploaded(rgba)
             }
             LiveSlotResult::RgbaGpuOnlyMissing(inner) => {

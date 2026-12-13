@@ -682,7 +682,7 @@ fn cpu_painter_gpu_only_pixels_retains_on_cpu_backing_and_recovers_after_gpu_rel
     let gpu_px = Pixels::from_rgba_gpu_only(16, 16, [200, 40, 60, 255].repeat(16 * 16));
     let reloads = Arc::new(AtomicUsize::new(0));
     let reloads_cb = Arc::clone(&reloads);
-    gpu_px.on_reload(move || {
+    gpu_px.on_reload(move |_| {
         reloads_cb.fetch_add(1, Ordering::SeqCst);
     });
     let mut gpu_images = ImageAtlas::default();

@@ -138,7 +138,7 @@ impl Pixels {
                 opaque: false,
             }
         };
-        self.publish_gpu_only_rgba(width, height, gamut, data);
+        self.publish_gpu_only_rgba(width, height, data);
     }
 
     /// Replaces the image with a shared straight-alpha sRGB RGBA8 buffer (`width * height * 4`
@@ -172,35 +172,18 @@ impl Pixels {
                 opaque: false,
             }
         };
-        self.publish_gpu_only_rgba(width, height, gamut, data);
+        self.publish_gpu_only_rgba(width, height, data);
     }
 
-    fn publish_gpu_only_rgba(
-        &self,
-        width: u32,
-        height: u32,
-        gamut: ColorGamut,
-        data: FrameData,
-    ) {
+    fn publish_gpu_only_rgba(&self, width: u32, height: u32, data: FrameData) {
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
-            let is_resupply = !matches!(data, FrameData::Empty)
-                && frame.reload_episode
-                && frame.width == width
-                && frame.height == height
-                && matches!(
-                    frame.data,
-                    FrameData::RgbaGpuOnly { bytes: None, gamut: prev_gamut, opaque: false }
-                        if prev_gamut == gamut
-                );
             frame.clear_reload();
             self.inner.gpu_only_released.store(false, Ordering::Release);
-            if !is_resupply {
-                frame.width = width;
-                frame.height = height;
-                frame.bump_full(&self.inner.generation);
-            }
+            frame.width = width;
+            frame.height = height;
+            frame.bump_full(&self.inner.generation);
             std::mem::replace(&mut frame.data, data)
         };
         drop(replaced);
@@ -265,10 +248,10 @@ impl Pixels {
                 && let Some(slot) = Arc::get_mut(arc)
             {
                 self.advance_ticket();
-                frame.clear_reload();
-                self.inner.gpu_only_released.store(false, Ordering::Release);
                 let old = std::mem::replace(slot, rgba);
                 *stored_gamut = gamut;
+                frame.clear_reload();
+                self.inner.gpu_only_released.store(false, Ordering::Release);
                 frame.width = width;
                 frame.height = height;
                 frame.bump_full(&self.inner.generation);

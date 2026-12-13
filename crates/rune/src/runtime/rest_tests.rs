@@ -967,7 +967,7 @@ fn release_hidden_triggers_reload_for_released_gpu_only_pixels() {
     let px = Pixels::from_rgba_gpu_only(32, 16, [40, 120, 220, 255].repeat(32 * 16));
     let reloads = Arc::new(AtomicUsize::new(0));
     let reloads_cb = Arc::clone(&reloads);
-    px.on_reload(move || {
+    px.on_reload(move |_| {
         reloads_cb.fetch_add(1, Ordering::SeqCst);
     });
     let mut rt = Runtime::new(

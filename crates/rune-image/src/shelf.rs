@@ -492,7 +492,7 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
-    fn push_deferred_gpu_only(&mut self, slot: [u32; 4], target: DeferredGpuOnlyTarget) {
+    pub(crate) fn record_deferred_gpu_only(&mut self, slot: [u32; 4], target: DeferredGpuOnlyTarget) {
         let [x, y, w, h] = slot;
         self.deferred_gpu_only_releases.retain(|e| {
             e.is_alive() && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
@@ -508,7 +508,7 @@ impl ImagePage {
         handle: &std::sync::Arc<crate::GpuOnlyImage>,
         decoded: &std::sync::Arc<crate::Decoded>,
     ) {
-        self.push_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Decoded {
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Decoded {
             handle: std::sync::Arc::clone(handle),
             decoded: std::sync::Arc::downgrade(decoded),
         });
@@ -519,7 +519,7 @@ impl ImagePage {
         slot: [u32; 4],
         bytes: &std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>,
     ) {
-        self.push_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Pixels(std::sync::Arc::downgrade(bytes)));
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Pixels(std::sync::Arc::downgrade(bytes)));
     }
 
     pub(crate) fn mark_deferred_gpu_only_uploaded(&mut self, y0: u32, y1: u32) {

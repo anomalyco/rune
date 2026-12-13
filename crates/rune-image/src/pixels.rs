@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex};
 
 pub mod convert;
 mod dirty;
+mod gpu_only;
 mod update;
 
 pub use convert::*;
 pub(crate) use dirty::{DirtyHistory, clip_rects, copy_subrects, extract_subrect, rect_contains};
+pub(crate) use gpu_only::GpuOnlyRgbaBytes;
 pub use crate::atlas::*;
 use crate::ColorGamut;
 #[cfg(test)]
@@ -23,56 +25,7 @@ use crate::place::{SurfaceFit, SurfacePlace};
 /// most two RGBA buffers: the current frame in `Frame` plus one in-flight snapshot held on
 /// `place_at`'s stack when `set` runs concurrently (any further `set` drops the uncopied
 /// intermediate frame immediately, and the snapshot drops before `place_at` returns).
-enum GpuOnlyRgbaStorage {
-    Owned(Vec<u8>),
-    Shared(Arc<[u8]>),
-}
-
-/// Resident CPU straight-alpha RGBA8 buffer for a GPU-only [`Pixels`] frame. Tracks its retained
-/// CPU bytes against [`crate::IMAGE_CACHES_GAUGE`] until dropped after GPU upload, and holds a
-/// weak back-reference to its owning [`FrameInner`] so upload completion releases only the exact
-/// uploaded allocation.
-pub(crate) struct GpuOnlyRgbaBytes {
-    buf: GpuOnlyRgbaStorage,
-    owner: std::sync::Weak<FrameInner>,
-    _lease: procwatch::Lease,
-}
-
-impl GpuOnlyRgbaBytes {
-    pub(crate) fn from_vec(rgba: Vec<u8>, owner: std::sync::Weak<FrameInner>) -> Arc<Self> {
-        let lease = crate::IMAGE_CACHES_GAUGE.track(rgba.len());
-        Arc::new(Self {
-            buf: GpuOnlyRgbaStorage::Owned(rgba),
-            owner,
-            _lease: lease,
-        })
-    }
-
-    pub(crate) fn from_shared(rgba: Arc<[u8]>, owner: std::sync::Weak<FrameInner>) -> Arc<Self> {
-        let lease = crate::IMAGE_CACHES_GAUGE.track(rgba.len());
-        Arc::new(Self {
-            buf: GpuOnlyRgbaStorage::Shared(rgba),
-            owner,
-            _lease: lease,
-        })
-    }
-
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match &self.buf {
-            GpuOnlyRgbaStorage::Owned(v) => v.as_slice(),
-            GpuOnlyRgbaStorage::Shared(s) => s.as_ref(),
-        }
-    }
-
-    /// Drops this uploaded buffer from its owning [`Pixels`] handle if that handle still points to
-    /// this exact allocation, freeing the CPU bytes and gauge lease outside locks.
-    pub(crate) fn release(self: &Arc<Self>) {
-        if let Some(inner) = self.owner.upgrade() {
-            inner.release_gpu_only_rgba(self);
-        }
-    }
-}
+type ReloadCallback = (Arc<dyn Fn(&Pixels) + Send + Sync>, std::sync::Weak<rune_core::live::Source>);
 
 #[derive(Clone)]
 pub(crate) enum FrameData {
@@ -156,7 +109,7 @@ pub(crate) struct Frame {
     pub(crate) dirty: DirtyHistory,
     pub(crate) reload_requested: bool,
     pub(crate) reload_episode: bool,
-    pub(crate) on_reload: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) on_reload: Option<ReloadCallback>,
 }
 
 impl Frame {
@@ -235,10 +188,10 @@ impl FrameInner {
         drop(dropped);
     }
 
-    /// Latches `reload_requested` and invokes `on_reload` at most once per release/eviction
-    /// episode, strictly outside all internal locks.
-    pub(crate) fn request_gpu_only_reload(&self) {
-        let cb = {
+    /// Latches `reload_requested` and invokes `on_reload` with a borrowed `&Pixels` handle at most
+    /// once per release/eviction episode, strictly outside all internal locks.
+    pub(crate) fn request_gpu_only_reload(self: &Arc<Self>) {
+        let cb_and_source = {
             let mut frame = self.frame.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(frame.data, FrameData::RgbaGpuOnly { bytes: None, .. })
                 || frame.reload_episode
@@ -247,10 +200,19 @@ impl FrameInner {
             }
             frame.reload_requested = true;
             frame.reload_episode = true;
-            frame.on_reload.clone()
+            frame.on_reload.as_ref().map(|(cb, src)| (Arc::clone(cb), src.upgrade()))
         };
-        if let Some(cb) = cb {
-            cb();
+        if let Some((cb, Some(source))) = cb_and_source {
+            let handle = Pixels {
+                id: self.source_id,
+                inner: Arc::clone(self),
+                source,
+                url: None,
+                srcset: None,
+                keep: None,
+                control: None,
+            };
+            cb(&handle);
         }
     }
 }
@@ -433,14 +395,15 @@ impl Pixels {
     /// GPU-only handle's CPU pixels again (device loss, hide/wake, unshown slot eviction, shelf
     /// compaction, or a second window's atlas cache miss).
     ///
-    /// Invoked strictly outside all internal locks, so `cb` may call [`Pixels::set_gpu_only`],
-    /// [`Pixels::set_shared_gpu_only`], [`Pixels::needs_reload`], or
-    /// [`Pixels::take_reload_requested`] without deadlocking. Replaces any previously registered
-    /// callback.
-    pub fn on_reload(&self, cb: impl Fn() + Send + Sync + 'static) {
+    /// Receives a borrowed `&Pixels` handle to this image and runs strictly outside all internal
+    /// locks, so `cb` may call [`Pixels::set_gpu_only`], [`Pixels::set_shared_gpu_only`],
+    /// [`Pixels::needs_reload`], or [`Pixels::take_reload_requested`] directly without capturing a
+    /// strong `Pixels` clone (avoiding reference cycles) and without deadlocking. Replaces any
+    /// previously registered callback.
+    pub fn on_reload(&self, cb: impl Fn(&Pixels) + Send + Sync + 'static) {
         let prev = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            frame.on_reload.replace(Arc::new(cb))
+            frame.on_reload.replace((Arc::new(cb), Arc::downgrade(&self.source)))
         };
         drop(prev);
     }
@@ -689,7 +652,7 @@ impl Pixels {
     #[cfg(test)]
     pub(crate) fn gpu_only_lease_bytes(&self) -> usize {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
-            FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } => rgba._lease.bytes(),
+            FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } => rgba.leased_bytes(),
             _ => 0,
         }
     }
