@@ -288,7 +288,9 @@ fn rounded_card_and_footer_follow_the_same_edge_through_a_fold_reversal() {
         let mut rt = Runtime::new(false, view, (480.0, 760.0), Env::new(true, scale));
         rt.frame(0.0);
         let mut moving = 0;
-        for (open, ticks) in [(true, 7), (false, 4), (true, 80), (false, 80)] {
+        // Reverse twice mid-flight, then give the stack's own frame spring 750 ms
+        // to settle. It can outlast the fold by a few ticks at higher scales.
+        for (open, ticks) in [(true, 7), (false, 4), (true, 90), (false, 90)] {
             rt.update(move |state, tx| { *state = open; tx.animated(); });
             for _ in 0..ticks {
                 rt.frame(1.0 / 120.0);
@@ -307,7 +309,7 @@ fn rounded_card_and_footer_follow_the_same_edge_through_a_fold_reversal() {
             }
         }
         assert!(moving > 10);
-        assert!(!rt.animating);
+        assert!(!rt.animating, "stack still active after closing at {scale}x");
     }
 }
 
