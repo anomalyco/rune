@@ -643,6 +643,63 @@ fn peer_disabling_multiprocess_clears_remote_and_emits_local() {
     assert_eq!(peer.mode(), PeerMode::SingleProcess);
 }
 
+#[test]
+fn dot_badge_emits_zero_count_not_visible_and_preserves_progress() {
+    let dot_only = LauncherEntryState::from_taskbar(&Taskbar::new().dot("Unread messages"));
+    assert_eq!(dot_only, LauncherEntryState::EMPTY);
+    assert_eq!(
+        dot_only.encode_properties(),
+        [
+            ("count", LauncherValue::I64(0)),
+            ("count-visible", LauncherValue::Bool(false)),
+            ("progress", LauncherValue::F64(0.0)),
+            ("progress-visible", LauncherValue::Bool(false)),
+            ("urgent", LauncherValue::Bool(false)),
+        ]
+    );
+
+    let dot_with_progress = LauncherEntryState::from_taskbar(
+        &Taskbar::new().dot("Unread").progress(TaskbarProgress::Paused),
+    );
+    assert_eq!(
+        dot_with_progress.encode_properties(),
+        [
+            ("count", LauncherValue::I64(0)),
+            ("count-visible", LauncherValue::Bool(false)),
+            ("progress", LauncherValue::F64(1.0)),
+            ("progress-visible", LauncherValue::Bool(true)),
+            ("urgent", LauncherValue::Bool(false)),
+        ]
+    );
+
+    // In WindowAggregator, a fresh dot-only window stays lazy, switching from a count to a dot
+    // clears count-visible cleanly, and a dot window adds 0 alongside a counted window.
+    let proc_id = Some("com.example.Chat");
+    let mut agg = WindowAggregator::default();
+    assert!(agg.set(1, &Taskbar::new().dot("Unread"), proc_id).is_empty());
+    assert_eq!(
+        agg.set(1, &Taskbar::new().badge(3, "3 mentions"), proc_id),
+        vec![LauncherUpdate {
+            desktop_id: "com.example.Chat".into(),
+            state: LauncherEntryState { count: 3, progress: TaskbarProgress::None, urgent: false },
+        }]
+    );
+    assert_eq!(
+        agg.set(1, &Taskbar::new().dot("Unread"), proc_id),
+        vec![LauncherUpdate {
+            desktop_id: "com.example.Chat".into(),
+            state: LauncherEntryState::EMPTY,
+        }]
+    );
+    assert_eq!(
+        agg.set(2, &Taskbar::new().badge(4, "4 mentions"), proc_id),
+        vec![LauncherUpdate {
+            desktop_id: "com.example.Chat".into(),
+            state: LauncherEntryState { count: 4, progress: TaskbarProgress::None, urgent: false },
+        }]
+    );
+}
+
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn zbus_update_signal_wire_encoding_and_names() {

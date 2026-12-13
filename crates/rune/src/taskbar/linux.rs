@@ -63,6 +63,10 @@ impl LauncherEntryState {
     };
 
     /// Builds a single-window launcher state from Rune's [`Taskbar`].
+    ///
+    /// Unity `LauncherEntry` only supports integer counts (`count` / `count-visible`) and has no
+    /// unnumbered dot badge; [`Taskbar::dot`] therefore contributes `count = 0`
+    /// (`count-visible = false`) rather than synthesizing `1`.
     pub(crate) fn from_taskbar(state: &Taskbar) -> Self {
         let progress = state.shown_progress();
         Self {

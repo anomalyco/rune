@@ -1,90 +1,136 @@
 //! macOS Dock icon badge state machine and single `NSDockTile` writer.
 //!
-//! Both per-window counts ([`crate::WindowHandle::set_taskbar`]) and the app-wide override
-//! ([`crate::taskbar::set_app_badge`]) flow through [`DockBadgeState`] so opening, updating, or
-//! closing a window can never overwrite an active app-wide override, and clearing the override
-//! restores the live per-window saturating aggregate immediately.
+//! Both per-window badges ([`crate::WindowHandle::set_taskbar`]) and the app-wide override
+//! ([`crate::taskbar::set_badge`] / [`crate::taskbar::set_app_badge`]) flow through
+//! [`DockBadgeState`] so opening, updating, or closing a window can never overwrite an active
+//! app-wide override, switching between counts and a dot writes the new label in a single
+//! `setBadgeLabel:` call with no cleared intermediate frame, and clearing the override restores
+//! the live per-window aggregate immediately.
 
 use std::collections::HashMap;
 
-/// Formats a resolved Dock badge count for `NSDockTile.badgeLabel`:
-/// `None` clears the badge (`0`), and `Some(n.to_string())` displays `n`.
-pub(crate) fn badge_label_for(count: u32) -> Option<String> {
-    (count > 0).then(|| count.to_string())
+use crate::taskbar::AppBadge;
+
+/// Unicode bullet (`U+2022`) displayed on `NSDockTile.badgeLabel` for [`AppBadge::Dot`].
+pub(crate) const DOT_BADGE_LABEL: &str = "•";
+
+/// Normalizes `Some(AppBadge::Count(0))` to `None`.
+pub(crate) const fn normalize_badge(badge: Option<AppBadge>) -> Option<AppBadge> {
+    match badge {
+        Some(AppBadge::Count(0)) | None => None,
+        Some(other) => Some(other),
+    }
+}
+
+/// Formats a resolved Dock badge for `NSDockTile.badgeLabel`:
+/// - `None` or `Some(AppBadge::Count(0))` clears the badge (`None`).
+/// - `Some(AppBadge::Count(n))` (`n > 0`) displays `n.to_string()`.
+/// - `Some(AppBadge::Dot)` displays `"•"` (`U+2022`).
+pub(crate) fn badge_label_for(badge: Option<AppBadge>) -> Option<String> {
+    match normalize_badge(badge) {
+        None => None,
+        Some(AppBadge::Count(count)) => Some(count.to_string()),
+        Some(AppBadge::Dot) => Some(DOT_BADGE_LABEL.to_owned()),
+    }
 }
 
 /// Pure badge-resolution state machine backing macOS's single Dock badge writer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DockBadgeState {
-    /// Non-zero per-window counts keyed by `u64::from(WindowId)`.
-    windows: HashMap<u64, u32>,
-    /// Optional app-wide override (`Some(0)` hides; `Some(n)` shows `n`; `None` uses aggregate).
-    app_override: Option<u32>,
+    /// Active normalized per-window badges (`Count(n > 0)` or `Dot`), keyed by `u64::from(WindowId)`.
+    windows: HashMap<u64, AppBadge>,
+    /// Optional app-wide override (`Some(Count(0))` hides; `Some(Count(n))` shows `n`;
+    /// `Some(Dot)` shows `"•"`; `None` uses the live window aggregate).
+    app_override: Option<AppBadge>,
 }
 
 impl DockBadgeState {
-    /// Saturating sum of all live per-window counts.
-    pub(crate) fn window_aggregate(&self) -> u32 {
-        self.windows
-            .values()
-            .copied()
-            .fold(0u32, u32::saturating_add)
+    /// Aggregates all live per-window badges: a positive saturating sum (`Count(n > 0)`) takes
+    /// precedence over `Dot`, which takes precedence over `None`.
+    pub(crate) fn window_aggregate(&self) -> Option<AppBadge> {
+        let mut sum = 0u32;
+        let mut has_dot = false;
+        for &badge in self.windows.values() {
+            match badge {
+                AppBadge::Count(n) => sum = sum.saturating_add(n),
+                AppBadge::Dot => has_dot = true,
+            }
+        }
+        if sum > 0 {
+            Some(AppBadge::Count(sum))
+        } else if has_dot {
+            Some(AppBadge::Dot)
+        } else {
+            None
+        }
     }
 
-    /// Effective count currently owned by the Dock icon.
-    pub(crate) fn effective_count(&self) -> u32 {
-        self.app_override.unwrap_or_else(|| self.window_aggregate())
+    /// Effective normalized badge currently owned by the Dock icon (`Count(0)` is normalized to
+    /// `None`).
+    pub(crate) fn effective_badge(&self) -> Option<AppBadge> {
+        match self.app_override {
+            Some(override_badge) => normalize_badge(Some(override_badge)),
+            None => self.window_aggregate(),
+        }
     }
 
     /// Active app-wide override, if any.
     #[cfg(test)]
-    pub(crate) fn app_override(&self) -> Option<u32> {
+    pub(crate) fn app_override(&self) -> Option<AppBadge> {
         self.app_override
     }
 
-    /// Sets or clears (`0`) a window's badge contribution.
+    /// Sets or clears (`None` / `Some(AppBadge::Count(0))`) a window's badge contribution.
     ///
-    /// Returns `Some(effective_count)` when no app-wide override is active so the writer updates
-    /// `NSDockTile`, or `None` when an app-wide override owns the Dock badge and must not be
-    /// overwritten.
-    pub(crate) fn set_window_count(&mut self, window_id: u64, count: u32) -> Option<u32> {
-        if count == 0 {
-            self.windows.remove(&window_id);
-        } else {
-            self.windows.insert(window_id, count);
+    /// Returns `Some(effective_badge)` when no app-wide override is active and the resolved Dock
+    /// badge changed so the writer updates `NSDockTile` in a single `setBadgeLabel:` call, or
+    /// `None` when an app-wide override owns the Dock badge or the resolved badge did not change.
+    pub(crate) fn set_window_badge(
+        &mut self,
+        window_id: u64,
+        badge: Option<AppBadge>,
+    ) -> Option<Option<AppBadge>> {
+        let before = self.effective_badge();
+        match normalize_badge(badge) {
+            None => {
+                self.windows.remove(&window_id);
+            }
+            Some(normalized) => {
+                self.windows.insert(window_id, normalized);
+            }
         }
         if self.app_override.is_some() {
-            None
-        } else {
-            Some(self.window_aggregate())
+            return None;
         }
+        let after = self.window_aggregate();
+        (after != before).then_some(after)
     }
 
     /// Removes a closed or released window's badge contribution.
     ///
-    /// Returns `Some(effective_count)` only when removing the window changes the live Dock badge
-    /// (the window had a non-zero count, no app-wide override is active, and the aggregate
+    /// Returns `Some(effective_badge)` only when removing the window changes the live Dock badge
+    /// (the window had an active badge, no app-wide override is active, and the aggregate
     /// changed). Returns `None` otherwise so closing windows while overridden — including the
     /// last window — never disturbs the app-wide badge.
-    pub(crate) fn remove_window(&mut self, window_id: u64) -> Option<u32> {
-        let before = self.effective_count();
+    pub(crate) fn remove_window(&mut self, window_id: u64) -> Option<Option<AppBadge>> {
+        let before = self.effective_badge();
         self.windows.remove(&window_id)?;
-        let after = self.effective_count();
+        let after = self.effective_badge();
         (after != before).then_some(after)
     }
 
-    /// Sets (`Some(count)`) or clears (`None`) the app-wide override and returns the count the
-    /// Dock tile must display immediately.
-    pub(crate) fn set_app_override(&mut self, count: Option<u32>) -> u32 {
-        self.app_override = count;
-        self.effective_count()
+    /// Sets (`Some(badge)`) or clears (`None`) the app-wide override and returns the resolved
+    /// badge the Dock tile must display immediately in a single `setBadgeLabel:` call.
+    pub(crate) fn set_app_override(&mut self, badge: Option<AppBadge>) -> Option<AppBadge> {
+        self.app_override = badge;
+        self.effective_badge()
     }
 }
 
 #[cfg(target_os = "macos")]
 mod runtime {
     use super::{DockBadgeState, badge_label_for};
-    use crate::taskbar::AppBadgeError;
+    use crate::taskbar::{AppBadge, AppBadgeError};
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSApplication;
     use objc2_foundation::NSString;
@@ -95,17 +141,17 @@ mod runtime {
         static STATE: RefCell<DockBadgeState> = RefCell::new(DockBadgeState::default());
     }
 
-    fn write_dock_tile(app: &NSApplication, count: u32) {
+    fn write_dock_tile(app: &NSApplication, badge: Option<AppBadge>) {
         let tile = app.dockTile();
-        let label = badge_label_for(count).map(|text| NSString::from_str(&text));
+        let label = badge_label_for(badge).map(|text| NSString::from_str(&text));
         tile.setBadgeLabel(label.as_deref());
     }
 
-    pub(super) fn set_window_count(window_id: u64, count: u32) {
+    pub(super) fn set_window_badge(window_id: u64, badge: Option<AppBadge>) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let next = STATE.with_borrow_mut(|state| state.set_window_count(window_id, count));
+        let next = STATE.with_borrow_mut(|state| state.set_window_badge(window_id, badge));
         if let Some(effective) = next
             && let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm)
         {
@@ -125,22 +171,22 @@ mod runtime {
         }
     }
 
-    pub(super) fn set_app_badge(count: Option<u32>) -> Result<(), AppBadgeError> {
+    pub(super) fn set_badge(badge: Option<AppBadge>) -> Result<(), AppBadgeError> {
         let Some(mtm) = MainThreadMarker::new() else {
             return Err(AppBadgeError::NotMainThread);
         };
         let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm) else {
             return Err(AppBadgeError::NoApplication);
         };
-        let effective = STATE.with_borrow_mut(|state| state.set_app_override(count));
+        let effective = STATE.with_borrow_mut(|state| state.set_app_override(badge));
         write_dock_tile(&app, effective);
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn set_window_count(window_id: u64, count: u32) {
-    runtime::set_window_count(window_id, count);
+pub(crate) fn set_window_badge(window_id: u64, badge: Option<AppBadge>) {
+    runtime::set_window_badge(window_id, badge);
 }
 
 #[cfg(target_os = "macos")]
@@ -149,8 +195,8 @@ pub(crate) fn remove_window(window_id: u64) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn set_app_badge(count: Option<u32>) -> Result<(), crate::taskbar::AppBadgeError> {
-    runtime::set_app_badge(count)
+pub(crate) fn set_badge(badge: Option<AppBadge>) -> Result<(), crate::taskbar::AppBadgeError> {
+    runtime::set_badge(badge)
 }
 
 #[cfg(test)]
