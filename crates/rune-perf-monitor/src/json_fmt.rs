@@ -15,10 +15,10 @@ mod memory;
 mod prim;
 
 use memory::write_memory;
-pub(crate) use prim::write_json_str;
+pub(crate) use prim::{write_f64, write_json_str, write_ns_as_us, write_u64};
 use prim::{
-    format_utc_iso8601_ms, write_comma_opt_u64, write_comma_u64, write_f32, write_f64, write_i128,
-    write_json_pair_key, write_u64, write_us_as_ms,
+    format_utc_iso8601_ms, write_comma_opt_u64, write_comma_u64, write_f32, write_i128,
+    write_json_pair_key, write_us_as_ms,
 };
 
 pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {

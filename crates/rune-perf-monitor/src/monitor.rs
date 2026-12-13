@@ -127,6 +127,7 @@ pub struct WindowMonitor {
     fast_paths: Option<Box<FastPathObserver>>,
     gpu_meta: Option<Box<rune::GpuMeta>>,
     export_ring: ExportRingState,
+    pub(crate) trace: Option<Box<crate::chrome_trace::ChromeTraceRecorder>>,
     epoch: Option<Instant>,
     latency: Box<LatencyHistogram>,
     frames: Ring<FrameSample>,
@@ -165,6 +166,7 @@ impl WindowMonitor {
             fast_paths: None,
             gpu_meta: None,
             export_ring: ExportRingState::Inactive,
+            trace: None,
             epoch: None,
             latency: Box::new(LatencyHistogram::new(config.work_budget)),
             frames: Ring::new(PLOT_CAPACITY),
@@ -207,6 +209,7 @@ impl WindowMonitor {
             .saturating_add(self.recent_breaches.retained_bytes())
             .saturating_add(self.stats_window.retained_bytes())
             .saturating_add(export_bytes)
+            .saturating_add(self.trace.as_deref().map_or(0, |t| std::mem::size_of::<crate::chrome_trace::ChromeTraceRecorder>().saturating_add(t.retained_bytes())))
             .saturating_add(frozen_bytes)
             .saturating_add(fast_path_bytes)
             .saturating_add(gpu_meta_bytes)
@@ -222,7 +225,7 @@ impl WindowMonitor {
     }
 
     #[inline]
-    fn sync_gauge(&mut self) {
+    pub(crate) fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             self.gauge.set(self.retained_bytes());
         }
@@ -431,6 +434,9 @@ impl WindowMonitor {
         if self.capture.is_frozen() {
             return;
         }
+        if let Some(trace) = self.trace.as_deref_mut() {
+            trace.observe_ref(&event);
+        }
         match event {
             FrameObservation::Stage(stage_ev) => {
                 if let Some((target_seq, dur)) = self.attempt.on_stage(stage_ev) {
@@ -493,6 +499,9 @@ impl WindowMonitor {
                 self.last_drawn_host_attribution = None;
                 self.frame_host_spans.clear();
                 self.export_ring.step(RingEvent::Clear { visible });
+                if let Some(trace) = self.trace.as_deref_mut() {
+                    trace.clear();
+                }
                 self.epoch = None;
                 self.latency.clear();
                 self.frames.clear();

@@ -55,7 +55,7 @@ pub(super) fn write_f32(out: &mut impl Write, v: f32) -> io::Result<()> {
     }
 }
 
-pub(super) fn write_f64(out: &mut impl Write, v: f64) -> io::Result<()> {
+pub(crate) fn write_f64(out: &mut impl Write, v: f64) -> io::Result<()> {
     if !v.is_finite() {
         out.write_all(b"null")
     } else {
@@ -76,7 +76,7 @@ fn fmt_u64_tail(buf: &mut [u8], mut pos: usize, mut n: u64) -> usize {
 }
 
 #[inline]
-pub(super) fn write_u64(out: &mut impl Write, n: u64) -> io::Result<()> {
+pub(crate) fn write_u64(out: &mut impl Write, n: u64) -> io::Result<()> {
     let mut buf = [0u8; 20];
     let pos = fmt_u64_tail(&mut buf, 20, n);
     out.write_all(&buf[pos..])
@@ -114,6 +114,11 @@ pub(super) fn write_comma_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::R
         Some(n) => write_comma_u64(out, n),
         None => out.write_all(b",null"),
     }
+}
+
+#[inline]
+pub(crate) fn write_ns_as_us(out: &mut impl Write, ns: u64) -> io::Result<()> {
+    write_us_as_ms(out, ns)
 }
 
 pub(super) fn write_us_as_ms(out: &mut impl Write, us: u64) -> io::Result<()> {

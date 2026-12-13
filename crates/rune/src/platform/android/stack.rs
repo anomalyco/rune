@@ -65,6 +65,8 @@ pub(crate) struct PageStack {
     handle_events: Arc<Mutex<Vec<WakeEvent>>>,
     waker: Waker,
     env: StackEnv,
+    #[cfg(any(target_os = "android", test))]
+    refresh_hz: Option<f64>,
     host_visible: bool,
     host_focused: bool,
     pending_saved_states: std::collections::HashMap<String, Vec<u8>>,
@@ -82,6 +84,8 @@ impl PageStack {
             handle_events: Arc::new(Mutex::new(Vec::new())),
             waker,
             env: StackEnv::default(),
+            #[cfg(any(target_os = "android", test))]
+            refresh_hz: None,
             host_visible: false,
             host_focused: false,
             pending_saved_states: std::collections::HashMap::new(),
@@ -382,6 +386,19 @@ impl PageStack {
         self.top_page().is_some_and(AndroidPage::transparent)
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
+        if hz.is_finite() && hz > 0.0 {
+            self.refresh_hz = Some(f64::from(hz));
+        }
+    }
+
+    /// Whether the top visible page has an active gated observation consumer requesting GPU timing.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_wants_gpu_timing(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::wants_gpu_timing)
+    }
+
     /// Whether Rune currently wants Android 13+ / 14+ to intercept system Back / predictive back
     /// gestures instead of letting Android run its native predictive back-to-home animation.
     ///
@@ -577,8 +594,9 @@ impl PageStack {
         surface.note_active_page(top_slot);
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let refresh_hz = self.refresh_hz;
         let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake, target), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
+            Some(page) => (page.draw(surface, env, &wake, target, refresh_hz), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
             None => return None,
         };
         if let PickStep::Start(ref req) = pick_step {
@@ -711,17 +729,23 @@ impl PageStack {
 
     #[cfg(test)]
     pub(crate) fn step_top_frame(&mut self, dt: f64) -> bool {
+        self.step_top_frame_at(dt, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_top_frame_at(&mut self, dt: f64, target: Option<crate::time::Instant>) -> bool {
         let _ = self.pump();
         let Some(&top_slot) = self.visible_stack.last() else {
             return false;
         };
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let refresh_hz = self.refresh_hz;
         let mut animating = self
             .slots
             .get_mut(top_slot)
             .and_then(Option::as_mut)
-            .is_some_and(|p| p.step_headless_frame(dt, env, &wake));
+            .is_some_and(|p| p.step_headless_frame(dt, env, &wake, target, refresh_hz));
         if self.pump() {
             animating = true;
         }

@@ -202,8 +202,10 @@ pub(super) trait AndroidPage {
     ) -> Option<crate::a11y::android::SyncOutcome>;
     #[cfg(target_os = "android")]
     fn drop_renderer(&mut self);
+    #[cfg(any(target_os = "android", test))]
+    fn wants_gpu_timing(&self) -> bool;
     #[cfg(target_os = "android")]
-    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>) -> Result<EmbedFrame, String>;
+    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
@@ -216,7 +218,7 @@ pub(super) trait AndroidPage {
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn inspect_with_driver(&mut self, env: StackEnv, wake: &Waker, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver));
     #[cfg(test)]
-    fn step_headless_frame(&mut self, dt: f64, env: StackEnv, wake: &Waker) -> bool;
+    fn step_headless_frame(&mut self, dt: f64, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> bool;
     #[cfg(test)]
     fn tap_key(&mut self, element_key: &str, env: StackEnv, wake: &Waker) -> bool;
     #[cfg(test)]
@@ -265,6 +267,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         env: StackEnv,
         wake: &Waker,
     ) -> bool {
+        self.note_input_dispatch_now();
         self.ensure_runtime(env, wake);
         let Some(rt) = &mut self.rt else {
             return false;
@@ -387,6 +390,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         env: StackEnv,
         wake: &Waker,
     ) {
+        self.note_input_dispatch_now();
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
@@ -423,6 +427,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         env: StackEnv,
         wake: &Waker,
     ) {
+        if pressed { self.note_input_dispatch_now(); }
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
@@ -444,6 +449,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker) {
+        self.note_input_dispatch_now();
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
@@ -528,10 +534,12 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     #[cfg(target_os = "android")]
     fn text_input(&mut self, action: TextInputAction, env: StackEnv, wake: &Waker) -> bool {
+        self.note_input_dispatch_now();
         self.ensure_runtime(env, wake);
-        let Some(rt) = &mut self.rt else {
-            return false;
-        };
+        let Some(rt) = &mut self.rt else { return false };
+        if let TextInputAction::KeyDown { repeat, .. } = &action {
+            self.observability.report_key(true, *repeat, rt.core().has_focus(), None);
+        }
         let mut action = Some(action);
         let mut accepted = false;
         rt.with_driver(&mut |core, app| {
@@ -570,10 +578,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     #[cfg(target_os = "android")]
     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool {
+        self.note_input_dispatch_now();
         self.ensure_runtime(env, wake);
-        let Some(rt) = &mut self.rt else {
-            return false;
-        };
+        let Some(rt) = &mut self.rt else { return false };
+        self.observability.report_key(false, false, rt.core().has_focus(), None);
         let mut mapped = Some(mapped);
         let mut took = false;
         rt.with_driver(&mut |core, app| {
@@ -689,7 +697,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         a11y: &mut crate::a11y::android::Adapter,
         now: crate::time::Instant,
     ) -> Option<crate::a11y::android::SyncOutcome> {
-        Some(a11y.sync_on_frame(self.rt.as_mut()?.core_mut(), now))
+        let rt = self.rt.as_mut()?;
+        let _stages = self.observability.scope_stages(self.frame_reports.last_seq());
+        let _a11y = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y);
+        Some(a11y.sync_on_frame(rt.core_mut(), now))
     }
 
     #[cfg(all(target_os = "android", feature = "accessibility"))]
@@ -707,8 +718,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.drop_renderer_inner();
     }
 
+    #[cfg(any(target_os = "android", test))]
+    fn wants_gpu_timing(&self) -> bool { self.observability.observation_slot().is_some_and(|s| s.gate().enabled()) }
     #[cfg(target_os = "android")]
-    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>) -> Result<EmbedFrame, String> { self.draw_inner(surface, env, wake, target) }
+    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_inner(surface, env, wake, target, refresh_hz) }
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool { self.receive_frame_captures_inner() }
     fn cancel_frame_captures(&mut self, error: crate::CaptureError) { self.cancel_frame_captures_inner(error); }
@@ -722,14 +735,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn inspect_with_driver(&mut self, env: StackEnv, wake: &Waker, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver)) { self.inspect_with_driver_inner(env, wake, f); }
 
     #[cfg(test)]
-    fn step_headless_frame(&mut self, dt: f64, env: StackEnv, wake: &Waker) -> bool {
-        self.ensure_runtime(env, wake);
-        let Some(rt) = &mut self.rt else { return false };
-        let mut animating = false;
-        rt.with_driver(&mut |core, app| { animating = core.frame(app, dt); });
-        self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.notify_ready_after_draw();
-        animating
+    fn step_headless_frame(&mut self, dt: f64, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> bool {
+        self.step_headless_frame_inner(dt, env, wake, target, refresh_hz)
     }
 
     #[cfg(test)]
