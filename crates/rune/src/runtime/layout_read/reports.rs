@@ -344,7 +344,7 @@ impl RuntimeCore {
                 .get()
                 .and_then(|h| h.reveal_caret.as_ref())
             {
-                wrote |= live.set(rect);
+                wrote |= live.set(rect) && live.source.has_active_subscribers();
             }
         }
         wrote && self.live_pending()

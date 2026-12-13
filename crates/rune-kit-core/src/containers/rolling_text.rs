@@ -352,8 +352,8 @@ impl Look {
     fn smear(&self, key: &str, w: &memory::Wheel, strip: &dyn Fn(String, f32) -> El) -> (Option<rune::Sequence>, El) {
         let sigma = 0.035 * self.h;
         let (sharp, smear) = match w.curve(self.spring) {
-            Curve::Hermite { duration, .. } => wheel::blur_beats(1, duration, true),
-            _ => wheel::blur_beats(w.travel().abs().round() as u64, self.d, false),
+            Curve::Hermite { duration, .. } => wheel::blur_beats(wheel::Roll::Cruise(wheel::cruise(self.spring).round() as u32), duration),
+            _ => wheel::blur_beats(wheel::Roll::FromRest(w.travel().abs().round() as u64), self.d),
         };
         // A new spec replays a one-shot sequence; the parity keeps a rebuild from replaying it.
         let replay = |s: &'static [rune::Beat]| rune::Sequence::new(s).delay(f64::from(w.delay) + (w.rolls % 2) as f64 * 1e-6);

@@ -183,6 +183,84 @@ fn a_burst_keeps_the_faces_the_reel_may_still_be_between() {
     assert_eq!(w.target, 8, "14 → 8 rolls down six faces, not up four");
     let (lo, hi) = w.span();
     assert!(lo <= 1 && hi >= 14, "without an intervening paint the first face must still be present");
+    let p = plan("burst", "7");
+    let w = wheel_of(&p, "n0d0");
+    assert!(w.span().1 >= 14, "another unpainted reversal discarded the high face");
+    paint_wheel(w, 1.0);
+    assert!(wheel_of(&plan("burst", "6"), "n0d0").span().1 < 14, "advanced past the delayed departure");
+}
+
+fn paint_wheel(w: &memory::Wheel, lines: f32) {
+    let t = w.track.as_ref().unwrap();
+    t.slot.set([0.0, 50.0, 10.0, 20.0]);
+    t.reel.set([0.0, 50.0 - 20.0 * lines, 10.0, 20.0]);
+}
+
+#[test]
+fn a_delayed_or_still_reversing_wheel_does_not_start_at_cruising_speed() {
+    let spring = RollingText::SPRING;
+    let opts = Opts { cascade: Cascade::Start, stagger: Some(0.05), ..OPTS };
+    let delayed = |s| memory::plan("delayed", s, FONT, opts);
+    delayed("10");
+    let p = delayed("26");
+    let w = wheel_of(&p, "n0d0");
+    assert!(w.delay > 0.0);
+    paint_wheel(w, 0.0);
+    assert_eq!(wheel_of(&delayed("37"), "n0d0").curve(spring), Curve::Spring(spring));
+
+    // The second downward pull finds both targets below the reel, but its
+    // incoming velocity is still positive as it brakes from the first pull.
+    plan("turn", "10");
+    let p = plan("turn", "19");
+    paint_wheel(wheel_of(&p, "n0d0"), 5.0);
+    let p = plan("turn", "12");
+    paint_wheel(wheel_of(&p, "n0d0"), 5.5);
+    let p = plan("turn", "11");
+    let w = wheel_of(&p, "n0d0");
+    assert_eq!(w.curve(spring), Curve::Spring(spring));
+    paint_wheel(w, 5.0);
+    assert!(matches!(wheel_of(&plan("turn", "10"), "n0d0").curve(spring), Curve::Hermite { .. }));
+}
+
+#[test]
+fn smear_tracks_the_cruise_speed_and_stays_sharp_at_a_standing_start() {
+    let smear = |roll| wheel::blur_beats(roll, 0.18).1.unwrap();
+    assert_eq!(smear(wheel::Roll::FromRest(7))[0].opacity, 0.0);
+    let normal = smear(wheel::Roll::Cruise(36));
+    let fast = smear(wheel::Roll::Cruise(100));
+    assert_eq!(normal[0].opacity, 1.0);
+    assert!(normal[40].opacity < fast[40].opacity);
+    assert_eq!(fast[48].opacity, 0.0);
+    assert!(wheel::blur_beats(wheel::Roll::Cruise(2000), 0.003).1.is_none());
+}
+
+#[test]
+fn a_nine_face_spring_at_peak_speed_hands_off_without_overshoot() {
+    for duration in [0.36, 0.25, 0.18] {
+        let spring = wheel::spring(duration);
+        for (start, first, last, sign) in [("10", "19", "20", 1.0), ("29", "20", "19", -1.0)] {
+            let key = format!("peak-{duration}-{start}");
+            plan(&key, start);
+            let p = plan(&key, first);
+            let mut reel = rune_motion::Animated::new(0.0_f32);
+            reel.animate_to(sign * 9.0, spring, 0.0);
+            let peak = 1.0 / f64::from(spring.omega());
+            let speed = reel.velocity(peak);
+            paint_wheel(wheel_of(&p, "n0d0"), reel.sample(peak));
+            let next = plan(&key, last);
+            let curve = wheel_of(&next, "n0d0").curve(spring);
+            assert!(matches!(curve, Curve::Hermite { .. }));
+            reel.animate_to(sign * 10.0, curve, peak);
+            assert!((reel.velocity(peak) - speed).abs() < 1e-3);
+            let mut previous = sign * reel.sample(peak);
+            for frame in 1..=120 {
+                let pos = sign * reel.sample(peak + frame as f64 / 120.0);
+                assert!(pos >= previous - 1e-5 && pos <= 10.00001, "{duration}s, frame {frame}: {previous} → {pos}");
+                previous = pos;
+            }
+            assert!((previous - 10.0).abs() < 1e-5);
+        }
+    }
 }
 
 #[test]

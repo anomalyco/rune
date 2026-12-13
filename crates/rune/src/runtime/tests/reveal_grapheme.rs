@@ -261,6 +261,28 @@ fn word_mode_default_unchanged_and_builder_order_independent() {
 }
 
 #[test]
+fn reveal_caret_only_requests_a_follow_up_for_a_bound_follower() {
+    fn with_follower(s: &RevealDoc, cx: &mut Cx<RevealDoc>) -> El {
+        doc_view(s, cx).child(crate::el().absolute(0.0, 0.0).live_rect(&s.cursor))
+    }
+    for bound in [false, true] {
+        let mut rt = Runtime::new(
+            RevealDoc::new("hello", 0.16, RevealUnit::Word),
+            if bound { with_follower } else { doc_view },
+            (300.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let caret = rt.reveal_caret("t").unwrap();
+        rt.state.cursor.set([0.0; 4]);
+        rt.core().live_notifier()(); // An unrelated pending live publication.
+        assert!(rt.live_pending());
+        assert_eq!(rt.core_mut().write_drawn_rects(), bound);
+        assert_eq!(rt.state.cursor.get(), caret);
+    }
+}
+
+#[test]
 fn reveal_caret_advances_across_wrapped_lines_without_new_chunks_and_settles_at_end() {
     let sentence = "we can still reach the station before the last train leaves if we keep walking along the river until we see the lights on the platform";
     let mut doc = RevealDoc::new("", 0.16, RevealUnit::Word);

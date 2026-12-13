@@ -35,6 +35,10 @@ pub(crate) struct Wheel {
     pub delay: f32,
     /// Last painted position, in lines relative to base. Survives hidden builds.
     painted: f32,
+    /// Travel observed between retargets. The target may already be behind a coasting wheel.
+    advance: f32,
+    /// Extrema requested since the last painted advance, including delayed departures.
+    pending: (i64, i64),
     pub track: Option<Track>,
 }
 
@@ -57,7 +61,7 @@ impl Track {
 impl Wheel {
     fn new(digit: u8) -> Self {
         let base = i64::from(digit);
-        Self { base, target: base, moved: 0, rolls: 0, delay: 0.0, painted: 0.0, track: None }
+        Self { base, target: base, moved: 0, rolls: 0, delay: 0.0, painted: 0.0, advance: 0.0, pending: (base, base), track: None }
     }
 
     pub fn span(&self) -> (i64, i64) {
@@ -66,8 +70,7 @@ impl Wheel {
         }
         // Include both ends of a delayed departure, plus room to brake or overshoot.
         let from = self.base + self.painted.round() as i64;
-        let previous = self.target - self.moved;
-        (from.min(previous).min(self.target) - 2, from.max(previous).max(self.target) + 2)
+        (from.min(self.pending.0) - 2, from.max(self.pending.1) + 2)
     }
 
     fn retarget(&self, digit: u8, trend: i32, delay: f32, reduced: bool) -> Self {
@@ -84,6 +87,7 @@ impl Wheel {
             return next;
         }
         next.painted = self.track.as_ref().and_then(Track::position).unwrap_or(self.painted);
+        next.advance = next.painted - self.painted;
         let from = self.base + next.painted.round() as i64;
         // Skip whole unpainted revolutions, keeping enough runway for the
         // wheel to coast instead of braking at each discarded lap.
@@ -91,6 +95,10 @@ impl Wheel {
         if ahead.abs() > 14 {
             target = from + ahead.signum() * (5 + (ahead.abs() - 5) % 10);
         }
+        // Multiple commits can arrive before the first paint, or while waiting
+        // out a cascade delay. Retire old bounds only once the reel actually moves.
+        let (lo, hi) = if next.advance.abs() > 1e-4 { (self.target, self.target) } else { self.pending };
+        next.pending = (lo.min(target), hi.max(target));
         next.target = target;
         next.moved = target - self.target;
         next.rolls += 1;
@@ -106,20 +114,20 @@ impl Wheel {
         (self.target - self.base) as f32 - self.painted
     }
 
-    /// Match the spring's cruising speed (ω·distance/2) up to 36 faces/s.
-    /// Beyond that, use a cubic with the same incoming velocity and a finite
-    /// stop. Its initial acceleration is zero at v = 1.5·distance/duration,
-    /// so a burst sustains that speed instead of piling up a long spring tail.
+    /// A cubic with zero end velocity brakes monotonically for v·duration ≤ 3·distance.
+    /// At duration = 1.5·distance/cruise that allows an incoming speed of 2·cruise.
+    /// A nine-face critical spring peaks at 9ω/e, so faster springs need a higher floor.
     pub fn curve(&self, spring: rune::Spring) -> rune::Curve {
-        use wheel::CRUISE;
         let delta = self.travel();
         let lag = delta - self.moved as f32;
+        let cruise = wheel::cruise(spring);
         // A single roll, a reversal or an almost-settled wheel keeps the
         // caller's exact spring. Only govern sustained, same-direction pulls.
         if spring.bounce == 0.0 && spring != rune::Spring::NONE
-            && lag * delta > 0.0 && lag.abs() >= 1.5 && delta.abs() * spring.omega() > 2.0 * CRUISE
+            && self.advance.abs() > 1e-4 && self.advance * delta > 0.0
+            && lag * delta > 0.0 && lag.abs() >= 1.5 && delta.abs() * spring.omega() > 2.0 * cruise
         {
-            rune::Curve::Hermite { duration: 1.5 * delta.abs() / CRUISE, end_velocity: 0.0 }
+            rune::Curve::Hermite { duration: 1.5 * delta.abs() / cruise, end_velocity: 0.0 }
         } else {
             spring.into()
         }
