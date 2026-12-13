@@ -58,7 +58,7 @@ extern "C" {
     #[wasm_bindgen(js_name = syncCaret)]
     pub(super) fn sync_caret(handle: &JsValue, x: f32, y: f32, w: f32, h: f32);
     #[wasm_bindgen(js_name = syncVisualViewport)]
-    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32, app_handles_keyboard: bool);
+    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32, app_handles_keyboard: bool, displaced: bool);
     #[wasm_bindgen(js_name = cancelIme)]
     pub(super) fn cancel_ime(handle: &JsValue);
     #[wasm_bindgen(js_name = syncFamilies)]
@@ -143,8 +143,8 @@ pub(super) struct Bridge {
     scroll_x: Vec<(String, f32, bool)>,
     /// The IME area the page's text field was last put at.
     pub(super) caret: Option<[f32; 4]>,
-    /// Latest resolved visual viewport sample, last synced unzoomed bridge band, and keyboard tracker.
-    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<[f32; 3]>, app_handles_keyboard_sent: bool,
+    /// Latest resolved visual viewport sample, last synced unzoomed bridge band + displacement flag, and keyboard tracker.
+    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<([f32; 3], bool)>, app_handles_keyboard_sent: bool,
     embedded_viewport: bool, viewport_kb: web_math::viewport_keyboard::WebViewportKeyboard,
     /// `Tx::announce`'s calls the page's live regions have said.
     announced: u32,
@@ -371,15 +371,15 @@ impl Running {
         }
         let autoscroll = rt.autoscroll_active();
         if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
-        let bridge_band = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| v.band);
+        let bridge_visual = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
         let app_handles_keyboard = rt.keyboard_inset_read();
-        if bridge_band != self.input.visual_viewport_sent
+        if bridge_visual != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {
-            self.input.visual_viewport_sent = bridge_band;
+            self.input.visual_viewport_sent = bridge_visual;
             self.input.app_handles_keyboard_sent = app_handles_keyboard;
-            let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
-            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
+            let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
+            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
         }
         let (sans, mono) = rt.font_families();
         if !self.input.document && (self.input.families.0 != sans || self.input.families.1 != mono) {

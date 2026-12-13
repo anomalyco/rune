@@ -429,7 +429,7 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
         ]));
         assert_eq!(
             zoomed_kb,
-            Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true }),
+            Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false }),
             "2x zoom + keyboard at offsetTop={offset_top} must resolve to [0, 362, 699]",
         );
         let applied = apply_web_viewport(
@@ -476,7 +476,7 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
     // Unzoomed 3-element payload still parses with zoomed = false; invalid/overflow scales reject.
     assert_eq!(
         parse_web_visual_viewport(&serde_json::json!([24.0, 386.0, 699.0])),
-        Some(WebVisualViewport { band: [24.0, 386.0, 699.0], zoomed: false })
+        Some(WebVisualViewport { band: [24.0, 386.0, 699.0], zoomed: false, displaced: false })
     );
     assert_eq!(
         parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, 1e300])),
@@ -714,4 +714,57 @@ fn subthreshold_repeat_desktop_resize_and_unfocused_or_retracting_overlay_skip_c
         sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, false),
     );
     assert!(!dismissed.caret_follow);
+}
+
+#[test]
+fn closed_keyboard_stuck_pan_marks_displaced_with_zero_inset_and_excludes_open_and_zoom() {
+    let mut kb = WebViewportKeyboard::default();
+
+    // Stuck positive pan after flicking the keyboard down (offsetTop = 337, vh = 699 -> [337, 1036, 699]).
+    let stuck_pos = parse_web_visual_viewport(&serde_json::json!([337.0, 1036.0, 699.0])).unwrap();
+    assert_eq!(
+        stuck_pos,
+        WebVisualViewport { band: [337.0, 699.0, 699.0], zoomed: false, displaced: true }
+    );
+    let pos_res = kb.step(sample(390.0, 699.0, 844.0, Some(stuck_pos.band), true, true));
+    assert_eq!(pos_res.keyboard_inset, 0.0);
+
+    // Extreme stuck positive pan where offsetTop >= layout_h still resolves as displaced with zero inset.
+    let stuck_extreme = parse_web_visual_viewport(&serde_json::json!([720.0, 1419.0, 699.0])).unwrap();
+    assert_eq!(
+        stuck_extreme,
+        WebVisualViewport { band: [0.0, 699.0, 699.0], zoomed: false, displaced: true }
+    );
+    let extreme_res = kb.step(sample(390.0, 699.0, 844.0, Some(stuck_extreme.band), true, true));
+    assert_eq!(extreme_res.keyboard_inset, 0.0);
+
+    // Negative top rubber-band overscroll (offsetTop = -40, vh = 699 -> [-40, 659, 699]) must NOT
+    // create a false bottom keyboard inset, and marks displaced = true.
+    let stuck_neg = parse_web_visual_viewport(&serde_json::json!([-40.0, 659.0, 699.0])).unwrap();
+    assert_eq!(
+        stuck_neg,
+        WebVisualViewport { band: [0.0, 699.0, 699.0], zoomed: false, displaced: true }
+    );
+    let neg_res = kb.step(sample(390.0, 699.0, 844.0, Some(stuck_neg.band), true, true));
+    assert_eq!(neg_res.keyboard_inset, 0.0);
+
+    // Aligned closed keyboard (offsetTop <= 0.5) is not displaced.
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([0.0, 699.0, 699.0])),
+        Some(WebVisualViewport { band: [0.0, 699.0, 699.0], zoomed: false, displaced: false })
+    );
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([0.4, 699.4, 699.0])),
+        Some(WebVisualViewport { band: [0.4, 699.0, 699.0], zoomed: false, displaced: false })
+    );
+
+    // Open keyboard at [337, 699, 699] (vh = 362) is NOT displaced; neither is pinch-zoom + keyboard.
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([337.0, 699.0, 699.0])),
+        Some(WebVisualViewport { band: [337.0, 699.0, 699.0], zoomed: false, displaced: false })
+    );
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([200.0, 381.0, 699.0, 2.0])),
+        Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false })
+    );
 }

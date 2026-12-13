@@ -279,13 +279,17 @@ impl WebViewportKeyboard {
     }
 }
 
-/// Parsed browser `visualViewport` vertical band plus whether pinch-zoom (`scale > 1.01`) is active.
+/// Parsed browser `visualViewport` vertical band plus pinch-zoom and closed-keyboard displacement flags.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WebVisualViewport {
     /// Resolved unscaled `[top, bottom, layout_h]` band in layout CSS points.
     pub(crate) band: [f32; 3],
     /// True when `visualViewport.scale > 1.01` (legacy `keyboardShift` stays disabled while zoomed).
     pub(crate) zoomed: bool,
+    /// True when unzoomed, the virtual keyboard is closed (`layout_h - vh <= RESIZE_KB_CLOSE_THRESHOLD`),
+    /// and `visualViewport.offsetTop` remains displaced past 0.5 CSS pt (e.g. stuck iOS pan after
+    /// flicking the keyboard down).
+    pub(crate) displaced: bool,
 }
 
 /// Resolves a raw browser `visualViewport` band `(top, bottom, layout_h)` at pinch-zoom `scale`
@@ -314,13 +318,21 @@ pub(crate) fn resolve_scaled_visual_viewport(
         return None;
     }
     if scale <= PINCH_ZOOM_SCALE_THRESHOLD {
-        let clamped_bottom = bottom.min(layout_h);
-        if clamped_bottom <= top {
-            return None;
+        let vh = bottom - top;
+        let clamped_top = top.clamp(0.0, layout_h);
+        let clamped_bottom = (clamped_top + vh).min(layout_h);
+        let displaced = (layout_h - vh) <= RESIZE_KB_CLOSE_THRESHOLD && top.abs() > 0.5;
+        if clamped_bottom <= clamped_top {
+            return displaced.then_some(WebVisualViewport {
+                band: [0.0, layout_h, layout_h],
+                zoomed: false,
+                displaced: true,
+            });
         }
         return Some(WebVisualViewport {
-            band: [top, clamped_bottom, layout_h],
+            band: [clamped_top, clamped_bottom, layout_h],
             zoomed: false,
+            displaced,
         });
     }
     let unscaled_h = (bottom - top) * scale;
@@ -330,6 +342,7 @@ pub(crate) fn resolve_scaled_visual_viewport(
     Some(WebVisualViewport {
         band: [0.0, unscaled_h, layout_h],
         zoomed: true,
+        displaced: false,
     })
 }
 
