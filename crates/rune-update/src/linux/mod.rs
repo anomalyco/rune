@@ -707,6 +707,10 @@ impl Platform for Linux {
         detect::open_external_url(url, self.hooks.as_ref())
     }
 
+    fn external_install_system(&self, url: &str) -> Result<(), String> {
+        detect::open_external_url_system(url)
+    }
+
     fn fallback_download_url(&self) -> Option<String> {
         if !self.is_in_place() {
             return None;

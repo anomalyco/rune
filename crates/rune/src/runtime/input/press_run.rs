@@ -119,6 +119,100 @@ impl PressRun {
     }
 }
 
+/// Consecutive pointer click runs for down-time drags/clicks, lift-time touch taps (matching
+/// `selection_down` and `input_tap_up`), and mouse secondary activations.
+#[derive(Default)]
+pub(in crate::runtime) struct ClickRuns {
+    press: PressRun,
+    touch_tap: PressRun,
+    secondary: PressRun,
+}
+
+impl ClickRuns {
+    /// Counts a pointer-down press of `button` on `path` (for `Drag::clicks` and non-touch
+    /// `Tx::press_clicks`). Non-touch presses reset any touch-tap run; non-secondary presses
+    /// reset any secondary press run.
+    pub(in crate::runtime) fn press_button(
+        &mut self,
+        path: &str,
+        button: crate::PointerButton,
+        now: f64,
+        point: (f32, f32),
+        interval: f64,
+        touch: bool,
+    ) -> u32 {
+        if !touch {
+            self.touch_tap.clear();
+        }
+        if button != crate::PointerButton::Secondary {
+            self.secondary.clear();
+        }
+        self.press.press_button(path, button, now, point, interval, touch)
+    }
+
+    /// Counts a touch tap at finger lift on `path`, matching `selection_down` and `input_tap_up`.
+    pub(in crate::runtime) fn touch_tap(
+        &mut self,
+        path: &str,
+        button: crate::PointerButton,
+        now: f64,
+        point: (f32, f32),
+        interval: f64,
+    ) -> u32 {
+        self.secondary.clear();
+        self.touch_tap.press_button(path, button, now, point, interval, true)
+    }
+
+    /// Counts a mouse secondary-button activation on `path`. When `clear_primary` is true (no
+    /// secondary drag owns `self.press`), clears `self.press` so an intervening secondary click
+    /// breaks any primary or middle run.
+    pub(in crate::runtime) fn secondary_press(
+        &mut self,
+        path: &str,
+        now: f64,
+        point: (f32, f32),
+        interval: f64,
+        clear_primary: bool,
+    ) -> u32 {
+        self.touch_tap.clear();
+        if clear_primary {
+            self.press.clear();
+        }
+        self.secondary
+            .press_button(path, crate::PointerButton::Secondary, now, point, interval, false)
+    }
+
+    /// Clears only the lift-time touch-tap run (for example when a touch lifts outside its target).
+    pub(in crate::runtime) fn clear_touch_tap(&mut self) {
+        self.touch_tap.clear();
+    }
+
+    /// Clears every consecutive press run.
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.press.clear();
+        self.touch_tap.clear();
+        self.secondary.clear();
+    }
+}
+
+impl RuntimeCore {
+    /// Sets the double-click interval (seconds) used to count consecutive presses and reported by
+    /// [`Cx::double_click_interval`] and [`Tx::double_click_interval`]. Non-finite values or values
+    /// outside `0.05..=5.0` s fall back to `0.5` s. Returns whether the stored interval changed; a
+    /// change marks the view dirty and invalidates memos and virtual rows.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_system_double_click_interval(&mut self, secs: f64) -> bool {
+        let clean = crate::platform::preferences::sanitize_double_click_interval(secs);
+        if clean.to_bits() == self.double_click_interval.to_bits() {
+            return false;
+        }
+        self.double_click_interval = clean;
+        self.host.languages_gen = self.host.languages_gen.wrapping_add(1);
+        self.commit.dirty = true;
+        true
+    }
+}
+
 #[cfg(test)]
 #[path = "press_run_tests.rs"]
 mod tests;

@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use rune_core::handoff::{self, READY_DIR_ENV};
+use rune_core::handoff;
 use rune_core::time::now;
 use rune_update::fault;
 
@@ -188,7 +188,11 @@ fn main() {
     }
 
     // Enter handoff protocol ('M' + optional Linux 'G' gate) with dual-prefix scrub.
-    handoff::enter_main(Some("OPENCODE_UPDATE"));
+    // SAFETY: called once on the main thread at process startup before spawning any threads.
+    #[allow(unsafe_code)]
+    unsafe {
+        handoff::enter_main(Some("OPENCODE_UPDATE"));
+    }
 
     if mode == "crash_after_g_before_r" {
         std::process::exit(43);
@@ -226,7 +230,7 @@ fn main() {
 
     // Signal Frame-1 readiness ('R') and optional $RUNE_READY_DIR receipt.
     handoff::signal_ready();
-    if let Some(dir) = std::env::var_os(READY_DIR_ENV) {
+    if let Some(dir) = handoff::resolve_ready_dir() {
         let receipt = handoff::ReadyReceipt::new(
             std::process::id(),
             format!("app.{}", stamp.app),

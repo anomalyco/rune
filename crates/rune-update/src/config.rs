@@ -21,6 +21,12 @@ pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 /// Default filename prefix for temporary Windows update helper links.
 pub const DEFAULT_HELPER_PREFIX: &str = "rune-update-helper-";
 
+/// Default timeout for release manifest HTTP checks (60 seconds).
+pub const DEFAULT_MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default timeout for full or delta payload streaming downloads (1 hour).
+pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
+
 /// Complete configuration for an application's self-updater instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdaterConfig {
@@ -64,6 +70,12 @@ pub struct UpdaterConfig {
     pub install_on_quit: bool,
     /// Optional explicit directory for staging updates and writing apply receipts/logs.
     pub updates_dir: Option<PathBuf>,
+    /// Optional HTTP `User-Agent` header attached to manifest and payload requests.
+    pub user_agent: Option<String>,
+    /// Optional timeout for manifest HTTP checks (defaults to [`DEFAULT_MANIFEST_TIMEOUT`]).
+    pub manifest_timeout: Option<Duration>,
+    /// Optional timeout for payload/delta downloads (defaults to [`DEFAULT_DOWNLOAD_TIMEOUT`]).
+    pub download_timeout: Option<Duration>,
     /// Cryptographic and OS code-signing trust policy.
     pub trust: TrustPolicy,
 }
@@ -97,6 +109,9 @@ impl UpdaterConfig {
             auto_install_on_ready: false,
             install_on_quit: false,
             updates_dir: None,
+            user_agent: None,
+            manifest_timeout: None,
+            download_timeout: None,
             trust: TrustPolicy::default(),
         }
     }
@@ -138,6 +153,41 @@ impl UpdaterConfig {
     pub fn with_updates_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.updates_dir = Some(dir.into());
         self
+    }
+
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    pub fn with_manifest_timeout(mut self, timeout: Duration) -> Self {
+        self.manifest_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_download_timeout(mut self, timeout: Duration) -> Self {
+        self.download_timeout = Some(timeout);
+        self
+    }
+
+    /// Returns the configured non-empty HTTP `User-Agent`, or `<app_slug>/<current_version>`.
+    pub fn effective_user_agent(&self) -> String {
+        self.user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || format!("{}/{}", self.app_slug, self.current_version),
+                str::to_owned,
+            )
+    }
+
+    pub fn effective_manifest_timeout(&self) -> Duration {
+        self.manifest_timeout.unwrap_or(DEFAULT_MANIFEST_TIMEOUT)
+    }
+
+    pub fn effective_download_timeout(&self) -> Duration {
+        self.download_timeout.unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT)
     }
 
     /// Validates required identity fields and rejects control characters in prefixes or names.

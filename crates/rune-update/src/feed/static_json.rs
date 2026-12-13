@@ -40,6 +40,7 @@ pub struct StaticJsonFeed {
     manifest_url: String,
     version_policy: VersionPolicy,
     allow_origin_absolute: bool,
+    require_rollout_percent: bool,
     expected_app: Option<String>,
     expected_artifact: Option<String>,
     expected_channel: Option<String>,
@@ -65,6 +66,7 @@ impl StaticJsonFeed {
             manifest_url: manifest_url.into(),
             version_policy: VersionPolicy::SemverNewer,
             allow_origin_absolute: false,
+            require_rollout_percent: false,
             expected_app: None,
             expected_artifact: None,
             expected_channel: None,
@@ -85,6 +87,12 @@ impl StaticJsonFeed {
 
     pub fn with_allow_origin_absolute_paths(mut self, allow: bool) -> Self {
         self.allow_origin_absolute = allow;
+        self
+    }
+
+    /// When `true`, `schema: 1` manifests missing `release.rollout_percent` fail closed.
+    pub fn with_require_rollout_percent(mut self, require: bool) -> Self {
+        self.require_rollout_percent = require;
         self
     }
 
@@ -128,6 +136,10 @@ impl StaticJsonFeed {
             .map_err(|e| UpdateError::format(format!("malformed JSON manifest: {e}")))?;
         let outcome = if v.get("schema").is_some() {
             self.parse_schema_v1(&v, ctx)?
+        } else if self.require_rollout_percent {
+            return Err(UpdateError::format(
+                "manifest missing required schema: 1 field",
+            ));
         } else {
             self.parse_tauri_flat(&v, ctx)?
         };
@@ -185,10 +197,15 @@ impl StaticJsonFeed {
             .get("release")
             .ok_or_else(|| UpdateError::format("manifest missing release"))?;
         let version = req_str(rel, "version")?;
-        let rollout_u64 = rel
-            .get("rollout_percent")
-            .and_then(Value::as_u64)
-            .unwrap_or(100);
+        let rollout_u64 = match rel.get("rollout_percent") {
+            None if self.require_rollout_percent => {
+                return Err(UpdateError::format("manifest missing rollout_percent"));
+            }
+            None => 100,
+            Some(val) => val.as_u64().ok_or_else(|| {
+                UpdateError::format("manifest rollout_percent must be an integer in 0..=100")
+            })?,
+        };
         let rollout_percent = u8::try_from(rollout_u64)
             .ok()
             .filter(|p| *p <= 100)
@@ -210,7 +227,7 @@ impl StaticJsonFeed {
 
         let candidates = self.target_candidates(ctx);
         let mut selected: Option<(String, Payload)> = None;
-        let mut fallback: Option<Payload> = None;
+        let mut fallback: Option<(String, Payload)> = None;
         let mut alternate_sha256s = Vec::new();
 
         if let Some(targets) = rel.get("targets").and_then(Value::as_object) {
@@ -227,7 +244,7 @@ impl StaticJsonFeed {
                     if let Checksum::Sha256(_) = fb.checksum {
                         alternate_sha256s.push(fb.checksum.to_hex());
                     }
-                    fallback = Some(fb);
+                    fallback = Some((cand.to_owned(), fb));
                 } else if let Some(sha) = t.get("sha256").and_then(Value::as_str)
                     && Checksum::from_hex_sha256(sha).is_ok()
                 {
@@ -254,6 +271,10 @@ impl StaticJsonFeed {
             return Ok(FeedOutcome::RolloutDeferred { version });
         }
 
+        let (fallback_target_key, fallback_payload) = match fallback {
+            Some((key, pl)) => (Some(key), Some(pl)),
+            None => (None, None),
+        };
         Ok(FeedOutcome::Available(Box::new(FeedCandidate {
             offer: UpdateOffer {
                 version,
@@ -267,7 +288,8 @@ impl StaticJsonFeed {
             artifact,
             channel,
             target_key,
-            fallback,
+            fallback: fallback_payload,
+            fallback_target_key,
             alternate_sha256s,
             required,
             rollout_percent,
@@ -321,6 +343,7 @@ impl StaticJsonFeed {
             channel,
             target_key: target_key.to_owned(),
             fallback: None,
+            fallback_target_key: None,
             alternate_sha256s: Vec::new(),
             required: false,
             rollout_percent: 100,
@@ -328,38 +351,12 @@ impl StaticJsonFeed {
     }
 
     fn parse_target_payload(&self, target_key: &str, t: &Value) -> Result<Payload, UpdateError> {
-        let raw_url = req_str(t, "url")?;
-        let url = resolve_asset_url(&self.manifest_url, &raw_url, self.allow_origin_absolute)?;
-        let size = t
-            .get("size")
-            .and_then(Value::as_u64)
-            .filter(|&s| s > 0)
-            .ok_or_else(|| UpdateError::format("target missing non-zero size"))?;
-        let checksum = parse_target_checksum(t)?;
-        let signature = t
-            .get("signature")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let format = infer_payload_format(target_key, &url);
-        let target_sha256 = match checksum {
-            Checksum::Sha256(_) => Some(checksum.to_hex()),
-            Checksum::Sha512(_) => None,
-        };
-        let deltas = parse_deltas(
-            t.get("patches"),
+        parse_target_payload_with(
             &self.manifest_url,
             self.allow_origin_absolute,
-            target_sha256.as_deref(),
-        );
-        Ok(Payload {
-            format,
-            url,
-            size,
-            checksum,
-            signature,
-            deltas,
-        })
+            target_key,
+            t,
+        )
     }
 
     fn is_up_to_date(
@@ -370,25 +367,14 @@ impl StaticJsonFeed {
         current_version: &str,
         installed_sha256: Option<&str>,
     ) -> bool {
-        if let Some(sha) = installed_sha256.filter(|s| !s.is_empty()) {
-            let matches_primary = matches!(checksum, Checksum::Sha256(_))
-                && checksum.to_hex().eq_ignore_ascii_case(sha);
-            let matches_alt = alternates.iter().any(|alt| alt.eq_ignore_ascii_case(sha));
-            if matches_primary || matches_alt {
-                return true;
-            }
-            if self.version_policy == VersionPolicy::Different {
-                return false;
-            }
-        }
-        match self.version_policy {
-            VersionPolicy::Different => offered == current_version,
-            VersionPolicy::SemverNewer => match compare_semver(offered, current_version) {
-                Some(Ordering::Greater) => false,
-                Some(Ordering::Equal | Ordering::Less) => true,
-                None => offered == current_version,
-            },
-        }
+        is_up_to_date_for(
+            self.version_policy,
+            offered,
+            checksum,
+            alternates,
+            current_version,
+            installed_sha256,
+        )
     }
 }
 
@@ -402,12 +388,88 @@ impl Feed for StaticJsonFeed {
         if let Some(ref hook) = self.request_hook {
             hook(&mut headers);
         }
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        {
+            headers.push(("Accept".to_owned(), "application/json".to_owned()));
+        }
         let fetched = ctx.fetch_manifest_cached(&self.manifest_url, &headers)?;
         self.parse_body(&fetched.body, ctx, fetched.from_cache)
     }
 }
 
-fn req_str(obj: &Value, key: &str) -> Result<String, UpdateError> {
+pub(super) fn parse_target_payload_with(
+    manifest_url: &str,
+    allow_origin_absolute: bool,
+    target_key: &str,
+    t: &Value,
+) -> Result<Payload, UpdateError> {
+    let raw_url = req_str(t, "url")?;
+    let url = resolve_asset_url(manifest_url, &raw_url, allow_origin_absolute)?;
+    let size = t
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .ok_or_else(|| UpdateError::format("target missing non-zero size"))?;
+    let checksum = parse_target_checksum(t)?;
+    let signature = t
+        .get("signature")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let format = infer_payload_format(target_key, &url);
+    let target_sha256 = match checksum {
+        Checksum::Sha256(_) => Some(checksum.to_hex()),
+        Checksum::Sha512(_) => None,
+    };
+    let deltas = parse_deltas(
+        t.get("patches"),
+        manifest_url,
+        allow_origin_absolute,
+        target_sha256.as_deref(),
+        size,
+    );
+    Ok(Payload {
+        format,
+        url,
+        size,
+        checksum,
+        signature,
+        deltas,
+    })
+}
+
+pub(super) fn is_up_to_date_for(
+    version_policy: VersionPolicy,
+    offered: &str,
+    checksum: &Checksum,
+    alternates: &[String],
+    current_version: &str,
+    installed_sha256: Option<&str>,
+) -> bool {
+    if let Some(sha) = installed_sha256.filter(|s| !s.is_empty()) {
+        let matches_primary =
+            matches!(checksum, Checksum::Sha256(_)) && checksum.to_hex().eq_ignore_ascii_case(sha);
+        let matches_alt = alternates.iter().any(|alt| alt.eq_ignore_ascii_case(sha));
+        if matches_primary || matches_alt {
+            return true;
+        }
+        if version_policy == VersionPolicy::Different {
+            return false;
+        }
+    }
+    match version_policy {
+        VersionPolicy::Different => offered == current_version,
+        VersionPolicy::SemverNewer => match compare_semver(offered, current_version) {
+            Some(Ordering::Greater) => false,
+            Some(Ordering::Equal | Ordering::Less) => true,
+            None => offered == current_version,
+        },
+    }
+}
+
+pub(super) fn req_str(obj: &Value, key: &str) -> Result<String, UpdateError> {
     obj.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -433,6 +495,7 @@ fn parse_deltas(
     manifest_url: &str,
     allow_origin_absolute: bool,
     target_sha256: Option<&str>,
+    target_size: u64,
 ) -> Vec<DeltaPatch> {
     let Some(items) = value.and_then(Value::as_array) else {
         return Vec::new();
@@ -458,7 +521,12 @@ fn parse_deltas(
             let size = item
                 .get("size")
                 .and_then(Value::as_u64)
-                .filter(|&s| s > 0)?;
+                .filter(|&s| s > 0 && s < target_size)?;
+            let from_version = item
+                .get("from_version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let signature = item
                 .get("signature")
                 .and_then(Value::as_str)
@@ -471,6 +539,7 @@ fn parse_deltas(
                 checksum: patch_checksum,
                 from_sha256: from_hex,
                 to_sha256: to_sha.to_owned(),
+                from_version,
                 signature,
             })
         })

@@ -721,7 +721,7 @@ fn windows_handoff_and_plain_swap_exhaustive_walks() {
                     matches!(
                         eff,
                         windows::HandoffEffect::FailBeforeSwap {
-                            retire_stage: true,
+                            retire_stage: false,
                             reopen_old,
                             ..
                         } if reopen_old == want_reopen
@@ -730,6 +730,9 @@ fn windows_handoff_and_plain_swap_exhaustive_walks() {
                 );
             }
 
+            if let windows::HandoffEffect::WaitNewReady { timeout } = &eff {
+                assert_eq!(*timeout, crate::handoff::WINDOWS_READY_TIMEOUT);
+            }
             if matches!(eff, windows::HandoffEffect::ReopenRestoredAndFail { .. }) {
                 assert_eq!(
                     tag,

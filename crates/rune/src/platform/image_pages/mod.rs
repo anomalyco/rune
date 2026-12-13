@@ -76,23 +76,41 @@ enum GateState {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+static FIRST_FRAME_PRESENTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 static FIRST_FRAME: (Mutex<GateState>, Condvar) = (Mutex::new(GateState::Waiting), Condvar::new());
 
 /// Signals that the first visible window presented Frame 1, releasing the `image-pages` worker
-/// to capture the resident working set. Idempotent; no-op on mobile/web targets.
+/// to capture the resident working set. Idempotent and lock-free after Frame 1; no-op on
+/// mobile/web targets.
 pub(crate) fn first_frame() {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
+        if FIRST_FRAME_PRESENTED.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let mut state = FIRST_FRAME
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *state == GateState::Presented {
+            FIRST_FRAME_PRESENTED.store(true, std::sync::atomic::Ordering::Release);
             return;
         }
         *state = GateState::Presented;
+        FIRST_FRAME_PRESENTED.store(true, std::sync::atomic::Ordering::Release);
         FIRST_FRAME.1.notify_all();
     }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+pub(crate) fn is_first_frame_presented() -> bool {
+    FIRST_FRAME_PRESENTED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Starts the background image-page prefetcher at the top of `main`.
@@ -124,7 +142,7 @@ pub(crate) fn ask(cache_dir: Option<&Path>) {
         };
         let config = os::Config::from_env();
         let path = cache_dir.map(|dir| dir.join("launch-pages.bin"));
-        // macOS: discover `_mh_execute_header` and bundle-local dylibs synchronously while
+        // macOS: discover the main Mach-O image and bundle-local dylibs synchronously while
         // single-threaded so dyld image tables are never walked concurrently with startup.
         #[cfg(target_os = "macos")]
         let Some(image) = os::image() else { return };

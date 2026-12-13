@@ -19,8 +19,11 @@ pub const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAIN_TIMEOUT_FUSE: Duration = Duration::from_secs(8);
 /// Maximum time waiting for `'M'` (`enter_main`) on an extract-and-run Linux AppImage.
 pub const MAIN_TIMEOUT_EXTRACT: Duration = Duration::from_secs(15);
-/// Maximum time waiting for Frame 1 (`'R'`) after the replacement starts presenting.
+/// Maximum time waiting for Frame 1 (`'R'`) after the replacement starts presenting on Unix.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time waiting for the replacement process to become ready on Windows (allowing for cold
+/// Defender scanning and legacy `v1` window startup).
+pub const WINDOWS_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Survival verification window for macOS `NSWorkspace` fallback launches.
 pub const FALLBACK_SURVIVAL_WINDOW: Duration = Duration::from_millis(500);
 

@@ -24,8 +24,18 @@ fn is_headless() -> bool {
     }
     #[cfg(not(feature = "in-app"))]
     {
-        false
+        env_truthy("RUNE_HEADLESS") || env_truthy("CI")
     }
+}
+
+#[cfg(not(feature = "in-app"))]
+fn env_truthy(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| {
+        !v.is_empty()
+            && !v
+                .to_str()
+                .is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// Shows a single-button native alert box (`OK`). No-op in headless or non-desktop builds.

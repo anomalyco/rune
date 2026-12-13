@@ -157,8 +157,8 @@ pub(in crate::runtime) struct PointerState {
     pressing_gone: Vec<PressingGone>,
     /// `on_drag` handlers of cancelled drags, kept so the queued cancelled `Up` still reaches them.
     drag_gone: Vec<(String, crate::el::DragFn)>,
-    /// The presses counted into `Drag::clicks`.
-    press_clicks: crate::runtime::press_run::PressRun,
+    /// The presses counted into `Drag::clicks` and `Tx::press_clicks`.
+    pub(super) press_clicks: crate::runtime::press_run::ClickRuns,
     /// The held press's drag repeat (`Tx::drag_repeat_after`).
     pub(super) press_repeat: crate::runtime::press_repeat::PressRepeat,
     drag_data: f32,
