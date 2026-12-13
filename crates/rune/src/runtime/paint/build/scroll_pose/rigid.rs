@@ -29,10 +29,12 @@ pub(super) fn parse_scroll_pixel_snap_override(raw: Option<&str>) -> Option<bool
 }
 
 /// Whether rigid scroll translations at display scale `s` should snap to whole physical pixels
-/// (`round(raw)`) given `is_android`, adapter `outline_gliding`, and an optional
-/// `RUNE_SCROLL_PIXEL_SNAP` override. Low-tier adapters (`outline_gliding == false`) snap scroll
-/// to whole pixels so `PaintKeep` (`shift::plan`) and `TextQuads` keep hitting on every frame
-/// without forcing full atlas-glyph repaints, while leaving non-scroll element glides untouched.
+/// (`round(raw)`) given `is_android`, effective `draws_outline_glides`, and an optional
+/// `RUNE_SCROLL_PIXEL_SNAP` override. Low-tier adapters (`outline_gliding == false`) and
+/// atlas-only smoothing modes (`FontSmoothing::On`, `Off`, `DirectWrite`, `ClearType`, or
+/// `Support::MasksOnly`/`Unavailable`) snap scroll to whole pixels so `PaintKeep`
+/// (`shift::plan`) and `TextQuads` keep hitting on every frame without forcing full atlas-glyph
+/// repaints, while leaving non-scroll element glides untouched.
 #[inline]
 pub(super) fn scroll_pixel_snap_for(
     s: f32,
@@ -279,11 +281,13 @@ impl RuntimeCore {
         if is_scroll
             && let Some(st) = self.scroll.scrolls.get(&id)
         {
-            if should_snap_scroll_to_pixels(s, self.text.outline_gliding()) {
-                // High-DPI mobile scroll, low-fill-rate adapters (`outline_gliding == false`), or
-                // explicit `RUNE_SCROLL_PIXEL_SNAP=1`: snap rigid scroll translations to whole
-                // physical pixels (`round(raw)`) so every drag, wheel, and fling frame produces an
-                // exact integer `(dx, dy)` for `ScrollBlit` and stable `inh_base` for `PaintKeep`.
+            if should_snap_scroll_to_pixels(s, self.text.draws_outline_glides()) {
+                // High-DPI mobile scroll, low-fill-rate adapters (`outline_gliding == false`),
+                // atlas-only smoothing modes (`draws_outlines() == false`, e.g. macOS default
+                // `FontSmoothing::On`), or explicit `RUNE_SCROLL_PIXEL_SNAP=1`: snap rigid
+                // scroll translations to whole physical pixels (`round(raw)`) so every drag,
+                // wheel, and fling frame produces an exact integer `(dx, dy)` for `ScrollBlit`
+                // and stable `inh_base` for `PaintKeep`.
                 self.paint.pixel_snap.rest_rigid(id, raw);
                 for a in 0..2 {
                     if !pcold.rigid_gliding[a] {
@@ -451,7 +455,7 @@ impl RuntimeCore {
         let always_snap = self.host.renderer_kind.is_cpu()
             || self.reduced_motion
             || self.settled
-            || should_snap_scroll_to_pixels(s, self.text.outline_gliding());
+            || should_snap_scroll_to_pixels(s, self.text.draws_outline_glides());
         if always_snap {
             return slot_gliding != [false; 2];
         }
@@ -481,3 +485,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "rigid_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rigid_atlas_tests.rs"]
+mod atlas_tests;

@@ -626,59 +626,64 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
 #[test]
 fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_exact() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
+        let inner = col()
+            .key("vp")
+            .size(380.0, 560.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24).map(|i| {
+                col()
+                    .key(format!("card-{i}"))
+                    .w(340.0)
+                    .h(100.0)
+                    .padding(8.0)
+                    .gap(4.0)
+                    .fill(rgb(0.14, 0.16, 0.20))
+                    .child(
+                        text(format!("Card {i}: truncated heading under fractional scroll"))
+                            .w(160.0)
+                            .truncate()
+                            .font(TextStyle::new(14.0, 600.0))
+                            .color(Color::WHITE),
+                    )
+                    .child(
+                        col()
+                            .w(140.0)
+                            .h(20.0)
+                            .clip_soft(0.0)
+                            .child(
+                                text(format!("Clipped subtitle {i}"))
+                                    .font(TextStyle::new(12.0, 400.0))
+                                    .color(rgb(0.8, 0.84, 0.9)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w(180.0)
+                            .h(20.0)
+                            .gap(4.0)
+                            .opacity(0.75)
+                            .child(el().size(16.0, 16.0).fill(rgb(0.8, 0.4, 0.3)))
+                            .child(el().size(16.0, 16.0).fill(rgb(0.3, 0.8, 0.4))),
+                    )
+            }));
+        // Nest `vp` inside an outer scrollport at `512.0` pt so adding non-dyadic inner offsets
+        // crosses the `f32` exponent boundary via `add_f32_err`, producing non-zero changing
+        // `scroll_dy_err` residuals while `drawn * scale` lands on exact integer physical pixels.
         col().size(380.0, 560.0).child(
             col()
-                .key("vp")
+                .key("outer")
                 .size(380.0, 560.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .children((0..24).map(|i| {
-                    col()
-                        .key(format!("card-{i}"))
-                        .w(340.0)
-                        .h(100.0)
-                        .padding(8.0)
-                        .gap(4.0)
-                        .fill(rgb(0.14, 0.16, 0.20))
-                        .child(
-                            text(format!("Card {i}: truncated heading under fractional scroll"))
-                                .w(160.0)
-                                .truncate()
-                                .font(TextStyle::new(14.0, 600.0))
-                                .color(Color::WHITE),
-                        )
-                        .child(
-                            col()
-                                .w(140.0)
-                                .h(20.0)
-                                .clip_soft(0.0)
-                                .child(
-                                    text(format!("Clipped subtitle {i}"))
-                                        .font(TextStyle::new(12.0, 400.0))
-                                        .color(rgb(0.8, 0.84, 0.9)),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w(180.0)
-                                .h(20.0)
-                                .gap(4.0)
-                                .opacity(0.75)
-                                .child(el().size(16.0, 16.0).fill(rgb(0.8, 0.4, 0.3)))
-                                .child(el().size(16.0, 16.0).fill(rgb(0.3, 0.8, 0.4))),
-                        )
-                })),
+                .child(col().w_full().pt(512.0).child(inner)),
         )
     }
 
-    // Offsets chosen so `drawn * scale` lands on exact integer physical pixels while `drawn` is
-    // non-dyadic (`drawn != drawn as f32`), guaranteeing `scroll_dy_err != 0.0`,
-    // `plan.has_scroll_err == true`, and changing `scroll_dy_err` values across steps.
     let cases: &[(f32, f64, [f64; 3])] = &[
-        (1.25, 520.8, [536.8, 553.6, 536.8]),
+        (1.25, 20.8, [36.8, 53.6, 36.8]),
         (
             1.5,
-            520.0 + 4.0 / 3.0,
-            [536.0 + 4.0 / 3.0, 552.0 + 8.0 / 3.0, 536.0 + 4.0 / 3.0],
+            20.0 + 4.0 / 3.0,
+            [36.0 + 4.0 / 3.0, 52.0 + 8.0 / 3.0, 36.0 + 4.0 / 3.0],
         ),
     ];
 
@@ -692,6 +697,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
             r.update_if(|_, tx| {
+                tx.scroll_to_instant_f64("outer", 0.0, 512.0);
                 tx.scroll_to_instant_f64("vp", 0.0, start_y);
                 false
             });
@@ -701,7 +707,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
         }
         copy.paint.keep.force_copy = true;
 
-        let range = subtree_range(&copy, "card-7");
+        let range = subtree_range(&copy, "card-2");
         let start_err = copy.paint.inh_cold_of(&copy.paint.inh_scratch[range.0]).scroll_dy_err;
         assert_ne!(
             start_err, 0.0,
@@ -734,7 +740,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
             );
             #[cfg(debug_assertions)]
             {
-                let ci = node_idx_by_key(&strict, "card-7");
+                let ci = node_idx_by_key(&strict, "card-2");
                 let plan = strict.paint.keep.verify_shift[ci]
                     .expect("interior card at fractional scale should shift-reuse");
                 assert!(

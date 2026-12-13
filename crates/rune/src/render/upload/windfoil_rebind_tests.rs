@@ -530,7 +530,7 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
     let (device, queue) = (&gpu.device, &gpu.queue);
 
     // 1. Classic growth-only (ATLAS_PAGE0_START_ROWS -> *2, no outlines).
-    let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1000 } else { 300 };
+    let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
     let mut classic = Renderer::new_classic(device, OFFSCREEN_FORMAT);
     let mut text = TextSystem::default();
     text.begin_frame();
@@ -612,7 +612,7 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
     let q_small = text
         .icon_quad(&ICON, 24, [4.0, 4.0])
         .expect("small page 0 icon");
-    assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 1030, [0.0, 0.0]).is_some());
     let q_overflow = text
         .icon_quad(&ICON, 1042, [0.0, 0.0])
         .expect("overflow page 1 icon");
