@@ -307,6 +307,9 @@ impl SharedGlobals {
         }
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.drain_globals_queue(&mut inner);
+        if self.is_dead() {
+            return false;
+        }
         inner.globals.as_ref().is_some_and(|globals| {
             globals.contents().with_list(|list| {
                 list.iter()
@@ -333,6 +336,9 @@ impl SharedGlobals {
         }
         let manager = self.kde_appmenu_manager()?;
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_dead() {
+            return None;
+        }
         Some(manager.create(surface, &inner.queue.handle(), ()))
     }
 

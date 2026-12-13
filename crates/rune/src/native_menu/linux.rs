@@ -5,6 +5,8 @@
 //! `com.canonical.dbusmenu` v3 tree model/differ (`dbusmenu`), and the 4-condition [`ExportState`]
 //! visibility machine are pure Rust so they compile and run unit tests on every platform.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::plan::{AcceleratorEntry, chars_match_ci, group_named_menus, order_entries};
 use super::{Description, EntryKind};
 use crate::Shortcut;
@@ -57,6 +59,45 @@ impl ExportState {
     #[inline]
     pub(super) const fn is_exported(self) -> bool {
         self.has_menu && self.bus_served && self.window_announced && self.registrar_owned
+    }
+}
+
+/// Lock-free per-window status shared between the UI thread and the `"rune-appmenu"` D-Bus
+/// worker so bus disconnects immediately clear `bus_served` and `registrar_owned`.
+#[derive(Default)]
+pub(super) struct WindowBusStatus {
+    served: AtomicBool,
+    registrar_owned: AtomicBool,
+    disconnected: AtomicBool,
+}
+
+impl WindowBusStatus {
+    pub(super) fn set_served(&self, served: bool) {
+        self.served.store(served, Ordering::Release);
+    }
+
+    pub(super) fn set_registrar_owned(&self, owned: bool) {
+        self.registrar_owned.store(owned, Ordering::Release);
+    }
+
+    /// Marks the D-Bus worker disconnected or exited, clearing `served` and `registrar_owned`
+    /// immediately so `Cx::has_native_menubar()` drops back to `false`.
+    pub(super) fn mark_disconnected(&self) {
+        self.served.store(false, Ordering::Release);
+        self.registrar_owned.store(false, Ordering::Release);
+        self.disconnected.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_served(&self) -> bool {
+        !self.disconnected.load(Ordering::Acquire) && self.served.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_registrar_owned(&self) -> bool {
+        !self.disconnected.load(Ordering::Acquire) && self.registrar_owned.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
     }
 }
 

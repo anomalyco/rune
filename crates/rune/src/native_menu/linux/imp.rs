@@ -1,8 +1,13 @@
 //! Per-window Linux global menu controller bridging `MenuGuard`, the shared `"rune-appmenu"`
 //! D-Bus worker (`bus`), Wayland `SurfaceAppMenu` (`org_kde_kwin_appmenu`), X11 `X11AppMenu`
 //! (`_KDE_NET_WM_APPMENU_*`), `Waker`, `has_exported_menubar`, and keyboard accelerators.
+//!
+//! On Wayland, the `"rune-appmenu"` D-Bus worker is never spawned when the menu bar is empty or
+//! when the compositor does not advertise `org_kde_kwin_appmenu_manager` (such as GNOME, Sway,
+//! niri, or Hyprland). On X11, a non-empty menu bar connects the worker to serve
+//! `com.canonical.dbusmenu` and observe `com.canonical.AppMenu.Registrar` ownership (keeping
+//! `Cx::has_native_menubar() == false` whenever no registrar owns the bus name).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::bus::{self, BusRegistration};
@@ -86,10 +91,10 @@ pub(crate) struct Native {
     wake: Waker,
     model: Arc<Mutex<WindowMenuModel>>,
     bus: Option<BusRegistration>,
+    ever_served: bool,
     bus_failed: bool,
     has_menu: bool,
     window_announced: bool,
-    registrar_owned: Arc<AtomicBool>,
     accelerators: Vec<AcceleratorEntry>,
     sink: Option<MenuSink>,
 }
@@ -101,12 +106,43 @@ impl Native {
             wake,
             model: Arc::new(Mutex::new(WindowMenuModel::new())),
             bus: None,
+            ever_served: false,
             bus_failed: false,
             has_menu: false,
             window_announced: false,
-            registrar_owned: Arc::new(AtomicBool::new(false)),
             accelerators: Vec::new(),
             sink: None,
+        }
+    }
+
+    /// Reconciles asynchronous `"rune-appmenu"` worker state with the window's Wayland/X11
+    /// announcement: announces `(bus_name, object_path)` once `/MenuBar/<id>` is live on D-Bus,
+    /// and clears the announcement if the session bus disconnected.
+    pub(in crate::native_menu) fn poll_bus(&mut self) {
+        let Some(reg) = &self.bus else {
+            return;
+        };
+        if reg.is_disconnected() {
+            if !self.ever_served {
+                // Session D-Bus was unavailable on startup (e.g. minimal container or headless
+                // Xvfb): avoid respawning on every `set_menu` call.
+                self.bus_failed = true;
+            }
+            self.target.clear_address();
+            self.window_announced = false;
+            self.bus = None;
+            return;
+        }
+        if !self.has_menu || self.target.is_dead() {
+            return;
+        }
+        if reg.is_served() {
+            self.ever_served = true;
+            if !self.window_announced
+                && let Some(bus_name) = reg.bus_name()
+            {
+                self.window_announced = self.target.set_address(&bus_name, reg.object_path());
+            }
         }
     }
 
@@ -115,6 +151,8 @@ impl Native {
         descriptions: &[Description],
         sink: MenuSink,
     ) -> Result<(), MenuError> {
+        self.poll_bus();
+
         let plan =
             plan_linux_menu_bar(descriptions, |name| crate::labels::label(crate::Label::Menu(name)));
         self.accelerators = plan.accelerators.clone();
@@ -125,12 +163,11 @@ impl Native {
             self.sink = None;
             {
                 let mut model = crate::sync::lock_unpoisoned(&self.model);
-                let _ = model.apply(&plan, sink);
+                drop(model.apply(&plan, sink));
                 model.clear_sink();
             }
             self.target.clear_address();
             self.bus = None;
-            self.registrar_owned.store(false, Ordering::Release);
             return Ok(());
         }
 
@@ -138,7 +175,7 @@ impl Native {
         self.sink = Some(sink.clone());
 
         // Never spawn the `"rune-appmenu"` D-Bus thread on Wayland compositors that do not
-        // advertise `org_kde_kwin_appmenu_manager` (such as GNOME or Sway).
+        // advertise `org_kde_kwin_appmenu_manager` (such as GNOME, Sway, niri, or Hyprland).
         if !self.target.is_supported() || self.target.is_dead() {
             self.window_announced = false;
             return Ok(());
@@ -152,26 +189,16 @@ impl Native {
             if self.bus_failed {
                 return Ok(());
             }
-            let registrar_flag = self.registrar_owned.clone();
-            let wake = self.wake.clone();
-            let on_registrar_change: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |owned| {
-                registrar_flag.store(owned, Ordering::Release);
-                wake();
-            });
             match BusRegistration::new(
                 self.model.clone(),
                 self.target.x11_window_id(),
-                on_registrar_change,
+                self.wake.clone(),
             ) {
                 Ok(reg) => {
-                    self.registrar_owned.store(reg.registrar_owned(), Ordering::Release);
-                    self.window_announced =
-                        self.target.set_address(reg.bus_name(), reg.object_path());
                     self.bus = Some(reg);
+                    self.poll_bus();
                 }
                 Err(_) => {
-                    // Session D-Bus unavailable (for example minimal container or headless Xvfb):
-                    // degrade cleanly to in-window fallback bar without error spam.
                     self.bus_failed = true;
                     self.window_announced = false;
                 }
@@ -187,8 +214,8 @@ impl Native {
                     reg.emit_layout_updated(revision, parent);
                 }
             }
-            self.window_announced = self.target.set_address(reg.bus_name(), reg.object_path());
         }
+        self.poll_bus();
         Ok(())
     }
 
@@ -196,11 +223,15 @@ impl Native {
     /// object, announced window address on a live display, and `com.canonical.AppMenu.Registrar`
     /// currently owned on the session bus.
     pub(crate) fn has_exported_menubar(&self) -> bool {
+        let (bus_served, registrar_owned) = match &self.bus {
+            Some(reg) if !reg.is_disconnected() => (reg.is_served(), reg.is_registrar_owned()),
+            _ => (false, false),
+        };
         ExportState {
             has_menu: self.has_menu,
-            bus_served: self.bus.is_some(),
+            bus_served,
             window_announced: self.window_announced && !self.target.is_dead(),
-            registrar_owned: self.registrar_owned.load(Ordering::Acquire),
+            registrar_owned,
         }
         .is_exported()
     }
@@ -231,6 +262,5 @@ impl Drop for Native {
         self.target.clear_address();
         self.bus = None;
         self.window_announced = false;
-        self.registrar_owned.store(false, Ordering::Release);
     }
 }

@@ -103,7 +103,14 @@ mod wire {
                 return true;
             }
             if self.appmenu.is_none() {
+                if self.globals.is_dead() {
+                    self.forget_dead();
+                    return false;
+                }
                 let Some(appmenu) = self.globals.kde_create_appmenu(surface) else {
+                    if self.globals.is_dead() {
+                        self.forget_dead();
+                    }
                     return false;
                 };
                 self.appmenu = Some(appmenu);
@@ -115,7 +122,10 @@ mod wire {
             if let Some(appmenu) = self.appmenu.as_ref() {
                 appmenu.set_address(service_name.to_owned(), object_path.to_owned());
             }
-            if !self.globals.flush_queue() {
+            if self.globals.is_dead() || !self.globals.flush_queue() {
+                if self.globals.is_dead() {
+                    self.forget_dead();
+                }
                 return false;
             }
             self.last_address = Some((service_name.to_owned(), object_path.to_owned()));

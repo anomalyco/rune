@@ -341,6 +341,13 @@ impl MenuGuard {
     }
 
     pub(crate) fn drain(&mut self) {
+        // Reconcile async D-Bus registration or disconnect before checking whether descriptions
+        // changed so Wayland/X11 address announcements and disconnect fallbacks take effect
+        // immediately on wake.
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        if let Some(native) = &mut self.linux {
+            native.poll_bus();
+        }
         // A launch's menu bar waits for the first frame; this guard's items go in after it.
         #[cfg(target_os = "macos")]
         if bar_state(|wait| wait.waits()) { return; }

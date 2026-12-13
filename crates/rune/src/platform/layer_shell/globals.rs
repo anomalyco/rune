@@ -346,8 +346,14 @@ impl SharedGlobals {
         I: Proxy + Clone + 'static,
         GlobalsState: Dispatch<I, ()>,
     {
+        if self.is_dead() {
+            return None;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.drain_globals_queue(&mut inner);
+        if self.is_dead() {
+            return None;
+        }
         let inner = &mut *inner;
         let slot = slot(&mut inner.state);
         if let Some((_, existing)) = slot.as_ref() {
@@ -359,6 +365,9 @@ impl SharedGlobals {
                 .find(|g| g.interface == interface && g.version >= 1)
                 .map(|g| (g.name, g.version.min(max_version)))
         })?;
+        if self.is_dead() {
+            return None;
+        }
         let bound = globals.registry().bind::<I, _, _>(name, version, &inner.queue.handle(), ());
         *slot = Some((name, bound.clone()));
         Some(bound)

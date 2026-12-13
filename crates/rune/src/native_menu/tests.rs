@@ -401,6 +401,7 @@ fn macos_native_submenus_build_fire_and_clear() { crate::testing::on_main(); }
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn macos_native_submenus_build_fire_and_clear_on_main(mtm: objc2::MainThreadMarker) {
+    use std::sync::Mutex;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
     let app = NSApplication::sharedApplication(mtm);

@@ -83,7 +83,7 @@ impl HubCore {
 
 pub(crate) struct Hub<S> {
     pub(super) core: Arc<HubCore>,
-    actions: Mutex<(u64, Vec<MenuAction<S>>)>,
+    pub(super) actions: Mutex<(u64, Vec<MenuAction<S>>)>,
 }
 
 impl<S> Default for Hub<S> {

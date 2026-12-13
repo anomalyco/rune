@@ -5,8 +5,8 @@ use super::dbusmenu::{
     dispatch_event, dispatch_event_group,
 };
 use super::{
-    ExportState, LinuxEntry, MAX_SUBMENU_DEPTH, REGISTRAR_BUS_NAME, classify_registrar_owner_change,
-    format_dbusmenu_label, plan_linux_menu_bar,
+    ExportState, LinuxEntry, MAX_SUBMENU_DEPTH, REGISTRAR_BUS_NAME, WindowBusStatus,
+    classify_registrar_owner_change, format_dbusmenu_label, plan_linux_menu_bar,
 };
 use crate::native_menu::Description;
 use crate::native_menu::plan::find_accelerator;
@@ -140,32 +140,17 @@ fn shortcuts_serialize_for_dbusmenu_and_match_enabled_accelerators_only() {
     assert_eq!(nested_props, vec![("enabled", DbusMenuValue::Bool(false))]);
 
     let mods = Mods { ctrl: true, ..Mods::default() };
-    let ev_s = KeyEvent {
-        key: Key::Char("s".into()),
-        mods,
-        text: None,
-        repeat: false,
-    };
+    let ev_s = KeyEvent { key: Key::Command('s'), mods };
     assert_eq!(
         find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyS), Some(&ev_s), mods),
         Some(("save", true)),
     );
-    let ev_d = KeyEvent {
-        key: Key::Char("d".into()),
-        mods,
-        text: None,
-        repeat: false,
-    };
+    let ev_d = KeyEvent { key: Key::Command('d'), mods };
     assert_eq!(
         find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyD), Some(&ev_d), mods),
         None,
     );
-    let ev_k = KeyEvent {
-        key: Key::Char("k".into()),
-        mods,
-        text: None,
-        repeat: false,
-    };
+    let ev_k = KeyEvent { key: Key::Command('k'), mods };
     assert_eq!(
         find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyK), Some(&ev_k), mods),
         None,
@@ -375,4 +360,18 @@ fn export_state_truth_table_requires_all_four_conditions() {
     assert_eq!(classify_registrar_owner_change(REGISTRAR_BUS_NAME, ":1.55"), Some(true));
     assert_eq!(classify_registrar_owner_change(REGISTRAR_BUS_NAME, ""), Some(false));
     assert_eq!(classify_registrar_owner_change("org.other.Service", ":1.55"), None);
+
+    // D-Bus disconnect immediately clears both `served` and `registrar_owned`.
+    let status = WindowBusStatus::default();
+    assert!(!status.is_served());
+    assert!(!status.is_registrar_owned());
+    assert!(!status.is_disconnected());
+    status.set_served(true);
+    status.set_registrar_owned(true);
+    assert!(status.is_served());
+    assert!(status.is_registrar_owned());
+    status.mark_disconnected();
+    assert!(status.is_disconnected());
+    assert!(!status.is_served());
+    assert!(!status.is_registrar_owned());
 }
