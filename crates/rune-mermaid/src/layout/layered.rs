@@ -35,6 +35,8 @@ pub struct Graph {
     /// Whether the layout's cross-rank axis is vertical on screen (`LR`/`RL`), where single ports
     /// stay centred instead of sliding across the node face.
     pub across: bool,
+    /// A horizontal diagram rotated a quarter turn to fit its card.
+    pub turned: bool,
 }
 
 pub struct GEdge {
@@ -131,7 +133,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         .map(|v| cluster_chain(&chains, v.cluster))
         .collect();
     let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
-    let layers = order_layers(&nodes, n, ranks, &node_chains, &parents, held);
+    let layers = order_layers(&nodes, n, ranks, &node_chains, &parents, g.turned, held);
 
     // Streaming nodes keep their previous position as a floor during both placement and collision resolution.
     let floor = |v: usize| {

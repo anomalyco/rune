@@ -383,6 +383,7 @@ fn painted_port_slides_at_120_hz() {
         }
         let dt = if k == 0 { 0.0 } else { 1.0 / 120.0 };
         rt.frame(dt);
+        assert_label_clearance(&rt, k);
         if matches!(k, 0 | 6 | 75 | 81 | 156 | 164 | 172 | 255) {
             assert_routes_behind_text(&mut rt, k);
         }
@@ -467,6 +468,30 @@ fn assert_routes_behind_text(rt: &mut Runtime<(String, bool)>, frame: usize) {
         for row in y.ceil() as usize..(y + h).floor() as usize {
             let line = (row * 960 + x.ceil() as usize) * 4..(row * 960 + (x + w).floor() as usize) * 4;
             assert!(actual[line.clone()] == bare[line], "frame {frame}: route over {:?} at y={row}", label.key);
+        }
+    }
+}
+
+/// Test the space taken by the whole chip, even when the growth row clips
+/// it. A route-free pixel comparison can't detect a node hiding a label.
+fn assert_label_clearance(rt: &Runtime<(String, bool)>, frame: usize) {
+    let elements = rt.elements();
+    let bounds = |key: &str| {
+        let e = elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+        let [x, y, w, h] = e.rect;
+        // The chip extends four points past the slack text box horizontally
+        // and two vertically. Node frames include the outline's paint inset.
+        let [dx, dy] = if key.starts_with("e:") { [4.0 * e.scale, 2.0 * e.scale] } else { [0.0; 2] };
+        [x - dx, y - dy, x + w + dx, y + h + dy]
+    };
+    let keys = ["e:A>B.t0", "e:B>C.t0", "e:C>D.t0", "e:D>A.t0", "n:A", "n:B", "n:C", "n:D"];
+    let boxes = keys.map(bounds);
+    for i in 0..4 {
+        let [x, y, r, b] = boxes[i];
+        for j in i + 1..keys.len() {
+            let [u, v, s, t] = boxes[j];
+            let gap = (u - r).max(x - s).max(v - b).max(y - t);
+            assert!(gap >= 1.0, "frame {frame}: {} vs {}: {gap} pt", keys[i], keys[j]);
         }
     }
 }
