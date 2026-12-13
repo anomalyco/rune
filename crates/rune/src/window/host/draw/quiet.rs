@@ -37,9 +37,8 @@ pub(super) struct ResolvedPoseDecision {
 }
 
 /// Evaluates `FrameDecision` for a window frame, pre-polling a due non-mutating `poll` timer or
-/// pure `app_wake_pending` before disarming an armed `PoseOnly` retained layer, and keeping
-/// `PoseOnly` alive across benign `CursorMoved` (`TouchKind::Other`) pointer jiggle during active
-/// wheel/trackpad scrolling when no drag, selection, or non-deferred hover commit is required.
+/// pure `app_wake_pending` before disarming an armed `PoseOnly` retained layer while failing
+/// closed on `TouchKind::Other` and whenever `pre_poll_for_pose` reports `needs_full`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_pose_frame_decision(
     app: &mut dyn super::super::WindowApp,
@@ -83,20 +82,14 @@ pub(super) fn resolve_pose_frame_decision(
         && !compositor_draws_own
         && srgb_matches
         && !virtual_clock;
-    let preserved_other_touch = touch == crate::window::surface::TouchKind::Other
-        && !app.has_updates()
-        && app.rt().can_preserve_pose_across_other_touch();
-    let pose_touch = if preserved_other_touch {
-        crate::window::surface::TouchKind::WheelOnly
-    } else {
-        touch
-    };
+    let pose_touch = touch;
     let touch_ok = matches!(
         pose_touch,
         crate::window::surface::TouchKind::Untouched | crate::window::surface::TouchKind::WheelOnly
     );
     let can_drain_app_wake = loop_gate.app_wake_pending && !app.has_updates();
     let mut pre_polled = false;
+    let mut pre_poll_needs_full = false;
     if host_clean_except_wake
         && touch_ok
         && (!loop_gate.app_wake_pending || can_drain_app_wake)
@@ -107,6 +100,7 @@ pub(super) fn resolve_pose_frame_decision(
         }
         let needs_full = app.driver(|rt, drv| rt.pre_poll_for_pose(drv));
         pre_polled = true;
+        pre_poll_needs_full = needs_full;
         if !needs_full && !app.has_updates() && !app_woken.is_pending() {
             loop_gate.app_wake_pending = false;
         } else if can_drain_app_wake {
@@ -114,7 +108,11 @@ pub(super) fn resolve_pose_frame_decision(
         }
     }
     let has_busy_retained = app.rt().has_busy_retained_layers();
-    let runtime_pose = app.rt().can_pose_only_frame();
+    let runtime_pose = if pre_poll_needs_full {
+        Err(crate::present::PoseRejectReason::UnrelatedDirtyOrCommit)
+    } else {
+        app.rt().can_pose_only_frame()
+    };
     let decision = crate::window::surface::decide_frame_path(
         loop_gate,
         crate::window::surface::PoseGate {

@@ -128,18 +128,14 @@ impl RuntimeCore {
         .min_by(f64::total_cmp)
     }
 
-    /// Returns `true` when every stationary chrome `LayerMaskDraw`, `LayerDropShadowDraw`, and
-    /// `LayerScrollFadeBlurDraw` is strictly disjoint from (or an invariant outer wrapper around)
-    /// the armed/candidate retained layer scissor and never spans into or encloses the retained
-    /// instance range.
+    /// Returns `true` when every stationary chrome `LayerMaskDraw` and `LayerDropShadowDraw` is
+    /// strictly disjoint from (or an invariant outer wrapper around) the armed/candidate retained
+    /// layer scissor and never spans into or encloses the retained instance range.
     pub(in crate::runtime::paint::retained) fn pose_chrome_effect_rects_clear(
         &self,
         target_viewport: Option<NodeId>,
     ) -> bool {
-        if self.paint.layer_masks.is_empty()
-            && self.paint.layer_drop_shadows.is_empty()
-            && self.paint.layer_scroll_fade_blurs.is_empty()
-        {
+        if self.paint.layer_masks.is_empty() && self.paint.layer_drop_shadows.is_empty() {
             return true;
         }
         let Some((outer_clip_px, retained_span)) = self.pose_target_clip_and_span(target_viewport)
@@ -184,16 +180,6 @@ impl RuntimeCore {
             ];
             if !rects_disjoint(reach_rect, outer_clip_px)
                 && !rect_contains(box_rect, outer_clip_px)
-            {
-                return false;
-            }
-        }
-        for sfb in &self.paint.layer_scroll_fade_blurs {
-            if !self.layer_instance_disjoint_from_retained(sfb.layer_instance, retained_span) {
-                return false;
-            }
-            if !rects_disjoint(sfb.clip_rect, outer_clip_px)
-                && !rect_contains(sfb.clip_rect, outer_clip_px)
             {
                 return false;
             }
@@ -327,6 +313,7 @@ impl RuntimeCore {
             || self.edit.caret_blink.is_pulsing()
             || !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
+            || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.pose_chrome_effect_rects_clear(target_viewport)
             || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
@@ -395,48 +382,5 @@ impl RuntimeCore {
             self.clock = saved_clock;
         }
         needs_full
-    }
-
-    /// Returns `true` when `TouchKind::Other` (such as a benign 1 px `CursorMoved` pointer jiggle
-    /// during active wheel/trackpad scrolling) carries zero pending commits, queued input, active
-    /// pointer/drag/selection interaction, or non-deferred hover commits, so `PoseOnly` stays
-    /// alive instead of disarming with `UnrelatedDirtyOrCommit`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn can_preserve_pose_across_other_touch(&self) -> bool {
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return false;
-        };
-        let Some(armed) = bridge.armed_pose_layer() else {
-            return false;
-        };
-        let active_pose_scroll = bridge.has_pending_pose_wheel()
-            || bridge.is_animating()
-            || self.wheel_ease_pose_active()
-            || self.touch_coast_animating();
-        if !active_pose_scroll {
-            return false;
-        }
-        let b = armed.base_bounds;
-        let pointer_in_armed = self
-            .pointer
-            .pos
-            .is_some_and(|(x, y)| x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
-        let no_interaction = !self.has_active_pointer_interaction()
-            && !self.any_button_down()
-            && !self.pointer.captured()
-            && self.pointer.drags_open == 0
-            && !self.has_active_drag_out()
-            && self.pointer.drag_out_request.is_none()
-            && self.host.titlebar.action.is_none()
-            && self.text_selection().is_none_or(|(_, r)| r.is_empty())
-            && !self.keys_queued()
-            && !self.drag_ends_pending()
-            && !self.needs_commit()
-            && !self.has_pending_input()
-            && !self.live_pending()
-            && !self.has_pending_frame_captures()
-            && !self.has_pending_subtree_captures()
-            && !self.has_pending_after_presented();
-        no_interaction && (self.pointer.hover_held() || pointer_in_armed)
     }
 }

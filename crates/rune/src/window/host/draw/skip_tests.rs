@@ -807,6 +807,7 @@ fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mut
     struct PrepollState {
         polls: u32,
         mutate_next: bool,
+        immediate_wake_next: bool,
         tick: u32,
     }
 
@@ -833,6 +834,11 @@ fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mut
 
     fn prepoll_fn(s: &mut PrepollState, _: f64, tx: &mut Tx) -> bool {
         s.polls += 1;
+        if s.immediate_wake_next {
+            s.immediate_wake_next = false;
+            tx.wake_after(Duration::ZERO);
+            return false;
+        }
         tx.wake_after(Duration::from_millis(50));
         if s.mutate_next {
             s.mutate_next = false;
@@ -846,7 +852,7 @@ fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mut
     let spec = AppSpec::new(
         "PosePrepoll",
         (240.0, 190.0),
-        || PrepollState { polls: 0, mutate_next: false, tick: 0 },
+        || PrepollState { polls: 0, mutate_next: false, immediate_wake_next: false, tick: 0 },
         prepoll_view,
     );
     let mut app = TypedWindowApp::from_app(App::new(spec), Arc::new(|| {}));
@@ -904,17 +910,15 @@ fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mut
         rej_before
     );
 
-    // 2. Pure `app_wake_pending` (zero Shared updates) + benign `TouchKind::Other` pointer jiggle
-    //    inside the armed scrollport pre-polls and keeps `FrameDecision::PoseOnly` alive.
+    // 2. Pure `app_wake_pending` (zero Shared updates) on `WheelOnly` pre-polls and stays `PoseOnly`.
     let waker = app_woken.waker(|| true);
     waker();
     assert!(app_woken.is_pending());
-    app.rt.pointer_move(100.0, 101.0);
     let res_wake = super::quiet::resolve_pose_frame_decision(
         &mut app,
         &app_woken,
         LoopGate { app_wake_pending: true, ..LoopGate::default() },
-        TouchKind::Other,
+        TouchKind::WheelOnly,
         false,
         true,
         false,
@@ -923,6 +927,21 @@ fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mut
     assert!(!res_wake.app_wake_pending);
     assert!(!app_woken.is_pending());
     assert_eq!(res_wake.decision, FrameDecision::PoseOnly);
+
+    // 2b. `TouchKind::Other` (e.g. a completed click / host event with no pending commit or button
+    //     held) MUST fail closed to `FrameDecision::Full` and never bypass redraw into `PoseOnly`.
+    app.rt.pointer_move(100.0, 101.0);
+    let res_other = super::quiet::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate::default(),
+        TouchKind::Other,
+        false,
+        true,
+        false,
+    );
+    assert!(!res_other.pre_polled);
+    assert_eq!(res_other.decision, FrameDecision::Full);
 
     // 3. A due mutating poll cleanly falls back to `FrameDecision::Full` and arms `TimerWake::Asked`
     //    so the ensuing `Full` frame does not double-poll.
@@ -948,5 +967,26 @@ fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mut
         polls_before_mut + 1,
         "Full fallback after mutating pre-poll must not double-poll"
     );
+
+    // 4. Timer-only pre-poll requesting `wake_after(Duration::ZERO)` (`needs_full == true` even
+    //    when returning `false` with `app_wake_pending == false`) MUST force `FrameDecision::Full`.
+    let _ = app.rt.present_arm_pose_headless([240, 190]).expect("re-arm PoseOnly");
+    app.rt.core_mut().clock += 0.06;
+    app.rt.wheel_event(
+        WheelEvent::new(0.0, -16.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true),
+    );
+    app.rt.state.immediate_wake_next = true;
+    let res_zero = super::quiet::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate::default(),
+        TouchKind::WheelOnly,
+        false,
+        true,
+        false,
+    );
+    assert!(res_zero.pre_polled);
+    assert_eq!(res_zero.decision, FrameDecision::Full);
+    assert_eq!(res_zero.runtime_pose, Err(PoseRejectReason::UnrelatedDirtyOrCommit));
     app.rt.present_shutdown();
 }

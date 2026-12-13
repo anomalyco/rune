@@ -96,45 +96,35 @@ impl RuntimeCore {
 
         let now_s = self.present_clock_s();
         if armed.root_node != viewport_id {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(
-                    PoseRejectReason::ScrollChainHandoff,
-                    Some(new_offset),
-                    residual_delta,
-                );
-            }
+            self.invalidate_pose_on_route(
+                PoseRejectReason::ScrollChainHandoff,
+                Some(new_offset),
+                residual_delta,
+                false,
+            );
             return Err(PoseRejectReason::ScrollChainHandoff);
         }
 
         if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some(scroll_f64)) {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                if reason == PoseRejectReason::OutsidePaintedCoverage {
-                    bridge.request_same_gesture_rearm();
-                } else {
-                    bridge.clear_lazy_pose_arm();
-                }
-                let auth =
-                    (reason == PoseRejectReason::OutsidePaintedCoverage).then_some(new_offset);
-                let _ = bridge.invalidate_pose(reason, auth, residual_delta);
-            }
+            let coverage = reason == PoseRejectReason::OutsidePaintedCoverage;
+            self.invalidate_pose_on_route(
+                reason,
+                coverage.then_some(new_offset),
+                residual_delta,
+                coverage,
+            );
             return Err(reason);
         }
 
         // Preserve scrollbar, stick-bottom, virtual-list, scroll-snap, and scroll notification
         // semantics: if the viewport needs UI/chrome updates on scroll, take the full path cleanly.
         if !self.viewport_allows_pose_only_scroll(viewport_id) {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(
-                    PoseRejectReason::UnsupportedSubtree,
-                    Some(new_offset),
-                    residual_delta,
-                );
-            }
+            self.invalidate_pose_on_route(
+                PoseRejectReason::UnsupportedSubtree,
+                Some(new_offset),
+                residual_delta,
+                false,
+            );
             return Err(PoseRejectReason::UnsupportedSubtree);
         }
 
@@ -143,15 +133,12 @@ impl RuntimeCore {
             .painted_coverage
             .covers_scroll_offset(new_offset, armed.base_bounds.size())
         {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                bridge.request_same_gesture_rearm();
-                let _ = bridge.invalidate_pose(
-                    PoseRejectReason::OutsidePaintedCoverage,
-                    Some(new_offset),
-                    residual_delta,
-                );
-            }
+            self.invalidate_pose_on_route(
+                PoseRejectReason::OutsidePaintedCoverage,
+                Some(new_offset),
+                residual_delta,
+                true,
+            );
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
 
@@ -183,6 +170,24 @@ impl RuntimeCore {
         );
         bridge.set_pending_pose_wheel(true);
         Ok((prev_offset, delta))
+    }
+
+    fn invalidate_pose_on_route(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        residual_delta: Vec2,
+        rearm: bool,
+    ) {
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.record_pose_wheel_frame();
+            if rearm {
+                bridge.request_same_gesture_rearm();
+            } else {
+                bridge.clear_lazy_pose_arm();
+            }
+            let _ = bridge.invalidate_pose(reason, authoritative_offset, residual_delta);
+        }
     }
 
     /// Records a wheel-handler, modifier, cancellation, or notched-glide rejection when an armed
@@ -416,6 +421,7 @@ impl RuntimeCore {
         }
         if !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
+            || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.pose_chrome_effect_rects_clear(None)
             || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
@@ -423,8 +429,11 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
+        let sources = self.motion.anim_sources();
+        if (sources & !self.pose_frame_allowed_anim_sources(now_clock)) != 0 {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        }
         if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose {
-            let sources = self.motion.anim_sources();
             let only_exempt_paced = sources != 0
                 && self.paced_loops_exempt_for_pose_frame(now_clock)
                 && (sources & !super::wheel_pose::PACED_LOOP_ANIM_SOURCES) == 0;
@@ -584,6 +593,36 @@ impl RuntimeCore {
             || crate::app_drag::peek_global().is_some()
     }
 
+    fn recomposite_retained_frame_into_instances(
+        &mut self,
+        bridge: &mut PresentBridge,
+        frame: &crate::present::PresentedFrame,
+    ) -> bool {
+        let prev_fp = bridge.shifts.fingerprint();
+        if !bridge.recomposite_from_base(
+            frame,
+            &mut self.instances,
+            &mut self.marks,
+            &mut self.hit.overlay_hits,
+            self.track_marks,
+        ) {
+            return false;
+        }
+        apply_composite_shifts(
+            bridge,
+            &mut self.surfaces,
+            &mut self.paint.element_shaders,
+            &mut self.paint.layer_masks,
+        );
+        self.paint.keep.cycles.bump_paint();
+        self.paint.fast.invalidate_upload_prefix();
+        if bridge.shifts.fingerprint() != prev_fp {
+            self.paint.keep.cycles.mark_retained_conflict();
+        }
+        self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+        true
+    }
+
     /// Advances presenter motion after `step_motion` without rebuilding `view()` or re-running
     /// `build()` when `idle_paint` skipped the full paint pass (unless a text flight or in-app
     /// drag preview must paint above the composed stream).
@@ -614,26 +653,7 @@ impl RuntimeCore {
                         .as_deref()
                         .is_some_and(PresentBridge::is_animating);
                 }
-                let prev_fp = bridge.shifts.fingerprint();
-                if bridge.recomposite_from_base(
-                    &frame,
-                    &mut self.instances,
-                    &mut self.marks,
-                    &mut self.hit.overlay_hits,
-                    self.track_marks,
-                ) {
-                    apply_composite_shifts(
-                        &bridge,
-                        &mut self.surfaces,
-                        &mut self.paint.element_shaders,
-                        &mut self.paint.layer_masks,
-                    );
-                    self.paint.keep.cycles.bump_paint();
-                    self.paint.fast.invalidate_upload_prefix();
-                    if bridge.shifts.fingerprint() != prev_fp {
-                        self.paint.keep.cycles.mark_retained_conflict();
-                    }
-                    self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+                if self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                     let pos = self.pointer.pos;
                     self.paint.present = Some(bridge);
                     self.sync_captured_drawn_rects_for_frame(&frame, None);
@@ -691,26 +711,7 @@ impl RuntimeCore {
                 self.build();
                 return true;
             }
-            let prev_fp = bridge.shifts.fingerprint();
-            if bridge.recomposite_from_base(
-                &frame,
-                &mut self.instances,
-                &mut self.marks,
-                &mut self.hit.overlay_hits,
-                self.track_marks,
-            ) {
-                apply_composite_shifts(
-                    &bridge,
-                    &mut self.surfaces,
-                    &mut self.paint.element_shaders,
-                    &mut self.paint.layer_masks,
-                );
-                self.paint.keep.cycles.bump_paint();
-                self.paint.fast.invalidate_upload_prefix();
-                if bridge.shifts.fingerprint() != prev_fp {
-                    self.paint.keep.cycles.mark_retained_conflict();
-                }
-                self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+            if self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                 self.paint.present = Some(bridge);
                 self.sync_captured_drawn_rects_for_frame(&frame, None);
                 return true;

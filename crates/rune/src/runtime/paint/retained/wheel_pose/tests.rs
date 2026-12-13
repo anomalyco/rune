@@ -901,25 +901,48 @@ fn paced_loop_transient_tracks_and_disjoint_chrome_allow_pose_only_and_preserve_
     rt.core_mut().paint.layer_masks.clear();
     rt.core_mut().paint.layer_drop_shadows.clear();
 
-    // 4. When a non-mutating 30 Hz `loop_wake` tick legitimately comes due on 1 out of 5 frames,
-    //    disarming uses `DisarmAndRearm` WITHOUT burning `consecutive_zero_pose_arms` or clearing
-    //    `lazy_pose_arm`.
-    rt.core_mut().clock = next_tick + 0.001;
-    let due_preflight = rt.core().can_pose_only_frame();
-    assert_eq!(due_preflight, Err(PoseRejectReason::UnrelatedDirtyOrCommit));
-    rt.core_mut()
-        .record_pose_gate_rejection(false, false, due_preflight, false, false);
+    // 3b. Active `bridge.is_animating()` must NOT mask incompatible `AnimSource::TRACKS`.
     {
+        let now_s = rt.core().clock;
+        let bridge = rt.core_mut().paint.present.as_deref_mut().unwrap();
+        let lid = bridge.armed_pose_layer().unwrap().layer_id;
+        let _ = bridge.send_property(
+            crate::present::PropertyUpdate::ScrollImpulse {
+                id: lid,
+                velocity: rune_motion::Vec2::new(0.0, 200.0),
+                decay: None,
+            },
+            now_s,
+        );
+        assert!(bridge.is_animating());
+    }
+    rt.core_mut().motion.add_anim_sources(AnimSource::TRACKS);
+    assert_eq!(
+        rt.core().can_pose_only_frame(),
+        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
+        "bridge.is_animating() must never bypass incompatible AnimSource::TRACKS"
+    );
+    let cleared_tracks = rt.core().motion.anim_sources() & !AnimSource::TRACKS;
+    rt.core_mut().motion.set_anim_sources(cleared_tracks);
+
+    // 4. First zero-yield due 30 Hz `loop_wake` gets a single bounded grace exemption (0 streak),
+    //    while repeated zero-yield due wakes without any admitted `PoseOnly` frame trip
+    //    `MAX_ZERO_YIELD_REARMS` and stop re-arming.
+    rt.core_mut().clock = next_tick + 0.001;
+    for expected in [0u8, 1u8, PresentBridge::MAX_ZERO_YIELD_REARMS] {
+        let due_preflight = rt.core().can_pose_only_frame();
+        assert_eq!(due_preflight, Err(PoseRejectReason::UnrelatedDirtyOrCommit));
+        rt.core_mut()
+            .record_pose_gate_rejection(false, false, due_preflight, false, false);
         let bridge = rt.core().paint.present.as_deref().unwrap();
-        assert_eq!(
-            bridge.consecutive_zero_pose_arms(),
-            0,
-            "transient non-mutating 30 Hz loop_wake tick must not increment consecutive_zero_pose_arms"
-        );
-        assert!(
-            bridge.wants_lazy_pose_arm(),
-            "transient non-mutating 30 Hz loop_wake tick must keep lazy_pose_arm intact"
-        );
+        assert_eq!(bridge.consecutive_zero_pose_arms(), expected);
+        let should_rearm = expected < PresentBridge::MAX_ZERO_YIELD_REARMS;
+        assert_eq!(bridge.wants_lazy_pose_arm(), should_rearm);
+        if should_rearm {
+            let _ = rt
+                .present_arm_pose_headless([240, 190])
+                .expect("re-arm before next zero-yield due wake");
+        }
     }
     rt.present_shutdown();
 }
