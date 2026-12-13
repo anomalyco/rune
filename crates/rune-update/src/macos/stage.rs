@@ -182,10 +182,25 @@ impl MacPlatform {
                 delta_base,
                 |used_payload, delta| {
                     self.stage_one_payload(engine, cand, used_payload, delta, report)
-                        .map_err(UpdateError::verification)
+                        .map_err(|msg| {
+                            if msg.starts_with("rejected")
+                                || msg.contains("signature")
+                                || msg.contains("Gatekeeper")
+                            {
+                                UpdateError::verification(msg)
+                            } else {
+                                UpdateError::io(msg)
+                            }
+                        })
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.last_stage_allows_fallback.store(
+                    crate::platform::stage_error_allows_fallback(&e),
+                    Ordering::Release,
+                );
+                e.to_string()
+            })?;
         self.install_staged_slot(staged);
         Ok(())
     }

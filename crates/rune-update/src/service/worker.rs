@@ -165,6 +165,63 @@ impl Worker {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// Atomically persists an apply failure into `self.store` while retaining any on-disk receipt
+    /// if persistence fails, and always returning an effective in-memory [`FailedApply`] so the
+    /// running service enforces quarantine immediately.
+    fn record_failure_durably(
+        &self,
+        platform: &dyn Platform,
+        clear_running_success: bool,
+        failure: Option<(&str, Option<&str>, ApplyFailureKind)>,
+        clear_receipt_on_ok: bool,
+    ) -> (Option<StoreData>, Option<FailedApply>, bool) {
+        let mut loaded_snapshot: Option<StoreData> = None;
+        let persist_res = self.store.modify(&mut |data| {
+            let mut dirty =
+                clear_running_success && data.clear_failed_apply_if_succeeded(platform.version());
+            if let Some((ver, digest, kind)) = failure
+                && !ver.is_empty()
+                && ver != platform.version()
+            {
+                data.record_apply_failure(ver, digest, kind);
+                if kind == ApplyFailureKind::ReplacementCrashed
+                    && data.ready_version.as_deref() == Some(ver)
+                {
+                    data.ready_version = None;
+                }
+                dirty = true;
+            }
+            loaded_snapshot = Some(data.clone());
+            dirty
+        });
+        match persist_res {
+            Ok(_) => {
+                if clear_receipt_on_ok {
+                    platform.clear_last_apply_failure();
+                }
+                let fa = loaded_snapshot
+                    .as_ref()
+                    .and_then(|d| d.failed_apply.clone());
+                (loaded_snapshot, fa, true)
+            }
+            Err(err) => {
+                eprintln!("updater: failed to load/update persisted state: {err}");
+                let in_mem = failure
+                    .filter(|(v, _, _)| !v.is_empty() && *v != platform.version())
+                    .map(|(v, d, kind)| FailedApply {
+                        version: v.to_owned(),
+                        digest: d
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        count: 1,
+                        kind,
+                    });
+                (None, in_mem, false)
+            }
+        }
+    }
+
     pub(super) fn handle(&self, job: Job, slot: &mut Option<Arc<dyn Platform>>) -> ControlFlow<()> {
         // Always drain already-queued persistence jobs even during shutdown so pending store
         // writes are never dropped; skip network/staging/check work once stopped.
@@ -193,57 +250,17 @@ impl Worker {
                 // Peek without deleting the receipt so a failed store load/save preserves it on
                 // disk for the next launch while still enforcing quarantine immediately in memory.
                 let last_failure = platform.peek_last_apply_failure();
-                let mut loaded_snapshot: Option<StoreData> = None;
-                let persist_res = self.store.modify(&mut |data| {
-                    let mut dirty = data.clear_failed_apply_if_succeeded(platform.version());
-                    if let Some(ref failure) = last_failure
-                        && !failure.version.is_empty()
-                        && failure.version != platform.version()
-                    {
-                        data.record_apply_failure(
-                            &failure.version,
-                            failure.digest.as_deref(),
-                            failure.kind,
-                        );
-                        if failure.kind == ApplyFailureKind::ReplacementCrashed
-                            && data.ready_version.as_deref() == Some(failure.version.as_str())
-                        {
-                            data.ready_version = None;
-                        }
-                        dirty = true;
-                    }
-                    loaded_snapshot = Some(data.clone());
-                    dirty
-                });
-                let (persisted, failed_apply) = match persist_res {
-                    Ok(_) => {
-                        if last_failure.is_some() {
-                            platform.clear_last_apply_failure();
-                        }
-                        match loaded_snapshot {
-                            Some(d) => (d.ready_version.filter(|v| !v.is_empty()), d.failed_apply),
-                            None => (None, None),
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("updater: failed to load/update persisted state: {err}");
-                        let in_mem = last_failure
-                            .as_ref()
-                            .filter(|f| !f.version.is_empty() && f.version != platform.version())
-                            .map(|f| FailedApply {
-                                version: f.version.clone(),
-                                digest: f
-                                    .digest
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned),
-                                count: 1,
-                                kind: f.kind,
-                            });
-                        (None, in_mem)
-                    }
-                };
+                let (loaded_snapshot, failed_apply, _) = self.record_failure_durably(
+                    platform.as_ref(),
+                    true,
+                    last_failure
+                        .as_ref()
+                        .map(|f| (f.version.as_str(), f.digest.as_deref(), f.kind)),
+                    last_failure.is_some(),
+                );
+                let persisted = loaded_snapshot
+                    .and_then(|d| d.ready_version)
+                    .filter(|v| !v.is_empty());
                 let initial_staged_digest =
                     persisted.as_ref().and_then(|_| platform.staged_digest());
                 if !self.send(Message::Started(
@@ -309,9 +326,15 @@ impl Worker {
                             let _ = self.send(Message::StagedDigest(platform.staged_digest()));
                             Event::StageSucceeded(a)
                         }
-                        Err(e) => match platform.fallback_download_url() {
-                            Some(url) => Event::StageFallback(a, url, e),
-                            None => Event::StageFailed(a, e),
+                        Err(e) => match platform
+                            .fallback_download_url()
+                            .map(|u| u.trim().to_owned())
+                            .filter(|u| !u.is_empty())
+                        {
+                            Some(url) if platform.stage_allows_external_fallback() => {
+                                Event::StageFallback(a, url, e)
+                            }
+                            _ => Event::StageFailed(a, e),
                         },
                     };
                 let ok = self.send(Message::Event(event));
@@ -331,7 +354,7 @@ impl Worker {
                 let event = match platform.install() {
                     Ok(()) => Event::RestartSucceeded(a),
                     Err(e) => {
-                        let classified = platform.take_last_apply_failure();
+                        let classified = platform.peek_last_apply_failure();
                         let kind = classified
                             .as_ref()
                             .map_or(ApplyFailureKind::MechanismBlocked, |f| f.kind);
@@ -352,24 +375,19 @@ impl Worker {
                         } else {
                             (None, staged_dig)
                         };
-                        let mut persisted_failure: Option<FailedApply> = None;
-                        if let Some(ref v) = ver
-                            && !v.is_empty()
-                            && v != platform.version()
-                            && self
-                                .store
-                                .modify(&mut |data| {
-                                    data.record_apply_failure(v, digest.as_deref(), kind);
-                                    persisted_failure = data.failed_apply.clone();
-                                    true
-                                })
-                                .is_ok()
-                        {
-                            let _ = self.send(Message::FailedApply(persisted_failure.clone()));
+                        let (_, effective_failure, persisted_ok) = self.record_failure_durably(
+                            platform.as_ref(),
+                            false,
+                            ver.as_deref().map(|v| (v, digest.as_deref(), kind)),
+                            classified.is_some(),
+                        );
+                        if effective_failure.is_some() {
+                            let _ = self.send(Message::FailedApply(effective_failure.clone()));
                         }
-                        let fallback_eligible = kind == ApplyFailureKind::MechanismBlocked
+                        let fallback_eligible = persisted_ok
+                            && kind == ApplyFailureKind::MechanismBlocked
                             && ver.as_deref().is_some_and(|v| {
-                                persisted_failure
+                                effective_failure
                                     .as_ref()
                                     .is_some_and(|f| f.is_mechanism_blocked(v))
                             })

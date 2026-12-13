@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{DeltaBase, UpdateEngine};
@@ -74,6 +74,7 @@ pub struct Linux {
     last_candidate: Mutex<Option<FeedCandidate>>,
     staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
+    last_stage_allows_fallback: AtomicBool,
     helper_exe_override: Option<PathBuf>,
 }
 
@@ -120,6 +121,7 @@ impl Linux {
             last_candidate: Mutex::new(None),
             staged: Mutex::new(None),
             last_install_failure: Mutex::new(None),
+            last_stage_allows_fallback: AtomicBool::new(true),
             helper_exe_override: None,
         })
     }
@@ -152,18 +154,15 @@ impl Linux {
     pub fn install_kind(&self) -> &InstallKind {
         &self.kind
     }
-
     pub fn updates_dir(&self) -> &Path {
         &self.updates
     }
-
     fn is_in_place(&self) -> bool {
         matches!(
             self.kind,
             InstallKind::AppImageInPlace { .. } | InstallKind::UnpackedInPlace { .. }
         )
     }
-
     fn installed_exe_path(&self) -> Option<PathBuf> {
         match &self.kind {
             InstallKind::AppImageInPlace { path, .. } => Some(path.clone()),
@@ -239,32 +238,6 @@ impl Linux {
         }
     }
 
-    fn prepare_stage_root(
-        &self,
-        dest: &Path,
-        expected_parent: (u64, u64),
-        is_unpacked: bool,
-        uid: u32,
-        _version: &str,
-    ) -> Result<PathBuf, String> {
-        let check = if is_unpacked {
-            unpacked::check_writable(dest, &self.cfg)
-        } else {
-            appimage::check_writable(dest)
-        };
-        let fail = |e: String| e;
-        match check {
-            Ok(id) if id == expected_parent => {}
-            Ok(_) => return Err(fail("target parent directory changed since launch".into())),
-            Err(e) => return Err(fail(e)),
-        }
-        let dest_parent = dest
-            .parent()
-            .ok_or_else(|| fail("install target has no parent directory".into()))?;
-        receipt::choose_stage_root(&self.updates, dest_parent, expected_parent, uid, &self.cfg)
-            .map_err(fail)
-    }
-
     fn stage_in_place(
         &self,
         kind: StagedKind,
@@ -285,8 +258,14 @@ impl Linux {
                 } => (preferred_base, persisted_ready_dir),
             };
         let is_unpacked = kind == StagedKind::Unpacked;
-        let stage_root =
-            self.prepare_stage_root(dest, expected_parent, is_unpacked, uid, &cand.offer.version)?;
+        let stage_root = env::prepare_stage_root(
+            &self.updates,
+            &self.cfg,
+            dest,
+            expected_parent,
+            is_unpacked,
+            uid,
+        )?;
         let allow_any = cfg!(debug_assertions) && crate::feed::is_loopback_http(&payload.url);
 
         let res = if is_unpacked {
@@ -301,8 +280,6 @@ impl Linux {
                 version: ver.as_str(),
                 root: path.as_path(),
             });
-            // Keep `.AppImage` in `cand.fallback` strictly for external download fallback, never
-            // as a `.tar.zst` archive replacement during in-place unpacked staging.
             let mut stage_cand = cand.clone();
             if stage_cand
                 .fallback
@@ -329,7 +306,13 @@ impl Linux {
                     )
                     .map_err(UpdateError::io)
                 })
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    self.last_stage_allows_fallback.store(
+                        crate::platform::stage_error_allows_fallback(&e),
+                        Ordering::Release,
+                    );
+                    e.to_string()
+                })
         } else {
             let target_mode = appimage::sanitize_exec_mode(
                 fs::symlink_metadata(dest)
@@ -372,7 +355,7 @@ impl Linux {
             }
             out.unwrap_or_else(|| try_one(None))
         };
-        self.finalize_stage_result(res, &stage_root, persisted_ready_dir, &cand.offer.version)
+        self.finalize_stage_result(res, &stage_root, persisted_ready_dir)
     }
 
     fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
@@ -409,7 +392,6 @@ impl Linux {
         res: Result<Staged, String>,
         stage_root: &Path,
         persisted_ready_dir: Option<PathBuf>,
-        _version: &str,
     ) -> Result<(), String> {
         let staged = res?;
         let keep_dir = staged.dir.clone();
@@ -676,6 +658,8 @@ impl Platform for Linux {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        self.last_stage_allows_fallback
+            .store(true, Ordering::Release);
         let cand = self
             .last_candidate
             .lock()
@@ -789,6 +773,9 @@ impl Platform for Linux {
     }
     fn staged_digest(&self) -> Option<String> {
         self.staged.lock().ok()?.as_ref().map(|s| s.sha256.clone())
+    }
+    fn stage_allows_external_fallback(&self) -> bool {
+        self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
 }
 

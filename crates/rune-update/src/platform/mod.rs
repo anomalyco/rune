@@ -134,6 +134,25 @@ pub trait Platform: Send + Sync + 'static {
     fn is_install_intact(&self) -> bool {
         true
     }
+
+    /// Returns whether the most recent [`Self::stage`] failure may degrade to a manual external
+    /// download link (`Event::StageFallback`). Returns `false` for verification, signature,
+    /// rollback, downgrade, equivocation, or crash-quarantine rejections.
+    fn stage_allows_external_fallback(&self) -> bool {
+        true
+    }
+}
+
+/// Returns `false` for verification, signature, rollback, downgrade, equivocation, or
+/// crash-quarantine rejections that must never degrade to a manual external download link.
+pub fn stage_error_allows_fallback(err: &crate::model::UpdateError) -> bool {
+    !matches!(
+        err.kind(),
+        crate::model::UpdateErrorKind::Verification(_)
+            | crate::model::UpdateErrorKind::DowngradeRejected { .. }
+            | crate::model::UpdateErrorKind::EquivocationRejected { .. }
+            | crate::model::UpdateErrorKind::RollbackFailed(_)
+    )
 }
 
 /// Validates `url` through [`crate::hooks::UpdateHooks::preflight_external_url`] strictly once,

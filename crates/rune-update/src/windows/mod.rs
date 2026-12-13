@@ -20,7 +20,7 @@ pub mod warm;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_core::handoff::without_relaunch_drops;
@@ -88,6 +88,7 @@ pub struct WindowsPlatform {
     found: Mutex<Option<FeedCandidate>>,
     pub(super) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
+    last_stage_allows_fallback: AtomicBool,
 }
 
 /// Constructs the default [`Platform`] backend for [`crate::platform::make_platform`].
@@ -213,6 +214,7 @@ impl WindowsPlatform {
             found: Mutex::new(None),
             staged: Mutex::new(None),
             last_install_failure: Mutex::new(None),
+            last_stage_allows_fallback: AtomicBool::new(true),
         }))
     }
 
@@ -464,6 +466,8 @@ impl Platform for WindowsPlatform {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        self.last_stage_allows_fallback
+            .store(true, Ordering::Release);
         let cand = self
             .found
             .lock()
@@ -540,7 +544,11 @@ impl Platform for WindowsPlatform {
             .map(|d| (d, fb_sha))
         });
         if let Some((staged_dir, matched_sha)) = matched_persisted {
-            self.verify_quick(&staged_dir)?;
+            if let Err(e) = self.verify_quick(&staged_dir) {
+                self.last_stage_allows_fallback
+                    .store(false, Ordering::Release);
+                return Err(e);
+            }
             if self.config.prewarm {
                 first_start(&staged_dir.join(&self.exe_name));
             }
@@ -573,7 +581,13 @@ impl Platform for WindowsPlatform {
             .stage_candidate(&cand, Some(&self.root), delta_base, |p, delta| {
                 self.stage_one(&cand, p, delta, report)
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.last_stage_allows_fallback.store(
+                    crate::platform::stage_error_allows_fallback(&e),
+                    Ordering::Release,
+                );
+                e.to_string()
+            })?;
         let (keep, keep_ver) = (staged.dir.clone(), staged.version.clone());
         let prev = self.staged.lock().ok().and_then(|mut s| s.replace(staged));
         if let Some(prev) = prev
@@ -666,6 +680,9 @@ impl Platform for WindowsPlatform {
     }
     fn staged_digest(&self) -> Option<String> {
         self.staged.lock().ok()?.as_ref().map(|s| s.sha256.clone())
+    }
+    fn stage_allows_external_fallback(&self) -> bool {
+        self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
 
     fn external(&self) -> bool {

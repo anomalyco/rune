@@ -408,3 +408,215 @@ fn failed_store_load_retains_receipt_and_enforces_in_memory_quarantine_immediate
             .is_quarantined("2.0.0", Some("sha-crash"))
     );
 }
+
+#[test]
+fn quarantined_fallback_stage_rejection_stays_stage_failed_and_never_download_required() {
+    use crate::engine::UpdateEngine;
+
+    struct QuarantinedFallbackPlatform {
+        engine: UpdateEngine,
+        primary_sha: String,
+        fb_sha: String,
+        allows_fallback: AtomicBool,
+    }
+    impl Platform for QuarantinedFallbackPlatform {
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn check(&self) -> Result<Option<Target>, String> {
+            Ok(Some(Target::Restart("2.0.0".to_owned())))
+        }
+        fn stage(&self, _r: Report<'_>) -> Result<(), String> {
+            self.allows_fallback.store(true, Ordering::Release);
+            let cand = FeedCandidate {
+                offer: UpdateOffer {
+                    version: "2.0.0".to_owned(),
+                    channel: BuildChannel::Dev,
+                    sequence: None,
+                    notes: None,
+                    delivery: DeliveryMode::InAppRestart,
+                    payload: Some(Payload {
+                        url: "https://example.test/acme-2.0.0.tar.zst".to_owned(),
+                        checksum: Checksum::from_hex_sha256(&self.primary_sha).unwrap(),
+                        size: 128,
+                        format: PayloadFormat::TarZst,
+                        signature: None,
+                        deltas: Vec::new(),
+                    }),
+                },
+                app: "acme".to_owned(),
+                artifact: "desktop".to_owned(),
+                channel: "dev".to_owned(),
+                target_key: "linux-x64-zst".to_owned(),
+                fallback: Some(Payload {
+                    url: "https://example.test/acme-2.0.0.zip".to_owned(),
+                    checksum: Checksum::from_hex_sha256(&self.fb_sha).unwrap(),
+                    size: 256,
+                    format: PayloadFormat::Zip,
+                    signature: None,
+                    deltas: Vec::new(),
+                }),
+                fallback_target_key: Some("linux-x64-zip".to_owned()),
+                alternate_sha256s: Vec::new(),
+                required: false,
+                rollout_percent: 100,
+            };
+            self.engine
+                .stage_candidate(&cand, None, None, |_p, _| {
+                    Err::<(), UpdateError>(UpdateError::io("primary zst failed"))
+                })
+                .map_err(|e| {
+                    self.allows_fallback.store(
+                        crate::platform::stage_error_allows_fallback(&e),
+                        Ordering::Release,
+                    );
+                    e.to_string()
+                })
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn external(&self) -> bool {
+            true
+        }
+        fn fallback_download_url(&self) -> Option<String> {
+            Some("https://example.test/acme-2.0.0-setup.exe".to_owned())
+        }
+        fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+            Some(("2.0.0".to_owned(), Some(self.primary_sha.clone())))
+        }
+        fn stage_allows_external_fallback(&self) -> bool {
+            self.allows_fallback.load(Ordering::Acquire)
+        }
+    }
+
+    let primary_sha = "aa".repeat(32);
+    let fb_sha = "bb".repeat(32);
+    let mut initial = StoreData::default();
+    initial.record_apply_failure("2.0.0", Some(&fb_sha), ApplyFailureKind::ReplacementCrashed);
+    let store = Arc::new(MemoryUpdateStore::new(initial));
+
+    let mut cfg = UpdaterConfig::new("acme", "1.0.0");
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+    cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;
+    let engine = UpdateEngine::new(
+        cfg.clone(),
+        Arc::new(ArchiveOnlyFeed),
+        Arc::new(OfflineTransport),
+        store.clone(),
+    );
+    let plat = Arc::new(QuarantinedFallbackPlatform {
+        engine,
+        primary_sha,
+        fb_sha,
+        allows_fallback: AtomicBool::new(true),
+    });
+    let mut svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat)),
+        Some(store),
+        None,
+        None,
+        None,
+    );
+    poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
+    let _ = svc.check();
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
+    assert!(
+        !matches!(svc.snapshot().state, View::DownloadRequired(_)),
+        "quarantined fallback rejection must NEVER enter View::DownloadRequired"
+    );
+}
+
+#[test]
+fn job_install_failed_store_retains_receipt_and_enforces_in_memory_quarantine() {
+    struct FailingLoadStore;
+    impl UpdateStore for FailingLoadStore {
+        fn load(&self) -> Result<StoreData, UpdateError> {
+            Err(UpdateError::io("store temporarily unreadable"))
+        }
+        fn save(&self, _data: &StoreData) -> Result<(), UpdateError> {
+            panic!("save must never run when load fails")
+        }
+    }
+    struct InstallCrashReceiptPlatform {
+        receipt: Mutex<Option<LastApplyFailure>>,
+        cleared: AtomicBool,
+    }
+    impl Platform for InstallCrashReceiptPlatform {
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn check(&self) -> Result<Option<Target>, String> {
+            Ok(Some(Target::Restart("2.0.0".to_owned())))
+        }
+        fn stage(&self, _r: Report<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self) -> Result<(), String> {
+            *self.receipt.lock().unwrap() = Some(LastApplyFailure {
+                version: "2.0.0".to_owned(),
+                digest: Some("sha-crash".to_owned()),
+                kind: ApplyFailureKind::ReplacementCrashed,
+                message: "replacement crashed".to_owned(),
+            });
+            Err("replacement crashed".to_owned())
+        }
+        fn supports_install_on_quit(&self) -> bool {
+            true
+        }
+        fn peek_last_apply_failure(&self) -> Option<LastApplyFailure> {
+            self.receipt.lock().unwrap().clone()
+        }
+        fn clear_last_apply_failure(&self) {
+            self.cleared.store(true, Ordering::SeqCst);
+            *self.receipt.lock().unwrap() = None;
+        }
+        fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+            Some(("2.0.0".to_owned(), Some("sha-crash".to_owned())))
+        }
+        fn staged_digest(&self) -> Option<String> {
+            Some("sha-crash".to_owned())
+        }
+    }
+
+    let mut cfg = UpdaterConfig::new("acme", "1.0.0");
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+    cfg.install_on_quit = true;
+    let plat = Arc::new(InstallCrashReceiptPlatform {
+        receipt: Mutex::new(None),
+        cleared: AtomicBool::new(false),
+    });
+    let plat_ref = plat.clone();
+    let mut svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat)),
+        Some(Arc::new(FailingLoadStore)),
+        None,
+        None,
+        None,
+    );
+    poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
+    let _ = svc.check();
+    poll_until(&mut svc, |s| {
+        s.snapshot().state == View::Ready("2.0.0".to_owned())
+    });
+    assert!(svc.installs_on_quit());
+
+    let t = svc.install();
+    poll_until(&mut svc, |s| s.pending_quit_consent().is_some());
+    let attempt = svc.pending_quit_consent().unwrap();
+    svc.approve_quit(attempt);
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Ready(_)));
+    assert!(svc.take_answer(t).is_some());
+
+    assert!(!plat_ref.cleared.load(Ordering::SeqCst));
+    assert!(plat_ref.peek_last_apply_failure().is_some());
+    assert!(
+        svc.failed_apply()
+            .is_some_and(|f| f.is_quarantined("2.0.0", Some("sha-crash")))
+    );
+    assert!(!svc.installs_on_quit());
+}

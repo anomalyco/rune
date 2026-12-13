@@ -142,6 +142,7 @@ pub struct MacPlatform {
     found: Mutex<Option<FeedCandidate>>,
     pub(super) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
+    pub(super) last_stage_allows_fallback: AtomicBool,
 }
 
 impl MacPlatform {
@@ -206,6 +207,7 @@ impl MacPlatform {
             found: Mutex::new(None),
             staged: Mutex::new(None),
             last_install_failure: Mutex::new(None),
+            last_stage_allows_fallback: AtomicBool::new(true),
         })
     }
 
@@ -477,6 +479,8 @@ impl Platform for MacPlatform {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        self.last_stage_allows_fallback
+            .store(true, Ordering::Release);
         let engine = self
             .engine
             .as_ref()
@@ -581,6 +585,9 @@ impl Platform for MacPlatform {
 
     fn staged_digest(&self) -> Option<String> {
         self.staged.lock().ok()?.as_ref().map(|s| s.sha256.clone())
+    }
+    fn stage_allows_external_fallback(&self) -> bool {
+        self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
 }
 
