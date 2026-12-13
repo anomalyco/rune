@@ -319,3 +319,33 @@ fn remove_collapsed_caret_at_toggles_secondary_and_promotes_last_secondary_on_pr
     assert!(!e.remove_collapsed_caret_at(0));
     assert_eq!(e.carets(), vec![Caret::selection(0, 3), Caret::caret(8)]);
 }
+
+#[test]
+fn set_primary_with_saved_carets_snaps_collapsed_caret_off_horizontal_rules() {
+    let mut e = TextEdit::new("above").rich();
+    e.set_caret(5);
+    e.insert_rule();
+    e.insert("below");
+    assert_eq!(e.text, "above\n\nbelow");
+    assert!(e.on_rule(6), "line 1 (byte 6) is a horizontal rule");
+
+    // Moving forward from byte 0 onto the rule line snaps forward to byte 7 ("below").
+    e.set_caret(0);
+    let base = e.snapshot_carets();
+    e.set_primary_with_saved_carets(6, 6, parley::Affinity::Downstream, &base);
+    assert!(!e.on_rule(e.focus), "collapsed additive caret must not stay on a rule line");
+    assert_eq!(e.carets(), vec![Caret::caret(7), Caret::caret(0)]);
+
+    // Moving backward from byte 12 onto the rule line snaps backward to byte 5 (end of "above").
+    e.set_caret(12);
+    let base = e.snapshot_carets();
+    e.set_primary_with_saved_carets(6, 6, parley::Affinity::Downstream, &base);
+    assert!(!e.on_rule(e.focus), "collapsed additive caret must not stay on a rule line");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(12)]);
+
+    // A non-empty selection may still span across the rule line.
+    e.set_caret(0);
+    let base = e.snapshot_carets();
+    e.set_primary_with_saved_carets(2, 9, parley::Affinity::Downstream, &base);
+    assert_eq!(e.carets(), vec![Caret::selection(2, 9), Caret::caret(0)]);
+}

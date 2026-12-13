@@ -191,13 +191,13 @@ fn additive_click_double_click_triple_click_modes_and_escape_collapse() {
     click_with_mods(&mut rt, p_beta, ctrl, 0.05);
     assert_eq!(rt.state.edit.carets(), vec![Caret::selection(6, 10), Caret::caret(0)]);
 
-    // Additive triple-click on line 2 selects paragraph ("second line here" = 17..33) while keeping caret at 0.
+    // Additive triple-click on line 2 selects paragraph including trailing newline ("second line here\n" = 17..34) while keeping caret at 0.
     rt.update(|s, _| s.edit.set_caret(0));
     rt.frame(1.0);
     click_with_mods(&mut rt, p_line2, ctrl, 0.05);
     click_with_mods(&mut rt, p_line2, ctrl, 0.05);
     click_with_mods(&mut rt, p_line2, ctrl, 0.05);
-    assert_eq!(rt.state.edit.carets(), vec![Caret::selection(17, 33), Caret::caret(0)]);
+    assert_eq!(rt.state.edit.carets(), vec![Caret::selection(17, 34), Caret::caret(0)]);
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn additive_multi_caret_suppressed_on_secure_touch_and_preedit() {
 }
 
 #[test]
-fn additive_click_respects_on_input_press_precedence_and_bypasses_drag_selection_and_links() {
+fn additive_click_respects_on_input_press_precedence_and_filters_inline_links() {
     struct Doc {
         edit: TextEdit,
         claim_press: bool,
@@ -450,19 +450,60 @@ fn additive_click_respects_on_input_press_precedence_and_bypasses_drag_selection
     assert_eq!(rt.state.press_hits, 2);
     assert_eq!(rt.state.link_hits, 0, "additive click must filter out inline link activation");
     assert_eq!(rt.state.edit.carets(), vec![Caret::caret(7), Caret::selection(0, 5)]);
+}
 
-    // 3. Ctrl+pressing inside a non-empty selection bypasses `drag_selection` text drag and does not move text.
-    rt.update(|s, _| s.edit.set_selection(0, 5));
+#[test]
+fn additive_drag_bypasses_drag_selection_without_on_input_press() {
+    struct Doc {
+        edit: TextEdit,
+    }
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
+        col().w_full().h_full().padding(8.0).child(
+            text_input(&s.edit, style())
+                .key("ed")
+                .size(300.0, 60.0)
+                .multi_caret_click(MultiCaretClick::Primary)
+                .on_edit(|s: &mut Doc| &mut s.edit),
+        )
+    }
+
+    let mut edit = TextEdit::new("alpha beta gamma");
+    edit.focused = true;
+    edit.set_selection(0, 5); // "alpha"
+    let mut rt = Runtime::new(Doc { edit }, view, (320.0, 80.0), Env::new(true, 1.0));
+    rt.set_key_platform(KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    let p_in_sel = point_in_cluster(&rt, "ed", 2, 0.5);
+    let p_gamma = point_in_cluster(&rt, "ed", 14, 0.5);
+
+    // Positive control: without Ctrl, dragging inside the selection arms `drag_selection` and moves text.
+    rt.pointer_move(p_in_sel.0, p_in_sel.1);
+    rt.pointer_down(p_in_sel.0, p_in_sel.1);
+    rt.pointer_move(p_gamma.0, p_gamma.1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().text_drag_drop_caret().is_some(), "plain drag inside selection arms drag_selection");
+    rt.pointer_up(p_gamma.0, p_gamma.1);
     rt.frame(1.0);
-    let p_in_sel = point_in_cluster(&rt, "ed", 2, 1.0);
-    let p_gamma = point_in_cluster(&rt, "ed", 14, 1.0);
+    assert_ne!(rt.state.edit.text, "alpha beta gamma", "plain drag inside selection moves text");
+
+    // Reset and repeat with Ctrl held: additive mode must bypass `try_arm_text_drag`.
+    rt.update(|s, _| {
+        s.edit = TextEdit::new("alpha beta gamma");
+        s.edit.focused = true;
+        s.edit.set_selection(0, 5);
+    });
+    rt.frame(1.0);
+
+    let ctrl = Mods { ctrl: true, cmd: true, ..Mods::default() };
     rt.physical_input(PhysicalInput::Modifiers(ctrl));
     rt.pointer_move(p_in_sel.0, p_in_sel.1);
     rt.pointer_down(p_in_sel.0, p_in_sel.1);
     rt.pointer_move(p_gamma.0, p_gamma.1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().text_drag_drop_caret().is_none(), "additive press must bypass drag_selection arming");
     rt.pointer_up(p_gamma.0, p_gamma.1);
     rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
     rt.frame(1.0);
-    assert_eq!(rt.state.edit.text, "alpha beta gamma", "additive drag must bypass drag_selection move");
-    assert!(rt.core().text_drag_drop_caret().is_none());
+    assert_eq!(rt.state.edit.text, "alpha beta gamma", "additive drag must not move text");
 }

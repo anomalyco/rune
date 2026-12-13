@@ -283,6 +283,7 @@ impl TextEdit {
                 self.focus = promoted.focus;
                 self.column = promoted.column;
                 self.affinity = promoted.affinity;
+                self.snap_off_rules(true);
                 self.typing = Typing::Inherited;
                 self.normalize_carets();
                 self.composition.forget_display_map_if_stale(self.text.len(), self.range());
@@ -317,9 +318,11 @@ impl TextEdit {
             self.set_selection(anchor, focus);
             return;
         }
+        let prev_focus = self.focus;
         self.sync_invariants();
         self.anchor = Self::clamp_char_boundary(&self.text, anchor);
         self.focus = Self::clamp_char_boundary(&self.text, focus);
+        let forward = self.focus >= prev_focus;
         self.column = Column::Free;
         self.affinity = if self.anchor == self.focus {
             affinity
@@ -329,15 +332,26 @@ impl TextEdit {
         self.secondary.clear();
         self.secondary.reserve(base.len());
         for c in base {
+            let mut a = Self::clamp_char_boundary(&self.text, c.anchor);
+            let mut f = Self::clamp_char_boundary(&self.text, c.focus);
+            if a == f && self.on_rule(f) {
+                let to = self.out_of_rule(f, true);
+                (a, f) = (to, to);
+            }
             self.secondary.push(SecondaryCaret {
-                anchor: Self::clamp_char_boundary(&self.text, c.anchor),
-                focus: Self::clamp_char_boundary(&self.text, c.focus),
+                anchor: a,
+                focus: f,
                 column: c.column,
                 affinity: c.affinity,
             });
         }
+        self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.normalize_carets();
+        if self.anchor == self.focus && self.on_rule(self.focus) {
+            self.snap_off_rules(forward);
+            self.normalize_carets();
+        }
         self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
 
