@@ -1,0 +1,285 @@
+//! Unit tests for `detect_subtree_traits` admitting stationary nested vertical scrollers and
+//! stationary nested `.virtual_rows` inside outer retained `PoseOnly` scrollports while still
+//! failing closed on active inner scroll motion or wheel targeting an inner scroller.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::present::{
+    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
+};
+use crate::{
+    Color, Cx, El, Env, GesturePhase, GrowthSpec, Runtime, ScrollSpec, WheelEvent, col, el, text,
+};
+
+const BG: Color = Color {
+    r: 0.07,
+    g: 0.09,
+    b: 0.12,
+    a: 1.0,
+};
+const CARD_A: Color = Color {
+    r: 0.16,
+    g: 0.21,
+    b: 0.29,
+    a: 1.0,
+};
+const CARD_B: Color = Color {
+    r: 0.22,
+    g: 0.29,
+    b: 0.39,
+    a: 1.0,
+};
+
+fn settle<S>(rt: &mut Runtime<S>) {
+    let _ = rt.frame(0.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+}
+
+fn scroll_y_of<S>(rt: &Runtime<S>, key: &str) -> f64 {
+    let id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing scroll viewport {key:?}"))
+        .id;
+    rt.core().scroll.scrolls[&id].offset
+}
+
+#[test]
+fn outer_virtual_scrollport_retains_pose_with_stationary_nested_vertical_scroller_and_vlist() {
+    struct State {
+        views: Rc<Cell<u64>>,
+        inner_scroll_events: Rc<Cell<u64>>,
+        inner_visible_events: Rc<Cell<u64>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        let inner_scroll_events = Rc::clone(&s.inner_scroll_events);
+        let inner_visible_events = Rc::clone(&s.inner_visible_events);
+        let outer_list = col()
+            .key("outer-list")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                30,
+                56.0,
+                |_: &State, i| format!("or-{i}").into(),
+                move |_: &State, i| {
+                    if i == 0 {
+                        let se = Rc::clone(&inner_scroll_events);
+                        let ve = Rc::clone(&inner_visible_events);
+                        let inner_list = col()
+                            .key("inner-list")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                3,
+                                20.0,
+                                |_: &State, j| format!("ir-{j}").into(),
+                                |_: &State, j| {
+                                    el().size(180.0, 20.0)
+                                        .fill(CARD_B)
+                                        .child(text(format!("inner row {j}")))
+                                },
+                            )
+                            .on_visible_rows(move |_: &mut State, _| {
+                                ve.set(ve.get() + 1);
+                                false
+                            });
+                        col().key("card-0").size(190.0, 56.0).child(
+                            col()
+                                .key("inner-vlist-scroll")
+                                .size(190.0, 48.0)
+                                .scroll(ScrollSpec::default())
+                                .on_scroll_offset(move |_| se.set(se.get() + 1))
+                                .child(inner_list),
+                        )
+                    } else if i == 1 {
+                        col().key("card-1").size(190.0, 56.0).child(
+                            col()
+                                .key("inner-plain-scroll")
+                                .size(190.0, 48.0)
+                                .scroll(ScrollSpec::default())
+                                .child(el().size(180.0, 160.0).fill(CARD_A)),
+                        )
+                    } else {
+                        el().size(190.0, 56.0)
+                            .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+                            .child(text(format!("outer row {i}")))
+                    }
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(71))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("outer-scroll")
+                .absolute(10.0, 10.0)
+                .size(210.0, 150.0)
+                .scroll(ScrollSpec::default())
+                .child(outer_list)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            views: Rc::new(Cell::new(0)),
+            inner_scroll_events: Rc::new(Cell::new(0)),
+            inner_visible_events: Rc::new(Cell::new(0)),
+        },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // 1. Stationary nested vertical scroller + nested `.virtual_rows` admit outer Eligible capture.
+    assert!(
+        rt.present_layer_content(RetainedLayerId(71)).is_some(),
+        "stationary nested vertical scroller and nested virtual_rows must admit outer capture"
+    );
+    let _ = rt
+        .present_arm_pose_headless([240, 180])
+        .expect("outer scrollport with stationary nested vertical scroller must arm PoseOnly");
+
+    // 2. Wheel targeting the outer scrollport (over row 2 at y = 135) steps PoseOnly with 0 views.
+    let views0 = rt.state.views.get();
+    rt.wheel_event(
+        WheelEvent::new(0.0, -24.0)
+            .at(100.0, 135.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let _ = rt
+        .present_step_pose_headless([240, 180])
+        .expect("outer wheel scroll must step PoseOnly cleanly");
+    assert_eq!(
+        rt.state.views.get(),
+        views0,
+        "outer PoseOnly must run 0 view rebuilds"
+    );
+    assert!((scroll_y_of(&rt, "outer-scroll") - 24.0).abs() < 1e-3);
+    assert_eq!(scroll_y_of(&rt, "inner-vlist-scroll"), 0.0);
+
+    // 3. Starting a new wheel gesture over the inner scroller (at y = 20, inside shifted row 0)
+    //    must NOT pose-scroll the outer layer — it invalidates via `ScrollChainHandoff` and
+    //    scrolls `inner-vlist-scroll`.
+    let handoff_before = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::ScrollChainHandoff);
+    rt.wheel_event(
+        WheelEvent::new(0.0, -10.0)
+            .at(100.0, 20.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::ScrollChainHandoff),
+        handoff_before + 1,
+        "wheel targeting inner vertical scroller must reject outer PoseOnly via ScrollChainHandoff"
+    );
+    assert!((scroll_y_of(&rt, "inner-vlist-scroll") - 10.0).abs() < 1e-3);
+    assert!((scroll_y_of(&rt, "outer-scroll") - 24.0).abs() < 1e-3);
+}
+
+#[test]
+fn active_inner_vertical_scroller_glide_blocks_outer_pose_only_until_settled() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let outer_list = col()
+            .key("outer-list")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                24,
+                60.0,
+                |_: &(), i| format!("gr-{i}").into(),
+                |_: &(), i| {
+                    if i == 0 {
+                        col().key("card-0").size(190.0, 60.0).child(
+                            col()
+                                .key("inner-glide")
+                                .size(190.0, 50.0)
+                                .scroll(ScrollSpec::default())
+                                .child(el().size(180.0, 240.0).fill(CARD_A)),
+                        )
+                    } else {
+                        el().size(190.0, 60.0)
+                            .fill(CARD_B)
+                            .child(text(format!("row {i}")))
+                    }
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(72))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("outer-scroll")
+                .absolute(10.0, 10.0)
+                .size(210.0, 150.0)
+                .scroll(ScrollSpec::default())
+                .child(outer_list)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 180.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(72)).is_some(),
+        "settled inner scroller must admit outer capture"
+    );
+
+    // Start a smooth glide on the inner vertical scroller.
+    rt.update(|_, tx| tx.scroll_to("inner-glide", 0.0, 120.0));
+    let _ = rt.frame(1.0 / 120.0);
+    let inner_id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("inner-glide"))
+        .expect("inner-glide node")
+        .id;
+    assert!(
+        rt.core().scroll.scrolls[&inner_id].glide().is_some(),
+        "inner-glide must be actively gliding after one 120 Hz step"
+    );
+    assert!(
+        rt.present_layer_content(RetainedLayerId(72)).is_none(),
+        "actively gliding inner scroller must fail closed on outer retained capture"
+    );
+    assert!(
+        rt.present_arm_pose_headless([240, 180]).is_err(),
+        "actively gliding inner scroller must block outer PoseOnly arming"
+    );
+
+    // Once the inner glide finishes settling, outer capture admits PoseOnly again.
+    for _ in 0..240 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(
+        rt.core().scroll.scrolls[&inner_id].glide().is_none(),
+        "inner-glide must settle"
+    );
+    assert!(
+        rt.present_layer_content(RetainedLayerId(72)).is_some(),
+        "outer retained capture must re-admit once inner scroller settles"
+    );
+    let _ = rt
+        .present_arm_pose_headless([240, 180])
+        .expect("outer scrollport must arm PoseOnly once inner scroller settles");
+}
