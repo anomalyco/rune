@@ -332,6 +332,7 @@ pub(super) fn prepare_one_form(copy: &ClipboardWrite) -> Result<OneForm<'_>, Str
 
 #[cfg(any(target_os = "windows", x11))]
 fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), String> {
+    #[allow(unused_variables)]
     let error = |e: arboard::Error| e.to_string();
     match prepare_one_form(copy)? {
         OneForm::Files(files) => cb.set().file_list(files).map_err(error),
@@ -348,7 +349,7 @@ fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<
             }
             #[cfg(all(not(target_os = "windows"), not(feature = "png")))]
             {
-                let _ = (cb, png, width, height, rgba, error);
+                let _ = (cb, png, width, height, rgba);
                 Err("clipboard image writing on X11 requires rune's `png` feature".into())
             }
         }

@@ -54,6 +54,7 @@ pub(crate) fn open_frames(
     limits: ImageLimits,
     scaled: bool,
 ) -> Result<(CodecFrames, (u32, u32)), ImageError> {
+    #[allow(unused_variables)]
     let error = |e: image::ImageError| ImageError(e.to_string());
     let img_limits = decoder_limits(limits, scaled);
     let cursor = Cursor::new(bytes);
@@ -82,7 +83,7 @@ pub(crate) fn open_frames(
             Ok((decoder.into_frames(), size))
         }
         _ => {
-            let _ = (cursor, img_limits, error);
+            let _ = (cursor, img_limits);
             Err(ImageError("animated image codec is disabled".into()))
         }
     }
