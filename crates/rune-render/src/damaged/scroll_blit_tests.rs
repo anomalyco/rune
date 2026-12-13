@@ -212,12 +212,20 @@ fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases
     }
     assert_eq!(renderer.retained_damage_residency(), Some((one_tex_bytes * 2, true)));
 
-    // Demote Current -> Behind while preserving ScrollBack, then run a catch-up whole armed draw.
-    {
-        let mut d = super::super::lock(&renderer.damage);
-        let p = d.policy;
-        d.retained.step_with_policy(RetainedEvent::BeginDraw, p);
-    }
+    // One ordinary unarmed whole frame transitions Current -> Behind via damaged.rs while
+    // preserving ScrollBack, followed by a catch-up whole armed draw via draw_armed.rs.
+    renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target_view, clear);
+    let drawn_unarmed = renderer.damage_drawn();
+    renderer.submit(&queue, enc);
+    assert_eq!(drawn_unarmed, Err("not armed"));
+    assert_eq!(
+        renderer.retained_damage_residency(),
+        Some((one_tex_bytes * 2, false)),
+        "ordinary unarmed whole frame must keep ScrollBack resident while Behind",
+    );
+
     renderer.arm_damage_culled(&device, &queue, &insts, &strip, clear, size, format, true);
     renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
     let mut enc = device.create_command_encoder(&Default::default());

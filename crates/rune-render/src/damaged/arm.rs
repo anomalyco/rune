@@ -11,6 +11,20 @@ impl Renderer {
         lock(&self.damage).retained.is_suppressed_unfocused()
     }
 
+    /// Static policy rejection reason when `(size, format)` exceeds the active retained-damage
+    /// size cap (`"apple tbdr size"` / `"mobile tbdr size"`), or `None` when within cap.
+    #[inline]
+    pub fn damage_size_cap_reason(
+        &self,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> Option<&'static str> {
+        let policy = lock(&self.damage).policy;
+        policy
+            .exceeds_cap_for(size, format)
+            .then(|| policy.reject_reason(true))
+    }
+
     /// The next `draw` may redraw only `rects` (`[x, y, width, height]` each, target pixels, at
     /// most `MAX_RECTS`) of a `size` drawable of `format`, cleared to `clear`. `copy_dst` is
     /// whether the presentation target supports `COPY_DST`; when false, a fullscreen exact-texel

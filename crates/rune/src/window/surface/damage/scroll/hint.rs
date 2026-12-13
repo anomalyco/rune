@@ -14,6 +14,9 @@ use super::{MAX_SCROLL_INSTANCES, MIN_SCROLL_VOTES, ScrollPlan, is_scroll_voter}
 
 const RESYNC_INITIAL: usize = 512;
 const RESYNC_DIAG: usize = 64;
+/// Cumulative lookahead probe cap across `collect_hinted_vote_rect` so long stationary prefixes
+/// before scrolling content stay strictly O(N) instead of repeating 512-step searches per element.
+const MAX_HINT_RESYNC_PROBES: usize = 1024;
 
 #[inline]
 fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> Option<(i32, i32)> {
@@ -141,6 +144,7 @@ pub(super) fn collect_hinted_vote_rect(
     let (mut oi, mut nj) = (prefix, prefix);
     let mut acc: Option<[u32; 4]> = None;
     let mut votes = 0u32;
+    let mut remaining_probes = MAX_HINT_RESYNC_PROBES;
     let shifted_voter = |o: &Instance, n: &Instance| {
         is_scroll_voter(o) && is_scroll_voter(n) && moved_by(n, o, dx, dy)
     };
@@ -158,24 +162,46 @@ pub(super) fn collect_hinted_vote_rect(
             nj += 1;
             continue;
         }
+        if remaining_probes == 0 {
+            if votes == 0 {
+                return None;
+            }
+            oi += 1;
+            nj += 1;
+            continue;
+        }
         let win = if votes == 0 { RESYNC_INITIAL } else { 32 };
         let mut next = None;
         for d in 1..=win {
-            if d <= RESYNC_DIAG
-                && oi + d < old_end
-                && nj + d < new_end
-                && shifted_voter(&old[oi + d], &new[nj + d])
-            {
-                next = Some((oi + d, nj + d));
+            if remaining_probes == 0 {
                 break;
             }
-            if oi + d < old_end && shifted_voter(&old[oi + d], &new[nj]) {
-                next = Some((oi + d, nj));
-                break;
+            if d <= RESYNC_DIAG && oi + d < old_end && nj + d < new_end {
+                remaining_probes -= 1;
+                if shifted_voter(&old[oi + d], &new[nj + d]) {
+                    next = Some((oi + d, nj + d));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
             }
-            if nj + d < new_end && shifted_voter(&old[oi], &new[nj + d]) {
-                next = Some((oi, nj + d));
-                break;
+            if oi + d < old_end {
+                remaining_probes -= 1;
+                if shifted_voter(&old[oi + d], &new[nj]) {
+                    next = Some((oi + d, nj));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
+            }
+            if nj + d < new_end {
+                remaining_probes -= 1;
+                if shifted_voter(&old[oi], &new[nj + d]) {
+                    next = Some((oi, nj + d));
+                    break;
+                }
             }
         }
         if let Some((no, nn)) = next {

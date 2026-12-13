@@ -428,8 +428,14 @@ pub(super) fn prepare_window_render(
             Some("surface")
         } else if compositor_active && !host.app.compositor_partial_frames() {
             Some("compositor")
+        } else if let Some(why) = gpu.whole_frames_reason() {
+            Some(why)
+        } else if damage::whole_frames() {
+            Some("whole frames")
+        } else if !crate::render::supports_clear(clear) {
+            Some("translucent clear")
         } else {
-            gpu.whole_frames_reason()
+            renderer.core.damage_size_cap_reason(size, l.config.format)
         };
         let swap = l.swap_generation();
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);

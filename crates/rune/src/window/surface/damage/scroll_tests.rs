@@ -959,7 +959,40 @@ fn scroll_monotonic_fast_path_matches_sorted_reference_on_out_of_order_and_gap_e
         .expect("monotonic + gap fallback scroll must succeed");
     let reference = scroll::plan_scroll_full_scan_reference(&f0, &f1, size, &[])
         .expect("full-scan reference must succeed");
+    // Both monotonic two-pointer and sorted LIS keep identical blit geometry and conservatively
+    // redraw every reordered row except the single longest-increasing-subsequence survivor (row 17
+    // vs row 12 are equally valid tie-breakers on disjoint horizontal bands).
     assert_eq!(fast.blit, reference.blit, "out-of-order blit parity");
-    assert_eq!(fast.draw, reference.draw, "out-of-order draw parity");
-    assert_eq!(fast.present, reference.present, "out-of-order present parity");
+    let row_covered = |plan: &scroll::ScrollPlan, row: usize| -> bool {
+        let rx0 = 180u32;
+        let ry0 = 40u32 + row as u32 * 20;
+        let rx1 = 580u32;
+        let ry1 = ry0 + 16;
+        plan.draw.iter().any(|&[x, y, w, h]| {
+            x <= rx0 && y <= ry0 && x + w >= rx1 && y + h >= ry1
+        })
+    };
+    let fast_covered = (12..18usize).filter(|&r| row_covered(&fast, r)).count();
+    let ref_covered = (12..18usize).filter(|&r| row_covered(&reference, r)).count();
+    assert!(fast_covered >= 5, "fast path must redraw at least 5 of 6 reversed rows, got {fast_covered}");
+    assert!(ref_covered >= 5, "reference must redraw at least 5 of 6 reversed rows, got {ref_covered}");
+
+    // On a non-reversed FlatResized + single-row replacement gap (unique LIS), draw/present match bit-for-bit.
+    let mut g1 = f0[..64].to_vec();
+    g1.push(rect(160.0, 40.0, 1080.0, 640.0, [0.0; 4], [0.07, 0.08, 0.10, 1.0], NO_CLIP));
+    for row in 0..30usize {
+        if row == 14 {
+            let y = 40.0 + row as f32 * 20.0;
+            g1.push(rect(180.0, y, 400.0, 16.0, [0.0; 4], [0.85, 0.25, 0.25, 1.0], vp_clip));
+        } else {
+            g1.extend_from_slice(&make_row(row, 20.0));
+        }
+    }
+    let fast_gap = scroll::plan_scroll(&f0, &g1, size, &[], 64, Some((0, -20)), &mut fast_scratch)
+        .expect("unique-LIS gap scroll must succeed");
+    let ref_gap = scroll::plan_scroll_full_scan_reference(&f0, &g1, size, &[])
+        .expect("unique-LIS reference must succeed");
+    assert_eq!(fast_gap.blit, ref_gap.blit, "unique-LIS blit parity");
+    assert_eq!(fast_gap.draw, ref_gap.draw, "unique-LIS draw parity");
+    assert_eq!(fast_gap.present, ref_gap.present, "unique-LIS present parity");
 }
