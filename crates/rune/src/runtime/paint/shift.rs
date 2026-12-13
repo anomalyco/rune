@@ -528,7 +528,7 @@ pub(super) fn plan(
     let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
     let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
         || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
-    let outline_glides = if pcold.in_scroll {
+    let outline_glides = if pcold.in_scroll && !rt.enclosing_scroll_held_growth(i) {
         rt.draws_scroll_outline_glides()
     } else {
         rt.text.draws_outline_glides()

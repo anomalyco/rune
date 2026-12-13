@@ -68,6 +68,22 @@ impl RuntimeCore {
             )
     }
 
+    /// Whether node `i`'s nearest enclosing vertical scroll viewport is currently gliding solely
+    /// under held growth correction (`hold_corr`, e.g. pinned tail or anchored fold tracking)
+    /// rather than user scrolling, so Windfoil pinned-growth outline shift-reuse stays active.
+    #[inline]
+    pub(in crate::runtime::paint) fn enclosing_scroll_held_growth(&self, i: usize) -> bool {
+        let mut cur = self.tree.nodes[i].parent();
+        while let Some(p) = cur {
+            let pn = &self.tree.nodes[p];
+            if pn.scroll.is_some() {
+                return self.paint.pixel_snap.rigid_axis_held(pn.id)[1];
+            }
+            cur = pn.parent();
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::content) fn paint_leaf_text(
         &mut self,
@@ -107,7 +123,11 @@ impl RuntimeCore {
         let in_scroll = self.tree.nodes[i]
             .parent()
             .is_some_and(|p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).in_scroll);
-        let allow_outline_glide = if in_scroll && !gliding && any_rigid_gliding {
+        let allow_outline_glide = if in_scroll
+            && !gliding
+            && any_rigid_gliding
+            && !self.enclosing_scroll_held_growth(i)
+        {
             self.draws_scroll_outline_glides()
         } else {
             self.text.draws_outline_glides()

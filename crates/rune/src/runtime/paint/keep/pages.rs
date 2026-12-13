@@ -159,7 +159,9 @@ impl RuntimeCore {
         k.cold_remap.fill(0);
         k.sticky_remap.fill(0);
         k.cur_nodes_gen = None;
-        k.cur_max_id = 0;
+        if !preserve_keep {
+            k.cur_max_id = 0;
+        }
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;

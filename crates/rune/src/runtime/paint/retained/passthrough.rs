@@ -93,16 +93,27 @@ impl RuntimeCore {
         false
     }
 
-    /// Pre-paint check for whether `vp_idx`'s scroll threshold observers cannot be certified
-    /// (`compute_viewport_threshold_bounds` fails), allowing zero-overscan pass-through up front.
+    /// Pre-paint check for whether `vp_idx`'s scroll threshold observers cannot be certified at the
+    /// live scroll offset (passing `None` for `require_unpinned` so sticky bounds evaluate at
+    /// `st.offset` rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
+    /// eligibility is already checked in `detect_subtree_traits`).
     fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
         let node = &self.tree.nodes[vp_idx];
-        node.scroll.is_some()
-            && self
-                .scroll
-                .scrolls
-                .get(&node.id)
-                .is_none_or(|st| self.compute_viewport_threshold_bounds(vp_idx, st).is_err())
+        let Some(sc) = node.scroll else {
+            return false;
+        };
+        let Some(st) = self.scroll.scrolls.get(&node.id) else {
+            return true;
+        };
+        if st.laid().is_some()
+            || st.slack.height() != 0.0
+            || st.slack.moving()
+            || (sc.stick_bottom && st.pinned())
+        {
+            return true;
+        }
+        self.compute_viewport_threshold_bounds_at(vp_idx, st.max, st.offset, None)
+            .is_err()
     }
 
     /// Routes an ineligible stationary scrollport directly to a zero-overscan pass-through

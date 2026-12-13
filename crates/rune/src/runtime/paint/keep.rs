@@ -56,7 +56,7 @@ pub(in crate::runtime::paint) const RANGE_HIT_ANY: u8 =
 pub(in crate::runtime) struct PaintRec {
     pub(in crate::runtime::paint) id: NodeId,
     own: u64,
-    inh: u64,
+    pub(in crate::runtime::paint) inh: u64,
     epoch: u32,
     /// Its index less its parent's (0 for a root).
     up: u32,

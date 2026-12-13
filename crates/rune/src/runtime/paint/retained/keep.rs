@@ -634,7 +634,12 @@ impl RuntimeCore {
             }
         }
         let cull_same = slot.cull_rect_px.map(f32::to_bits) == cap.cull_rect_px.map(f32::to_bits);
-        if slot.unpainted_len > 0 && (!cull_same || shifted_move) {
+        // Reject partial-coverage subtrees whenever `cull_rect_px` changed OR `keep_or_paint` took
+        // any `ShiftPlan` (`recs[i].inh != r.inh`, including zero-translation clip/group-rect
+        // `Some([0, 0])` plans) so only exact unshifted copies (`shift_pt == None`) replay
+        // `prev_unpainted` into `open_capture`.
+        let has_plan = self.paint.keep.recs[i].inh != r.inh;
+        if slot.unpainted_len > 0 && (!cull_same || shifted_move || has_plan) {
             let o_end = o + (end - i);
             let slice = &self.paint.keep.retained.prev_unpainted
                 [slot.unpainted_base..slot.unpainted_base + slot.unpainted_len];

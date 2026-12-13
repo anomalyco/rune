@@ -100,6 +100,12 @@ pub(super) struct RigidTrack {
     /// Per-axis fast-scroll snap hysteresis state (persists from Frame 0 across `Wheel`, `Glide`,
     /// and `Momentum` even when `PaintKeep` is off or `st.mode.hand().scrolling` is false).
     fast_snap: [FastSnap; 2],
+    /// Pre-step `(fast_snap, prev_moving)` snapshot for `fast_snap_frame` so same-frame fallback
+    /// retries (`reset_pass` without incrementing `self.frame`) re-evaluate identically instead of
+    /// advancing `MomentumHandoff` twice in one displayed frame.
+    fast_snap_prev: [FastSnap; 2],
+    fast_snap_prev_moving: [bool; 2],
+    fast_snap_frame: Option<u32>,
 }
 
 /// Effective rigid translation (device px) on each axis: `rigid + rigid_corr` while a rigid
@@ -232,7 +238,7 @@ impl Glides {
                     gliding[a] = true;
                 }
             }
-            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2], snapped_y_frame: None, fast_snap: [FastSnap::Off; 2] });
+            self.rigid_tracks.insert(id, RigidTrack { last_raw: raw, corr, phase, seen: frame, snapped: [false; 2], snapped_y_frame: None, fast_snap: [FastSnap::Off; 2], fast_snap_prev: [FastSnap::Off; 2], fast_snap_prev_moving: [false; 2], fast_snap_frame: None });
             return (out_corr, gliding);
         };
         tr.seen = frame;
@@ -396,6 +402,9 @@ impl Glides {
         };
         let t = self.t;
         tr.fast_snap = [FastSnap::Off; 2];
+        tr.fast_snap_prev = [FastSnap::Off; 2];
+        tr.fast_snap_prev_moving = [false; 2];
+        tr.fast_snap_frame = None;
         for a in 0..2 {
             let rc = round(tr.last_raw[a]) - tr.last_raw[a];
             if self.settled || self.reduced_motion || self.cpu_integer_rigid {
@@ -469,6 +478,9 @@ impl Glides {
                 tr.snapped = [false; 2];
                 tr.snapped_y_frame = None;
                 tr.fast_snap = [FastSnap::Off; 2];
+                tr.fast_snap_prev = [FastSnap::Off; 2];
+                tr.fast_snap_prev_moving = [false; 2];
+                tr.fast_snap_frame = None;
             })
             .or_insert(RigidTrack {
                 last_raw: raw,
@@ -478,6 +490,9 @@ impl Glides {
                 snapped: [false; 2],
                 snapped_y_frame: None,
                 fast_snap: [FastSnap::Off; 2],
+                fast_snap_prev: [FastSnap::Off; 2],
+                fast_snap_prev_moving: [false; 2],
+                fast_snap_frame: None,
             });
     }
 
@@ -551,7 +566,22 @@ impl Glides {
             snapped: [false; 2],
             snapped_y_frame: None,
             fast_snap: [FastSnap::Off; 2],
+            fast_snap_prev: [FastSnap::Off; 2],
+            fast_snap_prev_moving: [false; 2],
+            fast_snap_frame: None,
         });
+    }
+
+    /// Whether axis `[x, y]` of `id`'s rigid glide is currently running under held growth tracking
+    /// (`hold_corr`, e.g. pinned tail or anchored fold tracking rather than user scrolling).
+    #[inline]
+    pub(in crate::runtime) fn rigid_axis_held(&self, id: NodeId) -> [bool; 2] {
+        self.rigid_tracks.get(&id).map_or([false; 2], |tr| {
+            [
+                matches!(tr.phase[0], RigidPhase::Moving { held: true, .. }),
+                matches!(tr.phase[1], RigidPhase::Moving { held: true, .. }),
+            ]
+        })
     }
 
     /// Evaluates the next fast-scroll snap state for axis `axis` of `id` without mutating
@@ -576,6 +606,8 @@ impl Glides {
 
     /// Advances per-axis fast-scroll snap hysteresis directly on `id`'s `RigidTrack`, snapping
     /// active axes to `Rest` ahead of `rigid_glide_scroll` and persisting `fast_snap` from Frame 0.
+    /// Guarded by `self.frame` so same-frame fallback retries (`reset_pass`) re-evaluate from the
+    /// frame's initial `(fast_snap_prev, fast_snap_prev_moving)` instead of advancing twice.
     /// Each axis tuple is `(enter, stay, is_momentum)`.
     #[inline]
     pub(in crate::runtime) fn prepare_rigid_fast_snap(
@@ -584,16 +616,21 @@ impl Glides {
         raw: [f32; 2],
         axes: [(bool, bool, bool); 2],
     ) -> [bool; 2] {
+        let frame = self.frame;
         let (prev, prev_moving) = self.rigid_tracks.get(&id).map_or(
             ([FastSnap::Off; 2], [false; 2]),
             |tr| {
-                (
-                    tr.fast_snap,
-                    [
-                        matches!(tr.phase[0], RigidPhase::Moving { .. }),
-                        matches!(tr.phase[1], RigidPhase::Moving { .. }),
-                    ],
-                )
+                if tr.fast_snap_frame == Some(frame) {
+                    (tr.fast_snap_prev, tr.fast_snap_prev_moving)
+                } else {
+                    (
+                        tr.fast_snap,
+                        [
+                            matches!(tr.phase[0], RigidPhase::Moving { .. }),
+                            matches!(tr.phase[1], RigidPhase::Moving { .. }),
+                        ],
+                    )
+                }
             },
         );
         let next = core::array::from_fn(|a| {
@@ -601,6 +638,11 @@ impl Glides {
         });
         let active = [next[0] == FastSnap::Active, next[1] == FastSnap::Active];
         if let Some(tr) = self.rigid_tracks.get_mut(&id) {
+            if tr.fast_snap_frame != Some(frame) {
+                tr.fast_snap_prev = prev;
+                tr.fast_snap_prev_moving = prev_moving;
+                tr.fast_snap_frame = Some(frame);
+            }
             tr.fast_snap = next;
             for a in 0..2 {
                 if active[a] {
@@ -617,10 +659,13 @@ impl Glides {
                     last_raw: raw,
                     corr: rest_corr,
                     phase: [RigidPhase::Rest; 2],
-                    seen: self.frame,
+                    seen: frame,
                     snapped: active,
                     snapped_y_frame: None,
                     fast_snap: next,
+                    fast_snap_prev: prev,
+                    fast_snap_prev_moving: prev_moving,
+                    fast_snap_frame: Some(frame),
                 },
             );
         }

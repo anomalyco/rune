@@ -802,24 +802,26 @@ fn unseen_offscreen_text_rows_and_partial_clipped_text_preserve_paint_keep_in_vi
         let spec = RetainedLayerSpec::new(RetainedLayerId(81)).with_scroll(
             ScrollConfig::vertical(PopulatedRange::vertical(0.0, 2400.0), 0.0),
         );
-        let list = col().key("vlist").w_full().virtual_overscan(0.25, 0.25).virtual_rows(
-            40,
-            40.0,
-            |_: &VirtState, i| format!("vr-{i}").into(),
-            move |_: &VirtState, i| {
-                if i == 3 {
-                    row().key("tall-row").w_full().gap(6.0)
-                        .child(el().key("tall-badge").size(28.0, 24.0).fill(ACCENT)
-                            .child(text("OK").key("tall-badge-txt").color(Color::WHITE)))
-                        .child(text(body.clone()).key("tall-para").w(170.0).wrap()
-                            .font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
-                } else {
-                    row().key(format!("vrow-{i}")).size(200.0, 36.0).fill(CARD)
-                        .child(text(format!("Virtual text row #{i}")).key(format!("vtxt-{i}"))
-                            .font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
-                }
-            },
-        );
+        let list = col().key("vlist").w_full().growth(crate::GrowthSpec::default())
+            .virtual_overscan(0.25, 0.25)
+            .virtual_rows(
+                40,
+                40.0,
+                |_: &VirtState, i| format!("vr-{i}").into(),
+                move |_: &VirtState, i| {
+                    if i == 3 {
+                        row().w_full().gap(6.0)
+                            .child(el().key("tall-badge").size(28.0, 24.0).fill(ACCENT)
+                                .child(text("OK").key("tall-badge-txt").color(Color::WHITE)))
+                            .child(text(body.clone()).key("tall-para").w(170.0).wrap()
+                                .font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+                    } else {
+                        row().size(200.0, 36.0).fill(CARD)
+                            .child(text(format!("Virtual text row #{i}")).key(format!("vtxt-{i}"))
+                                .font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+                    }
+                },
+            );
         el().w_full().h_full().fill(BG)
             .child(col().key("vscroller").absolute(8.0, 8.0).size(220.0, 140.0).fill(BG)
                 .scroll(ScrollSpec { stick_bottom: false }).child(list).retained_layer(spec))
@@ -832,7 +834,7 @@ fn unseen_offscreen_text_rows_and_partial_clipped_text_preserve_paint_keep_in_vi
     for _ in 0..4 { if !rt.frame(1.0 / 60.0) { break; } }
 
     let tall_row_idx = rt.core().tree.nodes.iter()
-        .position(|n| n.key.as_deref() == Some("tall-row")).expect("tall-row mounted");
+        .position(|n| n.key.as_deref() == Some("vr-3")).expect("vr-3 mounted");
     assert!(
         rt.core().paint.keep.recs[tall_row_idx].keep,
         "omitted clipped text lines outside cull_rect_px must not clear PaintRec::keep on ancestor row"

@@ -775,7 +775,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
             .w_full()
             .growth(GrowthSpec::default())
             .virtual_rows(
-                240,
+                400,
                 48.0,
                 |_: &(), i| format!("msg-{i}").into(),
                 |_: &(), i| {
@@ -801,7 +801,6 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
                                 .fill(rgb(0.25, 0.45, 0.75)),
                         );
                     row()
-                        .key(format!("msg-row-{i}"))
                         .w_full()
                         .h(48.0)
                         .px(8.0)
@@ -828,14 +827,15 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.set_system_reduced_motion(false);
         settle(r);
-        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 4_200.0));
+        // Jump past 8,192 pt at 1.25x so `deep_scroll_y` engages `has_scroll_err && recompute_drawn_y`.
+        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 10_000.0));
         settle(r);
     }
     copy.paint.keep.force_copy = true;
 
     // Scroll by an exact integer physical-pixel step (-16.0 pt @ 1.25x = -20.0 px) under
-    // `has_scroll_err` (`virtual_origin != 0.0` at 1.25x): ancestor rows descend along the spine
-    // to repaint `unboxed-leaf-*` fresh while clean sibling subtrees (`clean-body-*`) shift-copy!
+    // `has_scroll_err && recompute_drawn_y`: ancestor rows descend along the spine to repaint
+    // `unboxed-leaf-*` fresh while clean sibling subtrees (`clean-body-*`) shift-copy!
     let mut saw_sibling_shift = false;
     for step in 0..4 {
         step_trio(&mut strict, &mut copy, &mut fresh, 130.0, 120.0, -16.0);
@@ -846,14 +846,20 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         }
         #[cfg(debug_assertions)]
         {
-            let any_body_shifted = strict.tree.nodes.iter().enumerate().any(|(idx, n)| {
-                n.key.as_deref().is_some_and(|k| k.starts_with("clean-body-"))
-                    && strict.paint.keep.verify_shift[idx]
-                        .is_some_and(|p| p.mode == ShiftMode::Visible)
+            let shifted_plan = strict.tree.nodes.iter().enumerate().find_map(|(idx, n)| {
+                n.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("clean-body-"))
+                    .then(|| strict.paint.keep.verify_shift[idx])
+                    .flatten()
+                    .filter(|p| p.mode == ShiftMode::Visible)
+            });
+            let plan = shifted_plan.unwrap_or_else(|| {
+                panic!("step={step}: clean sibling subtree must shift-copy while unboxed shape leaf paints fresh")
             });
             assert!(
-                any_body_shifted,
-                "step={step}: clean sibling subtree must shift-copy while unboxed shape leaf paints fresh"
+                plan.has_scroll_err && plan.recompute_drawn_y,
+                "step={step}: test must exercise compensated has_scroll_err && recompute_drawn_y path"
             );
             let any_leaf_shifted = strict.tree.nodes.iter().enumerate().any(|(idx, n)| {
                 n.key.as_deref().is_some_and(|k| k.starts_with("unboxed-leaf-"))
