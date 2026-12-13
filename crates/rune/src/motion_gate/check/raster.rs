@@ -33,6 +33,14 @@ impl Grid {
         Grid { w, h, lab }
     }
 
+    pub(super) fn raw_lab(&self) -> &[[i16; 3]] {
+        &self.lab
+    }
+
+    pub(super) fn from_raw_lab(w: usize, h: usize, lab: Vec<[i16; 3]>) -> Self {
+        Self { w, h, lab }
+    }
+
     pub fn lab(&self, i: usize) -> [f32; 3] {
         self.lab[i].map(|v| v as f32 / Q)
     }

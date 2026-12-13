@@ -180,6 +180,38 @@ impl RuntimeCore {
         res.relaid_out || res.needs_virtual_commit
     }
 
+    fn sync_scroll_updates(
+        &mut self,
+        app: &mut dyn AppDriver,
+        completions_queued: bool,
+        sources: &mut u16,
+        waits: &mut Option<f64>,
+        animating: &mut bool,
+    ) {
+        let took = self.take_live_wake();
+        if self.latch_live(took) {
+            *sources |= AnimSource::LIVE;
+        }
+        let scroll_size = self.apply_live_sizes(app);
+        if scroll_size.needs_virtual_commit {
+            self.commit_virtual_scroll(app, &Tx::default());
+        }
+        if scroll_size.relaid_out || scroll_size.layout_reads_moved {
+            *sources |= AnimSource::LIVE;
+        }
+        let running = self.scene.store().running();
+        *waits = running
+            .then(|| self.scene.store().waiting_until())
+            .flatten();
+        if running && waits.is_none() {
+            *sources |= AnimSource::TRACKS;
+        } else {
+            *sources &= !AnimSource::TRACKS;
+        }
+        *animating = (*sources != 0) || completions_queued;
+        self.scene.present();
+    }
+
     pub(in crate::runtime) fn step_motion(
         &mut self,
         app: &mut dyn AppDriver,
@@ -306,29 +338,13 @@ impl RuntimeCore {
         // Values set from `on_scroll_offset` show in the frame that scrolled.
         let told_scroll = self.tell_scroll_offsets(instant_scroll);
         if told_scroll {
-            let took = self.take_live_wake();
-            let live = self.latch_live(took);
-            if live {
-                sources |= AnimSource::LIVE;
-            }
-            let scroll_size = self.apply_live_sizes(app);
-            if scroll_size.needs_virtual_commit {
-                self.commit_virtual_scroll(app, &Tx::default());
-            }
-            if scroll_size.relaid_out || scroll_size.layout_reads_moved {
-                sources |= AnimSource::LIVE;
-            }
-            let running = self.scene.store().running();
-            waits = running
-                .then(|| self.scene.store().waiting_until())
-                .flatten();
-            if running && waits.is_none() {
-                sources |= AnimSource::TRACKS;
-            } else {
-                sources &= !AnimSource::TRACKS;
-            }
-            animating = sources != 0;
-            self.scene.present();
+            self.sync_scroll_updates(
+                app,
+                completions_queued,
+                &mut sources,
+                &mut waits,
+                &mut animating,
+            );
         }
         let wrapped_text = self.wrap_presented_text();
         self.paint
@@ -380,12 +396,6 @@ impl RuntimeCore {
             return animating;
         }
         self.paint.begin_frame();
-        let mut source = |on: bool, bit: u16| {
-            if on {
-                sources |= bit;
-            }
-            on
-        };
         self.begin_exit_mask();
         let forced_off = self.paint.keep_off_once();
         let mut build_anim = self.build();
@@ -394,11 +404,16 @@ impl RuntimeCore {
             if !self.follow_keeps() {
                 break;
             }
-            if self.project_kept_chrome() {
-                let took = self.take_live_wake();
-                self.latch_live(took);
-                self.scene.present();
-                self.paint.record_moved(self.scene.paint_changed().iter().copied());
+            if self.project_kept_chrome(instant_scroll) {
+                self.sync_scroll_updates(
+                    app,
+                    completions_queued,
+                    &mut sources,
+                    &mut waits,
+                    &mut animating,
+                );
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
             }
             // Preserve `PaintKeep` reuse across same-frame scroll compensation when the frame was
             // not forced fresh (`off_once`) and the prior pass did not mutate interaction tracks or
@@ -416,6 +431,17 @@ impl RuntimeCore {
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
+            if self.tell_scroll_offsets(instant_scroll) {
+                self.sync_scroll_updates(
+                    app,
+                    completions_queued,
+                    &mut sources,
+                    &mut waits,
+                    &mut animating,
+                );
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
+            }
             if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
                 self.paint.advance_keep_frame();
             }
@@ -436,6 +462,12 @@ impl RuntimeCore {
         // A report waits for the next frame: draw one to deliver it.
         animating |= self.report_drawn() | self.report_visible() | lock_changed;
         self.end_exit_mask();
+        let mut source = |on: bool, bit: u16| {
+            if on {
+                sources |= bit;
+            }
+            on
+        };
         // A track that `build` itself started (such as a hover let go by landing layout) is in the
         // store now even though the tick ran before `build`: fold it into `sources` / `waits` so
         // traces, `reveal_fps`, and `loop_step` see it before the next frame.

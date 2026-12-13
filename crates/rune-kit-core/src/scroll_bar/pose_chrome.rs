@@ -166,6 +166,11 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
         })
     }
 
+    fn vertical_thumb_metrics(&self, _now: f64) -> Option<(f32, f32, f32)> {
+        let style = self.bar.style.get()?;
+        Some((style.track.min_thumb, style.track.pixels, style.track.border))
+    }
+
     fn commit_pose_scroll(
         &self,
         mut at: rune::ScrollPos,

@@ -13,13 +13,50 @@ use super::{
     rule, seen, short, user_input_between,
 };
 
-/// Per-frame vertical scroll snapshot recorded for each mounted vertical scroll viewport.
-#[derive(Clone, Debug, PartialEq)]
+/// Per-frame vertical scroll snapshot recorded after all keep/clamp passes for each mounted
+/// vertical scroll viewport.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScrollSample {
     pub path: String,
+    /// Applied/drawn vertical scroll offset in points (post-keep, post-clamp).
     pub offset_y: f32,
+    /// Maximum vertical scroll extent in points.
     pub max_y: f32,
+    /// Whether the viewport is pinned to its bottom end.
     pub pinned: bool,
+    /// Raw logical vertical scroll offset before slack/snap-phase holds.
+    pub raw_offset_y: f32,
+    /// Slack height held under a pinned growth stack.
+    pub slack_y: f32,
+    /// Viewport visible height in points.
+    pub viewport_h: f32,
+    /// Viewport screen-space `[x, y, w, h]` in window points.
+    pub viewport_rect: [f32; 4],
+    /// Per-frame user/wheel/glide input delta on this viewport (`0.0` when none).
+    pub input_delta_y: f32,
+    /// Net keep/anchor/prepend scroll adjustment committed on this frame (`0.0` when none).
+    pub committed_keep_y: f32,
+    /// True when direct user/hand scrolling was active on this frame.
+    pub user_scrolling: bool,
+    /// Final painted vertical scrollbar thumb `[x, y, w, h]` in window points, when shown.
+    pub painted_thumb: Option<[f32; 4]>,
+    /// Final painted vertical scrollbar rail/track `[x, y, w, h]` in window points, when shown.
+    pub painted_track: Option<[f32; 4]>,
+    /// Scrollbar `(min_thumb_pt, device_pixels, clear_border_pt)` convention when known.
+    pub thumb_spec: Option<(f32, f32, f32)>,
+}
+
+impl ScrollSample {
+    pub fn basic(path: impl Into<String>, offset_y: f32, max_y: f32, pinned: bool) -> Self {
+        Self {
+            path: path.into(),
+            offset_y,
+            max_y,
+            pinned,
+            raw_offset_y: offset_y,
+            ..Self::default()
+        }
+    }
 }
 
 /// Minimum `|Δoffset_y|` per frame to count as opposing `Δmax_y`.
@@ -36,7 +73,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
         return;
     }
     let flip_pt = rule("scroll-fight");
-    let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
+    let hz = super::safe_hz(rec.hz);
     let flip_win = (FLIP_WINDOW_S * hz).round().max(1.0) as usize;
 
     let mut by_path: FxHashMap<&str, Vec<(usize, &ScrollSample)>> = FxHashMap::default();
@@ -223,7 +260,7 @@ fn frame_eligible(rec: &Recording, t: &Track, idx: usize) -> bool {
 pub(super) fn pinned_tail_jitter(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<(usize, Finding)>) {
     let thresh = rule("pinned-tail-jitter");
     let faint = rule("faint");
-    let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
+    let hz = super::safe_hz(rec.hz);
     let win = (2.0 * hz).round().max(2.0) as usize;
 
     let pinned_paths: Vec<HashSet<&str>> = rec
@@ -273,7 +310,7 @@ pub(super) fn pinned_tail_jitter(rec: &Recording, loops: &HashSet<usize>, out: &
                     // deceleration turnaround in the pre-input direction so smooth retargets pass.
                     let prev_dir = track_y_px(t, run_start - 1) - track_y_px(t, run_start - 2);
                     if prev_dir.abs() >= 0.1 {
-                        while eff_start + 1 <= run_end {
+                        while eff_start < run_end {
                             let step = track_y_px(t, eff_start + 1) - track_y_px(t, eff_start);
                             if step * prev_dir <= 0.0 {
                                 break;
@@ -293,7 +330,7 @@ pub(super) fn pinned_tail_jitter(rec: &Recording, loops: &HashSet<usize>, out: &
                 }
                 let base_h = fs[sub].1.rect[3];
                 let mut sub_end = sub;
-                while sub_end + 1 <= run_end {
+                while sub_end < run_end {
                     let (k0, s0) = (fs[sub_end].0, &fs[sub_end].1);
                     let (k1, s1) = (fs[sub_end + 1].0, &fs[sub_end + 1].1);
                     if !frame_eligible(rec, t, sub_end + 1)

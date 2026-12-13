@@ -223,6 +223,10 @@ pub(crate) struct ScrollState {
     /// A direct/user or explicit scroll (or vertical coast) was active on the last scroll step;
     /// cleared on every `step_scroll` independently of scroll observers.
     pub(super) user_scrolling: bool,
+    /// Net keep/anchor/fold-hold vertical scroll shift (points) committed during the current frame.
+    pub(crate) frame_keep_y: f64,
+    /// Whether any hand, wheel, glide, momentum, or touch scroll moved this viewport on the frame.
+    pub(crate) frame_scroll_motion: bool,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.

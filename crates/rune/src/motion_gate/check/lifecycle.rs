@@ -42,8 +42,9 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
 
     // Settling: nothing but loops changes in the last half second, if it's well after input.
     let last_input = input_frames.iter().copied().max().unwrap_or(0);
-    let tail = (0.5 * rec.hz) as usize;
-    if n > tail && n - tail > last_input + (0.5 * rec.hz) as usize {
+    let hz = super::safe_hz(rec.hz);
+    let tail = (0.5 * hz) as usize;
+    if n > tail && n - tail > last_input.saturating_add((0.5 * hz) as usize) {
         let mut still: Vec<(usize, f32)> = Vec::new();
         for (i, t) in tr.iter().enumerate() {
             if loops.contains(&i) { continue; }
@@ -107,7 +108,7 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
     }
     // A flight draws unclipped and keeps its size, so one that lands out of view (below the
     // window, or under a clip) shows whole all the way there, then vanishes the frame it rests.
-    let window = (1.5 * rec.hz) as usize;
+    let window = (1.5 * hz) as usize;
     let mut unseen: FxHashMap<usize, usize> = FxHashMap::default();
     for (i, t) in tr.iter().enumerate() {
         let fs = &t.frames;
@@ -130,9 +131,9 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
         out.push(Finding { kind: "lands-unseen", element: short(&t.path), frame: k, detail: "travelled in view, then its clip hid it where it rests".into() });
     }
     if let Some(q) = rec.quiet_from {
-        let from = q + (f64::from(rule("wakes-after-end")) * rec.hz) as usize;
+        let from = q.saturating_add((f64::from(rule("wakes-after-end")) * hz) as usize);
         if let Some(k) = (from..n).find(|&k| rec.awake.get(k) == Some(&true)) {
-            out.push(Finding { kind: "wakes-after-end", element: "frame".into(), frame: k, detail: format!("asked for a frame {:.2} s after the motion ended", (k - q) as f64 / rec.hz) });
+            out.push(Finding { kind: "wakes-after-end", element: "frame".into(), frame: k, detail: format!("asked for a frame {:.2} s after the motion ended", (k - q) as f64 / hz) });
         }
     }
 }

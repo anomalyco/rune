@@ -141,7 +141,7 @@ pub(super) fn transient_dwell(
     parents: &std::collections::HashSet<usize>,
     out: &mut Vec<super::Finding>,
 ) {
-    let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
+    let hz = super::safe_hz(rec.hz);
     let min_frames = (f64::from(super::rule("transient-dwell")) * hz).round().max(1.0) as usize;
     use super::overlap::{in_help_tip, is_tooltip_track};
 

@@ -395,6 +395,12 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
     let h_overlay = show_overlay(horizontal.track.show);
     let jumps = rune::system_scroller_jumps();
     let key = key.to_owned();
+    // Keep vertical metrics available to the probe even before the paired driver has a style.
+    let viewport = viewport.data(rune::motion_gate::VerticalThumbMetrics {
+        min_thumb: vertical.track.min_thumb,
+        device_pixels: vertical.track.pixels,
+        clear_border: vertical.track.border,
+    });
     let viewport = viewport.bind_path(move |viewport_path, patch| {
         let area_path = viewport_path.rsplit_once('/').map_or("", |(p, _)| p);
         let v_watch = kept(area_path);

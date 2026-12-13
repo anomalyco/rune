@@ -253,6 +253,9 @@ impl RuntimeCore {
             };
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
                 let mut repinned = false;
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    st.frame_scroll_motion = true;
+                }
                 if !active
                     && let Some(st) = self.scroll.scrolls.get_mut(&id)
                 {
@@ -295,6 +298,7 @@ impl RuntimeCore {
                     let was_direct = st.mode.hand().direct;
                     let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
                     st.user_scrolling = st.user_direct || st.coast().abs() > 1.0;
+                    st.frame_scroll_motion |= st.user_scrolling;
                     st.user_direct = false;
                     let prev_max = st.max;
                     st.max = overflow.max(0.0);
@@ -323,6 +327,7 @@ impl RuntimeCore {
                     note_offset_source(st, before, crate::ScrollSource::Programmatic);
                 }
                 ScrollMode::Glide { direct, to, .. } => {
+                    st.frame_scroll_motion = true;
                     let snap_hand = !direct && matches!(to, GlideTo::Snap(_)) && st.hand_at(now);
                     let before = st.offset;
                     moving |= scroll_bottom::glide(st, dt);
@@ -342,6 +347,7 @@ impl RuntimeCore {
                     }
                 }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
+                    st.frame_scroll_motion = true;
                     let before = st.offset;
                     // Exact for exponential decay, so a long frame carries the same distance as
                     // the short frames it stands for.
