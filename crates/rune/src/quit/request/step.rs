@@ -387,7 +387,11 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
         // --- ProgrammaticQuit ---
         (Idle, ProgrammaticQuit { .. }) => {}
         (HandoffApproved { reason, mac_no }, ProgrammaticQuit { after }) => {
-            let action = ConsentAction::from_after(after);
+            let action = if reason.is_session_end() {
+                Exit
+            } else {
+                ConsentAction::from_after(after)
+            };
             if mac_no.is_open() {
                 *state = MacReplying { decision: Allow(reason), phase: mac_no.phase() };
                 out.push(ExecuteAction { reason, action });
@@ -398,7 +402,12 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             }
         }
         (Asking { reason, action, mac }, ProgrammaticQuit { after }) => {
-            let merged = action.merge_resume(after);
+            let merged = if reason.is_session_end() {
+                push_cancel_token(&mut out, action);
+                Exit
+            } else {
+                action.merge_resume(after)
+            };
             match merged {
                 Handoff { token } => {
                     // Keep `Asking` active so remaining live hosts are still consulted before
@@ -424,7 +433,12 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             }
         }
         (Deferred { reason, action, mac_no }, ProgrammaticQuit { after }) => {
-            let merged = action.merge_resume(after);
+            let merged = if reason.is_session_end() {
+                push_cancel_token(&mut out, action);
+                Exit
+            } else {
+                action.merge_resume(after)
+            };
             match merged {
                 Handoff { .. } | Relaunch => {
                     *state = Asking {
@@ -452,8 +466,13 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
         }
         (MacReplying { decision, phase }, ProgrammaticQuit { after }) => {
             let reason = decision.reason().unwrap_or(QuitReason::User);
+            let action = if reason.is_session_end() {
+                Exit
+            } else {
+                ConsentAction::from_after(after)
+            };
             *state = MacReplying { decision: Allow(reason), phase };
-            out.push(ExecuteAction { reason, action: ConsentAction::from_after(after) });
+            out.push(ExecuteAction { reason, action });
             out.push(SuppressExit);
         }
 

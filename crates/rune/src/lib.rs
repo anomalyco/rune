@@ -383,7 +383,7 @@ pub use print::{
 pub use quit::exit_deadline;
 pub use quit::{
     QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
-    quit_reason, quitting, session_ending,
+    quit_reason, quitting, session_ending, spawn_relaunch,
 };
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
