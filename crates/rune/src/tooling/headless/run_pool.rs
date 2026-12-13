@@ -173,12 +173,15 @@ pub(super) fn run_headless_pool(
             Ok((gpu_state, srgb_blend, (wp, hp))) => {
                 if let Some(cap) = pool.capture {
                     let rt = pool.windows[cap].app.rt_mut();
+                    rt.set_renderer_kind(crate::RendererKind::Gpu);
                     rt.set_srgb_blend(srgb_blend);
                     gpu_state.renderer.attach_text(&mut rt.text.atlas);
                 }
                 (Some(gpu_state), None, t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
             }
-            Err(gpu_err) if allow_fallback_to_cpu && !allow_software_gl => {
+            Err(frame::HeadlessGpuInitError::NoAdapter(gpu_err))
+                if allow_fallback_to_cpu && !allow_software_gl =>
+            {
                 let (cpu_state, (wp, hp)) = frame::HeadlessCpu::try_new(size, scale, &args)
                     .map_err(StartError::Headless)?;
                 frame::report_headless_cpu_fallback(&gpu_err);
@@ -187,7 +190,7 @@ pub(super) fn run_headless_pool(
                 }
                 (None, Some(cpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
             }
-            Err(gpu_err) => return Err(StartError::Headless(gpu_err)),
+            Err(gpu_err) => return Err(StartError::Headless(gpu_err.into_message())),
         }
     };
     let writer = crate::tooling::record::Writer::new((wp, hp));

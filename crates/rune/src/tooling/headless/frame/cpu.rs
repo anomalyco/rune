@@ -10,6 +10,41 @@ use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target, attach_text};
 use crate::runtime::RuntimeCore;
 use crate::tooling::Args;
 
+/// Failure returned by [`super::HeadlessGpu::try_new_with_policy`], distinguishing a missing or
+/// skipped adapter (eligible for automatic `HeadlessCpu` fallback) from a real GPU error (shader
+/// rejection, device creation failure, OOM, device loss, or overlay init failure) that must
+/// surface without silently masking driver bugs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tooling::headless) enum HeadlessGpuInitError {
+    NoAdapter(String),
+    Fatal(String),
+}
+
+impl HeadlessGpuInitError {
+    pub(in crate::tooling::headless) fn into_message(self) -> String {
+        match self {
+            Self::NoAdapter(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+/// Classifies a [`crate::render::SurfaceSetupError`] from headless GPU setup: only a missing
+/// adapter (`Failure::DeviceCreate` with a `"no GPU adapter:"` message, including when lazy
+/// software-GL rescue is disallowed) maps to [`HeadlessGpuInitError::NoAdapter`]; shader
+/// rejection, device loss, OOM, device creation failures, and unmatched `WGPU_ADAPTER_NAME` stay
+/// [`HeadlessGpuInitError::Fatal`].
+pub(in crate::tooling::headless) fn classify_headless_gpu_setup_error(
+    err: crate::render::SurfaceSetupError,
+) -> HeadlessGpuInitError {
+    if err.kind == crate::gpu::fallback::Failure::DeviceCreate
+        && crate::gpu::is_missing_adapter_error(&err.message)
+    {
+        HeadlessGpuInitError::NoAdapter(err.message)
+    } else {
+        HeadlessGpuInitError::Fatal(err.message)
+    }
+}
+
 /// Whether `HeadlessCpu` (`CpuPainter`) is eligible for this headless run when no hard GPU host
 /// feature is active.
 pub(in crate::tooling::headless) const fn headless_cpu_eligible(
@@ -141,12 +176,16 @@ impl HeadlessCpu {
         ))
     }
 
-    /// Configures `rt`'s text atlas for CPU `fill_masks` and clears any stale `El::cache()`
-    /// residency entries from a previous renderer.
+    /// Configures `rt` for CPU rendering (`RendererKind::Cpu`, CPU image backing, `fill_masks`)
+    /// and clears any stale `El::cache()` residency entries from a previous renderer.
     pub(in crate::tooling::headless) fn attach_runtime(&self, rt: &mut RuntimeCore) {
+        rt.set_renderer_kind(crate::RendererKind::Cpu);
         attach_text(&mut rt.text.atlas);
-        if !rt.text.atlas.resident_caches.is_empty() {
+        let had_caches = !rt.text.atlas.resident_caches.is_empty()
+            || !rt.text.atlas.resident_cache_tiles.is_empty();
+        if had_caches {
             rt.text.atlas.resident_caches.clear();
+            rt.text.atlas.resident_cache_tiles.clear();
             rt.invalidate();
         }
     }

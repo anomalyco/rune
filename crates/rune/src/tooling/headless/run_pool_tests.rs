@@ -784,3 +784,36 @@ fn headless_script_snap_skips_intermediate_rasterization_and_until_idle_renders_
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn classify_headless_gpu_setup_error_only_falls_back_on_missing_adapter() {
+    use super::super::frame::{HeadlessGpuInitError, classify_headless_gpu_setup_error};
+    use crate::gpu::fallback::Failure;
+    use crate::render::SurfaceSetupError;
+
+    let missing = SurfaceSetupError {
+        kind: Failure::DeviceCreate,
+        message: "no GPU adapter: No suitable graphics adapter found".into(),
+    };
+    assert_eq!(
+        classify_headless_gpu_setup_error(missing),
+        HeadlessGpuInitError::NoAdapter("no GPU adapter: No suitable graphics adapter found".into())
+    );
+
+    // Shader rejection, OOM, device loss, request_device failure, and unmatched WGPU_ADAPTER_NAME
+    // must remain Fatal so lavapipe/WARP errors are never silently masked by CpuPainter.
+    for (kind, msg) in [
+        (Failure::ShaderRejected, "classic shader rejected by driver"),
+        (Failure::OutOfMemory, "out of GPU memory"),
+        (Failure::DeviceLost, "device lost"),
+        (Failure::DeviceCreate, "failed to create GPU device: LimitExceeded"),
+        (Failure::DeviceCreate, r#"no GPU adapter matches WGPU_ADAPTER_NAME="foo""#),
+    ] {
+        let err = SurfaceSetupError { kind, message: msg.into() };
+        assert_eq!(
+            classify_headless_gpu_setup_error(err),
+            HeadlessGpuInitError::Fatal(msg.into()),
+            "must not mask {kind:?}: {msg}"
+        );
+    }
+}

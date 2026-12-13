@@ -182,7 +182,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
         if self.state.gpu.is_none() && self.state.cpu.is_none() {
             let res = if self.state.has_comp {
-                self.state.ensure_gpu_with_policy(self.app, None, None, true)
+                self.state
+                    .ensure_gpu_with_policy(self.app, None, None, true)
+                    .map_err(super::HeadlessGpuInitError::into_message)
             } else {
                 self.state.ensure_pixel_backend(self.app)
             };

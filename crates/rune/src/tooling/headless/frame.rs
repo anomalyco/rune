@@ -22,7 +22,8 @@ mod cpu;
 mod host;
 
 pub(super) use cpu::{
-    HeadlessCpu, allow_headless_software_gl, headless_cpu_eligible, report_headless_cpu_fallback,
+    HeadlessCpu, HeadlessGpuInitError, allow_headless_software_gl,
+    classify_headless_gpu_setup_error, headless_cpu_eligible, report_headless_cpu_fallback,
 };
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
@@ -203,7 +204,7 @@ impl HeadlessGpu {
         transparent: bool,
         args: &Args,
         allow_software_gl: bool,
-    ) -> Result<(Self, bool, (u32, u32)), String> {
+    ) -> Result<(Self, bool, (u32, u32)), HeadlessGpuInitError> {
         #[cfg(test)]
         super::run_pool::note_headless_gpu_init();
 
@@ -212,10 +213,12 @@ impl HeadlessGpu {
         let (gpu, mut renderer) = match initial_gpu {
             Some(gpu) => {
                 if gpu.is_lost() {
-                    return Err("the provided GPU device was lost before headless rendering started".into());
+                    return Err(HeadlessGpuInitError::Fatal(
+                        "the provided GPU device was lost before headless rendering started".into(),
+                    ));
                 }
                 let renderer = Renderer::try_new_classified(&gpu.device, target_format)
-                    .map_err(|e| e.message)?;
+                    .map_err(|e| HeadlessGpuInitError::Fatal(e.message))?;
                 (gpu, renderer)
             }
             None => {
@@ -223,7 +226,7 @@ impl HeadlessGpu {
                     Renderer::try_new_classified(&gpu.device, target_format)
                         .map_err(crate::render::SurfaceSetupError::from_shader)
                 })
-                .map_err(|e| e.message)?;
+                .map_err(classify_headless_gpu_setup_error)?;
                 (Arc::new(gpu), renderer)
             }
         };
@@ -236,9 +239,11 @@ impl HeadlessGpu {
             crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp))
         });
         let overlay = if args.keys.is_some() || args.pointer {
-            let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)?;
+            let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)
+                .map_err(HeadlessGpuInitError::Fatal)?;
             ov.set_srgb_blend(srgb_blend);
-            let mut ui = Renderer::try_new(&gpu.device, target_format)?;
+            let mut ui = Renderer::try_new(&gpu.device, target_format)
+                .map_err(HeadlessGpuInitError::Fatal)?;
             ui.set_srgb_blend(srgb_blend);
             Some((ov, ui))
         } else {
@@ -351,7 +356,7 @@ impl HeadlessLoop<'_> {
         initial_gpu: Option<Arc<Gpu>>,
         gpu_sink: Option<super::gpu_sink::GpuSinkDriver>,
         allow_software_gl: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), HeadlessGpuInitError> {
         if self.gpu.is_some() {
             return Ok(());
         }
@@ -370,6 +375,7 @@ impl HeadlessLoop<'_> {
         self.wp = wp;
         self.hp = hp;
         let rt = app.rt_mut();
+        rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.set_srgb_blend(srgb_blend);
         g.renderer.attach_text(&mut rt.text.atlas);
         self.init_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -402,7 +408,9 @@ impl HeadlessLoop<'_> {
         let allow_software_gl = allow_headless_software_gl(allow_fallback_to_cpu);
         match self.ensure_gpu_with_policy(app, None, None, allow_software_gl) {
             Ok(()) => Ok(()),
-            Err(gpu_err) if allow_fallback_to_cpu && !allow_software_gl => {
+            Err(HeadlessGpuInitError::NoAdapter(gpu_err))
+                if allow_fallback_to_cpu && !allow_software_gl =>
+            {
                 let t0 = crate::time::now();
                 let (cpu, (wp, hp)) = HeadlessCpu::try_new(self.size, self.scale, self.args)?;
                 report_headless_cpu_fallback(&gpu_err);
@@ -413,21 +421,32 @@ impl HeadlessLoop<'_> {
                 self.cpu = Some(cpu);
                 Ok(())
             }
-            Err(gpu_err) => Err(gpu_err),
+            Err(gpu_err) => Err(gpu_err.into_message()),
         }
     }
 
     /// Lazily promotes an active `HeadlessCpu` session to `HeadlessGpu` (with
     /// `allow_software_gl = true`) when a non-degradable hard `NeedsGpu` blocker appears.
+    ///
+    /// Disarms damage, clears CPU `El::cache()` residency entries, invalidates, and runs a fresh
+    /// zero-dt paint pass so no CPU-elided cached layer reaches the brand-new GPU renderer.
     pub(super) fn promote_cpu_to_gpu(&mut self, app: &mut dyn HeadlessApp) -> Result<(), String> {
         self.cpu = None;
         self.target_rendered_frame = None;
-        let rt = app.rt_mut();
-        if !rt.text.atlas.resident_caches.is_empty() {
+        self.ensure_gpu_with_policy(app, None, None, true)
+            .map_err(HeadlessGpuInitError::into_message)?;
+        if let Some(g) = self.gpu.as_mut() {
+            g.renderer.disarm_damage();
+        }
+        {
+            let rt = app.rt_mut();
+            rt.set_renderer_kind(crate::RendererKind::Gpu);
             rt.text.atlas.resident_caches.clear();
+            rt.text.atlas.resident_cache_tiles.clear();
             rt.invalidate();
         }
-        self.ensure_gpu_with_policy(app, None, None, true)
+        let _ = app.frame(0.0);
+        Ok(())
     }
 
     /// Returns straight sRGB RGBA8 pixels for `last_rendered`, rendering it once if intermediate

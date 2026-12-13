@@ -401,10 +401,44 @@ pub(super) fn rebind_capture_target(
         Some(&win.key),
     );
     state.reports.set_refresh(Some(fps));
-    let need_hard_gpu = new_gpu_sink.is_some() || has_comp || new_initial_gpu.is_some();
-    if state.gpu.is_none() && need_hard_gpu {
+    let need_hard_gpu = new_gpu_sink.is_some()
+        || has_comp
+        || new_initial_gpu.is_some()
+        || args.cpu_boot.is_some();
+    let gpu_has_sink = state.gpu.as_ref().is_some_and(|g| g.gpu_sink.is_some());
+    if state.gpu.is_none()
+        && (need_hard_gpu || (state.cpu.is_some() && state.cpu_first == crate::CpuFirst::Off))
+    {
         state.cpu = None;
-        state.ensure_gpu_with_policy(win.app.as_mut(), new_initial_gpu, new_gpu_sink, true)?;
+        state
+            .ensure_gpu_with_policy(win.app.as_mut(), new_initial_gpu, new_gpu_sink, true)
+            .map_err(super::frame::HeadlessGpuInitError::into_message)?;
+        if let Some(g) = state.gpu.as_mut() {
+            g.renderer.disarm_damage();
+        }
+        {
+            let rt = win.app.rt_mut();
+            rt.set_renderer_kind(crate::RendererKind::Gpu);
+            rt.text.atlas.resident_caches.clear();
+            rt.text.atlas.resident_cache_tiles.clear();
+            rt.invalidate();
+        }
+        let _ = win.app.frame(0.0);
+    } else if state.gpu.is_some()
+        && !need_hard_gpu
+        && !gpu_has_sink
+        && state.cpu_first == crate::CpuFirst::Only
+    {
+        state.finish_readbacks(sink)?;
+        state.gpu = None;
+        let t0 = crate::time::now();
+        let (cpu, (new_wp, new_hp)) = super::frame::HeadlessCpu::try_new(win.size, scale, args)?;
+        state.wp = new_wp;
+        state.hp = new_hp;
+        cpu.attach_runtime(win.app.rt_mut());
+        let _ = win.app.frame(0.0);
+        state.init_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        state.cpu = Some(cpu);
     } else if state.gpu.is_none() && state.cpu.is_none() && sink.has_sink() {
         state.ensure_pixel_backend(win.app.as_mut())?;
     } else if let Some(c) = state.cpu.as_mut() {
@@ -432,6 +466,7 @@ pub(super) fn rebind_capture_target(
             win.app.rt().srgb_blend(),
         );
         let (new_format, new_srgb) = (plan.render_format, plan.srgb_blend);
+        win.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
         win.app.rt_mut().set_srgb_blend(new_srgb);
         state.wp = new_wp;
         state.hp = new_hp;
