@@ -286,6 +286,14 @@ pub(crate) struct HostState {
     pub(in crate::runtime) a11y: Option<Box<crate::a11y::tree::A11yTree>>,
     /// Monotonic counter feeding `SemanticRevision` across deactivate/reactivate cycles.
     pub(in crate::runtime) a11y_revision: u64,
+    /// Whether the OS currently reports an active screen reader (defaults to `false` in
+    /// `Runtime::new` so headless tests stay deterministic).
+    pub(crate) system_screen_reader: bool,
+    /// Covered-window screen-reader refresh pacer (`a11y/covered.rs`).
+    pub(in crate::runtime) covered_a11y: crate::a11y::covered::State,
+    /// `CommitState::commits` snapshot when `covered_a11y` was armed; any intervening commit
+    /// (such as uncovering and drawing a visible frame) invalidates the stale deadline.
+    pub(in crate::runtime) covered_a11y_commit: u64,
     /// The band of a taller document the window draws (`App::web_document`).
     pub(in crate::runtime) page: Option<web_page::Page>,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
@@ -470,6 +478,9 @@ impl HostState {
             haptics: Default::default(),
             a11y: None,
             a11y_revision: 0,
+            system_screen_reader: false,
+            covered_a11y: crate::a11y::covered::State::Idle,
+            covered_a11y_commit: 0,
             page: None,
             wm_state: crate::WindowManagerState::default(),
             wm_state_read: false,
@@ -621,6 +632,7 @@ impl HostState {
     #[inline]
     pub(crate) fn a11y_deactivate(&mut self) {
         self.a11y = None;
+        self.covered_a11y.reset();
     }
 
     #[cfg(test)]

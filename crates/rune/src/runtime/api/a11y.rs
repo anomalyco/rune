@@ -52,6 +52,12 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
+    pub(crate) fn set_system_screen_reader(&mut self, active: bool) {
+        self.core_mut().set_system_screen_reader(active);
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn a11y_changes(&self) -> crate::a11y::tree::Changes { self.core().a11y_changes() }
 
     #[cfg(test)]

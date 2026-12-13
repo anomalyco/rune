@@ -408,7 +408,20 @@ impl RuntimeCore {
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
             .chain(self.edit.paste_queue.pending_deadline())
+            .chain(self.covered_a11y_deadline())
             .min_by(f64::total_cmp)
+    }
+
+    fn covered_a11y_deadline(&self) -> Option<f64> {
+        if self.live_visible()
+            || self.host.a11y.is_none()
+            || !self.host.system_screen_reader
+            || self.host.covered_a11y_commit != self.commit.commits
+            || !(self.needs_commit() || self.commit.commits == 0)
+        {
+            return None;
+        }
+        self.host.covered_a11y.deadline()
     }
 
     /// The next frame motion asks for at its own cadence (a loop's next step, a video's next

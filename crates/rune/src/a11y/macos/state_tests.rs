@@ -24,6 +24,35 @@ fn make_rt() -> Runtime<()> {
 }
 
 #[test]
+fn app_ax_mode_screen_reader_active_excludes_manual_accessibility_only() {
+    assert!(!AppAxMode::Lazy.screen_reader_active());
+    assert!(!AppAxMode::Active { manual: true, enhanced: false }.screen_reader_active());
+    assert!(AppAxMode::Active { manual: false, enhanced: true }.screen_reader_active());
+    assert!(AppAxMode::Active { manual: true, enhanced: true }.screen_reader_active());
+    assert!(AppAxMode::HeldByWorkspaceAt.screen_reader_active());
+
+    let registry = AppAxRegistry::new();
+    assert!(!registry.screen_reader_active());
+    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
+    assert!(registry.is_active());
+    assert!(
+        !registry.screen_reader_active(),
+        "AXManualAccessibility alone must not count as a screen reader"
+    );
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, true, false);
+    assert!(registry.screen_reader_active());
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, false);
+    assert!(
+        !registry.screen_reader_active(),
+        "dropping AXEnhancedUserInterface while manual remains clears screen reader"
+    );
+    registry.set_attr(AppAxAttr::ManualAccessibility, false, true);
+    assert!(registry.screen_reader_active(), "HeldByWorkspaceAt keeps screen reader active");
+    registry.workspace_changed(false);
+    assert!(!registry.screen_reader_active());
+}
+
+#[test]
 fn direct_view_lease_state_machine_arms_renews_defers_and_disarms() {
     let t0 = crate::time::now();
     let mut lease = DirectViewLease::default();

@@ -86,3 +86,46 @@ fn atspi_table_cell_header_vendor_matches_patches() {
     assert!(UNIX_PATCH.contains("+            .table_cell_row_header_cells()"));
     assert!(!UNIX_PATCH.contains("Header cells aren't linked"));
 }
+
+#[cfg(all(feature = "accessibility", target_os = "linux", feature = "dbus"))]
+#[test]
+fn decodes_atspi_screen_reader_enabled_values_and_properties_changed() {
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedValue, Value};
+
+    use super::unix::status::{
+        decode_bool_value, decode_properties_changed, decode_screen_reader_reply,
+    };
+
+    assert_eq!(decode_bool_value(&Value::Bool(true)), Some(true));
+    assert_eq!(decode_bool_value(&Value::Bool(false)), Some(false));
+    assert_eq!(decode_bool_value(&Value::Value(Box::new(Value::Bool(true)))), Some(true));
+    assert_eq!(
+        decode_bool_value(&Value::Value(Box::new(Value::Value(Box::new(Value::Bool(false)))))),
+        Some(false),
+    );
+    assert_eq!(decode_bool_value(&Value::U32(1)), None);
+    assert_eq!(decode_bool_value(&Value::Str("true".into())), None);
+
+    assert!(decode_screen_reader_reply(&Value::Bool(true)));
+    assert!(decode_screen_reader_reply(&Value::Value(Box::new(Value::Bool(true)))));
+    assert!(!decode_screen_reader_reply(&Value::Bool(false)));
+    assert!(!decode_screen_reader_reply(&Value::U32(1)));
+
+    let enabled_map = HashMap::from([("ScreenReaderEnabled".to_owned(), OwnedValue::from(true))]);
+    assert_eq!(decode_properties_changed("org.a11y.Status", &enabled_map), Some(true));
+    assert_eq!(decode_properties_changed("org.other.Status", &enabled_map), None);
+
+    let wrapped = OwnedValue::try_from(Value::Value(Box::new(Value::Bool(true)))).unwrap();
+    let wrapped_map = HashMap::from([("ScreenReaderEnabled".to_owned(), wrapped)]);
+    assert_eq!(decode_properties_changed("org.a11y.Status", &wrapped_map), Some(true));
+
+    let disabled_map = HashMap::from([("ScreenReaderEnabled".to_owned(), OwnedValue::from(false))]);
+    assert_eq!(decode_properties_changed("org.a11y.Status", &disabled_map), Some(false));
+
+    let missing_map = HashMap::from([("IsEnabled".to_owned(), OwnedValue::from(true))]);
+    assert!(!decode_properties_changed("org.a11y.Status", &missing_map).unwrap_or(false));
+
+    let empty_map: HashMap<String, OwnedValue> = HashMap::new();
+    assert!(!decode_properties_changed("org.a11y.Status", &empty_map).unwrap_or(false));
+}

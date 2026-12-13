@@ -191,6 +191,13 @@ impl AppAxMode {
     pub(crate) const fn is_active(self) -> bool {
         !matches!(self, Self::Lazy)
     }
+
+    /// Whether app-level accessibility reflects an active screen reader or system assistive
+    /// client (`AXEnhancedUserInterface` or `HeldByWorkspaceAt`), excluding
+    /// `AXManualAccessibility`-only tools.
+    pub(crate) const fn screen_reader_active(self) -> bool {
+        matches!(self, Self::Active { enhanced: true, .. } | Self::HeldByWorkspaceAt)
+    }
 }
 
 /// Inputs to the app-level macOS accessibility state machine.
@@ -419,6 +426,14 @@ impl AppAxRegistry {
     pub(crate) fn is_active(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.mode.is_active()
+    }
+
+    /// Whether app-level accessibility currently indicates a screen reader
+    /// (`AXEnhancedUserInterface` or `HeldByWorkspaceAt`), excluding `AXManualAccessibility`-only.
+    #[cfg_attr(not(any(test, all(feature = "accessibility", target_os = "macos"))), allow(dead_code))]
+    pub(crate) fn screen_reader_active(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.mode.screen_reader_active()
     }
 
     /// Current live registered window count (for tests).

@@ -159,7 +159,10 @@ impl DriverBridge for dyn WindowApp + '_ {
 /// the shared ones).
 impl dyn WindowApp + '_ {
     pub(in crate::window) fn covered_wake(&mut self) {
-        self.driver(|rt, app| { rt.covered_wake(app); });
+        self.driver(|rt, app| {
+            rt.set_system_screen_reader(crate::a11y::system_screen_reader_active());
+            rt.covered_wake(app);
+        });
     }
 
     pub(in crate::window) fn hidden_wake(&mut self) -> bool {
