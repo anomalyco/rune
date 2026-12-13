@@ -393,7 +393,8 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
     assert_eq!(renderer.images.len(), 3);
     assert!(renderer.images.iter().all(Option::is_some), "all three pages have GPU textures");
 
-    // Next frame draws only page 2: page 1 frees its CPU buffer and upload_images drops its GPU texture.
+    // Drop page 1's handles and draw only page 2: page 1 frees its CPU buffer and upload_images drops its GPU texture.
+    drop(p1);
     assert_eq!(images.place(&p2, [64.0; 2]), Some(p2_placed));
     images.end_frame();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);

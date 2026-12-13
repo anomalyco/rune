@@ -233,10 +233,16 @@ impl Layers {
         self.page_bindings.sync_uploaded_image_slots(page, images);
     }
 
+    /// Advances the per-page bind-group version for `index` without bumping
+    /// `image_structural_gen`: creating a new page texture, append-only shelf height growth
+    /// (`0..old_h` texels preserved), and same-size `PageTextureRing` spare rotation only require
+    /// refreshing layer bind groups and preserve existing `Instance` texel UVs in `UploadPrefix`.
+    /// True structural invalidations (`clear_image_version`, truncation, `layout_changed`,
+    /// `atlas_switched`, `clear_images`, `prune_images`, `on_upload_loss`) bump
+    /// `image_structural_gen` directly.
     pub fn bump_image_version(&mut self, index: usize) {
         let v = self.page_bindings.alloc_version();
         self.page_bindings.image_versions[index] = v;
-        self.bump_image_structural_gen_only();
     }
 
     pub fn bump_all_image_content_versions(&mut self) {
@@ -690,3 +696,7 @@ fn page_drawn(i: &Instance) -> Option<BatchBind> {
         | Kind::Effect | Kind::BackdropBlur => None,
     }
 }
+
+#[cfg(test)]
+#[path = "bindings_tests.rs"]
+mod tests;

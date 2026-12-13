@@ -220,11 +220,13 @@ fn pages_expand_reclaim_and_keep_streaming_slots_stable() {
     assert_eq!(third.page, 2);
     atlas.end_frame();
     stream.set(224, 128, vec![4; 224 * 128 * 4]);
+    drop(large);
     assert_eq!(atlas.place(&stream, [112.0, 64.0]).unwrap(), first);
     atlas.place(&full, [1024.0; 2]);
     atlas.end_frame();
     assert_eq!(atlas.pages.len(), 3);
     assert!(atlas.pages[second.page].data().is_empty(), "unused middle standalone page releases storage");
+    drop(full);
     assert_eq!(atlas.place(&stream, [112.0, 64.0]).unwrap(), first);
     atlas.end_frame();
     assert_eq!(atlas.pages.len(), 1, "unused trailing pages release their storage");
@@ -775,7 +777,8 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
     let start_bytes = 1024 * crate::atlas::IMAGE_PAGE_START_ROWS as usize * 4;
     assert_eq!(before_bytes, 4 * 1024 * 1024 + 4 * 1024 * 1024 + start_bytes);
 
-    // Draw only page 2: page 1 loses all its slots while page 2 keeps the pages vec at length 3.
+    // Drop page 1's handles and draw only page 2: page 1 loses all its slots while page 2 keeps the pages vec at length 3.
+    drop(p1);
     assert_eq!(atlas.place(&p2, [64.0; 2]), Some(p2_placed));
     atlas.end_frame();
 

@@ -55,7 +55,7 @@ impl RuntimeCore {
         };
         if !bridge.has_active_layers() {
             if moved {
-                self.request_lazy_pose_arm_for_passthrough_wheel(viewport_id);
+                self.request_lazy_pose_arm_for_passthrough_wheel_at(viewport_id, Some(aim_y));
             }
             return false;
         }
@@ -68,6 +68,9 @@ impl RuntimeCore {
         let aim_offset = Vec2::new(sx as f32, aim_y as f32);
 
         let Some(armed) = bridge.armed_pose_layer().copied() else {
+            if !bridge.contents.iter().any(|c| c.root_node == viewport_id) {
+                return false;
+            }
             let can_lazy_arm = bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && (self.viewport_allows_lazy_pose_arm(
@@ -158,7 +161,15 @@ impl RuntimeCore {
         &mut self,
         viewport_id: NodeId,
     ) {
-        if !self.viewport_allows_passthrough_pose_prearm(viewport_id) {
+        self.request_lazy_pose_arm_for_passthrough_wheel_at(viewport_id, None);
+    }
+
+    fn request_lazy_pose_arm_for_passthrough_wheel_at(
+        &mut self,
+        viewport_id: NodeId,
+        target_y: Option<f64>,
+    ) {
+        if !self.viewport_allows_passthrough_pose_prearm(viewport_id, target_y) {
             return;
         }
         let Some(bridge) = self.paint.present.as_deref_mut() else {
@@ -172,7 +183,11 @@ impl RuntimeCore {
         bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
     }
 
-    fn viewport_allows_passthrough_pose_prearm(&self, viewport_id: NodeId) -> bool {
+    fn viewport_allows_passthrough_pose_prearm(
+        &self,
+        viewport_id: NodeId,
+        target_y: Option<f64>,
+    ) -> bool {
         let Some(&vi) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
@@ -200,12 +215,13 @@ impl RuntimeCore {
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else {
             return false;
         };
+        let eval_y = target_y.unwrap_or(st.offset);
         if st.laid().is_some()
             || (sc.stick_bottom
                 && (st.pinned()
                     || st.slack.height() != 0.0
                     || st.slack.moving()
-                    || st.offset >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+                    || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
         {
             return false;
         }
@@ -233,7 +249,12 @@ impl RuntimeCore {
             .and_then(|c| c.rare.get())
             .and_then(|r| r.scroll_chrome.as_ref())
             .is_some();
-        if !has_chrome || !self.viewport_allows_passthrough_pose_prearm(viewport_id) {
+        if !has_chrome
+            || !self.viewport_allows_passthrough_pose_prearm(
+                viewport_id,
+                Some(f64::from(aim_offset.y)),
+            )
+        {
             return false;
         }
         match self.structural_virtual_list_for_viewport(vi) {

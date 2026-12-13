@@ -3,7 +3,7 @@
 
 use super::super::{
     IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, ImageAtlas, ImagePage,
-    PAGE0_UNSHOWN_GRACE_FRAMES, RelocatedSlot,
+    PAGE0_UNSHOWN_GRACE_FRAMES as UNSHOWN_GRACE_FRAMES, RelocatedSlot,
 };
 use crate::residency::{self, ResidencyEvent};
 
@@ -197,7 +197,6 @@ impl ImageAtlas {
         if self.unmanaged_slots.is_empty() {
             return;
         }
-        let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
         let mut to_remove: Vec<crate::slots::SlotKey> = Vec::new();
         for &key in &self.unmanaged_slots {
             let Some(s) = self.slots.get(&key) else {
@@ -211,9 +210,8 @@ impl ImageAtlas {
             }
             let keep = s.touched
                 || (s.live.strong_count() > 0
-                    && if s.page == 0 {
-                        first_kept
-                            && frame.saturating_sub(s.last_frame) < PAGE0_UNSHOWN_GRACE_FRAMES
+                    && if s.page < IMAGE_ATLAS_MAX_PAGES {
+                        frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
                     } else {
                         page.touched
                     });
@@ -237,7 +235,6 @@ impl ImageAtlas {
     /// Rare one-shot fallback when the 16,384-entry residency event ring wrapped while this window
     /// was asleep.
     fn resync_all_budgeted_slots(&mut self, scope: u64, frame: u64) {
-        let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |&(source_id, _), s, pages| {
             let page = &pages[s.page];
@@ -250,9 +247,8 @@ impl ImageAtlas {
             } else {
                 s.touched
                     || (s.live.strong_count() > 0
-                        && if s.page == 0 {
-                            first_kept
-                                && frame.saturating_sub(s.last_frame) < PAGE0_UNSHOWN_GRACE_FRAMES
+                        && if s.page < IMAGE_ATLAS_MAX_PAGES {
+                            frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
                         } else {
                             page.touched
                         })

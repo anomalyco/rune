@@ -168,7 +168,9 @@ impl ImageAtlas {
         self.unmanaged_pages.remove(&index);
         self.pages[index].empty();
         self.free_pages.push(index);
-        self.dirty_whole = true;
+        // `empty_page_at` only runs once `live_slots == 0`, so no current-frame `Kind::Image`
+        // quad can sample `index` and any unmounted previous-frame quad is already diffed by
+        // `Damage::plan`. Still mark `index` dirty so `upload_images` releases its GPU texture.
         self.mark_page_dirty(index);
     }
 
