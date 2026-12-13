@@ -302,7 +302,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         exit_delay,
         motion_intent,
         instant_motion,
-        flight_crop,
+        flight_fit,
         flight_in_place,
         hold_landing,
         row_face,
@@ -452,7 +452,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && f32_eq(a.exit_delay, *exit_delay)
         && a.motion_intent == *motion_intent
         && a.instant_motion == *instant_motion
-        && a.flight_crop == *flight_crop
+        && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
         && a.hold_landing == *hold_landing
         && a.row_face == *row_face

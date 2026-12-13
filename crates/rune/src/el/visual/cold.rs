@@ -5,6 +5,7 @@ use rune_motion::{Anim, Transition};
 
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
+use crate::el::motion::FlightFit;
 use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::IconSource;
@@ -201,8 +202,8 @@ pub struct VisualRare {
     /// `El::motion(Spring::NONE)` written on this element itself, not inherited or from a
     /// token: what that spring governs here lands at once by design.
     pub(crate) instant_motion: bool,
-    /// `El::matched_crop`: a matched flight keeps the content at its own size, cropped.
-    pub(crate) flight_crop: bool,
+    /// Child scale and alignment inside a matched flight.
+    pub(crate) flight_fit: FlightFit,
     /// `El::matched_in_place`: a matched flight stays in its destination's paint order and layers.
     pub(crate) flight_in_place: bool,
     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
@@ -457,7 +458,7 @@ impl Empty for VisualRare {
         exit_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
-        flight_crop: false,
+        flight_fit: FlightFit::Cover,
         flight_in_place: false,
         hold_landing: false,
         row_face: None,
