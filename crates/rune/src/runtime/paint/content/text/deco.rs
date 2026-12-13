@@ -82,7 +82,7 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime::paint) fn deco_sort_key(d: &PaintedDeco) -> u8 {
-        if d.is_line { 2 } else { u8::from(d.ring.is_some()) }
+        if d.is_line() { 2 } else { u8::from(d.ring.is_some()) }
     }
 
     /// Populates `deco_scratch`, `pill_icons_scratch`, `pill_images_scratch`, and
@@ -152,7 +152,7 @@ impl RuntimeCore {
                     );
                     if let Some(m) = meta.as_mut() {
                         for d in &self.paint.deco_scratch[before_spans..] {
-                            m.push(if d.is_line { ("underline", Some(crate::DecorationStyle::Solid)) } else { ("span_background", None) });
+                            m.push(if d.is_line() { ("underline", Some(crate::DecorationStyle::Solid)) } else { ("span_background", None) });
                         }
                     }
                 }
@@ -288,7 +288,7 @@ impl RuntimeCore {
                     link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
                     if let Some(m) = meta.as_mut() {
                         for d in &self.paint.deco_scratch[from..] {
-                            m.push(if d.is_line { ("underline", Some(crate::DecorationStyle::Solid)) } else { ("span_background", None) });
+                            m.push(if d.is_line() { ("underline", Some(crate::DecorationStyle::Solid)) } else { ("span_background", None) });
                         }
                     }
                     if !strikes.is_empty()

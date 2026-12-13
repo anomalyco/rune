@@ -252,10 +252,10 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!((bold_inks64k[1].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_537);
 }
 
-type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32, bool);
+type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32, PaintedDecoKind);
 
 fn deco_snapshot(out: &[PaintedDeco]) -> Vec<DecoSnap> {
-    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte, d.is_line)).collect()
+    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte, d.kind)).collect()
 }
 
 fn reference_decorations_with_rings(
@@ -448,7 +448,7 @@ fn reference_push_highlight_boxes(
             last = Some((line_idx, idx, x0 + w));
         } else {
             last = Some((line_idx, out.len(), x0 + w));
-            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte));
+            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).as_highlight());
         }
     }
 }
@@ -984,12 +984,12 @@ fn square_span_bg_is_not_line_while_line_strokes_are() {
     let mut out = Vec::new();
     ts.decorations_with_rings(&layout, &spans, &[], 0.0, 1.0, [0.0, 0.0], &mut out);
     assert_eq!(out.len(), 2);
-    assert!(out.iter().any(|d| d.color == bg && d.radius == 0.0 && !d.is_line));
-    assert!(out.iter().any(|d| d.color == ul && d.is_line));
+    assert!(out.iter().any(|d| d.color == bg && d.radius == 0.0 && d.is_span_bg()));
+    assert!(out.iter().any(|d| d.color == ul && d.is_line()));
     let mut lines = Vec::new();
     ts.strike_decorations(&layout, &spans, &[(0, 5, Some(ul))], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
     ts.double_underline_decorations(&layout, &spans, &[(0, 5, Some(ul))], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
     ts.overline_decorations(&layout, &spans, &[(0, 5, Some(ul))], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
     ts.styled_decorations(&layout, &spans, &[TextDecoration::underline(0..5).wavy().color(ul)], Color::WHITE, 1.0, [0.0, 0.0], &mut lines);
-    assert!(!lines.is_empty() && lines.iter().all(|d| d.is_line));
+    assert!(!lines.is_empty() && lines.iter().all(PaintedDeco::is_line));
 }
