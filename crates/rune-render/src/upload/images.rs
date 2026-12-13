@@ -49,6 +49,8 @@ impl Renderer {
         let img_gen_before = self.layers.page_bindings.image_mutation_gen();
         if staging.lost() != self.uploads.lost.1 {
             self.uploads.lost.1 = staging.lost();
+            self.images.clear();
+            self.uploads.block_images.mip_levels.clear();
             self.uploads.block_images.textures.clear();
             self.uploads.block_images.standalone_textures.clear();
             self.uploads.block_images.keys.clear();
@@ -56,6 +58,7 @@ impl Renderer {
             self.uploads.block_images.page_rings.clear();
             self.uploads.block_images.retry_pages.clear();
             self.uploads.block_images.needs_full_sync = true;
+            self.layers.clear_images();
             self.layers.bump_image_structural_gen_only();
             images.invalidate();
         }
@@ -204,15 +207,17 @@ impl Renderer {
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(shared) = shared_tail {
-                self.adopt_shared_tail_page(
+            if let Some(shared) = shared_tail
+                && self.adopt_shared_tail_page(
                     device,
                     images,
                     index,
                     &shared,
+                    uploader_key,
                     is_new_append,
                     &mut dropped_or_replaced,
-                );
+                )
+            {
                 continue;
             }
             #[cfg(target_arch = "wasm32")]

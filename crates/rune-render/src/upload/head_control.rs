@@ -312,17 +312,23 @@ impl GpuHeadControl for ManagedHeadTexture {
 
 impl Renderer {
     /// Adopts a device-shared GPU tail pool page in O(1) with zero UI-thread texture creation and
-    /// zero UI-thread pixel writes (#6505).
+    /// zero UI-thread pixel writes (#6505). Returns `false` when the shared tail belongs to a
+    /// different device/backend so the caller falls through cleanly to synchronous shelf/tail upload.
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt_shared_tail_page(
         &mut self,
         device: &wgpu::Device,
         images: &ImageAtlas,
         index: usize,
         shared: &rune_image::SharedTailPageRef,
+        uploader_key: Option<u64>,
         is_new_append: bool,
         dropped_or_replaced: &mut bool,
-    ) {
+    ) -> bool {
+        if uploader_key != Some(shared.device_key) {
+            return false;
+        }
         if !shared.is_live() {
             if self.unbind_image_page(index) {
                 self.layers.clear_image_version(index);
@@ -330,15 +336,15 @@ impl Renderer {
                 self.layers.bump_image_page_content(index);
                 *dropped_or_replaced = true;
             }
-            return;
+            return true;
         }
         let Ok(uploaded) = std::sync::Arc::clone(&shared.texture)
             .downcast::<crate::upload::tail_pool::UploadedTailTexture>()
         else {
-            return;
+            return false;
         };
         if uploaded.device_key != shared.device_key || uploaded.page_id != shared.tail_page_id {
-            return;
+            return false;
         }
         let kind = crate::upload::compressed::PageTexKind::SharedTail(
             shared.device_key,
@@ -349,7 +355,7 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|(t, _)| *t == uploaded.texture);
         if same_binding {
-            return;
+            return true;
         }
         let replaced = self.unbind_image_page(index);
         *dropped_or_replaced |= replaced;
@@ -378,6 +384,7 @@ impl Renderer {
         self.layers.bump_image_page_content(index);
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_texture_adopted();
+        true
     }
 
     /// Uploads pending `<= 64 px` block-compressed tails into a fixed-size shared compressed

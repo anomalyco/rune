@@ -70,6 +70,7 @@ fn desktop_gpu_page0_starts_at_1024_rows_and_secondary_page_starts_at_256_rows()
     };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert_eq!(
@@ -764,6 +765,7 @@ fn unchanged_build_between_drawn_frames_preserves_upload_prefix_without_stream_m
 
 #[test]
 fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() {
+    let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };

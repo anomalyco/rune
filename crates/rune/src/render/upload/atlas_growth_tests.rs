@@ -76,6 +76,7 @@ fn sparse_atlas_page_zero_growth_copies_gpu_rows_without_resending_prior_masks()
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let mut text = TextSystem::default();
 
     let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
@@ -137,7 +138,9 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer_a = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer_a.attach_gpu(&gpu);
     let mut renderer_b = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer_b.attach_gpu(&gpu);
     let mut text = TextSystem::default();
 
     // Renderer A drains Frame 1's masks and migrates the atlas to GPU-backed sparse storage.
@@ -236,11 +239,13 @@ fn second_renderer_does_not_copy_blank_rows_for_first_renderers_promoted_gpu_mas
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer_a = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");
+    renderer_a.attach_gpu(&gpu);
     if renderer_a.core.is_software_adapter() {
         // Software adapters fill Windfoil masks on CPU and never create GPU-only GpuMasks.
         return;
     }
     let mut renderer_b = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");
+    renderer_b.attach_gpu(&gpu);
     let mut text = TextSystem::default();
     text.set_font_smoothing(crate::text::FontSmoothing::WindfoilChromium);
     text.atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; (WIDTH * 5) as usize]);
