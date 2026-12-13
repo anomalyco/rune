@@ -33,6 +33,15 @@ use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
 use slot::{INSET_INLINE_PAD, INSET_SIDE, INSET_ZERO, MUTATED_BIT};
 
+/// Self-contained detached layout snapshot for one node in a parked subtree (`CompactCache`
+/// without overflow slab handles, plus resolved unrounded `box_rect` and `inset`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParkedSlotLayout {
+    pub cache: crate::cache::CompactCache,
+    pub box_rect: [f32; 4],
+    pub inset: [f32; 4],
+}
+
 /// Memory breakdown for a layout store instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorageStats {
@@ -292,6 +301,31 @@ impl LayoutStore {
             self.resolved_insets.insert(idx as u64, inset);
         }
         self.mark_box_written(idx);
+    }
+
+    /// Captures a self-contained [`ParkedSlotLayout`] (`CompactCache` with overflow measures
+    /// stripped + `box_rect` + `inset`) for an outgoing slot before `finish_flatten` recycles it.
+    /// Clears the snapshotted cache when `cold_final` or `DetailedGridInfo` would be required.
+    #[inline]
+    pub fn snapshot_parked_slot(&mut self, id: SlotId) -> ParkedSlotLayout {
+        let idx = id.0 as usize;
+        let box_rect = self.slots[idx].box_rect;
+        let inset = self.box_layout(id).inset;
+        let has_grid_info =
+            !self.grid_infos.is_empty() && self.grid_infos.contains_key(&(id.0 as u64));
+        let slot = &mut self.slots[idx];
+        slot.cache
+            .strip_overflow_measures(&mut slot.cache_overflow, &mut self.cache_overflows);
+        let cache = if slot.cache_overflow == NO_OVERFLOW && !has_grid_info {
+            slot.cache
+        } else {
+            crate::cache::CompactCache::new()
+        };
+        ParkedSlotLayout {
+            cache,
+            box_rect,
+            inset,
+        }
     }
 
     #[inline(always)]
@@ -857,5 +891,153 @@ mod store_tests {
         assert!(!store.is_box_written(root));
         assert!(!store.is_box_written(kids[63]));
         assert!(!store.is_box_written(kids[69]));
+    }
+
+    #[test]
+    fn splice_parked_subtree_hits_compact_cache_at_same_width_and_reflows_on_resize() {
+        use super::SlotId;
+        use taffy::geometry::Size;
+        use taffy::style::{AvailableSpace, Dimension, FlexDirection};
+        use taffy::tree::LayoutOutput;
+        use crate::style::CompactStyle;
+
+        let make_styles = || {
+            let mut root_st = CompactStyle::default();
+            root_st.set_flex_direction(FlexDirection::Column);
+            root_st.set_width(Dimension::percent(1.0));
+            root_st.set_height(Dimension::percent(1.0));
+
+            let mut panel_st = CompactStyle::default();
+            panel_st.set_flex_direction(FlexDirection::Column);
+            panel_st.set_width(Dimension::percent(1.0));
+            panel_st.set_padding_all(8.0);
+            panel_st.set_border([1.0, 1.0, 1.0, 1.0]);
+
+            let mut leaf_st = CompactStyle::default();
+            leaf_st.set_width(Dimension::percent(1.0));
+            (root_st, panel_st, leaf_st)
+        };
+        let (root_st, panel_st, leaf_st) = make_styles();
+
+        // Wrapping leaf measure: height grows when available width shrinks.
+        let measure_fn = |input: taffy::tree::LayoutInput, _ctx: Option<usize>, _: &CompactStyle| {
+            let w = input
+                .known_dimensions
+                .width
+                .or(match input.available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                })
+                .unwrap_or(200.0);
+            let h = if w >= 220.0 { 24.0 } else { 48.0 };
+            LayoutOutput::from_outer_size(Size { width: w, height: h })
+        };
+
+        // Commit 1: mount outer root(1) -> panel(10) -> [leaf(11), leaf(12)].
+        let mut store = LayoutStore::new();
+        store.begin_commit();
+        let m11 = store.begin_children();
+        let (s11, _) = store.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
+        let m12 = store.begin_children();
+        let (s12, _) = store.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
+        let m10 = store.begin_children();
+        store.push_child(s11);
+        store.push_child(s12);
+        let (s10, _) = store.sync_node(10, 1, panel_st.clone(), None, false, m10, true);
+        let m1 = store.begin_children();
+        store.push_child(s10);
+        let (mut root, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
+        store.end_commit(&mut root, |_, _| {});
+
+        let room_wide = Size {
+            width: AvailableSpace::Definite(300.0),
+            height: AvailableSpace::Definite(200.0),
+        };
+        store.compute_layout(root, room_wide, measure_fn);
+        let orig_panel = store.box_layout(s10);
+        let orig_l11 = store.box_layout(s11);
+        let orig_l12 = store.box_layout(s12);
+
+        // Commit 2: unmount panel(10) -> snapshot warm slots before finish_flatten recycles them.
+        store.begin_commit();
+        let m1 = store.begin_children();
+        let (root2, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
+        let snap = [
+            store.snapshot_parked_slot(s10),
+            store.snapshot_parked_slot(s11),
+            store.snapshot_parked_slot(s12),
+        ];
+        store.finish_flatten();
+        assert_eq!(store.live_count(), 1, "only outer root remains live while parked");
+        assert!(!snap[0].cache.is_empty(), "panel snapshot keeps warm CompactCache");
+        assert!(!snap[1].cache.is_empty(), "leaf snapshot keeps warm CompactCache");
+
+        // Commit 3: warm-splice panel(10) back under root(1) at identical width (300x200).
+        store.begin_commit();
+        let mut parked_nodes = [(10u64, SlotId(0)), (11u64, SlotId(0)), (12u64, SlotId(0))];
+        let styles = [panel_st.clone(), leaf_st.clone(), leaf_st.clone()];
+        let measures = [(1u32, 101u64), (2u32, 102u64)];
+        let child_ends = [2u32, 2u32, 2u32];
+        let children = [1u32, 2u32];
+        let (sp_root, sp_dirty) = store.splice_parked_subtree(
+            &mut parked_nodes,
+            1,
+            &styles,
+            &measures,
+            &child_ends,
+            &children,
+            Some(&snap),
+            |n| n.0,
+            |n| n.1,
+            |n, s| n.1 = s,
+        );
+        assert!(!sp_dirty, "interior parked slots stay clean on warm splice");
+        let m1 = store.begin_children();
+        store.push_child(sp_root);
+        let (root3, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
+        store.finish_flatten();
+        assert_eq!(root3, root2);
+
+        let mut leaf_calls = 0usize;
+        store.compute_layout(root3, room_wide, |inp, ctx, st| {
+            leaf_calls += 1;
+            measure_fn(inp, ctx, st)
+        });
+        assert_eq!(leaf_calls, 0, "warm parked splice must incur 0 interior leaf_measure calls at same width");
+        assert_eq!(store.last_computed_nodes(), 1, "only outer root computes; parked root hits CompactCache");
+        assert_eq!(store.box_layout(parked_nodes[0].1), orig_panel);
+        assert_eq!(store.box_layout(parked_nodes[1].1), orig_l11);
+        assert_eq!(store.box_layout(parked_nodes[2].1), orig_l12);
+
+        // Resize viewport to narrow width (180x200): CacheKey must miss and reflow identically to cold build.
+        let room_narrow = Size {
+            width: AvailableSpace::Definite(180.0),
+            height: AvailableSpace::Definite(200.0),
+        };
+        store.compute_layout(root3, room_narrow, |inp, ctx, st| {
+            leaf_calls += 1;
+            measure_fn(inp, ctx, st)
+        });
+        assert!(leaf_calls >= 2, "viewport width change must miss CompactCache and re-measure leaves");
+
+        let mut cold = LayoutStore::new();
+        cold.begin_commit();
+        let m11 = cold.begin_children();
+        let (c11, _) = cold.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
+        let m12 = cold.begin_children();
+        let (c12, _) = cold.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
+        let m10 = cold.begin_children();
+        cold.push_child(c11);
+        cold.push_child(c12);
+        let (c10, _) = cold.sync_node(10, 1, panel_st, None, false, m10, true);
+        let m1 = cold.begin_children();
+        cold.push_child(c10);
+        let (mut croot, _) = cold.sync_node(1, 0, root_st, None, false, m1, true);
+        cold.end_commit(&mut croot, |_, _| {});
+        cold.compute_layout(croot, room_narrow, measure_fn);
+
+        assert_eq!(store.box_layout(parked_nodes[0].1), cold.box_layout(c10));
+        assert_eq!(store.box_layout(parked_nodes[1].1), cold.box_layout(c11));
+        assert_eq!(store.box_layout(parked_nodes[2].1), cold.box_layout(c12));
     }
 }

@@ -125,10 +125,10 @@ impl Measurement<'_> {
         }
         let (flow, _) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el));
         let path = node_path(parent, el.key.as_deref(), index);
-        // A memo reused whole whose lists mount what the last commit did stays a placeholder,
-        // so flattening reuses its nodes, rows included. Flattening skips memo reuse for a direct
-        // child of a horizontal scroll viewport (`parent_sx`), so those must expand here.
-        if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, bounds_xy, group, parent_flow) {
+        // A memo reused whole (live or warm-parked) whose lists mount what the last commit did
+        // stays a placeholder, so flattening reuses or warm-splices its nodes, rows included.
+        let _ = parent_sx;
+        if keep_windows && self.keeps_windows(el, &path, scroll, tx, force_all, bounds_xy, group, parent_flow, in_secure) {
             return;
         }
         let memo_region = el
@@ -158,8 +158,8 @@ impl Measurement<'_> {
         let is_virtual_items = el.cold.virtual_items.is_some();
         if let Some(estimate) = el.cold.virtual_estimate {
             assert!(!is_virtual_items, "element at {path:?} cannot combine `.virtual_items(..)` with `.virtualize(..)` / `.virtual_rows(..)`");
-            let can_flat_list = !parent_sx && in_region && (!had_memo || root_matches);
-            if keep_windows && can_flat_list && self.keeps_list_window(el, &path, estimate, scroll, bound_w, tx, force_all, group, flow) {
+            let can_flat_list = in_region && (!had_memo || root_matches);
+            if keep_windows && can_flat_list && self.keeps_list_window(el, &path, estimate, scroll, bound_w, tx, force_all, group, flow, in_secure) {
                 return;
             }
             let record_list_id = (can_flat_list && crate::memo::el_flatten_reusable(el))
@@ -259,10 +259,13 @@ impl Measurement<'_> {
     /// and no focused or selected row built off screen. Its lists are windowed either way, once:
     /// when it can't stay, `window_tree` applies these windows to the expanded subtree.
     #[allow(clippy::too_many_arguments)]
-    fn keeps_windows(&mut self, el: &El, path: &str, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow) -> bool {
+    fn keeps_windows(&mut self, el: &El, path: &str, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow, in_secure: bool) -> bool {
         let Some(built) = el.memo_built() else { return false };
-        if !built.region || !built.reusable || built.has_retained || !self.can_keep_at(path, force_all) || !crate::memo::flattened(built.id) || !memo_reuse::same_root_el(el, built, false) {
+        if !built.region || !built.reusable || built.has_retained || !self.can_keep_at(path, force_all) || !memo_reuse::same_root_el(el, built, false) {
             return false;
+        }
+        if !crate::memo::flattened(built.id) {
+            return keeps::keeps_parked_windows(self, el, built, path, scroll, tx, force_all, bounds_xy, group, parent_flow, in_secure);
         }
         let mut lists = Vec::new();
         // An outer memo that couldn't stay windowed these lists already: they apply as picked.
@@ -299,10 +302,13 @@ impl Measurement<'_> {
     /// Keeps a single `virtual_rows` list's mounted rows inside a kept `region` whose enclosing
     /// placeholder could not stay whole (e.g. a sibling `text_input` or another list that moved).
     #[allow(clippy::too_many_arguments)]
-    fn keeps_list_window(&mut self, el: &mut El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, group: Option<&str>, flow: crate::el::Flow) -> bool {
+    fn keeps_list_window(&mut self, el: &mut El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, group: Option<&str>, flow: crate::el::Flow, in_secure: bool) -> bool {
         let Some(rows_id) = el.cold.virtual_rows.as_ref().map(|r| r.id) else { return false };
-        if !self.can_keep_at(path, force_all) || !crate::memo::flattened_list(rows_id.get()) || !crate::memo::el_flatten_reusable(el) {
+        if !self.can_keep_at(path, force_all) || !crate::memo::el_flatten_reusable(el) {
             return false;
+        }
+        if !crate::memo::flattened_list(rows_id.get()) {
+            return keeps::keeps_parked_list_window(self, el, rows_id, path, estimate, scroll, el_bound_w, tx, force_all, group, flow, in_secure);
         }
         let Some(nested_candidates) = keeps::collect_nested_for_list(self, path, tx.relayout) else {
             return false;

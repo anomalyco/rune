@@ -291,6 +291,7 @@ impl MemoCache {
     pub(crate) fn has_pixels(&self) -> bool {
         self.entries.values().any(|e| e.built.has_pixels)
             || self.digest_entries.values().any(|e| e.built.has_pixels)
+            || self.parked.has_pixels()
     }
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
@@ -779,6 +780,10 @@ pub(crate) fn flattened(id: u64) -> bool {
 
 pub(crate) fn flattened_list(id: u64) -> bool {
     SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.cache.flattened_lists.contains_key(&id)))
+}
+
+pub(crate) fn parked_virtuals(key: crate::runtime::memo_reuse::ParkedKey) -> Option<std::sync::Arc<[crate::runtime::memo_reuse::ParkedVirtualMeta]>> {
+    SCOPES.with_borrow(|scopes| scopes.last().and_then(|s| s.cache.parked.virtuals_for(key)))
 }
 
 /// Marks the memos `virtual_rows` rows tagged `tags` built as used this pass, with the memos

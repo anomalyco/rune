@@ -112,8 +112,11 @@ impl crate::memo::MemoCache {
     /// any parked entries that just remounted live and stamping newly parked entries with `now_s`.
     pub(crate) fn commit_parked(&mut self, is_rebuild: bool, now_s: f64) {
         self.park_staging_commit = None;
-        self.parked
-            .remove_live(&self.flattened, &self.flattened_siblings);
+        self.parked.remove_live(
+            &self.flattened,
+            &self.flattened_lists,
+            &self.flattened_siblings,
+        );
         if is_rebuild && !self.park_staging.is_empty() {
             for entry in self.park_staging.drain(..) {
                 self.parked.park(entry);
