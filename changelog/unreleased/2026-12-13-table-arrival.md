@@ -1,0 +1,1 @@
+- New rows in streaming Markdown tables line up with the header while columns widen, even when another row arrives mid-animation.

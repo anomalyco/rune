@@ -7,6 +7,7 @@ mod finalize;
 mod growth;
 pub(in crate::runtime::commit) use growth::{resolve_margin_len, resolve_stack_margins};
 mod keep_epoch;
+mod reflow;
 pub(in crate::runtime) mod scan;
 mod unkeyed;
 
@@ -225,6 +226,7 @@ impl RuntimeCore {
         // A crossing carries its paint and exits; a resizing row carries its inset. Its
         // stationary neighbour only rounds a changed corner, not its opacity or contents.
         let mut live_row = None;
+        let mut columns = None;
         let mut i = 0usize;
         while i < nodes.len() {
             while skip_cursor < skip_spans.len() && skip_spans[skip_cursor].new_start + skip_spans[skip_cursor].len <= i {
@@ -337,9 +339,7 @@ impl RuntimeCore {
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
                 {
                     apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
-                    if join_edge {
-                        scan::join_reflow_edge(&nodes, i, &mut self.scene);
-                    }
+                    if join_edge { reflow::join(&nodes, i, &mut self.scene, &mut columns); }
                     if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
                     continue;
                 }
@@ -351,9 +351,7 @@ impl RuntimeCore {
                 if let Some(pid) = parent_id { spec = spec.parent(pid); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
-                if join_edge {
-                    scan::join_reflow_edge(&nodes, i, &mut self.scene);
-                }
+                if join_edge { reflow::join(&nodes, i, &mut self.scene, &mut columns); }
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
             } else if tx.commit.lands() { self.scene.enter_now(id); }
             if nodes.get(i + 1).and_then(Node::parent) == Some(i)
