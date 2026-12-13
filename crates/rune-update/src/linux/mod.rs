@@ -304,7 +304,6 @@ impl Linux {
                         delta_opt,
                         report,
                     )
-                    .map_err(UpdateError::io)
                 })
                 .map_err(|e| {
                     self.last_stage_allows_fallback.store(
@@ -335,7 +334,7 @@ impl Linux {
                     report,
                 )
             };
-            let mut out: Option<Result<Staged, String>> = None;
+            let mut out: Option<Result<Staged, UpdateError>> = None;
             if let Some((base_sha, base_ver, base_path)) = &preferred_base
                 && let Some(patch) = payload.select_delta(Some(base_sha), base_ver)
                 && let Ok(staged) = try_one(Some((patch, base_path)))
@@ -353,7 +352,13 @@ impl Linux {
             {
                 out = Some(Ok(staged));
             }
-            out.unwrap_or_else(|| try_one(None))
+            out.unwrap_or_else(|| try_one(None)).map_err(|e| {
+                self.last_stage_allows_fallback.store(
+                    crate::platform::stage_error_allows_fallback(&e),
+                    Ordering::Release,
+                );
+                e.to_string()
+            })
         };
         self.finalize_stage_result(res, &stage_root, persisted_ready_dir)
     }

@@ -271,24 +271,29 @@ impl MacPlatform {
         app: &Path,
         expected_version: &str,
         check_gatekeeper: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::model::UpdateError> {
         verify_bundle(
             app,
             &self.bundle.id,
             &self.config.trust.mac_team,
             check_gatekeeper,
-        )?;
-        let info = bundle_info(app)?;
+        )
+        .map_err(crate::model::UpdateError::verification)?;
+        let info = bundle_info(app).map_err(crate::model::UpdateError::verification)?;
         if info.version != expected_version {
-            return Err(format!(
+            return Err(crate::model::UpdateError::verification(format!(
                 "staged bundle version {} did not match expected {expected_version}",
                 info.version
-            ));
+            )));
         }
         Ok(())
     }
 
-    fn verify_staged(&self, staged: &Staged, check_gatekeeper: bool) -> Result<(), String> {
+    fn verify_staged(
+        &self,
+        staged: &Staged,
+        check_gatekeeper: bool,
+    ) -> Result<(), crate::model::UpdateError> {
         match self.verify_quick(staged) {
             Ok(()) => Ok(()),
             Err(why) => {
@@ -312,7 +317,7 @@ impl MacPlatform {
             }
             receipt::clear_staged_receipt(&self.updates_dir);
             std::fs::remove_dir_all(&staged.dir).ok();
-            return Err(e);
+            return Err(e.to_string());
         }
         let _install_lock =
             DestDirLock::acquire(&self.bundle.path, false).map_err(|e| e.to_string())?;
@@ -376,12 +381,13 @@ impl MacPlatform {
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
         if let Err(e) = self.verify_staged(&staged, relaunch && self.check_gatekeeper()) {
+            let msg = e.to_string();
             if let Ok(mut slot) = self.last_install_failure.lock() {
                 *slot = Some(crate::platform::LastApplyFailure {
                     version: staged.version.clone(),
                     digest: Some(staged.sha256.clone()),
                     kind: crate::store::ApplyFailureKind::VerificationFailed,
-                    message: e.clone(),
+                    message: msg.clone(),
                 });
             }
             receipt::clear_staged_receipt(&self.updates_dir);
@@ -389,7 +395,7 @@ impl MacPlatform {
             if let Ok(mut slot) = self.staged.lock() {
                 *slot = None;
             }
-            return Err(e);
+            return Err(msg);
         }
         rune_core::marks::mark("update.handoff.verified");
 

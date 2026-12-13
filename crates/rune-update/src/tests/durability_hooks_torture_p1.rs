@@ -620,3 +620,314 @@ fn job_install_failed_store_retains_receipt_and_enforces_in_memory_quarantine() 
     );
     assert!(!svc.installs_on_quit());
 }
+
+#[cfg(all(target_os = "linux", feature = "in-app", feature = "tar-zst"))]
+#[test]
+fn linux_real_backend_verification_failure_disables_stage_fallback_in_service() {
+    use std::io::Cursor;
+
+    use crate::hooks::DefaultHooks;
+    use crate::linux::Linux;
+    use crate::linux::detect::LinuxUpdateConfig;
+    use crate::linux::unpacked::{INSTALL_SCHEMA, InstallReceipt, write_install_receipt};
+
+    struct BadBytesTransport(Vec<u8>);
+    impl Transport for BadBytesTransport {
+        fn get(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Box::new(Cursor::new(self.0.clone())),
+            })
+        }
+    }
+
+    struct RealLinuxFeed {
+        target_key: &'static str,
+        ext_key: &'static str,
+        payload_url: &'static str,
+        expected_sha: String,
+        size: u64,
+    }
+    impl Feed for RealLinuxFeed {
+        fn id(&self) -> &str {
+            "real-linux-ver-test"
+        }
+        fn check(&self, _ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
+            Ok(FeedOutcome::Available(Box::new(FeedCandidate {
+                offer: UpdateOffer {
+                    version: "2.0.0".to_owned(),
+                    channel: BuildChannel::Dev,
+                    sequence: None,
+                    notes: None,
+                    delivery: DeliveryMode::InAppRestart,
+                    payload: Some(Payload {
+                        url: self.payload_url.to_owned(),
+                        checksum: Checksum::from_hex_sha256(&self.expected_sha).unwrap(),
+                        size: self.size,
+                        format: PayloadFormat::TarZst,
+                        signature: None,
+                        deltas: Vec::new(),
+                    }),
+                },
+                app: "acme".to_owned(),
+                artifact: "desktop".to_owned(),
+                channel: "dev".to_owned(),
+                target_key: self.target_key.to_owned(),
+                fallback: None,
+                fallback_target_key: None,
+                alternate_sha256s: Vec::new(),
+                required: false,
+                rollout_percent: 100,
+            })))
+        }
+        fn external_artifact_url(&self, _ctx: &CheckCtx<'_>, slug: &str) -> Option<String> {
+            (slug == self.ext_key).then(|| "https://example.test/acme-2.0.0.AppImage".to_owned())
+        }
+    }
+
+    let root = tmp_dir("lin-real-ver");
+    let updates = root.join("updates");
+    let install = root.join("install");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::create_dir_all(install.join("bin")).unwrap();
+    let exe = install.join("bin/acme");
+    std::fs::write(&exe, b"v1-bin").unwrap();
+    write_install_receipt(
+        &install,
+        &InstallReceipt {
+            schema: INSTALL_SCHEMA,
+            channel: "dev".to_owned(),
+            installed_at: 1,
+            xdg_registered: false,
+            installed_icons: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // Serve real `.tar.zst` bytes that fail SHA-256 checksum verification (tampered payload)!
+    let tampered = b"not-matching-sha256-payload-bytes".to_vec();
+    let (target_key, ext_key) = if cfg!(target_arch = "aarch64") {
+        ("linux-arm64-zst", "linux-arm64-appimage")
+    } else {
+        ("linux-x64-zst", "linux-x64-appimage")
+    };
+    let mut u = UpdaterConfig::new("Acme", "1.0.0")
+        .with_channels(BuildChannel::Dev, "dev")
+        .with_updates_dir(&updates);
+    u.auto_check = false;
+    u.initial_delay = Duration::ZERO;
+    u.trust.signature_mode = crate::trust::SignatureMode::Disabled;
+    let cfg = LinuxUpdateConfig::from_updater(&u).with_package_name("acme");
+    let store = Arc::new(MemoryUpdateStore::default());
+    let feed = Arc::new(RealLinuxFeed {
+        target_key,
+        ext_key,
+        payload_url: "https://example.test/acme-2.0.0.tar.zst",
+        expected_sha: "ff".repeat(32),
+        size: tampered.len() as u64,
+    });
+    let plat = Arc::new(
+        Linux::new(
+            &exe,
+            cfg,
+            feed,
+            Arc::new(BadBytesTransport(tampered)),
+            store.clone(),
+            Arc::new(DefaultHooks),
+        )
+        .expect("real Linux unpacked backend"),
+    );
+    let plat_ref = plat.clone();
+    assert!(plat_ref.fallback_download_url().is_some());
+
+    let mut svc = UpdaterService::start(
+        &u,
+        Box::new(move || Some(plat)),
+        Some(store),
+        None,
+        None,
+        None,
+    );
+    poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
+    let _ = svc.check();
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
+    assert!(
+        !plat_ref.stage_allows_external_fallback(),
+        "real Linux backend checksum verification failure must disable StageFallback"
+    );
+    assert!(!matches!(svc.snapshot().state, View::DownloadRequired(_)));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(all(
+    target_os = "macos",
+    feature = "in-app",
+    feature = "tar-zst",
+    feature = "packaging"
+))]
+#[test]
+fn macos_real_backend_version_and_checksum_verification_failures_disable_stage_fallback() {
+    use std::io::Cursor;
+
+    use sha2::{Digest as _, Sha256};
+
+    use crate::engine::UpdateEngine;
+    use crate::hooks::DefaultHooks;
+    use crate::macos::{MacPlatform, MacUpdateConfig};
+
+    struct BytesTransport(Vec<u8>);
+    impl Transport for BytesTransport {
+        fn get(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Box::new(Cursor::new(self.0.clone())),
+            })
+        }
+    }
+
+    struct RealMacFeed {
+        ext_key: &'static str,
+        expected_sha: String,
+        size: u64,
+    }
+    impl Feed for RealMacFeed {
+        fn id(&self) -> &str {
+            "real-mac-ver-test"
+        }
+        fn check(&self, _ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
+            Ok(FeedOutcome::Available(Box::new(FeedCandidate {
+                offer: UpdateOffer {
+                    version: "2.0.0".to_owned(),
+                    channel: BuildChannel::Dev,
+                    sequence: None,
+                    notes: None,
+                    delivery: DeliveryMode::InAppRestart,
+                    payload: Some(Payload {
+                        url: "https://example.test/acme-2.0.0.tar.zst".to_owned(),
+                        checksum: Checksum::from_hex_sha256(&self.expected_sha).unwrap(),
+                        size: self.size,
+                        format: PayloadFormat::TarZst,
+                        signature: None,
+                        deltas: Vec::new(),
+                    }),
+                },
+                app: "acme".to_owned(),
+                artifact: "desktop".to_owned(),
+                channel: "dev".to_owned(),
+                target_key: "macos-arm64-zst".to_owned(),
+                fallback: None,
+                fallback_target_key: None,
+                alternate_sha256s: Vec::new(),
+                required: false,
+                rollout_percent: 100,
+            })))
+        }
+        fn external_artifact_url(&self, _ctx: &CheckCtx<'_>, slug: &str) -> Option<String> {
+            (slug == self.ext_key).then(|| "https://example.test/acme-2.0.0.dmg".to_owned())
+        }
+    }
+
+    let root = tmp_dir("mac-real-ver");
+    let updates = root.join("updates");
+    let app = root.join("Acme.app");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    let exe = app.join("Contents/MacOS/Acme");
+    std::fs::write(&exe, b"bin-v1").unwrap();
+    let plist_xml = |ver: &str| {
+        format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<plist version=\"1.0\"><dict>",
+                "<key>CFBundleIdentifier</key><string>com.example.acme</string>",
+                "<key>CFBundleShortVersionString</key><string>{ver}</string>",
+                "<key>CFBundleExecutable</key><string>Acme</string>",
+                "</dict></plist>"
+            ),
+            ver = ver
+        )
+    };
+    std::fs::write(app.join("Contents/Info.plist"), plist_xml("1.0.0")).unwrap();
+
+    // Build a real valid `.tar.zst` archive containing a mismatched version ("9.9.9" != "2.0.0")!
+    let src_tree = root.join("bad-ver-tree");
+    let bad_app = src_tree.join("Acme.app");
+    std::fs::create_dir_all(bad_app.join("Contents/MacOS")).unwrap();
+    std::fs::write(bad_app.join("Contents/MacOS/Acme"), b"bin-v9").unwrap();
+    std::fs::write(bad_app.join("Contents/Info.plist"), plist_xml("9.9.9")).unwrap();
+    let archive_path = root.join("bad-ver.tar.zst");
+    crate::tar_zst::pack_dir(
+        &src_tree,
+        &archive_path,
+        &crate::tar_zst::PackOptions::default(),
+    )
+    .unwrap();
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+    let valid_sha: String = Sha256::digest(&archive_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let ext_key = if cfg!(target_arch = "aarch64") {
+        "macos-arm64-dmg"
+    } else {
+        "macos-x64-dmg"
+    };
+
+    // Case 1: valid checksum archive, but wrong bundle version ("9.9.9" vs expected "2.0.0") -> Error, NOT DownloadRequired!
+    // Case 2: checksum mismatch -> Error, NOT DownloadRequired!
+    for expected_sha in [valid_sha, "ee".repeat(32)] {
+        let mut cfg = UpdaterConfig::new("Acme", "1.0.0").with_updates_dir(&updates);
+        cfg.bundle_id = "com.example.acme".to_owned();
+        cfg.auto_check = false;
+        cfg.initial_delay = Duration::ZERO;
+        cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;
+        cfg.trust.mac_team = crate::trust::MacTeamPolicy::Disabled;
+        let store = Arc::new(MemoryUpdateStore::default());
+        let engine = Arc::new(UpdateEngine::new(
+            cfg.clone(),
+            Arc::new(RealMacFeed {
+                ext_key,
+                expected_sha,
+                size: archive_bytes.len() as u64,
+            }),
+            Arc::new(BytesTransport(archive_bytes.clone())),
+            store.clone(),
+        ));
+        let mut mac_cfg = MacUpdateConfig::default();
+        mac_cfg.skip_gatekeeper = true;
+        let plat = Arc::new(
+            MacPlatform::from_bundle(
+                &exe,
+                cfg.clone(),
+                mac_cfg,
+                Some(engine),
+                store.clone(),
+                Arc::new(DefaultHooks),
+            )
+            .expect("real MacPlatform"),
+        );
+        let plat_ref = plat.clone();
+        assert!(plat_ref.fallback_download_url().is_some());
+
+        let mut svc = UpdaterService::start(
+            &cfg,
+            Box::new(move || Some(plat)),
+            Some(store),
+            None,
+            None,
+            None,
+        );
+        poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
+        let _ = svc.check();
+        poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
+        assert!(
+            !plat_ref.stage_allows_external_fallback(),
+            "real MacPlatform verification failure must disable StageFallback"
+        );
+        assert!(!matches!(svc.snapshot().state, View::DownloadRequired(_)));
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
