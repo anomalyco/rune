@@ -746,9 +746,9 @@ fn wide_f64_bounds_and_transform_preserved_past_2_pow_24() {
         .expect("scroller transform")
         .as_coeffs();
     assert_eq!(
-        tf[5],
-        -(BASE_Y + 1.0),
-        "scroller transform must keep exact f64 -offset"
+        tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, -(BASE_Y + 1.0)],
+        "scroller transform must be a pure translation with exact f64 -offset"
     );
     let rows_tf = mirror
         .nodes
@@ -759,9 +759,9 @@ fn wide_f64_bounds_and_transform_preserved_past_2_pow_24() {
         .expect("rows container transform")
         .as_coeffs();
     assert_eq!(
-        (rows_tf[4], rows_tf[5]),
-        (0.0, BASE_Y),
-        "rows container transform must preserve exact f64 BASE_Y origin"
+        rows_tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, BASE_Y],
+        "rows container transform must be a pure translation with exact f64 BASE_Y origin"
     );
     let b1 = find_label("item-10001")
         .bounds()
