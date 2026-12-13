@@ -393,7 +393,12 @@ fn handler_retained_only_and_worker_token_wake_splice_without_root_view() {
     assert_eq!(root_views.load(Ordering::Relaxed), 1);
 
     // Click handler inside the retained region uses `Tx::retained_only`.
-    rt.click("inc-btn");
+    // Send pointer events directly instead of `Runtime::click`, which calls `settle_all()`
+    // (dirtying the root view for a full rebuild before delivering the click).
+    let (x, y) = rt.find("inc-btn").expect("inc-btn must be laid out");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(root_views.load(Ordering::Relaxed), 1);
     assert_eq!(rt.retained_stats().splices, 1);

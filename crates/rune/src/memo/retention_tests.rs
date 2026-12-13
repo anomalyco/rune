@@ -677,11 +677,12 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         + 2 * std::mem::size_of::<usize>()
         + std::mem::size_of::<crate::el::ElRare>()
         + std::mem::size_of::<crate::el::virtual_rows::RowSource>()
-        + 2 * CLOSURE_BOX_BYTES) as u64;
+        + 2 * CLOSURE_BOX_BYTES
+        + std::mem::size_of::<super::deferred::Deferred>()) as u64;
     assert_eq!(
         with_virtual_rows - plain_el,
         expected_virtual_rows,
-        "ElCold + RowSource + 2 virtual_rows closures must be accounted exactly",
+        "ElCold + RowSource + 2 virtual_rows closures + Deferred read slot must be accounted exactly",
     );
 
     let with_reads = measure_cold(|| {
