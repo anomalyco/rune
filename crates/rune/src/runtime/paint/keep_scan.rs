@@ -513,6 +513,10 @@ impl state::PaintState {
         !self.keep.off_once
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
+            && self
+                .element_shaders
+                .iter()
+                .all(|d| d.textures.iter().all(|t| t.page.is_none()))
             && self.scale_frame.is_none()
             && !self.pixel_snap.easing()
     }

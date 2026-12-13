@@ -1,4 +1,4 @@
-//! Snapshot, hashing, and post-`loop_step` O(1) synchronization for [`IdlePaintStamp`].
+//! Snapshot, hashing, and post-`loop_step` synchronization for [`IdlePaintStamp`].
 
 use std::hash::{Hash, Hasher};
 
@@ -308,8 +308,9 @@ impl RuntimeCore {
         }
     }
 
-    /// Reconciles `self.paint.fast.idle_stamp` in O(1) after a successful `loop_step` or
-    /// `paint_cycle_tick`, updating ONLY fields that the step actually mutated and applied to
+    /// Reconciles `self.paint.fast.idle_stamp` after a successful `loop_step` or
+    /// `paint_cycle_tick` (O(1) without shape splices, or O(versioned_shapes) when refreshing
+    /// `active_shape_hash`), updating ONLY fields that the step actually mutated and applied to
     /// `self.instances` (never masking external `icon_swap_id`, `atlas_resets`, `prepare_text`, or
     /// focus/timing changes).
     pub(in crate::runtime) fn sync_idle_stamp_after_loop_step(

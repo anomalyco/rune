@@ -16,9 +16,9 @@ use crate::rewind::Rewind;
 use crate::runtime::types::AnimSource;
 use crate::text::Icon;
 use crate::{
-    App, AppSpec, BackdropBlur, CaretStyle, Color, Cx, El, ElementShader, Env, ManualClock,
-    MotionBlur, Runtime, ScrollSpec, ShaderSpec, TextEdit, TextStyle, Tx, col, el, icon, row,
-    text, text_input,
+    App, AppSpec, BackdropBlur, CaretStyle, Color, Cx, El, ElementShader, Env, Live, ManualClock,
+    MotionBlur, Pixels, Runtime, ScrollSpec, ShaderSpec, TextEdit, TextStyle, Tx, col, el, icon,
+    row, text, text_input,
 };
 
 const DT_60: f64 = 1.0 / 60.0;
@@ -120,7 +120,9 @@ fn loop_step_icon_and_caret_pulse_sync_idle_stamp_so_next_poll_wake_skips_build(
         rt.set_system_reduced_motion(false);
         rt.window_focus(true);
         rt.core_mut().wall_start = Some(crate::time::now());
-        rt.core_mut().frame.set_test_clock(ManualClock::new(1.0));
+        let mut clock = ManualClock::new(60.0);
+        clock.seek(1.0);
+        rt.core_mut().frame.set_test_clock(clock);
         rt.poll = Some(noop_poll);
         (rt, rev)
     };
@@ -218,15 +220,23 @@ fn loop_step_icon_and_caret_pulse_sync_idle_stamp_so_next_poll_wake_skips_build(
 }
 
 #[test]
-fn static_compositor_layers_allow_idle_skip_while_clock_shader_and_motion_blur_fail_closed() {
+fn static_compositor_layers_allow_idle_skip_while_dynamic_shaders_and_motion_blur_fail_closed() {
     #[derive(Clone, Copy)]
     enum Mode {
         StaticAll,
         ClockShader,
+        LiveShader,
+        TextureShader,
         MotionBlur,
     }
 
-    fn view(mode: &Mode, _: &mut Cx<Mode>) -> El {
+    struct Scene {
+        mode: Mode,
+        live_u: Live<f32>,
+        tex: Pixels,
+    }
+
+    fn view(scene: &Scene, _: &mut Cx<Scene>) -> El {
         let mut root = col()
             .key("root")
             .size(280.0, 220.0)
@@ -250,8 +260,10 @@ fn static_compositor_layers_allow_idle_skip_while_clock_shader_and_motion_blur_f
                     .fill(Color::WHITE.alpha(0.2))
                     .backdrop_blur(BackdropBlur::new(10.0).saturate(1.6)),
             );
-        let shader = match mode {
+        let shader = match scene.mode {
             Mode::ClockShader => ElementShader::new(ShaderSpec::new(PASS_WGSL)).with_clock(),
+            Mode::LiveShader => ElementShader::new(ShaderSpec::new(PASS_WGSL)).live_f32(&scene.live_u),
+            Mode::TextureShader => ElementShader::new(ShaderSpec::new(PASS_WGSL)).texture(&scene.tex),
             Mode::StaticAll | Mode::MotionBlur => ElementShader::new(ShaderSpec::new(PASS_WGSL)),
         };
         root = root.child(
@@ -260,7 +272,7 @@ fn static_compositor_layers_allow_idle_skip_while_clock_shader_and_motion_blur_f
                 .fill(Color::WHITE)
                 .shader(shader),
         );
-        if matches!(mode, Mode::MotionBlur) {
+        if matches!(scene.mode, Mode::MotionBlur) {
             root = root.child(
                 el().key("blurred")
                     .size(120.0, 24.0)
@@ -271,9 +283,18 @@ fn static_compositor_layers_allow_idle_skip_while_clock_shader_and_motion_blur_f
         root
     }
 
+    let make = |mode: Mode| {
+        Runtime::new(
+            Scene { mode, live_u: Live::new(0.25), tex: Pixels::new() },
+            view,
+            (280.0, 220.0),
+            Env::new(true, 1.0),
+        )
+    };
+
     // 1. All four stationary compositor layer types allow `idle_stamp` recording & idle skip.
-    let mut rt = Runtime::new(Mode::StaticAll, view, (280.0, 220.0), Env::new(true, 1.0));
-    let mut reference = Runtime::new(Mode::StaticAll, view, (280.0, 220.0), Env::new(true, 1.0));
+    let mut rt = make(Mode::StaticAll);
+    let mut reference = make(Mode::StaticAll);
     assert!(!rt.frame(0.0));
     assert!(!reference.frame(0.0));
     assert!(!rt.core().layer_masks().is_empty(), "expected static layer mask");
@@ -312,8 +333,8 @@ fn static_compositor_layers_allow_idle_skip_while_clock_shader_and_motion_blur_f
         reference.core().element_shaders()[0].spec.content_hash(),
     );
 
-    // 2. Active shader clocks must fail closed (no idle_stamp, no idle skip).
-    let mut clocked = Runtime::new(Mode::ClockShader, view, (280.0, 220.0), Env::new(true, 1.0));
+    // 2. Clocked, live-uniform, and texture-backed shaders must fail closed.
+    let mut clocked = make(Mode::ClockShader);
     assert!(clocked.frame(0.0));
     assert!(clocked.core().paint.shader_clocks_active());
     assert!(
@@ -325,8 +346,21 @@ fn static_compositor_layers_allow_idle_skip_while_clock_shader_and_motion_blur_f
     assert_eq!(clocked.core().paint.fast.idle_build_skips, 0);
     assert!(clocked.core().tree.build_gen > clock_build0);
 
+    for (label, mode) in [("live-uniform", Mode::LiveShader), ("texture-backed", Mode::TextureShader)] {
+        let mut dyn_sh = make(mode);
+        assert!(!dyn_sh.frame(0.0));
+        assert!(
+            dyn_sh.core().paint.fast.idle_stamp.is_none(),
+            "{label} shader must fail closed and never arm idle_stamp",
+        );
+        let dyn_build0 = dyn_sh.core().tree.build_gen;
+        assert!(!dyn_sh.frame(DT_60));
+        assert_eq!(dyn_sh.core().paint.fast.idle_build_skips, 0, "{label} shader");
+        assert!(dyn_sh.core().tree.build_gen > dyn_build0, "{label} shader");
+    }
+
     // 3. Active `layer_motion_blurs` must fail closed (no idle_stamp, no idle skip).
-    let mut mb = Runtime::new(Mode::MotionBlur, view, (280.0, 220.0), Env::new(true, 1.0));
+    let mut mb = make(Mode::MotionBlur);
     assert!(!mb.frame(0.0));
     assert!(!mb.core().layer_motion_blurs().is_empty());
     assert!(

@@ -103,6 +103,31 @@ impl RuntimeCore {
         true
     }
 
+    /// Whether any mounted element shader binds a `Live` uniform or auxiliary `Pixels` texture
+    /// (`s.has_live() || s.has_textures()`), matching `cache_layer.rs` so live-uniform and
+    /// texture-backed shaders fail closed on idle-build skipping while static non-clock shaders
+    /// remain eligible.
+    fn has_dynamic_element_shader(&self) -> bool {
+        if self.paint.element_shaders().is_empty() {
+            return false;
+        }
+        let is_dynamic = |n: &crate::runtime::Node| {
+            n.vis
+                .cold
+                .get()
+                .and_then(|vc| vc.shader.as_ref())
+                .is_some_and(|s| s.has_live() || s.has_textures())
+        };
+        if let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) {
+            lists
+                .live_sources
+                .iter()
+                .any(|&i| self.tree.nodes.get(i).is_some_and(is_dynamic))
+        } else {
+            self.tree.nodes.iter().any(is_dynamic)
+        }
+    }
+
     /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and
     /// quiet loop/icon/caret patching.
     fn idle_paint_base_eligible(
@@ -146,6 +171,7 @@ impl RuntimeCore {
                     && self.frame.queue.is_empty()))
             && !self.paint.videos_active()
             && !self.paint.shader_clocks_active()
+            && !self.has_dynamic_element_shader()
             && !self.paint.scale_settling()
             && !self.paint.drawn_rect_wrote
             && (allow_caret_pulse || !self.edit.caret_blink.is_pulsing())
