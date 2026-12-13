@@ -85,17 +85,25 @@ impl RuntimeCore {
         let reading = reader && !revealed_now;
         let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
-        let mut pinned_id = None;
+        let mut out_of_flow_single: Option<NodeId> = None;
+        let mut out_of_flow_extra: Vec<NodeId> = Vec::new();
         scratch.rows.clear();
         for (j, node) in nodes.iter().enumerate().skip(c + 1) {
             if node.parent().is_none_or(|p| p < c) { break; }
             if node.parent() != Some(c) { continue; }
-            if is_virtual && !node.in_flow() {
-                pinned_id = Some(node.id);
+            if !node.in_flow() {
+                if out_of_flow_single.is_none() {
+                    out_of_flow_single = Some(node.id);
+                } else {
+                    out_of_flow_extra.push(node.id);
+                }
                 continue;
             }
             scratch.rows.push(j);
         }
+        let is_mounted_out_of_flow = |id: NodeId| {
+            out_of_flow_single == Some(id) || out_of_flow_extra.contains(&id)
+        };
         let rows = &scratch.rows;
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
@@ -143,12 +151,12 @@ impl RuntimeCore {
         merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old| {
             // A refresh may cut new removals, but an exit already owns its space through
             // the last closing sample, even when the remaining ink has faded out.
-            if existed && !replaced && !concealing && !self.reduced_motion && pinned_id != Some(old)
+            if existed && !replaced && !concealing && !self.reduced_motion && !is_mounted_out_of_flow(old)
                 && stack.closing.contains_key(&old) && self.motion.grows.contains_key(&old)
             {
                 return true;
             }
-            if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && pinned_id != Some(old) && !(is_virtual && unseen_ids.contains(&old)) {
+            if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !is_mounted_out_of_flow(old) && !(is_virtual && unseen_ids.contains(&old)) {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
@@ -156,12 +164,24 @@ impl RuntimeCore {
                 // in the held space, so it starts closing at once.
                 let hold = if g.glide().is_some() || (cut && !ink) { 0.0 } else { 0.15 };
                 if hold > 0.0 && cut { exit_parents.insert(cid); }
-                if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
+                let newly_closing = !stack.closing.contains_key(&old);
+                if g.glide().is_some() && newly_closing { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
+                if newly_closing && !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
+                    let (eff_top, eff_bottom) = prev.effective(g.h);
+                    if eff_top != 0.0 || eff_bottom != 0.0 {
+                        stack.margins.insert(old, RowMargin::scaling(eff_top, eff_bottom, 0.0, 0.0, 0.0, g.h));
+                    } else {
+                        stack.margins.remove(&old);
+                    }
+                }
                 true
             } else {
                 self.motion.grows.remove(&old);
                 stack.closing.remove(&old);
+                if !stack.margins.is_empty() {
+                    stack.margins.remove(&old);
+                }
                 false
             }
         });
@@ -170,10 +190,26 @@ impl RuntimeCore {
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
         stack.gap = crate::el::virtual_list::gap_y(taffy.style(nodes[c].taffy));
-        // With every row gone, the leaving rows still stand below the stack's top padding.
-        let pad_top = rows.first().map_or(stack.pad_top, |&j| nodes[j].target[1] - ctop);
-        stack.pad_bottom = rows.last().map_or(nodes[c].target[3] - ctop - pad_top, |&j| nodes[c].target[3] - nodes[j].target[3]);
+        let mut resolved_margins = Vec::new();
+        let (pad_top, pad_bottom) = resolve_stack_margins(
+            c,
+            rows,
+            nodes,
+            taffy,
+            &self.tree.tables,
+            stack.gap,
+            stack.pad_top,
+            existed,
+            &mut resolved_margins,
+        );
         stack.pad_top = pad_top;
+        stack.pad_bottom = pad_bottom;
+        let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
+        let prev_margins = if animates && stack.order != order && !stack.margins.is_empty() {
+            stack.margins.clone()
+        } else {
+            HashMap::default()
+        };
         let in_active_fold = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .take_while(|&p| nodes[p].scroll.is_none())
             .any(|p| self.motion.grows.get(&nodes[p].id).is_some_and(|g| g.glide().is_some() && g.moving()));
@@ -182,10 +218,12 @@ impl RuntimeCore {
             || concealing
             || nodes[c].instant_changes();
         let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
-        for &j in rows {
+        for (k, &j) in rows.iter().enumerate() {
             let id = nodes[j].id;
-            let mut h = nodes[j].target[3] - nodes[j].target[1];
-            stack.closing.remove(&id);
+            let layout_h = nodes[j].target[3] - nodes[j].target[1];
+            let mut h = layout_h;
+            let was_closing = stack.closing.remove(&id).is_some();
+            let prev_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
             stack.tops.insert(id, nodes[j].target[1] - ctop);
             let streaming = nodes[j].streaming();
             let whole = nodes[j].whole() && !streaming;
@@ -246,7 +284,8 @@ impl RuntimeCore {
             let row_instant = if preserve_unprompted { explicit_instant } else { instant };
             let snap_change = ((row_instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
             let snap_resized_fold = resized && active_fold;
-            if tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold) {
+            let snapped = tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold);
+            if snapped {
                 *g = g.restarted(h);
                 g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
                 stack.pending_heights.remove(&id);
@@ -293,6 +332,66 @@ impl RuntimeCore {
                     }
                 }
             }
+            let (resolved_mt, resolved_mb) = resolved_margins.get(k).copied().unwrap_or((0.0, 0.0));
+            if resolved_mt == 0.0 && resolved_mb == 0.0 {
+                if !stack.margins.is_empty() {
+                    stack.margins.remove(&id);
+                }
+            } else {
+                let (g_h, g_target, g_now_moving) = self
+                    .motion
+                    .grows
+                    .get(&id)
+                    .map_or((layout_h, layout_h, false), |g| (g.h, g.target, g.moving()));
+                let row_margin = if snapped {
+                    RowMargin::settled(resolved_mt, resolved_mb)
+                } else if is_new || was_closing {
+                    let raw_aim = stack.pending_heights.get(&id).copied().unwrap_or(g_target);
+                    let aim_h = if raw_aim > 1e-4 {
+                        raw_aim
+                    } else if streaming && g_h <= 1e-4 && layout_h > 1e-4 {
+                        layout_h
+                    } else {
+                        raw_aim
+                    };
+                    if g_h < aim_h - 1e-4 {
+                        if was_closing {
+                            let (start_top, start_bottom) =
+                                prev_margin.map_or((0.0, 0.0), |m| m.effective(g_h));
+                            RowMargin::scaling(
+                                resolved_mt,
+                                resolved_mb,
+                                start_top,
+                                start_bottom,
+                                g_h,
+                                aim_h,
+                            )
+                        } else {
+                            RowMargin::scaling(resolved_mt, resolved_mb, 0.0, 0.0, 0.0, aim_h)
+                        }
+                    } else {
+                        RowMargin::settled(resolved_mt, resolved_mb)
+                    }
+                } else if let Some(prev) = prev_margin
+                    && prev.scale_ref_h > 1e-4
+                    && g_h < prev.scale_ref_h - 1e-4
+                    && (g_now_moving
+                        || stack.pending_heights.contains_key(&id)
+                        || (streaming && g_h <= 1e-4 && layout_h > 1e-4))
+                {
+                    RowMargin::scaling(
+                        resolved_mt,
+                        resolved_mb,
+                        prev.start_top,
+                        prev.start_bottom,
+                        prev.start_h,
+                        prev.scale_ref_h,
+                    )
+                } else {
+                    RowMargin::settled(resolved_mt, resolved_mb)
+                };
+                stack.margins.insert(id, row_margin);
+            }
         }
         // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
         // the track's own height, or the row would jump to where it stood two commits ago.
@@ -332,8 +431,33 @@ impl RuntimeCore {
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
-        let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
-        stack.reorder.measure(animates, &stack.order, &order, stack.gap, |id| self.motion.grows.get(&id).map(|g| g.h));
+        if !stack.margins.is_empty() {
+            stack.margins.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
+        }
+        let new_margins = &stack.margins;
+        let old_order = &stack.order;
+        let gap = stack.gap;
+        stack.reorder.measure(
+            animates,
+            old_order,
+            &order,
+            gap,
+            |id| self.motion.grows.get(&id).map(|g| g.h),
+            |id| {
+                if prev_margins.is_empty() {
+                    return (0.0, 0.0);
+                }
+                let h = self.motion.grows.get(&id).map_or(0.0, |g| g.h);
+                prev_margins.get(&id).map_or((0.0, 0.0), |m| m.effective(h))
+            },
+            |id| {
+                if new_margins.is_empty() {
+                    return (0.0, 0.0);
+                }
+                let h = self.motion.grows.get(&id).map_or(0.0, |g| g.h);
+                new_margins.get(&id).map_or((0.0, 0.0), |m| m.effective(h))
+            },
+        );
         if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes() || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
         // A row that only resizes in place keeps its siblings' order but still carries its
         // contents' exits and paint as it moves.
@@ -363,6 +487,106 @@ impl RuntimeCore {
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
     }
+}
+
+#[inline]
+pub(in crate::runtime::commit) fn resolve_margin_len(raw: taffy::style::CompactLength, basis: f32) -> (f32, bool) {
+    match raw.tag() {
+        taffy::style::CompactLength::LENGTH_TAG => {
+            let v = raw.value();
+            (if v.is_finite() { v } else { 0.0 }, false)
+        }
+        taffy::style::CompactLength::PERCENT_TAG => {
+            let v = raw.value() * basis;
+            (if v.is_finite() { v } else { 0.0 }, false)
+        }
+        taffy::style::CompactLength::AUTO_TAG => (0.0, true),
+        _ => (0.0, false),
+    }
+}
+
+/// Resolves each in-flow row's vertical margins `(top, bottom)` against container `c`'s inner
+/// width, reconciles adjacent row separations (`margin: auto`, `space-between`/`around`/`evenly`,
+/// block margin collapse), and separates container `pad_top` / `pad_bottom` from outer child
+/// margins. Leaves `out` empty when every row resolves to `(0.0, 0.0)` so zero-margin stacks
+/// allocate nothing.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::commit) fn resolve_stack_margins(
+    c: usize,
+    rows: &[usize],
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    tables: &types::NodeTables,
+    gap: f32,
+    prev_pad_top: f32,
+    existed: bool,
+    out: &mut Vec<(f32, f32)>,
+) -> (f32, f32) {
+    out.clear();
+    let ctop = nodes[c].target[1];
+    let c_inset = tables.node_inset(&nodes[c]);
+    if rows.is_empty() {
+        let pad_top = if existed { prev_pad_top } else { c_inset[1] };
+        let pad_bottom = nodes[c].target[3] - ctop - pad_top;
+        return (pad_top, pad_bottom);
+    }
+    let margin_basis = (nodes[c].local.w - c_inset[0] - c_inset[2]).max(0.0);
+
+    let mut any_non_zero = false;
+    let mut prev_bottom = 0.0f32;
+    let mut prev_target_bottom = 0.0f32;
+    for (k, &j) in rows.iter().enumerate() {
+        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
+        let (mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
+        let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
+        if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {
+            any_non_zero = true;
+            break;
+        }
+        if k > 0 {
+            let actual_sep = nodes[j].target[1] - prev_target_bottom;
+            let extra = actual_sep - (prev_bottom + gap + mt);
+            if extra.abs() > 1e-4 {
+                any_non_zero = true;
+                break;
+            }
+        }
+        prev_bottom = mb;
+        prev_target_bottom = nodes[j].target[3];
+    }
+
+    if !any_non_zero {
+        let pad_top = nodes[rows[0]].target[1] - ctop;
+        let pad_bottom = nodes[c].target[3] - nodes[rows[rows.len() - 1]].target[3];
+        return (pad_top, pad_bottom);
+    }
+
+    out.reserve(rows.len());
+    let mut prev_mb_auto = false;
+    for (k, &j) in rows.iter().enumerate() {
+        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
+        let (mut mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
+        let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
+        if k > 0 {
+            let actual_sep = nodes[j].target[1] - nodes[rows[k - 1]].target[3];
+            let extra = actual_sep - (out[k - 1].1 + gap + mt);
+            if extra.abs() > 1e-4 {
+                if prev_mb_auto && !mt_auto {
+                    out[k - 1].1 += extra;
+                } else {
+                    mt += extra;
+                }
+            }
+        }
+        out.push((mt, mb));
+        prev_mb_auto = mb_auto;
+    }
+
+    let first_mt = out[0].0;
+    let last_mb = out[rows.len() - 1].1;
+    let pad_top = (nodes[rows[0]].target[1] - ctop) - first_mt;
+    let pad_bottom = (nodes[c].target[3] - nodes[rows[rows.len() - 1]].target[3]) - last_mb;
+    (pad_top, pad_bottom)
 }
 
 /// Above this combined row count, `merge_growth_order` tracks emitted ids in `order_seen` to avoid

@@ -285,7 +285,7 @@ pub(crate) use types::{AnimSource, Node};
 pub(crate) use commit::memo_reuse::same_visual;
 pub use types::{FrameStats, TitlebarAction};
 use paint::inh::{Inh, InhCold, ScaleMotion};
-use types::{AxisScroll, GlideTo, NodeCold, RowLayout, ScrollState, Stack, WidthHold, XMotion};
+use types::{AxisScroll, GlideTo, NodeCold, RowLayout, RowMargin, ScrollState, Stack, WidthHold, XMotion};
 pub(crate) use window_requests::HostState;
 
 #[cfg(test)]

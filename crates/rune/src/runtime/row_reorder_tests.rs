@@ -145,16 +145,17 @@ fn reorder_measures_only_rows_that_changed_order() {
     let ids: Vec<NodeId> = (1..=5).map(NodeId).collect();
     let h = |id: NodeId| Some(id.0 as f32 * 10.0);
     let mut r = Reorder::default();
+    let zero = |_: NodeId| (0.0, 0.0);
     // Inserting, removing and keeping order: nothing moves.
-    r.measure(true, &ids, &[ids[0], NodeId(9), ids[1], ids[3], ids[4]], 2.0, |id| if id.0 == 9 { Some(0.0) } else { h(id) });
+    r.measure(true, &ids, &[ids[0], NodeId(9), ids[1], ids[3], ids[4]], 2.0, |id| if id.0 == 9 { Some(0.0) } else { h(id) }, zero, zero);
     assert!(r.jumps.is_empty());
     // Moving the first row last passes every other row.
-    r.measure(true, &ids, &[ids[1], ids[2], ids[3], ids[4], ids[0]], 2.0, h);
+    r.measure(true, &ids, &[ids[1], ids[2], ids[3], ids[4], ids[0]], 2.0, h, zero, zero);
     assert_eq!(r.jump(ids[0]), -(20.0 + 30.0 + 40.0 + 50.0 + 4.0 * 2.0));
     assert_eq!(r.jump(ids[1]), 12.0);
     assert_eq!(r.jump(ids[4]), 12.0);
     // A commit that lands its changes measures nothing.
-    r.measure(false, &ids, &[ids[1], ids[0], ids[2], ids[3], ids[4]], 2.0, h);
+    r.measure(false, &ids, &[ids[1], ids[0], ids[2], ids[3], ids[4]], 2.0, h, zero, zero);
     assert!(r.jumps.is_empty());
 }
 

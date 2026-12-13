@@ -470,8 +470,10 @@ impl RuntimeCore {
             }
         }
 
-        // Sync growth stack row heights and top offsets when rows rewrap during live resize.
+        // Sync growth stack row heights, margins and top offsets when rows rewrap during live resize.
         if !self.motion.stacks.is_empty() {
+            let mut rows = Vec::new();
+            let mut resolved = Vec::new();
             for (&cid, stack) in &mut self.motion.stacks {
                 let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
                 if ci >= present_len {
@@ -485,23 +487,89 @@ impl RuntimeCore {
                 if let Some(v) = self.commit.virtuals.get(all_nodes[ci].path.as_str()) {
                     stack.viewport_height = v.viewport;
                 }
-                let mut first_row = None;
-                let mut last_row = None;
+                let c_inset = self.tree.tables.node_inset(&all_nodes[ci]);
+                let margin_basis = (width - c_inset[0] - c_inset[2]).max(0.0);
+                let mut needs_margins = !stack.margins.is_empty();
+                if !needs_margins {
+                    let mut prev_y1: Option<f32> = None;
+                    for j in ci + 1..present_len {
+                        let Some(p) = all_nodes[j].parent() else { break };
+                        if p < ci { break; }
+                        if p != ci || !all_nodes[j].in_flow() { continue; }
+                        let m = taffy::style::CoreStyle::margin(taffy.style(all_nodes[j].taffy));
+                        let (mt, mt_auto) = apply::resolve_margin_len(m.top.into_raw(), margin_basis);
+                        let (mb, mb_auto) = apply::resolve_margin_len(m.bottom.into_raw(), margin_basis);
+                        if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {
+                            needs_margins = true;
+                            break;
+                        }
+                        if let Some(y1) = prev_y1
+                            && ((all_nodes[j].target[1] - y1) - stack.gap).abs() > 1e-4_f32
+                        {
+                            needs_margins = true;
+                            break;
+                        }
+                        prev_y1 = Some(all_nodes[j].target[3]);
+                    }
+                }
+                if !needs_margins {
+                    let mut first_row = None;
+                    let mut last_row = None;
+                    for j in ci + 1..present_len {
+                        let Some(p) = all_nodes[j].parent() else { break };
+                        if p < ci { break; }
+                        if p != ci || !all_nodes[j].in_flow() { continue; }
+                        if first_row.is_none() { first_row = Some(j); }
+                        last_row = Some(j);
+                        let id = all_nodes[j].id;
+                        let h = all_nodes[j].target[3] - all_nodes[j].target[1];
+                        stack.tops.insert(id, all_nodes[j].target[1] - ctop);
+                        if let Some(g) = self.motion.grows.get_mut(&id)
+                            && !g.shut()
+                            && (h - g.target).abs() > 1e-4
+                        {
+                            if resized || !all_nodes[j].streaming() {
+                                *g = g.restarted(h);
+                                stack.pending_heights.remove(&id);
+                                stack.slides.land(id);
+                            } else {
+                                g.retarget(h);
+                            }
+                        }
+                    }
+                    let pad_top = first_row.map_or(stack.pad_top, |j| all_nodes[j].target[1] - ctop);
+                    stack.pad_bottom = last_row.map_or(
+                        all_nodes[ci].target[3] - ctop - pad_top,
+                        |j| all_nodes[ci].target[3] - all_nodes[j].target[3],
+                    );
+                    stack.pad_top = pad_top;
+                    continue;
+                }
+                rows.clear();
                 for j in ci + 1..present_len {
                     let Some(p) = all_nodes[j].parent() else { break };
-                    if p < ci {
-                        break;
-                    }
-                    if p != ci {
-                        continue;
-                    }
-                    if first_row.is_none() {
-                        first_row = Some(j);
-                    }
-                    last_row = Some(j);
+                    if p < ci { break; }
+                    if p != ci || !all_nodes[j].in_flow() { continue; }
+                    rows.push(j);
+                }
+                let (pad_top, pad_bottom) = apply::resolve_stack_margins(
+                    ci,
+                    &rows,
+                    &all_nodes[..present_len],
+                    &taffy,
+                    &self.tree.tables,
+                    stack.gap,
+                    stack.pad_top,
+                    true,
+                    &mut resolved,
+                );
+                stack.pad_top = pad_top;
+                stack.pad_bottom = pad_bottom;
+                for (k, &j) in rows.iter().enumerate() {
                     let id = all_nodes[j].id;
                     let h = all_nodes[j].target[3] - all_nodes[j].target[1];
                     stack.tops.insert(id, all_nodes[j].target[1] - ctop);
+                    let mut snapped = false;
                     if let Some(g) = self.motion.grows.get_mut(&id)
                         && !g.shut()
                         && (h - g.target).abs() > 1e-4
@@ -510,17 +578,40 @@ impl RuntimeCore {
                             *g = g.restarted(h);
                             stack.pending_heights.remove(&id);
                             stack.slides.land(id);
+                            snapped = true;
                         } else {
                             g.retarget(h);
                         }
                     }
+                    let (mt, mb) = resolved.get(k).copied().unwrap_or((0.0, 0.0));
+                    if mt == 0.0 && mb == 0.0 {
+                        if !stack.margins.is_empty() {
+                            stack.margins.remove(&id);
+                        }
+                    } else {
+                        let row_margin = if snapped {
+                            RowMargin::settled(mt, mb)
+                        } else if !stack.margins.is_empty()
+                            && let Some(prev) = stack.margins.get(&id).copied()
+                            && prev.scale_ref_h > 1e-4
+                            && let Some(g) = self.motion.grows.get(&id)
+                            && g.h < prev.scale_ref_h - 1e-4
+                            && (g.moving() || stack.pending_heights.contains_key(&id))
+                        {
+                            RowMargin::scaling(
+                                mt,
+                                mb,
+                                prev.start_top,
+                                prev.start_bottom,
+                                prev.start_h,
+                                prev.scale_ref_h,
+                            )
+                        } else {
+                            RowMargin::settled(mt, mb)
+                        };
+                        stack.margins.insert(id, row_margin);
+                    }
                 }
-                let pad_top = first_row.map_or(stack.pad_top, |j| all_nodes[j].target[1] - ctop);
-                stack.pad_bottom = last_row.map_or(
-                    all_nodes[ci].target[3] - ctop - pad_top,
-                    |j| all_nodes[ci].target[3] - all_nodes[j].target[3],
-                );
-                stack.pad_top = pad_top;
             }
         }
 
