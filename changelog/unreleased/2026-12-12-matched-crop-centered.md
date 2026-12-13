@@ -1,0 +1,1 @@
+- `El::matched_crop_centered()` keeps children at their natural size and centred on both axes while a matched frame grows or shrinks. Use `matched_crop()` for leading-edge alignment.
