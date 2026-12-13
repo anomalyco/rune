@@ -2,6 +2,8 @@
 //! Unit tests for lossless WebP (`VP8L`) encoding.
 
 use super::encode_webp_lossless;
+#[cfg(feature = "webp")]
+use super::{MAX_WEBP_LOSSLESS_INPUT_BYTES, validate_webp_lossless_dims};
 
 #[cfg(feature = "webp")]
 fn assert_roundtrip(w: u32, h: u32, rgba: &[u8]) {
@@ -118,6 +120,32 @@ fn encode_webp_lossless_rejects_invalid_dimensions_and_buffers_without_panicking
     let too_wide = vec![0u8; 16_385 * 4];
     assert!(encode_webp_lossless(16_385, 1, &too_wide).is_err());
     assert!(encode_webp_lossless(1, 16_385, &too_wide).is_err());
+}
+
+#[cfg(feature = "webp")]
+#[test]
+fn validate_webp_lossless_dims_checks_exact_side_and_budget_boundaries() {
+    // Exact 16,384 px-per-side limit: accept 16,384, reject 16,385.
+    assert_eq!(validate_webp_lossless_dims(16_384, 1, 16_384 * 4), Ok(()));
+    assert_eq!(validate_webp_lossless_dims(1, 16_384, 16_384 * 4), Ok(()));
+    let side_err_w = validate_webp_lossless_dims(16_385, 1, 16_385 * 4)
+        .expect_err("16,385 width must exceed side limit");
+    assert!(side_err_w.0.contains("16384"), "unexpected error: {side_err_w}");
+    let side_err_h = validate_webp_lossless_dims(1, 16_385, 16_385 * 4)
+        .expect_err("16,385 height must exceed side limit");
+    assert!(side_err_h.0.contains("16384"), "unexpected error: {side_err_h}");
+
+    // Exact 64 MiB (MAX_ALLOC / 4) input budget: accept 4096x4096 and 16384x1024, reject above.
+    assert_eq!(MAX_WEBP_LOSSLESS_INPUT_BYTES, 64 * 1024 * 1024);
+    assert_eq!(validate_webp_lossless_dims(4096, 4096, 4096 * 4096 * 4), Ok(()));
+    assert_eq!(validate_webp_lossless_dims(16_384, 1024, 16_384 * 1024 * 4), Ok(()));
+
+    let budget_err_sq = validate_webp_lossless_dims(4096, 4097, 4096 * 4097 * 4)
+        .expect_err("4096x4097 must exceed 64 MiB input budget");
+    assert!(budget_err_sq.0.contains("64 MiB"), "unexpected error: {budget_err_sq}");
+    let budget_err_wide = validate_webp_lossless_dims(16_384, 1025, 16_384 * 1025 * 4)
+        .expect_err("16384x1025 must exceed 64 MiB input budget");
+    assert!(budget_err_wide.0.contains("64 MiB"), "unexpected error: {budget_err_wide}");
 }
 
 #[cfg(not(feature = "webp"))]

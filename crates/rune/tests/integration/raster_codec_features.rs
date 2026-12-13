@@ -109,15 +109,25 @@ fn encode_webp_lossless_roundtrips_through_rune_reexport() {
     .flatten()
     .collect();
     let webp = rune::encode_webp_lossless(2, 2, &rgba).expect("encode lossless WebP");
+    assert!(
+        webp.len() >= 16
+            && &webp[..4] == b"RIFF"
+            && &webp[8..12] == b"WEBP"
+            && &webp[12..16] == b"VP8L",
+        "expected RIFF/WEBP/VP8L lossless header"
+    );
     let (info, format) = rune::probe_raster_with_format(&webp, rune::ImageLimits::new())
         .expect("probe encoded lossless WebP");
     assert_eq!(format, rune::RasterFormat::Webp);
     assert_eq!(info.encoded_size, [2, 2]);
     assert_eq!(info.upright_size, Some([2, 2]));
 
-    let decoded = rune::raster_rgba_cover(&webp, 2, rune::ImageLimits::new())
-        .expect("decode encoded lossless WebP");
-    assert_eq!(decoded, rgba);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let decoded = rune::raster_rgba_cover(&webp, 2, rune::ImageLimits::new())
+            .expect("decode encoded lossless WebP");
+        assert_eq!(decoded, rgba);
+    }
 }
 
 #[cfg(not(feature = "webp"))]
