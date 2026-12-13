@@ -134,9 +134,10 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
     long_content_key(view, i).hash(&mut h);
     n.text_spec().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);
     n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
-    view.drawn()[i].map(f32::to_bits).hash(&mut h);
-    w.shift.map(f64::to_bits).hash(&mut h);
-    w.clip_y.map(f32::to_bits).hash(&mut h);
+    let d = view.drawn()[i];
+    let r = super::super::tree::rect(d, w.shift);
+    [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
+    [w.clip_y[0] - d[1], w.clip_y[1] - d[1]].map(f32::to_bits).hash(&mut h);
     w.hash_clip(&mut h);
     view.scale().to_bits().hash(&mut h);
     view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);

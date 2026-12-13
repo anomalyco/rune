@@ -126,9 +126,22 @@ pub(crate) fn resolve_acc_description<'a>(
 /// Node `i`'s role in the tree, or `None` when it joins its parent.
 pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
     let n = &view.nodes()[i];
+    let text_spec = n.text_spec().filter(|_| n.input.is_none());
+    let has_text = text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted);
+    role_with_text(view, i, has_text)
+}
+
+/// `O(1)` role resolution without reading text content: agrees identically with [`role`] for
+/// every non-text container and for every `roles::leaf_control` check.
+#[inline]
+pub(super) fn role_without_text(view: SemanticView<'_>, i: usize) -> Option<Role> {
+    role_with_text(view, i, false)
+}
+
+fn role_with_text(view: SemanticView<'_>, i: usize, has_text: bool) -> Option<Role> {
+    let n = &view.nodes()[i];
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
-    let text_spec = n.text_spec().filter(|_| input.is_none());
     // A group that takes its own keys and no press (a game's surface: arrows, Space) is
     // no button even when it steers by drag: Return or Space doesn't press it. As the web
     // mirror has it, a labelled one stays a group.
@@ -144,7 +157,7 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
         default_button: n.focus.default,
         labelled: n.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
         keyed: n.key.is_some(),
-        has_text: text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted),
+        has_text,
         image: n.vis.pixels.is_some() || n.vis.has_surface(),
     };
     // A control the keyboard reaches, declares custom accessibility actions, is an explicit
@@ -327,9 +340,18 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
             view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]).map(f64::to_bits).hash(&mut h);
         }
     }
-    // Its box in its viewport's content space, which scrolling leaves alone.
-    let r = rect(view.drawn()[i], w.shift);
+    // Its box in its container/viewport's local space, which scrolling and ancestor container
+    // translations leave alone. Transform containers also hash their exact parent-space origin.
+    let d = view.drawn()[i];
+    let r = rect(d, w.shift);
     [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
+    let is_tf = tree::is_transform_container(view, i, resolved_role, w);
+    is_tf.hash(&mut h);
+    if is_tf {
+        [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]]
+            .map(f64::to_bits)
+            .hash(&mut h);
+    }
     w.hash_clip(&mut h);
     w.scrolled.hash(&mut h);
     view.scale().to_bits().hash(&mut h);
@@ -519,17 +541,33 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
         node.set_modal();
     }
     if !enabled { node.set_disabled(); }
-    // Bounds: a scroll viewport's own box sits in the space its offset moves.
+    // Bounds: a transform-origin container emits `Affine::translate((origin_x, origin_y))`
+    // (combined with `(-scroll_x, -scroll_y)` on scroll viewports) so rigid pane slides update
+    // only the container node without invalidating descendant bounds or `Role::TextRun` leaves.
     let mut shift = w.shift;
+    let origin = if tree::is_transform_container(view, i, resolved_role, w) {
+        let d = view.drawn()[i];
+        let ox = f64::from(d[0]) + shift[0];
+        let oy = f64::from(d[1]) + shift[1];
+        shift = [-f64::from(d[0]), -f64::from(d[1])];
+        Some([ox, oy])
+    } else {
+        None
+    };
     if let Some(st) = scroll {
         let [x, y] = view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]);
         shift = [shift[0] + x, shift[1] + y];
-        node.set_transform(Affine::translate((-x, -y)));
+        let [ox, oy] = origin.unwrap_or([0.0, 0.0]);
+        node.set_transform(Affine::translate((ox - x, oy - y)));
         if st.x.max > 0.0 {
             node.set_scroll_x(st.x.offset);
             node.set_scroll_x_min(0.0);
             node.set_scroll_x_max(st.x.max);
         }
+    } else if let Some([ox, oy]) = origin
+        && (ox != 0.0 || oy != 0.0)
+    {
+        node.set_transform(Affine::translate((ox, oy)));
     }
     if scroll.is_some() || more.is_some_and(|m| m.proxy.clip) { node.set_clips_children(); }
     if let Some([offset, min, max]) = scroll.map(|st| [st.offset, 0.0, st.max.max(0.0)])

@@ -595,3 +595,178 @@ fn scoped_focus_only_with_unrelated_input_help_cut_and_live_geometry() {
     assert!(!rt.core().a11y_last_walk_stats().focus_only);
     assert_eq!(rt.stats.commits, commits);
 }
+
+#[test]
+fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keeps_world_bounds_identical() {
+    use accesskit::{Affine, Rect};
+
+    fn world_bounds_map(mirror: &TreeMirror) -> FxHashMap<NodeId, Rect> {
+        let mut out = FxHashMap::default();
+        let Some(root) = mirror.root else { return out };
+        let mut stack = vec![(root, Affine::IDENTITY)];
+        while let Some((id, parent_tf)) = stack.pop() {
+            let Some(node) = mirror.nodes.get(&id) else { continue };
+            // Mirrors `accesskit_consumer::Node::transform()` & `bounding_box()` verbatim:
+            // `acc = parent_tf * self.direct_transform()`, `acc.transform_rect_bbox(raw_bounds)`.
+            let tf = match node.transform() {
+                Some(&local) => parent_tf * local,
+                None => parent_tf,
+            };
+            if let Some(raw) = node.bounds() {
+                out.insert(id, tf.transform_rect_bbox(raw));
+            }
+            for &child in node.children() {
+                stack.push((child, tf));
+            }
+        }
+        out
+    }
+
+    struct PaneApp {
+        sidebar_w: f32,
+    }
+
+    fn view(s: &PaneApp, _: &mut Cx<PaneApp>) -> El {
+        let feed = memo("feed-memo", 1u64, || {
+            let mut list = col().key("feed").w(360.0);
+            for i in 0..20 {
+                list = list.child(
+                    col()
+                        .key(format!("card-{i}"))
+                        .w(360.0)
+                        .child(
+                            text(format!("Row {i:02} body with docs link and selectable runs"))
+                                .key(format!("txt-{i}"))
+                                .w(340.0)
+                                .h(22.0)
+                                .selectable(true)
+                                .link(Link::new(17..21, format!("link-{i}")))
+                                .on_link(|_: &mut PaneApp, _, _| {}),
+                        )
+                        .child(
+                            el().key(format!("act-{i}"))
+                                .role("button")
+                                .label(format!("Open {i}"))
+                                .size(100.0, 20.0)
+                                .focusable(true)
+                                .on_press(|_: &mut PaneApp| {}),
+                        ),
+                );
+            }
+            list
+        });
+        row()
+            .key("shell")
+            .size(800.0, 600.0)
+            .child(
+                col()
+                    .key("sidebar")
+                    .role("navigation")
+                    .label("Sidebar")
+                    .size(s.sidebar_w, 600.0)
+                    .child(
+                        el().key("nav-item")
+                            .role("button")
+                            .label("Home")
+                            .size(80.0, 24.0)
+                            .focusable(true)
+                            .on_press(|_: &mut PaneApp| {}),
+                    ),
+            )
+            .child(
+                col()
+                    .key("main-content")
+                    .role("main")
+                    .label("Main")
+                    .size(400.0, 600.0)
+                    .child(
+                        col()
+                            .key("scroller")
+                            .size(380.0, 560.0)
+                            .scroll(ScrollSpec { stick_bottom: false })
+                            .child(feed),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        PaneApp { sidebar_w: 0.0 },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    let before_world = world_bounds_map(&mirror);
+    let run_ids: Vec<NodeId> = mirror
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::TextRun)
+        .map(|(&id, _)| id)
+        .collect();
+    assert!(run_ids.len() >= 20, "expected >= 20 Role::TextRun leaves, got {}", run_ids.len());
+    let link0_id = mirror.by_key("link-0").expect("link-0").0;
+    let act0_id = mirror.by_key("act-0").expect("act-0").0;
+    let main_id = mirror.by_key("main-content").expect("main-content").0;
+
+    // Slide `main-content` rigidly right by +240 px (exact integer) and +123.45 px (fractional
+    // mid-spring offset) without changing `main-content`'s own width or internal layout.
+    for dx in [240.0_f32, 123.45_f32] {
+        rt.update(|s, tx| {
+            s.sidebar_w = dx;
+            tx.instant();
+        });
+        let delta = step_and_assert(&mut rt, &mut link, &mut mirror, "rigid pane translation");
+
+        // `main-content` carries `Affine::translate((dx, 0))` and local origin bounds `(0, 0)`.
+        let (_, main_node) = mirror.by_key("main-content").expect("main-content");
+        let coeffs = main_node
+            .transform()
+            .expect("translated container must carry Affine::translate")
+            .as_coeffs();
+        assert!(
+            (coeffs[4] - f64::from(dx)).abs() < 1e-3 && coeffs[5].abs() < 1e-3,
+            "expected Affine::translate(({dx}, 0)), got {coeffs:?}",
+        );
+        let main_raw = main_node.bounds().expect("main-content bounds");
+        assert_eq!((main_raw.x0, main_raw.y0), (0.0, 0.0));
+
+        // WalkCache skipped all clean descendants inside `main-content`, and the incremental
+        // TreeUpdate emitted ZERO descendant leaves, links, or `Role::TextRun` nodes!
+        let stats = rt.core().a11y_last_walk_stats();
+        assert!(
+            stats.subtrees_skipped >= 1 && stats.nodes_skipped >= 40,
+            "expected WalkCache to skip translated container subtree at dx={dx}: {stats:?}",
+        );
+        assert!(
+            delta.nodes.iter().any(|(id, _)| *id == main_id),
+            "translated container must be emitted in delta",
+        );
+        assert!(
+            delta.nodes.iter().all(|(_, n)| n.role() != Role::TextRun),
+            "rigid container slide must rebuild 0 Role::TextRun leaves (dx={dx}): {:?}",
+            delta.nodes.iter().map(|(_, n)| (n.role(), n.author_id())).collect::<Vec<_>>(),
+        );
+        assert!(
+            delta.nodes.iter().all(|(id, _)| *id != act0_id && *id != link0_id),
+            "rigid container slide must rebuild 0 descendant buttons/links (dx={dx})",
+        );
+
+        // World-space bounding boxes in the AccessKit consumer coordinate space shift by exact
+        // `(+dx, 0)` for `main-content`, every `Role::TextRun`, every inline `Role::Link`,
+        // and every descendant button.
+        let after_world = world_bounds_map(&mirror);
+        for &id in [main_id, act0_id, link0_id].iter().chain(run_ids.iter()) {
+            let b0 = before_world[&id];
+            let b1 = after_world[&id];
+            assert!(
+                (b1.x0 - (b0.x0 + f64::from(dx))).abs() < 0.05
+                    && (b1.x1 - (b0.x1 + f64::from(dx))).abs() < 0.05
+                    && (b1.y0 - b0.y0).abs() < 0.05
+                    && (b1.y1 - b0.y1).abs() < 0.05,
+                "world bounds mismatch for {id:?} at dx={dx}: before={b0:?}, after={b1:?}",
+            );
+        }
+    }
+}

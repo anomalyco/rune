@@ -38,7 +38,8 @@ impl A11yTurnState {
 
     /// Whether `Host::a11y_turn` should sync this turn. Skips `FrameOutcome::Unchanged`-only turns
     /// unless an explicit `WakeEvent::A11y`, a due `sync_deadline`, an urgent semantic-only change
-    /// (`a11y_urgent`), or deferred Linux adapter creation requires it.
+    /// (or settled deferred motion flush via `a11y_urgent`), or deferred Linux adapter creation
+    /// requires it.
     #[inline]
     pub(super) fn should_run(
         self,
@@ -54,6 +55,14 @@ impl A11yTurnState {
             return true;
         }
         !self.unchanged_only
+    }
+
+    /// Stage-scope sequence for `FrameStage::A11y`: attaches to the drawn frame when `self.drawn`
+    /// is true and emits `None` on off-frame wakes or deadline flushes so perf-monitor accounting
+    /// still records the `A11y` stage instead of leaving an unmeasured inter-frame blackout.
+    #[inline]
+    pub(super) fn stage_seq(self, last_seq: Option<u64>) -> Option<u64> {
+        self.drawn.then(|| self.drawn_seq.or(last_seq)).flatten()
     }
 }
 
@@ -84,29 +93,31 @@ impl Host {
         let a11y_owed = self.a11y_owed();
         #[cfg(not(target_os = "linux"))]
         let a11y_owed = false;
+        let window_moving = self.window_motion_moving();
+        self.app.rt_mut().host.window_motion_moving = window_moving;
         let sync_deadline = self
             .win
             .as_ref()
             .and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline));
+        let deferred_motion_settled = self
+            .win
+            .as_ref()
+            .is_some_and(|w| w.a11y.as_ref().is_some_and(crate::a11y::Adapter::is_deferred))
+            && !self.app.rt().a11y_non_streaming_motion_active();
         let a11y_urgent = turn.unchanged_only
             && !turn.drawn
             && !turn.a11y_wake
             && !a11y_owed
-            && self.app.rt().a11y_urgent();
+            && (deferred_motion_settled || self.app.rt().a11y_urgent());
         if !turn.should_run(sync_deadline, crate::time::now(), a11y_owed, a11y_urgent) {
             return;
         }
-        let _stages = turn.drawn.then(|| {
-            self.observability
-                .scope_stages(turn.drawn_seq.or_else(|| self.frame_reports.last_seq()))
-        });
-        let _a11y = turn
-            .drawn
-            .then(|| crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y));
+        let _stages = self
+            .observability
+            .scope_stages(turn.stage_seq(self.frame_reports.last_seq()));
+        let _a11y = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y);
         #[cfg(target_os = "linux")]
         self.a11y_after_frame();
-        let window_moving = self.window_motion_moving();
-        self.app.rt_mut().host.window_motion_moving = window_moving;
         let Some(adapter) = self.win.as_mut().and_then(|w| w.a11y.as_mut()) else { return };
         adapter.sync_core(self.app.rt_mut());
     }
@@ -172,5 +183,56 @@ mod tests {
         assert!(drawn_turn.should_run(None, now, false, false));
         assert!(drawn_turn.drawn);
         assert_eq!(drawn_turn.drawn_seq, Some(7));
+        assert_eq!(drawn_turn.stage_seq(Some(9)), Some(7));
+        assert_eq!(turn.stage_seq(Some(9)), None);
+    }
+
+    #[test]
+    fn off_frame_a11y_turn_records_frame_stage_a11y_without_drawn_frame() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::frame::stage::{
+            FrameStage, StageBoundary, StageGuard, new_host_observability,
+        };
+        use crate::{App, AppSpec, el};
+
+        let events: Rc<RefCell<Vec<(FrameStage, StageBoundary, Option<u64>)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let mut app = App::new(AppSpec::new("off-frame", (160.0, 120.0), || (), |_, _| el()))
+            .on_frame_stage(move |ev| {
+                sink.borrow_mut().push((ev.stage(), ev.boundary(), ev.seq()));
+            });
+        let obs = new_host_observability(app.observability.take(), Some("off-frame"));
+
+        // Off-frame deadline/wake turn (`drawn == false`) still scopes stages with `seq = None`
+        // and records Begin/End for `FrameStage::A11y`.
+        let mut off_frame = A11yTurnState::default();
+        off_frame.note_unchanged();
+        assert_eq!(off_frame.stage_seq(Some(42)), None);
+        {
+            let _stages = obs.scope_stages(off_frame.stage_seq(Some(42)));
+            let _a11y = StageGuard::enter(FrameStage::A11y);
+        }
+
+        // Drawn turn attaches to its drawn sequence.
+        let mut drawn = A11yTurnState::default();
+        drawn.note_drawn(Some(43));
+        assert_eq!(drawn.stage_seq(Some(42)), Some(43));
+        {
+            let _stages = obs.scope_stages(drawn.stage_seq(Some(42)));
+            let _a11y = StageGuard::enter(FrameStage::A11y);
+        }
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (FrameStage::A11y, StageBoundary::Begin, None),
+                (FrameStage::A11y, StageBoundary::End, None),
+                (FrameStage::A11y, StageBoundary::Begin, Some(43)),
+                (FrameStage::A11y, StageBoundary::End, Some(43)),
+            ],
+        );
     }
 }

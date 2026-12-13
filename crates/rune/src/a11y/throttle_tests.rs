@@ -638,17 +638,17 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
     assert!(rt.core().a11y_scroll_active());
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t_scroll)
-            .is_some()
+            .is_none()
     );
     assert_eq!(
         throttle,
-        State::Cooldown {
-            last_sync: t_scroll
+        State::Defer {
+            started_at: t_scroll
         }
     );
 
-    // Hold a scroll update inside 80 ms, then end scroll and let motion settle while a poll commit
-    // also lands.
+    // Hold scroll updates in Defer without arming a timer, then end scroll and let motion settle
+    // while a poll commit also lands.
     rt.touch(1, TouchPhase::Moved, 140.0, 130.0, 0.032);
     rt.frame(1.0 / 60.0);
     assert!(
@@ -661,10 +661,11 @@ fn poll_commits_flush_immediately_on_proxy_focus_a11y_modal_live_region_and_moti
     );
     assert_eq!(
         throttle,
-        State::Holding {
-            due: t_scroll + SYNC_INTERVAL
+        State::Defer {
+            started_at: t_scroll
         }
     );
+    assert_eq!(throttle.deadline(), None);
 
     rt.touch(1, TouchPhase::Ended, 140.0, 130.0, 0.048);
     for _ in 0..360 {
@@ -807,7 +808,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
         "non-animated click must flush immediately"
     );
 
-    // 2. Layout spring animation arms `a11y_motion_active` and paces non-urgent commits.
+    // 2. Layout spring animation arms `a11y_motion_active` and defers non-urgent commits.
     rt.update(|s, tx| {
         s.width = 220.0;
         tx.motion(Spring::new(0.35, 0.0));
@@ -815,8 +816,9 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     rt.frame(1.0 / 60.0);
     assert!(rt.core().animating, "spring transition must be animating");
     assert!(rt.core().a11y_motion_active(), "spring animation must set motion_active");
-    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
-    assert_eq!(throttle, State::Cooldown { last_sync: t0 });
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
+    assert_eq!(throttle, State::Defer { started_at: t0 });
+    assert_eq!(throttle.deadline(), None);
 
     rt.update(|s, _| s.tag += 1);
     rt.frame(1.0 / 60.0);
@@ -824,9 +826,9 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16))
             .is_none(),
-        "non-urgent commit during active spring animation must be paced"
+        "non-urgent commit during active spring animation must stay deferred"
     );
-    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+    assert_eq!(throttle.deadline(), None);
 
     // 3. Urgent accessibility events flush at 0 ms even during active spring animation:
     //    focus move, editable-field typing & caret/selection move, live-text update, live-region

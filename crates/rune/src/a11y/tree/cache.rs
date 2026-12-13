@@ -87,6 +87,8 @@ pub(super) struct WalkCache {
     tail_anc: Vec<bool>,
     geom_hashes: Vec<u64>,
     node_flags: Vec<u16>,
+    child_shift: Vec<[f64; 2]>,
+    step1_flags: Vec<u8>,
     open: Vec<usize>,
     by_id: HashMap<NodeId, u32>,
     content: Vec<u64>,
@@ -159,6 +161,8 @@ impl WalkCache {
             + vec_bytes(&self.tail_anc)
             + vec_bytes(&self.geom_hashes)
             + vec_bytes(&self.node_flags)
+            + vec_bytes(&self.child_shift)
+            + vec_bytes(&self.step1_flags)
             + vec_bytes(&self.open)
             + self.by_id.capacity() * std::mem::size_of::<(NodeId, u32)>()
             + vec_bytes(&self.content)
@@ -216,6 +220,8 @@ impl WalkCache {
             clear_cap(v, max_n_cap);
         }
         clear_cap(&mut self.node_flags, max_n_cap);
+        clear_cap(&mut self.child_shift, max_n_cap);
+        clear_cap(&mut self.step1_flags, max_n_cap);
         clear_cap(&mut self.child_inh, max_n_cap);
         clear_cap(&mut self.open, 32);
         clear_cap(&mut self.content_stack, 32);
@@ -280,6 +286,10 @@ impl WalkCache {
         self.geom_hashes.reserve(n);
         self.node_flags.clear();
         self.node_flags.reserve(n);
+        self.child_shift.clear();
+        self.child_shift.reserve(n);
+        self.step1_flags.clear();
+        self.step1_flags.reserve(n);
         self.open.clear();
         self.by_id.clear();
         self.input_watch.clear();
@@ -296,8 +306,11 @@ impl WalkCache {
         len: usize,
         cur_slot: usize,
         root_up: u32,
+        new_shift: [f64; 2],
     ) -> CachedNode {
         let r = self.prev.nodes[o];
+        let old_shift = self.prev.node_shift[o];
+        let shift_delta = [new_shift[0] - old_shift[0], new_shift[1] - old_shift[1]];
         let (outer, old_ss, new_ss) = (
             r.outer_slot as usize,
             r.slots.0 as usize,
@@ -313,6 +326,10 @@ impl WalkCache {
             let mut copied = *s;
             copied.element = copied.element.map(|oe| i + (oe - o));
             copied.walk.slot = remap_slot(copied.walk.slot, outer, old_ss, new_ss, cur_slot);
+            copied.walk.shift = [
+                copied.walk.shift[0] + shift_delta[0],
+                copied.walk.shift[1] + shift_delta[1],
+            ];
             self.next.slots.push(copied);
             self.kid_prints.push(0);
             self.slot_is_new.push(false);
@@ -329,6 +346,10 @@ impl WalkCache {
         for &(old_elem, old_w) in &self.prev.scrollers[r.scrollers.range()] {
             let mut copied_w = old_w;
             copied_w.slot = remap_slot(copied_w.slot, outer, old_ss, new_ss, cur_slot);
+            copied_w.shift = [
+                copied_w.shift[0] + shift_delta[0],
+                copied_w.shift[1] + shift_delta[1],
+            ];
             self.next.scrollers.push((i + (old_elem - o), copied_w));
         }
         for &(old_elem, origin) in &self.prev.sticky[r.sticky.range()] {
@@ -352,6 +373,8 @@ impl WalkCache {
             rec.outer_slot =
                 remap_slot(rec.outer_slot as usize, outer, old_ss, new_ss, cur_slot) as u32;
             self.next.nodes[i + rel] = rec;
+            let os = self.prev.node_shift[o + rel];
+            self.next.node_shift[i + rel] = [os[0] + shift_delta[0], os[1] + shift_delta[1]];
         }
         r
     }
