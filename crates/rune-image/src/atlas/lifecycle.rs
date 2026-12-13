@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::{
     IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, IMAGE_PAGE_START_ROWS,
-    ImageAtlas, ImagePage, PAGE0_UNSHOWN_GRACE_FRAMES as UNSHOWN_GRACE_FRAMES, RelocatedSlot,
+    ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
 };
 
 impl ImageAtlas {

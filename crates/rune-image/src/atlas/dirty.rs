@@ -49,17 +49,17 @@ impl DirtyImages {
 impl ImageAtlas {
     /// Summarizes dirty image atlas writes pending upload for partial-damage planning.
     ///
-    /// Active pages that require a full upload, pre-uploaded adoption, or overflowed the per-page
-    /// dirty-rect bound emit a page-scoped [`DirtyAtlasRect`] covering `[0, 0, width, height]` on
-    /// `page_idx` so only `KIND_IMAGE` instances sampling that page are invalidated while already-
-    /// resident pages remain untouched. Append-only shelf height growth preserves `0..old_h`
-    /// texels and emits only the newly-written rectangles when bounded. Retired empty pages
+    /// Active pages that require a full upload, pre-uploaded adoption, shelf height growth
+    /// (`resized` — conservative because GPU row-copy preservation can fall back to full page
+    /// reconstruction when `COPY_SRC` is unavailable or a shared texture is busy), or overflowed
+    /// the per-page dirty-rect bound emit a page-scoped [`DirtyAtlasRect`] covering
+    /// `[0, 0, width, height]` on `page_idx` so only `KIND_IMAGE` instances sampling that page are
+    /// invalidated while already-resident pages remain untouched. Retired empty pages
     /// (`live_slots == 0`, inactive or truncated) are skipped because no live quad samples them
     /// and `Damage::plan` already diffs unmounted quads; full resets, clears, and in-place page
     /// reclaims (`dirty_whole`) still return [`DirtyImages::Whole`].
     #[doc(hidden)]
     pub fn dirty_images(&self) -> DirtyImages {
-        const MAX_GROW_PENDING_RECTS: usize = 64;
         if self.dirty_whole {
             return DirtyImages::Whole;
         }
@@ -74,7 +74,12 @@ impl ImageAtlas {
             if page.dirty.is_none() && !page.pending_adopt {
                 continue;
             }
-            if page.pending_adopt || page.full_upload || page.dirty_overflow {
+            if page.pending_adopt
+                || page.full_upload
+                || page.resized
+                || page.dirty_overflow
+                || page.dirty_rects.is_empty()
+            {
                 if page.width == 0 || page.height == 0 {
                     return DirtyImages::Whole;
                 }
@@ -84,40 +89,10 @@ impl ImageAtlas {
                     .push(DirtyAtlasRect { page: page_idx, rect: full, slot: full });
                 continue;
             }
-            if !page.dirty_rects.is_empty() {
-                let out = rects.get_or_insert_with(Vec::new);
-                for &(rect, slot) in &page.dirty_rects {
-                    out.push(DirtyAtlasRect { page: page_idx, rect, slot });
-                }
-                continue;
+            let out = rects.get_or_insert_with(Vec::new);
+            for &(rect, slot) in &page.dirty_rects {
+                out.push(DirtyAtlasRect { page: page_idx, rect, slot });
             }
-            if page.resized
-                && page.data().is_empty()
-                && !page.pending.is_empty()
-                && page.pending.len() <= MAX_GROW_PENDING_RECTS
-            {
-                let out = rects.get_or_insert_with(Vec::new);
-                let before = out.len();
-                for w in &page.pending {
-                    if w.w > 0 && w.h > 0 {
-                        out.push(DirtyAtlasRect {
-                            page: page_idx,
-                            rect: [w.x, w.y, w.w, w.h],
-                            slot: [w.slot_x, w.slot_y, w.slot_w, w.slot_h],
-                        });
-                    }
-                }
-                if out.len() > before {
-                    continue;
-                }
-            }
-            if page.width == 0 || page.height == 0 {
-                return DirtyImages::Whole;
-            }
-            let full = [0, 0, page.width, page.height];
-            rects
-                .get_or_insert_with(Vec::new)
-                .push(DirtyAtlasRect { page: page_idx, rect: full, slot: full });
         }
         match rects {
             Some(v) if !v.is_empty() => DirtyImages::Rects(v),

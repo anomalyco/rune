@@ -42,22 +42,23 @@ fn new_and_grown_active_pages_emit_page_scoped_dirty_rects() {
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
 
-    // 2. Append-only shelf growth on active page 0 (`resized == true`, `!full_upload`) emits only
-    //    the newly written rectangle so existing `0..old_h` slots on page 0 stay valid.
+    // 2. Growing active page 0 (`resized == true`) conservatively emits a page-scoped
+    //    DirtyAtlasRect covering `[0, 0, w0, h0_grown]` (not `DirtyImages::Whole`) so quads on
+    //    other pages remain untouched while fallback full-page GPU reconstruction stays sound.
     let tall = make_px(IMAGE_ATLAS_SIZE, 256, [0, 255, 0, 255]);
     let p0_grow = atlas.place(&tall, [IMAGE_ATLAS_SIZE as f32, 256.0]).expect("grow page 0");
     assert_eq!(p0_grow.page, 0);
     assert!(atlas.pages[0].height > h0, "page 0 should have grown");
     assert!(atlas.pages[0].resized);
-    assert!(!atlas.pages[0].full_upload);
+    let h0_grown = atlas.pages[0].height;
     assert_eq!(
         atlas.dirty_images(),
         DirtyImages::Rects(vec![DirtyAtlasRect {
             page: 0,
-            rect: p0_grow.rect,
-            slot: p0_grow.rect,
+            rect: [0, 0, w0, h0_grown],
+            slot: [0, 0, w0, h0_grown],
         }]),
-        "append-only shelf growth must emit only the newly written slot rect, not the full page",
+        "grown active page must emit a page-scoped DirtyAtlasRect, not DirtyImages::Whole",
     );
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
@@ -306,23 +307,13 @@ fn empty_middle_page_retirement_and_growth_fallbacks_preserve_partial_damage() {
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
     drain_dirty(&mut atlas);
 
-    // Append-only shelf growth falls back to `[0, 0, w, h]` when `dirty_overflow` or `full_upload`
-    // is set, and emits `dirty_rects` directly when present.
+    // Growing page 0 conservatively emits a page-scoped `[0, 0, w0, h0]` rect so fallback
+    // full-page GPU reconstruction never leaves stale pixels on page 0 while page 2 stays clean.
     let tall = make_px(IMAGE_ATLAS_SIZE, 256, [10, 20, 30, 255]);
     let grown = atlas.place(&tall, [IMAGE_ATLAS_SIZE as f32, 256.0]).unwrap();
     assert_eq!(grown.page, 0);
     assert!(atlas.pages[0].resized);
-    assert_eq!(
-        atlas.dirty_images(),
-        DirtyImages::Rects(vec![DirtyAtlasRect {
-            page: 0,
-            rect: grown.rect,
-            slot: grown.rect,
-        }]),
-    );
-
     let (w0, h0) = (atlas.pages[0].width, atlas.pages[0].height);
-    atlas.pages[0].dirty_overflow = true;
     assert_eq!(
         atlas.dirty_images(),
         DirtyImages::Rects(vec![DirtyAtlasRect {
@@ -331,24 +322,19 @@ fn empty_middle_page_retirement_and_growth_fallbacks_preserve_partial_damage() {
             slot: [0, 0, w0, h0],
         }]),
     );
-    atlas.pages[0].dirty_overflow = false;
-    atlas.pages[0].full_upload = true;
+    drain_dirty(&mut atlas);
+
+    // Subsequent in-place write on page 0 (no resize) emits only the exact slot rectangle.
+    p0_px.set(64, 64, [99, 11, 22, 255].repeat(64 * 64));
+    let updated = atlas.place(&p0_px, [64.0, 64.0]).unwrap();
+    assert_eq!(updated.page, 0);
+    assert!(!atlas.pages[0].resized);
     assert_eq!(
         atlas.dirty_images(),
         DirtyImages::Rects(vec![DirtyAtlasRect {
             page: 0,
-            rect: [0, 0, w0, h0],
-            slot: [0, 0, w0, h0],
-        }]),
-    );
-    atlas.pages[0].full_upload = false;
-    atlas.pages[0].dirty_rects.push((grown.rect, grown.rect));
-    assert_eq!(
-        atlas.dirty_images(),
-        DirtyImages::Rects(vec![DirtyAtlasRect {
-            page: 0,
-            rect: grown.rect,
-            slot: grown.rect,
+            rect: updated.rect,
+            slot: updated.rect,
         }]),
     );
 }

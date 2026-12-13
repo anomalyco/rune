@@ -75,7 +75,9 @@ impl RuntimeCore {
                 (s.x.offset, s.offset)
             });
         let Some(armed) = bridge.armed_pose_layer().copied() else {
-            if !bridge.contents.iter().any(|c| c.root_node == viewport_id) {
+            if !bridge.contents.iter().any(|c| c.root_node == viewport_id)
+                && !self.node_declares_retained_layer(viewport_id)
+            {
                 return Err(PoseRejectReason::NoArmedLayer);
             }
             let can_lazy_arm = bridge.contents.len() == 1
@@ -224,7 +226,7 @@ impl RuntimeCore {
         if !self.viewport_root_observers_clean(i, Some(f64::from(new_offset.y))) {
             return false;
         }
-        match self.structural_virtual_list_for_viewport(i) {
+        match self.structural_virtual_list_for_viewport_at(i, Some(new_offset.y)) {
             Ok(None) => {
                 coverage_allows_refill_arm(&content.painted_coverage, content.instances.len())
                     && content
@@ -274,6 +276,19 @@ impl RuntimeCore {
             return false;
         }
         true
+    }
+
+    /// Returns `true` when `viewport_id` declares a `.retained_layer(...)` (even if currently
+    /// in pass-through rather than present in `bridge.contents`).
+    #[inline]
+    pub(super) fn node_declares_retained_layer(&self, viewport_id: NodeId) -> bool {
+        self.tree
+            .node_index
+            .get(&viewport_id)
+            .and_then(|&vi| self.tree.nodes.get(vi))
+            .and_then(|n| n.cold.get())
+            .and_then(|c| c.retained_layer.as_deref())
+            .is_some()
     }
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,

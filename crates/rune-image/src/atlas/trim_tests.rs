@@ -398,9 +398,9 @@ fn page0_unshown_grace_keeps_slots_below_600_frames_and_evicts_at_600_with_clean
     assert_eq!(atlas.pages[0].shelves.used_rows(), 96);
 
     // 599 unshown frames keep cached page-0 `offscreen` resident; redrawing `flicker` resets its grace.
-    for unshown in 1..PAGE0_UNSHOWN_GRACE_FRAMES {
+    for unshown in 1..UNSHOWN_GRACE_FRAMES {
         atlas.place(&pinned, [32.0; 2]).unwrap();
-        if unshown == PAGE0_UNSHOWN_GRACE_FRAMES / 2 {
+        if unshown == UNSHOWN_GRACE_FRAMES / 2 {
             atlas.place(&flicker, [32.0; 2]).unwrap();
         }
         atlas.end_frame();
@@ -435,7 +435,7 @@ fn page0_unshown_grace_keeps_slots_below_600_frames_and_evicts_at_600_with_clean
     let solo = make_px(32, 32, [7, 8, 9, 255]);
     idle.place(&solo, [32.0; 2]).unwrap();
     idle.end_frame();
-    for _ in 1..PAGE0_UNSHOWN_GRACE_FRAMES {
+    for _ in 1..UNSHOWN_GRACE_FRAMES {
         idle.end_frame();
     }
     assert!(idle.has_slot(&solo, 0));
@@ -588,7 +588,7 @@ fn page0_held_slot_refreshed_via_hold_all_survives_past_600_frames() {
     atlas.end_frame();
 
     // Refresh `kept` solely through `hold_all` (PaintKeep replay) across >= 600 frames.
-    for _ in 0..=PAGE0_UNSHOWN_GRACE_FRAMES {
+    for _ in 0..=UNSHOWN_GRACE_FRAMES {
         assert!(atlas.hold_all(&[held_kept]), "held page-0 slot must stay valid on PaintKeep replay");
         atlas.end_frame();
     }
@@ -801,10 +801,10 @@ fn multipage_unshown_grace_keeps_live_slots_across_pages_and_releases_on_rest_an
     }
 
     // Switching away from tabs holding page-1 and page-2 attachments keeps live slots warm across
-    // pages `0..IMAGE_ATLAS_MAX_PAGES` for `PAGE0_UNSHOWN_GRACE_FRAMES - 1` unshown frames.
-    for unshown in 1..PAGE0_UNSHOWN_GRACE_FRAMES {
+    // pages `0..IMAGE_ATLAS_MAX_PAGES` for `UNSHOWN_GRACE_FRAMES - 1` unshown frames.
+    for unshown in 1..UNSHOWN_GRACE_FRAMES {
         assert_eq!(atlas.place(&icon0, [64.0; 2]), Some(p0));
-        if unshown == PAGE0_UNSHOWN_GRACE_FRAMES / 2 {
+        if unshown == UNSHOWN_GRACE_FRAMES / 2 {
             assert_eq!(
                 atlas.place(&attach1, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]),
                 Some(p1),

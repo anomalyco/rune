@@ -3,7 +3,7 @@
 
 use super::super::{
     IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, ImageAtlas, ImagePage,
-    PAGE0_UNSHOWN_GRACE_FRAMES as UNSHOWN_GRACE_FRAMES, RelocatedSlot,
+    RelocatedSlot, UNSHOWN_GRACE_FRAMES,
 };
 use crate::residency::{self, ResidencyEvent};
 

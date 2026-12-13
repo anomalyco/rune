@@ -68,7 +68,9 @@ impl RuntimeCore {
         let aim_offset = Vec2::new(sx as f32, aim_y as f32);
 
         let Some(armed) = bridge.armed_pose_layer().copied() else {
-            if !bridge.contents.iter().any(|c| c.root_node == viewport_id) {
+            if !bridge.contents.iter().any(|c| c.root_node == viewport_id)
+                && !self.node_declares_retained_layer(viewport_id)
+            {
                 return false;
             }
             let can_lazy_arm = bridge.contents.len() == 1
@@ -257,7 +259,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        match self.structural_virtual_list_for_viewport(vi) {
+        match self.structural_virtual_list_for_viewport_at(vi, Some(aim_offset.y)) {
             Ok(None) => {
                 super::virtual_window::coverage_allows_refill_arm(
                     &content.painted_coverage,

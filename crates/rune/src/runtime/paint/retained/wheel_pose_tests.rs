@@ -733,6 +733,7 @@ fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
         let list = col()
             .key("transcript")
             .w_full()
+            .growth(crate::GrowthSpec::default())
             .virtual_rows(
                 80,
                 30.0,
@@ -762,13 +763,11 @@ fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
     settle(&mut rt);
     assert_eq!(rt.scroll_pinned("chat-scroll"), Some(true));
     assert!(
-        !rt.core()
-            .paint
-            .present
-            .as_deref()
-            .unwrap()
-            .wants_lazy_pose_arm(),
+        rt.present_layer_content(RetainedLayerId(51)).is_some(),
+        "active retained layer must be captured while pinned at stick_bottom",
     );
+    let b = rt.core().paint.present.as_deref().unwrap();
+    assert!(b.has_active_layers() && b.armed_pose_layer().is_none() && !b.wants_lazy_pose_arm());
 
     rt.wheel_event(
         WheelEvent::new(0.0, 120.0)
@@ -800,6 +799,8 @@ fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
         .unwrap()
         .contents
         .clear();
+    let bp = rt_pass.core().paint.present.as_deref().unwrap();
+    assert!(!bp.has_active_layers() && bp.armed_pose_layer().is_none() && !bp.wants_lazy_pose_arm());
     rt_pass.wheel_event(
         WheelEvent::new(0.0, 120.0)
             .at(100.0, 80.0)
