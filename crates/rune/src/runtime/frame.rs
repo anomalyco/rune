@@ -162,6 +162,23 @@ impl RuntimeCore {
         self.commit.dirty = true;
     }
 
+    /// Enables recording `Tracked` and `Selector` reads during each committing root `view()`
+    /// rebuild so shared-state web islands skip unrelated mutations without a manual selector.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn enable_view_reads(&mut self) {
+        self.commit.record_view_reads = true;
+    }
+
+    /// Whether the last committing root `view()` recorded at least one `Tracked` cell or
+    /// `Selector` dependency and every recorded dependency still holds.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn view_reads_unchanged(&self) -> bool {
+        self.commit
+            .view_reads
+            .as_ref()
+            .is_some_and(|reads| reads.has_tracked() && reads.hold())
+    }
+
     /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
     /// runtime instances when GPU-backed outlines had to reset.
     pub(crate) fn invalidate_text_atlas(&mut self) {

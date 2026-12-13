@@ -386,6 +386,7 @@ impl<S: 'static> TypedWebApp<S> {
         let on_quit = app.on_quit;
         let on_rest = app.on_rest;
         let on_active_trim = app.on_active_trim;
+        let redraw_key = app.redraw_key.take();
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
             let observability = crate::frame::stage::new_host_observability(app.observability.take(), window_key.as_deref());
@@ -429,7 +430,8 @@ impl<S: 'static> TypedWebApp<S> {
                 )
                 .with_on_quit(on_quit)
                 .with_on_rest(on_rest)
-                .with_on_active_trim(on_active_trim);
+                .with_on_active_trim(on_active_trim)
+                .with_redraw_key(redraw_key);
                 Box::new(SharedWebApp {
                     rt: shared_rt,
                     shared_core,

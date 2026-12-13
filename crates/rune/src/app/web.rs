@@ -202,6 +202,23 @@ impl<S: 'static> App<S> {
         handle
     }
 
+    /// On web, redraw the primary canvas on shared-state changes only when the hashed value
+    /// returned by `f` changes (selector-style, matching [`WebIsland::redraw_when`]).
+    ///
+    /// When configured, mutations to shared state `S` from [`AppHandle::update`] or sibling
+    /// islands skip invalidating and redrawing the primary canvas whenever `f(&S)` hashes to the
+    /// same value it had at the primary canvas's last committed frame. Local input, resizes,
+    /// animations, `Tx` requests, and explicit wakes still redraw normally. When unset, any
+    /// shared-state mutation re-evaluates the view and skips presentation when the drawn frame is
+    /// unchanged. Ignored on native.
+    pub fn redraw_when<K: std::hash::Hash>(
+        mut self,
+        f: impl Fn(&S) -> K + Send + 'static,
+    ) -> Self {
+        self.redraw_key = Some(Box::new(move |s| crate::memo::hash_of(&f(s))));
+        self
+    }
+
     /// Mount onto an existing `<canvas id="…">` in the web document instead of appending a
     /// full-viewport canvas and locking `document.body`. The canvas sits inline in the page at
     /// its parent's width: pair with [`Self::fit_content_height`] to embed a Rune view in a

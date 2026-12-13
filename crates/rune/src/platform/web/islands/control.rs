@@ -74,6 +74,7 @@ impl IslandManager {
             if slot.control.take_redraw_requested() {
                 if let Some(r) = &mut *slot.running.borrow_mut() {
                     r.frame_touch.mark_full();
+                    r.last_presented = None;
                     r.note_redraw_requested();
                 }
                 slot.window.request_redraw();

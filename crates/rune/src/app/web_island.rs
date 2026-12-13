@@ -11,6 +11,8 @@ static NEXT_ISLAND_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type OnIslandReady = Box<dyn FnMut(&crate::WindowHandle) + Send>;
 pub(crate) type OnIslandFrameDrawn<S> = Box<dyn FnMut(&crate::Runtime<S>) + Send>;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) type RedrawKey<S> = Box<dyn Fn(&S) -> u64 + Send>;
 
 pub(crate) struct IslandControl {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -178,6 +180,7 @@ pub struct WebIsland<S: 'static> {
     pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_ready: Option<OnIslandReady>,
     pub(crate) on_frame_drawn: Option<OnIslandFrameDrawn<S>>,
+    pub(crate) redraw_key: Option<RedrawKey<S>>,
 }
 
 impl<S: 'static> WebIsland<S> {
@@ -198,6 +201,7 @@ impl<S: 'static> WebIsland<S> {
             on_focus_exit: None,
             on_ready: None,
             on_frame_drawn: None,
+            redraw_key: None,
         }
     }
 
@@ -283,6 +287,23 @@ impl<S: 'static> WebIsland<S> {
     /// [`crate::App::on_frame_drawn`].
     pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<S>) + Send + 'static) -> Self {
         self.on_frame_drawn = Some(Box::new(f));
+        self
+    }
+
+    /// Redraw this island on shared-state changes only when the hashed value returned by `f`
+    /// changes (selector-style).
+    ///
+    /// When configured, mutations to shared state `S` from sibling islands or
+    /// [`crate::AppHandle::update`] skip invalidating and redrawing this island whenever `f(&S)`
+    /// hashes to the same value it had at this island's last committed frame. Local input,
+    /// resizes, animations, and explicit [`IslandHandle::request_redraw`] calls still redraw
+    /// normally. When unset, any shared-state mutation re-evaluates the view and skips
+    /// presentation when the drawn frame is unchanged.
+    pub fn redraw_when<K: std::hash::Hash>(
+        mut self,
+        f: impl Fn(&S) -> K + Send + 'static,
+    ) -> Self {
+        self.redraw_key = Some(Box::new(move |s| crate::memo::hash_of(&f(s))));
         self
     }
 }

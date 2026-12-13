@@ -207,6 +207,11 @@ pub(crate) struct CommitState {
     feedback: layout_read::Feedback,
     /// Opt-in per-window panic recovery state (`App::recover_panics`).
     pub(crate) panic: panic_recovery::PanicRecovery,
+    /// When true, each committing root `view()` records its `Tracked` / `Selector` reads into
+    /// `view_reads` so shared-state web islands skip unrelated mutations automatically.
+    pub(in crate::runtime) record_view_reads: bool,
+    /// `Tracked` / `Selector` reads recorded during the last committing root `view()` rebuild.
+    pub(in crate::runtime) view_reads: Option<crate::memo::Reads>,
 }
 
 impl CommitState {
@@ -257,6 +262,8 @@ impl CommitState {
             mounted_gen: 0,
             feedback: Default::default(),
             panic: Default::default(),
+            record_view_reads: false,
+            view_reads: None,
             #[cfg(debug_assertions)]
             last_commit_clock: f64::NEG_INFINITY,
         }
