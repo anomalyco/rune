@@ -443,3 +443,142 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
     assert!(renderer.release_damage_retained());
     assert_eq!(renderer.retained_damage_residency(), None);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let has_base_vertex = adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::BASE_VERTEX);
+    let Ok((device, queue)) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let size = (64u32, 64u32);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let blit_pipe = super::super::Blit::new(&device, format);
+    let tb_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scroll-transition-tb-only"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let tb_view = tb_tex.create_view(&Default::default());
+    let tb_blit_bind = Some(blit_pipe.bind(&device, &tb_view));
+    let tb_retained = super::super::Retained {
+        texture: tb_tex.into(),
+        view: tb_view,
+        view_format: format,
+        blit_bind: tb_blit_bind,
+        hazards: Default::default(),
+        scroll_back: None,
+    };
+    let copy_spec = super::super::RetainedSpec { size, format, view_format: format, needs_blit: false };
+    let blit_spec = super::super::RetainedSpec { size, format, view_format: format, needs_blit: true };
+    // Non-scroll copy restore still reuses a TEXTURE_BINDING texture, while scroll-blit requires
+    // COPY_DST so ping-pong copies reallocate cleanly instead of failing closed every frame.
+    assert!(tb_retained.matches(copy_spec));
+    assert!(tb_retained.matches_scroll(blit_spec));
+    assert!(!tb_retained.matches_scroll(copy_spec));
+
+    if !has_base_vertex {
+        return;
+    }
+
+    let mut renderer = crate::Renderer::new(&device, format);
+    let mut atlas = rune_text::Atlas::new();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scroll-transition-dst"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let clear = [0.1, 0.1, 0.12, 1.0];
+    let blit = ScrollBlit { src_x: 0, src_y: 8, dst_x: 0, dst_y: 0, width: 64, height: 56 };
+    let strip = [[0u32, 56, 64, 8]];
+    let insts: Vec<crate::Instance> = vec![crate::Instance {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        fill: clear,
+        params: [0.0, crate::KIND_RECT, 0.0, 1.0],
+        clip: crate::NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    }];
+
+    let mut run = |copy_dst: bool| {
+        assert!(renderer.arm_damage_scroll_culled(
+            &device, &queue, &insts, blit, &strip, clear, size, format, copy_dst,
+        ));
+        renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target_view, clear);
+        let (path, restore) = {
+            let d = super::super::lock(&renderer.damage);
+            (d.last_scroll_blit.path(), d.last_restore.get())
+        };
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&queue, enc);
+        (drawn, path, restore)
+    };
+
+    // Establish live render-pass ScrollBlit (copy_dst = false).
+    assert_eq!(run(false).0, Ok(crate::KeptDraw::Whole));
+    assert_eq!(run(false).0, Ok(crate::KeptDraw::Whole));
+    assert_eq!(
+        run(false),
+        (
+            Ok(crate::KeptDraw::Partial),
+            Some(ScrollBlitPath::RenderPass),
+            Some(super::super::restore::RestorePath::Blit),
+        ),
+    );
+
+    // Switch copy_dst = false -> true at unchanged geometry: one Whole reallocation catches up
+    // into a COPY_DST-capable Retained, then the very next frame executes ScrollBlitPath::Copy.
+    let (d_up, _, r_up) = run(true);
+    assert_eq!(d_up, Ok(crate::KeptDraw::Whole));
+    assert_eq!(r_up, Some(super::super::restore::RestorePath::Copy));
+    assert_eq!(
+        run(true),
+        (
+            Ok(crate::KeptDraw::Partial),
+            Some(ScrollBlitPath::Copy),
+            Some(super::super::restore::RestorePath::Copy),
+        ),
+    );
+
+    // Switch back copy_dst = true -> false at unchanged geometry: reallocates TEXTURE_BINDING
+    // Retained once, then resumes ScrollBlitPath::RenderPass.
+    let (d_dn, _, r_dn) = run(false);
+    assert_eq!(d_dn, Ok(crate::KeptDraw::Whole));
+    assert_eq!(r_dn, Some(super::super::restore::RestorePath::Blit));
+    assert_eq!(
+        run(false),
+        (
+            Ok(crate::KeptDraw::Partial),
+            Some(ScrollBlitPath::RenderPass),
+            Some(super::super::restore::RestorePath::Blit),
+        ),
+    );
+}

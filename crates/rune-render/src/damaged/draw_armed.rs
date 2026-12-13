@@ -5,13 +5,13 @@ use super::*;
 enum ScrollExec {
     Copy {
         blit: ScrollBlit,
-        back_texture: rune_staging::OwnedTexture,
+        back_texture: wgpu::Texture,
         back_view: wgpu::TextureView,
     },
     RenderPass {
         blit: ScrollBlit,
         shift_packed: u32,
-        back_texture: rune_staging::OwnedTexture,
+        back_texture: wgpu::Texture,
         back_view: wgpu::TextureView,
         back_blit_bind: wgpu::BindGroup,
         kept_offset_blit_bind: wgpu::BindGroup,
