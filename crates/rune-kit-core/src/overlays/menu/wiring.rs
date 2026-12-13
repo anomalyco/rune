@@ -5,9 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Color, El, Key, KeyEvent, Tx};
+use rune::{Color, El, Key, KeyEvent, Tx, TxHandler};
 
-use super::super::overlay::Modal;
 use super::{MenuEntry, aim};
 use crate::MenuCheckPlacement;
 
@@ -25,8 +24,14 @@ pub(super) type PressFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
 pub(super) type Bind<F> = Rc<dyn Fn(El, F) -> El>;
 /// Closers of every controlled submenu open in a menu, its nested submenus' included.
 pub(super) type Closers = Rc<[SetOpen]>;
-/// `Menu::on_close`'s dismissal, built once the menu knows which submenus to close with it.
-pub(super) type Dismiss = Box<dyn FnOnce(Closers) -> (El, Modal)>;
+/// `Menu::on_close`'s close callback, bound once the menu knows which submenus to close with it.
+pub(super) type Dismiss = Box<dyn FnOnce(Closers) -> TxHandler>;
+
+/// Keeps clicks on menu padding, separators, group labels and disabled items inside the surface
+/// instead of letting them fall through to a non-modal dismiss scrim beneath.
+pub(super) fn shield_surface(e: El) -> El {
+    e.hit().on_press(TxHandler::any(|tx| tx.live_only())).preserve_focus_on_press(true)
+}
 
 /// Closes the menu's open controlled submenus, so the next time it opens they start closed.
 pub(super) fn close_submenus(closers: &[SetOpen], s: &mut AnyState, tx: &mut Tx) {
