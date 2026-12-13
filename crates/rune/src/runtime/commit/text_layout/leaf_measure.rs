@@ -326,10 +326,22 @@ fn compute_layout_inner(
             }
             if known.height.is_none()
                 && !is_masked_secure
-                && !matches!(l, TextFlow::Custom(_))
                 && let Some(inp) = nodes[i].input.as_deref()
             {
-                lh = lh.max(placeholder_height(text, inp, spec, scale, w) / scale);
+                let is_secure = types::TreeState::node_is_secure_in(nodes, i);
+                let is_custom = matches!(l, TextFlow::Custom(_)) && !is_secure;
+                lh = lh.max(
+                    placeholder_height(
+                        text,
+                        inp,
+                        spec,
+                        scale,
+                        w,
+                        min_content,
+                        is_custom,
+                        is_secure,
+                    ) / scale,
+                );
             }
             Size {
                 width: known.width.unwrap_or(lw),
@@ -381,29 +393,112 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
     Size { width, height: known.height.unwrap_or(width / ratio) }
 }
 
+/// Shapes an uncached (`Keep::Secret`) Parley layout for a secure field's placeholder so
+/// intrinsic sizing matches `placeholder_options` without populating the shared layout cache.
+fn layout_secure_placeholder(
+    text: &mut TextSystem,
+    inp: &crate::el::InputSpec,
+    spec: &TextSpec,
+    style: crate::TextStyle,
+    scale: f32,
+    wrap: Option<f32>,
+    wraps: bool,
+) -> std::rc::Rc<parley::Layout<crate::text::Ink>> {
+    let align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
+    let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+    let dir = match spec.dir() {
+        crate::el::TextDir::ByteOrder => crate::el::TextDir::ByteOrder,
+        crate::el::TextDir::Fixed(f) if !own => crate::el::TextDir::Fixed(f),
+        crate::el::TextDir::Plaintext(Some(f)) if crate::Direction::of(&inp.placeholder).is_none() => {
+            crate::el::TextDir::Fixed(f)
+        }
+        _ => crate::el::TextDir::Auto,
+    };
+    let mut pl_input = spec.as_text_input_unkeyed(&inp.placeholder, style);
+    pl_input.blocks = &[];
+    pl_input.pills = &[];
+    pl_input.span_boxes = &[];
+    pl_input.inline_boxes = &[];
+    pl_input.line_widgets = &[];
+    pl_input.no_wrap_ranges = &[];
+    pl_input.span_styles = &[];
+    pl_input.line_layouts = &[];
+    pl_input.element_features = &[];
+    pl_input.text_indent = 0.0;
+    pl_input.hanging_indent = crate::text::HangingIndent::None;
+    pl_input.wrap_anywhere = false;
+    pl_input.pretty = false;
+    pl_input.total_fit = false;
+    pl_input.redacted = true;
+    pl_input.masked_display = false;
+    pl_input.by_line = false;
+    pl_input.by_paragraph = false;
+    pl_input.dir = dir;
+    text.layout_for_spec(&pl_input, scale, wrap, align)
+}
+
 /// Laid-out height (device px) of an empty multi-line field's placeholder at `width_pt`, matching
 /// `paint_text_field` (respecting `max_lines`, `line_height_mode`, and `Block::Code` vertical
 /// spacing). Returns `0.0` for single-line, non-empty, IME-composing, or placeholder-less fields.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn placeholder_height(
     text: &mut TextSystem,
     inp: &crate::el::InputSpec,
     spec: &TextSpec,
     scale: f32,
     width_pt: Option<f32>,
+    min_content: bool,
+    is_custom: bool,
+    is_secure: bool,
 ) -> f32 {
     if !measures_placeholder(inp) {
         return 0.0;
     }
     let wraps = placeholder_wraps(spec, inp);
+    let indent = if wraps { placeholder_indent(spec, scale) } else { 0.0 };
+    let style = inp.placeholder_style.unwrap_or(spec.style);
+    let secret = is_secure || spec.redacted;
+    if is_custom && !secret {
+        let pl_input = spec.as_text_input_unkeyed(&inp.placeholder, style);
+        let tw = if !wraps {
+            crate::text::TextWidth::MaxContent
+        } else if min_content {
+            crate::text::TextWidth::MinContent
+        } else if let Some(w_pt) = width_pt {
+            crate::text::TextWidth::AtMost((w_pt * scale - indent).max(0.0) / scale.max(1e-4))
+        } else {
+            crate::text::TextWidth::MaxContent
+        };
+        let pw = if wraps { plain_wrap(spec) } else { crate::text::PlainWrap::NoWrap };
+        let align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
+        if let Some(TextLayout::Custom(c)) =
+            text.try_layout_custom(&pl_input, tw, pw, align, spec.exact_lines, scale)
+        {
+            let h = c.clamped_height(
+                spec.max_lines as usize,
+                style,
+                scale,
+                spec.exact_lines,
+                spec.cold.line_height_mode,
+            );
+            return if spec.max_lines == 0 {
+                h + 2.0 * placeholder_vgap(spec, scale)
+            } else {
+                h
+            };
+        }
+    }
     let wrap = if wraps {
-        let indent = placeholder_indent(spec, scale);
         width_pt.map(|w| (w * scale - indent).max(0.0) + FIT_SLACK)
     } else {
         None
     };
-    let style = inp.placeholder_style.unwrap_or(spec.style);
-    let options = placeholder_options(spec, inp, wraps);
-    let l = text.layout_rich_with(&inp.placeholder, &[], style, scale, wrap, options);
+    let l = if secret {
+        layout_secure_placeholder(text, inp, spec, style, scale, wrap, wraps)
+    } else {
+        let options = placeholder_options(spec, inp, wraps);
+        text.layout_rich_with(&inp.placeholder, &[], style, scale, wrap, options)
+    };
     let h = clamped_style_height(&l, style, spec, scale);
     if spec.max_lines == 0 {
         h + 2.0 * placeholder_vgap(spec, scale)

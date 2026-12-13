@@ -1,0 +1,1 @@
+- **Custom text measurer multi-line placeholder sizing:** Empty multi-line text fields using a custom `TextMeasurer` (`TextFlow::Custom`) now measure their wrapped placeholder height during intrinsic layout (respecting `placeholder_font`, `max_lines`, `MinContent` probes, and keeping `.secure()` fields and subtrees bypassed from custom placeholder measurement) (Fixes #6943).
