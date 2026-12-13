@@ -539,3 +539,391 @@ fn non_modal_menu_inside_modal_dialog_respects_enclosing_modal_in_both_mount_ord
         assert!(!rt.state.dialog_open && rt.state.dialog_closes == 2, "shared={shared_layer}: second Escape closes dialog");
     }
 }
+
+#[test]
+fn non_modal_escape_restores_explicit_focus_return_while_focus_stayed_on_trigger() {
+    let mut rt = make_rt(NonModalApp {
+        open: false,
+        modal: Some(false),
+        return_to: Some("editor".into()),
+        ..Default::default()
+    });
+
+    // Open by clicking the trigger: non-modal menu leaves focus on the trigger (not inside menu).
+    click_key(&mut rt, "actions-btn");
+    assert!(rt.state.open, "trigger click must open non-modal menu");
+    assert_eq!(focused_key(&rt).as_deref(), Some("actions-btn"));
+
+    // Pressing Escape WITHOUT focusing any menu item first still restores explicit `focus_return`.
+    press_key(&mut rt, Key::Escape);
+    assert!(!rt.state.open && rt.state.closes == 1);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("editor"),
+        "Escape must restore explicit focus_return even when focus remained on trigger",
+    );
+    assert!(rt.state.editor.focused);
+
+    // An explicit `tx.focus(...)` inside `on_close_tx` takes precedence over `focus_return`.
+    struct OverrideApp {
+        open: bool,
+        editor: TextEdit,
+    }
+    fn override_view(s: &OverrideApp, _: &mut Cx<OverrideApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Button::new("Open")
+            .on_press(|s: &mut OverrideApp| s.open = !s.open)
+            .build(&k)
+            .key("open-btn");
+        let menu = Menu::new("ov")
+            .trigger(trigger)
+            .open(s.open)
+            .modal(false)
+            .focus_return("editor")
+            .on_close_tx(|s: &mut OverrideApp, tx| {
+                s.open = false;
+                tx.focus("other-btn", true);
+            })
+            .item(MenuItem::new("One").key("one"))
+            .build(&k, &mut layer);
+        let other = Button::new("Other").build(&k).key("other-btn");
+        let editor = text_input(&s.editor, TextStyle::new(13.0, 400.0))
+            .key("editor")
+            .size(180.0, 28.0)
+            .single_line()
+            .on_edit(|s: &mut OverrideApp| &mut s.editor);
+        root(col().padding(16.0).gap(12.0).child(row().gap(16.0).child(menu).child(other)).child(editor), layer)
+    }
+    let mut ov = Runtime::new(
+        OverrideApp { open: false, editor: TextEdit::default() },
+        override_view,
+        (480.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    ov.set_full_keyboard_access(true);
+    settle(&mut ov);
+    click_key(&mut ov, "open-btn");
+    assert!(ov.state.open);
+    press_key(&mut ov, Key::Escape);
+    assert!(!ov.state.open);
+    assert_eq!(focused_key(&ov).as_deref(), Some("other-btn"));
+}
+
+#[test]
+fn non_modal_context_menu_and_at_inside_modal_dialog_receive_input_in_both_mount_orders() {
+    use rune::PointerPress;
+
+    use crate::context_menu;
+
+    struct CtxDlgApp {
+        shared_layer: bool,
+        split_build: bool,
+        dialog_open: bool,
+        point: Option<PointerPress>,
+        dialog_closes: usize,
+        menu_closes: usize,
+        picked: Vec<String>,
+        dlg_sibling_hovered: bool,
+        dlg_sibling_clicks: usize,
+        page_outside_hovered: bool,
+    }
+
+    fn view(s: &CtxDlgApp, _: &mut Cx<CtxDlgApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut menu_layer = Vec::new();
+        let target = if s.shared_layer { &mut layer } else { &mut menu_layer };
+
+        let area = el()
+            .key("dlg-ctx-area")
+            .size(140.0, 80.0)
+            .hit()
+            .on_secondary_press(|s: &mut CtxDlgApp, p, _| s.point = Some(p));
+
+        let ctx_el = if s.split_build {
+            let trig = context_menu("dlg-ctx", area, s.point).build_trigger(&k);
+            context_menu("dlg-ctx", el(), s.point)
+                .modal(false)
+                .on_close(|s: &mut CtxDlgApp| {
+                    s.point = None;
+                    s.menu_closes += 1;
+                })
+                .item(MenuItem::new("Copy").key("dlg-ctx-copy").on_select(|s: &mut CtxDlgApp| {
+                    s.picked.push("copy".into());
+                    s.point = None;
+                }))
+                .build_overlay(&k, target);
+            trig
+        } else {
+            context_menu("dlg-ctx", area, s.point)
+                .modal(false)
+                .on_close(|s: &mut CtxDlgApp| {
+                    s.point = None;
+                    s.menu_closes += 1;
+                })
+                .item(MenuItem::new("Copy").key("dlg-ctx-copy").on_select(|s: &mut CtxDlgApp| {
+                    s.picked.push("copy".into());
+                    s.point = None;
+                }))
+                .build(&k, target)
+        };
+
+        let dlg_sibling = Button::new("Sibling")
+            .on_press(|s: &mut CtxDlgApp| s.dlg_sibling_clicks += 1)
+            .build(&k)
+            .key("dlg-ctx-sibling")
+            .on_hover_change(|s: &mut CtxDlgApp, inside, _| s.dlg_sibling_hovered = inside);
+
+        Dialog::new("dlg", "Canvas")
+            .open(s.dialog_open)
+            .width(420.0)
+            .height(300.0)
+            .click_outside(true)
+            .on_close(|s: &mut CtxDlgApp| {
+                s.dialog_open = false;
+                s.dialog_closes += 1;
+            })
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .child(row().gap(100.0).child(ctx_el).child(dlg_sibling)),
+            )
+            .build(&k, &mut layer);
+
+        if !s.shared_layer {
+            layer.extend(menu_layer);
+        }
+
+        let page_outside = Button::new("Outside")
+            .build(&k)
+            .key("page-outside")
+            .on_hover_change(|s: &mut CtxDlgApp, inside, _| s.page_outside_hovered = inside);
+        root(el().w_full().h_full().child(el().absolute(16.0, 16.0).child(page_outside)), layer)
+    }
+
+    for shared_layer in [false, true] {
+        for split_build in [false, true] {
+            let mut rt = Runtime::new(
+                CtxDlgApp {
+                    shared_layer,
+                    split_build,
+                    dialog_open: true,
+                    point: None,
+                    dialog_closes: 0,
+                    menu_closes: 0,
+                    picked: Vec::new(),
+                    dlg_sibling_hovered: false,
+                    dlg_sibling_clicks: 0,
+                    page_outside_hovered: false,
+                },
+                view,
+                (800.0, 600.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_full_keyboard_access(true);
+            settle(&mut rt);
+
+            // Right-click inside the dialog opens the non-modal context menu.
+            let area = el_rect(&rt, "dlg-ctx-area");
+            let (ax, ay) = (area[0] + 10.0, area[1] + 10.0);
+            rt.secondary_down(ax, ay);
+            rt.secondary_up(ax, ay);
+            settle(&mut rt);
+            assert!(rt.state.point.is_some(), "shared={shared_layer} split={split_build}: context menu opened");
+
+            // Hover passes through to sibling inside dialog, while outside-dialog control stays blocked.
+            let (sx, sy) = rt.find("dlg-ctx-sibling").unwrap();
+            rt.pointer_move(sx, sy);
+            settle(&mut rt);
+            assert!(rt.state.dlg_sibling_hovered, "shared={shared_layer} split={split_build}: dialog sibling hovers");
+
+            let (ox, oy) = rt.find("page-outside").unwrap();
+            rt.pointer_move(ox, oy);
+            settle(&mut rt);
+            assert!(!rt.state.page_outside_hovered, "shared={shared_layer} split={split_build}: page control blocked");
+
+            // Clicking the menu item inside the dialog fires `on_select` without closing the dialog.
+            click_key(&mut rt, "dlg-ctx-copy");
+            assert!(rt.state.point.is_none() && rt.state.dialog_open);
+            assert_eq!(rt.state.picked, ["copy"], "shared={shared_layer} split={split_build}");
+
+            // Re-open: clicking sibling inside dialog dismisses only the context menu (consumes click).
+            rt.secondary_down(ax, ay);
+            rt.secondary_up(ax, ay);
+            settle(&mut rt);
+            assert!(rt.state.point.is_some());
+            click_at(&mut rt, sx, sy);
+            assert!(
+                rt.state.point.is_none() && rt.state.dialog_open && rt.state.menu_closes == 1 && rt.state.dlg_sibling_clicks == 0,
+                "shared={shared_layer} split={split_build}: sibling click dismisses menu only",
+            );
+
+            // Re-open: Escape closes context menu first, second Escape closes dialog.
+            rt.secondary_down(ax, ay);
+            rt.secondary_up(ax, ay);
+            settle(&mut rt);
+            assert!(rt.state.point.is_some());
+            press_key(&mut rt, Key::Escape);
+            assert!(rt.state.point.is_none() && rt.state.dialog_open && rt.state.menu_closes == 2);
+            press_key(&mut rt, Key::Escape);
+            assert!(!rt.state.dialog_open && rt.state.dialog_closes == 1);
+        }
+    }
+}
+
+#[test]
+fn non_modal_modal_secondary_repost_retargets_outside_right_click_same_and_cross_frame() {
+    use rune::PointerPress;
+
+    use crate::context_menu;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        DefaultNone,
+        RepostFalse,
+        RepostTrueAfterClose,
+        RepostTrueBeforeClose,
+        RefuseClose,
+        InertB,
+    }
+
+    struct RepostApp {
+        mode: Mode,
+        point: Option<PointerPress>,
+        on: Option<&'static str>,
+        closes: usize,
+        b_hits: usize,
+    }
+
+    fn row_target(key: &'static str, y: f32, inert: bool) -> El {
+        let e = el().key(key).absolute(0.0, y).size(400.0, 40.0).on_secondary_press(
+            move |s: &mut RepostApp, p, _| {
+                s.point = Some(p);
+                s.on = Some(key);
+                if key == "b" {
+                    s.b_hits += 1;
+                }
+            },
+        );
+        if inert { e.inert() } else { e }
+    }
+
+    fn view(s: &RepostApp, _: &mut Cx<RepostApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = el()
+            .w_full()
+            .h_full()
+            .child(row_target("a", 0.0, false))
+            .child(row_target("b", 200.0, matches!(s.mode, Mode::InertB)));
+        let base = context_menu("ctx", trigger, s.point)
+            .modal(false)
+            .item(MenuItem::new("Open").key("ctx-open"));
+        let menu = match s.mode {
+            Mode::DefaultNone => base.on_close(|s: &mut RepostApp| {
+                s.point = None;
+                s.closes += 1;
+            }),
+            Mode::RepostFalse => base
+                .on_close(|s: &mut RepostApp| {
+                    s.point = None;
+                    s.closes += 1;
+                })
+                .modal_secondary_repost(false),
+            Mode::RepostTrueAfterClose => base
+                .on_close(|s: &mut RepostApp| {
+                    s.point = None;
+                    s.closes += 1;
+                })
+                .modal_secondary_repost(true),
+            Mode::RepostTrueBeforeClose | Mode::InertB => base
+                .modal_secondary_repost(true)
+                .on_close(|s: &mut RepostApp| {
+                    s.point = None;
+                    s.closes += 1;
+                }),
+            Mode::RefuseClose => base
+                .modal_secondary_repost(true)
+                .on_close(|s: &mut RepostApp| {
+                    s.closes += 1;
+                }),
+        };
+        let body = col().w_full().h_full().child(menu.build(&k, &mut layer));
+        root(body, layer)
+    }
+
+    for (mode, expect_repost) in [
+        (Mode::DefaultNone, false),
+        (Mode::RepostFalse, false),
+        (Mode::RepostTrueAfterClose, true),
+        (Mode::RepostTrueBeforeClose, true),
+    ] {
+        for cross_frame in [false, true] {
+            let mut rt = Runtime::new(
+                RepostApp { mode, point: None, on: None, closes: 0, b_hits: 0 },
+                view,
+                (400.0, 300.0),
+                Env::new(true, 1.0),
+            );
+            settle(&mut rt);
+
+            // Open on row A.
+            rt.secondary_down(20.0, 20.0);
+            rt.secondary_up(20.0, 20.0);
+            settle(&mut rt);
+            assert!(rt.state.point.is_some() && rt.state.on == Some("a"));
+
+            // Right-click row B while the non-modal context menu is open.
+            rt.secondary_down(20.0, 220.0);
+            if cross_frame {
+                rt.frame(1.0 / 60.0);
+                if expect_repost {
+                    assert!(rt.state.point.is_none() && rt.state.b_hits == 0, "repost waits for release");
+                }
+            }
+            rt.secondary_up(20.0, 220.0);
+            settle(&mut rt);
+            assert_eq!(rt.state.closes, 1, "dismissed ({mode:?}, cross={cross_frame})");
+            assert_eq!(rt.state.point.is_some(), expect_repost, "retargeted ({mode:?}, cross={cross_frame})");
+            assert_eq!(rt.state.b_hits, usize::from(expect_repost), "b_hits ({mode:?}, cross={cross_frame})");
+            assert_eq!(rt.state.on, Some(if expect_repost { "b" } else { "a" }));
+
+            // Dragging off row B before release drops the repost.
+            if expect_repost {
+                rt.secondary_down(20.0, 20.0);
+                if cross_frame {
+                    rt.frame(1.0 / 60.0);
+                }
+                rt.secondary_up(20.0, 120.0);
+                settle(&mut rt);
+                assert!(rt.state.point.is_none(), "drag-off must drop repost");
+                assert_eq!(rt.state.closes, 2);
+            }
+        }
+    }
+
+    // Guards: refused close and inert target drop the repost.
+    for mode in [Mode::RefuseClose, Mode::InertB] {
+        let mut rt = Runtime::new(
+            RepostApp {
+                mode,
+                point: Some(PointerPress { x: 20.0, y: 20.0 }),
+                on: Some("a"),
+                closes: 0,
+                b_hits: 0,
+            },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        rt.secondary_down(20.0, 220.0);
+        rt.secondary_up(20.0, 220.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.closes, 1, "guard ({mode:?})");
+        assert_eq!(rt.state.b_hits, 0, "guard must drop repost ({mode:?})");
+    }
+}

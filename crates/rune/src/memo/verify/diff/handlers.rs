@@ -429,6 +429,7 @@ fn diff_handlers_rare(
         hover_delay,
         hover_tracks_bounds,
         wheel_passes_below,
+        secondary_repost,
         on_pointer_move,
         pointer_lock,
         gestures,
@@ -480,6 +481,7 @@ fn diff_handlers_rare(
         && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.wheel_passes_below == *wheel_passes_below
+        && a.secondary_repost == *secondary_repost
         && a.drag_threshold == *drag_threshold
         && opt_f32_eq(a.click_slop, *click_slop)
         && a.touch_at_once == *touch_at_once

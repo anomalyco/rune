@@ -42,7 +42,8 @@ use super::popover::{anchored, fit_scroll_bar};
 use crate::{Kit, MenuCheckPlacement, headless};
 use wiring::{
     AnyState, Bind, Closers, Dismiss, HoverFn, KeyFn, Look, MenuStyle, RowHover, SetOpen,
-    close_submenus, open_submenus, plain, shield_surface, submenu_arrows,
+    close_submenus, note_trigger_built, open_submenus, plain, push_virtual_anchor, shield_surface,
+    submenu_arrows, trigger_built_this_commit,
 };
 
 /// A menu at a secondary-press position. Store the point from `El::on_secondary_press`
@@ -386,9 +387,10 @@ impl Menu {
     /// [`El::anchored_backdrop`](rune::El::anchored_backdrop) so pointer hover reaches adjacent
     /// triggers and controls beneath while outside clicks still dismiss and are consumed,
     /// enclosing outer modals and [`El::inert`](rune::El::inert) subtrees stay isolated,
-    /// `Escape` dismisses the menu and restores focus via [`Self::focus_return`], and
+    /// `Escape` dismisses the menu and restores focus via [`Self::focus_return`],
     /// [`Self::modal_wheel_outside`] maps to
-    /// [`El::wheel_dismiss_below`](rune::El::wheel_dismiss_below) on the scrim.
+    /// [`El::wheel_dismiss_below`](rune::El::wheel_dismiss_below) on the scrim, and
+    /// [`Self::modal_secondary_repost`] controls whether outside secondary presses repost beneath.
     ///
     /// May be called before or after [`Self::on_close`] / [`Self::on_close_tx`].
     ///
@@ -408,11 +410,11 @@ impl Menu {
     /// Override whether a secondary press (right-click) outside this open menu reposts to what
     /// lies beneath once the menu closes ([`El::modal_secondary_repost`](rune::El::modal_secondary_repost)).
     ///
-    /// When unset (the default), Rune follows the host platform's policy (dismiss and repost on
-    /// Windows; dismiss and swallow on macOS, Linux and web). Pass `true` for single-click
-    /// context-menu retargeting on Linux, macOS and web, or `false` to suppress reposting even on
-    /// Windows. Requires [`Self::on_close`] or [`Self::on_close_tx`] and applies to modal menus
-    /// (`modal(true)`, the default).
+    /// When unset (the default), modal menus follow the host platform's policy (dismiss and
+    /// repost on Windows; dismiss and swallow on macOS, Linux and web) while non-modal menus
+    /// (`modal(false)`) dismiss and swallow everywhere. Pass `true` for single-click
+    /// context-menu retargeting on every platform (including non-modal menus), or `false` to
+    /// suppress reposting even on Windows. Requires [`Self::on_close`] or [`Self::on_close_tx`].
     ///
     /// ```
     /// # extern crate rune_kit_core as rune_kit;
@@ -651,6 +653,9 @@ impl Menu {
     /// trigger sits inside a clipped or `rune::memo` subtree and overlays mount at the window root
     /// (matching [`crate::Combobox::build_trigger`]).
     pub fn build_trigger(mut self, _k: &Kit) -> El {
+        if self.trigger.is_some() || self.context {
+            note_trigger_built(&self.key);
+        }
         self.trigger_el()
     }
 
@@ -658,20 +663,43 @@ impl Menu {
     /// `{key}-trigger` unless positioned via [`Self::at`], with focus return), and any open
     /// submenus into `layer`. Does nothing while closed. Pair with [`Self::build_trigger`] using
     /// the same `key` (matching [`crate::Combobox::build_overlay`]).
-    pub fn build_overlay(mut self, k: &Kit, layer: &mut Vec<El>) {
+    pub fn build_overlay(self, k: &Kit, layer: &mut Vec<El>) {
+        self.build_overlay_inner(k, layer, false);
+    }
+
+    fn build_overlay_inner(mut self, k: &Kit, layer: &mut Vec<El>, trigger_mounted: bool) {
         if !self.open {
             return;
         }
         let anchor_key = trigger_key(&self.key);
+        let is_modal = self.modal;
+        let scope_key = (!is_modal
+            && (self.anchor_rect.is_some() || self.at.is_some())
+            && (trigger_mounted
+                || self.trigger.is_some()
+                || self.context
+                || trigger_built_this_commit(&self.key)
+                || rune::memo::window_layout_with(&anchor_key, |_| true).is_some()))
+            .then_some(anchor_key.as_str());
         let (placement, gutter, key) = match (self.anchor_rect, self.at) {
             (Some([x, y, w, h]), _) => {
                 let rect_key = [self.key.as_str(), "-anchor"].concat();
-                layer.push(el().key(rect_key.clone()).absolute(x, y).size(w, h).unmirrored().a11y_hidden());
+                push_virtual_anchor(
+                    layer,
+                    &self.key,
+                    scope_key,
+                    el().key(rect_key.clone()).absolute(x, y).size(w, h).unmirrored().a11y_hidden(),
+                );
                 (self.placement, self.gutter, rect_key)
             }
             (None, Some((x, y))) => {
                 let point = [self.key.as_str(), "-point"].concat();
-                layer.push(el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden());
+                push_virtual_anchor(
+                    layer,
+                    &self.key,
+                    scope_key,
+                    el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden(),
+                );
                 (Placement::BottomStart, 0.0, point)
             }
             (None, None) => (self.placement, self.gutter, anchor_key.clone()),
@@ -681,10 +709,10 @@ impl Menu {
         let mut open_subs = Vec::new();
         open_submenus(&self.entries, &mut open_subs);
         let tree: Closers = open_subs.into();
-        let is_modal = self.modal;
         let secondary_repost = self.secondary_repost;
         let dismiss = self.dismiss.take().map(|d| d(tree.clone()));
-        let return_to = self.focus_return.take().unwrap_or(anchor_key);
+        let explicit_focus_return = self.focus_return.take();
+        let return_to = explicit_focus_return.clone().unwrap_or(anchor_key);
         let wheel_outside = self.modal_wheel_outside;
         let boundary = self.boundary.take();
         let scrim = scrim_key(&self.key);
@@ -711,8 +739,18 @@ impl Menu {
                     if wheel_outside {
                         scrim_el = scrim_el.wheel_dismiss_below(true);
                     }
+                    if let Some(repost) = secondary_repost {
+                        scrim_el = scrim_el.modal_secondary_repost(repost);
+                    }
                     layer.push(scrim_el);
-                    shield_surface(surface).on_escape_handler(close)
+                    let escape_close = match explicit_focus_return {
+                        Some(target) => TxHandler::from_erased(move |s, tx| {
+                            close.call(s, tx);
+                            tx.return_focus(target.clone(), true);
+                        }),
+                        None => close,
+                    };
+                    shield_surface(surface).on_escape_handler(escape_close)
                 }
                 None => surface,
             };
@@ -732,8 +770,9 @@ impl Menu {
     }
 
     pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let has_trigger = self.trigger.is_some() || self.context;
         let trigger = self.trigger_el();
-        self.build_overlay(k, layer);
+        self.build_overlay_inner(k, layer, has_trigger);
         trigger
     }
 }
