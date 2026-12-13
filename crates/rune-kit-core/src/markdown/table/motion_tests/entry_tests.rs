@@ -189,3 +189,35 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
     assert!(!rt.animating);
     eprintln!("painted word travel: {samples:?} moving samples, max steps {max_step:?} pt");
 }
+
+#[test]
+fn a_reused_table_keeps_the_departing_wrap_until_a_mark_needs_line_boxes() {
+    type State = (f32, Option<String>);
+    fn view((width, marked): &State, cx: &mut Cx<State>) -> El {
+        if let Some(path) = marked {
+            cx.mark_texts([rune::runtime::TextMark::new(path.clone(), 0..3, "red")]);
+        }
+        col().w_full().child(col().w(*width).child(rune::memo("table", 0, || {
+            Markdown::new("| Item | Qty |\n|---|---|\n| red green blue yellow orange purple | 3 |\n")
+                .streaming(true).streaming_motion(true).scroll_wide(false)
+                .render(&MarkdownStyle::neutral(true).table_full_width(true))
+                .key("md")
+        })))
+    }
+    let mut rt = Runtime::new((154.0, None), view, (640.0, 480.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let cell = |rt: &Runtime<State>| by_suffix(rt, "/r0/c0/#0");
+    let before = cell(&rt);
+    let line = by_suffix(&rt, "/r0/c1/#0").text_size.unwrap()[1];
+    assert!(before.rect[3] > 2.5 * line);
+    rt.update(|s, tx| { tx.instant(); s.0 = 560.0; });
+    rt.frame(1.0 / 120.0);
+    let moving = cell(&rt);
+    assert!(moving.rect[3] < before.rect[3] && moving.rect[3] > 2.0 * line);
+    assert!((moving.text_size.unwrap()[1] - moving.rect[3]).abs() < 0.1, "lost the memo's departing layout");
+    rt.update(|s, tx| { tx.instant(); s.1 = Some(before.path); });
+    rt.frame(1.0 / 120.0);
+    let marked = cell(&rt);
+    let lines = marked.text_size.unwrap()[1] / line;
+    assert!((lines - lines.round()).abs() < 0.01, "the mark must follow real lines");
+}

@@ -466,6 +466,16 @@ impl RuntimeCore {
         let scale = self.env.scale;
         let mut wrapped = false;
         let mut inline_placed = false;
+        // A selection, caret or mark needs the same line boxes as hit testing.
+        // Rejoin normal live wrapping even if it appeared between commits.
+        if !self.motion.wrap_glides.is_empty() {
+            for i in self.selection_holder().into_iter()
+                .chain(self.selection_ranges().into_iter().map(|r| r.0))
+                .chain(self.mark_ranges().into_iter().map(|r| r.0))
+            {
+                self.motion.wrap_glides.remove(&self.tree.nodes[i].id);
+            }
+        }
         let Self { motion, tree, scene, text, commit, paint, .. } = self;
         motion.reflow_widths.retain(|&id, last| {
             let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else {

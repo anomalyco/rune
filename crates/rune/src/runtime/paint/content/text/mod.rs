@@ -108,7 +108,7 @@ impl RuntimeCore {
         let moving_outline = cover.is_none()
             && (scale_motion != ScaleMotion::Still
                 || rotated
-                || (self.text.outline_gliding() && subpx_glide));
+                || (self.text.outline_gliding() && (subpx_glide || self.motion.wrap_glides.contains_key(&node_id))));
         let place_masks = if has_grad || has_path {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false

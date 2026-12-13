@@ -222,7 +222,7 @@ pub(in crate::runtime) fn release_kept_layouts(
                 );
             } else {
                 for o in &mut old[oi..end] {
-                    if !o.vis.glide_wrap { o.set_text_layout(None); }
+                    if o.glide_layout().is_none() { o.set_text_layout(None); }
                 }
             }
             oi = end;
@@ -235,7 +235,7 @@ pub(in crate::runtime) fn release_kept_layouts(
         let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
         // A wrapped-label transition needs the actual previous break through
         // apply, even when the cache could otherwise re-break it in place.
-        let laid = if o.vis.glide_wrap && matches!(o.text_layout(), Some(TextLayout::Single(_))) {
+        let laid = if o.glide_layout().is_some() {
             None
         } else {
             o.take_text_layout()

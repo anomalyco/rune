@@ -19,11 +19,23 @@ impl RuntimeCore {
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         let text_str = spec.display_str(n.input.as_deref());
         let flow = laid.view();
-        let wrap = (!self.motion.wrap_glides.is_empty()).then(|| self.motion.wrap_glides.get(&n.id)).flatten();
-        // A growth card can be shorter than the row it is uncovering. Bring
-        // the ink in as it clears the edge rather than slicing through it.
-        let growing = clip[3] < leaf.y1 && (n.vis.glide_wrap || wrap.is_some())
-            && n.parent().is_some_and(|p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom.is_some());
+        let wrap = self.motion.wrap_glides.get(&n.id);
+        // Only a streaming growth edge uncovers whole lines. A nearer scroll
+        // viewport clips normally, even when it contains a growing table.
+        let growing = clip[3] < leaf.y1 && n.glide_layout().is_some()
+            && n.parent().is_some_and(|p| {
+                let Some(edge) = self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom else { return false };
+                if (edge - clip[3]).abs() <= 1.0 { return true; }
+                let mut parent = Some(p);
+                while let Some(j) = parent {
+                    let a = &self.tree.nodes[j];
+                    if let Some([inset, _]) = a.vis.growth_card {
+                        return (edge - inset * tk * s - clip[3]).abs() <= 1.0;
+                    }
+                    parent = a.parent();
+                }
+                false
+            });
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let has_fx = spec.has_glyph_effects();
         let text_grad = spec.cold.get().and_then(|c| c.text_gradient.as_deref()).filter(|g| !g.is_empty());
@@ -96,7 +108,7 @@ impl RuntimeCore {
             } else {
                 reveal
             };
-            let bytes = wrap.is_some() || piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
+            let bytes = growing || wrap.is_some() || piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
             let run_advance = match (n.run_layout.as_deref(), &spec.cold.advance_in) {
                 (Some(r), Some((_, at))) => r.x(*at).map(|x| (r, *at, x)),
                 _ => None,
@@ -112,7 +124,6 @@ impl RuntimeCore {
             let cache_eligible = scale_motion == ScaleMotion::Still
                 && glide_key.is_some()
                 && !bytes
-                && !growing
                 && !place_masks
                 && !has_fx
                 && !has_grad
@@ -369,7 +380,26 @@ impl RuntimeCore {
             let outer_culled = counter_cull.is_some();
             let base_exp = if cacheable { self.text.coverage_exponent(base) } else { 1.0 };
             let mut cached_ink: (u32, [f32; 4], f32) = (0, base, base_exp);
-            for q in if lands { &[][..] } else { &self.paint.glyph_scratch[..] } {
+            let glyphs = if lands { &[][..] } else { &self.paint.glyph_scratch[..] };
+            let mut lines = layout.lines();
+            let (mut line_end, mut next, mut clearance) = (0, 0, 1.0);
+            for (index, q) in glyphs.iter().enumerate() {
+                if growing && index == next {
+                    // One fade per moving line fragment, including its deepest
+                    // descender. Never reveal individual letters at different times.
+                    while line_end <= q.byte as usize {
+                        line_end = lines.next().map_or(usize::MAX, |l| l.text_range().end);
+                    }
+                    let dy = |g: &GlyphQuad| wrap.map_or(0.0, |w| w.offset(g.byte as usize)[1]);
+                    let mut bottom = f32::NEG_INFINITY;
+                    for g in &glyphs[index..] {
+                        if g.byte as usize >= line_end || dy(g) != dy(q) { break; }
+                        bottom = bottom.max(g.rect[1] + g.rect[3]);
+                        next += 1;
+                    }
+                    let edge = origin[1] + (bottom - r_origin[1]) * zoom;
+                    clearance = ((clip[3] - edge) / (s * tk * 4.0)).clamp(0.0, 1.0);
+                }
                 let [x0, y0] = if zoom == 1.0 && origin == r_origin { [q.rect[0], q.rect[1]] } else {
                     std::array::from_fn(|k| origin[k] + (q.rect[k] - r_origin[k]) * zoom)
                 };
@@ -420,7 +450,7 @@ impl RuntimeCore {
                 if let Some(c) = span_color(q.ink) {
                     override_color = Some(premul(c, o, srgb));
                 }
-                let mut reveal_a = if bytes {
+                let reveal_a = if bytes {
                     let cbyte = piece.content(q.byte as usize);
                     if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
                         override_color = Some(c);
@@ -446,11 +476,8 @@ impl RuntimeCore {
                 } else {
                     1.0
                 };
-                if growing {
-                    let clearance = clip[3] - y1;
-                    if clearance <= 0.0 { continue; }
-                    reveal_a *= (clearance / (s * tk * 4.0)).min(1.0);
-                }
+                if clearance <= 0.0 { continue; }
+                let reveal_a = reveal_a * clearance;
                 if q.color == 0
                     && override_color.is_none()
                     && let Some(sampler) = &grad_sampler

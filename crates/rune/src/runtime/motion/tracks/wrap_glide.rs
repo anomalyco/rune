@@ -15,68 +15,85 @@ pub(in crate::runtime) struct WrapGlide {
     remaining: [f32; 2],
 }
 
-fn clusters(l: &Layout<Ink>, mut visit: impl FnMut(usize, [f32; 2])) {
+impl Node {
+    /// Keep one eligibility check for saving, starting and retaining a glide.
+    /// Decorated and interactive runs need their real line boxes at every width.
+    pub(in crate::runtime) fn glide_layout(&self) -> Option<&Rc<Layout<Ink>>> {
+        if !self.has_text() || !self.vis.glide_wrap || self.input.is_some() || self.run_layout.is_some() { return None; }
+        let t = self.text_spec()?;
+        let c = &t.cold;
+        if !t.wrap || t.content_str().is_empty() || t.align != Align::Start || t.justify || t.redacted || t.truncate || t.max_lines != 0
+            || !t.spans.is_empty() || !c.links.is_empty() || !c.pills.is_empty() || !c.highlights.is_empty()
+            || !c.span_boxes.is_empty() || !c.span_styles.is_empty() || !c.text_decorations.is_empty()
+            || !c.double_strikes.is_empty() || !c.double_underlines.is_empty() || !c.overlines.is_empty()
+            || !c.line_fills.is_empty() || !c.strikes.is_empty() || !c.rings.is_empty() || !c.isolates.is_empty() || !c.replacements.is_empty()
+            || c.live.is_some() || t.has_glyph_effects() || t.has_text_gradient() || t.has_text_path()
+            || text_layout::needs_inline_placement(t)
+        {
+            return None;
+        }
+        self.text_layout()?.single().filter(|l| !l.is_rtl())
+    }
+}
+
+fn clusters(l: &Layout<Ink>, mut visit: impl FnMut(usize, [f32; 2]) -> bool) -> Option<usize> {
+    let mut count = 0;
     for line in l.lines() {
         let m = line.metrics();
         let mut x = m.offset;
         for run in line.runs() {
+            if run.is_rtl() { return None; }
             for cluster in run.visual_clusters() {
-                visit(cluster.text_range().start, [x, m.baseline]);
+                // Only whole clusters can be moved as one. A ligature that
+                // splits at a new break doesn't have a one-to-one mapping.
+                if !cluster.is_ligature_continuation() {
+                    if !visit(cluster.text_range().start, [x, m.baseline]) { return None; }
+                    count += 1;
+                }
                 x += cluster.advance();
             }
         }
     }
+    Some(count)
 }
 
 impl MotionState {
     pub(in crate::runtime) fn track_wrap(&mut self, n: &Node, old: Option<&Node>, frame: MRect, scale: f32) {
-        let Some(spec) = n.text_spec() else { return };
-        // Embedded children need real line boxes to follow, not just moving ink.
-        if n.input.is_some() || spec.redacted || spec.cold.live.is_some() || spec.max_lines != 0
-            || spec.truncate || n.run_layout.is_some() || text_layout::needs_inline_placement(spec)
-            || spec.has_glyph_effects() || spec.has_text_path()
-        {
-            self.wrap_glides.remove(&n.id);
-            return;
-        }
-        let Some(target) = n.text_layout().and_then(TextLayout::single) else {
-            self.wrap_glides.remove(&n.id);
-            return;
-        };
-        let end = [n.local.w, n.local.h];
-        if self.wrap_glides.get(&n.id).is_some_and(|g| g.end == end && Rc::ptr_eq(target, &g.target)) {
-            return;
-        }
         let prev = self.wrap_glides.remove(&n.id);
         let Some(old) = old else { return };
-        let Some(source) = prev.as_ref().map(|g| &g.target).or_else(|| old.text_layout()?.single()) else { return };
-        if old.text_spec().is_some_and(|before| !spec.content_str().starts_with(before.content_str())) { return; }
-        // Most labels stay on one line, flush with the same edge. They
-        // need neither a glyph track nor the live line breaker.
-        if prev.is_none() && source.len() == 1 && target.len() == 1
-            && source.get(0).map(|l| l.metrics().offset) == target.get(0).map(|l| l.metrics().offset)
-        {
+        let (Some(source), Some(target)) = (old.glide_layout(), n.glide_layout()) else { return };
+        let (Some(before), Some(spec)) = (old.text_spec(), n.text_spec()) else { return };
+        if before.content_str() != spec.content_str() || before.style != spec.style { return; }
+        let end = [n.local.w, n.local.h];
+        let prev = match prev.filter(|g| Rc::ptr_eq(source, &g.target)) {
+            Some(g) if g.matches(n) => {
+                self.wrap_glides.insert(n.id, g);
+                return;
+            }
+            g => g,
+        };
+        if prev.is_none() && source.len() == 1 && target.len() == 1 {
             self.reflow_widths.remove(&n.id);
             return;
         }
         let start = [frame.w, frame.h];
         let size = |l: &Layout<Ink>| [l.width() / scale, text_layout::clamped_height(l, spec, scale) / scale];
         let from_size = prev.as_ref().map_or_else(|| size(source), WrapGlide::size);
-        // A second commit can arrive during travel. Start each surviving cluster
-        // at its last painted position, not at the previous destination.
-        let mut delta = vec![[0.0; 2]; source.text_len().min(target.text_len())];
-        clusters(source, |at, xy| {
-            if let Some(d) = delta.get_mut(at) {
-                let shift = prev.as_ref().map_or([0.0; 2], |g| g.offset(at));
-                *d = [xy[0] + shift[0], xy[1] + shift[1]];
-            }
-        });
-        clusters(target, |at, xy| {
-            if let Some(d) = delta.get_mut(at) {
-                d[0] -= xy[0];
-                d[1] -= xy[1];
-            }
-        });
+        // Equal byte lengths alone don't guarantee equal cluster boundaries.
+        // Consume every source origin exactly once, starting at the last painted pose.
+        let mut delta = vec![[f32::NAN; 2]; source.text_len()];
+        let Some(count) = clusters(source, |at, xy| {
+            let shift = prev.as_ref().map_or([0.0; 2], |g| g.offset(at));
+            let Some(d) = delta.get_mut(at) else { return false };
+            *d = [xy[0] + shift[0], xy[1] + shift[1]];
+            true
+        }) else { return };
+        if clusters(target, |at, xy| {
+            let Some(d) = delta.get_mut(at) else { return false };
+            d[0] -= xy[0];
+            d[1] -= xy[1];
+            d[0].is_finite()
+        }) != Some(count) { return; }
         self.wrap_glides.insert(n.id, WrapGlide {
             target: target.clone(), delta: delta.into_boxed_slice(),
             start, end, from_size, to_size: size(target), remaining: [1.0; 2],
@@ -85,6 +102,10 @@ impl MotionState {
 }
 
 impl WrapGlide {
+    pub(in crate::runtime) fn matches(&self, n: &Node) -> bool {
+        self.end == [n.local.w, n.local.h] && n.glide_layout().is_some_and(|l| Rc::ptr_eq(l, &self.target))
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.delta)
     }
@@ -106,7 +127,7 @@ impl WrapGlide {
     }
 
     pub(in crate::runtime) fn offset(&self, at: usize) -> [f32; 2] {
-        self.delta.get(at).map_or([0.0; 2], |d| [d[0] * self.remaining[0], d[1] * self.remaining[1]])
+        self.delta.get(at).filter(|d| d[0].is_finite()).map_or([0.0; 2], |d| [d[0] * self.remaining[0], d[1] * self.remaining[1]])
     }
 
     pub(in crate::runtime) fn place(&self, quads: &mut [GlyphQuad], raster: f32) {
