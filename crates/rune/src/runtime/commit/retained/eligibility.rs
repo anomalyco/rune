@@ -1,7 +1,9 @@
 //! Subtree eligibility checks, bounds comparisons, and input-preserving node moves for
 //! isolated [`RetainedRegion`](crate::RetainedRegion) splices.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Weak;
 
 use crate::el::ElFlags;
 use crate::memo::retained::{EnvStamp, RetainedFallbackReason};
@@ -58,9 +60,76 @@ pub(super) fn has_interior_scrollport(nodes: &[Node], container_idx: usize, idx:
     false
 }
 
-pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
-    n.input.is_none()
-        && !n.ime_cursor()
+/// Identity of the sole currently focused, non-secure, non-composing `TextInput` permitted to
+/// survive an isolated `RetainedRegion` splice when its path and `TextEdit` model remain identical.
+#[derive(Clone)]
+pub(super) struct ExpectedFocusedInput {
+    pub(super) path: String,
+    pub(super) history: Weak<crate::edit::History>,
+}
+
+#[derive(Default)]
+struct SpliceFocusState {
+    by_region: HashMap<String, Option<ExpectedFocusedInput>>,
+    active_region: Option<String>,
+}
+
+thread_local! {
+    static SPLICE_FOCUS: RefCell<SpliceFocusState> = RefCell::new(SpliceFocusState::default());
+}
+
+pub(super) fn begin_splice_focus_plan() {
+    SPLICE_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.by_region.clear();
+        st.active_region = None;
+    });
+}
+
+pub(super) fn record_splice_focus_plan(
+    region_path: &str,
+    expected: Option<ExpectedFocusedInput>,
+) {
+    SPLICE_FOCUS.with(|cell| {
+        cell.borrow_mut()
+            .by_region
+            .insert(region_path.to_owned(), expected);
+    });
+}
+
+fn set_active_splice_region(region_path: &str) {
+    SPLICE_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.by_region.contains_key(region_path) {
+            st.active_region = Some(region_path.to_owned());
+        }
+    });
+}
+
+fn take_active_splice_focus() -> Option<(String, Option<ExpectedFocusedInput>)> {
+    SPLICE_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let path = st.active_region.take()?;
+        let expected = st.by_region.get(path.as_str()).cloned().flatten();
+        Some((path, expected))
+    })
+}
+
+fn matches_expected_focused_input(n: &Node) -> bool {
+    let Some(inp) = n.input.as_deref() else {
+        return false;
+    };
+    SPLICE_FOCUS.with(|cell| {
+        cell.borrow().by_region.values().any(|exp| {
+            exp.as_ref().is_some_and(|e| {
+                n.path.as_str() == e.path && inp.edit.matches_history(&e.history)
+            })
+        })
+    })
+}
+
+pub(super) fn node_base_spliceable(n: &Node) -> bool {
+    !n.ime_cursor()
         && !n.is_secure()
         && !n.has_portal_state()
         && n.handlers.get().is_none_or(|h| h.modal.is_none())
@@ -71,63 +140,160 @@ pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
         })
 }
 
-pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
-    el_splice_blocker_inner(el, false)
+pub(super) fn node_input_eligible(n: &Node) -> bool {
+    !n.is_secure()
+        && !n.in_secure()
+        && !n.focus.disabled
+        && !n.focus.opt_out
+        && !n.inert()
+        && !n.hidden()
+        && n.input.as_deref().is_some_and(|inp| {
+            inp.edit.focused && !inp.edit.is_secure() && !inp.edit.is_composing()
+        })
 }
 
-fn el_splice_blocker_inner(el: &El, has_interior_scroll: bool) -> Option<RetainedFallbackReason> {
-    let mut own_scroll = false;
-    if let Some(c) = el.cold.get() {
-        if c.retained.is_some() {
-            return Some(RetainedFallbackReason::NestedRetained);
+pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
+    if !node_base_spliceable(n) {
+        return false;
+    }
+    if n.input.is_some() {
+        return node_input_eligible(n) && matches_expected_focused_input(n);
+    }
+    true
+}
+
+pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
+    let active = take_active_splice_focus();
+    let (mut path_buf, expected) = match active {
+        Some((region_path, exp)) => (region_path, exp),
+        None => (String::new(), None),
+    };
+    let mut matched_expected = false;
+    if let Some(reason) = el_splice_blocker_inner(
+        el,
+        0,
+        false,
+        false,
+        &mut path_buf,
+        expected.as_ref(),
+        &mut matched_expected,
+    ) {
+        return Some(reason);
+    }
+    if expected.is_some() && !matched_expected {
+        return Some(RetainedFallbackReason::FocusOrIme);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn el_splice_blocker_inner(
+    el: &El,
+    child_idx: usize,
+    has_interior_scroll: bool,
+    ancestor_input_blocked: bool,
+    path_buf: &mut String,
+    expected: Option<&ExpectedFocusedInput>,
+    matched_expected: &mut bool,
+) -> Option<RetainedFallbackReason> {
+    let prev_len = path_buf.len();
+    if expected.is_some() {
+        super::super::path::push_segment(path_buf, el.key.as_deref(), child_idx);
+    }
+    let result = (|| {
+        let mut own_scroll = false;
+        let mut self_input_blocked =
+            ancestor_input_blocked || el.style.is_hidden() || el.flags.has(ElFlags::INERT);
+        if let Some(c) = el.cold.get() {
+            if c.retained.is_some() {
+                return Some(RetainedFallbackReason::NestedRetained);
+            }
+            self_input_blocked |= c.a11y.secure || c.focus.disabled;
+            if let Some(inp) = c.input.as_deref() {
+                let Some(exp) = expected else {
+                    return Some(RetainedFallbackReason::FocusOrIme);
+                };
+                if self_input_blocked
+                    || c.focus.opt_out
+                    || !inp.edit.focused
+                    || inp.edit.is_secure()
+                    || inp.edit.is_composing()
+                    || *matched_expected
+                    || path_buf.as_str() != exp.path
+                    || !inp.edit.matches_history(&exp.history)
+                {
+                    return Some(RetainedFallbackReason::FocusOrIme);
+                }
+                *matched_expected = true;
+            }
+            if c.a11y.secure
+                || c.above.is_some()
+                || c.portal.is_some()
+                || c.aspect_fit > 0.0
+                || c.matched.is_some()
+            {
+                return Some(RetainedFallbackReason::UnsupportedSubtree);
+            }
+            if (c.virtual_estimate.is_some() || c.virtual_rows.is_some()) && !has_interior_scroll {
+                return Some(RetainedFallbackReason::UnsupportedSubtree);
+            }
+            if expected.is_some() && (c.virtual_estimate.is_some() || c.virtual_rows.is_some() || c.virtual_items.is_some()) {
+                return Some(RetainedFallbackReason::FocusOrIme);
+            }
+            own_scroll = c.scroll.is_some();
         }
-        if c.input.is_some() {
+        if el.flags.has(ElFlags::IME_CURSOR) {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
-        if c.a11y.secure
-            || c.above.is_some()
-            || c.portal.is_some()
-            || c.aspect_fit > 0.0
-            || c.matched.is_some()
+        if el.text.as_ref().is_some_and(|t| t.redacted)
+            || el.handlers.get().is_some_and(|h| h.modal.is_some())
         {
             return Some(RetainedFallbackReason::UnsupportedSubtree);
         }
-        if (c.virtual_estimate.is_some() || c.virtual_rows.is_some()) && !has_interior_scroll {
-            return Some(RetainedFallbackReason::UnsupportedSubtree);
+        let child_scroll = has_interior_scroll || own_scroll;
+        let mut shared_len = 0usize;
+        if let Some(shared) = el.memo_children() {
+            if shared.has_retained {
+                return Some(RetainedFallbackReason::NestedRetained);
+            }
+            if shared.focused_input && expected.is_none() {
+                return Some(RetainedFallbackReason::FocusOrIme);
+            }
+            if shared.has_portal || shared.has_overlay_target {
+                return Some(RetainedFallbackReason::UnsupportedSubtree);
+            }
+            shared_len = shared.children.len();
+            for (idx, child) in shared.children.iter().enumerate() {
+                if let Some(reason) = el_splice_blocker_inner(
+                    child,
+                    idx,
+                    child_scroll,
+                    self_input_blocked,
+                    path_buf,
+                    expected,
+                    matched_expected,
+                ) {
+                    return Some(reason);
+                }
+            }
         }
-        own_scroll = c.scroll.is_some();
-    }
-    if el.flags.has(ElFlags::IME_CURSOR) {
-        return Some(RetainedFallbackReason::FocusOrIme);
-    }
-    if el.text.as_ref().is_some_and(|t| t.redacted)
-        || el.handlers.get().is_some_and(|h| h.modal.is_some())
-    {
-        return Some(RetainedFallbackReason::UnsupportedSubtree);
-    }
-    let child_scroll = has_interior_scroll || own_scroll;
-    if let Some(shared) = el.memo_children() {
-        if shared.has_retained {
-            return Some(RetainedFallbackReason::NestedRetained);
-        }
-        if shared.focused_input {
-            return Some(RetainedFallbackReason::FocusOrIme);
-        }
-        if shared.has_portal || shared.has_overlay_target {
-            return Some(RetainedFallbackReason::UnsupportedSubtree);
-        }
-        for child in &shared.children {
-            if let Some(reason) = el_splice_blocker_inner(child, child_scroll) {
+        for (idx, child) in el.children.iter().enumerate() {
+            if let Some(reason) = el_splice_blocker_inner(
+                child,
+                shared_len + idx,
+                child_scroll,
+                self_input_blocked,
+                path_buf,
+                expected,
+                matched_expected,
+            ) {
                 return Some(reason);
             }
         }
-    }
-    for child in &el.children {
-        if let Some(reason) = el_splice_blocker_inner(child, child_scroll) {
-            return Some(reason);
-        }
-    }
-    None
+        None
+    })();
+    path_buf.truncate(prev_len);
+    result
 }
 
 pub(super) fn repair_child_keys(
@@ -135,6 +301,7 @@ pub(super) fn repair_child_keys(
     parent_path: &str,
     key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) {
+    set_active_splice_region(parent_path);
     if crate::input::key_diagnostics::clean(child) {
         return;
     }
@@ -275,7 +442,15 @@ impl RuntimeCore {
         if self.host.content_sizing.fits_any() {
             return Some(RetainedFallbackReason::ContentSizingWindow);
         }
-        if self.kbd.focus_request.is_some() || self.kbd.pending_virtual_focus.is_some() {
+        if self.kbd.focus_request.is_some()
+            || self.kbd.pending_virtual_focus.is_some()
+            || (self.edit.ime_empty_preedit
+                && self
+                    .kbd
+                    .focus
+                    .path()
+                    .is_some_and(|p| self.commit.retained.enclosing_id(p).is_some()))
+        {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
         if self.commit.layout.live_count() != self.tree.nodes.len() {

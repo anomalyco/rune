@@ -112,10 +112,19 @@ impl RuntimeCore {
     /// Earliest pending post-`PoseOnly` overlay scrollbar fade-out deadline (`hold_until > now`)
     /// across all mounted `scroll_chrome` drivers (`None` when none are waiting).
     pub(in crate::runtime) fn earliest_chrome_hold_wake_at(&mut self, now: f64) -> Option<f64> {
-        let indices = self.node_lists().on_scroll_offset.clone();
-        indices
-            .into_iter()
-            .filter_map(|i| {
+        let commit_gen = self.commit.commit_gen();
+        let kept = if self.tree.fresh_node_lists(commit_gen).is_none() {
+            Some(self.node_lists())
+        } else {
+            None
+        };
+        let lists = kept
+            .as_deref()
+            .or_else(|| self.tree.fresh_node_lists(commit_gen))?;
+        lists
+            .on_scroll_offset
+            .iter()
+            .filter_map(|&i| {
                 self.tree
                     .nodes
                     .get(i)?

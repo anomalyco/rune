@@ -597,7 +597,9 @@ fn quiet_repaint_splice_under_tree_order_splices_zero_shift_and_refuses_shifting
     fresh1.frame(DT);
     assert_instances_bit_identical(&rt, &fresh1, "quiet zero-shift splice under tree_order");
 
-    // 2. Shifting quiet promotion (`delta != 0`) must fall back to full `self.build()`.
+    // 2. Variable-arity (`delta != 0`) promotion of unlifted `chart` (`paint_order == 0`)
+    //    splices cleanly in place under `last_build_tree_order` + `has_raise`, shifting later
+    //    `PaintRec::inst` spans by emitted offset.
     extra.set(true);
     rev.set(2);
     RuntimeCore::with_passive_shape_mode_in(
@@ -611,16 +613,55 @@ fn quiet_repaint_splice_under_tree_order_splices_zero_shift_and_refuses_shifting
     let build_before_shift = rt.core().tree.build_gen;
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(
-        !rt.core().last_repaint_spliced(),
-        "shifting quiet splice under tree_order must fall back to build()"
+        rt.core().last_repaint_spliced(),
+        "unlifted shifting quiet splice under tree_order + has_raise must splice in place"
     );
-    assert_eq!(rt.core().tree.build_gen, build_before_shift + 1);
+    assert_eq!(rt.core().tree.build_gen, build_before_shift);
 
     let (mut fresh2, fresh2_rev, fresh2_extra) = make();
     fresh2_extra.set(true);
     fresh2_rev.set(2);
     fresh2.frame(DT);
-    assert_instances_bit_identical(&rt, &fresh2, "quiet shifting fallback under tree_order");
+    assert_instances_bit_identical(&rt, &fresh2, "quiet shifting splice under tree_order");
+
+    // Subsequent copy frame keeps shifted `PaintRec` spans bit-identical to fresh build.
+    rt.frame(DT);
+    assert_instances_bit_identical(&rt, &fresh2, "post-shift copy frame under tree_order");
+
+    // 3. A raised / non-zero `paint_order` variable-arity shape leaf still declines to `build()`.
+    fn raised_view(s: &State, _: &mut Cx<State>) -> El {
+        let rev = Rc::clone(&s.rev);
+        let extra = Rc::clone(&s.extra_bar);
+        col()
+            .key("root")
+            .size(200.0, 100.0)
+            .fill(BG)
+            .child(
+                el().key("chart-ordered")
+                    .paint_order(1)
+                    .size(120.0, 24.0)
+                    .shape_with_rev(Rc::clone(&s.rev), move |[_w, h], _, sh| {
+                        let sh = sh.rect([0.0, 0.0, 12.0 + rev.get() as f32 * 4.0, h], BAR_A);
+                        if extra.get() { sh.rect([64.0, 0.0, 8.0, h], BAR_B) } else { sh }
+                    }),
+            )
+    }
+    let rev_r = Rc::new(Cell::new(0u64));
+    let extra_r = Rc::new(Cell::new(false));
+    let mut rt_r = Runtime::new(
+        State { rev: Rc::clone(&rev_r), extra_bar: Rc::clone(&extra_r) },
+        raised_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt_r.core_mut().set_paint_keep_force_copy(true);
+    rt_r.frame(0.0);
+    extra_r.set(true);
+    rev_r.set(1);
+    let b0 = rt_r.core().tree.build_gen;
+    assert!(rt_r.core_mut().repaint_dirty_versioned_shapes());
+    assert!(!rt_r.core().last_repaint_spliced(), "non-zero paint_order leaf must decline shift");
+    assert_eq!(rt_r.core().tree.build_gen, b0 + 1);
 }
 
 #[test]
@@ -709,16 +750,30 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
             "native_ca={native_ca}: zero-shift splice beside disjoint DotCycle must succeed"
         );
 
-        // Shifting (+1) splice BEFORE kept DotCycle must decline instead of desyncing `dot_cycles`.
+        // Shifting (+1) splice BEFORE disjoint kept DotCycle splices in place and shifts
+        // `PaintKeep::dot_cycles` cleanly so subsequent `keep_copy_dot_cycles` has zero drift.
         extra.set(true);
         rev.set(2);
         assert!(rt.core_mut().repaint_dirty_versioned_shapes());
         assert!(
-            !rt.core().last_repaint_spliced(),
-            "native_ca={native_ca}: shifting splice with kept DotCycle must fall back to build()"
+            rt.core().last_repaint_spliced(),
+            "native_ca={native_ca}: shifting splice before disjoint DotCycle must splice in place"
         );
+        let mut fresh = Runtime::new(
+            State { rev: Rc::new(Cell::new(2u64)), extra_bar: Rc::new(Cell::new(true)) },
+            view,
+            (180.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        fresh.set_system_reduced_motion(!native_ca);
+        fresh.core_mut().paint.set_native_dot_cycles(native_ca);
+        fresh.core_mut().set_paint_keep_force_copy(true);
+        fresh.frame(0.0);
+        assert_instances_bit_identical(&rt, &fresh, "shifting splice before kept DotCycle");
         // Subsequent copy frame exercises `keep_copy_dot_cycles` without underflow or drift.
         rt.frame(DT);
+        fresh.frame(DT);
+        assert_instances_bit_identical(&rt, &fresh, "post-shift copy frame with kept DotCycle");
     }
 }
 

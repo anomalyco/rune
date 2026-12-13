@@ -283,3 +283,187 @@ fn post_unchanged_loop_only_preserves_uploaded_baseline_paint() {
     assert_eq!(loop_proof2.base_paint, paint0);
     assert_eq!(loop_proof2.base_stream_gen, loop_proof1.next_stream_gen);
 }
+
+#[test]
+fn hold_promotion_splice_preserves_disjoint_interior_clean_spans() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use crate::el::PassiveShapeMode;
+    use crate::runtime::RuntimeCore;
+
+    struct HoldSpanScene {
+        head: LiveText,
+        rev: Rc<Cell<u64>>,
+        extra: Rc<Cell<bool>>,
+    }
+
+    fn view(s: &HoldSpanScene, _: &mut Cx<HoldSpanScene>) -> El {
+        let rev = Rc::clone(&s.rev);
+        let extra = Rc::clone(&s.extra);
+        let font = TextStyle::new(11.0, 400.0);
+        col()
+            .key("root")
+            .size(320.0, 640.0)
+            .fill(rgb(0.08, 0.09, 0.12))
+            .child(
+                text("h0")
+                    .key("early-dirty")
+                    .size(160.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.head),
+            )
+            .child(clean_block("mid-clean", 80))
+            .child(
+                el().key("tail-chart")
+                    .size(160.0, 24.0)
+                    .shape_with_rev(Rc::clone(&s.rev), move |[_w, h], _, sh| {
+                        let sh = sh
+                            .rect([0.0, 0.0, 16.0 + rev.get() as f32 * 4.0, h], rgb(0.9, 0.4, 0.2))
+                            .rect([64.0, 0.0, 12.0, h], rgb(0.2, 0.7, 0.9));
+                        if extra.get() {
+                            sh.rect([100.0, 0.0, 10.0, h], rgb(0.5, 0.8, 0.3))
+                        } else {
+                            sh
+                        }
+                    }),
+            )
+    }
+
+    let rev = Rc::new(Cell::new(0u64));
+    let extra = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        HoldSpanScene {
+            head: LiveText::new("h0"),
+            rev: Rc::clone(&rev),
+            extra: Rc::clone(&extra),
+        },
+        view,
+        (320.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let prev0 = rt.instances.clone();
+    let paint0 = rt.core().paint_count();
+    let proof0 = rt.core().upload_prefix_proof(false).expect("frame-0 proof");
+    rt.core_mut()
+        .note_upload_prefix_submitted(paint0, Some(proof0), prev0.len());
+
+    // Early LiveText change stops leading prefix (< 64) while 80-instance clean block certifies as
+    // an interior clean span during the Hold build; promoting the trailing shape_with_rev leaf
+    // (including variable-arity +1 shift) must preserve that disjoint interior clean span.
+    rt.state.head.set("h1");
+    extra.set(true);
+    rev.set(1);
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(1.0 / 60.0);
+        },
+    );
+    let hold_proof = rt
+        .core()
+        .upload_prefix_proof(false)
+        .expect("hold frame proof");
+    assert!(hold_proof.prefix_len < 64);
+    assert!(hold_proof.span_count >= 1);
+
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt.core().last_repaint_spliced());
+    let promoted = rt
+        .core()
+        .upload_prefix_proof(false)
+        .expect("promoted splice proof");
+    assert_eq!(promoted.base_stream_gen, proof0.next_stream_gen);
+    assert!(
+        promoted.span_count >= 1,
+        "promoted Hold splice must preserve disjoint clean_spans (got span_count=0)"
+    );
+    assert!(promoted.total_clean_instances() >= 64);
+    for &sp in promoted.clean_spans() {
+        assert!(same(
+            &rt.instances[sp.start as usize..sp.end as usize],
+            &prev0[sp.start as usize..sp.end as usize],
+        ));
+    }
+}
+
+#[test]
+fn retained_eligible_to_passthrough_transition_certifies_pre_slot_prefix() {
+    use crate::present::{RetainedLayerId, RetainedLayerSpec};
+
+    struct TransitionScene {
+        retained_on: bool,
+        tail: LiveText,
+    }
+
+    fn view(s: &TransitionScene, _: &mut Cx<TransitionScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let mut body = col()
+            .key("body-layer")
+            .size(200.0, 120.0)
+            .child(clean_block("inner-item", 20));
+        if s.retained_on {
+            body = body.retained_layer(RetainedLayerSpec::new(RetainedLayerId(9801)));
+        }
+        col()
+            .key("root")
+            .size(320.0, 640.0)
+            .fill(rgb(0.06, 0.07, 0.10))
+            .child(clean_block("lead-clean", 80))
+            .child(body)
+            .child(
+                text("t0")
+                    .key("tail")
+                    .size(160.0, 16.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        TransitionScene {
+            retained_on: true,
+            tail: LiveText::new("t0"),
+        },
+        view,
+        (320.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    assert!(rt.core().has_active_retained_layers());
+    let prev = rt.instances.clone();
+    let paint0 = rt.core().paint_count();
+    let proof0 = rt.core().upload_prefix_proof(false).expect("eligible proof");
+    rt.core_mut()
+        .note_upload_prefix_submitted(paint0, Some(proof0), prev.len());
+
+    // Transition Eligible -> Passthrough while keeping the 80-instance leading prefix intact.
+    rt.update(|s, tx| {
+        s.retained_on = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().has_active_retained_layers());
+    let exit_proof = rt
+        .core()
+        .upload_prefix_proof(false)
+        .expect("passthrough exit proof");
+    assert_eq!(exit_proof.base_stream_gen, proof0.next_stream_gen);
+    assert!(
+        exit_proof.prefix_len >= 64,
+        "Eligible -> Passthrough must certify unchanged pre-slot prefix (got {})",
+        exit_proof.prefix_len,
+    );
+    assert!(same(
+        &rt.instances[..exit_proof.prefix_len],
+        &prev[..exit_proof.prefix_len],
+    ));
+}

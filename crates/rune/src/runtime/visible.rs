@@ -253,19 +253,37 @@ impl RuntimeCore {
         let s = self.env.scale;
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
+        let retained_splices = self.commit.retained.stats.splices;
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
         let (top_bits, view_bits, vp_w_bits, scale_bits) =
             (top.to_bits(), view.to_bits(), self.viewport.0.to_bits(), s.to_bits());
         let mut entries = std::mem::take(&mut self.tree.report_gates.visible.entries);
-        let header_same = {
+        let mut cached_sig: Option<u64> = None;
+        let (header_same, retained_hit) = {
             let gate = &self.tree.report_gates.visible;
-            gate.active
-                && gate.commit_gen == commit_gen
-                && gate.nodes_gen == nodes_gen
+            let base_ok = gate.active
                 && gate.page_top_bits == top_bits
                 && gate.page_view_bits == view_bits
                 && gate.vp_w_bits == vp_w_bits
                 && gate.scale_bits == scale_bits
-                && entries.len() == observers.on_visible.len()
+                && entries.len() == observers.on_visible.len();
+            let exact_tree = gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen;
+            let retained = base_ok
+                && !exact_tree
+                && no_exiting
+                && gate.no_exiting
+                && commit_gen != gate.commit_gen
+                && commit_gen.wrapping_sub(gate.commit_gen)
+                    == retained_splices.wrapping_sub(gate.retained_splices)
+                && *cached_sig.get_or_insert_with(|| {
+                    layout_read::reports::observer_nodes_sig(
+                        &observers.on_visible,
+                        &self.tree.nodes,
+                        false,
+                    )
+                }) == gate.observer_sig;
+            (base_ok && (exact_tree || retained), retained)
         };
         let mut same = header_same;
         if header_same {
@@ -285,7 +303,13 @@ impl RuntimeCore {
             entries.extend(observers.on_visible.iter().map(|&i| self.visible_input_for(i, top)));
         }
         if same {
-            self.tree.report_gates.visible.entries = entries;
+            let gate = &mut self.tree.report_gates.visible;
+            if retained_hit {
+                gate.commit_gen = commit_gen;
+                gate.nodes_gen = nodes_gen;
+                gate.retained_splices = retained_splices;
+            }
+            gate.entries = entries;
             return false;
         }
         #[cfg(test)]
@@ -353,10 +377,16 @@ impl RuntimeCore {
             }
         }
         self.commit.set_visible_fired(seen, last);
+        let observer_sig = cached_sig.unwrap_or_else(|| {
+            layout_read::reports::observer_nodes_sig(&observers.on_visible, &self.tree.nodes, false)
+        });
         let gate = &mut self.tree.report_gates.visible;
         gate.active = true;
         gate.commit_gen = commit_gen;
         gate.nodes_gen = nodes_gen;
+        gate.retained_splices = retained_splices;
+        gate.no_exiting = no_exiting;
+        gate.observer_sig = observer_sig;
         gate.page_top_bits = top_bits;
         gate.page_view_bits = view_bits;
         gate.vp_w_bits = vp_w_bits;
