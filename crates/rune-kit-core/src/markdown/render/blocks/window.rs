@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::hash::Hash;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::rc::Rc;
 
 use rune::{El, col, el};
@@ -135,8 +135,8 @@ impl MirroredBlock {
             + cache::block_heap_bytes(b)
             + cache::block_map_heap_bytes(map)
             + local_sources.iter().map(cache::source_heap_bytes).sum::<usize>()
-            + local_sources.len() * size_of::<Source>()
-            + local_tasks.len() * size_of::<Option<(TaskState, usize)>>()
+            + size_of_val(local_sources)
+            + size_of_val(local_tasks)
             + key.len();
         Self {
             block: b.clone(), map: map.clone(), pre: retain_pre.then(|| pre.cloned()).flatten(),
