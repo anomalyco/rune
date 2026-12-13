@@ -10,7 +10,7 @@ use crate::app::QuitDecisionCallback;
 use crate::app::HandleQuitConsent;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::desktop::displays::VirtualDesktop;
-use crate::el::tx::QuitConsentTx;
+use crate::quit::QuitConsentTx;
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
 use crate::quit::request::{
@@ -386,29 +386,37 @@ impl WindowPool {
             return;
         };
         let mut deferred = false;
-        for w in &mut self.windows {
-            if w.finished() {
+        for i in 0..self.windows.len() {
+            if self.windows[i].finished() {
                 continue;
             }
-            let prev_shell = w.app.rt_mut().shell_request.take();
-            let prev_consent = w.app.rt_mut().take_quit_consent();
-            let resp = w.app.ask_quit_request(reason);
-            let hook_shell = w.app.rt_mut().shell_request.take();
-            let hook_consent = w.app.rt_mut().take_quit_consent();
-            w.app.rt_mut().shell_request = prev_shell;
-            if let Some(prev) = prev_consent {
-                w.app.rt_mut().quit_consent = Some(prev);
-            }
+            let (resp, hook_shell, hook_consent) = {
+                let w = &mut self.windows[i];
+                let prev_shell = w.app.rt_mut().shell_request.take();
+                let prev_consent = w.app.rt_mut().take_quit_consent();
+                let resp = w.app.ask_quit_request(reason);
+                let hook_shell = w.app.rt_mut().shell_request.take();
+                let hook_consent = w.app.rt_mut().take_quit_consent();
+                w.app.rt_mut().shell_request = prev_shell;
+                if let Some(prev) = prev_consent {
+                    w.app.rt_mut().quit_consent = Some(prev);
+                }
+                (resp, hook_shell, hook_consent)
+            };
+            let mut hook_called_quit = false;
             if let Some(shell @ (Shell::Quit | Shell::Relaunch)) = hook_shell {
+                hook_called_quit = true;
                 let after = shell.after().unwrap_or(After::Exit);
                 self.handle_programmatic_quit(after, now_t);
-                return;
+                if self.consent.state.asking().is_none() {
+                    return;
+                }
             }
             if matches!(hook_consent, Some(QuitConsentTx::Cancel)) {
                 self.cancel_quit();
                 return;
             }
-            if resp == Some(QuitResponse::Defer) {
+            if !hook_called_quit && resp == Some(QuitResponse::Defer) {
                 deferred = true;
                 break;
             }
@@ -437,11 +445,13 @@ impl WindowPool {
     ) {
         match consent {
             QuitConsentTx::Request { after, reason } => {
+                let has_hooks = self.has_quit_request_hooks();
+                let quitting = self.quitting();
                 let effects = consent_step(
                     &mut self.consent.state,
                     ConsentEvent::AppQuitRequested {
-                        has_hooks: self.has_quit_request_hooks(),
-                        quitting: self.quitting(),
+                        has_hooks,
+                        quitting,
                         reason,
                         action: ConsentAction::from_after(after),
                     },
@@ -464,12 +474,14 @@ impl WindowPool {
                 self.handle_tx_consent(QuitConsentTx::Request { after, reason }, now_t);
             }
             HandleQuitConsent::Handoff { reason, on_decision } => {
+                let has_hooks = self.has_quit_request_hooks();
+                let quitting = self.quitting();
                 let token = self.consent.register(on_decision);
                 let effects = consent_step(
                     &mut self.consent.state,
                     ConsentEvent::AppQuitRequested {
-                        has_hooks: self.has_quit_request_hooks(),
-                        quitting: self.quitting(),
+                        has_hooks,
+                        quitting,
                         reason,
                         action: ConsentAction::Handoff { token },
                     },
@@ -499,16 +511,19 @@ impl WindowPool {
         if self.quitting() {
             return;
         }
-        let Some(w) = self.windows.get_mut(slot) else {
-            return;
+        let keep_running = {
+            let Some(w) = self.windows.get_mut(slot) else {
+                return;
+            };
+            if !w.life.closes(w.keep_running, true) {
+                return;
+            }
+            if w.app.ask_close_request() == CloseResponse::Defer {
+                return;
+            }
+            w.keep_running
         };
-        if !w.life.closes(w.keep_running, true) {
-            return;
-        }
-        if w.app.ask_close_request() == CloseResponse::Defer {
-            return;
-        }
-        let is_last_main = !w.keep_running && self.live_main_windows() == 1;
+        let is_last_main = !keep_running && self.live_main_windows() == 1;
         if is_last_main && self.has_quit_request_hooks() {
             let effects = consent_step(
                 &mut self.consent.state,

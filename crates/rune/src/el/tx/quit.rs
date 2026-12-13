@@ -5,41 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::quit::QuitConsentTx;
 use crate::{QuitReason, Tx};
 
 use super::Shell;
-
-/// Consent-gated quit, relaunch, or cancellation asked from a handler or `poll` via [`Tx`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QuitConsentTx {
-    /// Ask live hosts' `App::on_quit_request` hooks before quitting or relaunching.
-    Request { after: crate::quit::After, reason: QuitReason },
-    /// Cancel a pending deferred quit or approved handoff (`Tx::cancel_quit`).
-    Cancel,
-}
-
-impl QuitConsentTx {
-    /// Folds a later handler's quit-consent request into this one: two `Request`s preserve the
-    /// stronger `After` (`Relaunch > Exit`) and higher-priority [`QuitReason`]
-    /// (`SessionEnd > Update > User > Unknown`); `Cancel` vs `Request` is last-call-wins.
-    pub(crate) const fn merge(self, next: Self) -> Self {
-        match (self, next) {
-            (
-                Self::Request { after: a1, reason: r1 },
-                Self::Request { after: a2, reason: r2 },
-            ) => {
-                let after = match (a1, a2) {
-                    (crate::quit::After::Relaunch, _) | (_, crate::quit::After::Relaunch) => {
-                        crate::quit::After::Relaunch
-                    }
-                    _ => crate::quit::After::Exit,
-                };
-                Self::Request { after, reason: r1.merge(r2) }
-            }
-            (_, other) => other,
-        }
-    }
-}
 
 impl Tx {
     /// Quit the app after this handler, whether or not it keeps running without a window. Every

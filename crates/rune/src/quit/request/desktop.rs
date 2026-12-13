@@ -46,16 +46,60 @@ pub(crate) fn register_callback(cb: DecisionCallback) -> ConsentToken {
     token
 }
 
+pub(crate) fn take_callback(token: ConsentToken) -> Option<DecisionCallback> {
+    let mut list = crate::sync::lock_unpoisoned(&CALLBACKS);
+    list.iter()
+        .position(|(t, _)| *t == token)
+        .map(|idx| list.swap_remove(idx).1)
+}
+
 pub(crate) fn resolve_callback(token: ConsentToken, allow: bool) {
-    let cb = {
-        let mut list = crate::sync::lock_unpoisoned(&CALLBACKS);
-        list.iter()
-            .position(|(t, _)| *t == token)
-            .map(|idx| list.swap_remove(idx).1)
-    };
-    if let Some(cb) = cb {
+    if let Some(cb) = take_callback(token) {
         cb(allow);
     }
+}
+
+/// Invokes cancelled/resolved user decision callbacks off an OS FFI stack (`WndProc` or
+/// `applicationShouldTerminate:`) on a detached thread inside `catch_unwind` so a slow or
+/// panicking callback can never block OS shutdown or unwind across FFI.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn resolve_callbacks_off_ffi(callbacks: Vec<(DecisionCallback, bool)>) {
+    if callbacks.is_empty() {
+        return;
+    }
+    let run = move || {
+        for (cb, allow) in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(allow)));
+        }
+    };
+    if std::thread::Builder::new()
+        .name("rune-quit-cancel".into())
+        .spawn(run)
+        .is_err()
+    {
+        // Extreme OS resource exhaustion during shutdown: never unwind across FFI.
+        eprintln!("rune: could not spawn quit-consent cancellation thread during OS session end");
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn on_os_session_end_off_ffi() -> bool {
+    let effects = send(ConsentEvent::OsSessionEnd);
+    let mut pending = Vec::new();
+    let mut schedule_mac = false;
+    for effect in effects {
+        match effect {
+            ConsentEffect::ResolveToken { token, allow } => {
+                if let Some(cb) = take_callback(token) {
+                    pending.push((cb, allow));
+                }
+            }
+            ConsentEffect::ScheduleMacReply => schedule_mac = true,
+            _ => {}
+        }
+    }
+    resolve_callbacks_off_ffi(pending);
+    schedule_mac
 }
 
 pub(crate) fn set_has_hooks(any: bool) {

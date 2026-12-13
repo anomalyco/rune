@@ -1,5 +1,7 @@
 //! Native and programmatic close requests and application quit hooks.
 
+use crate::window::DriverBridge;
+
 use super::{ActiveEventLoop, CloseDecision, Host, Life, Shell, WindowApp, close_request_core, quit_request_core};
 
 impl Host {
@@ -80,7 +82,9 @@ impl Host {
             event_loop.exiting(),
             reason,
         )?;
+        let hook_called_quit = matches!(self.app.rt().shell_request, Some(Shell::Quit | Shell::Relaunch));
         self.shell(event_loop);
+        let response = if hook_called_quit { crate::QuitResponse::Quit } else { response };
         if response == crate::QuitResponse::Defer
             && !self.life.finished()
             && !event_loop.exiting()
@@ -202,17 +206,17 @@ impl Host {
     pub(in crate::window::host::lifecycle) fn apply_tx_quit_consent(
         &mut self,
         event_loop: &ActiveEventLoop,
-        consent: crate::el::tx::QuitConsentTx,
+        consent: crate::quit::QuitConsentTx,
     ) {
         match consent {
-            crate::el::tx::QuitConsentTx::Request { after, reason } => {
+            crate::quit::QuitConsentTx::Request { after, reason } => {
                 if let Some((merged_reason, merged_after)) =
                     crate::quit::request_app_quit(reason, after)
                 {
                     self.quit_from_with_reason(event_loop, merged_after, merged_reason);
                 }
             }
-            crate::el::tx::QuitConsentTx::Cancel => {
+            crate::quit::QuitConsentTx::Cancel => {
                 crate::quit::cancel_quit();
             }
         }

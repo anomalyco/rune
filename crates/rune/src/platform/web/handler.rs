@@ -410,7 +410,7 @@ impl ApplicationHandler<Wake> for Browser {
                 let captured = r.frame_capture.receive_core(r.app.rt_mut());
                 let share_answered = r.app.rt_mut().take_share_answers();
                 newly_queued = r.app.take_queued_web_islands();
-                let requests = self.shared.take_window();
+                let mut requests = self.shared.take_window();
                 let color_changed = requests.color_scheme.is_some();
                 if let Some(scheme) = requests.color_scheme {
                     crate::window::set_app_color_scheme_state(scheme);
@@ -426,7 +426,7 @@ impl ApplicationHandler<Wake> for Browser {
                         needs_redraw = true;
                     }
                 } else {
-                    if let Some(consent) = requests.quit_consent {
+                    if let Some(consent) = requests.quit_consent.take() {
                         should_end |= r.apply_handle_quit_consent(consent);
                     }
                     warn_native_window(&requests);

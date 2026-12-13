@@ -35,7 +35,6 @@ mod window;
 pub(crate) use appearance::PreparedRequest;
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
 pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
-pub(crate) use quit::QuitConsentTx;
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};

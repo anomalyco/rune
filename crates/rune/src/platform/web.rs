@@ -516,10 +516,10 @@ impl Running {
             };
         }
         match consent {
-            Some(crate::el::tx::QuitConsentTx::Request { after, reason }) => {
+            Some(crate::quit::QuitConsentTx::Request { after, reason }) => {
                 self.quit_consent.request_quit(reason, after, &mut *self.app)
             }
-            Some(crate::el::tx::QuitConsentTx::Cancel) => {
+            Some(crate::quit::QuitConsentTx::Cancel) => {
                 self.quit_consent.cancel();
                 false
             }
@@ -543,6 +543,7 @@ impl Running {
 
     fn teardown_handles(mut self, mark_invisible: bool) {
         self.quit_consent.reset();
+        self.shared.close_host();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();
         self.shutdown_retained_present();
@@ -566,6 +567,7 @@ impl Browser {
             r.app.cancel_after_presented();
         }
         self.shared.quitting.store(true, Ordering::Release);
+        self.shared.close_host();
         event_loop.exit();
     }
 
@@ -606,7 +608,7 @@ impl Browser {
             let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
             r.app.covered_wake();
             r.commit_requests(window);
-            r.app.rt_mut().shell_request.take().is_some()
+            r.take_quit_or_consent()
         } else {
             false
         };

@@ -16,7 +16,7 @@ impl RuntimeCore {
 
     /// Takes and clears a pending consent-gated quit, relaunch, or cancel request.
     #[inline]
-    pub(crate) fn take_quit_consent(&mut self) -> Option<crate::el::tx::QuitConsentTx> {
+    pub(crate) fn take_quit_consent(&mut self) -> Option<crate::quit::QuitConsentTx> {
         self.quit_consent.take()
     }
 

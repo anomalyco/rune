@@ -254,7 +254,6 @@ impl SharedCore {
 
     /// Closes this core's queues and waker once its host finishes, dropping pending and later
     /// requests without clearing `window_error`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn close_host(&self) {
         self.closed.store(true, Ordering::Release);
         self.visible.store(false, Ordering::Release);

@@ -383,7 +383,9 @@ pub(super) fn run_headless_pool(
             if pool.capture != Some(bg) {
                 let step = if k == 0 || pool.windows[bg].opened_on_frame == Some(k) { 0.0 } else { dt };
                 let quitting = pool.quitting();
-                pool.windows[bg].step_background(step, real_t, scale, &desktop, quitting);
+                if pool.windows[bg].step_background(step, real_t, scale, &desktop, quitting) {
+                    pool.close_requested_at(bg, real_t);
+                }
             }
             bg += 1;
         }
@@ -438,7 +440,7 @@ pub(super) fn run_headless_pool(
             win.idle = state.idle;
             win.placed.clone_from(&state.placed);
             if pool.windows[cap].app.rt_mut().take_user_close_request() && !pool.quitting() {
-                pool.windows[cap].close_requested();
+                pool.close_requested_at(cap, real_t);
             }
             if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k))? {
                 state.early_place = Some(p);
@@ -455,7 +457,9 @@ pub(super) fn run_headless_pool(
                         && pool.windows[bg].app.rt().needs_commit()
                     {
                         let quitting = pool.quitting();
-                        pool.windows[bg].step_background(0.0, real_t, scale, &desktop, quitting);
+                        if pool.windows[bg].step_background(0.0, real_t, scale, &desktop, quitting) {
+                            pool.close_requested_at(bg, real_t);
+                        }
                         stepped = true;
                     }
                     bg += 1;

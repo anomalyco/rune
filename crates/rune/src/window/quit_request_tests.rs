@@ -333,7 +333,7 @@ fn quit_response_allow_alias_matches_quit_and_tx_handle_consent_queueing() {
     });
     assert_eq!(
         rt.core_mut().take_quit_consent(),
-        Some(crate::el::tx::QuitConsentTx::Request {
+        Some(crate::quit::QuitConsentTx::Request {
             after: After::Relaunch,
             reason: QuitReason::Update,
         }),
@@ -342,7 +342,7 @@ fn quit_response_allow_alias_matches_quit_and_tx_handle_consent_queueing() {
         tx.request_quit();
         tx.cancel_quit();
     });
-    assert_eq!(rt.core_mut().take_quit_consent(), Some(crate::el::tx::QuitConsentTx::Cancel));
+    assert_eq!(rt.core_mut().take_quit_consent(), Some(crate::quit::QuitConsentTx::Cancel));
 
     // AppHandle::request_quit_then fires false when superseded by another request_quit_then or cancel_quit,
     // and fires false immediately when the host has already closed.

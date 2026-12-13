@@ -401,15 +401,9 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             let merged = action.merge_resume(after);
             match merged {
                 Handoff { token } => {
-                    let mac_no = match mac {
-                        MacReply::Open => {
-                            out.push(ScheduleMacReply);
-                            PendingMacNo::Queued
-                        }
-                        MacReply::None => PendingMacNo::None,
-                    };
-                    *state = HandoffApproved { reason, mac_no };
-                    out.push(ResolveToken { token, allow: true });
+                    // Keep `Asking` active so remaining live hosts are still consulted before
+                    // approving the handoff.
+                    *state = Asking { reason, action: Handoff { token }, mac };
                     out.push(SuppressExit);
                 }
                 non_handoff => match mac {
@@ -432,10 +426,10 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
         (Deferred { reason, action, mac_no }, ProgrammaticQuit { after }) => {
             let merged = action.merge_resume(after);
             match merged {
-                Handoff { token } => {
+                Handoff { .. } | Relaunch => {
                     *state = Asking {
                         reason,
-                        action: Handoff { token },
+                        action: merged,
                         mac: mac_no.as_mac_reply(),
                     };
                     out.push(WakeLoop);

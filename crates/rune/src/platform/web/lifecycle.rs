@@ -161,15 +161,20 @@ impl WebQuitConsent {
         if let Some(prev) = prev_consent {
             app.rt_mut().quit_consent = Some(prev);
         }
+        let mut hook_called_quit = false;
         if let Some(shell @ (crate::el::Shell::Quit | crate::el::Shell::Relaunch)) = hook_shell {
+            hook_called_quit = true;
             let after = shell.after().unwrap_or(crate::quit::After::Exit);
-            return self.step_programmatic(after, app);
+            let exit_now = self.step_programmatic(after, app);
+            if self.state.asking().is_none() {
+                return exit_now;
+            }
         }
-        if matches!(hook_consent, Some(crate::el::tx::QuitConsentTx::Cancel)) {
+        if matches!(hook_consent, Some(crate::quit::QuitConsentTx::Cancel)) {
             self.cancel();
             return false;
         }
-        let allow = response != Some(crate::QuitResponse::Defer);
+        let allow = hook_called_quit || response != Some(crate::QuitResponse::Defer);
         let effects = step(&mut self.state, ConsentEvent::Decided { allow });
         self.apply_effects(effects, app)
     }

@@ -387,10 +387,24 @@ fn deferred_relaunch_upgrades_plain_quit_and_request_quit_into_relaunch() {
             mac: MacReply::None,
         },
     );
-    // Defer again, then resume via unconditional tx.quit() -> upgrades to ConsentAction::Relaunch!
+    // Defer again, then resume via unconditional tx.quit() -> MUST re-enter Asking { Relaunch }
+    // (with WakeLoop + SuppressExit) so remaining dirty windows are never skipped!
     let _ = step(&mut s, ConsentEvent::Decided { allow: false });
     assert_eq!(
         effects(step(&mut s, ConsentEvent::ProgrammaticQuit { after: After::Exit })),
+        vec![ConsentEffect::WakeLoop, ConsentEffect::SuppressExit],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::User,
+            action: ConsentAction::Relaunch,
+            mac: MacReply::None,
+        },
+    );
+    // Once remaining hosts allow, Decided(true) executes Relaunch.
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::Decided { allow: true })),
         vec![ConsentEffect::ExecuteAction {
             reason: QuitReason::User,
             action: ConsentAction::Relaunch,
@@ -544,6 +558,44 @@ fn step_with_cleanup_handles_cleanup_only_and_active_cleanup_interrupts() {
         QuitConsentState::MacReplying {
             decision: ReplyDecision::Allow(QuitReason::SessionEnd),
             phase: MacFlushPhase::Queued,
+        },
+    );
+}
+
+#[test]
+fn asking_handoff_tx_quit_does_not_approve_ahead_of_remaining_hosts() {
+    let mut s = QuitConsentState::Idle;
+    let tok = ConsentToken(55);
+    let _ = step(
+        &mut s,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+        },
+    );
+    // Window 1 calls tx.quit() during Asking: stay Asking with SuppressExit only (no ResolveToken).
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::ProgrammaticQuit { after: After::Exit })),
+        vec![ConsentEffect::SuppressExit],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+            mac: MacReply::None,
+        },
+    );
+    // Window 2 then defers -> transitions to Deferred without firing token.
+    assert!(effects(step(&mut s, ConsentEvent::Decided { allow: false })).is_empty());
+    assert_eq!(
+        s,
+        QuitConsentState::Deferred {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+            mac_no: PendingMacNo::None,
         },
     );
 }

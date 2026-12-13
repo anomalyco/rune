@@ -266,7 +266,7 @@ impl Windows {
             let _ = crate::quit::finish_quit_request(true);
             return;
         }
-        if let ConsentAction::CloseLastWindow { slot } = action
+        if matches!(action, ConsentAction::CloseLastWindow { .. })
             && pending.is_none()
             && mac == MacReply::None
         {

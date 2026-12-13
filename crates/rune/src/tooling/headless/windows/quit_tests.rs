@@ -364,15 +364,16 @@ fn on_quit_cleanup_sync_finish_zero_timeout_and_relaunch_scope() {
     pool_z.drain_all(&args, &desktop, 0.0, Some(0)).unwrap();
     assert!(pool_z.exited());
 
-    // Shell::Relaunch remains outside #4132's Shell::Quit scope.
+    // Shell::Relaunch exits cleanly and records After::Relaunch.
     let wake_r = HeadlessWake::default();
     let log_r = Arc::new(Mutex::new(HookLog::default()));
     let w_rel = make_window("rel", Arc::clone(&log_r), &args, wake_r.clone(), true, |a| a);
     let mut pool_r = WindowPool::new(vec![w_rel], &args, &desktop, 1.0, true, wake_r).unwrap();
     pool_r.windows[0].app.rt_mut().shell_request = Some(Shell::Relaunch);
     pool_r.drain_all(&args, &desktop, 0.0, Some(0)).unwrap();
-    assert!(!pool_r.quitting());
-    assert!(log_r.lock().unwrap().events.is_empty());
+    assert!(pool_r.exited());
+    assert_eq!(pool_r.quit_after(), crate::quit::After::Relaunch);
+    assert_eq!(log_r.lock().unwrap().events, vec!["rel:on_quit"]);
 }
 
 #[test]
@@ -899,4 +900,97 @@ fn headless_last_main_window_close_runs_close_request_quit_request_close_quit_cl
             "w2:on_quit_cleanup",
         ],
     );
+}
+
+#[test]
+fn headless_deferred_relaunch_tx_quit_chains_through_dirty_window_3_without_data_loss() {
+    let _opened = OpenedGuard::new();
+    let args = default_args();
+    let desktop = crate::tooling::try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let log = Arc::new(Mutex::new(HookLog::default()));
+
+    let (w1, h1) = make_window_with_handle("w1", Arc::clone(&log), &args, wake.clone(), true, |app| {
+        app.on_quit_request(|_, _| QuitResponse::Allow)
+    });
+    let (w2, h2) = make_window_with_handle("w2", Arc::clone(&log), &args, wake.clone(), false, |app| {
+        app.on_quit_request(|s, _| if s.defer_quit_request { QuitResponse::Defer } else { QuitResponse::Allow })
+    });
+    let (w3, h3) = make_window_with_handle("w3", Arc::clone(&log), &args, wake.clone(), false, |app| {
+        app.on_quit_request(|s, _| {
+            s.log.lock().unwrap().events.push(format!("w3:ask:{}", s.defer_quit_request));
+            if s.defer_quit_request { QuitResponse::Defer } else { QuitResponse::Allow }
+        })
+    });
+    h2.update(|s, _| s.defer_quit_request = true);
+    h3.update(|s, _| s.defer_quit_request = true);
+    let mut pool = WindowPool::new(vec![w1, w2, w3], &args, &desktop, 1.0, true, wake).unwrap();
+    pool.drain_all(&args, &desktop, 0.0, Some(0)).unwrap();
+
+    // Relaunch requested -> Window 2 defers.
+    h1.request_relaunch();
+    pool.drain_all(&args, &desktop, 0.01, Some(1)).unwrap();
+    assert!(!pool.quitting());
+
+    // Window 2 saves & calls tx.quit() directly -> MUST re-ask remaining windows so dirty Window 3 defers!
+    h2.update(|s, tx| {
+        s.defer_quit_request = false;
+        tx.quit();
+    });
+    pool.drain_all(&args, &desktop, 0.02, Some(2)).unwrap();
+    assert!(!pool.quitting(), "tx.quit() from Window 2 must NOT skip dirty Window 3 during Deferred Relaunch");
+    assert_eq!(log.lock().unwrap().events, vec!["w3:ask:true"]);
+
+    // Window 3 saves & calls tx.quit() -> all allow -> exits with After::Relaunch!
+    h3.update(|s, tx| {
+        s.defer_quit_request = false;
+        tx.quit();
+    });
+    pool.drain_all(&args, &desktop, 0.03, Some(3)).unwrap();
+    assert!(pool.exited());
+    assert_eq!(pool.quit_after(), crate::quit::After::Relaunch);
+}
+
+#[test]
+fn headless_tx_quit_inside_window1_hook_during_handoff_still_asks_dirty_window2() {
+    let _opened = OpenedGuard::new();
+    let args = default_args();
+    let desktop = crate::tooling::try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let log = Arc::new(Mutex::new(HookLog::default()));
+
+    let (w1, h1) = make_window_with_handle("w1", Arc::clone(&log), &args, wake.clone(), true, |app| {
+        app.on_quit_request(|s, tx| {
+            s.log.lock().unwrap().events.push("w1:ask_and_quit".into());
+            tx.quit();
+            QuitResponse::Allow
+        })
+    });
+    let (w2, h2) = make_window_with_handle("w2", Arc::clone(&log), &args, wake.clone(), false, |app| {
+        app.on_quit_request(|s, _| {
+            s.log.lock().unwrap().events.push(format!("w2:ask:{}", s.defer_quit_request));
+            if s.defer_quit_request { QuitResponse::Defer } else { QuitResponse::Allow }
+        })
+    });
+    h2.update(|s, _| s.defer_quit_request = true);
+    let mut pool = WindowPool::new(vec![w1, w2], &args, &desktop, 1.0, true, wake).unwrap();
+    pool.drain_all(&args, &desktop, 0.0, Some(0)).unwrap();
+
+    let decided = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let d = Arc::clone(&decided);
+    h1.request_quit_then(QuitReason::Update, move |ok| d.lock().unwrap().push(ok));
+    pool.drain_all(&args, &desktop, 0.01, Some(1)).unwrap();
+
+    assert!(decided.lock().unwrap().is_empty(), "Window 1 tx.quit() must NOT approve handoff before dirty Window 2 is asked");
+    assert!(!pool.quitting());
+    assert_eq!(log.lock().unwrap().events, vec!["w1:ask_and_quit", "w2:ask:true"]);
+
+    // Window 2 saves & calls tx.quit() -> now handoff approves!
+    h2.update(|s, tx| {
+        s.defer_quit_request = false;
+        tx.quit();
+    });
+    pool.drain_all(&args, &desktop, 0.02, Some(2)).unwrap();
+    assert_eq!(*decided.lock().unwrap(), vec![true]);
+    assert!(!pool.quitting(), "HandoffApproved keeps windows live until updater calls quit()");
 }

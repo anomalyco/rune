@@ -455,7 +455,7 @@ runtime_core_fields! {
     /// A handler or `update` asked to close the window or quit (the shell takes it).
     pub shell_request: Option<Shell>,
     /// Consent-gated quit, relaunch, or cancellation asked via `Tx::request_quit*` / `Tx::cancel_quit`.
-    pub(crate) quit_consent: Option<crate::el::tx::QuitConsentTx>,
+    pub(crate) quit_consent: Option<crate::quit::QuitConsentTx>,
     /// Windowed runs read the clock from the wall instead of summing frame steps (`pub(crate)`
     /// engine internal; inspect elapsed time via [`Runtime::clock`]).
     pub(crate) wall_start: Option<crate::time::Instant>,

@@ -31,6 +31,7 @@ mod process;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod relaunch;
 pub(crate) mod request;
+pub(crate) use request::QuitConsentTx;
 #[cfg(target_os = "windows")]
 mod win32;
 /// Windows session-end message classification (`WM_QUERYENDSESSION`, `WM_ENDSESSION`).
@@ -477,6 +478,14 @@ pub(crate) fn finish_quit_request(allow: bool) -> Option<(QuitReason, request::C
     #[cfg(not(target_os = "macos"))]
     let _ = schedule_mac;
     execute
+}
+
+/// Like [`on_os_session_end`], but dispatches any cancelled user decision callbacks off the
+/// calling OS FFI callback stack (`WndProc`) inside `catch_unwind` so shutdown is never blocked
+/// and a user panic can never unwind across FFI.
+#[cfg(target_os = "windows")]
+pub(crate) fn on_os_session_end_off_ffi() {
+    let _ = request::on_os_session_end_off_ffi();
 }
 
 /// Notifies the quit-consent machine that an OS session end arrived (Windows `WM_QUERYENDSESSION`

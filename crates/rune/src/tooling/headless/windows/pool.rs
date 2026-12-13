@@ -213,6 +213,10 @@ impl WindowPool {
                         self.handle_tx_consent(consent, t);
                         if self.exited() { return Ok(capture_place); }
                     }
+                    if changes.user_close_request && !self.quitting() {
+                        self.close_requested_at(i, t);
+                        if self.exited() { return Ok(capture_place); }
+                    }
                 }
                 i += 1;
             }

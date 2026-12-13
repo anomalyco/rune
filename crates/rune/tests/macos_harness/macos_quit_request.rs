@@ -459,7 +459,23 @@ mod mac {
         }
     }
 
-    fn install_reply_spy(app: &NSApplication) {
+    struct ReplySpyGuard {
+        method: *mut c_void,
+        orig: *const c_void,
+    }
+
+    impl Drop for ReplySpyGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the original `-[NSApplication replyToApplicationShouldTerminate:]`
+            // implementation unconditionally, even on panic/unwind.
+            unsafe {
+                let _ = method_setImplementation(self.method, self.orig);
+            }
+            ORIG_REPLY_IMP.store(0, Ordering::SeqCst);
+        }
+    }
+
+    fn install_reply_spy(app: &NSApplication) -> ReplySpyGuard {
         // SAFETY: main-thread swizzle on NSApplication's replyToApplicationShouldTerminate: in
         // this isolated child test process so we can assert zero spurious calls when MacReply::None.
         unsafe {
@@ -471,6 +487,7 @@ mod mac {
             let spy = spy_reply_to_should_terminate
                 as extern "C" fn(*mut AnyObject, objc2::runtime::Sel, objc2::runtime::Bool);
             let _ = method_setImplementation(method, spy as *const c_void);
+            ReplySpyGuard { method, orig }
         }
     }
 
@@ -489,13 +506,23 @@ mod mac {
                 eprintln!("QUIT_REASON={:?}", rune::quit_reason());
                 QUIT_COUNT.fetch_add(1, Ordering::SeqCst);
             });
+        thread_local! {
+            static ACTIVE_SPY: std::cell::RefCell<Option<ReplySpyGuard>> = const { std::cell::RefCell::new(None) };
+        }
+        struct ClearSpy;
+        impl Drop for ClearSpy {
+            fn drop(&mut self) {
+                ACTIVE_SPY.with(|s| drop(s.borrow_mut().take()));
+            }
+        }
+        let _clear_spy = ClearSpy;
         let handle = app.handle();
         let drive = handle.clone();
         let dec = std::sync::Arc::clone(&decisions);
         after_resumed(&handle, move || {
             let mtm = MainThreadMarker::new().expect("main thread");
             let ns = check_hidden_app(mtm);
-            install_reply_spy(&ns);
+            ACTIVE_SPY.with(|s| *s.borrow_mut() = Some(install_reply_spy(&ns)));
 
             // 1. Dirty deferral + cancel via request_quit_then(Update) -> zero AppKit replies.
             drive.update(|dirty, _| *dirty = true);
@@ -522,6 +549,7 @@ mod mac {
             });
         });
         app.run();
+        drop(_clear_spy);
         let replies = REPLY_CALL_COUNT.load(Ordering::SeqCst);
         eprintln!("MAC_REPLIES_FINAL={replies}");
         assert_eq!(replies, 0, "app-initiated request_quit_then must never call replyToApplicationShouldTerminate:");

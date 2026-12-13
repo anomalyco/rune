@@ -124,10 +124,13 @@ fn terminate_reply() -> usize {
         reason,
     });
     let mut reply = None;
+    let mut pending_callbacks = Vec::new();
     for effect in effects {
         match effect {
             ConsentEffect::ResolveToken { token, allow } => {
-                request::resolve_callback(token, allow);
+                if let Some(cb) = request::take_callback(token) {
+                    pending_callbacks.push((cb, allow));
+                }
             }
             ConsentEffect::ReturnMacNow => {
                 let _ = super::send(super::Event::Start {
@@ -159,6 +162,7 @@ fn terminate_reply() -> usize {
             | ConsentEffect::ExecuteAction { .. } => {}
         }
     }
+    request::resolve_callbacks_off_ffi(pending_callbacks);
     if let Some(code) = reply {
         return code;
     }

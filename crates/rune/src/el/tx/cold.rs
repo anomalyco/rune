@@ -338,7 +338,7 @@ tx_cold_fields! {
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
             shell: Option<Shell>,
-            quit_consent: Option<super::quit::QuitConsentTx>,
+            quit_consent: Option<crate::quit::QuitConsentTx>,
             minimize_order: Option<std::num::NonZeroU64>,
             /// `Tx::set_script_fallbacks`: full replacement of the per-script fallback map.
             script_fallbacks: Option<crate::text::ScriptFallbackMap>,

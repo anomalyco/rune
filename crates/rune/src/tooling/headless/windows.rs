@@ -46,8 +46,9 @@ pub(super) struct WindowChanges {
     pub(super) front: bool,
     pub(super) keys: bool,
     pub(super) quit: Option<crate::quit::After>,
-    pub(super) tx_consent: Option<crate::el::tx::QuitConsentTx>,
+    pub(super) tx_consent: Option<crate::quit::QuitConsentTx>,
     pub(super) handle_consent: Option<crate::app::HandleQuitConsent>,
+    pub(super) user_close_request: bool,
     pub(super) place: Option<crate::windows::PlaceRequest>,
 }
 
@@ -301,13 +302,6 @@ impl HostedWindow {
         self.publish_visible();
     }
 
-    pub(super) fn close_requested(&mut self) {
-        if !self.life.closes(self.keep_running, true) { return; }
-        if self.app.run_close_request() == crate::CloseResponse::Close {
-            self.finish_close(false);
-        }
-    }
-
     pub(super) fn close(&mut self) {
         if !self.life.closes(self.keep_running, true) { return; }
         self.finish_close(true);
@@ -449,8 +443,15 @@ impl HostedWindow {
                         changes.quit = Some(changes.quit.map_or(crate::quit::After::Exit, |prev| prev.max(crate::quit::After::Exit)));
                         break;
                     }
-                    Some(Shell::Close | Shell::Relaunch) => {}
-                    None if user_close && !quitting => self.close_requested(),
+                    Some(Shell::Relaunch) => {
+                        changes.quit = Some(crate::quit::After::Relaunch);
+                        break;
+                    }
+                    Some(Shell::Close) => {}
+                    None if user_close && !quitting => {
+                        changes.user_close_request = true;
+                        break;
+                    }
                     None => {}
                 }
                 if self.life.shown() {
@@ -480,7 +481,10 @@ impl HostedWindow {
                 Some(Shell::Quit) => {
                     changes.quit = Some(changes.quit.map_or(crate::quit::After::Exit, |prev| prev.max(crate::quit::After::Exit)));
                 }
-                Some(Shell::Close | Shell::Relaunch) | None => {}
+                Some(Shell::Relaunch) => {
+                    changes.quit = Some(crate::quit::After::Relaunch);
+                }
+                Some(Shell::Close) | None => {}
             }
         }
         changes
@@ -497,8 +501,8 @@ impl HostedWindow {
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
     }
 
-    pub(super) fn step_background(&mut self, dt: f64, real_t: f64, scale: f32, desktop: &VirtualDesktop, quitting: bool) {
-        if self.finished() { return; }
+    pub(super) fn step_background(&mut self, dt: f64, real_t: f64, scale: f32, desktop: &VirtualDesktop, quitting: bool) -> bool {
+        if self.finished() { return false; }
         take_window_frame(self.app.rt_mut(), &mut self.frame_anim, real_t, &mut self.limits);
         if !self.idle {
             step_window_frame(self.app.rt_mut(), &mut self.frame_anim, real_t, scale);
@@ -521,9 +525,7 @@ impl HostedWindow {
         if let Some(place) = self.shared_core.take_place().or(self.early_place.take()) {
             self.apply_place(desktop, &place, real_t);
         }
-        if self.app.rt_mut().take_user_close_request() && !quitting {
-            self.close_requested();
-        }
+        self.app.rt_mut().take_user_close_request() && !quitting
     }
 
     pub(super) fn run_on_ready(&mut self) {
