@@ -62,7 +62,12 @@ pub(super) fn scrolled(
         let view = host.view();
         if i >= view.nodes().len() { continue; }
         let was_sticky = w.in_sticky;
-        let w = if w.scrolled || was_sticky || w.clip.is_some() { walk_at(view, i) } else { w };
+        let is_own_sticky = view.has_anchor(i) || (view.has_sticky() && view.has_sticky_at(i));
+        let w = if w.scrolled || was_sticky || is_own_sticky || w.in_transform || w.clip.is_some() {
+            walk_at(view, i)
+        } else {
+            w
+        };
         let Some(resolved_role) = node::role(view, i) else { continue };
         let mut built = node::build_node(view, i, resolved_role, &w, &rels);
         let nid = view.nodes()[i].id;
@@ -327,6 +332,75 @@ fn sync_sticky_text(
     }
 }
 
+/// Container roles eligible to establish a local AccessKit coordinate frame via
+/// `Affine::translate((origin_x, origin_y))`.
+#[inline]
+pub(super) const fn is_transform_container_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Group
+            | Role::GenericContainer
+            | Role::ScrollView
+            | Role::Main
+            | Role::Region
+            | Role::Navigation
+            | Role::Complementary
+            | Role::Article
+            | Role::Section
+            | Role::Dialog
+            | Role::AlertDialog
+            | Role::List
+            | Role::ListBox
+            | Role::Tree
+            | Role::TabPanel
+            | Role::Log
+            | Role::Feed
+            | Role::Toolbar
+            | Role::Form
+            | Role::Search
+            | Role::Banner
+            | Role::ContentInfo
+    )
+}
+
+/// Whether emitted node `i` establishes a container-local coordinate origin via
+/// `Affine::translate((origin_x, origin_y))`, keeping descendant `WalkCache` geometry hashes,
+/// bounds, and `Role::TextRun` rects invariant across rigid translations.
+#[inline]
+pub(in crate::a11y) fn is_transform_container(
+    view: SemanticView<'_>,
+    i: usize,
+    resolved_role: Role,
+    w: &Walk,
+) -> bool {
+    if w.gone
+        || w.modal_gone
+        || w.in_sticky
+        || w.in_leaf_control
+        || w.clip.is_some()
+        || view.has_anchor(i)
+        || (view.has_sticky() && view.has_sticky_at(i))
+    {
+        return false;
+    }
+    if !is_transform_container_role(resolved_role) {
+        return false;
+    }
+    let nodes = view.nodes();
+    let n = &nodes[i];
+    if n.is_secure()
+        || n.text_spec().is_some()
+        || n.input.is_some()
+        || n.vis.grid.is_some()
+        || n.a11y.more.as_deref().is_some_and(|m| {
+            m.proxy.clip || m.proxy.scroll_y.is_some() || m.proxy.omit_bounds
+        })
+    {
+        return false;
+    }
+    nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
+}
+
 fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
     let nodes = view.nodes();
     let mut ancs = Vec::new();
@@ -335,8 +409,17 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
         ancs.push(p);
         cur = nodes[p].parent();
     }
+    let has_sticky = view.has_sticky();
     let mut w = Walk { clip_y: [0.0, view.viewport().1], ..Walk::default() };
-    for p in ancs.into_iter().rev() { enter(view, p, &mut w); }
+    for p in ancs.into_iter().rev() {
+        w.in_sticky = w.in_sticky || view.has_anchor(p) || (has_sticky && view.has_sticky_at(p));
+        let p_role = (!w.in_leaf_control).then(|| node::role(view, p)).flatten();
+        enter(view, p, p_role, &mut w);
+        if p_role.is_some_and(super::super::roles::leaf_control) {
+            w.in_leaf_control = true;
+        }
+    }
+    w.in_sticky = w.in_sticky || view.has_anchor(i) || (has_sticky && view.has_sticky_at(i));
     w
 }
 
@@ -346,9 +429,11 @@ pub(super) fn scroll_shift(view: SemanticView<'_>, i: usize) -> Option<[f64; 2]>
 }
 
 /// Steps a walk from parent `p` into one of its children: delegated actions, the vertical
-/// clip, an `El::a11y_clip` viewport, and a scroller's shift.
-pub(super) fn enter(view: SemanticView<'_>, p: usize, w: &mut Walk) {
+/// clip, an `El::a11y_clip` viewport, a transform-origin container's local frame, and a
+/// scroller's shift.
+pub(super) fn enter(view: SemanticView<'_>, p: usize, p_role: Option<Role>, w: &mut Walk) {
     let pn = &view.nodes()[p];
+    let is_tf = p_role.is_some_and(|r| is_transform_container(view, p, r, w));
     if !view.allowed(p) || view.subtree_exiting(p) {
         w.delegated_a11y = false;
     } else if !pn.a11y.disabled && pn.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) {
@@ -367,6 +452,10 @@ pub(super) fn enter(view: SemanticView<'_>, p: usize, w: &mut Walk) {
             x1: r.x1.min(vp.x1),
             y1: r.y1.min(vp.y1),
         }));
+    }
+    if is_tf {
+        w.shift = [-f64::from(pr[0]), -f64::from(pr[1])];
+        w.in_transform = true;
     }
     if let Some([x, y]) = scroll_shift(view, p) {
         w.shift = [w.shift[0] + x, w.shift[1] + y];

@@ -297,6 +297,9 @@ pub(super) fn visit_node(
         set_size: None,
     });
     w.slot = out.slots.len() - 1;
+    if roles::leaf_control(resolved_role) {
+        w.in_leaf_control = true;
+    }
     VisitResult {
         emitted: true,
         set_size_for_parent,
@@ -386,7 +389,8 @@ pub(super) fn walk(
             ..up
         };
         if let Some(p) = n.parent() {
-            scroll::enter(view, p, &mut w);
+            let p_role = (out.slots[up.slot].element == Some(p)).then_some(out.slots[up.slot].role);
+            scroll::enter(view, p, p_role, &mut w);
         }
         let content_print = content.get(i).copied().unwrap_or(0);
         visit_node(view, i, &mut w, content_print, &ctx, &mut out);
