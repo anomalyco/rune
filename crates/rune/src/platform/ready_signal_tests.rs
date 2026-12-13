@@ -72,5 +72,87 @@ fn only_presented_frames_trigger_image_pages_snapshot() {
     assert!(ReadySource::Presented.captures_image_pages());
     assert!(!ReadySource::WindowlessTurn.captures_image_pages());
     assert!(!ReadySource::SkippedOrMinimized.captures_image_pages());
+    assert!(!ReadySource::Forwarded.captures_image_pages());
     assert!(!ReadySource::Headless.captures_image_pages());
+
+    assert!(ReadySource::Presented.clears_on_exit());
+    assert!(ReadySource::WindowlessTurn.clears_on_exit());
+    assert!(ReadySource::SkippedOrMinimized.clears_on_exit());
+    assert!(!ReadySource::Forwarded.clears_on_exit());
+    assert!(ReadySource::Headless.clears_on_exit());
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[test]
+fn presented_after_windowless_still_triggers_image_pages_first_frame() {
+    const CHILD_MODE: &str = "RUNE_READY_SIGNAL_ORDER_CHILD";
+    if rune_core::env::var(CHILD_MODE).as_deref() == Some("order") {
+        assert!(!is_ready());
+        assert!(!crate::platform::image_pages::is_first_frame_presented());
+        note_ready(ReadySource::WindowlessTurn);
+        assert!(is_ready());
+        assert!(
+            !crate::platform::image_pages::is_first_frame_presented(),
+            "windowless turn must not trigger image_pages::first_frame"
+        );
+        note_ready(ReadySource::Presented);
+        assert!(
+            crate::platform::image_pages::is_first_frame_presented(),
+            "a later Presented frame must still trigger image_pages::first_frame even when READY is already true"
+        );
+        return;
+    }
+    if rune_core::env::var(CHILD_MODE).as_deref() == Some("forwarded") {
+        let dir = PathBuf::from(rune_core::env::var_os("RUNE_READY_SIGNAL_DIR").unwrap());
+        note_ready_in(ReadySource::Forwarded, Some(dir.as_os_str()));
+        assert!(is_ready());
+        clear();
+        let path = dir.join(format!("{}.{}", bundle_id(), std::process::id()));
+        assert!(
+            path.is_file(),
+            "Forwarded receipt must remain on disk across clear/exit for supervisor polling"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let test_name = "platform::ready_signal::tests::presented_after_windowless_still_triggers_image_pages_first_frame";
+    let out = std::process::Command::new(&exe)
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env(CHILD_MODE, "order")
+        .env_remove(rune_core::handoff::READY_DIR_ENV)
+        .output()
+        .expect("spawn order child");
+    assert!(
+        out.status.success(),
+        "order child failed: {} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let root = scratch("forwarded");
+    let dir = root.join("ready");
+    let out_fwd = std::process::Command::new(&exe)
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env(CHILD_MODE, "forwarded")
+        .env("RUNE_READY_SIGNAL_DIR", &dir)
+        .env_remove(rune_core::handoff::READY_DIR_ENV)
+        .output()
+        .expect("spawn forwarded child");
+    assert!(
+        out_fwd.status.success(),
+        "forwarded child failed: {} stderr={}",
+        out_fwd.status,
+        String::from_utf8_lossy(&out_fwd.stderr)
+    );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "forwarded receipt must survive child process exit"
+    );
+    std::fs::remove_dir_all(&root).ok();
 }

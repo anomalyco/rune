@@ -90,7 +90,7 @@ impl HeadlessWake {
 }
 
 /// Enters headless mode for `scope`, engaging process-level lazy handoff entry
-/// (`enter_if_not_yet(false)` + `ready_signal::run_starts`) strictly before any app factory or
+/// (`enter_if_not_yet()` + `ready_signal::run_starts`) strictly before any app factory or
 /// headless session runs so user code never touches storage before Linux `'G'`.
 #[cfg(any(feature = "tooling", debug_assertions))]
 pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard> {
@@ -118,7 +118,7 @@ pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard
 pub(crate) fn enter_process_headless_handoff() {
     #[cfg(not(test))]
     if !crate::tooling::headless_run::is_scoped() {
-        rune_core::handoff::enter_if_not_yet(false);
+        rune_core::handoff::enter_if_not_yet();
         crate::platform::ready_signal::run_starts();
     }
 }

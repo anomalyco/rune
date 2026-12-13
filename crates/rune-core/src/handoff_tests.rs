@@ -157,13 +157,12 @@ fn ready_receipt_formats_sanitizes_and_writes_atomically() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod unix_subprocess_tests {
+mod unix_non_scrub_subprocess_tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::io::FromRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     const CHILD_MODE: &str = "RUNE_HANDOFF_TEST_CHILD";
 
@@ -190,14 +189,9 @@ mod unix_subprocess_tests {
     }
 
     #[allow(unsafe_code)]
-    fn fd_flags(fd: i32) -> (i32, i32) {
-        // SAFETY: queries `F_GETFD` and `F_GETFL` on a live descriptor in this process.
-        unsafe {
-            (
-                libc::fcntl(fd, libc::F_GETFD),
-                libc::fcntl(fd, libc::F_GETFL),
-            )
-        }
+    fn file_from_raw(fd: i32) -> std::fs::File {
+        // SAFETY: takes sole ownership of an open pipe descriptor created by `make_pipe`.
+        unsafe { std::fs::File::from_raw_fd(fd) }
     }
 
     #[allow(unsafe_code)]
@@ -206,21 +200,17 @@ mod unix_subprocess_tests {
         mode: &str,
         envs: &[(&str, String)],
         inherit_fds: &[i32],
-        pipe_stderr: bool,
     ) -> std::process::Child {
         let exe = std::env::current_exe().expect("current test exe");
         let mut cmd = Command::new(exe);
         cmd.arg("--exact")
             .arg(test_name)
             .arg("--nocapture")
+            .arg("--test-threads=1")
             .env(CHILD_MODE, mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(if pipe_stderr {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
+            .stderr(Stdio::null());
         for prefix in ["RUNE_UPDATE", "OPENCODE_UPDATE"] {
             for suffix in ["READY_FD", "WAIT_FD", "PREV_PID", "WARMED", "STDERR_PIPE"] {
                 cmd.env_remove(format!("{prefix}_{suffix}"));
@@ -245,351 +235,142 @@ mod unix_subprocess_tests {
         cmd.spawn().expect("spawn handoff test child")
     }
 
-    #[allow(unsafe_code)]
-    fn file_from_raw(fd: i32) -> std::fs::File {
-        // SAFETY: takes sole ownership of an open pipe descriptor created by `make_pipe`.
-        unsafe { std::fs::File::from_raw_fd(fd) }
-    }
-
-    fn scratch_path(tag: &str) -> PathBuf {
-        let nanos = crate::time::system_now()
-            .duration_since(crate::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("rune-handoff-{tag}-{}-{nanos}", std::process::id()))
-    }
-
     #[test]
-    fn pipe_m_r_eof_flags_dual_prefix_precedence_and_scrub() {
-        if crate::env::var(CHILD_MODE).as_deref() == Some("m_r_dual") {
-            let expected_fd: i32 = crate::env::var("TEST_EXPECTED_FD")
-                .unwrap()
-                .parse()
-                .unwrap();
-            enter_main(Some("OPENCODE_UPDATE"));
-            // Both prefixes must be scrubbed.
-            for p in ["RUNE_UPDATE", "OPENCODE_UPDATE"] {
-                for s in ["READY_FD", "PREV_PID", "WARMED"] {
-                    let k = format!("{p}_{s}");
-                    assert!(crate::env::var_os(&k).is_none(), "{k} was not scrubbed");
-                }
-            }
-            assert_eq!(
-                peek_prev_pid(),
-                7777,
-                "RUNE_UPDATE_PREV_PID takes precedence"
-            );
-            assert_eq!(take_prev_pid(), 7777);
-            assert_eq!(take_prev_pid(), 0);
-            assert!(is_update_warmed());
-
-            let (fd_fl, status_fl) = fd_flags(expected_fd);
-            assert_ne!(fd_fl & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
-            assert_ne!(status_fl & libc::O_NONBLOCK, 0, "O_NONBLOCK must be set");
-
-            // Idempotent re-entry must do nothing.
-            enter_if_not_yet(false);
-            signal_ready();
-            // Second signal_ready is an idempotent no-op.
-            signal_ready();
-            return;
-        }
-
-        let (r_primary, w_primary) = make_pipe();
-        let (r_legacy, w_legacy) = make_pipe();
-        let mut child = spawn_child(
-            "handoff::tests::unix_subprocess_tests::pipe_m_r_eof_flags_dual_prefix_precedence_and_scrub",
-            "m_r_dual",
-            &[
-                ("TEST_EXPECTED_FD", w_primary.to_string()),
-                ("RUNE_UPDATE_READY_FD", w_primary.to_string()),
-                ("OPENCODE_UPDATE_READY_FD", w_legacy.to_string()),
-                ("RUNE_UPDATE_PREV_PID", "7777".to_owned()),
-                ("OPENCODE_UPDATE_PREV_PID", "1111".to_owned()),
-                ("OPENCODE_UPDATE_WARMED", "1".to_owned()),
-            ],
-            &[w_primary, w_legacy],
-            false,
-        );
-        close_raw(w_primary);
-        close_raw(w_legacy);
-
-        let mut primary_bytes = Vec::new();
-        file_from_raw(r_primary)
-            .read_to_end(&mut primary_bytes)
-            .unwrap();
-        let mut legacy_bytes = Vec::new();
-        file_from_raw(r_legacy)
-            .read_to_end(&mut legacy_bytes)
-            .unwrap();
-        let status = child.wait().unwrap();
-        assert!(status.success(), "child failed: {status}");
-        assert_eq!(primary_bytes, b"MR");
-        assert!(
-            legacy_bytes.is_empty(),
-            "legacy fd must not be written when RUNE_UPDATE_READY_FD is set"
-        );
-    }
-
-    #[test]
-    fn legacy_only_fallback_and_unscrubbed_enter_if_not_yet() {
-        if crate::env::var(CHILD_MODE).as_deref() == Some("legacy_only") {
-            enter_main(Some("OPENCODE_UPDATE"));
-            assert!(crate::env::var_os("OPENCODE_UPDATE_READY_FD").is_none());
-            assert!(crate::env::var_os("OPENCODE_UPDATE_PREV_PID").is_none());
-            assert!(crate::env::var_os("OPENCODE_UPDATE_WARMED").is_none());
-            assert_eq!(take_prev_pid(), 4321);
-            assert!(is_update_warmed());
-            signal_ready();
-            return;
-        }
+    fn unscrubbed_enter_if_not_yet_and_legacy_fallback_keep_env_intact() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("lazy_no_scrub") {
-            enter_if_not_yet(false);
+            enter_if_not_yet();
             assert!(
                 crate::env::var_os("RUNE_UPDATE_READY_FD").is_some(),
-                "scrub_env=false must keep env intact"
+                "enter_if_not_yet must keep env intact"
             );
             assert_eq!(peek_prev_pid(), 9999);
             signal_ready();
             return;
         }
+        if crate::env::var(CHILD_MODE).as_deref() == Some("lazy_legacy_no_scrub") {
+            enter_if_not_yet_with_legacy(Some("OPENCODE_UPDATE"));
+            assert!(
+                crate::env::var_os("OPENCODE_UPDATE_READY_FD").is_some(),
+                "enter_if_not_yet_with_legacy must keep env intact"
+            );
+            assert_eq!(take_prev_pid(), 4321);
+            assert!(is_update_warmed());
+            signal_ready();
+            return;
+        }
 
-        let (r_leg, w_leg) = make_pipe();
-        let mut child1 = spawn_child(
-            "handoff::tests::unix_subprocess_tests::legacy_only_fallback_and_unscrubbed_enter_if_not_yet",
-            "legacy_only",
-            &[
-                ("OPENCODE_UPDATE_READY_FD", w_leg.to_string()),
-                ("OPENCODE_UPDATE_PREV_PID", "4321".to_owned()),
-                ("OPENCODE_UPDATE_WARMED", "1".to_owned()),
-            ],
-            &[w_leg],
-            false,
-        );
-        close_raw(w_leg);
-        let mut leg_bytes = Vec::new();
-        file_from_raw(r_leg).read_to_end(&mut leg_bytes).unwrap();
-        assert!(child1.wait().unwrap().success());
-        assert_eq!(leg_bytes, b"MR");
-
+        const TEST: &str = "handoff::tests::unix_non_scrub_subprocess_tests::unscrubbed_enter_if_not_yet_and_legacy_fallback_keep_env_intact";
         let (r_lazy, w_lazy) = make_pipe();
-        let mut child2 = spawn_child(
-            "handoff::tests::unix_subprocess_tests::legacy_only_fallback_and_unscrubbed_enter_if_not_yet",
+        let mut child1 = spawn_child(
+            TEST,
             "lazy_no_scrub",
             &[
                 ("RUNE_UPDATE_READY_FD", w_lazy.to_string()),
                 ("RUNE_UPDATE_PREV_PID", "9999".to_owned()),
             ],
             &[w_lazy],
-            false,
         );
         close_raw(w_lazy);
         let mut lazy_bytes = Vec::new();
         file_from_raw(r_lazy).read_to_end(&mut lazy_bytes).unwrap();
-        assert!(child2.wait().unwrap().success());
+        assert!(child1.wait().unwrap().success());
         assert_eq!(lazy_bytes, b"MR");
-    }
 
-    #[test]
-    fn stdio_fd_rejection_leaves_stderr_intact() {
-        if crate::env::var(CHILD_MODE).as_deref() == Some("stdio_reject") {
-            enter_main(None);
-            assert!(crate::env::var_os("RUNE_UPDATE_READY_FD").is_none());
-            signal_ready();
-            writeln!(io::stderr(), "STDERR_ALIVE").ok();
-            return;
-        }
-
-        let child = spawn_child(
-            "handoff::tests::unix_subprocess_tests::stdio_fd_rejection_leaves_stderr_intact",
-            "stdio_reject",
-            &[("RUNE_UPDATE_READY_FD", "2".to_owned())],
-            &[],
-            true,
-        );
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("STDERR_ALIVE"), "stderr={stderr:?}");
-        assert!(
-            !stderr.starts_with('M'),
-            "fd 2 must never receive 'M': {stderr:?}"
-        );
-    }
-
-    #[test]
-    fn cloexec_prevents_grandchild_from_inheriting_ready_fd() {
-        if crate::env::var(CHILD_MODE).as_deref() == Some("cloexec_grandchild") {
-            enter_main(None);
-            let mut grand = Command::new("/bin/sh")
-                .args(["-c", "sleep 0.4"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn grandchild");
-            // Signal ready and close READY_FD while grandchild is still sleeping.
-            signal_ready();
-            grand.wait().ok();
-            return;
-        }
-
-        let (r_ready, w_ready) = make_pipe();
-        let mut child = spawn_child(
-            "handoff::tests::unix_subprocess_tests::cloexec_prevents_grandchild_from_inheriting_ready_fd",
-            "cloexec_grandchild",
-            &[("RUNE_UPDATE_READY_FD", w_ready.to_string())],
-            &[w_ready],
-            false,
-        );
-        close_raw(w_ready);
-
-        let started = crate::time::now();
-        let mut bytes = Vec::new();
-        file_from_raw(r_ready).read_to_end(&mut bytes).unwrap();
-        let eof_elapsed = started.elapsed();
-        assert_eq!(bytes, b"MR");
-        assert!(
-            eof_elapsed < Duration::from_millis(300),
-            "READY_FD should hit EOF before grandchild's 400 ms sleep finishes (took {eof_elapsed:?})"
-        );
-        assert!(child.wait().unwrap().success());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_m_wait_g_stderr_devnull_and_r_handshake() {
-        if crate::env::var(CHILD_MODE).as_deref() == Some("linux_m_g_r") {
-            let sentinel = PathBuf::from(crate::env::var("TEST_SENTINEL").unwrap());
-            enter_main(None);
-            // Post-'G': stderr must now point to /dev/null and marker file can be created.
-            std::fs::write(&sentinel, b"woke").unwrap();
-            writeln!(io::stderr(), "POST_G_MUST_NOT_REACH_PARENT").ok();
-            signal_ready();
-            return;
-        }
-
-        let sentinel = scratch_path("m-g-r");
-        let (r_ready, w_ready) = make_pipe();
-        let (r_wait, w_wait) = make_pipe();
-        let child = spawn_child(
-            "handoff::tests::unix_subprocess_tests::linux_m_wait_g_stderr_devnull_and_r_handshake",
-            "linux_m_g_r",
+        let (r_leg, w_leg) = make_pipe();
+        let mut child2 = spawn_child(
+            TEST,
+            "lazy_legacy_no_scrub",
             &[
-                ("TEST_SENTINEL", sentinel.to_string_lossy().into_owned()),
-                ("RUNE_UPDATE_READY_FD", w_ready.to_string()),
-                ("RUNE_UPDATE_WAIT_FD", r_wait.to_string()),
-                ("RUNE_UPDATE_STDERR_PIPE", "1".to_owned()),
+                ("OPENCODE_UPDATE_READY_FD", w_leg.to_string()),
+                ("OPENCODE_UPDATE_PREV_PID", "4321".to_owned()),
+                ("OPENCODE_UPDATE_WARMED", "1".to_owned()),
             ],
-            &[w_ready, r_wait],
-            true,
+            &[w_leg],
         );
-        close_raw(w_ready);
-        close_raw(r_wait);
+        close_raw(w_leg);
+        let mut leg_bytes = Vec::new();
+        file_from_raw(r_leg).read_to_end(&mut leg_bytes).unwrap();
+        assert!(child2.wait().unwrap().success());
+        assert_eq!(leg_bytes, b"MR");
+    }
+}
 
-        let mut ready_reader = file_from_raw(r_ready);
-        let mut wait_writer = file_from_raw(w_wait);
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod ready_dir_non_scrub_subprocess_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
 
-        let mut b = [0u8; 1];
-        ready_reader.read_exact(&mut b).unwrap();
-        assert_eq!(b[0], b'M');
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(!sentinel.exists(), "child must remain parked until 'G'");
+    const CHILD_MODE: &str = "RUNE_READY_DIR_TEST_CHILD";
+    const EXPECTED_DIR: &str = "RUNE_READY_DIR_EXPECTED";
 
-        wait_writer.write_all(b"G").unwrap();
-        drop(wait_writer);
-
-        let mut rest = Vec::new();
-        ready_reader.read_to_end(&mut rest).unwrap();
-        assert_eq!(rest, b"R");
-
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        assert!(sentinel.exists(), "child should have woken after 'G'");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !stderr.contains("POST_G_MUST_NOT_REACH_PARENT"),
-            "stderr was not redirected to /dev/null: {stderr:?}"
-        );
-        std::fs::remove_file(&sentinel).ok();
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = crate::time::system_now()
+            .duration_since(crate::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "rune-ready-dir-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
     }
 
-    #[cfg(target_os = "linux")]
-    #[allow(unsafe_code)]
-    #[test]
-    fn linux_wait_gate_eof_and_invalid_byte_exit_without_atexit() {
-        static ATEXIT_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-        extern "C" fn write_atexit_sentinel() {
-            if let Ok(guard) = ATEXIT_PATH.lock()
-                && let Some(path) = guard.as_ref()
-            {
-                std::fs::write(path, b"atexit").ok();
-            }
-        }
+    fn run_child(test_name: &str, mode: &str, dir: &Path) {
+        let exe = std::env::current_exe().expect("current test exe");
+        let out = Command::new(exe)
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(CHILD_MODE, mode)
+            .env(EXPECTED_DIR, dir)
+            .env(READY_DIR_ENV, dir)
+            .env_remove("RUNE_UPDATE_READY_FD")
+            .env_remove("RUNE_UPDATE_WAIT_FD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run ready-dir child");
+        assert!(
+            out.status.success(),
+            "mode={mode} failed: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
-        if crate::env::var(CHILD_MODE).as_deref() == Some("linux_abort") {
-            let sentinel = PathBuf::from(crate::env::var("TEST_SENTINEL").unwrap());
-            *ATEXIT_PATH.lock().unwrap() = Some(sentinel.clone());
-            // SAFETY: registers a plain `extern "C"` function with no captured state.
-            unsafe {
-                libc::atexit(write_atexit_sentinel);
+    #[test]
+    fn ready_dir_fallback_and_unscrubbed_enter_if_not_yet() {
+        if let Some(mode) = crate::env::var(CHILD_MODE) {
+            let expected = PathBuf::from(crate::env::var_os(EXPECTED_DIR).unwrap());
+            match mode.as_str() {
+                "fallback" => {
+                    assert!(ready_dir_cached().is_none());
+                    assert_eq!(resolve_ready_dir().as_deref(), Some(expected.as_path()));
+                    let receipt =
+                        ReadyReceipt::new(std::process::id(), "com.example.fallback", 9, "0.1.0");
+                    let written = receipt.write_from_env().expect("env fallback").unwrap();
+                    assert!(written.starts_with(&expected));
+                    assert!(written.is_file());
+                }
+                "lazy_no_scrub" => {
+                    enter_if_not_yet();
+                    assert!(
+                        crate::env::var_os(READY_DIR_ENV).is_some(),
+                        "enter_if_not_yet must keep RUNE_READY_DIR intact"
+                    );
+                    assert_eq!(ready_dir_cached(), Some(expected.as_path()));
+                }
+                other => panic!("unexpected mode {other}"),
             }
-            enter_main(None);
-            // Must never be reached when supervisor closes or sends an invalid byte.
-            std::fs::write(&sentinel, b"continued").ok();
             return;
         }
 
-        const TEST: &str = "handoff::tests::unix_subprocess_tests::linux_wait_gate_eof_and_invalid_byte_exit_without_atexit";
-        for (tag, valid_ready, token) in [
-            ("wait-no-ready", false, None),
-            ("eof", true, None),
-            ("badbyte", true, Some(b'X')),
-        ] {
-            let sentinel = scratch_path(tag);
-            let (r_ready, w_ready) = make_pipe();
-            let (r_wait, w_wait) = make_pipe();
-            let (ready_val, inherit): (String, Vec<i32>) = if valid_ready {
-                (w_ready.to_string(), vec![w_ready, r_wait])
-            } else {
-                ("2".to_owned(), vec![r_wait])
-            };
-            let mut child = spawn_child(
-                TEST,
-                "linux_abort",
-                &[
-                    ("TEST_SENTINEL", sentinel.to_string_lossy().into_owned()),
-                    ("RUNE_UPDATE_READY_FD", ready_val),
-                    ("RUNE_UPDATE_WAIT_FD", r_wait.to_string()),
-                ],
-                &inherit,
-                false,
-            );
-            close_raw(w_ready);
-            close_raw(r_wait);
-            let mut ready_reader = file_from_raw(r_ready);
-            let mut wait_writer = file_from_raw(w_wait);
-            if valid_ready {
-                let mut b = [0u8; 1];
-                ready_reader.read_exact(&mut b).unwrap();
-                assert_eq!(b[0], b'M');
-                if let Some(byte) = token {
-                    wait_writer.write_all(&[byte]).unwrap();
-                }
-            }
-            drop(wait_writer);
-            let mut rest = Vec::new();
-            ready_reader.read_to_end(&mut rest).unwrap();
-            assert!(rest.is_empty(), "{tag}: aborted child must not write 'R'");
-            assert_eq!(
-                child.wait().unwrap().code(),
-                Some(0),
-                "{tag}: must _exit(0)"
-            );
-            assert!(
-                !sentinel.exists(),
-                "{tag}: _exit(0) must skip atexit and never continue"
-            );
+        const TEST: &str = "handoff::tests::ready_dir_non_scrub_subprocess_tests::ready_dir_fallback_and_unscrubbed_enter_if_not_yet";
+        for mode in ["fallback", "lazy_no_scrub"] {
+            let dir = scratch_dir(mode);
+            run_child(TEST, mode, &dir);
+            std::fs::remove_dir_all(&dir).ok();
         }
     }
 }
