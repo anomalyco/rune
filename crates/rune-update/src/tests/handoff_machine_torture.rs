@@ -862,3 +862,80 @@ fn windows_handoff_and_plain_swap_exhaustive_walks() {
         );
     }
 }
+
+#[test]
+fn windows_post_publish_mismatch_outcome_and_handoff_relaunch() {
+    use windows::{
+        HandoffEffect, HandoffEvent, HandoffState, PostPublishMismatchOutcome, PublishFailure,
+        post_publish_mismatch_outcome,
+    };
+
+    let cases = [
+        (true, true, true, PublishFailure::Restored, true, true),
+        (true, true, false, PublishFailure::Unrestored, false, false),
+        (true, false, true, PublishFailure::Unrestored, true, false),
+        (true, false, false, PublishFailure::Unrestored, false, false),
+        (false, true, true, PublishFailure::Restored, false, false),
+        (false, true, false, PublishFailure::Unrestored, false, false),
+        (false, false, true, PublishFailure::Unrestored, false, false),
+        (
+            false,
+            false,
+            false,
+            PublishFailure::Unrestored,
+            false,
+            false,
+        ),
+    ];
+
+    for (
+        relaunch,
+        rollback_ok,
+        root_exe_exists,
+        want_status,
+        want_relaunch_runnable,
+        want_reopen_old,
+    ) in cases
+    {
+        let outcome = post_publish_mismatch_outcome(relaunch, rollback_ok, root_exe_exists);
+        assert_eq!(
+            outcome,
+            PostPublishMismatchOutcome {
+                status: want_status,
+                relaunch_runnable: want_relaunch_runnable,
+            },
+            "post_publish_mismatch_outcome({relaunch}, {rollback_ok}, {root_exe_exists})"
+        );
+
+        let mut st: HandoffState<LinearToken, LinearToken, LinearToken> = HandoffState::Init;
+        assert!(matches!(
+            windows::step(&mut st, HandoffEvent::Start { relaunch }),
+            HandoffEffect::WaitOldExit { .. }
+        ));
+        assert!(matches!(
+            windows::step(&mut st, HandoffEvent::OldPidExited),
+            HandoffEffect::PublishSwap
+        ));
+        let eff = windows::step(
+            &mut st,
+            HandoffEvent::PublishFailed {
+                reason: "staged bundle could not be confirmed at install path".into(),
+                status: outcome.status,
+            },
+        );
+        assert_eq!(st, HandoffState::Failed);
+        match eff {
+            HandoffEffect::FailBeforeSwap {
+                retire_stage,
+                reopen_old,
+                ..
+            } => {
+                assert!(!retire_stage);
+                assert_eq!(reopen_old, want_reopen_old);
+                let final_relaunch = reopen_old || (outcome.relaunch_runnable && root_exe_exists);
+                assert_eq!(final_relaunch, relaunch && root_exe_exists);
+            }
+            other => panic!("expected FailBeforeSwap, got {other:?}"),
+        }
+    }
+}

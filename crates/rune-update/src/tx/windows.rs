@@ -24,8 +24,8 @@ use std::{fs, io, mem, ptr};
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION,
-        ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_NOT_SUPPORTED_ON_DAX,
+        ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
+        ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_NOT_SUPPORTED_ON_DAX,
         ERROR_RM_DISCONNECTED, ERROR_RM_NOT_ACTIVE, ERROR_SHARING_VIOLATION,
         ERROR_TRANSACTED_MAPPING_UNSUPPORTED_REMOTE, ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED,
         ERROR_TRANSACTIONMANAGER_NOT_FOUND, ERROR_TRANSACTIONMANAGER_NOT_ONLINE,
@@ -521,7 +521,7 @@ pub fn publish_plain_with_status(
                     }
                 }
             }
-            PlainSwapEffect::RestoreOld => match fs::rename(previous, root) {
+            PlainSwapEffect::RestoreOld => match restore_previous_retrying(previous, root) {
                 Ok(()) => event = PlainSwapEvent::OldRestored,
                 Err(e) => event = PlainSwapEvent::RestoreFailed(e.to_string()),
             },
@@ -534,13 +534,15 @@ pub fn publish_plain_with_status(
                 reason,
                 rollback_error,
             } => {
-                let err = last_io.unwrap_or_else(|| io::Error::other(reason));
-                let status = if rollback_error.is_some() {
-                    PublishFailure::Unrestored
-                } else {
-                    PublishFailure::Unchanged
+                let base = last_io.unwrap_or_else(|| io::Error::other(reason));
+                let Some(rb) = rollback_error else {
+                    return Err((base, PublishFailure::Unchanged));
                 };
-                return Err((err, status));
+                let msg = format!(
+                    "{base}; rollback also failed ({rb}); previous bundle remains at {}",
+                    previous.display()
+                );
+                return Err((io::Error::new(base.kind(), msg), PublishFailure::Unrestored));
             }
             PlainSwapEffect::Unexpected { reason } => {
                 return Err((io::Error::other(reason), PublishFailure::Unrestored));
@@ -598,27 +600,69 @@ pub fn retire_dir(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
     tx.commit().map(|()| SwapMode::Transacted)
 }
 
+pub(crate) const RESTORE_TRIES: usize = 8;
 fn is_transient_lock(err: &io::Error) -> bool {
     err.raw_os_error()
-        .and_then(|c| u32::try_from(c).ok())
-        .is_some_and(|code| matches!(code, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+        .is_some_and(|c| c == ERROR_SHARING_VIOLATION as i32 || c == ERROR_LOCK_VIOLATION as i32)
+}
+
+pub(crate) fn is_transient_restore_err(err: &io::Error) -> bool {
+    is_transient_lock(err)
+        || err.kind() == io::ErrorKind::PermissionDenied
+        || err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+}
+
+pub(crate) fn retry_transient<T>(
+    tries: usize,
+    retryable: impl Fn(&io::Error) -> bool,
+    mut op: impl FnMut() -> io::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Err(e) if attempt + 1 < tries && retryable(&e) => {
+                attempt += 1;
+                sleep(std::time::Duration::from_millis(50));
+            }
+            res => return res,
+        }
+    }
+}
+
+fn restore_previous_retrying(previous: &Path, root: &Path) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    let mut attempt = 0u32;
+    let rename = || {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            use crate::fault::{FaultAction, FaultSite, check_site};
+            match check_site(&FaultSite::RollbackFail) {
+                Some(FaultAction::Fail(m)) => return Err(io::Error::other(m)),
+                Some(FaultAction::RetryThenSucceed { attempts }) if attempt < attempts => {
+                    attempt += 1;
+                    return Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32));
+                }
+                _ => {}
+            }
+        }
+        fs::rename(previous, root)
+    };
+    retry_transient(
+        RESTORE_TRIES,
+        is_transient_restore_err,
+        rename,
+        std::thread::sleep,
+    )
 }
 
 /// Retires `old`, treating `NotFound` as success and retrying brief sharing/lock holds.
 pub fn retire_dir_retrying(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
-    const TRIES: usize = 3;
-    let mut attempt = 0;
-    loop {
-        match retire_dir(old, guard_exe) {
-            Ok(mode) => return Ok(mode),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SwapMode::Plain),
-            Err(e) if attempt + 1 < TRIES && is_transient_lock(&e) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    let op = || match retire_dir(old, guard_exe) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SwapMode::Plain),
+        other => other,
+    };
+    retry_transient(3, is_transient_lock, op, std::thread::sleep)
 }
 
 fn backup_sibling(live_path: &Path) -> Result<PathBuf, UpdateError> {

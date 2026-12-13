@@ -154,6 +154,39 @@ impl PublishFailure {
     }
 }
 
+/// Outcome decision after a Windows publish swap completes on disk but post-publish identity
+/// verification fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostPublishMismatchOutcome {
+    /// Status reported to [`HandoffEvent::PublishFailed`].
+    pub status: PublishFailure,
+    /// Whether the supervisor should relaunch the executable currently present at `root`.
+    pub relaunch_runnable: bool,
+}
+
+/// Decides the [`PublishFailure`] status and relaunch action after post-publish identity
+/// verification fails and rollback from `.old-*` has been attempted.
+///
+/// Reports [`PublishFailure::Restored`] only when rollback succeeded and `root/<exe>` exists.
+/// Even when rollback did not restore the prior bundle, `relaunch_runnable` stays `true` when
+/// `relaunch` was requested and a runnable `root/<exe>` is present so Restart never leaves the
+/// user with no running application.
+pub const fn post_publish_mismatch_outcome(
+    relaunch: bool,
+    rollback_succeeded: bool,
+    root_exe_exists: bool,
+) -> PostPublishMismatchOutcome {
+    let status = if rollback_succeeded && root_exe_exists {
+        PublishFailure::Restored
+    } else {
+        PublishFailure::Unrestored
+    };
+    PostPublishMismatchOutcome {
+        status,
+        relaunch_runnable: relaunch && root_exe_exists,
+    }
+}
+
 /// Pure Windows `--apply-update` supervisor state machine.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HandoffState<Swap, Child, Pipe> {

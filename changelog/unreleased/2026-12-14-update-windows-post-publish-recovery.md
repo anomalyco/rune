@@ -1,0 +1,1 @@
+- Harden Windows updater post-publish recovery in `rune-update`: retry transient file-lock and access-denied errors during plain-swap rollback while preserving rollback diagnostics and displaced backup paths, and roll back or relaunch any runnable install on post-publish identity mismatch instead of silently exiting on Restart.

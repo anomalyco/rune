@@ -30,7 +30,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::apply::{WindowsApplyArgs, parse_windows_apply_argv};
-use crate::handoff::windows::{HandoffEffect, HandoffEvent, HandoffState, PublishFailure, step};
+use crate::handoff::windows::{
+    HandoffEffect, HandoffEvent, HandoffState, PublishFailure, post_publish_mismatch_outcome, step,
+};
 use crate::store::UpdateStore;
 
 pub use super::handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
@@ -171,6 +173,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
     use crate::store::ApplyFailureKind;
     let digest = (!args.sha256.is_empty()).then_some(args.sha256.as_str());
     let mut failure_kind = ApplyFailureKind::MechanismBlocked;
+    let mut relaunch_runnable_on_fail = false;
     let record_fail = |kind: ApplyFailureKind, msg: &str| {
         receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, msg);
     };
@@ -226,13 +229,17 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                             effective_cfg.companion_dll.as_deref(),
                             &expected,
                         ) {
-                            let reason =
-                                "staged bundle could not be confirmed at install path".to_owned();
-                            log.line(&reason);
-                            failure_kind = ApplyFailureKind::RollbackFailed;
+                            let recovery = recover_post_publish_mismatch(
+                                args,
+                                &old_dir,
+                                effective_cfg.store.as_deref(),
+                                &log,
+                            );
+                            failure_kind = recovery.kind;
+                            relaunch_runnable_on_fail = recovery.relaunch_runnable;
                             event = HandoffEvent::PublishFailed {
-                                reason,
-                                status: PublishFailure::Unrestored,
+                                reason: recovery.reason,
+                                status: recovery.status,
                             };
                             continue;
                         }
@@ -358,7 +365,8 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 if retire_stage {
                     retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
                 }
-                if reopen_old {
+                if reopen_old || (relaunch_runnable_on_fail && args.root.join(&args.exe).is_file())
+                {
                     spawn_app(args, None, &log).ok();
                 }
                 return 1;
@@ -480,6 +488,95 @@ fn retire_staged_if_safe(root: &Path, staged: &Path, exe_name: &str, log: &Apply
             Ok(_) => log.line(&format!("retired failed stage {}", staged.display())),
             Err(e) => log.line(&format!("kept failed stage {}: {e}", staged.display())),
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PostPublishMismatchRecovery {
+    pub(crate) reason: String,
+    pub(crate) status: PublishFailure,
+    pub(crate) kind: crate::store::ApplyFailureKind,
+    pub(crate) relaunch_runnable: bool,
+}
+
+pub(crate) fn recover_post_publish_mismatch(
+    args: &WindowsApplyArgs,
+    old_dir: &Path,
+    store: Option<&dyn UpdateStore>,
+    log: &ApplyLog,
+) -> PostPublishMismatchRecovery {
+    use crate::store::ApplyFailureKind;
+
+    let base_reason = "staged bundle could not be confirmed at install path";
+    log.line(base_reason);
+
+    let (rollback_ok, reason) = if old_dir.join(&args.exe).is_file() {
+        log.line(&format!(
+            "rolling back {} after post-publish identity mismatch",
+            args.version
+        ));
+        match rollback_published(&args.root, old_dir, &args.staged, &args.exe, store, log) {
+            Ok(()) => {
+                log.line("rollback restored previous install after identity mismatch");
+                (true, base_reason.to_owned())
+            }
+            Err(err) => {
+                log.line(&format!("rollback failed after identity mismatch: {err}"));
+                (false, format!("{base_reason}; rollback failed: {err}"))
+            }
+        }
+    } else if old_dir.exists() {
+        log.line(&format!(
+            "previous install backup {} is missing {}; skipping rollback",
+            old_dir.display(),
+            args.exe
+        ));
+        (
+            false,
+            format!(
+                "{base_reason}; previous backup at {} is missing {}",
+                old_dir.display(),
+                args.exe
+            ),
+        )
+    } else {
+        log.line(&format!(
+            "previous install backup {} unavailable for rollback after identity mismatch",
+            old_dir.display()
+        ));
+        (
+            false,
+            format!(
+                "{base_reason}; previous backup unavailable at {}",
+                old_dir.display()
+            ),
+        )
+    };
+
+    let root_exe_exists = args.root.join(&args.exe).is_file();
+    let outcome = post_publish_mismatch_outcome(args.relaunch, rollback_ok, root_exe_exists);
+    let reason = if rollback_ok && !root_exe_exists {
+        log.line("rollback completed, but executable is missing at install path");
+        format!(
+            "{reason}; rollback completed but {} is missing at install path",
+            args.exe
+        )
+    } else {
+        reason
+    };
+    let kind = if outcome.status == PublishFailure::Restored {
+        ApplyFailureKind::VerificationFailed
+    } else {
+        ApplyFailureKind::RollbackFailed
+    };
+    if outcome.status == PublishFailure::Unrestored && outcome.relaunch_runnable {
+        log.line("rollback did not complete, but a runnable install remains at root; relaunching");
+    }
+    PostPublishMismatchRecovery {
+        reason,
+        status: outcome.status,
+        kind,
+        relaunch_runnable: outcome.relaunch_runnable,
     }
 }
 
