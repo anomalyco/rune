@@ -205,11 +205,11 @@ impl RuntimeCore {
         }
         if let Some(mi) = modified_target {
             self.pointer.press.take_first();
-            self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             let now = self.now_clock();
-            let d = self.down_drag(mi, x, y, 1, touch);
             let path = self.tree.nodes[mi].path.clone();
+            let clicks = self.pointer.press_click(&path, crate::PointerButton::Primary, now, (x, y), self.double_click_interval, touch);
+            let d = self.down_drag(mi, x, y, clicks, touch);
             let click_slop = self.tree.nodes[mi].handlers.click_slop.filter(|_| !touch);
             let mut held = capture::Held::new(
                 path.to_string(),
@@ -318,7 +318,7 @@ impl RuntimeCore {
         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         if on_down {
             let point = self.pointer_event(ti, x, y).with_touch(false);
-            self.frame.queue.push_press(Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point)), activation);
+            self.frame.queue.push_press(Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks), activation);
         }
         let click_slop = n.handlers.click_slop.filter(|_| !touch);
         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
@@ -517,6 +517,16 @@ impl RuntimeCore {
         let (inside, double) = (held.inside(), held.hit.second());
         let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, modified_press, activation, vel, .. } = *held;
         if moved { self.pointer.clear_press_clicks(); }
+        let press_clicks = if held.touch {
+            if inside && !moved {
+                self.pointer.press_clicks.touch_tap(&path, button, now, (x, y), interval)
+            } else {
+                self.pointer.press_clicks.clear_touch_tap();
+                d.clicks
+            }
+        } else {
+            d.clicks
+        };
         if input_capture {
             if input_following
                 && inside
@@ -524,7 +534,7 @@ impl RuntimeCore {
                 && let Some(k) = link
                 && (held.touch || self.live_index(&path).is_some_and(|i| !self.input_drag_selects(i, at, (x, y))))
             {
-                self.link_up(&path, k, x, y, button, activation);
+                self.link_up(&path, k, x, y, button, held.touch, press_clicks, activation);
             }
             if sync_hover && !left { self.refresh_hover(x, y); }
             return moved;
@@ -551,7 +561,7 @@ impl RuntimeCore {
         if let Some(mods) = modified_press {
             if inside && self.allowed(i) && !self.node_disabled(i) {
                 let point = Some(self.pointer_event(i, x, y).with_touch(held.touch));
-                self.frame.queue.push_press(Action::ModifiedPress(path, mods, held.touch, point), activation);
+                self.frame.queue.push_press(Action::ModifiedPress(path, mods, held.touch, point, press_clicks), activation);
             }
             if sync_hover && !left { self.refresh_hover(x, y); }
             return moved;
@@ -575,20 +585,20 @@ impl RuntimeCore {
         }
         // A press that travelled past `CLICK_SLOP` (mouse) or `TOUCH_SLOP` (touch) latched
         // `moved = true` in `move_pointer`: even if it returns before release, it is a drag.
-        if let Some(k) = link.filter(|_| inside && !moved) { self.link_up(&path, k, x, y, button, activation); }
+        if let Some(k) = link.filter(|_| inside && !moved) { self.link_up(&path, k, x, y, button, held.touch, press_clicks, activation); }
         let press = has_press && inside && !selected && !pressed_on_down && !(has_drag && moved);
         let middle = middle_press && inside;
         let click = !moved && now - down_at <= interval;
         let double_press = has_double && inside && click && button == crate::PointerButton::Primary && double;
         let point = (press || middle || double_press).then(|| self.pointer_event(i, x, y).with_touch(held.touch));
         if press {
-            self.frame.queue.push_press(Action::Press(path.clone(), button, held.touch, point), activation);
+            self.frame.queue.push_press(Action::Press(path.clone(), button, held.touch, point, press_clicks), activation);
         }
         if middle {
-            self.frame.queue.push_press(Action::MiddlePress(path.clone(), point), activation);
+            self.frame.queue.push_press(Action::MiddlePress(path.clone(), point, press_clicks), activation);
         }
         if double_press {
-            self.frame.queue.push_press(Action::DoublePress(path, held.touch, point), activation);
+            self.frame.queue.push_press(Action::DoublePress(path, held.touch, point, press_clicks), activation);
         }
         if sync_hover && !left { self.refresh_hover(x, y); }
         moved
