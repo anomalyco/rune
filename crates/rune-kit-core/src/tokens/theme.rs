@@ -167,6 +167,13 @@ impl KitTheme {
         Self::new(move |env| base.kit(env).with_text_scale(scale))
     }
 
+    /// Returns a new `KitTheme` (with a fresh identity for memo invalidation) that attaches
+    /// `value` via [`Kit::with_ext`] to every kit built by `self`.
+    pub fn with_ext<T: Clone + Send + Sync + 'static>(&self, value: T) -> Self {
+        let base = self.clone();
+        Self::new(move |env| base.kit(env).with_ext(value.clone()))
+    }
+
     /// Unique, never-reused identity backing memo and virtual-row invalidation.
     #[inline]
     pub fn id(&self) -> u64 {
