@@ -511,7 +511,7 @@ fn ca_link_state_deduplicates_range_pause_and_invalidate() {
     let mut state = CaLinkState::new(true);
     assert!(state.is_paused());
     assert!(!state.is_invalidated());
-    assert_eq!(state.applied_range(), FrameRateRange::DEFAULT);
+    assert_eq!(state.applied_range(), Some(FrameRateRange::DEFAULT));
 
     // 60 Hz panel / uncapped default emits zero preferredFrameRateRange writes.
     assert_eq!(state.set_desired_range(None), None);
@@ -913,6 +913,16 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
             vec![r120, FrameRateRange::DEFAULT],
         );
 
+        // Pausing while holding a ProMotion range invalidates cache so unpause re-emits it.
+        ca.set_desired_range(Some(r120));
+        ca.set_paused(true);
+        ca.set_desired_range(Some(r120));
+        ca.set_paused(false);
+        assert_eq!(
+            *crate::sync::lock_unpoisoned(&rec.range_writes),
+            vec![r120, FrameRateRange::DEFAULT, r120, r120],
+        );
+
         // Retain the target temporarily to verify post-invalidate callbacks are disarmed.
         let target_ptr = rec.target_ptr();
         assert!(!target_ptr.is_null(), "mock CADisplayLink strongly retains target while live");
@@ -929,10 +939,13 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         ca.set_paused(true);
         ca.set_paused(false);
         ca.set_desired_range(Some(r120));
-        assert_eq!(*crate::sync::lock_unpoisoned(&rec.paused_writes), vec![true, false]);
+        assert_eq!(
+            *crate::sync::lock_unpoisoned(&rec.paused_writes),
+            vec![true, false, true, false],
+        );
         assert_eq!(
             *crate::sync::lock_unpoisoned(&rec.range_writes),
-            vec![r120, FrameRateRange::DEFAULT],
+            vec![r120, FrameRateRange::DEFAULT, r120, r120],
         );
 
         // Even a stray callback delivered after invalidate is ignored cleanly.

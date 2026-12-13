@@ -106,6 +106,35 @@ pub(crate) fn ca_period_ns(timestamp: f64, target_timestamp: f64, duration: f64)
     u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
 }
 
+/// Measures the average inter-callback period in nanoseconds between two `CACurrentMediaTime`
+/// timestamps (`targetTimestamp` or callback fire time) across `callbacks` `CADisplayLink`
+/// invocations (`>= 1`).
+///
+/// Dividing by `callbacks` prevents main-thread coalescing (for example, 2 healthy 120 Hz ticks
+/// coalesced during a 16 ms render) from masquerading as a 60 Hz wedge, while catching
+/// `NSDisplayLink1` wedging at 60 Hz even when nominal `CADisplayLink.duration` still reports
+/// `8.33 ms` (`120 Hz`).
+pub(crate) fn ca_actual_period_ns(
+    prev_secs: f64,
+    curr_secs: f64,
+    callbacks: u64,
+) -> Option<u64> {
+    if callbacks == 0
+        || !prev_secs.is_finite()
+        || !curr_secs.is_finite()
+        || prev_secs <= 0.0
+        || curr_secs <= prev_secs
+    {
+        return None;
+    }
+    let delta = (curr_secs - prev_secs) / callbacks as f64;
+    if !delta.is_finite() || delta <= 0.0 || delta > 1.0 {
+        return None;
+    }
+    let period = Duration::try_from_secs_f64(delta).ok()?;
+    u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
+}
+
 /// Resolves the upcoming presentation timestamp in `CACurrentMediaTime` seconds (`CFTimeInterval`)
 /// from a `CADisplayLink` callback, preferring `target_timestamp`, falling back to
 /// `timestamp + duration`, and finally `media_now + fallback_period_ns`.
@@ -168,12 +197,13 @@ pub(crate) fn media_tick_age(media_now: f64, media_fired: f64) -> Duration {
 ///
 /// Starts paused with [`FrameRateRange::DEFAULT`] so 60 Hz panels emit zero
 /// `setPreferredFrameRateRange:` writes, active 120 Hz ProMotion streams emit only on real range
-/// changes, and post-invalidation calls are strict no-ops.
+/// changes, pausing invalidates cached non-default votes so the next unpause always re-asserts
+/// `preferredFrameRateRange`, and post-invalidation calls are strict no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CaLinkState {
     paused: bool,
     supports_range: bool,
-    applied_range: FrameRateRange,
+    applied_range: Option<FrameRateRange>,
     invalidated: bool,
 }
 
@@ -182,7 +212,7 @@ impl CaLinkState {
         Self {
             paused: true,
             supports_range,
-            applied_range: FrameRateRange::DEFAULT,
+            applied_range: Some(FrameRateRange::DEFAULT),
             invalidated: false,
         }
     }
@@ -196,8 +226,8 @@ impl CaLinkState {
             return None;
         }
         let next = resolved_frame_rate_range(desired);
-        if next != self.applied_range {
-            self.applied_range = next;
+        if self.applied_range != Some(next) {
+            self.applied_range = Some(next);
             Some(next)
         } else {
             None
@@ -205,28 +235,47 @@ impl CaLinkState {
     }
 
     /// Returns `true` iff `setPaused:` should be sent to `CADisplayLink`.
+    ///
+    /// Transitioning to `paused == true` invalidates any cached non-default `applied_range` so the
+    /// next unpause always re-emits `setPreferredFrameRateRange:` (or writes
+    /// `CAFrameRateRangeDefault` if a cap or 60 Hz panel took effect while paused) while keeping
+    /// steady 60 Hz panels at zero range writes.
     pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
-        if self.invalidated || self.paused == paused { return false; }
+        if self.invalidated || self.paused == paused {
+            return false;
+        }
         self.paused = paused;
+        if paused && self.applied_range != Some(FrameRateRange::DEFAULT) {
+            self.applied_range = None;
+        }
         true
     }
 
     /// Marks the link invalidated; returns `true` once on the live -> invalidated transition.
     pub(crate) fn invalidate(&mut self) -> bool {
-        if self.invalidated { return false; }
+        if self.invalidated {
+            return false;
+        }
         self.invalidated = true;
         self.paused = true;
+        self.applied_range = None;
         true
     }
 
     #[cfg(test)]
-    pub(crate) const fn is_paused(&self) -> bool { self.paused }
+    pub(crate) const fn is_paused(&self) -> bool {
+        self.paused
+    }
 
     #[cfg(test)]
-    pub(crate) const fn is_invalidated(&self) -> bool { self.invalidated }
+    pub(crate) const fn is_invalidated(&self) -> bool {
+        self.invalidated
+    }
 
     #[cfg(test)]
-    pub(crate) const fn applied_range(&self) -> FrameRateRange { self.applied_range }
+    pub(crate) const fn applied_range(&self) -> Option<FrameRateRange> {
+        self.applied_range
+    }
 }
 
 /// Whether an active pacing cap itself targets a sub-60 Hz cadence (`< SUB_60_THRESHOLD_HZ`).
@@ -429,3 +478,7 @@ pub(crate) use native::{CaDisplayLink, PromotionHint, current_media_time, screen
 #[cfg(test)]
 #[path = "promotion_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "promotion/reassert_tests.rs"]
+mod reassert_tests;

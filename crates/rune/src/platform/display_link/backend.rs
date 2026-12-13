@@ -54,21 +54,42 @@ impl NativeBackend {
     }
 
     pub(super) fn sync_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
         match self {
-            Self::Ca(ca) if active => ca.set_desired_range(desired),
+            Self::Ca(ca) => ca.set_desired_range(desired),
             Self::Cv { promotion, .. } => {
                 // `PromotionHint` is a sidecar `CADisplayLink` used only to vote > 60 Hz ProMotion
                 // beside `CVDisplayLink`; sub-60 Hz ranges only pace callbacks on `CaDisplayLink`
                 // and must not allocate a sidecar link on 60 Hz displays.
                 promotion.sync(promotion_hint_range(desired));
             }
-            Self::Ca(_) => {}
+        }
+    }
+
+    /// Re-asserts an active `CAFrameRateRange` vote on `CADisplayLink` (for example on window
+    /// focus gain) by bouncing through `CAFrameRateRangeDefault` when `desired.is_some()` so both
+    /// `CaLinkState` and QuartzCore perform a real transition into `NSDisplayLink1`.
+    pub(super) fn reassert_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
+        match self {
+            Self::Ca(ca) => {
+                if desired.is_some() {
+                    ca.set_desired_range(None);
+                }
+                ca.set_desired_range(desired);
+            }
+            Self::Cv { promotion, .. } => {
+                promotion.sync(promotion_hint_range(desired));
+            }
         }
     }
 
     pub(super) fn stop(&mut self) {
         match self {
-            Self::Ca(ca) => ca.set_paused(true),
+            Self::Ca(ca) => {
+                ca.set_desired_range(None);
+                ca.set_paused(true);
+            }
             Self::Cv { link, promotion } => {
                 link.stop();
                 promotion.sync(None);

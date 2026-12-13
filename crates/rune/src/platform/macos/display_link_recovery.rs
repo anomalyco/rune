@@ -164,7 +164,8 @@ pub(crate) enum DisplayNotice {
     Sleep,
     /// `NSWorkspaceScreensDidWakeNotification` or `NSWorkspaceDidWakeNotification`.
     Wake,
-    /// `NSApplicationDidChangeScreenParametersNotification`.
+    /// `NSApplicationDidChangeScreenParametersNotification` or per-window
+    /// `NSWindowDidChangeScreenNotification`.
     Reconfigured,
 }
 
@@ -236,7 +237,11 @@ mod native {
     }
 
     impl DisplayWakeObserver {
-        pub(crate) fn new(signal: Arc<WakeSignal>, wake: crate::runtime::Waker) -> Option<Self> {
+        pub(crate) fn new(
+            window: &winit::window::Window,
+            signal: Arc<WakeSignal>,
+            wake: crate::runtime::Waker,
+        ) -> Option<Self> {
             let _mtm = MainThreadMarker::new()?;
             let workspace_center: Option<Retained<AnyObject>> =
                 AnyClass::get(c"NSWorkspace").and_then(|cls| {
@@ -255,16 +260,23 @@ mod native {
                     // SAFETY: `+[NSNotificationCenter defaultCenter]` is a Foundation singleton.
                     unsafe { msg_send![cls, defaultCenter] }
                 });
-            Self::from_centers(workspace_center, default_center, signal, wake)
+            let ns_win = crate::platform::macos::ns_window(window);
+            let window_obj: Option<&AnyObject> = ns_win.as_deref().map(|w| {
+                let obj: &AnyObject = w;
+                obj
+            });
+            Self::from_centers(workspace_center, default_center, window_obj, signal, wake)
         }
 
         pub(crate) fn from_centers(
             workspace_center: Option<Retained<AnyObject>>,
             default_center: Option<Retained<AnyObject>>,
+            window_obj: Option<&AnyObject>,
             signal: Arc<WakeSignal>,
             wake: crate::runtime::Waker,
         ) -> Option<Self> {
-            let mut workspace_tokens = Vec::with_capacity(if workspace_center.is_some() { 4 } else { 0 });
+            let mut workspace_tokens =
+                Vec::with_capacity(if workspace_center.is_some() { 4 } else { 0 });
             if let Some(center) = &workspace_center {
                 for (name, notice) in [
                     ("NSWorkspaceScreensDidSleepNotification", DisplayNotice::Sleep),
@@ -274,7 +286,7 @@ mod native {
                 ] {
                     let signal = Arc::clone(&signal);
                     let wake = Arc::clone(&wake);
-                    if let Some(token) = add_observer(center, name, move || {
+                    if let Some(token) = add_observer(center, name, None, move || {
                         if signal.record_notice(notice) {
                             wake();
                         }
@@ -283,20 +295,41 @@ mod native {
                     }
                 }
             }
-            let mut default_tokens = Vec::with_capacity(usize::from(default_center.is_some()));
+            let mut default_tokens = Vec::with_capacity(if default_center.is_some() {
+                1 + usize::from(window_obj.is_some())
+            } else {
+                0
+            });
             if let Some(center) = &default_center {
-                let signal = Arc::clone(&signal);
-                let wake = Arc::clone(&wake);
+                let signal_params = Arc::clone(&signal);
+                let wake_params = Arc::clone(&wake);
                 if let Some(token) = add_observer(
                     center,
                     "NSApplicationDidChangeScreenParametersNotification",
+                    None,
                     move || {
-                        if signal.record_notice(DisplayNotice::Reconfigured) {
-                            wake();
+                        if signal_params.record_notice(DisplayNotice::Reconfigured) {
+                            wake_params();
                         }
                     },
                 ) {
                     default_tokens.push(token);
+                }
+                if let Some(window_obj) = window_obj {
+                    let signal_win = Arc::clone(&signal);
+                    let wake_win = Arc::clone(&wake);
+                    if let Some(token) = add_observer(
+                        center,
+                        "NSWindowDidChangeScreenNotification",
+                        Some(window_obj),
+                        move || {
+                            if signal_win.record_notice(DisplayNotice::Reconfigured) {
+                                wake_win();
+                            }
+                        },
+                    ) {
+                        default_tokens.push(token);
+                    }
                 }
             }
             if workspace_tokens.is_empty() && default_tokens.is_empty() {
@@ -330,6 +363,7 @@ mod native {
     fn add_observer(
         center: &AnyObject,
         name: &str,
+        object: Option<&AnyObject>,
         handler: impl Fn() + 'static,
     ) -> Option<Retained<AnyObject>> {
         let block = block2::RcBlock::new(move |_: *mut AnyObject| {
@@ -338,14 +372,16 @@ mod native {
             }
         });
         let ns_name = NSString::from_str(name);
-        // SAFETY: `center` is a live `NSNotificationCenter`;
+        let object_ptr: *const AnyObject = object.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: `center` is a live `NSNotificationCenter` and `object_ptr` is either null or a
+        // live Objective-C object valid for the registration call;
         // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained opaque
         // observer token removed in `DisplayWakeObserver::drop`.
         unsafe {
             msg_send![
                 center,
                 addObserverForName: &*ns_name,
-                object: std::ptr::null::<AnyObject>(),
+                object: object_ptr,
                 queue: std::ptr::null::<AnyObject>(),
                 usingBlock: &*block
             ]

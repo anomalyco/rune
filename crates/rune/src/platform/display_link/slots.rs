@@ -6,7 +6,12 @@ use winit::window::Window;
 
 use super::backend::{NativeBackend, resolve_tick};
 use super::{DisplayLink, Opportunity};
-use crate::platform::display_link_machine::{LinkEffect, power_poll_due, tick_is_fresh_for_scroll};
+use crate::platform::display_link_machine::{
+    LinkEffect, PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS, PROMOTION_WATCHDOG_DEGRADED_TICKS,
+    PromotionWatchdog, PromotionWatchdogEffect, PromotionWatchdogEvent, power_poll_due,
+    step_promotion_watchdog, tick_is_fresh_for_scroll,
+};
+use crate::platform::promotion::ca_actual_period_ns;
 use crate::time::Instant;
 
 impl DisplayLink {
@@ -83,9 +88,14 @@ impl DisplayLink {
             return Opportunity::Now;
         }
         before_claim(pacing);
-        let opp = pacing.next_frame_with_retry(slot_retry);
+        let (opp, rebuild_link) = pacing.next_frame_with_retry(slot_retry);
         if pacing.is_broken() {
             *slot = None;
+            return Opportunity::Now;
+        }
+        if rebuild_link && !pacing.rebuild_inner(window, false) {
+            *slot = None;
+            return Opportunity::Now;
         }
         opp
     }
@@ -134,6 +144,7 @@ impl DisplayLink {
                         } else {
                             self.sync_promotion(now);
                         }
+                        self.prev_watchdog_tick = None;
                         if let Some(backend) = &mut self.backend {
                             backend.unpause_ca();
                         }
@@ -187,15 +198,84 @@ impl DisplayLink {
     /// Claims one display opportunity: a tick and its target presentation time, or at once
     /// when the surface has rested (`rested`) or one-shot urgent admission bypassed `Wait`.
     /// Consume before rendering so a tick arriving during rendering can queue the next opportunity.
+    fn observe_promotion_watchdog(
+        &mut self,
+        now: Instant,
+        raw_target: u64,
+        raw_fired: u64,
+        consumed: Option<(u64, u64)>,
+    ) -> bool {
+        let Some((seq, _)) = consumed else {
+            return false;
+        };
+        if !self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
+            return false;
+        }
+        let tick_secs = if raw_target != 0 {
+            f64::from_bits(raw_target)
+        } else if raw_fired != 0 {
+            f64::from_bits(raw_fired)
+        } else {
+            return false;
+        };
+        if !tick_secs.is_finite() || tick_secs <= 0.0 {
+            return false;
+        }
+        let Some((prev_seq, prev_secs)) = self.prev_watchdog_tick else {
+            self.prev_watchdog_tick = Some((seq, tick_secs));
+            return false;
+        };
+        if seq <= prev_seq {
+            return false;
+        }
+        let callbacks = (seq - prev_seq) / 2;
+        self.prev_watchdog_tick = Some((seq, tick_secs));
+        let Some(actual_period_ns) = ca_actual_period_ns(prev_secs, tick_secs, callbacks) else {
+            return false;
+        };
+        // Before a degraded tick can trigger `RebuildLink`, refresh Low Power Mode and thermal
+        // state so a system power transition within the last second never causes a false rebuild.
+        if actual_period_ns >= PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS
+            && matches!(
+                self.watchdog,
+                PromotionWatchdog::Observing { degraded_ticks, .. }
+                    if degraded_ticks.saturating_add(1) >= PROMOTION_WATCHDOG_DEGRADED_TICKS
+            )
+        {
+            self.refresh_power_state(now);
+        }
+        let now_ns = self.watchdog_now_ns(now);
+        let link_state = self.core.state();
+        let focused = self.focus_tracked && self.core.focused();
+        let capped = self.core.capped();
+        let thermal = self.core.thermal();
+        let has_active_cap = self.core.cap_period_at(now).is_some();
+        let screen_max_hz = self.screen_max_hz;
+        let effect = step_promotion_watchdog(
+            &mut self.watchdog,
+            PromotionWatchdogEvent::Tick {
+                actual_period_ns,
+                now_ns,
+                link_state,
+                focused,
+                capped,
+                thermal,
+                has_active_cap,
+                screen_max_hz,
+            },
+        );
+        effect == PromotionWatchdogEffect::RebuildLink
+    }
+
     fn next_frame_with_retry(
         &mut self,
         slot_retry: Option<(Option<Instant>, bool)>,
-    ) -> Opportunity {
+    ) -> (Opportunity, bool) {
         self.last_claim = None;
         let was_coasting = !self.core.paced();
         if !self.start() {
             let _ = self.core.take_urgent();
-            return Opportunity::Now;
+            return (Opportunity::Now, false);
         }
         let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
         let now = crate::time::now();
@@ -233,7 +313,8 @@ impl DisplayLink {
         #[cfg(not(feature = "frame-profile"))]
         let _ = skip;
         self.sync_promotion(now);
-        opportunity
+        let rebuild_link = self.observe_promotion_watchdog(now, raw_target, raw_fired, consumed);
+        (opportunity, rebuild_link)
     }
 
     /// Rolls back the tentative claim from `next_frame_slot` when a quiet `DisplayTick` produced
@@ -264,6 +345,7 @@ impl DisplayLink {
             for effect in self.core.coast_immediate() {
                 if effect == LinkEffect::StopLink {
                     self.stop_backend();
+                    self.prev_watchdog_tick = None;
                     self.wake_signal.set_hw_running(false);
                     self.callback.pause_stopped();
                 }
@@ -285,6 +367,7 @@ impl DisplayLink {
         for effect in self.core.stop_if_expired(expired) {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
+                self.prev_watchdog_tick = None;
                 self.wake_signal.set_hw_running(false);
                 self.callback.reset();
                 stopped = true;
@@ -297,6 +380,7 @@ impl DisplayLink {
     /// prewarm, device loss, or drop).
     pub(crate) fn stop(&mut self) {
         self.last_claim = None;
+        self.prev_watchdog_tick = None;
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
