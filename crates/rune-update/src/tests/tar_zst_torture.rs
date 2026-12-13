@@ -225,32 +225,45 @@ fn tar_zst_rejects_special_types_duplicates_and_conflicts() {
         .finish_zst();
     expect_format_err(&dup_file, Policy::default(), "duplicate file");
 
-    // Directory then file at same path (Unix returns `AlreadyExists` -> `Format`; Windows
-    // `create_new` over an existing directory returns `PermissionDenied` -> `Write`).
+    // Directory then file at same path.
     let dir_then_file = TarBuilder::new()
         .dir("collide/", 0o755)
         .file("collide", 0o644, b"x")
         .finish_zst();
-    let conflict_dir = TempDir::new("tz-reject-dir-then-file");
-    let err = tar_zst::unpack_with(
-        dir_then_file.as_slice(),
-        conflict_dir.path(),
-        Policy::default(),
-        Hooks::default(),
-    )
-    .expect_err("expected rejection for dir then file");
-    assert!(
-        matches!(err.kind(), ErrorKind::Format(_))
-            || matches!(
-                err.kind(),
-                ErrorKind::Write { source, .. }
-                    if matches!(
-                        source.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
-                    )
-            ),
-        "expected Format or conflict Write error for dir then file, got {err:?}"
-    );
+    #[cfg(not(windows))]
+    expect_format_err(&dir_then_file, Policy::default(), "dir then file");
+    #[cfg(windows)]
+    {
+        // On Windows, `create_new` over an existing directory returns `ERROR_ACCESS_DENIED`
+        // (`PermissionDenied`) rather than `AlreadyExists`. Verify both the error targets
+        // `collide` and the existing directory was preserved untouched.
+        let conflict_dir = TempDir::new("tz-reject-dir-then-file");
+        let err = tar_zst::unpack_with(
+            dir_then_file.as_slice(),
+            conflict_dir.path(),
+            Policy::default(),
+            Hooks::default(),
+        )
+        .expect_err("expected rejection for dir then file");
+        assert!(
+            matches!(err.kind(), ErrorKind::Format(_))
+                || matches!(
+                    err.kind(),
+                    ErrorKind::Write { context, source }
+                        if context.contains("collide")
+                            && matches!(
+                                source.kind(),
+                                std::io::ErrorKind::PermissionDenied
+                                    | std::io::ErrorKind::AlreadyExists
+                            )
+                ),
+            "expected Format or collide-targeted conflict Write error on Windows, got {err:?}"
+        );
+        assert!(
+            conflict_dir.path().join("collide").is_dir(),
+            "conflicting directory must remain intact"
+        );
+    }
 
     // File then directory at same path.
     let file_then_dir = TarBuilder::new()

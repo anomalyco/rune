@@ -136,7 +136,9 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             "Save",
             doc.dirty.then_some(accent),
             t,
-            move |s: &mut Workspace, tx: &mut Tx| s.save_active(slot, tx),
+            move |s: &mut Workspace, tx: &mut Tx| {
+                let _ = s.save_active(slot, tx);
+            },
         ))
         .child(action_button(
             "btn-save-as",
@@ -411,7 +413,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 .ready_version()
                 .unwrap_or(crate::update_demo::DEMO_RELEASE_VERSION);
             format!(
-                "Update v{ver} is ready to install, but {unsaved} unsaved document(s) have edits. Save before restarting?"
+                "Update v{ver} is verified (loopback demo relaunches this binary without overwriting it), but {unsaved} unsaved document(s) have edits. Save before restarting?"
             )
         } else if is_quit {
             format!("{unsaved} unsaved document(s). Save before quitting?")
@@ -462,12 +464,9 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             t,
             move |s: &mut Workspace, tx: &mut Tx| {
                 if is_quit {
-                    s.save_all(tx);
-                    tx.quit();
+                    s.save_all_and_quit(tx);
                 } else {
-                    s.save_active(slot, tx);
-                    s.prompt = UnsavedPrompt::None;
-                    tx.close_window();
+                    s.save_active_and_close(slot, tx);
                 }
             },
         );
@@ -475,9 +474,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .key("unsaved-dialog")
             .role("dialog")
             .label(heading)
-            .modal(true, |s: &mut Workspace| {
-                s.prompt = UnsavedPrompt::None;
-                s.updater.on_quit_cancelled();
+            .modal_tx(true, |s: &mut Workspace, tx: &mut Tx| {
+                s.cancel_prompt(tx);
             })
             .w(400.0)
             .padding(space::S3)

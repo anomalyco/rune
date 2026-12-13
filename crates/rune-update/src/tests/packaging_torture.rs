@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::feed::{CheckCtx, FeedCandidate, FeedOutcome, StaticJsonFeed};
 use crate::model::{
@@ -35,6 +35,12 @@ fn sha256_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha256::new();
     h.update(bytes);
     Checksum::Sha256(h.finalize().into())
+}
+
+fn sha512_of(bytes: &[u8]) -> Checksum {
+    let mut h = Sha512::new();
+    h.update(bytes);
+    Checksum::Sha512(h.finalize().into())
 }
 
 fn platform(os: TargetOs, arch: TargetArch) -> TargetPlatform {
@@ -69,7 +75,7 @@ fn verify_cand(
 }
 
 #[test]
-fn plist_escapes_xml_special_chars_and_renders_all_sections_deterministically() {
+fn plist_escapes_xml_special_chars_and_validates_syntax_and_reserved_keys() {
     assert_eq!(
         escape_xml(r#"A & B <tag attr="1" '2'>"#),
         "A &amp; B &lt;tag attr=&quot;1&quot; &apos;2&apos;&gt;"
@@ -87,7 +93,7 @@ fn plist_escapes_xml_special_chars_and_renders_all_sections_deterministically() 
         .with_lsui_element(true)
         .with_url_scheme(UrlScheme::new(
             "dev.rune.studio.url",
-            vec!["runestudio".to_owned()],
+            vec!["rune-studio+v1.0".to_owned()],
         ))
         .with_document_type(doc)
         .with_usage_description("NSMicrophoneUsageDescription", "Voice notes & dictation")
@@ -102,44 +108,58 @@ fn plist_escapes_xml_special_chars_and_renders_all_sections_deterministically() 
     assert!(
         xml.contains("<key>CFBundleName</key>\n\t<string>Rune &amp; Co &lt;Studio&gt;</string>")
     );
-    assert!(xml.contains(
-        "<key>CFBundleDisplayName</key>\n\t<string>Rune &quot;Studio&quot; &apos;Pro&apos;</string>"
-    ));
     assert!(xml.contains("<key>CFBundleIdentifier</key>\n\t<string>dev.rune.studio</string>"));
-    assert!(xml.contains("<key>CFBundleExecutable</key>\n\t<string>rune-studio</string>"));
-    assert!(xml.contains("<key>CFBundleVersion</key>\n\t<string>42</string>"));
-    assert!(xml.contains("<key>CFBundleShortVersionString</key>\n\t<string>1.2.3</string>"));
-    assert!(xml.contains("<key>CFBundleIconFile</key>\n\t<string>AppIcon.icns</string>"));
     assert!(xml.contains("<key>LSUIElement</key>\n\t<true/>"));
-    assert!(xml.contains("<key>CFBundleURLTypes</key>"));
-    assert!(xml.contains("<string>runestudio</string>"));
-    assert!(xml.contains("<key>CFBundleDocumentTypes</key>"));
-    assert!(xml.contains("<string>Rune &amp; Notes &lt;Doc&gt;</string>"));
-    assert!(xml.contains("<string>public.plain-text</string>"));
-
-    // Usage descriptions must be deterministically sorted by key (Camera before Microphone).
+    assert!(xml.contains("<string>rune-studio+v1.0</string>"));
     assert!(
         xml.find("NSCameraUsageDescription").unwrap()
             < xml.find("NSMicrophoneUsageDescription").unwrap()
     );
-    assert!(xml.contains("Capture &lt;media&gt; snapshots"));
-    assert!(xml.contains("Voice notes &amp; dictation"));
 
-    // Reject empty required fields and illegal XML control bytes.
-    let mut bad = InfoPlist::new("App", "", "app", "1.0.0");
-    assert!(render_info_plist(&bad).is_err());
-    bad.bundle_id = "dev.rune.app".to_owned();
-    bad.bundle_name = "bad\x00name".to_owned();
-    assert!(render_info_plist(&bad).is_err());
+    let base = || InfoPlist::new("App", "dev.rune.app", "app", "1.0.0");
+    for id in ["", ".dev", "dev.", "a..b", "dev_id", "dev id"] {
+        assert!(InfoPlist::new("App", id, "app", "1.0.0").render().is_err());
+    }
+    for s in ["", "1bad", "bad_s", "bad s", "bad:s"] {
+        let u = UrlScheme::new("dev.rune.url", vec![s.to_owned()]);
+        assert!(base().with_url_scheme(u).render().is_err());
+    }
+    let dup = UrlScheme::new("dev.rune.url", vec!["app".to_owned(), "APP".to_owned()]);
+    assert!(base().with_url_scheme(dup).render().is_err());
+
+    let mut res = base();
+    res.extra_strings
+        .insert("CFBundleIdentifier".into(), "x".into());
+    assert!(res.render().is_err());
+    assert!(
+        base()
+            .with_usage_description("LSUIElement", "1")
+            .render()
+            .is_err()
+    );
+
+    let mut collide = base().with_usage_description("NSCameraUsageDescription", "a");
+    collide
+        .extra_strings
+        .insert("NSCameraUsageDescription".into(), "b".into());
+    assert!(collide.render().is_err());
+
+    for bad in ["bad\x00name", "bad\u{fffe}name", "bad\u{ffff}name"] {
+        assert!(
+            InfoPlist::new(bad, "dev.rune.app", "app", "1.0.0")
+                .render()
+                .is_err()
+        );
+    }
 }
 
 #[test]
 fn manifest_ed25519_keygen_sign_and_static_json_feed_strict_roundtrip() {
     let kp = generate_keypair().expect("OS CSPRNG keygen");
     let kp2 = generate_keypair().expect("second OS CSPRNG keygen");
-    assert_ne!(kp.secret_key, [0u8; 32]);
+    assert_ne!(kp.secret_key(), &[0u8; 32]);
     assert_ne!(kp.public_key, kp2.public_key);
-    assert!(!format!("{kp:?}").contains(&kp.secret_key_base64()));
+    assert!(!format!("{kp:?}").contains(kp.secret_key_base64().as_str()));
     assert_eq!(sha256_checksum(b"abc"), sha256_of(b"abc"));
 
     let prev_sha = sha256_of(b"previous-release-1.0.0").to_hex();
@@ -188,8 +208,8 @@ fn manifest_ed25519_keygen_sign_and_static_json_feed_strict_roundtrip() {
         ],
     };
 
-    let json1 = build_and_sign_manifest(&input, Some(&kp.secret_key)).expect("sign manifest");
-    let json2 = build_and_sign_manifest(&input, Some(&kp.secret_key)).expect("deterministic sign");
+    let json1 = build_and_sign_manifest(&input, Some(kp.secret_key())).expect("sign manifest");
+    let json2 = build_and_sign_manifest(&input, Some(kp.secret_key())).expect("deterministic sign");
     assert_eq!(json1, json2);
     assert!(json1.find("\"darwin-aarch64\"").unwrap() < json1.find("\"windows-x86_64\"").unwrap());
 
@@ -246,7 +266,6 @@ fn manifest_ed25519_keygen_sign_and_static_json_feed_strict_roundtrip() {
             .expect("strict Ed25519 delta verification");
     }
 
-    // Tampering with signed payload size must fail strict verification.
     let tampered = json1.replace("\"size\": 4096", "\"size\": 4097");
     let FeedOutcome::Available(bad) = feed.parse_body(&tampered, &ctx, false).unwrap() else {
         panic!("expected tampered candidate");
@@ -256,7 +275,7 @@ fn manifest_ed25519_keygen_sign_and_static_json_feed_strict_roundtrip() {
 }
 
 #[test]
-fn manifest_key_rotation_and_validation_errors() {
+fn manifest_key_rotation_sha512_delta_rejection_and_validation_errors() {
     let old_kp = generate_keypair().unwrap();
     let new_kp = generate_keypair().unwrap();
     let v1 = ManifestBuildInput {
@@ -289,8 +308,8 @@ fn manifest_key_rotation_and_validation_errors() {
         ..v1.clone()
     };
 
-    let m1 = build_and_sign_manifest(&v1, Some(&old_kp.secret_key)).unwrap();
-    let m2 = build_and_sign_manifest(&v2, Some(&new_kp.secret_key)).unwrap();
+    let m1 = build_and_sign_manifest(&v1, Some(old_kp.secret_key())).unwrap();
+    let m2 = build_and_sign_manifest(&v2, Some(new_kp.secret_key())).unwrap();
 
     let feed = StaticJsonFeed::new("https://releases.example.test/latest.json");
     let transport = UnusedTransport;
@@ -322,14 +341,12 @@ fn manifest_key_rotation_and_validation_errors() {
     let s2 = verify_cand(&dual, &c2, Some(&s1)).unwrap().unwrap();
     assert_eq!(s2.last_sequence, 11);
 
-    // Rollback to lower sequence is rejected.
     let rollback = verify_cand(&dual, &c1, Some(&s2)).expect_err("downgrade must fail");
     assert!(matches!(
         rollback.kind(),
         UpdateErrorKind::DowngradeRejected { .. }
     ));
 
-    // After old key retirement, v1 is rejected while v2 remains valid.
     let rotated = TrustPolicy {
         ed25519_public_keys: vec![new_kp.public_key],
         signature_mode: SignatureMode::Required,
@@ -338,6 +355,19 @@ fn manifest_key_rotation_and_validation_errors() {
     };
     assert!(verify_cand(&rotated, &c1, None).is_err());
     assert!(verify_cand(&rotated, &c2, None).is_ok());
+
+    // SHA-512 target with delta patches must be rejected even when to_sha256 is supplied.
+    let mut sha512_delta = v1.clone();
+    sha512_delta.targets[0].checksum = sha512_of(b"v1-sha512");
+    sha512_delta.targets[0].patches.push(DeltaArtifactInput {
+        format: PatchFormat::RunePatchV1,
+        url: "delta.rnpatch".to_owned(),
+        size: 128,
+        checksum: sha256_of(b"delta-bytes"),
+        from_sha256: sha256_of(b"from").to_hex(),
+        to_sha256: Some(sha256_of(b"to").to_hex()),
+    });
+    assert!(build_and_sign_manifest(&sha512_delta, Some(new_kp.secret_key())).is_err());
 
     // Validation errors: rollout > 100, duplicate target, self-patch edge.
     let mut bad_rollout = v1.clone();

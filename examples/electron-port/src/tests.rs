@@ -74,7 +74,7 @@ fn unsaved_close_and_quit_defer_until_saved() {
     assert_eq!(rt.state.prompt, UnsavedPrompt::Quit);
 
     // Saving clears dirty state so close and quit proceed cleanly.
-    rt.update(|s: &mut Workspace, tx: &mut Tx| s.save_all(tx));
+    rt.update(|s: &mut Workspace, tx: &mut Tx| s.save_all(tx).unwrap());
     rt.frame(0.4);
     assert_eq!(rt.state.unsaved_count(), 0);
     rt.update(|s: &mut Workspace, tx: &mut Tx| {
@@ -142,4 +142,59 @@ fn loopback_update_check_and_restart_consent_roundtrip() {
     rt.frame(0.4);
     assert_eq!(rt.state.prompt, UnsavedPrompt::None);
     assert!(rt.find("btn-update-restart").is_some());
+}
+
+#[test]
+fn save_all_persists_real_bytes_and_fails_closed_on_write_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-save-test-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("checklist.md");
+
+    let mut ws = Workspace::default_for_scene();
+    ws.drafts_dir = dir.join("drafts");
+    ws.docs[0].path = Some(doc_path.clone());
+    ws.docs[0]
+        .body
+        .replace_text("Saved payload bytes from Save & Quit".to_owned());
+    ws.docs[0].dirty = true;
+
+    let mut rt = Runtime::new(ws, view, (760.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.unsaved_count(), 1);
+
+    rt.update(|s: &mut Workspace, tx: &mut Tx| s.save_all_and_quit(tx));
+    rt.frame(0.1);
+    assert_eq!(rt.state.unsaved_count(), 0);
+    assert_eq!(
+        std::fs::read_to_string(&doc_path).unwrap(),
+        "Saved payload bytes from Save & Quit"
+    );
+
+    // Point doc at a nonexistent parent directory (unwritable without mkdir) and verify fail-closed.
+    rt.state.docs[0].path = Some(dir.join("missing-parent-dir").join("blocked.md"));
+    rt.state.docs[0]
+        .body
+        .replace_text("Must not be silently lost".to_owned());
+    rt.state.docs[0].dirty = true;
+    rt.state.updater.set_scene_awaiting_quit();
+    rt.state.prompt = UnsavedPrompt::UpdateRestart;
+
+    rt.update(|s: &mut Workspace, tx: &mut Tx| s.save_all_and_quit(tx));
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.unsaved_count(),
+        1,
+        "dirty edit must be preserved on write error"
+    );
+    assert!(rt.state.status.contains("Save failed"));
+    assert!(
+        rt.find("btn-update-restart").is_some(),
+        "updater must return to Ready on save failure"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -1,11 +1,31 @@
-//! Pure-Rust macOS `Info.plist` XML generator with strict XML escaping and deterministic key
-//! ordering.
+//! Pure-Rust macOS `Info.plist` XML generator with strict XML 1.0 escaping, syntax validation,
+//! duplicate/reserved key rejection, and deterministic key ordering.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::UpdateError;
+
+const RESERVED_PLIST_KEYS: &[&str] = &[
+    "CFBundleDevelopmentRegion",
+    "CFBundleInfoDictionaryVersion",
+    "CFBundlePackageType",
+    "CFBundleName",
+    "CFBundleDisplayName",
+    "CFBundleIdentifier",
+    "CFBundleExecutable",
+    "CFBundleVersion",
+    "CFBundleShortVersionString",
+    "CFBundleIconFile",
+    "LSMinimumSystemVersion",
+    "LSApplicationCategoryType",
+    "NSHumanReadableCopyright",
+    "NSHighResolutionCapable",
+    "LSUIElement",
+    "CFBundleURLTypes",
+    "CFBundleDocumentTypes",
+];
 
 /// Custom URL scheme registration emitted under `CFBundleURLTypes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,7 +207,7 @@ pub fn escape_xml(input: &str) -> String {
 /// Validates and renders `plist` into deterministic UTF-8 Apple Property List 1.0 XML.
 pub fn render_info_plist(plist: &InfoPlist) -> Result<String, UpdateError> {
     validate_non_empty("bundle_name", &plist.bundle_name)?;
-    validate_non_empty("bundle_id", &plist.bundle_id)?;
+    validate_bundle_id(&plist.bundle_id)?;
     validate_non_empty("executable", &plist.executable)?;
     validate_non_empty("version", &plist.version)?;
     validate_non_empty("short_version", &plist.short_version)?;
@@ -249,13 +269,15 @@ pub fn render_info_plist(plist: &InfoPlist) -> Result<String, UpdateError> {
     if !plist.document_types.is_empty() {
         push_document_types(&mut out, &plist.document_types)?;
     }
+
+    let mut emitted_custom: BTreeSet<&str> = BTreeSet::new();
     for (key, value) in &plist.usage_descriptions {
-        validate_non_empty("usage_description key", key)?;
+        validate_custom_key("usage_description key", key, &mut emitted_custom)?;
         validate_non_empty("usage_description value", value)?;
         push_string(&mut out, 1, key, value)?;
     }
     for (key, value) in &plist.extra_strings {
-        validate_non_empty("extra_strings key", key)?;
+        validate_custom_key("extra_strings key", key, &mut emitted_custom)?;
         validate_text("extra_strings value", value)?;
         push_string(&mut out, 1, key, value)?;
     }
@@ -275,6 +297,15 @@ fn push_url_schemes(out: &mut String, schemes: &[UrlScheme]) -> Result<(), Updat
             return Err(UpdateError::format(
                 "InfoPlist URL scheme entry must contain at least one scheme",
             ));
+        }
+        let mut seen_schemes = BTreeSet::new();
+        for scheme in &entry.schemes {
+            validate_url_scheme(scheme)?;
+            if !seen_schemes.insert(scheme.to_ascii_lowercase()) {
+                return Err(UpdateError::format(format!(
+                    "InfoPlist URL scheme '{scheme}' is duplicated"
+                )));
+            }
         }
         push_indent(out, 2);
         out.push_str("<dict>\n");
@@ -382,6 +413,54 @@ fn push_string_array(
     Ok(())
 }
 
+fn validate_bundle_id(bundle_id: &str) -> Result<(), UpdateError> {
+    if bundle_id.is_empty()
+        || bundle_id.starts_with('.')
+        || bundle_id.ends_with('.')
+        || !bundle_id.split('.').all(|seg| {
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(UpdateError::format(format!(
+            "InfoPlist bundle_id '{bundle_id}' must consist of dot-separated [A-Za-z0-9-]+ segments"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_url_scheme(scheme: &str) -> Result<(), UpdateError> {
+    let bytes = scheme.as_bytes();
+    let valid = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'));
+    if !valid {
+        return Err(UpdateError::format(format!(
+            "InfoPlist URL scheme '{scheme}' must match RFC 3986 [A-Za-z][A-Za-z0-9+.-]*"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_custom_key<'a>(
+    label: &str,
+    key: &'a str,
+    emitted: &mut BTreeSet<&'a str>,
+) -> Result<(), UpdateError> {
+    validate_non_empty(label, key)?;
+    if RESERVED_PLIST_KEYS.contains(&key) {
+        return Err(UpdateError::format(format!(
+            "InfoPlist {label} '{key}' collides with a reserved built-in plist key"
+        )));
+    }
+    if !emitted.insert(key) {
+        return Err(UpdateError::format(format!(
+            "InfoPlist {label} '{key}' is duplicated across plist sections"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_non_empty(label: &str, value: &str) -> Result<(), UpdateError> {
     if value.trim().is_empty() {
         return Err(UpdateError::format(format!(
@@ -392,13 +471,16 @@ fn validate_non_empty(label: &str, value: &str) -> Result<(), UpdateError> {
 }
 
 fn validate_text(label: &str, value: &str) -> Result<(), UpdateError> {
-    if value
-        .bytes()
-        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
-    {
-        return Err(UpdateError::format(format!(
-            "InfoPlist field '{label}' contains illegal XML control byte"
-        )));
+    for ch in value.chars() {
+        let invalid_ctrl =
+            (ch < '\u{0020}' && !matches!(ch, '\t' | '\n' | '\r')) || ch == '\u{007f}';
+        let invalid_nonchar = matches!(ch, '\u{fffe}' | '\u{ffff}');
+        if invalid_ctrl || invalid_nonchar {
+            return Err(UpdateError::format(format!(
+                "InfoPlist field '{label}' contains illegal XML 1.0 character U+{:04X}",
+                ch as u32
+            )));
+        }
     }
     Ok(())
 }

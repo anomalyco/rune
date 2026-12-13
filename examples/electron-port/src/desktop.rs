@@ -43,7 +43,7 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Workspace>> {
         ),
         with_shortcut(
             MenuItem::new("Save", |s: &mut Workspace, tx: &mut Tx| {
-                s.save_active(WindowSlot::from_key(tx.window_key()), tx);
+                let _ = s.save_active(WindowSlot::from_key(tx.window_key()), tx);
             })
             .id("file-save")
             .menu("File"),
@@ -111,7 +111,9 @@ pub(crate) fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Command('n') => s.new_doc(slot, tx),
         Key::Command('o') => open_files_dialog(tx),
-        Key::Command('s') => s.save_active(slot, tx),
+        Key::Command('s') => {
+            let _ = s.save_active(slot, tx);
+        }
         Key::Command('w') => request_close_from_ui(s, slot, tx),
         Key::Command('q') => request_quit_from_ui(s, tx),
         _ => return false,

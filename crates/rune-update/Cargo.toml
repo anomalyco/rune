@@ -15,7 +15,7 @@ diff = ["delta", "dep:bidiff", "zstd?/zstdmt"]
 ed25519 = ["dep:ed25519-dalek", "dep:base64"]
 ed25519-sign = ["ed25519"]
 local-tx = []
-packaging = ["local-tx", "tar-zst", "diff", "ed25519-sign", "dep:getrandom"]
+packaging = ["local-tx", "tar-zst", "diff", "ed25519-sign", "dep:getrandom", "dep:zeroize"]
 electron-yaml = ["dep:base64"]
 native-dialog = []
 authenticode = []
@@ -51,6 +51,7 @@ sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider"], optional = true }
 webpki-root-certs = { version = "1", optional = true }
 winresource = { version = "0.1", optional = true }
+zeroize = { workspace = true, optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

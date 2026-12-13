@@ -1,15 +1,16 @@
 //! Self-contained `rune-update` loopback demo for `electron-port`:
-//! spins up a local HTTP/1.1 demo feed serving a real Ed25519-signed `schema: 1` `latest.json`
-//! (built with `rune_update::packaging::build_and_sign_manifest`) and verified payload, drives
-//! `UpdateEngine` + `UpdaterService` through Checking -> Available -> Downloading -> Ready, and
-//! routes `"Restart to Update"` (`request_restart`) through `AppHandle::request_quit_then` /
-//! `App::on_quit_request` so unsaved documents prompt before relaunching.
+//! spins up a local HTTP/1.1 demo feed off the UI thread serving a real Ed25519-signed `schema: 1`
+//! `latest.json` (built with `rune_update::packaging::build_and_sign_manifest`) and verified
+//! payload, drives `UpdateEngine` + `UpdaterService` through Checking -> Available -> Downloading
+//! -> Ready, verifies the staged payload's SHA-256 on install, and routes `"Restart to Update"`
+//! (`request_restart`) through `AppHandle::request_quit_then(QuitReason::Update, ...)` ->
+//! `App::on_quit_request_with_reason` -> `tx.relaunch()` without overwriting the running binary.
 
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,14 +22,15 @@ use rune_update::engine::UpdateEngine;
 use rune_update::feed::{FeedOutcome, StaticJsonFeed};
 use rune_update::machine::{Target, View};
 use rune_update::model::{
-    BuildChannel, InstallKind, LinuxPkgKind, StagePhase, TargetArch, TargetOs, TargetPlatform,
+    BuildChannel, Checksum, InstallKind, LinuxPkgKind, Payload, StagePhase, TargetArch, TargetOs,
+    TargetPlatform,
 };
 use rune_update::packaging::manifest::{
     ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest, generate_keypair,
     sha256_checksum,
 };
 use rune_update::platform::{Platform, Report, StageStep};
-use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
+use rune_update::service::{QuitDecision, QuitRequester, Ticket, UpdaterService};
 use rune_update::store::MemoryUpdateStore;
 use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 use rune_update::trust::{SignatureMode, TrustPolicy};
@@ -37,7 +39,7 @@ use crate::state::{APP_ID, Workspace};
 
 pub(crate) const CURRENT_VERSION: &str = "0.1.0";
 pub(crate) const DEMO_RELEASE_VERSION: &str = "0.2.0";
-const DEMO_RELEASE_NOTES: &str = "Ed25519-signed loopback demo release";
+const DEMO_RELEASE_NOTES: &str = "Ed25519 + SHA-256 loopback demo (relaunches current binary)";
 const DEMO_MANIFEST_URL: &str = "https://demo.local/latest.json";
 const DEMO_PAYLOAD_PATH: &str = "/electron-port-0.2.0.tar.zst";
 
@@ -68,6 +70,25 @@ pub(crate) enum UpdateDemoState {
         version: String,
     },
     Error(String),
+}
+
+/// RAII managed staging directory removed automatically when the demo platform or updater drops.
+struct ManagedStagingDir(PathBuf);
+
+impl ManagedStagingDir {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ManagedStagingDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
 }
 
 /// Local loopback HTTP/1.1 server serving a freshly generated Ed25519-signed `latest.json`
@@ -126,7 +147,7 @@ impl DemoFeedServer {
                 notes: Some(DEMO_RELEASE_NOTES.to_owned()),
                 targets,
             },
-            Some(&kp.secret_key),
+            Some(kp.secret_key()),
         )
         .map_err(|e| e.to_string())?;
 
@@ -185,6 +206,18 @@ impl DemoFeedServer {
     }
 }
 
+fn get_or_start_server(
+    slot: &Mutex<Option<Arc<DemoFeedServer>>>,
+) -> Result<Arc<DemoFeedServer>, String> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard {
+        return Ok(Arc::clone(existing));
+    }
+    let started = DemoFeedServer::start()?;
+    *guard = Some(Arc::clone(&started));
+    Ok(started)
+}
+
 fn serve_one_http(mut stream: TcpStream, manifest: &[u8], payload: &[u8]) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -211,7 +244,6 @@ fn serve_one_http(mut stream: TcpStream, manifest: &[u8], payload: &[u8]) -> std
         body.len()
     )?;
     if path == DEMO_PAYLOAD_PATH {
-        // Stream in small chunks so interactive users see smooth Downloading progress.
         for chunk in body.chunks(8192) {
             stream.write_all(chunk)?;
             stream.flush()?;
@@ -281,11 +313,20 @@ impl Transport for LoopbackDemoTransport {
     }
 }
 
-/// `rune_update::platform::Platform` driving the verified local loopback feed and download.
+#[derive(Clone)]
+struct StagedArtifact {
+    path: PathBuf,
+    checksum: Checksum,
+    size: u64,
+}
+
+/// `rune_update::platform::Platform` driving the verified local loopback feed, keeping the staged
+/// payload on disk inside an RAII temp directory, and re-verifying its SHA-256 on `install()`.
 struct LoopbackDemoPlatform {
     server: Arc<DemoFeedServer>,
-    staging_dir: PathBuf,
-    staged_payload: Mutex<Option<rune_update::model::Payload>>,
+    staging_dir: ManagedStagingDir,
+    offered_payload: Mutex<Option<Payload>>,
+    staged_artifact: Mutex<Option<StagedArtifact>>,
 }
 
 impl Platform for LoopbackDemoPlatform {
@@ -301,7 +342,7 @@ impl Platform for LoopbackDemoPlatform {
         {
             FeedOutcome::Available(cand) => {
                 *self
-                    .staged_payload
+                    .offered_payload
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = cand.offer.payload.clone();
                 Ok(Some(Target::Restart(cand.offer.version)))
@@ -315,15 +356,18 @@ impl Platform for LoopbackDemoPlatform {
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
         let payload = self
-            .staged_payload
+            .offered_payload
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| "no checked payload available to download".to_owned())?;
         let engine = self.server.engine();
         let path = engine
-            .download_verified_payload(&payload, &self.staging_dir, "release.tar.zst", |phase| {
-                match phase {
+            .download_verified_payload(
+                &payload,
+                self.staging_dir.path(),
+                "release.tar.zst",
+                |phase| match phase {
                     StagePhase::Downloading { downloaded, total } => {
                         report(
                             StageStep::Downloading { delta: false },
@@ -335,15 +379,44 @@ impl Platform for LoopbackDemoPlatform {
                         report(StageStep::Verifying, payload.size, payload.size);
                     }
                     _ => {}
-                }
-            })
+                },
+            )
             .map_err(|e| e.to_string())?;
-        std::fs::remove_file(path).ok();
+        *self
+            .staged_artifact
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(StagedArtifact {
+            path,
+            checksum: payload.checksum,
+            size: payload.size,
+        });
         Ok(())
     }
 
     fn install(&self) -> Result<(), String> {
-        // Demo mode: real apps spawn `--apply-update` via `rune_update::{macos,windows,linux}`.
+        let staged = self
+            .staged_artifact
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "no staged update artifact found on disk".to_owned())?;
+        let bytes = std::fs::read(&staged.path).map_err(|e| {
+            format!(
+                "reading staged update artifact {}: {e}",
+                staged.path.display()
+            )
+        })?;
+        if bytes.len() as u64 != staged.size {
+            return Err(format!(
+                "staged update artifact size mismatch: expected {}, got {}",
+                staged.size,
+                bytes.len()
+            ));
+        }
+        let actual = sha256_checksum(&bytes);
+        if actual != staged.checksum {
+            return Err("staged update artifact SHA-256 verification failed".to_owned());
+        }
         Ok(())
     }
 
@@ -366,17 +439,28 @@ pub(crate) fn current_platform() -> TargetPlatform {
 /// Manages the loopback demo feed and `UpdaterService` lifecycle for `Workspace`.
 pub(crate) struct UpdateDemo {
     pub(crate) state: UpdateDemoState,
-    server: Option<Arc<DemoFeedServer>>,
+    server_slot: Arc<Mutex<Option<Arc<DemoFeedServer>>>>,
     service: Option<UpdaterService>,
+    pending_checks: Vec<Ticket>,
+    pending_installs: Vec<Ticket>,
     app_handle: Option<AppHandle<Workspace>>,
+}
+
+impl Drop for UpdateDemo {
+    fn drop(&mut self) {
+        self.forget_pending_tickets();
+        self.service = None;
+    }
 }
 
 impl UpdateDemo {
     pub(crate) fn new() -> Self {
         Self {
             state: UpdateDemoState::Idle,
-            server: None,
+            server_slot: Arc::new(Mutex::new(None)),
             service: None,
+            pending_checks: Vec::new(),
+            pending_installs: Vec::new(),
             app_handle: None,
         }
     }
@@ -408,7 +492,8 @@ impl UpdateDemo {
         }
     }
 
-    /// Queries the local Ed25519-signed loopback feed off the UI thread.
+    /// Queries the local Ed25519-signed loopback feed completely off the UI thread (including
+    /// key generation, manifest signing, and loopback socket bind).
     pub(crate) fn check_for_updates(&mut self) -> String {
         if matches!(
             self.state,
@@ -416,19 +501,18 @@ impl UpdateDemo {
         ) {
             return "Update check already in progress".to_owned();
         }
-        let server = match self.ensure_server() {
-            Ok(s) => s,
-            Err(err) => {
-                self.state = UpdateDemoState::Error(err.clone());
-                return format!("Update demo server failed: {err}");
-            }
-        };
         let Some(handle) = self.app_handle.clone() else {
-            return self.check_sync(&server);
+            return self.check_sync();
         };
+        let slot = Arc::clone(&self.server_slot);
         self.state = UpdateDemoState::Checking;
         if let Err(err) = rune::task::spawn("electron-port check updates", move || {
-            let outcome = server.engine().check_feed(current_platform(), &[]);
+            let outcome = get_or_start_server(&slot).and_then(|server| {
+                server
+                    .engine()
+                    .check_feed(current_platform(), &[])
+                    .map_err(|e| e.to_string())
+            });
             handle.update(move |s: &mut Workspace, _: &mut Tx| match outcome {
                 Ok(FeedOutcome::Available(cand)) => {
                     let version = cand.offer.version;
@@ -445,7 +529,7 @@ impl UpdateDemo {
                 }
                 Err(err) => {
                     s.status = format!("Update check failed: {err}");
-                    s.updater.state = UpdateDemoState::Error(err.to_string());
+                    s.updater.state = UpdateDemoState::Error(err);
                 }
             });
         }) {
@@ -455,7 +539,14 @@ impl UpdateDemo {
         "Checking local loopback feed for updates…".to_owned()
     }
 
-    fn check_sync(&mut self, server: &DemoFeedServer) -> String {
+    fn check_sync(&mut self) -> String {
+        let server = match get_or_start_server(&self.server_slot) {
+            Ok(s) => s,
+            Err(err) => {
+                self.state = UpdateDemoState::Error(err.clone());
+                return format!("Update demo server failed: {err}");
+            }
+        };
         match server.engine().check_feed(current_platform(), &[]) {
             Ok(FeedOutcome::Available(cand)) => {
                 let version = cand.offer.version;
@@ -480,24 +571,18 @@ impl UpdateDemo {
         }
     }
 
-    /// Starts verified streaming download and staging through `UpdaterService`.
+    /// Starts verified streaming download and staging through `UpdaterService` off the UI thread.
     pub(crate) fn download_update(&mut self) -> String {
-        let server = match self.ensure_server() {
-            Ok(s) => s,
-            Err(err) => {
-                self.state = UpdateDemoState::Error(err.clone());
-                return format!("Update demo server failed: {err}");
-            }
-        };
         let Some(handle) = self.app_handle.clone() else {
             self.set_scene_ready();
             return format!("Staged verified update v{DEMO_RELEASE_VERSION} (headless)");
         };
         if self.service.is_none() {
-            self.start_service(server, handle);
+            self.start_service(handle);
         }
         if let Some(svc) = &mut self.service {
-            let _ = svc.check();
+            let ticket = svc.check();
+            self.pending_checks.push(ticket);
         }
         self.state = UpdateDemoState::Downloading {
             version: DEMO_RELEASE_VERSION.to_owned(),
@@ -518,7 +603,8 @@ impl UpdateDemo {
             notes: DEMO_RELEASE_NOTES.to_owned(),
         };
         if let Some(svc) = &mut self.service {
-            let _ = svc.install();
+            let ticket = svc.install();
+            self.pending_installs.push(ticket);
             self.poll_service(tx);
         } else {
             tx.request_quit_with_reason(QuitReason::Update);
@@ -537,6 +623,7 @@ impl UpdateDemo {
     }
 
     pub(crate) fn on_quit(&mut self) {
+        self.forget_pending_tickets();
         if let Some(svc) = &mut self.service {
             let _ = svc.quitting();
         }
@@ -547,6 +634,12 @@ impl UpdateDemo {
             return;
         };
         let _ = svc.poll();
+        // Consume every settled check/install ticket so `UpdaterService::answers` stays bounded.
+        self.pending_checks
+            .retain(|&t| svc.take_answer(t).is_none());
+        self.pending_installs
+            .retain(|&t| svc.take_answer(t).is_none());
+
         let snap = svc.snapshot().clone();
         match snap.state {
             View::Checking => self.state = UpdateDemoState::Checking,
@@ -582,20 +675,26 @@ impl UpdateDemo {
             _ => {}
         }
         if svc.take_handoff_quit() {
-            tx.quit();
+            if svc.relaunches() {
+                tx.relaunch();
+            } else {
+                tx.quit();
+            }
         }
     }
 
-    fn ensure_server(&mut self) -> Result<Arc<DemoFeedServer>, String> {
-        if let Some(ref existing) = self.server {
-            return Ok(Arc::clone(existing));
+    fn forget_pending_tickets(&mut self) {
+        if let Some(svc) = &mut self.service {
+            for t in self.pending_checks.drain(..) {
+                svc.forget(t);
+            }
+            for t in self.pending_installs.drain(..) {
+                svc.forget(t);
+            }
         }
-        let started = DemoFeedServer::start()?;
-        self.server = Some(Arc::clone(&started));
-        Ok(started)
     }
 
-    fn start_service(&mut self, server: Arc<DemoFeedServer>, handle: AppHandle<Workspace>) {
+    fn start_service(&mut self, handle: AppHandle<Workspace>) {
         let mut cfg = UpdaterConfig::new("Electron Port", CURRENT_VERSION);
         cfg.bundle_id = APP_ID.to_owned();
         cfg.auto_check = false;
@@ -603,13 +702,9 @@ impl UpdateDemo {
         cfg.check_interval = Duration::from_secs(3600);
         cfg.build_channel = BuildChannel::Stable;
 
-        let staging_dir =
+        let slot = Arc::clone(&self.server_slot);
+        let staging_path =
             std::env::temp_dir().join(format!("rune-electron-port-demo-{}", std::process::id()));
-        let platform = Arc::new(LoopbackDemoPlatform {
-            server,
-            staging_dir,
-            staged_payload: Mutex::new(None),
-        });
 
         let quit_handle = handle.clone();
         let quit_requester: QuitRequester = Arc::new(move |_attempt, reply| {
@@ -639,7 +734,15 @@ impl UpdateDemo {
 
         let svc = UpdaterService::start(
             &cfg,
-            Box::new(move || Some(platform)),
+            Box::new(move || {
+                let server = get_or_start_server(&slot).ok()?;
+                Some(Arc::new(LoopbackDemoPlatform {
+                    server,
+                    staging_dir: ManagedStagingDir::new(staging_path),
+                    offered_payload: Mutex::new(None),
+                    staged_artifact: Mutex::new(None),
+                }) as Arc<dyn Platform>)
+            }),
             Some(Arc::new(MemoryUpdateStore::default())),
             None,
             Some(quit_requester),

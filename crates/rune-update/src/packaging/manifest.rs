@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 use crate::model::{Checksum, PatchFormat, UpdateError, encode_hex};
 use crate::trust::{
@@ -17,10 +18,12 @@ use crate::trust::{
 };
 
 /// Ed25519 signing/verifying keypair for signing release manifests.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// The 32-byte signing seed is wrapped in [`Zeroizing`] and intentionally does not implement
+/// `Clone` so secret key material is scrubbed on drop and never silently duplicated.
+#[derive(PartialEq, Eq)]
 pub struct Ed25519Keypair {
-    /// 32-byte Ed25519 private signing seed.
-    pub secret_key: [u8; 32],
+    secret_key: Zeroizing<[u8; 32]>,
     /// 32-byte Ed25519 public verifying key.
     pub public_key: [u8; 32],
 }
@@ -35,8 +38,8 @@ impl fmt::Debug for Ed25519Keypair {
 }
 
 impl Ed25519Keypair {
-    /// Derives the verifying key from an existing 32-byte Ed25519 signing seed.
-    pub fn from_secret(secret_key: [u8; 32]) -> Self {
+    /// Derives the verifying key from an existing zeroizing 32-byte Ed25519 signing seed.
+    pub fn from_secret(secret_key: Zeroizing<[u8; 32]>) -> Self {
         let public_key = public_key_from_secret(&secret_key);
         Self {
             secret_key,
@@ -44,14 +47,19 @@ impl Ed25519Keypair {
         }
     }
 
+    /// Borrows the 32-byte Ed25519 signing seed without copying it onto the stack.
+    pub fn secret_key(&self) -> &[u8; 32] {
+        &self.secret_key
+    }
+
     /// Encodes the 32-byte public verifying key as standard base64.
     pub fn public_key_base64(&self) -> String {
         STANDARD.encode(self.public_key)
     }
 
-    /// Encodes the 32-byte secret signing seed as standard base64.
-    pub fn secret_key_base64(&self) -> String {
-        STANDARD.encode(self.secret_key)
+    /// Encodes the 32-byte secret signing seed as standard base64 inside a [`Zeroizing`] buffer.
+    pub fn secret_key_base64(&self) -> Zeroizing<String> {
+        Zeroizing::new(STANDARD.encode(&*self.secret_key))
     }
 
     /// Encodes the 32-byte public verifying key as lowercase hexadecimal.
@@ -60,10 +68,11 @@ impl Ed25519Keypair {
     }
 }
 
-/// Generates a fresh Ed25519 keypair from OS cryptographic randomness (`getrandom`).
+/// Generates a fresh Ed25519 keypair from OS cryptographic randomness (`getrandom`), keeping the
+/// seed inside [`Zeroizing`] from creation through drop.
 pub fn generate_keypair() -> Result<Ed25519Keypair, UpdateError> {
-    let mut secret_key = [0u8; 32];
-    getrandom::fill(&mut secret_key)
+    let mut secret_key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *secret_key)
         .map_err(|e| UpdateError::io(format!("generating Ed25519 keypair from OS CSPRNG: {e}")))?;
     Ok(Ed25519Keypair::from_secret(secret_key))
 }
@@ -99,7 +108,7 @@ pub struct TargetArtifactInput {
     pub size: u64,
     /// Verified cryptographic digest (`Sha256` or `Sha512`) of the release payload.
     pub checksum: Checksum,
-    /// Optional binary delta patches upgrading prior builds to this target.
+    /// Optional binary delta patches upgrading prior builds to this target (requires SHA-256 target).
     pub patches: Vec<DeltaArtifactInput>,
 }
 
@@ -177,7 +186,8 @@ fn is_false(b: &bool) -> bool {
 /// [`crate::trust::sign_target`] and every delta patch (`rnpatch-v1` / `ocpatch-v1`) is signed
 /// over its canonical 11-field tuple via [`crate::trust::sign_patch`]. Targets are ordered by
 /// `target_key` and patches are sorted deterministically so repeated invocations emit identical
-/// bytes.
+/// bytes. Delta patches require a SHA-256 target checksum because `schema: 1` readers resolve
+/// patch destination hashes from the target's `sha256` field.
 pub fn build_and_sign_manifest(
     input: &ManifestBuildInput,
     signing_key: Option<&[u8; 32]>,
@@ -215,6 +225,19 @@ pub fn build_and_sign_manifest(
             )));
         }
 
+        let target_sha256 = match target.checksum {
+            Checksum::Sha256(_) => Some(target.checksum.to_hex()),
+            Checksum::Sha512(_) => {
+                if !target.patches.is_empty() {
+                    return Err(UpdateError::format(format!(
+                        "target '{}' cannot carry delta patches with a SHA-512 target checksum (schema 1 deltas require SHA-256 targets)",
+                        target.target_key
+                    )));
+                }
+                None
+            }
+        };
+
         let signature = match signing_key {
             Some(secret) => Some(sign_target(
                 secret,
@@ -232,11 +255,6 @@ pub fn build_and_sign_manifest(
             None => None,
         };
 
-        let target_sha256 = match target.checksum {
-            Checksum::Sha256(_) => Some(target.checksum.to_hex()),
-            Checksum::Sha512(_) => None,
-        };
-
         let mut patches = Vec::with_capacity(target.patches.len());
         for patch in &target.patches {
             validate_non_empty("patch.url", &patch.url)?;
@@ -247,18 +265,17 @@ pub fn build_and_sign_manifest(
                 )));
             }
             let from_hex = Checksum::from_hex_sha256(&patch.from_sha256)?.to_hex();
+            let target_hex = target_sha256.as_deref().ok_or_else(|| {
+                UpdateError::format(format!(
+                    "delta patch for '{}' requires a SHA-256 target checksum",
+                    target.target_key
+                ))
+            })?;
             let to_hex = match patch.to_sha256.as_deref() {
                 Some(explicit) => Checksum::from_hex_sha256(explicit)?.to_hex(),
-                None => target_sha256.clone().ok_or_else(|| {
-                    UpdateError::format(format!(
-                        "delta patch for '{}' requires SHA-256 target checksum or explicit to_sha256",
-                        target.target_key
-                    ))
-                })?,
+                None => target_hex.to_owned(),
             };
-            if let Some(ref target_hex) = target_sha256
-                && *target_hex != to_hex
-            {
+            if target_hex != to_hex {
                 return Err(UpdateError::format(format!(
                     "delta patch to_sha256 does not match target '{}' sha256",
                     target.target_key
