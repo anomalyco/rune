@@ -950,13 +950,15 @@ fn fast_paths_pacing_drain_round_trips_and_resets_only_on_counter_regression() {
     let mut p0 = PacingFastPathSnapshot::new().with_producer(1);
     (p0.hw_period_us, p0.effective_period_us, p0.drain_floor_us, p0.drain_plateau_us) = (8_333, 8_333, 16_666, 16_666);
     (p0.drain_probes_improved, p0.drain_probes_unchanged) = (1, 2);
-    mon.observe(FrameObservation::FastPaths(FrameFastPaths::new(1, 0, rem, None).with_pacing(Some(p0))));
+    let fp0 = FrameFastPaths::new(1, 0, rem, None).with_pacing(Some(p0));
+    mon.observe(FrameObservation::FastPaths(&fp0));
 
     // Gauge drop (`drain_plateau_us` 16_666 -> 0) stays in the same interval (`intervalResets == 0`).
     let mut p1 = p0;
     (p1.drain_plateau_us, p1.drain_last_pre_skip_lag_us, p1.drain_last_post_skip_lag_us) = (0, 25_000, 16_666);
     (p1.drain_probes_improved, p1.drain_floor_latches) = (3, 1);
-    mon.observe(FrameObservation::FastPaths(FrameFastPaths::new(1, 1, rem, None).with_pacing(Some(p1))));
+    let fp1 = FrameFastPaths::new(1, 1, rem, None).with_pacing(Some(p1));
+    mon.observe(FrameObservation::FastPaths(&fp1));
 
     let j1 = JsonParser::parse(&mon.capture_export_at(t(base, 1_000), ExportMeta::default(), None, "off").to_json_string()).unwrap();
     let pc1 = j1.get("fastPaths").get("pacing");
@@ -969,7 +971,8 @@ fn fast_paths_pacing_drain_round_trips_and_resets_only_on_counter_regression() {
     // Decreasing a monotonic drain counter triggers an interval reset.
     let mut p2 = p1;
     p2.drain_probes_improved = 0;
-    mon.observe(FrameObservation::FastPaths(FrameFastPaths::new(1, 2, rem, None).with_pacing(Some(p2))));
+    let fp2 = FrameFastPaths::new(1, 2, rem, None).with_pacing(Some(p2));
+    mon.observe(FrameObservation::FastPaths(&fp2));
     let j2 = JsonParser::parse(&mon.capture_export_at(t(base, 2_000), ExportMeta::default(), None, "off").to_json_string()).unwrap();
     assert_eq!(j2.get("fastPaths").get("pacing").get("intervalResets").as_f64(), 1.0);
 }

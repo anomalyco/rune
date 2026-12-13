@@ -363,6 +363,12 @@ impl PresentDrain {
         }
     }
 
+    #[inline]
+    fn reset_lower_floor_streak(&mut self) {
+        self.lower_floor_streak = 0;
+        self.lower_floor_max = Duration::ZERO;
+    }
+
     /// Clears in-flight correlations and active drain state while preserving the learned display
     /// `floor` / `min_seen_lag` and `(failed_plateau, next_cooldown)` backoff state (used on
     /// `DisplayLink::stop` and surface replacement).
@@ -370,8 +376,7 @@ impl PresentDrain {
         self.in_flight = [None; IN_FLIGHT_CAP];
         self.head = 0;
         self.len = 0;
-        self.lower_floor_streak = 0;
-        self.lower_floor_max = Duration::ZERO;
+        self.reset_lower_floor_streak();
         let next_cooldown = self.phase.next_cooldown();
         self.phase = DrainPhase::Monitoring {
             consecutive_late: 0,
@@ -390,8 +395,7 @@ impl PresentDrain {
         self.phase = DrainPhase::default();
         self.min_seen_lag = None;
         self.floor = Duration::ZERO;
-        self.lower_floor_streak = 0;
-        self.lower_floor_max = Duration::ZERO;
+        self.reset_lower_floor_streak();
         self.failed_plateau = None;
         self.last_pre_skip_lag = None;
         self.last_post_skip_lag = None;
@@ -483,9 +487,11 @@ impl PresentDrain {
             return;
         };
         if entry.transitional {
+            self.reset_lower_floor_streak();
             return;
         }
         let Some(shown) = presented_at else {
+            self.reset_lower_floor_streak();
             // Metal discarded this presented drawable itself, already draining one FIFO slot.
             match self.phase {
                 DrainPhase::Monitoring {
@@ -529,6 +535,7 @@ impl PresentDrain {
         let improve = improve_margin(hw_period);
 
         if entry.overran_cpu {
+            self.reset_lower_floor_streak();
             if let DrainPhase::AwaitingProbe {
                 after_seq,
                 next_cooldown,
@@ -557,12 +564,10 @@ impl PresentDrain {
             self.lower_floor_streak = self.lower_floor_streak.saturating_add(1);
             if self.lower_floor_streak >= FLOOR_LOWER_CONFIRM_FRAMES {
                 self.floor = self.lower_floor_max;
-                self.lower_floor_streak = 0;
-                self.lower_floor_max = Duration::ZERO;
+                self.reset_lower_floor_streak();
             }
         } else {
-            self.lower_floor_streak = 0;
-            self.lower_floor_max = Duration::ZERO;
+            self.reset_lower_floor_streak();
         }
 
         let effective_lag = lag.saturating_sub(self.floor);
@@ -605,7 +610,12 @@ impl PresentDrain {
                     };
                 }
             }
-            DrainPhase::PendingSkip { .. } => {}
+            DrainPhase::PendingSkip { .. } => {
+                if !is_late {
+                    self.failed_plateau = None;
+                    self.phase = DrainPhase::default();
+                }
+            }
             DrainPhase::AwaitingProbe {
                 after_seq,
                 lag_before,
@@ -658,8 +668,7 @@ impl PresentDrain {
                     // No lower lag has ever been seen on this display and skipping failed to
                     // shrink it: latch the static clock/pipeline offset so we probe only once.
                     self.floor = lag;
-                    self.lower_floor_streak = 0;
-                    self.lower_floor_max = Duration::ZERO;
+                    self.reset_lower_floor_streak();
                     self.failed_plateau = None;
                     self.drain_floor_latches = self.drain_floor_latches.saturating_add(1);
                     self.phase = DrainPhase::default();

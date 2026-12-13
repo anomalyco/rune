@@ -298,6 +298,15 @@ impl DisplayLink {
             .is_some()
             .then(|| self.callback.take_actual_period_ns())
             .flatten();
+        let reclaimed_interval = self.unclaimed_tick_interval.take();
+        let claimed_interval = if let Some((seq, _)) = consumed {
+            actual_period_ns
+                .map(Duration::from_nanos)
+                .or_else(|| reclaimed_interval.and_then(|(s, d)| (s == seq).then_some(d)))
+        } else {
+            self.unclaimed_tick_interval = reclaimed_interval;
+            None
+        };
         let now = crate::time::now();
         if power_poll_due(self.last_power_check, now) {
             self.refresh_power_state(now);
@@ -329,11 +338,15 @@ impl DisplayLink {
             had_slot_retry,
             crate::frame::stage::obs_active(),
         );
-        if opportunity.target().is_some() {
-            self.last_claim = Some((rollback, consumed));
-            if consumed.is_some() {
-                self.last_tick_interval = actual_period_ns.map(Duration::from_nanos);
-            } else if !slot_retry.is_some_and(|(rt, _)| rt == opportunity.target()) {
+        if let Some(claimed_target) = opportunity.target() {
+            self.last_claim = Some((rollback, consumed, claimed_interval));
+            if claimed_target.is_some() {
+                if consumed.is_some() {
+                    self.last_tick_interval = claimed_interval;
+                } else if !slot_retry.is_some_and(|(rt, _)| rt == claimed_target) {
+                    self.last_tick_interval = None;
+                }
+            } else {
                 self.last_tick_interval = None;
             }
         } else {
@@ -366,10 +379,11 @@ impl DisplayLink {
     /// no visual change and skipped acquiring/presenting a drawable.
     pub(crate) fn unclaim(&mut self) {
         self.last_tick_interval = None;
-        if let Some((rollback, consumed)) = self.last_claim.take() {
+        if let Some((rollback, consumed, claimed_interval)) = self.last_claim.take() {
             self.core.unclaim(rollback);
             if let Some((seq, prev)) = consumed {
                 self.callback.unconsume(seq, prev);
+                self.unclaimed_tick_interval = claimed_interval.map(|d| (seq, d));
             }
             self.stats.record_unclaim();
         }
@@ -419,6 +433,7 @@ impl DisplayLink {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
                 self.prev_watchdog_tick = None;
+                self.unclaimed_tick_interval = None;
                 self.wake_signal.set_hw_running(false);
                 self.callback.reset();
                 stopped = true;
@@ -434,6 +449,7 @@ impl DisplayLink {
         self.prev_watchdog_tick = None;
         self.last_cpu_work = None;
         self.last_tick_interval = None;
+        self.unclaimed_tick_interval = None;
         self.cadence_watchdog.reset_streak();
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {

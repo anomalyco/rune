@@ -745,14 +745,7 @@ fn cpu_overrun_advances_last_target_preventing_immediate_burst_without_layer_hoo
     );
 }
 
-fn step_drain(
-    d: &mut PresentDrain,
-    t0: Instant,
-    seq: &mut u64,
-    cpu: Duration,
-    lag: Option<Duration>,
-    interval: Option<Duration>,
-) {
+fn step_drain(d: &mut PresentDrain, t0: Instant, seq: &mut u64, cpu: Duration, lag: Option<Duration>, interval: Option<Duration>) {
     let target = t0 + PERIOD_120 * (*seq as u32);
     d.record_submitted_with_interval(*seq, target, cpu, PERIOD_120, interval);
     d.record_presented(*seq, lag.map(|l| target + l), PERIOD_120);
@@ -830,14 +823,48 @@ fn floor_lowering_hysteresis_requires_three_steady_lower_frames() {
         assert_eq!(drain.floor(), offset);
     }
 
-    // 3 consecutive lower-lag frames lower `floor` to the max of those 3 frames.
+    // Transitional, discarded, and CPU-overrun frames each break a 2-frame lower-lag streak.
+    for (cpu, lag, interval) in [
+        (fast, Some(Duration::from_millis(4)), Some(PERIOD_60)),
+        (fast, None, Some(PERIOD_120)),
+        (PERIOD_120, Some(Duration::from_millis(4)), Some(PERIOD_120)),
+    ] {
+        step_drain(&mut drain, t0, &mut seq, fast, Some(Duration::from_millis(4)), Some(PERIOD_120));
+        step_drain(&mut drain, t0, &mut seq, fast, Some(Duration::from_millis(5)), Some(PERIOD_120));
+        step_drain(&mut drain, t0, &mut seq, cpu, lag, interval);
+        step_drain(&mut drain, t0, &mut seq, fast, Some(Duration::from_millis(4)), Some(PERIOD_120));
+        assert_eq!(drain.floor(), offset);
+        step_drain(&mut drain, t0, &mut seq, fast, Some(offset), Some(PERIOD_120));
+    }
+
+    // 3 strictly consecutive steady lower-lag frames lower `floor` to the max of those 3 frames.
     assert_eq!(FLOOR_LOWER_CONFIRM_FRAMES, 3);
     step_drain(&mut drain, t0, &mut seq, fast, Some(Duration::from_millis(4)), Some(PERIOD_120));
-    assert_eq!(drain.floor(), offset);
     step_drain(&mut drain, t0, &mut seq, fast, Some(Duration::from_millis(7)), Some(PERIOD_120));
     assert_eq!(drain.floor(), offset);
     step_drain(&mut drain, t0, &mut seq, fast, Some(Duration::from_millis(5)), Some(PERIOD_120));
     assert_eq!(drain.floor(), Duration::from_millis(7));
+}
+
+#[test]
+fn on_time_completion_disarms_pending_skip_and_clears_plateau() {
+    let t0 = rune_core::time::now();
+    let (plateau, spike, fast) = (PERIOD_120 * 2, PERIOD_120 * 3, Duration::from_millis(1));
+    let (mut drain, mut seq) = (PresentDrain::new(), 1u64);
+    step_drain(&mut drain, t0, &mut seq, fast, Some(PERIOD_120), None);
+    drain.on_gap();
+    // Establish failed plateau (`next_cooldown == 8`), then arm `PendingSkip` via 2 spike frames.
+    for _ in 0..2 { step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None); }
+    assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Skip);
+    step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
+    assert_eq!(drain.failed_plateau(), Some(plateau));
+    for _ in 0..2 { step_drain(&mut drain, t0, &mut seq, fast, Some(spike), None); }
+    assert!(matches!(drain.phase(), DrainPhase::PendingSkip { next_cooldown: 8, .. }));
+
+    // An on-time steady completion before the next tick disarms `PendingSkip` cleanly.
+    step_drain(&mut drain, t0, &mut seq, fast, Some(STEADY_JITTER), None);
+    assert_eq!((drain.failed_plateau(), drain.phase()), (None, DrainPhase::default()));
+    assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Draw);
 }
 
 #[test]
@@ -858,10 +885,7 @@ fn poisoned_min_seen_lag_failed_plateau_backoff_and_excess_lag_recovery() {
         if step == 4 {
             drain.reset_queue();
             assert_eq!(drain.failed_plateau(), Some(plateau));
-            assert_eq!(
-                drain.phase(),
-                DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 0, next_cooldown: 60 }
-            );
+            assert_eq!(drain.phase(), DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 0, next_cooldown: 60 });
         }
         while !matches!(drain.phase(), DrainPhase::PendingSkip { .. }) {
             step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
@@ -869,9 +893,7 @@ fn poisoned_min_seen_lag_failed_plateau_backoff_and_excess_lag_recovery() {
         assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Skip);
         step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
         assert_eq!((drain.floor(), drain.failed_plateau()), (Duration::ZERO, Some(plateau)));
-        let DrainPhase::Monitoring { cooldown_left, .. } = drain.phase() else {
-            panic!("expected Monitoring backoff, got {:?}", drain.phase());
-        };
+        let DrainPhase::Monitoring { cooldown_left, .. } = drain.phase() else { panic!("expected Monitoring"); };
         observed.push(cooldown_left);
     }
     assert_eq!(observed, vec![4, 8, 16, 32, 60, 120, 240, 480]);
@@ -879,36 +901,25 @@ fn poisoned_min_seen_lag_failed_plateau_backoff_and_excess_lag_recovery() {
     // Single 1-frame 25.0 ms blip followed by plateau does not bypass or reset cooldown.
     step_drain(&mut drain, t0, &mut seq, fast, Some(spike_1), None);
     step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
-    assert_eq!(
-        drain.phase(),
-        DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 479, next_cooldown: 480 }
-    );
+    assert_eq!(drain.phase(), DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 479, next_cooldown: 480 });
 
     // +1 refresh spike (25.0 ms): bypasses cooldown in 2 frames, drains with 1 skip, no overshoot or cooldown reset.
-    step_drain(&mut drain, t0, &mut seq, fast, Some(spike_1), None);
-    step_drain(&mut drain, t0, &mut seq, fast, Some(spike_1), None);
+    for _ in 0..2 { step_drain(&mut drain, t0, &mut seq, fast, Some(spike_1), None); }
     assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Skip);
     step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
-    assert_eq!(
-        drain.phase(),
-        DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 480, next_cooldown: 480 }
-    );
+    assert_eq!(drain.phase(), DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 480, next_cooldown: 480 });
     for _ in 0..10 {
         assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Draw);
         step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
     }
 
     // +2 refresh spike (33.3 ms): chains 2 skips (33.3 -> 25.0 -> 16.67 ms) and stops at plateau.
-    step_drain(&mut drain, t0, &mut seq, fast, Some(spike_2), None);
-    step_drain(&mut drain, t0, &mut seq, fast, Some(spike_2), None);
+    for _ in 0..2 { step_drain(&mut drain, t0, &mut seq, fast, Some(spike_2), None); }
     assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Skip);
     step_drain(&mut drain, t0, &mut seq, fast, Some(spike_1), None);
     assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Skip);
     step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
-    assert_eq!(
-        drain.phase(),
-        DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 480, next_cooldown: 480 }
-    );
+    assert_eq!(drain.phase(), DrainPhase::Monitoring { consecutive_late: 0, cooldown_left: 480, next_cooldown: 480 });
     for _ in 0..5 {
         assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Draw);
         step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);

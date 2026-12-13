@@ -256,8 +256,9 @@ pub(crate) struct DisplayLink {
     screen_max_hz: Option<f64>,
     last_power_check: Option<Instant>,
     /// Saved rollback for the most recent `next_frame_with_retry` claim so an unchanged quiet
-    /// `DisplayTick` can release the vsync slot without advancing `last_target` or losing the tick.
-    last_claim: Option<(ClaimRollback, Option<(u64, u64)>)>,
+    /// `DisplayTick` can release the vsync slot without advancing `last_target` or losing the tick
+    /// or its delivered interval.
+    last_claim: Option<(ClaimRollback, Option<(u64, u64)>, Option<Duration>)>,
     /// True only once the host explicitly configures/updates window focus (`with_focused` or
     /// `set_focused`), keeping unfocused non-activating overlays out of watchdog rebuilds.
     focus_tracked: bool,
@@ -270,6 +271,7 @@ pub(crate) struct DisplayLink {
     cadence_watchdog: ProMotionWatchdog,
     last_cpu_work: Option<Duration>,
     pub(super) last_tick_interval: Option<Duration>,
+    pub(super) unclaimed_tick_interval: Option<(u64, Duration)>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -415,6 +417,7 @@ impl DisplayLink {
             cadence_watchdog: ProMotionWatchdog::new(),
             last_cpu_work: None,
             last_tick_interval: None,
+            unclaimed_tick_interval: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -444,6 +447,7 @@ impl DisplayLink {
         }
         self.callback.reset();
         self.prev_watchdog_tick = None;
+        self.unclaimed_tick_interval = None;
         self.wake_signal.set_hw_running(false);
     }
 
@@ -452,6 +456,7 @@ impl DisplayLink {
         self.prev_watchdog_tick = None;
         self.last_cpu_work = None;
         self.last_tick_interval = None;
+        self.unclaimed_tick_interval = None;
         self.cadence_watchdog.reset_streak();
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
@@ -464,6 +469,7 @@ impl DisplayLink {
     fn record_attachment_failure(&mut self, what: &str, status: i32) {
         self.last_claim = None;
         self.last_tick_interval = None;
+        self.unclaimed_tick_interval = None;
         let now = crate::time::now();
         for effect in step_attachment(&mut self.attachment, AttachmentEvent::Failed { status }) {
             match effect {
