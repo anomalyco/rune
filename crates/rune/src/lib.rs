@@ -288,7 +288,12 @@ pub use message_dialog::{
 pub use native_menu::{
     AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
 };
-pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
+pub use native_view::{
+    NativeView,
+    NativeViewDraw,
+    NativeViewId,
+    NativeViewPlacement,
+};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};

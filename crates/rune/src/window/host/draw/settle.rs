@@ -147,6 +147,7 @@ impl WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
             l.native.copy_src.note_presented(self.state.used_copy_src);
+            l.native.metal_alpha.note_presented(self.state.used_metal_alpha);
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
             if let Some(pacing) = &mut l.native.pacing {
                 pacing.presented(submitted);

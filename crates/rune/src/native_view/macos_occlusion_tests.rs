@@ -193,7 +193,86 @@ fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main(mtm: M
     host.detach_all();
 }
 
+#[test]
+fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests() {
+    crate::testing::on_main();
+}
+
+fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests_on_main(mtm: MainThreadMarker) {
+    struct State {
+        slot: NativeView,
+        under: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let host = el().key("host").absolute(10.0, 10.0).size(180.0, 120.0);
+        let host = if s.under { host.native_view_under(&s.slot) } else { host.native_view(&s.slot) };
+        el().size(240.0, 180.0).child(host).child(
+            el().key("popover")
+                .absolute(30.0, 30.0)
+                .size(80.0, 60.0)
+                .radius(8.0)
+                .fill(Color { r: 0.2, g: 0.2, b: 0.24, a: 0.8 }),
+        )
+    }
+
+    let slot = NativeView::new();
+    let container = ns_view(&slot);
+    let child = make_offscreen_nsview(mtm, 20.0, 20.0);
+    container.addSubview(&child);
+    let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
+
+    let root = make_offscreen_nsview(mtm, 240.0, 180.0);
+    let mut rt = Runtime::new(State { slot: slot.clone(), under: true }, view, (240.0, 180.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
+    host.sync_into_view(&root, rt.native_views(), 1.0);
+
+    // Under-hosted: CALayer.mask MUST stay nil so Rune's canvas/glass composites over the unmasked
+    // native view, while ClipView::hitTest: still cuts out the overlapping popover.
+    // SAFETY: main-thread CALayer mask read on live ClipView.
+    let mask_under: *mut AnyObject = unsafe {
+        let layer: *mut AnyObject = msg_send![&*clip, layer];
+        msg_send![layer, mask]
+    };
+    assert!(mask_under.is_null(), "under-host clip layer must keep mask == nil when occluded");
+    assert!(
+        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).is_none(),
+        "click inside overlapping popover over under-host must pass through to Rune"
+    );
+    assert_eq!(
+        clip.hitTest(CGPoint { x: 150.0, y: 100.0 }).as_deref().map(ptr::from_ref),
+        Some(ptr::from_ref(&*child)),
+        "uncovered under-host region must still hit hosted subview"
+    );
+
+    // Flipping to Above installs CAShapeLayer mask; flipping back to Under clears it to nil again.
+    rt.state.under = false;
+    rt.invalidate();
+    rt.frame(0.016);
+    host.sync_into_view(&root, rt.native_views(), 1.0);
+    // SAFETY: main-thread CALayer mask read on live ClipView.
+    let mask_above: *mut AnyObject = unsafe {
+        let layer: *mut AnyObject = msg_send![&*clip, layer];
+        msg_send![layer, mask]
+    };
+    assert!(!mask_above.is_null(), "switching occluded slot to Above must install CAShapeLayer mask");
+
+    rt.state.under = true;
+    rt.invalidate();
+    rt.frame(0.032);
+    host.sync_into_view(&root, rt.native_views(), 1.0);
+    // SAFETY: main-thread CALayer mask read on live ClipView.
+    let mask_back_under: *mut AnyObject = unsafe {
+        let layer: *mut AnyObject = msg_send![&*clip, layer];
+        msg_send![layer, mask]
+    };
+    assert!(mask_back_under.is_null(), "switching back to Under must clear CALayer.mask to nil");
+
+    host.detach_all();
+}
+
 crate::testing::register_main_thread_tests! {
     non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through => non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main,
     overlapping_rounded_overlays_block_hit_tests_on_masked_corners => overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main,
+    under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests => under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests_on_main,
 }

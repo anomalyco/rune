@@ -845,6 +845,87 @@ fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_b
     assert!(nested_px[1] > 38 && nested_px[2] > 42, "self-fading glass child blurs its fading ancestor's own stripe: {nested_px:?}");
 }
 
+fn half_transparent_lens_scene(_: &(), _: &mut Cx<()>) -> El {
+    // Three 32px vertical bands under the lens [16..80, 16..80]:
+    //   x in [0..32):  opaque backdrop (alpha = 1.0)
+    //   x in [32..64): partial-alpha backdrop (alpha = 0.5)
+    //   x in [64..96): transparent hole (alpha = 0.0)
+    let semi = hex("#204060").unwrap().alpha(0.5);
+    el().size(96.0, 96.0)
+        .child(el().absolute(0.0, 0.0).size(32.0, 96.0).fill(hex("#204060").unwrap()))
+        .child(el().absolute(32.0, 0.0).size(32.0, 96.0).fill(semi))
+        .child(effect(1).effect_backdrop(true).absolute(16.0, 16.0).size(64.0, 64.0))
+}
+
+fn snap_transparent_lens(name: &'static str, srgb: bool, preserve_backdrop_alpha: bool, veil: f32) -> (u32, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("snap.png");
+    thread_local! { static CFG: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((false, 0.0)) }; }
+    CFG.set((preserve_backdrop_alpha, veil));
+    App::new(AppSpec::new(name, (96.0, 96.0), || (), half_transparent_lens_scene))
+        .transparent(true)
+        .compositor(Dusk {
+            fx: None,
+            formats: Arc::default(),
+            effect: |_| {
+                let (preserve, v) = CFG.get();
+                Fx::lens(LensParams {
+                    frost: 1.0,
+                    veil: v,
+                    tint: rgb(0xffffff),
+                    depth: 0.0,
+                    magnification: 1.0,
+                    shadow: 0.0,
+                    rim: 0.0,
+                    preserve_backdrop_alpha: preserve,
+                    ..Default::default()
+                })
+            },
+        })
+        .srgb_blend(srgb)
+        .args(["--snap".to_string(), path.to_str().unwrap().to_string(), "--scale".to_string(), "1".to_string()])
+        .try_run()
+        .unwrap();
+    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    std::fs::remove_dir_all(&dir).unwrap();
+    (info.width, buf)
+}
+
+#[test]
+fn lens_preserve_backdrop_alpha_keeps_veil_alpha_in_both_blend_modes() {
+    if !Gpu::test_adapter_available() { return; }
+    let alpha_at = |rgba: &[u8], w: u32, x: u32, y: u32| rgba[((y * w + x) * 4 + 3) as usize];
+    for srgb in [false, true] {
+        let tag = if srgb { "srgb" } else { "lin" };
+        let (w, opaque) = snap_transparent_lens(if srgb { "lens-off-srgb" } else { "lens-off-lin" }, srgb, false, 0.4);
+        let (_, kept_v40) = snap_transparent_lens(if srgb { "lens-on-40-srgb" } else { "lens-on-40-lin" }, srgb, true, 0.4);
+        let (_, kept_v00) = snap_transparent_lens(if srgb { "lens-on-00-srgb" } else { "lens-on-00-lin" }, srgb, true, 0.0);
+        let (_, kept_v25) = snap_transparent_lens(if srgb { "lens-on-25-srgb" } else { "lens-on-25-lin" }, srgb, true, 0.25);
+
+        // Over transparent hole (x = 72, y = 48): default forces alpha 255; preserve_backdrop_alpha
+        // preserves veil alpha (0.0 -> 0, 0.4 -> ~102) even with frost: 1.0 running blur_backdrop.
+        assert_eq!(alpha_at(&opaque, w, 72, 48), 255, "{tag}: default lens outputs opaque alpha");
+        assert!(alpha_at(&kept_v00, w, 72, 48) <= 2, "{tag}: veil=0 over hole stays alpha 0");
+        let a_trans = alpha_at(&kept_v40, w, 72, 48);
+        assert!((94..=110).contains(&a_trans), "{tag}: veil=0.4 over hole -> ~102, got {a_trans}");
+
+        // Over partial-alpha band (x = 48, y = 48, backdrop.a = 0.5): NO double compositing!
+        // veil=0.0 -> ~128 (0.5, not 0.75/191); veil=0.25 -> ~159 (0.25 + 0.5 * 0.75 = 0.625).
+        let a_semi_0 = alpha_at(&kept_v00, w, 48, 48);
+        assert!((122..=134).contains(&a_semi_0), "{tag}: veil=0 over a=0.5 must stay ~128, got {a_semi_0}");
+        let a_semi_25 = alpha_at(&kept_v25, w, 48, 48);
+        assert!((153..=165).contains(&a_semi_25), "{tag}: veil=0.25 over a=0.5 must be ~159, got {a_semi_25}");
+
+        // Over opaque band (x = 24, y = 48, backdrop.a = 1.0): full lens stays opaque 255.
+        assert_eq!(alpha_at(&kept_v00, w, 24, 48), 255, "{tag}: opaque backdrop stays alpha 255");
+        assert_eq!(alpha_at(&kept_v40, w, 24, 48), 255, "{tag}: opaque backdrop stays alpha 255");
+    }
+}
+
 /// Writes `demo/fx/in-layer.png`: a fill in a faded, rounded, clipped card, linear blend on the
 /// left and gamma blend on the right. `cargo test -p rune-fx --test integration in_layer:: -- --ignored`.
 #[test]

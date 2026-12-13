@@ -271,6 +271,10 @@ knob_defaults! {
         /// Use this for floating glass surfaces (pills, menus) that need their own colour over busy
         /// backdrops so text on top stays readable.
         pub veil: f32 = 0.0,
+        /// When `true`, preserves transparency where the sampled backdrop has `alpha < 1.0` (such
+        /// as a punched `El::native_view_under` region) instead of forcing output alpha to `1.0`,
+        /// blending the tinted glass veil over the transparent backdrop (default `false`).
+        pub preserve_backdrop_alpha: bool = false,
     }
 }
 

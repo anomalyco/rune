@@ -381,6 +381,8 @@ struct FrameState {
     #[cfg(target_os = "macos")]
     used_copy_src: bool,
     #[cfg(target_os = "macos")]
+    used_metal_alpha: bool,
+    #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
     frame_decision: crate::window::surface::FrameDecision,
     pose_plan: Option<crate::present::PosePlan>,
@@ -598,7 +600,7 @@ impl WindowFrame<'_> {
         let has_compositor = self.host.app.has_compositor();
         let size = (l.config.width, l.config.height);
         let has_alpha = l.alpha.is_some();
-        match sync_metal_copy_src_before_acquire(
+        let ok = match sync_metal_copy_src_before_acquire(
             surface,
             gpu,
             &mut l.config,
@@ -639,7 +641,8 @@ impl WindowFrame<'_> {
                     ));
                 false
             }
-        }
+        };
+        ok && self.sync_metal_alpha_pre_acquire()
     }
 
     #[cfg(target_os = "macos")]
@@ -694,15 +697,6 @@ impl WindowFrame<'_> {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn record_copy_src_usage(&mut self) {
-        self.state.used_copy_src = self
-            .host
-            .win
-            .as_ref()
-            .is_some_and(|l| l.native.copy_src.tracks_presented())
-            && self.frame_needs_copy_src();
-    }
 
     #[cfg(target_os = "macos")]
     fn settle_launch_drawables(&mut self, now: Instant) {

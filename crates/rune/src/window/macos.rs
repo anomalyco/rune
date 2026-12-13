@@ -219,6 +219,7 @@ mod live {
                 launch_drawables: LaunchDrawables::Steady,
                 hidden_drawable: HiddenDrawable::Full,
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+                metal_alpha: crate::window::MetalAlpha::Opaque,
                 slot_wake,
                 mode: SurfaceMode::Cpu(cpu),
                 a11y_start,
@@ -353,6 +354,12 @@ mod live {
             let rt = host.app.rt_mut();
             let Some(cpu) = l.native.mode.cpu() else { return RenderPrep::Abort };
             cpu.frames.set_scale(scale);
+            let want_alpha = host.options.transparent
+                || crate::window::surface::draws_need_under_alpha(rt.native_views());
+            let Frames::MacOs(ref mut mac_frames) = cpu.frames;
+            if mac_frames.set_alpha(want_alpha) {
+                state.owed = true;
+            }
             let Cpu { frames, painter } = cpu;
             let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
             match paint_cpu_frames(
