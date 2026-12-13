@@ -46,6 +46,7 @@ impl Renderer {
             images.set_gpu_device_key(uploader_key);
         }
         let staging = self.uploads.staging(device, queue);
+        let img_gen_before = self.layers.page_bindings.image_mutation_gen();
         if staging.lost() != self.uploads.lost.1 {
             self.uploads.lost.1 = staging.lost();
             self.uploads.block_images.textures.clear();
@@ -294,6 +295,9 @@ impl Renderer {
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
+                if let Some(blur) = &mut self.backdrop_blur {
+                    blur.prepared_prefix_sig = None;
+                }
             }
         }
         to_visit.clear();
@@ -307,6 +311,11 @@ impl Renderer {
 
         if !retain_cpu {
             images.release_cpu_pages();
+        }
+        if self.layers.page_bindings.image_mutation_gen() != img_gen_before
+            && let Some(blur) = &mut self.backdrop_blur
+        {
+            blur.prepared_prefix_sig = None;
         }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
         self.refresh_layer_bindings(device);
@@ -400,6 +409,9 @@ impl Renderer {
             self.uploads.block_images.needs_full_sync = true;
             self.layers.clear_images();
             if had { self.layers.bump_image_structural_gen(); }
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.prepared_prefix_sig = None;
+            }
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if had_slots || had || shrunk {
@@ -490,6 +502,9 @@ impl Renderer {
             self.uploads.block_images.needs_full_sync = true;
             self.layers.prune_stale_image_bindings();
             self.layers.bump_image_structural_gen();
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.prepared_prefix_sig = None;
+            }
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if changed || shrunk {

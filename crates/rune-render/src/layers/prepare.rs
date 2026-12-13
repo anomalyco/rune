@@ -272,6 +272,11 @@ impl Renderer {
                 Move::DropSlot(slot) => { self.layers.targets[slot] = None; }
                 Move::Swap(a, b) => self.layers.targets.swap(a, b),
                 Move::Set { slot, from } => {
+                    let preserve_cached_sync = matches!(from, Kept::Retained(_))
+                        && matches!(
+                            self.layers.planner.dispositions.get(slot),
+                            Some(Disposition::Cached { .. })
+                        );
                     let mut t = match from {
                         Kept::Retained(at) => self.layers.retained.swap_remove(at),
                         Kept::Spare(at) => {
@@ -280,7 +285,11 @@ impl Renderer {
                             s
                         }
                     };
-                    t.invalidate_render_reuse();
+                    if preserve_cached_sync {
+                        t.clear_uncached_render_reuse();
+                    } else {
+                        t.invalidate_render_reuse();
+                    }
                     // A target parked before the atlas or outline texture changed binds it now,
                     // once; a spare no layer takes again never makes a bind group at all.
                     self.rebind_if_stale(device, &mut t);

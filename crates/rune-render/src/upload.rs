@@ -740,7 +740,7 @@ impl Renderer {
         self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
         self.prepare_backdrops(device, viewport);
         // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
-        self.prepare_backdrop_blur(device, queue, instances, viewport);
+        self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush);
         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);
