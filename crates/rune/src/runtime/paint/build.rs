@@ -665,19 +665,8 @@ impl RuntimeCore {
                 if self.retained_capture_is_node(i) && clip == NO_CLIP { mixed_mask_fade = None; }
             }
             let layers::LayerScope {
-                o,
-                skip_paint,
-                in_cache,
-                open_cache,
-                blur_hole,
-                effect_emitted,
-                glyphs_clear,
-                hit_clip,
-                hit_fade,
-                hit_origin,
-                primitive_start,
-                surface_start,
-                layer_round,
+                o, skip_paint, in_cache, open_cache, blur_hole, effect_emitted, glyphs_clear,
+                hit_clip, hit_fade, hit_origin, primitive_start, surface_start, layer_round,
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
@@ -705,12 +694,14 @@ impl RuntimeCore {
                 .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, gliding, &mut self.edit.input_scroll));
             if let Some((_, area)) = input_caret {
                 if n.input.as_ref().is_some_and(|input| !input.edit.is_secure()) && !self.is_node_read_only(i) {
-                    self.ime_area = Some(area);
+                    self.ime_area = Some(transform_ime_area(area, node_turn, s));
                     self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
                     self.edit.ime_purpose = crate::ImePurpose::Normal;
                 }
             } else if n.ime_cursor() && self.ime_area.is_none() && self.allowed(i) && !self.subtree_exiting(i) {
-                self.ime_area = Some(app_ime::area(r, s));
+                let r_px = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
+                let r_px = node_turn.map_or(r_px, |t| t.bbox(r_px));
+                self.ime_area = Some(app_ime::area(r_px, s));
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
             }
@@ -797,4 +788,11 @@ impl RuntimeCore {
         break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);
         }
     }
+}
+
+/// Maps a logical-point `[x, y, w, h]` IME area through `node_turn` (device-pixel edges) at `s`.
+fn transform_ime_area(area: [f32; 4], node_turn: Option<Turn>, s: f32) -> [f32; 4] {
+    let Some(t) = node_turn else { return area };
+    let b = t.bbox([area[0] * s, area[1] * s, (area[0] + area[2].max(0.0)) * s, (area[1] + area[3].max(0.0)) * s]);
+    [b[0] / s, b[1] / s, (b[2] - b[0]).max(0.0) / s, (b[3] - b[1]).max(0.0) / s]
 }
