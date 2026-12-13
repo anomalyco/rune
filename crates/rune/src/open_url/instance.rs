@@ -71,6 +71,11 @@
 ///
 /// Other platforms: always true.
 pub fn single_instance(id: &str) -> bool {
+    // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`
+    // or claiming/forwarding the single-instance lock so the supervisor never times out waiting for
+    // `'M'` and a parked Linux replacement never touches the socket before `'G'`.
+    #[cfg(not(target_arch = "wasm32"))]
+    rune_core::handoff::enter_if_not_yet();
     // A relaunch (`Tx::relaunch`) claims once the process it restarts has let go.
     let primary = {
         #[cfg(target_os = "windows")]
@@ -97,9 +102,7 @@ pub fn single_instance(id: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     if !primary {
         // Launch was handed to an already-running primary instance and the caller is about to
-        // return `0`; ensure lazy handoff captured any pipe/ready-dir before signaling `'R'` /
-        // `$RUNE_READY_DIR` so a racing update does not roll back.
-        rune_core::handoff::enter_if_not_yet();
+        // return `0`; satisfy `'R'` / `$RUNE_READY_DIR` so a racing update does not roll back.
         crate::platform::ready_signal::note_ready(
             crate::platform::ready_signal::ReadySource::Forwarded,
         );

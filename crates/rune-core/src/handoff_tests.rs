@@ -156,6 +156,24 @@ fn ready_receipt_formats_sanitizes_and_writes_atomically() {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn assert_single_test_thread() {
+    // `libtest` always spawns one worker thread for each test body even under `--test-threads=1`
+    // while parking its main thread until the test finishes, so a fresh `--exact --test-threads=1`
+    // subprocess has at most 2 OS threads (parked harness main + this test thread) and zero
+    // concurrent threads reading or writing `environ`.
+    #[cfg(target_os = "linux")]
+    {
+        let count = std::fs::read_dir("/proc/self/task")
+            .map(Iterator::count)
+            .expect("read /proc/self/task");
+        assert!(
+            count <= 2,
+            "expected at most 2 OS threads (parked libtest main + 1 test thread), got {count}"
+        );
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod unix_subprocess_tests {
     use super::*;
@@ -213,6 +231,7 @@ mod unix_subprocess_tests {
         cmd.arg("--exact")
             .arg(test_name)
             .arg("--nocapture")
+            .arg("--test-threads=1")
             .env(CHILD_MODE, mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -267,7 +286,9 @@ mod unix_subprocess_tests {
                 .unwrap()
                 .parse()
                 .unwrap();
-            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            assert_single_test_thread();
+            // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread is
+            // parked waiting for this single test thread, so nothing else reads/writes `environ`.
             unsafe { enter_main(Some("OPENCODE_UPDATE")) };
             // Both prefixes must be scrubbed.
             for p in ["RUNE_UPDATE", "OPENCODE_UPDATE"] {
@@ -337,7 +358,9 @@ mod unix_subprocess_tests {
     #[test]
     fn legacy_only_fallback_and_unscrubbed_enter_if_not_yet() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("legacy_only") {
-            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            assert_single_test_thread();
+            // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread is
+            // parked waiting for this single test thread, so nothing else reads/writes `environ`.
             unsafe { enter_main(Some("OPENCODE_UPDATE")) };
             assert!(crate::env::var_os("OPENCODE_UPDATE_READY_FD").is_none());
             assert!(crate::env::var_os("OPENCODE_UPDATE_PREV_PID").is_none());
@@ -398,7 +421,9 @@ mod unix_subprocess_tests {
     #[test]
     fn stdio_fd_rejection_leaves_stderr_intact() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("stdio_reject") {
-            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            assert_single_test_thread();
+            // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread is
+            // parked waiting for this single test thread, so nothing else reads/writes `environ`.
             unsafe { enter_main(None) };
             assert!(crate::env::var_os("RUNE_UPDATE_READY_FD").is_none());
             signal_ready();
@@ -427,7 +452,9 @@ mod unix_subprocess_tests {
     #[test]
     fn cloexec_prevents_grandchild_from_inheriting_ready_fd() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("cloexec_grandchild") {
-            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            assert_single_test_thread();
+            // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread is
+            // parked waiting for this single test thread, so nothing else reads/writes `environ`.
             unsafe { enter_main(None) };
             let mut grand = Command::new("/bin/sh")
                 .args(["-c", "sleep 0.4"])
@@ -470,7 +497,9 @@ mod unix_subprocess_tests {
     fn linux_m_wait_g_stderr_devnull_and_r_handshake() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("linux_m_g_r") {
             let sentinel = PathBuf::from(crate::env::var("TEST_SENTINEL").unwrap());
-            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            assert_single_test_thread();
+            // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread is
+            // parked waiting for this single test thread, so nothing else reads/writes `environ`.
             unsafe { enter_main(None) };
             // Post-'G': stderr must now point to /dev/null and marker file can be created.
             std::fs::write(&sentinel, b"woke").unwrap();
@@ -529,7 +558,9 @@ mod unix_subprocess_tests {
     #[test]
     fn linux_post_g_stderr_redirect_clears_cloexec_for_children() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("linux_stderr_no_cloexec") {
-            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            assert_single_test_thread();
+            // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread is
+            // parked waiting for this single test thread, so nothing else reads/writes `environ`.
             unsafe { enter_main(None) };
             let (fd_fl, _) = fd_flags(2);
             assert!(fd_fl >= 0, "fcntl(2, F_GETFD) failed");
@@ -610,7 +641,9 @@ mod unix_subprocess_tests {
             unsafe {
                 libc::atexit(write_atexit_sentinel);
             }
-            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            assert_single_test_thread();
+            // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread is
+            // parked waiting for this single test thread, so nothing else reads/writes `environ`.
             unsafe { enter_main(None) };
             // Must never be reached when supervisor closes or sends an invalid byte.
             std::fs::write(&sentinel, b"continued").ok();
@@ -696,6 +729,7 @@ mod ready_dir_subprocess_tests {
             .arg("--exact")
             .arg(test_name)
             .arg("--nocapture")
+            .arg("--test-threads=1")
             .env(CHILD_MODE, mode)
             .env(EXPECTED_DIR, dir)
             .env(READY_DIR_ENV, dir)
@@ -721,7 +755,9 @@ mod ready_dir_subprocess_tests {
             let expected = PathBuf::from(crate::env::var_os(EXPECTED_DIR).unwrap());
             match mode.as_str() {
                 "scrub" => {
-                    // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+                    assert_single_test_thread();
+                    // SAFETY: fresh `--exact --test-threads=1` subprocess where libtest's main thread
+                    // is parked waiting for this single test thread (no concurrent `environ` access).
                     unsafe { enter_main(None) };
                     assert!(
                         crate::env::var_os(READY_DIR_ENV).is_none(),
