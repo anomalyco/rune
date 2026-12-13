@@ -145,6 +145,10 @@ impl ImageAtlas {
     /// the atlas held any pages or slots.
     pub fn clear(&mut self) -> bool {
         let had = !self.pages.is_empty() || !self.slots.is_empty() || !self.starts.is_empty();
+        let mut reloads = Vec::new();
+        for slot in self.slots.values() {
+            Self::collect_gpu_only_reload(slot, &mut reloads);
+        }
         for (_, track) in self.starts.drain() {
             track.trim();
         }
@@ -174,6 +178,7 @@ impl ImageAtlas {
         self.budget_pages_dirty = false;
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
+        Self::notify_gpu_only_reloads(reloads);
         had
     }
 

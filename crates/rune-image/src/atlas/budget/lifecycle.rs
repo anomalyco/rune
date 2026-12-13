@@ -1,6 +1,8 @@
 //! O(visible + evicted + dropped) budgeted `end_frame`, `trim_unused`, `rest`, `rest_unseen`, and
 //! OS memory-pressure lifecycle transitions for [`ImageAtlas`].
 
+use std::sync::Arc;
+
 use super::super::{
     IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, ImageAtlas, ImagePage,
     RelocatedSlot, UNSHOWN_GRACE_FRAMES,
@@ -55,9 +57,10 @@ impl ImageAtlas {
         // Unmanaged `Pixels` shelves stay governed by the legacy atlas slot/byte/page caps even
         // while a process-wide GPU residency budget is active; iterate ONLY the disjoint
         // `unmanaged_slots` / `unmanaged_pages` indices so budgeted slots/pages are never scanned.
+        let mut reloads = Vec::new();
         if !self.unmanaged_slots.is_empty() || !self.unmanaged_pages.is_empty() {
-            self.reap_unmanaged_slots(frame, &mut maybe_empty);
-            self.enforce_unmanaged_bounds(&mut maybe_empty);
+            self.reap_unmanaged_slots(frame, &mut maybe_empty, &mut reloads);
+            self.enforce_unmanaged_bounds(&mut maybe_empty, &mut reloads);
         }
 
         if !self.starts.is_empty() {
@@ -135,6 +138,7 @@ impl ImageAtlas {
         if self.slots.len() <= 512 {
             self.slots.check_live_slots(&self.pages);
         }
+        Self::notify_gpu_only_reloads(reloads);
     }
 
     fn remove_evicted_head_slots(
@@ -193,7 +197,12 @@ impl ImageAtlas {
         }
     }
 
-    fn reap_unmanaged_slots(&mut self, frame: u64, maybe_empty: &mut Vec<usize>) {
+    fn reap_unmanaged_slots(
+        &mut self,
+        frame: u64,
+        maybe_empty: &mut Vec<usize>,
+        reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
+    ) {
         if self.unmanaged_slots.is_empty() {
             return;
         }
@@ -222,6 +231,7 @@ impl ImageAtlas {
         for key in to_remove {
             self.unmanaged_slots.remove(&key);
             if let Some(s) = self.slots.remove(&mut self.pages, &key) {
+                Self::collect_gpu_only_reload(&s, reloads);
                 let page = &mut self.pages[s.page];
                 page.free_rect(s.x, s.y, s.w);
                 if page.live_slots == 0 {
@@ -235,6 +245,7 @@ impl ImageAtlas {
     /// Rare one-shot fallback when the 16,384-entry residency event ring wrapped while this window
     /// was asleep.
     fn resync_all_budgeted_slots(&mut self, scope: u64, frame: u64) {
+        let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |&(source_id, _), s, pages| {
             let page = &pages[s.page];
@@ -255,12 +266,13 @@ impl ImageAtlas {
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
+                Self::collect_gpu_only_reload(s, &mut reloads);
             }
             keep
         });
         self.rebuild_budget_indices();
         let mut maybe_empty = Vec::new();
-        self.enforce_unmanaged_bounds(&mut maybe_empty);
+        self.enforce_unmanaged_bounds(&mut maybe_empty, &mut reloads);
         self.retain_starts();
         for slot in self.slots.values_mut() {
             slot.shown = std::mem::take(&mut slot.touched);
@@ -300,9 +312,14 @@ impl ImageAtlas {
         if self.slots.len() <= 512 {
             self.slots.check_live_slots(&self.pages);
         }
+        Self::notify_gpu_only_reloads(reloads);
     }
 
-    fn enforce_unmanaged_bounds(&mut self, maybe_empty: &mut Vec<usize>) {
+    fn enforce_unmanaged_bounds(
+        &mut self,
+        maybe_empty: &mut Vec<usize>,
+        reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
+    ) {
         if self.unmanaged_pages.is_empty() && self.unmanaged_slots.is_empty() {
             return;
         }
@@ -340,6 +357,7 @@ impl ImageAtlas {
                 break;
             }
             if let Some(s) = self.remove_indexed_slot(&key) {
+                Self::collect_gpu_only_reload(&s, reloads);
                 slots = slots.saturating_sub(1);
                 let page = &mut self.pages[s.page];
                 page.free_rect(s.x, s.y, s.w);
@@ -353,15 +371,21 @@ impl ImageAtlas {
         if bytes > IMAGE_ATLAS_MAX_BYTES {
             let page_indices: Vec<usize> = self.unmanaged_pages.iter().copied().collect();
             for i in page_indices {
-                if let Some(page) = self.pages.get_mut(i)
+                let shrunk = if let Some(page) = self.pages.get_mut(i)
                     && !page.is_standalone_image()
                     && !page.is_tail_page()
                 {
                     let prev_h = page.height;
                     page.shrink_to_fit_rows();
-                    if page.height != prev_h {
-                        self.mark_page_dirty(i);
-                        self.budget_pages_dirty = true;
+                    (page.height != prev_h, page.data().is_empty())
+                } else {
+                    (false, false)
+                };
+                if shrunk.0 {
+                    self.mark_page_dirty(i);
+                    self.budget_pages_dirty = true;
+                    if shrunk.1 {
+                        self.collect_page_gpu_only_reloads(i, true, reloads);
                     }
                 }
             }
@@ -388,6 +412,7 @@ impl ImageAtlas {
     /// unmanaged `Pixels` slots and shrinking sparse tables.
     pub(in crate::atlas) fn trim_unused_budgeted(&mut self) {
         let scope = self.budget_scope();
+        let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |&(source_id, _), s, pages| {
             let page = &pages[s.page];
@@ -403,6 +428,7 @@ impl ImageAtlas {
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
+                Self::collect_gpu_only_reload(s, &mut reloads);
             }
             keep
         });
@@ -416,6 +442,9 @@ impl ImageAtlas {
                 self.pages[i].shrink_if_oversized();
                 if self.pages[i].height != prev_h {
                     self.mark_page_dirty(i);
+                    if self.pages[i].data().is_empty() {
+                        self.collect_page_gpu_only_reloads(i, true, &mut reloads);
+                    }
                 }
             }
         }
@@ -435,6 +464,7 @@ impl ImageAtlas {
         if self.slots.len() <= 512 {
             self.slots.check_live_slots(&self.pages);
         }
+        Self::notify_gpu_only_reloads(reloads);
     }
 
     /// Visible idle rest (`GiveBackUnused`) while a budget is active: keeps last-frame heads and
@@ -511,6 +541,7 @@ impl ImageAtlas {
 
     fn prune_evicted_and_unmanaged_on_rest(&mut self, drop_all_unmanaged: bool) -> Vec<RelocatedSlot> {
         let scope = self.budget_scope();
+        let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |&(source_id, _), s, pages| {
             let page = &pages[s.page];
@@ -523,6 +554,7 @@ impl ImageAtlas {
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
+                Self::collect_gpu_only_reload(s, &mut reloads);
             }
             keep
         });
@@ -530,7 +562,7 @@ impl ImageAtlas {
         let moved = if drop_all_unmanaged {
             Vec::new()
         } else {
-            self.compact_shelf_pages_at_rest()
+            self.compact_shelf_pages_at_rest(&mut reloads)
         };
         if !moved.is_empty() {
             self.layout_gen = self.layout_gen.wrapping_add(1);
@@ -546,6 +578,9 @@ impl ImageAtlas {
                 self.pages[i].shrink_to_fit_rows();
                 if self.pages[i].height != prev_h {
                     self.mark_page_dirty(i);
+                    if self.pages[i].data().is_empty() {
+                        self.collect_page_gpu_only_reloads(i, true, &mut reloads);
+                    }
                 }
             }
         }
@@ -564,6 +599,7 @@ impl ImageAtlas {
         if self.slots.len() <= 512 {
             self.slots.check_live_slots(&self.pages);
         }
+        Self::notify_gpu_only_reloads(reloads);
         moved
     }
 }
