@@ -97,10 +97,14 @@ impl Wheel {
         if next.lag.abs() <= 0.01 { next.advance = 0.0; }
         next.moved = (target - self.target) as i32;
         let from = self.base + next.painted.round() as i64;
-        // Skip whole unpainted revolutions, keeping enough runway for the
-        // wheel to coast instead of braking at each discarded lap.
         let ahead = target - from;
-        if ahead.abs() > 14 {
+        // On reversal the old runway can put the requested face almost
+        // a lap ahead. Brake toward its nearer copy instead of racing on.
+        let remaining = (target - self.base) as f32 - next.painted;
+        if next.advance * (next.moved as f32) < 0.0 && remaining * next.advance.signum() > 5.0 {
+            target -= 10 * ahead.signum();
+        } else if ahead.abs() > 14 {
+            // Keep enough runway to coast through repeated pulls.
             target = from + ahead.signum() * (5 + (ahead.abs() - 5) % 10);
         }
         // Multiple commits can arrive before the first paint, or while waiting

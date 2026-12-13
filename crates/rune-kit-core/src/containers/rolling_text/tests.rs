@@ -252,6 +252,19 @@ fn a_running_reel_does_not_wait_for_the_next_cascade() {
 }
 
 #[test]
+fn reversing_a_long_pull_brakes_toward_the_nearer_copy_of_the_face() {
+    for (key, start, pull, back, dir) in [("up", "10", "19", "18", 1.0), ("down", "29", "20", "21", -1.0)] {
+        plan(key, start);
+        let p = plan(key, pull);
+        paint_wheel(wheel_of(&p, "n0d0"), 0.75 * dir);
+        let p = plan(key, back);
+        let w = wheel_of(&p, "n0d0");
+        assert_eq!(w.travel() * dir, -2.75, "the same digit is 7.25 faces ahead");
+        assert_eq!(w.curve(RollingText::SPRING), Curve::Spring(RollingText::SPRING));
+    }
+}
+
+#[test]
 fn smear_tracks_the_cruise_speed_and_stays_sharp_at_a_standing_start() {
     let smear = |roll| wheel::blur_beats(roll, 0.18).1.unwrap();
     assert_eq!(smear(wheel::Roll::FromRest(7))[0].opacity, 0.0);
