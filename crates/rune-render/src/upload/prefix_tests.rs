@@ -202,8 +202,8 @@ fn diff_shadow_with_prefix_matches_full_diff_across_block_alignments_and_length_
         assert_eq!(spans_grow_fast, vec![(base.len(), 2)]);
         assert!(same(&held_grow_fast, &held_grow_ref));
         assert_eq!(
-            cmp_grow_fast, 2,
-            "skipping entire shared prefix compares only the 2 appended tail slots in write_shadow_span"
+            cmp_grow_fast, 0,
+            "skipping entire shared prefix runs zero same() comparisons when !same_len already sets all outcome flags"
         );
 
         // Case C: stream shrank with unchanged prefix.

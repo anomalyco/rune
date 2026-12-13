@@ -172,19 +172,20 @@ impl SparePolicy {
     ///
     /// Mobile hardware GPUs on Android and iOS select [`Self::MOBILE_TBDR`] even when the driver
     /// reports [`wgpu::DeviceType::IntegratedGpu`] (as Qualcomm Adreno, ARM Mali/Immortalis, and
-    /// Apple A-series GPUs do). Desktop Metal adapters (such as Apple Silicon unified-memory
-    /// macOS GPUs) and software/virtual adapters stay on [`Self::STANDARD`], while other desktop
-    /// integrated GPUs keep [`Self::INTEGRATED_GPU`] (`2 MiB` SDR cap).
+    /// Apple A-series GPUs do). Desktop Apple Silicon Metal GPUs and software/virtual adapters
+    /// stay on [`Self::STANDARD`], while other desktop integrated GPUs (including Intel integrated
+    /// Macs on Metal) keep [`Self::INTEGRATED_GPU`] (`2 MiB` SDR cap).
     #[inline]
     pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
         Self::for_adapter_info_for_target(info, cfg!(any(target_os = "android", target_os = "ios")))
     }
 
     /// Pure policy selector parameterized by `is_mobile_os` so unit tests on every host OS can
-    /// verify Android/iOS mobile hardware GPU selection alongside desktop Metal, iGPU, and
+    /// verify Android/iOS mobile hardware GPU selection alongside desktop Apple Silicon, iGPU, and
     /// discrete GPUs.
     #[inline]
     pub fn for_adapter_info_for_target(info: &wgpu::AdapterInfo, is_mobile_os: bool) -> Self {
+        const APPLE_VENDOR_ID: u32 = 0x106B;
         if is_mobile_os {
             return match info.device_type {
                 wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu => {
@@ -196,7 +197,15 @@ impl SparePolicy {
                 _ => Self::STANDARD,
             };
         }
-        if info.backend == wgpu::Backend::Metal {
+        let is_apple_metal = info.backend == wgpu::Backend::Metal
+            && (info.vendor == APPLE_VENDOR_ID
+                || (info.vendor == 0
+                    && info
+                        .name
+                        .as_bytes()
+                        .get(..5)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"apple"))));
+        if is_apple_metal {
             return Self::STANDARD;
         }
         Self::for_device_type(info.device_type)

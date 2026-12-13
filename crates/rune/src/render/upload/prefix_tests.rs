@@ -16,6 +16,10 @@ const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
     Color { r, g, b, a }
 }
 
+fn first_changed_instance(prev: &[Instance], cur: &[Instance]) -> usize {
+    prev.iter().zip(cur).position(|(a, b)| !same(std::slice::from_ref(a), std::slice::from_ref(b))).unwrap_or(prev.len().min(cur.len()))
+}
+
 struct StreamScene {
     root_fill: Color,
     row_count: usize,
@@ -188,9 +192,10 @@ fn runtime_certifies_bit_exact_prefix_and_stops_on_scroll_clip_and_portal() {
         let prev_scroll = rt.instances.clone();
         rt.wheel(120.0, 90.0, -32.0);
         rt.frame(dt);
-        assert!(!same(&rt.instances, &prev_scroll));
+        let first_diff = first_changed_instance(&prev_scroll, &rt.instances);
+        assert!(first_diff < prev_scroll.len());
         let p_scroll = rt.upload_prefix_proof().expect("scroll frame proof");
-        assert!(p_scroll.prefix_len < p1.prefix_len && same(&rt.instances[..p_scroll.prefix_len], &prev_scroll[..p_scroll.prefix_len]));
+        assert!(p_scroll.prefix_len <= first_diff && same(&rt.instances[..p_scroll.prefix_len], &prev_scroll[..p_scroll.prefix_len]));
         for sp in p_scroll.clean_spans() { assert!(same(&rt.instances[sp.start as usize..sp.end as usize], &prev_scroll[sp.start as usize..sp.end as usize])); }
     }
 }
@@ -624,11 +629,14 @@ fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
     rig.render_and_check("seed");
 
     // 1. Scroll shift inside `scroll_vp` stops prefix before scrolled rows.
+    let pre_scroll = rig.rt_fast.instances.clone();
     rig.rt_fast.wheel(120.0, 90.0, -36.0);
     rig.rt_ref.wheel(120.0, 90.0, -36.0);
     let _ = rig.frame(dt);
+    let scroll_first_diff = first_changed_instance(&pre_scroll, &rig.rt_fast.instances);
+    assert!(scroll_first_diff < pre_scroll.len());
     let (scroll_proof, scroll_stats) = rig.render_and_check("scroll shift");
-    assert!(scroll_proof.map_or(0, |p| p.prefix_len) < 4 * BLOCK);
+    assert!(scroll_proof.map_or(0, |p| p.prefix_len) <= scroll_first_diff);
     assert!(scroll_stats.uploaded_instances > 40);
 
     for _ in 0..90 {
@@ -644,9 +652,12 @@ fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
     assert_eq!(resumed_stats.prefix_hits, 1);
 
     // 2. Ancestor clip height change (`clip_h` 160 -> 120) stops prefix before reclipped rows.
+    let pre_clip = rig.rt_fast.instances.clone();
     rig.mutate_instant(dt, |s| s.clip_h = 120.0);
+    let clip_first_diff = first_changed_instance(&pre_clip, &rig.rt_fast.instances);
+    assert!(clip_first_diff < pre_clip.len());
     let (clip_proof, _) = rig.render_and_check("clip change");
-    assert!(clip_proof.map_or(0, |p| p.prefix_len) < 4 * BLOCK);
+    assert!(clip_proof.map_or(0, |p| p.prefix_len) <= clip_first_diff);
 
     rig.step_tail(dt, "after clip settled");
     let (post_clip_proof, post_clip_stats) = rig.render_and_check("post-clip");
