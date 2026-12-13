@@ -1,0 +1,1 @@
+- Fixed a nested virtual row snapping its clip shut ahead of its `fold_glide` animation while the viewport follows the bottom.

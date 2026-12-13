@@ -136,6 +136,28 @@ fn nested_thought_sticky_motion_gate() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+#[test]
+fn pinned_nested_fold_keeps_its_clip_when_closing_from_rest() {
+    let state = Timeline { phase: Phase::Open, virtualized: true, body: 251.0 };
+    let mut rt = Runtime::new(state, timeline, (400.0, 600.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    assert!(rt.scroll.scrolls[&rt.node("scroll").unwrap().id].pinned());
+
+    rt.update(|s, tx| { s.phase = Phase::Closing; tx.animated(); });
+    for frame in 0..90 {
+        rt.frame(1.0 / 120.0);
+        let els = rt.elements();
+        let height = |key| els.iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).unwrap().rect[3];
+        // Only the inner body changes. The other step and group header stay 100 + 28 pt.
+        let inner = height("thought-row");
+        let outer = height("group-row");
+        assert!((outer - inner - 128.0).abs() < 0.1, "frame {frame}: outer={outer}, inner={inner}");
+        if frame == 0 { assert!(inner > 250.0, "the first clip snapped to {inner}"); }
+    }
+}
+
 /// Nested rows track the same analytic spring; their displacements do not add.
 /// The enclosing row's acceleration is that of one 1,400-point spring.
 #[test]

@@ -78,12 +78,13 @@ impl RuntimeCore {
                     })
             })
         });
-        let reader = self.commit.virtuals.get(nodes[c].path.as_str())
+        let (reader, viewport_pinned) = self.commit.virtuals.get(nodes[c].path.as_str())
             .filter(|v| !self.scroll.requests.keeps().any(|k| k.viewport == v.scroll_path))
             .and_then(|v| {
                 let scroll_idx = std::iter::successors(Some(c), |&p| nodes[p].parent())
                     .find(|&p| nodes[p].path == v.scroll_path)?;
                 let s = self.scroll.scrolls.get(&nodes[scroll_idx].id)?;
+                let pinned = !v.horizontal && s.pinned();
                 let (_, list_pinned) = virtual_list::enclosing_growth::at_in_tree(
                     nodes,
                     c,
@@ -91,12 +92,12 @@ impl RuntimeCore {
                     Some(&self.motion),
                     v,
                     if v.horizontal { s.x.offset } else { s.offset },
-                    !v.horizontal && s.pinned(),
+                    pinned,
                     virtual_list::enclosing_growth::TreeGrowthMode::Applied,
                 );
-                Some(!list_pinned)
+                Some((!list_pinned, pinned))
             })
-            .unwrap_or(false);
+            .unwrap_or_default();
         let reading = reader && !revealed_now;
         let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
@@ -302,7 +303,10 @@ impl RuntimeCore {
             let row_instant = if preserve_unprompted { explicit_instant } else { instant };
             let snap_change = ((row_instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
             let snap_resized_fold = resized && active_fold;
-            let snapped = tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold);
+            // A nested window can be locally unpinned while its viewport follows the end.
+            // An existing fold must start its glide there, before `active_fold` is true.
+            let pinned_fold = viewport_pinned && !is_new && g.glide().is_some();
+            let snapped = tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold && !pinned_fold);
             if snapped {
                 *g = g.restarted(h);
                 g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
