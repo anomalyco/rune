@@ -96,6 +96,8 @@ jobs:
           cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
       - name: Run psychoscript-panel tests
         run: cargo test -p psychoscript-panel --no-fail-fast
+      - name: Run rune-update tests
+        run: cargo test --locked -p rune-update --all-features --no-fail-fast
 
   windows-tests:
     needs: changes
@@ -129,3 +131,5 @@ jobs:
           cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
       - name: Run psychoscript-panel tests
         run: cargo test -p psychoscript-panel --no-fail-fast
+      - name: Run rune-update tests
+        run: cargo test --locked -p rune-update --all-features --no-fail-fast

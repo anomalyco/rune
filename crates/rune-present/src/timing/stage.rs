@@ -195,7 +195,8 @@ impl FrameStageEvent {
         self.boundary
     }
 
-    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
+    /// The window's key (`WindowSpec::new`, `App::window_key`, or `WebIsland::new`; defaults to
+    /// `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }
@@ -237,7 +238,8 @@ impl WindowKeyEvent {
         self.input_time
     }
 
-    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
+    /// The window's key (`WindowSpec::new` or `App::window_key`; defaults to `"main"` for
+    /// `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }
@@ -273,7 +275,8 @@ impl WindowFocusEvent {
         self.at
     }
 
-    /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
+    /// The window's key (`WindowSpec::new` or `App::window_key`; defaults to `"main"` for
+    /// `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }

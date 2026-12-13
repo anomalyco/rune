@@ -166,6 +166,7 @@ pub(super) fn run(
         wall_start,
         tick_dur,
     )?;
+    super::signal_process_headless_ready();
 
     loop {
         if stop_flag.load(Ordering::Acquire) || pool.exited() || all_windows_finished(&pool) {

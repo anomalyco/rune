@@ -18,6 +18,8 @@ Build options (shared by `build` and `run`):
   -F, --features <a,b>            Extra Cargo features (repeatable or comma-separated)
   --no-default-features           Pass --no-default-features to Cargo
   --release                       Build native libraries in release profile
+  --keep-debug-symbols            Keep DWARF debug symbols in the packaged .so instead of
+                                  stripping the staged copy with llvm-strip --strip-debug
   --compress-native-libs          Deflate lib/<abi>/*.so and classes*.dex (level 9) and set
                                   android:extractNativeLibs=\"true\" if omitted (opt-in)
   --minify                        Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
@@ -66,6 +68,7 @@ pub struct AndroidBuildArgs {
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub release: bool,
+    pub keep_debug_symbols: bool,
     pub compress_native_libs: bool,
     pub minify: bool,
     pub compact: bool,
@@ -158,6 +161,10 @@ fn parse_build_or_run(args: &[String], is_run: bool) -> Result<Command, CliError
             "--release" => {
                 reject_inline(flag, inline)?;
                 build.release = true;
+            }
+            "--keep-debug-symbols" => {
+                reject_inline(flag, inline)?;
+                build.keep_debug_symbols = true;
             }
             "--compress-native-libs" => {
                 reject_inline(flag, inline)?;

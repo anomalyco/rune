@@ -33,7 +33,8 @@ pub(crate) struct PendingIsland {
     pub(super) late_font_urls: Vec<String>,
     pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(super) on_ready: Option<OnWindow>,
-    /// `App::on_frame_encoded` of an island made from its own `App`.
+    /// `App::on_frame_encoded` (independent `App` island) or `WebIsland::on_frame_encoded`
+    /// (shared-state sibling island).
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     pub(super) shared: Arc<SharedCore>,
@@ -181,12 +182,20 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
         island.on_frame_drawn.take().map(|f| f as crate::frame::encoded::OnFrameDrawn<S>);
+    let on_frame_encoded = island.take_frame_encoded();
     let redraw_key = island.redraw_key.take();
     let shared_for_app = shared.clone();
     let spec_fonts = defaults.fonts;
     let start: StartFn = Box::new(move |_fonts, viewport, env, wake, live_wake| {
-        let sibling = SharedIslandRuntime::new_sibling(state, defaults, &island, viewport, env, live_wake)
-            .with_redraw_key(redraw_key);
+        let (sibling, observability) = SharedIslandRuntime::start_sibling(
+            state,
+            defaults,
+            &mut island,
+            viewport,
+            env,
+            live_wake,
+            redraw_key,
+        );
         let dummy_shared = Arc::new(crate::app::Shared::<()>::default());
         let menus = crate::native_menu::MenuGuard::attach(&dummy_shared, false);
         let shortcuts = crate::shortcuts::Guard::attach(&dummy_shared, wake, false, false);
@@ -200,7 +209,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
             menus,
             shortcuts,
             fonts: spec_fonts,
-            observability: crate::frame::stage::new_host_observability(Default::default(), None),
+            observability,
             prewarm_shaders: Vec::new(),
         }
     });
@@ -226,7 +235,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         late_font_urls: Vec::new(),
         on_demand_fonts: Vec::new(),
         on_ready,
-        on_frame_encoded: None,
+        on_frame_encoded,
         on_gpu_fallback: None,
         shared,
         independent_shared: false,
@@ -259,9 +268,10 @@ pub fn mount_island<S: 'static>(
     app.canvas_id = Some(canvas_id.clone());
     app.full_viewport = false;
     app.web_document = false;
+    let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
     let pending = pending_from_app(
-        canvas_id.clone(),
         canvas_id,
+        window_key,
         app,
         island_handle.inner.clone(),
         true,

@@ -139,6 +139,7 @@ impl HostedWindow {
             shortcuts,
             menus,
             transparent,
+            cpu_first: crate::CpuFirst::Auto,
             resize_anchor: spec.resize_anchor,
             app_options: spec.options,
             keep_running: spec.keep_running,

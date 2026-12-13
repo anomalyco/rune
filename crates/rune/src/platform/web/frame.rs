@@ -625,10 +625,15 @@ impl FrameHost for WebFrameHost<'_> {
             }
             page_fonts::share_later(self.r.fonts, self.r.shared.clone());
             let proxy = self.proxy.clone();
-            full_faces::fetch(std::mem::take(&mut self.r.late_fonts), !self.r.document, move || {
-                proxy.send_event(Wake::App).ok();
-                proxy.send_event(Wake::Islands).ok();
-            });
+            full_faces::fetch(
+                std::mem::take(&mut self.r.late_fonts),
+                !self.r.document,
+                Some(self.r.window_key.clone()),
+                move || {
+                    proxy.send_event(Wake::App).ok();
+                    proxy.send_event(Wake::Islands).ok();
+                },
+            );
         }
         if self.drawn {
             self.r.publish_frame_gpu_snapshots_if_enabled();

@@ -90,6 +90,9 @@ pub(crate) type OnWindow = Box<dyn FnMut(&crate::WindowHandle)>;
 /// `App::on_display_close`'s hook, run once on the UI thread before the event loop drops windows
 /// and closes the native display connection.
 pub(crate) type OnDisplayClose = Box<dyn FnOnce()>;
+/// Default key identifying an app's primary window when [`App::window_key`] is unset.
+pub(crate) const DEFAULT_WINDOW_KEY: &str = "main";
+
 /// `App::on_displays`'s hook, run on the UI thread whenever connected displays change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Display])>;
@@ -221,6 +224,7 @@ pub struct App<S: 'static> {
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
+    pub(crate) window_key: Option<String>,
     pub(crate) canvas_id: Option<String>,
     pub(crate) full_viewport: bool,
     pub(crate) fit_content_height: bool,
@@ -366,6 +370,7 @@ impl<S: 'static> App<S> {
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),
+            window_key: None,
             canvas_id: None,
             full_viewport: false,
             fit_content_height: false,
@@ -408,6 +413,11 @@ impl<S: 'static> App<S> {
     /// Equivalent to `App::new(spec).init(init)`.
     pub fn new_with(spec: AppSpec<S>, init: impl FnOnce() -> S + 'static) -> Self {
         Self::new(spec).init(init)
+    }
+
+    /// Resolved key for this app's primary window (`App::window_key`, defaulting to `"main"`).
+    pub(crate) fn primary_window_key(&self) -> &str {
+        self.window_key.as_deref().unwrap_or(DEFAULT_WINDOW_KEY)
     }
 
     /// Adds a transparent overlay with its own state, hidden until `OverlayHandle::show`.

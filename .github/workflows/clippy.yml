@@ -47,3 +47,5 @@ jobs:
           cargo clippy --locked -p rune-psychoscript --no-default-features --features runtime,serde --tests --no-deps -- -D warnings
           cargo clippy --locked -p rune-psychoscript --no-default-features --features compiler --all-targets --no-deps -- -D warnings
           cargo clippy --locked -p rune-psychoscript --all-features --all-targets --no-deps -- -D warnings
+      - name: Clippy rune-update
+        run: cargo clippy --locked -p rune-update --all-features --all-targets --no-deps -- -D warnings

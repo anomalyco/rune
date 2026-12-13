@@ -12,6 +12,7 @@ Options:
   --rev <rev>         Pin a specific Rune git revision (defaults to upstream `dev`)
   --git <url>         Use a custom Rune git URL or mirror
   --path <rune-dir>   Depend on a local Rune checkout instead of git
+  --android           Also scaffold Android entry point (`src/lib.rs`, `AndroidManifest.xml`, cdylib)
   --force             Write into a non-empty target directory
   --no-git            Do not run `git init` in the new project
   --no-lockfile       Do not run `cargo generate-lockfile` after creating the project

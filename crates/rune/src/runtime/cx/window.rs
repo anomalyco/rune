@@ -56,8 +56,9 @@ impl CxCore {
 impl<S> Cx<S> {
     /// The key of the window this view is building for: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`WindowHandle::key`](crate::WindowHandle::key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`WindowHandle::key`](crate::WindowHandle::key) and
     /// [`FrameEncoded::window`](crate::FrameEncoded::window)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///

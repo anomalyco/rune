@@ -247,8 +247,9 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
     panic_hook::install();
     if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
         let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
+        let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
         let control = crate::app::IslandControl::new(canvas_id.clone());
-        let pending = islands::pending_from_app(canvas_id.clone(), canvas_id, app, control, true)?;
+        let pending = islands::pending_from_app(canvas_id, window_key, app, control, true)?;
         if let Ok(res) = page::try_attach_island(pending) {
             return res;
         }

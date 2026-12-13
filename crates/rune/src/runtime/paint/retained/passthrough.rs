@@ -64,8 +64,8 @@ impl RuntimeCore {
     }
 
     /// Pre-paint check for whether `vp_idx`'s attached declarative `scroll_chrome` cannot certify
-    /// on this frame (e.g. unrevealed `Phase::Hidden` overlay bar on an overflowing viewport,
-    /// mid-fade animation, non-native style, 2-axis `scroll-bar-x` twin, or user `on_scroll_offset`).
+    /// on this frame (sharing the exact structural and ancestor checks of
+    /// `try_build_armed_scroll_chrome`, plus unrevealed `Phase::Hidden` overlay bars).
     ///
     /// Letting stationary scrollports skip capture up front keeps `PaintKeep`, `upload_prefix`,
     /// `loop_step`, and `ScrollBlit` completely untouched on ineligible frames.
@@ -79,28 +79,9 @@ impl RuntimeCore {
         else {
             return false;
         };
-        if vp_node.hidden()
-            || vp_node.inert()
-            || self.subtree_exiting(vp_idx)
-            || vp_node
-                .handlers
-                .get()
-                .is_some_and(|h| h.on_scroll_offset.is_some())
-        {
-            return true;
-        }
-        let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
+        let Some((snap, _)) = self.precheck_scroll_chrome_open(vp_idx, driver.as_ref()) else {
             return true;
         };
-        if st.slack.height().abs() > 1e-5 {
-            return true;
-        }
-        let Some(snap) = driver.snapshot_vertical_native(self.now_clock()) else {
-            return true;
-        };
-        if self.scroll_chrome_animating(vp_idx) {
-            return true;
-        }
         if !snap.visible {
             let sp = &snap.spec;
             let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
@@ -109,24 +90,35 @@ impl RuntimeCore {
                 return true;
             }
         }
-        if let Some(outer_idx) = vp_node.parent() {
-            let n_nodes = self.tree.nodes.len();
-            for j in (outer_idx + 1)..n_nodes {
-                if !self.is_descendant_of(j, outer_idx) {
-                    break;
-                }
-                if self.tree.nodes[j].parent() == Some(outer_idx)
-                    && self.tree.nodes[j].key.as_deref() == Some("scroll-bar-x")
-                {
-                    return true;
-                }
-            }
-        }
         false
     }
 
-    /// Routes an ineligible stationary scrollport directly to a zero-feedback pass-through
-    /// `CapturedLayer::Fallback` before capture opens, returning `true` when handled.
+    /// Pre-paint check for whether `vp_idx`'s scroll threshold observers cannot be certified at the
+    /// live scroll offset (passing `None` for `require_unpinned` so sticky bounds evaluate at
+    /// `st.offset` rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
+    /// eligibility is already checked in `detect_subtree_traits`).
+    fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
+        let node = &self.tree.nodes[vp_idx];
+        let Some(sc) = node.scroll else {
+            return false;
+        };
+        let Some(st) = self.scroll.scrolls.get(&node.id) else {
+            return true;
+        };
+        if st.laid().is_some()
+            || st.slack.height() != 0.0
+            || st.slack.moving()
+            || (sc.stick_bottom && st.pinned())
+        {
+            return true;
+        }
+        self.compute_viewport_threshold_bounds_at(vp_idx, st.max, st.offset, None)
+            .is_err()
+    }
+
+    /// Routes an ineligible stationary scrollport directly to a zero-overscan pass-through
+    /// `CapturedLayer::Fallback` (`BASE_CAPTURE_SLOT = 0`) before capture opens, returning `true`
+    /// when handled.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_passthrough_ineligible_scrollport_open(
         &mut self,
@@ -136,26 +128,43 @@ impl RuntimeCore {
         has_pose_blocking_descendants: bool,
         layer_depth: usize,
         duplicate_id: bool,
+        detected: LayerTraits,
+        early_fallback: Option<FallbackReason>,
+        has_baked: bool,
     ) -> bool {
         let forced_retry = self
             .paint
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
+        let scroll_delta_zero = early_fallback.is_none()
+            || self
+                .paint
+                .present
+                .as_deref()
+                .is_none_or(|b| b.fallback_pose_for(spec).scroll_delta == Vec2::ZERO);
         if !stationary_scrollport
+            || has_baked
+            || !scroll_delta_zero
             || !self.retained_presenter_scroll_idle(spec)
-            || !(forced_retry
+            || !(early_fallback.is_some()
+                || forced_retry
                 || has_pose_blocking_descendants
                 || layer_depth > 0
-                || self.scroll_chrome_blocks_open(node_index))
+                || self.scroll_chrome_blocks_open(node_index)
+                || self.scroll_threshold_blocks_open(node_index))
         {
             return false;
         }
+        let (traits, reason) = match early_fallback {
+            Some(reason) => (detected, reason),
+            None => (LayerTraits::SUPPORTED_2D, FallbackReason::StickyOverlap),
+        };
         let bridge = self.ensure_present_bridge(false);
         bridge.frame_captures.push(CapturedLayer::Fallback {
             id: spec.id,
-            traits: LayerTraits::SUPPORTED_2D,
-            reason: FallbackReason::StickyOverlap,
+            traits,
+            reason,
             pose: IDENTITY_FALLBACK_POSE,
             duplicate_id,
         });
