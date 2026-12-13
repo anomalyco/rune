@@ -1,0 +1,1 @@
+- **iOS VoiceOver inline links & icons in prose containers:** preserved full spoken text, `STATIC_TEXT` traits, custom actions (`El::a11y_action`), and trailing inline links and named inline icons (`InlineIcon::label`) on prose elements with `paragraph`, `blockquote`, `note`, `status`, `heading`, and `label` roles without double-reading structural containers.
