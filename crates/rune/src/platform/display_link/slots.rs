@@ -97,8 +97,8 @@ impl DisplayLink {
         if rebuild_link {
             let rebuild_ok = pacing.rebuild_inner(window, false);
             if !rebuild_ok {
-                *slot = None;
                 let _ = pacing.core.take_urgent();
+                *slot = None;
             }
             return resolve_watchdog_rebuild_opportunity(opp, rebuild_ok);
         }
