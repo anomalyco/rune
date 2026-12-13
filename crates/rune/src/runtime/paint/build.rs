@@ -501,7 +501,10 @@ impl RuntimeCore {
                 let mut frac_applied = false;
                 let motion = if exact_snap
                     && unscaled
-                    && !is_flight
+                    // A launch, unlike a matched flight, uses its own layout. Snap its resting
+                    // frame on the children's scroll grid: a 1/64 px disagreement at a half
+                    // pixel can move a centred child's rounded baseline by a whole pixel.
+                    && (!is_flight || (flight_dest.is_none() && has_children && pixel_snap::frames(&n.vis)))
                     && n.above.is_none()
                     && let (Some(rest_key), Some((exact_rest, rest_y64))) = (rest, self.scene.exact_rest_with_y_f64(n.id))
                 {
