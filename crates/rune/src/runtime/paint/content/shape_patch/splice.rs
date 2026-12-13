@@ -4,6 +4,7 @@
 use std::iter::repeat_n;
 
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
+use crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind;
 
 use super::*;
 
@@ -321,7 +322,7 @@ impl RuntimeCore {
                         return false;
                     }
                     match &kd.kind {
-                        crate::runtime::paint::cycle::dot_cycle::KeptDotKind::Gpu(g) => {
+                        KeptDotKind::Gpu(g) => {
                             let dc_start = g.slot.first_inst;
                             let dc_end = dc_start.saturating_add(g.slot.count);
                             if old_len == 0 {
@@ -330,7 +331,7 @@ impl RuntimeCore {
                                 base_start < dc_end && dc_start < base_end
                             }
                         }
-                        crate::runtime::paint::cycle::dot_cycle::KeptDotKind::Ca(cand) => {
+                        KeptDotKind::Ca(cand) => {
                             old_len > 0
                                 && base_start < cand.after_instance
                                 && cand.after_instance < base_end
@@ -496,13 +497,13 @@ impl RuntimeCore {
                                 continue;
                             }
                             match &mut kd.kind {
-                                crate::runtime::paint::cycle::dot_cycle::KeptDotKind::Gpu(g) => {
+                                KeptDotKind::Gpu(g) => {
                                     if g.slot.first_inst >= p.base_end {
                                         g.slot.first_inst =
                                             (g.slot.first_inst as isize + delta) as usize;
                                     }
                                 }
-                                crate::runtime::paint::cycle::dot_cycle::KeptDotKind::Ca(cand) => {
+                                KeptDotKind::Ca(cand) => {
                                     if cand.after_instance >= p.base_end {
                                         cand.after_instance =
                                             (cand.after_instance as isize + delta) as usize;
