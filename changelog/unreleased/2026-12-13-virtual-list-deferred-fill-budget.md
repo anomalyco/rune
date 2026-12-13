@@ -1,0 +1,1 @@
+- Keep the full per-frame overscan fill budget (`INDEXED_BUDGET`, scaled up for large configured overscans) active while a virtual list's deferred overscan fill is still completing, reserving `INDEXED_PACED_BUDGET` strictly for already-settled steady-state scroll lookahead.
