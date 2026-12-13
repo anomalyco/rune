@@ -581,11 +581,12 @@ impl<S: 'static> WindowSpec<S> {
         /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on Android and the web.
         ///
         /// On Apple `CAMetalLayer` (iOS and macOS), `.frame_latency(1)` configures double-buffering
-        /// (`maximumDrawableCount = 2`), where Core Animation holds the front drawable across
-        /// display scanout past the next vsync boundary—halving continuous animation and scrolling
-        /// presentation rate (60 Hz on 120 Hz ProMotion displays, 30 Hz on 60 Hz displays). Keep
-        /// `.frame_latency(2)` (the default, 3 drawables) for smooth continuous animation or
-        /// scrolling, and reserve `.frame_latency(1)` for static or rarely-animating surfaces.
+        /// (`maximumDrawableCount = 2`). Under sustained drawable contention during continuous
+        /// animation or scrolling, Core Animation holds the front drawable across display scanout
+        /// past the next vsync boundary, which can halve presentation rate (for example, 60 Hz on a
+        /// 120 Hz ProMotion display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3
+        /// drawables) for smooth continuous animation or scrolling, and reserve `.frame_latency(1)`
+        /// for static or rarely-animating surfaces.
         /// Applied at surface creation rather than live.
         ///
         /// ```no_run
