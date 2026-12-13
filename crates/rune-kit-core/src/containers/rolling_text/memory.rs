@@ -72,7 +72,11 @@ impl Wheel {
 
     fn retarget(&self, digit: u8, trend: i32, delay: f32, reduced: bool) -> Self {
         if reduced {
-            return Self::new(digit);
+            // A face's layout position is relative to the same base for its
+            // lifetime. Changing the base would animate the face inside a
+            // reel whose offset just snapped to rest.
+            let painted = (i64::from(digit) - self.base) as f32;
+            return Self { base: self.base, painted, ..Self::new(digit) };
         }
         let mut next = self.clone();
         let mut target = wheel::roll_target(self.target, i64::from(digit), trend);

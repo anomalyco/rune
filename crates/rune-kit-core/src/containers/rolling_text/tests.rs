@@ -360,6 +360,28 @@ fn memory_isolates_same_key_across_runtimes_on_one_thread() {
     assert_eq!((wb2.base, wb2.target, wb2.moved, wb2.rolls), (5, 6, 1, 1));
 }
 
+#[test]
+fn reducing_motion_does_not_move_the_face_inside_a_settled_reel() {
+    fn view(s: &(&'static str, bool), _: &mut rune::Cx<(&'static str, bool)>) -> El {
+        let k = Kit::neutral(true);
+        rune::row().child(RollingText::new("count", s.0).reduced_motion(s.1).build(&k))
+    }
+    let mut rt = rune::Runtime::new(("15", false), view, (240.0, 80.0), rune::Env::new(true, 2.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|s, _| s.0 = "16");
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+    }
+    rt.update(|s, _| *s = ("26", true));
+    for _ in 0..60 {
+        rt.frame(1.0 / 120.0);
+        let nodes = rt.elements();
+        let y = |key: &str| nodes.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect[1];
+        assert!((y("count.2.t.6") - y("count.2.r")).abs() < 0.01);
+    }
+}
+
 /// Repeatedly retarget faster than a wheel can settle. Every slot must keep
 /// painting digits, even when no recent destination is on screen any more.
 #[test]
