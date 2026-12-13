@@ -4,9 +4,9 @@
 //! the NDK's own `clang`, `llvm-nm`, `llvm-readelf`, and optional `llvm-strip`.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::CliError;
@@ -249,19 +249,27 @@ pub struct StagedSo {
 
 /// Returns a build note when an unstripped `.so` exceeds [`OVERSIZED_UNSTRIPPED_SO_BYTES`]
 /// and `keep_debug_symbols` is `false`.
+///
+/// `was_stripped` reflects whether DWARF sections were actually stripped from the staged APK copy
+/// (as opposed to falling back to packaging the unstripped `.so` when `llvm-strip` is unavailable
+/// or fails).
 pub fn oversized_unstripped_so_note(
     so_path: &Path,
     unstripped_bytes: u64,
     keep_debug_symbols: bool,
+    was_stripped: bool,
 ) -> Option<String> {
     if keep_debug_symbols || unstripped_bytes <= OVERSIZED_UNSTRIPPED_SO_BYTES {
         return None;
     }
     let mib = unstripped_bytes as f64 / (1024.0 * 1024.0);
+    let summary = if was_stripped {
+        "before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication"
+    } else {
+        "and was packaged unstripped because `llvm-strip` was unavailable or failed. To shrink both target/ and the packaged APK while keeping app file:line host symbolication"
+    };
     Some(format!(
-        "note: {} is {:.1} MiB before stripping (debug symbols are stripped from the packaged APK \
-while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage \
-and link time while keeping app file:line host symbolication, add to Cargo.toml:\n\
+        "note: {} is {:.1} MiB {summary}, add to Cargo.toml:\n\
 \n\
 [profile.dev]\n\
 debug = \"line-tables-only\"\n\
@@ -331,13 +339,11 @@ where
         });
     }
 
-    let oversized_note =
-        oversized_unstripped_so_note(so_path, unstripped_bytes, keep_debug_symbols);
-
-    if so_path == staged_path {
+    if paths_alias_same_file(so_path, staged_path) {
         return Err(error_fmt(format_args!(
-            "refusing to strip {} in-place; staged output path must differ from source",
-            so_path.display()
+            "refusing to strip {} in-place; staged output path {} aliases source",
+            so_path.display(),
+            staged_path.display()
         )));
     }
 
@@ -351,7 +357,7 @@ where
                 "warning: `llvm-strip` not found in Android NDK toolchain; packaging unstripped {}",
                 so_path.display()
             )),
-            oversized_note,
+            oversized_note: oversized_unstripped_so_note(so_path, unstripped_bytes, false, false),
         });
     };
 
@@ -362,6 +368,13 @@ where
                 parent.display()
             ))
         })?;
+    }
+    if paths_alias_same_file(so_path, staged_path) {
+        return Err(error_fmt(format_args!(
+            "refusing to strip {} in-place; staged output path {} aliases source",
+            so_path.display(),
+            staged_path.display()
+        )));
     }
     fs::remove_file(staged_path).ok();
 
@@ -379,7 +392,7 @@ where
                 packaged_bytes: staged_meta.len(),
                 stripped: true,
                 warning: None,
-                oversized_note,
+                oversized_note: oversized_unstripped_so_note(so_path, unstripped_bytes, false, true),
             }),
             Ok(_) | Err(_) => {
                 fs::remove_file(staged_path).ok();
@@ -393,7 +406,12 @@ where
                         staged_path.display(),
                         so_path.display()
                     )),
-                    oversized_note,
+                    oversized_note: oversized_unstripped_so_note(
+                        so_path,
+                        unstripped_bytes,
+                        false,
+                        false,
+                    ),
                 })
             }
         },
@@ -409,10 +427,69 @@ where
                     so_path.display(),
                     so_path.display()
                 )),
-                oversized_note,
+                oversized_note: oversized_unstripped_so_note(
+                    so_path,
+                    unstripped_bytes,
+                    false,
+                    false,
+                ),
             })
         }
     }
+}
+
+/// Resolves `path` to a canonicalized path even when the leaf file (or trailing directories)
+/// does not exist yet: canonicalizes `path` directly if it exists, otherwise folds `.`/`..`
+/// against the current directory and canonicalizes the deepest existing ancestor.
+fn resolve_path_for_alias_check(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return Some(canon);
+    }
+    let mut cur = normalized.as_path();
+    let mut tail: Vec<&OsStr> = Vec::new();
+    while let Some(name) = cur.file_name() {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        tail.push(name);
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn paths_alias_same_file(so_path: &Path, staged_path: &Path) -> bool {
+    if so_path == staged_path {
+        return true;
+    }
+    let Ok(canon_so) = fs::canonicalize(so_path) else {
+        return false;
+    };
+    resolve_path_for_alias_check(staged_path).is_some_and(|canon_staged| canon_staged == canon_so)
 }
 
 fn resolve_ndk_lib<R>(

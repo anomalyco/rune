@@ -822,13 +822,32 @@ fn stage_packaged_so_strips_staged_copy_leaves_target_untouched_and_falls_back_c
     assert!(fail_warn.contains("warning:"));
     assert!(fail_warn.contains("packaging unstripped"));
 
-    // 5. Refuses in-place stripping if staged_path == so_path.
-    assert!(
-        stage_packaged_so_with(&target_so, &target_so, false, Some(&strip_bin), &mut |_, _| {
-            Ok(String::new())
-        })
-        .is_err()
-    );
+    // 5. Refuses in-place stripping if staged_path equals or aliases so_path (dot/parent/symlink)
+    //    without touching or deleting the original target/ library.
+    let dot_alias = target_so.parent().unwrap().join(".").join("libdemo.so");
+    let parent_alias = target_so.parent().unwrap().join("../debug/libdemo.so");
+    for alias in [&target_so, &dot_alias, &parent_alias] {
+        assert!(
+            stage_packaged_so_with(&target_so, alias, false, Some(&strip_bin), &mut |_, _| {
+                panic!("runner must not run when staged_path aliases source")
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&target_so).unwrap(), original_bytes);
+    }
+    #[cfg(unix)]
+    {
+        let symlink_so = tmp.path().join("work/stripped/x86_64/link-to-target.so");
+        fs::create_dir_all(symlink_so.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target_so, &symlink_so).unwrap();
+        assert!(
+            stage_packaged_so_with(&target_so, &symlink_so, false, Some(&strip_bin), &mut |_, _| {
+                panic!("runner must not run when staged_path symlinks to source")
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&target_so).unwrap(), original_bytes);
+    }
 }
 
 #[test]
@@ -836,16 +855,35 @@ fn oversized_unstripped_so_note_triggers_above_250_mib_and_respects_keep_debug_s
     let so = Path::new("target/x86_64-linux-android/debug/libdemo.so");
     assert_eq!(OVERSIZED_UNSTRIPPED_SO_BYTES, 250 * 1024 * 1024);
 
-    assert!(oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES, false).is_none());
-    assert!(oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, true).is_none());
+    assert!(oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES, false, true).is_none());
+    assert!(oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES, false, false).is_none());
+    assert!(
+        oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, true, true).is_none()
+    );
+    assert!(
+        oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, true, false).is_none()
+    );
 
-    let note = oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, false)
-        .expect("expected oversized .so note above 250 MiB");
-    assert!(note.starts_with("note:"));
-    assert!(note.contains("[profile.dev]"));
-    assert!(note.contains(r#"debug = "line-tables-only""#));
-    assert!(note.contains(r#"[profile.dev.package."*"]"#));
-    assert!(note.contains("debug = false"));
+    let stripped_note =
+        oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, false, true)
+            .expect("expected oversized .so note above 250 MiB when stripped");
+    assert!(stripped_note.starts_with("note:"));
+    assert!(stripped_note.contains("stripped from the packaged APK"));
+    assert!(stripped_note.contains("[profile.dev]"));
+    assert!(stripped_note.contains(r#"debug = "line-tables-only""#));
+    assert!(stripped_note.contains(r#"[profile.dev.package."*"]"#));
+    assert!(stripped_note.contains("debug = false"));
+
+    let fallback_note =
+        oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, false, false)
+            .expect("expected oversized .so note above 250 MiB on unstripped fallback");
+    assert!(fallback_note.starts_with("note:"));
+    assert!(fallback_note.contains("packaged unstripped"));
+    assert!(!fallback_note.contains("stripped from the packaged APK"));
+    assert!(fallback_note.contains("[profile.dev]"));
+    assert!(fallback_note.contains(r#"debug = "line-tables-only""#));
+    assert!(fallback_note.contains(r#"[profile.dev.package."*"]"#));
+    assert!(fallback_note.contains("debug = false"));
 }
 
 #[test]

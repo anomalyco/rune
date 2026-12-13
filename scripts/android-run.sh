@@ -298,10 +298,11 @@ UNSTRIPPED_SO_BYTES="$(wc -c < "$SO_PATH" | tr -d '[:space:]')"
 if [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
   cp "$SO_PATH" "$STAGED_SO"
 else
+  WAS_STRIPPED=0
   LLVM_STRIP="$NDK_BIN/llvm-strip"
   if [ -x "$LLVM_STRIP" ]; then
     if "$LLVM_STRIP" --strip-debug -o "$STAGED_SO" "$SO_PATH" && [ -f "$STAGED_SO" ]; then
-      :
+      WAS_STRIPPED=1
     else
       rm -f "$STAGED_SO"
       echo "warning: llvm-strip --strip-debug failed for $SO_PATH; packaging unstripped $SO_PATH" >&2
@@ -313,8 +314,13 @@ else
   fi
   if [ "$UNSTRIPPED_SO_BYTES" -gt "$OVERSIZED_UNSTRIPPED_SO_BYTES" ]; then
     UNSTRIPPED_MIB="$((UNSTRIPPED_SO_BYTES / (1024 * 1024)))"
+    if [ "$WAS_STRIPPED" -eq 1 ]; then
+      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication"
+    else
+      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both target/ and the packaged APK while keeping app file:line host symbolication"
+    fi
     cat >&2 <<EOF
-note: $SO_PATH is ${UNSTRIPPED_MIB} MiB before stripping (debug symbols are stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication, add to Cargo.toml:
+note: $SO_PATH is ${UNSTRIPPED_MIB} MiB ${OVERSIZED_SUMMARY}, add to Cargo.toml:
 
 [profile.dev]
 debug = "line-tables-only"
