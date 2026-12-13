@@ -326,7 +326,7 @@ struct ComboboxCore {
     search_placeholder: Option<String>,
     search_label: Option<String>,
     empty: String,
-    width: f32,
+    width: Option<f32>,
     fill: bool,
     menu_width: MenuWidth,
     max_height: f32,
@@ -350,7 +350,7 @@ impl ComboboxCore {
             key, state: state.clone(), options: Rc::from(options), filter: ComboboxFilter::BuiltIn,
             current: None, current_label: None, multiple: false, close_on_choose: None,
             selected: Vec::new(), selected_labels: None, placeholder: String::new(),
-            search_placeholder: None, search_label: None, empty: "No results".into(), width: 280.0,
+            search_placeholder: None, search_label: None, empty: "No results".into(), width: None,
             fill: false, menu_width: MenuWidth::default(), max_height: 192.0,
             placement: Placement::BottomStart, trigger: None, footer: None, show_check: true,
             leading: None, trailing: None, render_option: None, disabled: false,
@@ -372,14 +372,22 @@ impl ComboboxCore {
         }
     }
 
+    fn fills_trigger(&self, k: &Kit) -> bool {
+        self.fill || (self.trigger.is_none() && self.width.is_none() && k.fill_fields())
+    }
+
+    fn resolved_width(&self) -> f32 {
+        self.width.unwrap_or(280.0)
+    }
+
     fn multi_trigger(&self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         build_multi_trigger(
             MultiTriggerSpec {
                 key: &self.key,
                 open: self.state.is_open(),
                 disabled: self.disabled,
-                fill: self.fill,
-                width: self.width,
+                fill: self.fills_trigger(k),
+                width: self.resolved_width(),
                 label: self.label.as_deref(),
                 placeholder: &self.placeholder,
                 current_label: self.current_label.as_deref(),
@@ -403,14 +411,19 @@ impl ComboboxCore {
                     self.current.as_deref(),
                     self.current_label.as_deref(),
                 );
-                let s = Select::new::<&str>(format!("{}-value", self.key), &[])
+                let mut s = Select::new::<&str>(format!("{}-value", self.key), &[])
                     .current(trigger_label)
                     .placeholder(self.placeholder.clone())
                     .label(name)
                     .appearance(SelectAppearance::Field)
-                    .width(self.width)
                     .disabled(self.disabled);
-                (if self.fill { s.fill() } else { s }).trigger(k)
+                if let Some(w) = self.width {
+                    s = s.width(w);
+                }
+                if self.fills_trigger(k) {
+                    s = s.fill();
+                }
+                s.trigger(k)
             }
         };
         if !self.disabled {
@@ -424,15 +437,27 @@ impl ComboboxCore {
         trigger
     }
 
-    fn build_open_popover(self, k: &Kit, trigger: Option<El>, bind: &dyn ComboboxBind) -> Popover {
+    fn build_open_popover(
+        self,
+        k: &Kit,
+        trigger: Option<El>,
+        has_custom_trigger: bool,
+        bind: &dyn ComboboxBind,
+    ) -> Popover {
         let close_on_choose = self.should_close_on_choose();
         let name = self.label.unwrap_or(self.placeholder);
-        let menu_w = if self.menu_width.fixed.is_none() && self.menu_width.match_trigger {
+        let fallback_width = self.resolved_width();
+        let menu_width = if !has_custom_trigger && self.width.is_none() && k.fill_fields() {
+            self.menu_width.match_trigger()
+        } else {
+            self.menu_width
+        };
+        let menu_w = if menu_width.fixed.is_none() && menu_width.match_trigger {
             let value_key = trigger_key(&[self.key.as_str(), "-value"].concat());
             let anchor_key = trigger_key(&self.key);
-            self.menu_width.resolve_fixed(Some((&value_key, &anchor_key)), self.width, 280.0)
+            menu_width.resolve_fixed(Some((&value_key, &anchor_key)), fallback_width, 280.0)
         } else {
-            self.menu_width.resolve_fixed(None, self.width, 280.0)
+            menu_width.resolve_fixed(None, fallback_width, 280.0)
         };
         let mut popover = Popover::new(&self.key)
             .label(name.clone())
@@ -523,25 +548,28 @@ impl ComboboxCore {
 
     fn build_trigger(mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let open = self.state.is_open() && !self.disabled;
+        let fill = self.fills_trigger(k);
         let trigger = self.make_trigger(k, bind);
         let anchor = anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(open)));
-        if self.fill { anchor.w_full().shrink() } else { anchor }
+        if fill { anchor.w_full().shrink() } else { anchor }
     }
 
     fn build_overlay(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) {
         if !self.state.is_open() || self.disabled {
             return;
         }
-        let _anchor = self.build_open_popover(k, None, bind).build(k, layer);
+        let has_custom_trigger = self.trigger.is_some();
+        let _anchor = self.build_open_popover(k, None, has_custom_trigger, bind).build(k, layer);
     }
 
     fn build(mut self, k: &Kit, layer: &mut Vec<El>, bind: &dyn ComboboxBind) -> El {
-        let fill = self.fill;
+        let has_custom_trigger = self.trigger.is_some();
+        let fill = self.fills_trigger(k);
         let trigger = self.make_trigger(k, bind);
         let anchor = if !self.state.is_open() || self.disabled {
             anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false)))
         } else {
-            self.build_open_popover(k, Some(trigger), bind).build(k, layer)
+            self.build_open_popover(k, Some(trigger), has_custom_trigger, bind).build(k, layer)
         };
         if fill { anchor.w_full().shrink() } else { anchor }
     }
@@ -624,8 +652,9 @@ impl<S: 'static> Combobox<S> {
         /// Optional status or warning footer pinned below a hairline divider beneath the scrolling
         /// result list inside the open popover.
         [some] footer(footer: El) => core.footer;
-        /// The popover's width, 280 by default; a custom trigger keeps its own.
-        [set] width(width: f32) => core.width;
+        /// The popover and default trigger width in points (default 280, or full parent width
+        /// when [`Kit::fill_fields`] is `true`); a custom trigger keeps its own.
+        [some] width(width: f32) => core.width;
         /// Makes the trigger anchor (and default field trigger) fill its parent's width instead of
         /// using [`Self::width`] (taking precedence regardless of call order), shrinking inside a
         /// horizontal row beside a label (matching [`Select::fill`]).

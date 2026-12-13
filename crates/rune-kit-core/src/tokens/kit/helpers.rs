@@ -23,6 +23,36 @@ impl Kit {
         k
     }
 
+    /// Whether form controls whose built-in default width is 280 pt
+    /// ([`TextInput`](crate::TextInput), [`TextArea`](crate::TextArea),
+    /// [`Select`](crate::Select) with [`SelectAppearance::Field`](crate::SelectAppearance::Field),
+    /// and [`Combobox`](crate::Combobox)) fill their parent width when no explicit `.width(...)`
+    /// is set on the control.
+    ///
+    /// Off (`false`) by default so standalone fields keep their 280 pt width. Use
+    /// [`Self::with_fill_fields`] to enable it for a form or app-wide.
+    #[inline]
+    pub fn fill_fields(&self) -> bool {
+        self.metrics.fill_fields
+    }
+
+    /// Returns a copy of this kit whose 280 pt-default form controls
+    /// ([`TextInput`](crate::TextInput), [`TextArea`](crate::TextArea),
+    /// [`Select`](crate::Select) with [`SelectAppearance::Field`](crate::SelectAppearance::Field),
+    /// and [`Combobox`](crate::Combobox)) default to filling their parent's width when `fill` is
+    /// `true`.
+    ///
+    /// An explicit per-control `.width(...)` still overrides this default, while
+    /// [`SelectAppearance::Inline`](crate::SelectAppearance::Inline) and compact typed fields
+    /// ([`NumberField`](crate::NumberField), [`DateField`](crate::DateField),
+    /// [`TimeField`](crate::TimeField), [`DateTimeField`](crate::DateTimeField)) keep their own
+    /// default sizing.
+    pub fn with_fill_fields(&self, fill: bool) -> Kit {
+        let mut k = self.clone();
+        k.metrics.fill_fields = fill;
+        k
+    }
+
     /// Resolves `role` to its override in [`Kit::roles`] when set, or its default [`Palette`]
     /// token in [`Kit::c`] otherwise.
     pub fn role_color(&self, role: TextRole) -> Color {

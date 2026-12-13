@@ -24,7 +24,7 @@ pub struct TextInput {
     large: bool,
     style: Option<TextStyle>,
     height: Option<f32>,
-    width: Option<f32>,
+    width: Option<Option<f32>>,
     leading: Option<Leading>,
     leading_size: Option<f32>,
     plain: bool,
@@ -52,7 +52,7 @@ impl TextInput {
             large: false,
             style: None,
             height: None,
-            width: Some(280.0),
+            width: None,
             leading: None,
             leading_size: None,
             plain: false,
@@ -100,8 +100,9 @@ impl TextInput {
         /// The box's height in points, in place of 28 (32 with [`Self::large`]) or the fit to
         /// [`Self::text_style`]. Clamped to at least the text style's line height.
         [val] height(points: f32) => height = Some(points.max(1.0));
-        /// Width in points (default 280); `None` fills the parent.
-        [set] width(w: Option<f32>) => width;
+        /// Width in points (default 280, or full parent width when [`Kit::fill_fields`] is `true`);
+        /// `None` always fills the parent.
+        [some] width(w: Option<f32>) => width;
         /// Leading static vector icon before the editor. Replaces any prior [`Self::leading`] element.
         [val] leading_icon(i: &'static Icon) => leading = Some(Leading::Icon(i));
         /// The leading icon's side in points (default 16 at the kit's [`Kit::text_scale`](crate::Kit::text_scale)).
@@ -224,7 +225,8 @@ impl TextInput {
         value = value.child(field);
         // The editor inside carries the name; the box only routes presses to it.
         let mut e = headless::TextField::textbox_container(row()).h(height).pr(m.padding_x).gap(8.0).child(value);
-        e = match self.width {
+        let width = self.width.unwrap_or_else(|| (!k.fill_fields()).then_some(280.0));
+        e = match width {
             Some(w) => e.w(w),
             None => e.w_full(),
         };

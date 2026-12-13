@@ -242,6 +242,12 @@ pub struct Metrics {
     /// Active 12/24-hour preference stored by [`Kit::with_hour_cycle`] or propagated from
     /// [`KitEnv::hour_cycle`](crate::KitEnv::hour_cycle); `None` means [`HourCycle::H24`](crate::HourCycle::H24).
     pub(crate) hour_cycle: Option<crate::HourCycle>,
+    /// Whether the 280 pt-default form controls ([`TextInput`](crate::TextInput),
+    /// [`TextArea`](crate::TextArea), [`Select`](crate::Select) with
+    /// [`SelectAppearance::Field`](crate::SelectAppearance::Field), and
+    /// [`Combobox`](crate::Combobox)) fill their parent container width when no explicit width is
+    /// set. Set by [`Kit::with_fill_fields`]; `false` by default.
+    pub(crate) fill_fields: bool,
 }
 
 impl Kit {
