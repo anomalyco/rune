@@ -134,10 +134,13 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
         2.0,
     );
     rt.set_paint_keep_strict(true);
+    rt.set_outline_gliding(false);
     // Track painted masks in source order, in the cell's moving coordinates.
     // The leading edge of the last word is the seventh and ninth letter.
-    let ink = |rt: &Runtime<StreamDoc>, row: &str| {
+    let ink = |rt: &Runtime<StreamDoc>, row: &str, breaks: [usize; 2], tick: usize| {
         let [x, y, w, h] = by_suffix(rt, row).rect;
+        let mut occupied = std::collections::HashMap::new();
+        let mut letter = 0;
         rt.instances.iter().filter_map(|g| {
             if g.params[1] != rune::render::KIND_GLYPH { return None; }
             let [gx, gy, gw, gh] = g.rect.map(|v| v / 2.0);
@@ -146,10 +149,30 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
             }
             assert!(gy + gh <= (y + h).min(g.clip[3] / 2.0) + 0.25,
                 "{row}: mask ends at {}, cell bottom {}, clip {}", gy + gh, y + h, g.clip[3] / 2.0);
+            // Compare the covered texels of neighboring words, not their
+            // enclosing rectangles (which include counters and AA skirts).
+            let word = breaks.partition_point(|&b| b <= letter);
+            let page = rt.text.atlas.page_data(g.params[2] as usize).unwrap();
+            assert!(g.radii[3] == 0.0 && !g.is_lcd_glyph());
+            let mut covered = 0;
+            for py in 0..g.rect[3] as usize {
+                let at = (g.uv[1] as usize + py) * rune::text::ATLAS_SIZE as usize + g.uv[0] as usize;
+                for px in 0..g.rect[2] as usize {
+                    if page[at + px] < 128 { continue; }
+                    let pixel = (g.rect[0].round() as i32 + px as i32, g.rect[1].round() as i32 + py as i32);
+                    if let Some(other) = occupied.insert(pixel, word) {
+                        assert_eq!(other, word, "tick {tick} {row}: words share ink at {pixel:?}");
+                    }
+                    covered += 1;
+                }
+            }
+            assert!(covered > 0, "missing glyph mask for {letter} at {tick} {row}");
+            assert!(gx + gw <= (x + w).min(g.clip[2] / 2.0) + 0.25, "right clip at {tick} {row}");
+            letter += 1;
             Some([gx - x, gy - y])
         }).collect::<Vec<_>>()
     };
-    let first = ink(&rt, "/r1/c0");
+    let first = ink(&rt, "/r1/c0", [3, 6], 0);
     assert_eq!(first.len(), 9);
     assert!(first[6][1] > first[0][1] + 25.0, "expected three lines: {first:?}");
     let mut last = [Some(first[6]), None];
@@ -165,7 +188,7 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
         if tick == 7 { push_chunk(&mut rt, "\nMore"); }
         rt.frame(1.0 / 120.0);
         for (j, (path, index, count)) in [("/r1/c0", 6, 9), ("/r2/c0", 8, 13)].into_iter().enumerate() {
-            let masks = ink(&rt, path);
+            let masks = ink(&rt, path, [[3, 6], [6, 8]][j], tick);
             if j == 1 && masks.len() < count && last[j].is_none() && tick < 24 { continue; }
             assert_eq!(masks.len(), count, "tick {tick} {path}: {masks:?}");
             let pos = masks[index];
@@ -187,6 +210,23 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
         assert_eq!(by_suffix(&rt, row).text_size.unwrap()[1], by_suffix(&rt, "/r0/c0/#0").text_size.unwrap()[1]);
     }
     assert!(!rt.animating);
+    // Narrowing retraces the bend: clear the line above before moving left.
+    rt.update(|d, tx| {
+        tx.instant();
+        d.src.truncate(d.src.find("\n| Return").unwrap());
+    });
+    for tick in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let masks = ink(&rt, "/r1/c0", [3, 6], tick);
+        assert_eq!(masks.len(), first.len(), "missing ink while narrowing at {tick}");
+        let pos = masks[6];
+        let prev = last[0].unwrap();
+        let (dx, dy) = (pos[0] - prev[0], pos[1] - prev[1]);
+        assert!(dx <= 0.55 && dy >= -0.55 && dx.hypot(dy) < 10.0,
+            "narrowing at {tick}: {prev:?} -> {pos:?}");
+        last[0] = Some(pos);
+    }
+    assert_eq!(last[0], Some(first[6]));
     eprintln!("painted word travel: {samples:?} moving samples, max steps {max_step:?} pt");
 }
 
@@ -201,7 +241,6 @@ fn a_reused_table_keeps_the_departing_wrap_until_a_mark_needs_line_boxes() {
             Markdown::new("| Item | Qty |\n|---|---|\n| red green blue yellow orange purple | 3 |\n")
                 .streaming(true).streaming_motion(true).scroll_wide(false)
                 .render(&MarkdownStyle::neutral(true).table_full_width(true))
-                .key("md")
         })))
     }
     let mut rt = Runtime::new((154.0, None), view, (640.0, 480.0), Env::new(true, 2.0));

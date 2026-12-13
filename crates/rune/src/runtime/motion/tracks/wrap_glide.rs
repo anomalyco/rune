@@ -13,6 +13,8 @@ pub(in crate::runtime) struct WrapGlide {
     from_size: [f32; 2],
     to_size: [f32; 2],
     remaining: [f32; 2],
+    from_ink: [f32; 2],
+    ink: [f32; 2],
 }
 
 impl Node {
@@ -84,6 +86,7 @@ impl MotionState {
         let start = [frame.w, frame.h];
         let size = |l: &Layout<Ink>| [l.width() / scale, text_layout::clamped_height(l, spec, scale) / scale];
         let from_size = prev.as_ref().map_or_else(|| size(source), WrapGlide::size);
+        let from_ink = prev.as_ref().map_or(from_size, WrapGlide::ink_size);
         // Equal byte lengths alone don't guarantee equal cluster boundaries.
         // Consume every source origin exactly once, starting at the last painted pose.
         let mut delta = vec![[f32::NAN; 2]; source.text_len()];
@@ -102,6 +105,7 @@ impl MotionState {
         self.wrap_glides.insert(n.id, WrapGlide {
             target: target.clone(), delta: delta.into_boxed_slice(),
             start, end, from_size, to_size: size(target), remaining: [1.0; 2],
+            from_ink, ink: [1.0; 2],
         });
     }
 }
@@ -115,7 +119,7 @@ impl WrapGlide {
         std::mem::size_of_val(&*self.delta)
     }
 
-    pub(in crate::runtime) fn sample(&mut self, frame: MRect) {
+    pub(in crate::runtime) fn sample(&mut self, frame: MRect, pad: [f32; 4]) {
         // Use each edge's own spring: a retarget can widen the column again
         // while the existing height spring is already well on its way down.
         let current = [frame.w, frame.h];
@@ -125,6 +129,26 @@ impl WrapGlide {
         };
         let (x, y) = (fraction(0), fraction(1));
         self.remaining = [x.or(y).unwrap_or(0.0), y.or(x).unwrap_or(0.0)];
+
+        // Bend around the preceding line: right before up, down before left.
+        // The two quadratics are each other's time reversal. Only borrow
+        // padding that actually fits, including on a mid-arc retarget.
+        let widening = self.end[0] >= self.start[0];
+        self.ink = std::array::from_fn(|k| {
+            let r = self.remaining[k];
+            let curved = if (k == 0) == widening { r * r } else { r * (2.0 - r) };
+            let span = self.from_ink[k] - self.to_size[k];
+            let room = current[k] + pad[k + 2] - self.to_size[k];
+            if span != 0.0 && curved * span > room {
+                (room / span).clamp(0.0, 1.0)
+            } else {
+                curved
+            }
+        });
+    }
+
+    pub(in crate::runtime) fn ink_size(&self) -> [f32; 2] {
+        std::array::from_fn(|k| self.to_size[k] + (self.from_ink[k] - self.to_size[k]) * self.ink[k])
     }
 
     pub(in crate::runtime) fn size(&self) -> [f32; 2] {
@@ -132,7 +156,7 @@ impl WrapGlide {
     }
 
     pub(in crate::runtime) fn offset(&self, at: usize) -> [f32; 2] {
-        self.delta.get(at).filter(|d| d[0].is_finite()).map_or([0.0; 2], |d| [d[0] * self.remaining[0], d[1] * self.remaining[1]])
+        self.delta.get(at).filter(|d| d[0].is_finite()).map_or([0.0; 2], |d| [d[0] * self.ink[0], d[1] * self.ink[1]])
     }
 
     pub(in crate::runtime) fn place(&self, quads: &mut [GlyphQuad], raster: f32) {

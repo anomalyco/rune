@@ -493,7 +493,8 @@ impl RuntimeCore {
             let frame = moving.then(|| scene.get(id, prop::FRAME)).flatten();
             if let Some(glide) = motion.wrap_glides.get_mut(&id) {
                 if let Some(f) = frame {
-                    glide.sample(f);
+                    let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.tables.node_inset(&tree.nodes[p]));
+                    glide.sample(f, pad);
                 } else {
                     motion.wrap_glides.remove(&id);
                 }

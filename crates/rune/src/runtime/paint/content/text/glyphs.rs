@@ -22,7 +22,8 @@ impl RuntimeCore {
         let wrap = self.motion.wrap_glides.get(&n.id);
         // Only a streaming growth edge uncovers whole lines. A nearer scroll
         // viewport clips normally, even when it contains a growing table.
-        let growing = clip[3] < leaf.y1 && n.glide_layout().is_some()
+        let ink_bottom = wrap.map_or(leaf.y1, |g| leaf.y0 + g.ink_size()[1] * s * tk);
+        let growing = clip[3] < ink_bottom && n.glide_layout().is_some()
             && n.parent().is_some_and(|p| {
                 let Some(edge) = self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom else { return false };
                 // The card mask allows one extra pixel for its border. Include
