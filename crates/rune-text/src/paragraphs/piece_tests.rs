@@ -211,11 +211,13 @@ fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometr
 
     let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let style = TextStyle::new(13.0, 400.0).mono();
-    let make = |content: &str| TextInput {
-        by_paragraph: true,
-        by_line: true,
-        ..TextInput::plain(content, &[], style)
-    };
+    fn make<'a>(content: &'a str, st: TextStyle) -> TextInput<'a> {
+        TextInput {
+            by_paragraph: true,
+            by_line: true,
+            ..TextInput::plain(content, &[], st)
+        }
+    }
     let unwrap_pl = |tl: &TextLayout| match tl {
         TextLayout::Paragraphs(p) => p.clone(),
         _ => panic!("expected ParagraphLayout"),
@@ -226,7 +228,7 @@ fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometr
         .map(|i| format!("let small_{i} = {i};"))
         .collect::<Vec<_>>()
         .join("\n");
-    let small_pl = unwrap_pl(&ts.layout_text(&make(&small_doc), false, 1.0, Some(480.0), Alignment::Start, None));
+    let small_pl = unwrap_pl(&ts.layout_text(&make(&small_doc, style), false, 1.0, Some(480.0), Alignment::Start, None));
     assert!(!small_pl.waiting(), "8-line by_line block stays eager at LAZY_MIN = 8");
     assert_eq!(small_pl.paragraphs.len(), 8);
 
@@ -238,7 +240,7 @@ fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometr
     // Prime AsciiLine once so we can verify commit shapes 0 lines for the 16-line block.
     let _ = ts.ascii_line_with(style, 1.0, false, &[]);
     let shaped_before = ts.shaped;
-    let lazy_pl = unwrap_pl(&ts.layout_text(&make(&doc16), false, 1.0, Some(480.0), Alignment::Start, None));
+    let lazy_pl = unwrap_pl(&ts.layout_text(&make(&doc16, style), false, 1.0, Some(480.0), Alignment::Start, None));
     assert!(lazy_pl.waiting(), "16-line mono by_line block must defer on commit");
     assert_eq!(
         lazy_pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
@@ -262,7 +264,7 @@ fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometr
     mixed_lines[10] = "let emoji = \"λ café\";".to_owned();
     let mixed_doc = mixed_lines.join("\n");
     let shaped_before_mixed = ts.shaped;
-    let mixed_pl = unwrap_pl(&ts.layout_text(&make(&mixed_doc), false, 1.0, Some(480.0), Alignment::Start, None));
+    let mixed_pl = unwrap_pl(&ts.layout_text(&make(&mixed_doc, style), false, 1.0, Some(480.0), Alignment::Start, None));
     assert!(mixed_pl.waiting());
     assert_eq!(
         mixed_pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
