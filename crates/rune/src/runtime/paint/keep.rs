@@ -61,7 +61,7 @@ pub(in crate::runtime) struct PaintRec {
     /// Its index less its parent's (0 for a root).
     up: u32,
     /// One past its subtree's last node.
-    end: u32,
+    pub(in crate::runtime::paint) end: u32,
     pub(in crate::runtime::paint) inst: [u32; 2],
     /// Total glyphs emitted inside this subtree.
     glyphs: u32,
