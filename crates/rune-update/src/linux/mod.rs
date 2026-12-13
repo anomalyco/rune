@@ -1,15 +1,731 @@
-//! Linux self-updater backend root (implemented in Phase C1).
+//! Parameterized Linux self-updater backend supporting unpacked user installs, writable
+//! AppImages, `.deb` (single & multi-arch), and `.rpm` installs with zero hardcoded app literals.
 
-#![forbid(unsafe_code)]
+// Workspace lints deny `unsafe_code`; narrow Linux FFI lives in `appimage`, `spawn`, and `supervisor`.
 
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
-use crate::config::UpdaterConfig;
-use crate::platform::Platform;
+use crate::engine::UpdateEngine;
+use crate::feed::{Feed, FeedCandidate, FeedOutcome};
+use crate::hooks::UpdateHooks;
+use crate::machine::Target;
+use crate::model::{DeltaPatch, Payload, PayloadFormat};
+use crate::platform::{Platform, Report};
+use crate::store::UpdateStore;
+use crate::transport::Transport;
 
-pub fn platform(_exe: &Path, _config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {
-    None
+pub mod appimage;
+pub mod clone;
+pub mod delta;
+pub mod detect;
+pub mod dirfd;
+pub mod env;
+pub mod receipt;
+pub mod spawn;
+pub mod supervisor;
+pub mod swap;
+pub mod unpacked;
+pub mod xdg;
+
+pub use self::detect::{InstallKind, LinuxUpdateConfig, detect_install, resolve_trusted_binary};
+use self::receipt::{StagedKind, StagedMeta};
+
+pub(super) const PAYLOAD_NAME: &str = "update.AppImage";
+pub(super) const SYNC_RANGE_STEP: u64 = 4 * 1024 * 1024;
+pub(super) static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+pub(super) struct Staged {
+    pub(super) kind: StagedKind,
+    pub(super) version: String,
+    pub(super) dir: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) sha256: String,
+    pub(super) meta: StagedMeta,
+    pub(super) needs_extract_and_run: bool,
 }
 
-pub fn run_if_asked(_data_dir: impl FnOnce() -> Option<PathBuf>) {}
+enum ReuseOutcome {
+    AlreadyReady,
+    NeedStage {
+        preferred_base: Option<(String, PathBuf)>,
+        persisted_ready_dir: Option<PathBuf>,
+    },
+}
+
+/// Blocking Linux [`Platform`] backend for unpacked installs, AppImages, `.deb`, and `.rpm`.
+pub struct Linux {
+    cfg: LinuxUpdateConfig,
+    engine: UpdateEngine,
+    transport: Arc<dyn Transport>,
+    store: Arc<dyn UpdateStore>,
+    hooks: Arc<dyn UpdateHooks>,
+    updates: PathBuf,
+    kind: InstallKind,
+    target_key: String,
+    appimage_fallback_key: String,
+    launched_extracted: bool,
+    last_candidate: Mutex<Option<FeedCandidate>>,
+    staged: Mutex<Option<Staged>>,
+    fallback_version: Mutex<Option<String>>,
+    helper_exe_override: Option<PathBuf>,
+}
+
+impl Linux {
+    /// Builds a fully configured Linux updater backend with explicit `feed`, `transport`, `store`,
+    /// and `hooks`. Returns `None` if `exe` is not a supported/updatable Linux install.
+    pub fn new(
+        exe: &Path,
+        cfg: LinuxUpdateConfig,
+        feed: Arc<dyn Feed>,
+        transport: Arc<dyn Transport>,
+        store: Arc<dyn UpdateStore>,
+        hooks: Arc<dyn UpdateHooks>,
+    ) -> Option<Self> {
+        let kind = detect_install(exe, &cfg)?;
+        let updates = detect::default_updates_dir(&cfg.updater)?;
+        let prefix = detect::linux_target_prefix();
+        let target_key = format!("{prefix}-{}", kind.suffix());
+        let appimage_fallback_key = format!("{prefix}-appimage");
+        let launched_extracted = env::launched_extracted();
+
+        detect::startup_housekeeping(&kind, &updates, &cfg, store.as_ref());
+
+        let engine = UpdateEngine::new(
+            cfg.updater.clone(),
+            feed,
+            Arc::clone(&transport),
+            Arc::clone(&store),
+        );
+        Some(Self {
+            cfg,
+            engine,
+            transport,
+            store,
+            hooks,
+            updates,
+            kind,
+            target_key,
+            appimage_fallback_key,
+            launched_extracted,
+            last_candidate: Mutex::new(None),
+            staged: Mutex::new(None),
+            fallback_version: Mutex::new(None),
+            helper_exe_override: None,
+        })
+    }
+
+    /// Overrides the `--apply-update` supervisor executable path (defaults to `/proc/self/exe`).
+    pub fn with_helper_exe(mut self, helper_exe: PathBuf) -> Self {
+        self.helper_exe_override = Some(helper_exe);
+        self
+    }
+
+    pub fn install_kind(&self) -> &InstallKind {
+        &self.kind
+    }
+
+    pub fn updates_dir(&self) -> &Path {
+        &self.updates
+    }
+
+    fn is_in_place(&self) -> bool {
+        matches!(
+            self.kind,
+            InstallKind::AppImageInPlace { .. } | InstallKind::UnpackedInPlace { .. }
+        )
+    }
+
+    fn installed_exe_path(&self) -> Option<PathBuf> {
+        match &self.kind {
+            InstallKind::AppImageInPlace { path, .. } => Some(path.clone()),
+            InstallKind::UnpackedInPlace { root, .. } => {
+                Some(root.join("bin").join(&self.cfg.package_name))
+            }
+            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => None,
+        }
+    }
+
+    fn record_fallback(&self, version: &str) {
+        if let Ok(mut slot) = self.fallback_version.lock() {
+            *slot = Some(version.to_owned());
+        }
+    }
+
+    fn clear_fallback(&self) {
+        if let Ok(mut slot) = self.fallback_version.lock() {
+            *slot = None;
+        }
+    }
+
+    fn check_reusable_stage(
+        &self,
+        kind: StagedKind,
+        want_version: &str,
+        want_sha: &str,
+        uid: u32,
+    ) -> ReuseOutcome {
+        let in_mem = self
+            .staged
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().filter(|st| st.kind == kind).cloned());
+        let mut in_mem_base: Option<(String, PathBuf)> = None;
+        if let Some(st) = &in_mem {
+            let ok = match kind {
+                StagedKind::AppImage => {
+                    receipt::verify_ready_meta(&st.dir, PAYLOAD_NAME, st.meta, uid).is_ok()
+                }
+                StagedKind::Unpacked => receipt::verify_ready_unpacked(
+                    &st.dir,
+                    unpacked::UNPACKED_SUBDIR,
+                    &self.cfg.package_name,
+                    st.meta,
+                    uid,
+                )
+                .is_ok(),
+            };
+            if ok {
+                if st.version == want_version && st.sha256.eq_ignore_ascii_case(want_sha) {
+                    return ReuseOutcome::AlreadyReady;
+                }
+                in_mem_base = Some((st.sha256.clone(), st.path.clone()));
+            }
+        }
+        match receipt::inspect_persisted_stage(
+            &self.updates,
+            kind,
+            &self.cfg.package_name,
+            want_version,
+            want_sha,
+            in_mem.as_ref().map(|st| st.dir.as_path()),
+            uid,
+        ) {
+            receipt::PersistedLookup::ExactMatch(adopted) => {
+                self.clear_fallback();
+                if let Some(prev) = self.staged.lock().ok().and_then(|mut s| s.replace(adopted)) {
+                    fs::remove_dir_all(prev.dir).ok();
+                }
+                ReuseOutcome::AlreadyReady
+            }
+            receipt::PersistedLookup::DeltaBase {
+                sha256,
+                path,
+                ready_dir,
+            } => ReuseOutcome::NeedStage {
+                preferred_base: in_mem_base.or(Some((sha256, path))),
+                persisted_ready_dir: Some(ready_dir),
+            },
+            receipt::PersistedLookup::None => ReuseOutcome::NeedStage {
+                preferred_base: in_mem_base,
+                persisted_ready_dir: None,
+            },
+        }
+    }
+
+    fn prepare_stage_root(
+        &self,
+        dest: &Path,
+        expected_parent: (u64, u64),
+        is_unpacked: bool,
+        uid: u32,
+        version: &str,
+    ) -> Result<PathBuf, String> {
+        let check = if is_unpacked {
+            unpacked::check_writable(dest, &self.cfg)
+        } else {
+            appimage::check_writable(dest)
+        };
+        let fail = |e: String| {
+            self.record_fallback(version);
+            e
+        };
+        match check {
+            Ok(id) if id == expected_parent => {}
+            Ok(_) => return Err(fail("target parent directory changed since launch".into())),
+            Err(e) => return Err(fail(e)),
+        }
+        let dest_parent = dest
+            .parent()
+            .ok_or_else(|| fail("install target has no parent directory".into()))?;
+        receipt::choose_stage_root(&self.updates, dest_parent, expected_parent, uid, &self.cfg)
+            .map_err(fail)
+    }
+
+    fn stage_appimage(
+        &self,
+        appimage_path: &Path,
+        expected_parent: (u64, u64),
+        cand: &FeedCandidate,
+        payload: &Payload,
+        report: Report<'_>,
+    ) -> Result<(), String> {
+        let uid = dirfd::effective_uid();
+        let target_sha = payload.checksum.to_hex();
+        let (preferred_base, persisted_ready_dir) = match self.check_reusable_stage(
+            StagedKind::AppImage,
+            &cand.offer.version,
+            &target_sha,
+            uid,
+        ) {
+            ReuseOutcome::AlreadyReady => return Ok(()),
+            ReuseOutcome::NeedStage {
+                preferred_base,
+                persisted_ready_dir,
+            } => (preferred_base, persisted_ready_dir),
+        };
+        let stage_root = self.prepare_stage_root(
+            appimage_path,
+            expected_parent,
+            false,
+            uid,
+            &cand.offer.version,
+        )?;
+        let allow_any = cfg!(debug_assertions) && crate::feed::is_loopback_http(&payload.url);
+        let target_mode = appimage::sanitize_exec_mode(
+            fs::symlink_metadata(appimage_path)
+                .map(|m| m.mode())
+                .unwrap_or(0o755),
+        );
+        let try_one = |delta_arg: Option<(&DeltaPatch, &Path)>| {
+            delta::stage_appimage_attempt(
+                &self.engine,
+                self.transport.as_ref(),
+                &self.cfg,
+                &self.updates,
+                &stage_root,
+                target_mode,
+                uid,
+                allow_any,
+                cand,
+                payload,
+                delta_arg,
+                report,
+            )
+        };
+        let mut res: Option<Result<Staged, String>> = None;
+        if let Some((base_sha, base_path)) = &preferred_base
+            && let Some(patch) = delta::select_patch_for_sha(payload, base_sha)
+            && let Ok(staged) = try_one(Some((patch, base_path)))
+        {
+            res = Some(Ok(staged));
+        }
+        if res.is_none()
+            && let Some(patch) = delta::select_running_appimage_patch(
+                payload,
+                appimage_path,
+                self.store.as_ref(),
+                &self.cfg.updater.current_version,
+            )
+            && let Ok(staged) = try_one(Some((&patch, appimage_path)))
+        {
+            res = Some(Ok(staged));
+        }
+        let res = res.unwrap_or_else(|| try_one(None));
+        self.finalize_stage_result(res, &stage_root, persisted_ready_dir, &cand.offer.version)
+    }
+
+    fn stage_unpacked(
+        &self,
+        install_root: &Path,
+        expected_parent: (u64, u64),
+        cand: &FeedCandidate,
+        payload: &Payload,
+        report: Report<'_>,
+    ) -> Result<(), String> {
+        let uid = dirfd::effective_uid();
+        let target_sha = payload.checksum.to_hex();
+        let (preferred_base, persisted_ready_dir) = match self.check_reusable_stage(
+            StagedKind::Unpacked,
+            &cand.offer.version,
+            &target_sha,
+            uid,
+        ) {
+            ReuseOutcome::AlreadyReady => return Ok(()),
+            ReuseOutcome::NeedStage {
+                preferred_base,
+                persisted_ready_dir,
+            } => (preferred_base, persisted_ready_dir),
+        };
+        let stage_root = self.prepare_stage_root(
+            install_root,
+            expected_parent,
+            true,
+            uid,
+            &cand.offer.version,
+        )?;
+        if payload.format != PayloadFormat::TarZst {
+            self.record_fallback(&cand.offer.version);
+            return Err(format!(
+                "release {} does not publish {}",
+                cand.offer.version, self.target_key
+            ));
+        }
+        let allow_any = cfg!(debug_assertions) && crate::feed::is_loopback_http(&payload.url);
+        let try_one = |delta_opt: Option<(&DeltaPatch, &Path)>| {
+            delta::stage_unpacked_attempt(
+                &self.engine,
+                self.transport.as_ref(),
+                &self.cfg,
+                &self.updates,
+                install_root,
+                &stage_root,
+                uid,
+                allow_any,
+                cand,
+                payload,
+                delta_opt,
+                report,
+            )
+        };
+        let mut res: Option<Result<Staged, String>> = None;
+        if let Some((base_sha, base_dir)) = &preferred_base
+            && let Some(patch) = delta::select_patch_for_sha(payload, base_sha)
+            && let Ok(staged) = try_one(Some((patch, base_dir)))
+        {
+            res = Some(Ok(staged));
+        }
+        if res.is_none()
+            && let Ok(data) = self.store.load()
+            && let Some(ref inst) = data.installed_release
+            && let Some(patch) = delta::select_patch_for_sha(payload, &inst.sha256)
+            && let Ok(staged) = try_one(Some((patch, install_root)))
+        {
+            res = Some(Ok(staged));
+        }
+        let res = res.unwrap_or_else(|| try_one(None));
+        self.finalize_stage_result(res, &stage_root, persisted_ready_dir, &cand.offer.version)
+    }
+
+    fn finalize_stage_result(
+        &self,
+        res: Result<Staged, String>,
+        stage_root: &Path,
+        persisted_ready_dir: Option<PathBuf>,
+        version: &str,
+    ) -> Result<(), String> {
+        match res {
+            Ok(staged) => {
+                let keep_dir = staged.dir.clone();
+                self.clear_fallback();
+                let prev = self
+                    .staged
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.replace(staged));
+                if let Some(prev) = prev
+                    && prev.dir != keep_dir
+                {
+                    fs::remove_dir_all(prev.dir).ok();
+                }
+                if let Some(old_dir) = persisted_ready_dir
+                    && old_dir != keep_dir
+                {
+                    fs::remove_dir_all(old_dir).ok();
+                }
+                receipt::sweep_old_stages(&self.updates, &self.updates);
+                if stage_root != self.updates.as_path() {
+                    receipt::sweep_old_stages(stage_root, &self.updates);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.record_fallback(version);
+                Err(e)
+            }
+        }
+    }
+
+    fn hand_off(&self, relaunch: bool) -> Result<(), String> {
+        rune_core::marks::mark("update.handoff.start");
+        let (dest, expected_parent, unpacked_bin_name) = match &self.kind {
+            InstallKind::AppImageInPlace { path, parent_id } => (path.as_path(), *parent_id, None),
+            InstallKind::UnpackedInPlace { root, parent_id } => (
+                root.as_path(),
+                *parent_id,
+                Some(self.cfg.package_name.as_str()),
+            ),
+            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
+                return Err("Linux builds update from a download".to_owned());
+            }
+        };
+        let staged = self
+            .staged
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+            .ok_or_else(|| "No staged update ready to install.".to_owned())?;
+
+        let uid = dirfd::effective_uid();
+        let invalidate = |reason: String| -> Result<(), String> {
+            receipt::clear_staged_receipt(&self.updates);
+            fs::remove_dir_all(&staged.dir).ok();
+            if let Ok(mut slot) = self.staged.lock() {
+                *slot = None;
+            }
+            if relaunch {
+                self.record_fallback(&staged.version);
+            }
+            Err(reason)
+        };
+
+        let current_parent = if unpacked_bin_name.is_some() {
+            match unpacked::check_writable(dest, &self.cfg) {
+                Ok(id) if id == expected_parent => id,
+                Ok(_) => return invalidate("install parent directory changed since launch".into()),
+                Err(e) => return invalidate(e),
+            }
+        } else {
+            match appimage::check_writable(dest) {
+                Ok(id) if id == expected_parent => id,
+                Ok(_) => {
+                    return invalidate("AppImage parent directory changed since launch".into());
+                }
+                Err(e) => return invalidate(e),
+            }
+        };
+
+        if let Some(bin_name) = unpacked_bin_name {
+            let subdir = staged
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(unpacked::UNPACKED_SUBDIR);
+            if let Err(e) =
+                receipt::verify_ready_unpacked(&staged.dir, subdir, bin_name, staged.meta, uid)
+            {
+                return invalidate(e);
+            }
+        } else {
+            let payload_name = staged
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(PAYLOAD_NAME);
+            if let Err(e) = receipt::verify_ready_meta(&staged.dir, payload_name, staged.meta, uid)
+            {
+                return invalidate(e);
+            }
+        }
+        rune_core::marks::mark("update.handoff.verified");
+
+        let args: Vec<OsString> = if relaunch {
+            rune_core::handoff::without_relaunch_drops(std::env::args_os().skip(1).collect())
+        } else {
+            Vec::new()
+        };
+        let extract_and_run = unpacked_bin_name.is_none()
+            && (self.launched_extracted || staged.needs_extract_and_run);
+        let helper_exe = self
+            .helper_exe_override
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/proc/self/exe"));
+
+        if let Err(e) = spawn::spawn_supervisor_with_exe(
+            helper_exe,
+            std::process::id(),
+            dest,
+            &staged.path,
+            &staged.dir,
+            current_parent,
+            staged.meta,
+            &staged.version,
+            &staged.sha256,
+            &self.updates,
+            relaunch,
+            extract_and_run,
+            unpacked_bin_name,
+            &args,
+            &self.cfg,
+        ) {
+            if relaunch {
+                self.record_fallback(&staged.version);
+            }
+            return Err(e);
+        }
+
+        if let Ok(mut slot) = self.staged.lock() {
+            *slot = None;
+        }
+        rune_core::marks::mark("update.handoff.spawned");
+        Ok(())
+    }
+}
+
+impl Platform for Linux {
+    fn version(&self) -> &str {
+        &self.cfg.updater.current_version
+    }
+
+    fn check(&self) -> Result<Option<Target>, String> {
+        if let Some(exe_path) = self.installed_exe_path()
+            && let Some(r) = receipt::read_installed_receipt(&self.updates)
+            && receipt::file_id(&exe_path) == Some((r.dev, r.ino))
+            && r.version != self.cfg.updater.current_version
+        {
+            return Ok(Some(Target::Installed(r.version)));
+        }
+
+        let platform = detect::current_target_platform(&self.kind);
+        let preferred: Vec<&str> = if matches!(self.kind, InstallKind::UnpackedInPlace { .. }) {
+            vec![
+                self.target_key.as_str(),
+                self.appimage_fallback_key.as_str(),
+            ]
+        } else {
+            vec![self.target_key.as_str()]
+        };
+
+        let outcome = self
+            .engine
+            .check_feed(platform, &preferred)
+            .map_err(|e| e.to_string())?;
+        let cand = match outcome {
+            FeedOutcome::Available(c) => *c,
+            FeedOutcome::UpToDate
+            | FeedOutcome::NotModified
+            | FeedOutcome::NoTarget
+            | FeedOutcome::RolloutDeferred { .. } => return Ok(None),
+        };
+
+        let external_url = cand
+            .offer
+            .payload
+            .as_ref()
+            .map(|p| p.url.clone())
+            .or_else(|| cand.fallback.as_ref().map(|p| p.url.clone()))
+            .unwrap_or_default();
+        let external = || Target::External {
+            version: cand.offer.version.clone(),
+            url: external_url.clone(),
+        };
+
+        let is_zst_payload = cand
+            .offer
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.format == PayloadFormat::TarZst);
+        if let Ok(mut slot) = self.last_candidate.lock() {
+            *slot = Some(cand.clone());
+        }
+
+        if matches!(self.kind, InstallKind::UnpackedInPlace { .. }) && !is_zst_payload {
+            return Ok(Some(external()));
+        }
+        if !self.is_in_place() {
+            return Ok(Some(external()));
+        }
+        let failed_same = self
+            .fallback_version
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.as_deref() == Some(cand.offer.version.as_str()));
+        if failed_same {
+            return Ok(Some(external()));
+        }
+
+        match &self.kind {
+            InstallKind::AppImageInPlace { path, parent_id } => {
+                match appimage::check_writable(path) {
+                    Ok(cur) if cur == *parent_id => Ok(Some(Target::Restart(cand.offer.version))),
+                    _ => Ok(Some(external())),
+                }
+            }
+            InstallKind::UnpackedInPlace { root, parent_id } => {
+                match unpacked::check_writable(root, &self.cfg) {
+                    Ok(cur) if cur == *parent_id => Ok(Some(Target::Restart(cand.offer.version))),
+                    _ => Ok(Some(external())),
+                }
+            }
+            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
+                Ok(Some(external()))
+            }
+        }
+    }
+
+    fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        let cand = self
+            .last_candidate
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+            .ok_or_else(|| "No update to download".to_owned())?;
+        let payload = cand
+            .offer
+            .payload
+            .as_ref()
+            .ok_or_else(|| "Selected release has no downloadable payload".to_owned())?;
+        match &self.kind {
+            InstallKind::AppImageInPlace { path, parent_id } => {
+                self.stage_appimage(path, *parent_id, &cand, payload, report)
+            }
+            InstallKind::UnpackedInPlace { root, parent_id } => {
+                self.stage_unpacked(root, *parent_id, &cand, payload, report)
+            }
+            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
+                Err("Linux builds update from a download".to_owned())
+            }
+        }
+    }
+
+    fn install(&self) -> Result<(), String> {
+        self.hand_off(true)
+    }
+
+    fn relaunches(&self) -> bool {
+        false
+    }
+
+    fn supports_install_on_quit(&self) -> bool {
+        self.is_in_place()
+    }
+
+    fn installs_on_quit(&self) -> bool {
+        self.is_in_place() && self.cfg.updater.install_on_quit
+    }
+
+    fn install_on_quit(&self) {
+        if self.is_in_place() {
+            self.hand_off(false).ok();
+        }
+    }
+
+    fn auto_install(&self) -> bool {
+        self.cfg.updater.auto_install_on_ready
+    }
+
+    fn external(&self) -> bool {
+        true
+    }
+
+    fn external_install(&self, url: &str) -> Result<(), String> {
+        detect::open_external_url(url, self.hooks.as_ref())
+    }
+
+    fn fallback_download_url(&self) -> Option<String> {
+        if !self.is_in_place() {
+            return None;
+        }
+        let cand = self.last_candidate.lock().ok()?.clone()?;
+        cand.fallback
+            .as_ref()
+            .map(|p| p.url.clone())
+            .or_else(|| cand.offer.payload.as_ref().map(|p| p.url.clone()))
+    }
+
+    fn has_staged(&self) -> bool {
+        self.staged.lock().ok().is_some_and(|s| s.is_some())
+    }
+
+    fn take_last_error(&self) -> Option<String> {
+        receipt::take_apply_failure(&self.updates)
+    }
+}
+
+pub use self::detect::platform;
+pub use self::xdg::{run_if_asked, run_if_asked_with_config};
