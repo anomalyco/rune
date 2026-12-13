@@ -56,12 +56,16 @@ fn instance_descriptor_honors_wgpu_gl_fence_behavior_env() {
             }
         }
         let output = cmd.output().expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "mode={mode} failed: status={:?}\nstdout={}\nstderr={}",
+            "mode={mode} failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            stdout.contains("1 passed") && !stdout.contains("0 passed"),
+            "mode={mode} child test did not execute (expected 1 passed)\nstdout={stdout}\nstderr={stderr}",
         );
     }
 }
