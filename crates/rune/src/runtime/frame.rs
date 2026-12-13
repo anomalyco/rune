@@ -347,6 +347,12 @@ impl RuntimeCore {
         self.paint.keep.frame_paint_passes
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn keep_track_reasons(&self) -> bool {
+        self.paint.keep.track_reasons
+    }
+
     /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
     pub(super) fn poll_frame_staged(
         &mut self,

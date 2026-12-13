@@ -878,7 +878,7 @@ fn upload_decomposes_damage_occlude_and_layers_stages_cleanly() {
         let mut renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
         let mut rt = Runtime::new(
             (),
-            |_, _| el().size(80.0, 40.0).bg(crate::Color::WHITE),
+            |_, _| el().size(80.0, 40.0).fill(crate::Color::WHITE),
             (160.0, 120.0),
             Env::new(true, 1.0),
         );

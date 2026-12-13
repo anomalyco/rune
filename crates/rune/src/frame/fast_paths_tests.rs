@@ -268,7 +268,7 @@ fn paint_keep_miss_reasons_collect_only_when_frame_gate_is_active() {
         rt.frame(1.0 / 60.0);
     }
     let off_snap = rt.core().fast_path_paint_keep_snapshot();
-    assert!(!rt.core().paint.keep.track_reasons);
+    assert!(!rt.core().keep_track_reasons());
     assert_eq!(off_snap.frames_built, 2);
     assert_eq!(
         off_snap.miss_reasons,
@@ -285,7 +285,7 @@ fn paint_keep_miss_reasons_collect_only_when_frame_gate_is_active() {
         rt.frame(1.0 / 60.0);
     }
     let on_snap = rt.core().fast_path_paint_keep_snapshot();
-    assert!(rt.core().paint.keep.track_reasons);
+    assert!(rt.core().keep_track_reasons());
     assert_eq!(on_snap.frames_built, 3);
     assert!(on_snap.hits > 0, "steady sibling must hit paint-keep");
     assert!(
