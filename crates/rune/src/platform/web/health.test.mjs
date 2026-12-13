@@ -525,3 +525,47 @@ test('probeWebGpuCanvas configures srgb viewFormats when srgbBlend is false and 
     assert.equal(h.configures[0].cfg.alphaMode, 'premultiplied');
     assert.deepEqual(h.viewCalls, [{ format: 'rgba8unorm-srgb' }]);
 });
+
+test('probeWebGpuCanvas fails closed when device APIs, detached canvas creation, or webgpu context are unavailable', async () => {
+    const untouchedHost = {
+        getContext() { throw new Error('sourceCanvas.getContext must not be called'); },
+    };
+
+    // 1. Missing device error-scope / submission APIs -> ok: false (fail closed).
+    const noDevice = await probeWebGpuCanvas(null, untouchedHost, true, false);
+    assert.equal(noDevice.ok, false);
+    assert.equal(noDevice.allowCopyUsage, false);
+    assert.ok(noDevice.error);
+
+    const partialDevice = await probeWebGpuCanvas({ pushErrorScope() {} }, untouchedHost, true, false);
+    assert.equal(partialDevice.ok, false);
+    assert.ok(partialDevice.error);
+
+    // 2. Missing document.createElement (cannot create detached <canvas>) -> ok: false.
+    const origDoc = globalThis.document;
+    delete globalThis.document;
+    try {
+        const h = makeProbeHarness();
+        const noDoc = await probeWebGpuCanvas(h.device, untouchedHost, true, false);
+        assert.equal(noDoc.ok, false);
+        assert.equal(noDoc.allowCopyUsage, false);
+        assert.ok(noDoc.error);
+    } finally {
+        if (origDoc !== undefined) globalThis.document = origDoc;
+    }
+
+    // 3. Detached canvas returns null from getContext('webgpu') -> ok: false.
+    const hNullCtx = makeProbeHarness();
+    const nullCtxHost = {
+        ownerDocument: {
+            createElement() {
+                return { width: 0, height: 0, getContext: () => null };
+            },
+        },
+        getContext() { throw new Error('sourceCanvas.getContext must not be called'); },
+    };
+    const noCtx = await probeWebGpuCanvas(hNullCtx.device, nullCtxHost, true, false);
+    assert.equal(noCtx.ok, false);
+    assert.equal(noCtx.allowCopyUsage, false);
+    assert.ok(noCtx.error);
+});

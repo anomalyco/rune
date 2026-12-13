@@ -144,7 +144,7 @@ pub(crate) struct GpuCallbacks {
     recover: RecoverHooks,
     #[cfg(target_arch = "wasm32")]
     web: Arc<Mutex<Option<crate::platform::web::health::WebRestore>>>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     web_canvas_profile: Arc<Mutex<crate::platform::web_math::WebGpuCanvasProfile>>,
 }
 
@@ -215,7 +215,7 @@ impl GpuCallbacks {
             recover,
             #[cfg(target_arch = "wasm32")]
             web: Arc::default(),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             web_canvas_profile: Arc::default(),
         };
         if draws_surfaces {
@@ -338,7 +338,7 @@ impl GpuCallbacks {
         Arc::clone(&self.lost)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fn error_gen_flag(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.error_gen)
     }
@@ -348,12 +348,12 @@ impl GpuCallbacks {
         *self.web.lock().unwrap_or_else(|e| e.into_inner()) = Some(restore);
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fn web_canvas_profile(&self) -> crate::platform::web_math::WebGpuCanvasProfile {
         *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::web_math::WebGpuCanvasProfile) {
         *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner()) = profile;
     }

@@ -198,7 +198,13 @@ export async function probeWebGpuCanvas(device, sourceCanvas, srgbBlend = true, 
         || typeof device.createCommandEncoder !== 'function'
         || typeof device.queue?.submit !== 'function'
     ) {
-        return { ok: true, format: null, formatOverride: null, allowCopyUsage: true, error: null };
+        return {
+            ok: false,
+            format: null,
+            formatOverride: null,
+            allowCopyUsage: false,
+            error: 'WebGPU device lacks error-scope or command-submission APIs for swapchain probe',
+        };
     }
     const createCanvas = () => (
         sourceCanvas?.ownerDocument?.createElement?.('canvas')
@@ -221,7 +227,13 @@ export async function probeWebGpuCanvas(device, sourceCanvas, srgbBlend = true, 
     for (const candidate of candidates) {
         const probeCanvas = createCanvas();
         if (!probeCanvas) {
-            return { ok: true, format: null, formatOverride: null, allowCopyUsage: true, error: null };
+            return {
+                ok: false,
+                format: null,
+                formatOverride: null,
+                allowCopyUsage: false,
+                error: 'document cannot create detached <canvas> for WebGPU swapchain probe',
+            };
         }
         probeCanvas.width = PROBE_WIDTH;
         probeCanvas.height = PROBE_HEIGHT;

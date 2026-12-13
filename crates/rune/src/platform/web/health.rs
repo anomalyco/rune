@@ -122,7 +122,7 @@ pub(super) async fn probe_webgpu_canvas(
     transparent: bool,
 ) -> Result<super::web_math::WebGpuCanvasProfile, String> {
     let Some(js) = js_device(device) else {
-        return Ok(super::web_math::WebGpuCanvasProfile::default());
+        return Err("WebGPU device handle unavailable for swapchain probe".into());
     };
     let res = wasm_bindgen_futures::JsFuture::from(probe_webgpu_canvas_js(
         js,

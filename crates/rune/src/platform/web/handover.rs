@@ -253,12 +253,15 @@ impl Browser {
             let Some(r) = &mut *running else { return };
             let Draw::HandingOver(h) = &mut r.draw else { return };
             let super::draw::HandingOver { side, seq, state, baseline_error_gen, .. } = &mut **h;
-            let event = if side.gpu.error_gen() != *baseline_error_gen {
-                web_math::handover_machine::HandoverEvent::GpuError
+            if side.gpu.error_gen() != *baseline_error_gen {
+                state.step(seq, web_math::handover_machine::HandoverEvent::GpuError)
+            } else if matches!(event, web_math::handover_machine::HandoverEvent::GpuDone { .. })
+                && side.gpu.is_lost()
+            {
+                return;
             } else {
-                event
-            };
-            state.step(seq, event)
+                state.step(seq, event)
+            }
         };
         self.apply_handover_effects(effects);
     }
@@ -271,20 +274,55 @@ impl Browser {
         for effect in effects {
             match effect {
                 HandoverEffect::RequestRedraw => self.request_primary_redraw(),
+                HandoverEffect::Complete => self.complete_handover(),
                 HandoverEffect::FailTimeout => self.fail_handover_timeout(),
                 HandoverEffect::FailGpuError => self.fail_handover_gpu_error(),
                 HandoverEffect::SyncGpuRenderer
                 | HandoverEffect::PrecheckFeatures
                 | HandoverEffect::DrawGpuFrame
                 | HandoverEffect::DrawFlipFrame
-                | HandoverEffect::ArmFinishWait { .. }
-                | HandoverEffect::Complete => {}
+                | HandoverEffect::ArmFinishWait { .. } => {}
             }
         }
     }
 
+    /// Completes CPU-to-GPU hand-over after the flip frame's `onSubmittedWorkDone` resolved with
+    /// zero uncaptured GPU errors: reveals the GPU canvas and removes the CPU underlay canvas.
+    fn complete_handover(&mut self) {
+        let completed = {
+            let mut running = self.running.borrow_mut();
+            let Some(r) = &mut *running else { return };
+            if r.draw.gpu().is_some_and(|side| side.gpu.is_lost()) {
+                return;
+            }
+            let Some(cpu) = r.draw.complete_handover() else { return };
+            if let Some(c) = self.window.as_ref().and_then(|w| w.canvas()) {
+                c.style().remove_property("opacity").ok();
+            }
+            cpu.remove();
+            r.cpu_blocked_on_gpu = false;
+            r.last_presented = None;
+            r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+            if r.in_canvas.manager.has_visible() {
+                r.in_canvas.manager.for_each_rt_mut(|child| {
+                    if child.renderer_kind() != crate::RendererKind::Gpu {
+                        child.invalidate_text_atlas();
+                        child.set_renderer_kind(crate::RendererKind::Gpu);
+                    }
+                });
+            }
+            r.app.rt_mut().invalidate();
+            crate::marks::mark("web.handover.done");
+            true
+        };
+        if completed {
+            self.arm_lose_gpu_harness();
+            self.request_primary_redraw();
+        }
+    }
+
     /// Arms the optional `globalThis.RUNE_LOSE_GPU_AFTER` harness timer after hand-over completes.
-    pub(super) fn arm_lose_gpu_harness(&self) {
+    fn arm_lose_gpu_harness(&self) {
         if let Some(ms) = js_sys::Reflect::get(&js_sys::global(), &"RUNE_LOSE_GPU_AFTER".into()).ok().and_then(|v| v.as_f64()) {
             let (lost, proxy) = (self.lost.clone(), self.proxy.clone());
             after(Duration::from_millis(ms as u64), move || {
@@ -305,15 +343,12 @@ impl Browser {
         if !matches!(outcome, CpuCanvasFallback::Switched) {
             return;
         }
-        let upgrade_redraw = self.running.borrow_mut().as_mut().is_some_and(|r| {
-            r.draw.cpu_mut().is_some_and(|cpu| {
-                cpu.set_boot_cap(false);
-                web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
-            })
-        });
-        if upgrade_redraw {
-            self.request_primary_redraw();
+        if let Some(r) = self.running.borrow_mut().as_mut()
+            && let Some(cpu) = r.draw.cpu_mut()
+        {
+            cpu.set_boot_cap(false);
         }
+        self.request_primary_redraw();
         self.cancel_webgpu_recovery();
         let _ = self.notify_gpu_fallback(
             crate::GpuFallbackStage::HandoverTimeout,
@@ -333,16 +368,13 @@ impl Browser {
         if !matches!(outcome, CpuCanvasFallback::Switched) {
             return;
         }
-        let (upgrade_redraw, window_key) = self.running.borrow_mut().as_mut().map_or((false, None), |r| {
-            let upgrade = r.draw.cpu_mut().is_some_and(|cpu| {
+        let window_key = self.running.borrow_mut().as_mut().map(|r| {
+            if let Some(cpu) = r.draw.cpu_mut() {
                 cpu.set_boot_cap(false);
-                web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
-            });
-            (upgrade, Some(r.window_key.clone()))
+            }
+            r.window_key.clone()
         });
-        if upgrade_redraw {
-            self.request_primary_redraw();
-        }
+        self.request_primary_redraw();
         self.cancel_webgpu_recovery();
         let reason = "uncaptured GPU error during hand-over";
         rune_core::diagnostic::emit(
