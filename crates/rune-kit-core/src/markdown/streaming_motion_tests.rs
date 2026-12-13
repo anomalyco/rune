@@ -255,7 +255,7 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
             StreamState { src: initial.to_owned(), motion },
             |s: &StreamState, _| {
                 col().size(480.0, 800.0).growth(GrowthSpec::default()).child(
-                    col().key("row").w_full().streaming(true).child(
+                    col().key("row").w_full().pt(12.0).streaming(true).child(
                         Markdown::new(s.src.as_str())
                             .streaming(true)
                             .streaming_motion(s.motion)
@@ -287,9 +287,8 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
             .expect("card KIND_RECT instance");
         // The inspector's rect is the painted card, already clamped to the row.
         // Compare the submitted height with the full layout destination.
-        let height = inst.rect[3] - inst.rect[1];
-        assert!((height - code_el.rect[3]).abs() < 1.0, "inspected and painted card heights disagree");
-        (height, code_el.target[3])
+        assert!((inst.rect[3] - code_el.rect[3]).abs() < 1.0, "inspected and painted card heights disagree");
+        (inst.rect[3], code_el.target[3])
     };
 
     let mut code_lines = String::new();
