@@ -202,14 +202,39 @@ impl StoreData {
         }
     }
 
-    /// Clears `failed_apply` when `current_version` matches the previously failed version
-    /// (meaning that release succeeded on launch). Returns `true` if cleared.
+    /// Returns `true` when a failed-apply target `(failure_version, failure_digest)` already
+    /// matches the currently running release.
+    ///
+    /// Same-version rebuilds (`failure_version == running_version`) whose non-empty digest differs
+    /// from [`Self::installed_sha256_for`] return `false` so crashed same-version rebuilds stay
+    /// quarantined.
+    pub fn is_failure_already_running(
+        &self,
+        running_version: &str,
+        failure_version: &str,
+        failure_digest: Option<&str>,
+    ) -> bool {
+        if failure_version != running_version {
+            return false;
+        }
+        let fd = failure_digest.map(str::trim).filter(|s| !s.is_empty());
+        let inst = self
+            .installed_sha256_for(running_version)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (fd, inst) {
+            (Some(fd), Some(inst)) => fd.eq_ignore_ascii_case(inst),
+            _ => true,
+        }
+    }
+
+    /// Clears `failed_apply` when `current_version` (and installed digest, when both are known)
+    /// matches the previously failed release, meaning that build succeeded on launch. Returns
+    /// `true` if cleared.
     pub fn clear_failed_apply_if_succeeded(&mut self, current_version: &str) -> bool {
-        if self
-            .failed_apply
-            .as_ref()
-            .is_some_and(|f| f.version == current_version)
-        {
+        if self.failed_apply.as_ref().is_some_and(|f| {
+            self.is_failure_already_running(current_version, &f.version, f.digest.as_deref())
+        }) {
             self.failed_apply = None;
             return true;
         }

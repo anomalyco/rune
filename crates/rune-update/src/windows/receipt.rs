@@ -409,6 +409,7 @@ fn read_apply_failure_raw(
     updates: &Path,
     running_version: &str,
     installed_version: Option<&str>,
+    installed_sha256: Option<&str>,
     remove_files: bool,
 ) -> Option<ApplyFailure> {
     let candidates = [
@@ -429,7 +430,16 @@ fn read_apply_failure_raw(
         }
     }
     let f = parsed?;
-    if f.version == running_version || installed_version == Some(f.version.as_str()) {
+    let version_matches =
+        f.version == running_version || installed_version == Some(f.version.as_str());
+    let digest_matches = match (
+        f.digest.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        installed_sha256.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(fd), Some(inst)) => fd.eq_ignore_ascii_case(inst),
+        _ => true,
+    };
+    if version_matches && digest_matches {
         clear_apply_failure(updates);
         return None;
     }
@@ -466,7 +476,25 @@ pub fn peek_apply_failure_info(
     installed_version: Option<&str>,
     hooks: Option<&dyn crate::hooks::UpdateHooks>,
 ) -> Option<crate::platform::LastApplyFailure> {
-    let f = read_apply_failure_raw(updates, running_version, installed_version, false)?;
+    peek_apply_failure_info_with_digest(updates, running_version, installed_version, None, hooks)
+}
+
+/// Digest-aware variant of [`peek_apply_failure_info`] that retains same-version rebuild receipts
+/// whose digest differs from `installed_sha256`.
+pub fn peek_apply_failure_info_with_digest(
+    updates: &Path,
+    running_version: &str,
+    installed_version: Option<&str>,
+    installed_sha256: Option<&str>,
+    hooks: Option<&dyn crate::hooks::UpdateHooks>,
+) -> Option<crate::platform::LastApplyFailure> {
+    let f = read_apply_failure_raw(
+        updates,
+        running_version,
+        installed_version,
+        installed_sha256,
+        false,
+    )?;
     Some(format_failure_info(f, hooks))
 }
 
@@ -478,7 +506,7 @@ pub fn take_apply_failure(
     running_version: &str,
     installed_version: Option<&str>,
 ) -> Option<String> {
-    let f = read_apply_failure_raw(updates, running_version, installed_version, true)?;
+    let f = read_apply_failure_raw(updates, running_version, installed_version, None, true)?;
     let clean = default_plain_error(&f.error);
     Some(format!("Failed to install update {}: {clean}", f.version))
 }
@@ -490,7 +518,7 @@ pub fn take_apply_failure_info(
     installed_version: Option<&str>,
     hooks: Option<&dyn crate::hooks::UpdateHooks>,
 ) -> Option<crate::platform::LastApplyFailure> {
-    let f = read_apply_failure_raw(updates, running_version, installed_version, true)?;
+    let f = read_apply_failure_raw(updates, running_version, installed_version, None, true)?;
     Some(format_failure_info(f, hooks))
 }
 

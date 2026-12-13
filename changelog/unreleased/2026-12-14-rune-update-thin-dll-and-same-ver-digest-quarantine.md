@@ -1,0 +1,1 @@
+- Fail closed in `WindowsPlatform::verify_quick` when a staged thin-launcher bundle loses its companion DLL (while preserving legacy standalone `>= 4 MiB` executables), and make same-version apply-failure quarantine digest-aware across `StoreData`, `UpdaterService`, and Windows apply-error receipts.

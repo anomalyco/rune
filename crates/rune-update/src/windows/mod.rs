@@ -45,6 +45,9 @@ pub use handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
 pub use supervisor::{run_if_asked, run_if_asked_with};
 
 pub(super) static SEQ: AtomicU64 = AtomicU64::new(1);
+/// Thin-launcher executables are small stubs (< 4 MiB) that load a companion DLL; legacy
+/// standalone single-file executables are >= 4 MiB.
+const THIN_LAUNCHER_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Optional Windows-specific backend knobs supplied alongside [`UpdaterConfig`].
 #[derive(Clone, Debug, Default)]
@@ -70,6 +73,7 @@ pub(super) struct Staged {
     pub(super) version: String,
     pub(super) sha256: String,
     pub(super) dir: PathBuf,
+    pub(super) had_companion_dll: bool,
 }
 
 /// Full Windows [`Platform`] implementation driven by [`crate::service::UpdaterService`].
@@ -184,9 +188,9 @@ impl WindowsPlatform {
             None,
         );
 
-        let owned = resolve_owned(&root, &config, &opts);
+        let owned = stage::resolve_owned(&root, &config, &opts);
         let preferred_targets = if opts.preferred_targets.is_empty() {
-            default_windows_targets()
+            stage::default_windows_targets()
         } else {
             opts.preferred_targets
         };
@@ -261,7 +265,7 @@ impl WindowsPlatform {
         }) {
             return Ok(None);
         }
-        if let Err(e) = self.verify_quick(&staged.dir) {
+        if let Err(e) = self.verify_quick(&staged.dir, staged.had_companion_dll) {
             if let Ok(mut slot) = self.last_install_failure.lock() {
                 *slot = Some(crate::platform::LastApplyFailure {
                     version: staged.version.clone(),
@@ -290,7 +294,7 @@ impl WindowsPlatform {
     /// Resolves **strictly** the canonical Windows installer URL (`<arch>-setup` or explicit
     /// non-blank host `external_installer_url`), never substituting a `.tar.zst` archive payload.
     fn canonical_installer_url(&self) -> Option<String> {
-        let setup_slug = format!("{}-setup", windows_target_prefix());
+        let setup_slug = format!("{}-setup", stage::windows_target_prefix());
         self.engine
             .external_installer_url_strict(&setup_slug)
             .or_else(|| {
@@ -306,39 +310,40 @@ impl WindowsPlatform {
         if let Some(url) = self.canonical_installer_url() {
             return Some(url);
         }
-        let setup_slug = format!("{}-setup", windows_target_prefix());
+        let setup_slug = format!("{}-setup", stage::windows_target_prefix());
         self.engine
             .external_download_url_for(cand, &setup_slug, true)
             .map(|u| u.trim().to_owned())
             .filter(|u| !u.is_empty())
     }
 
-    pub(super) fn verify_dir(&self, app: &Path) -> Result<(), String> {
-        if !app.join(&self.exe_name).is_file() {
-            return Err(format!("the update has no {}", self.exe_name));
-        }
-        verify_publisher_policy_supported(&self.config.trust.windows_publisher)
-            .map_err(|e| e.to_string())?;
-        #[cfg(feature = "authenticode")]
-        if !matches!(
-            self.config.trust.windows_publisher,
-            crate::trust::WindowsPublisherPolicy::Disabled
-        ) {
-            let mut files = Vec::new();
-            bundle::binaries(app, &mut files);
-            for file in &files {
-                crate::authenticode::verify_file(file, &self.config.trust.windows_publisher)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
-    fn verify_quick(&self, dir: &Path) -> Result<(), String> {
+    pub(crate) fn verify_quick(
+        &self,
+        dir: &Path,
+        require_companion_dll: bool,
+    ) -> Result<(), String> {
         let exe = dir.join(&self.exe_name);
-        if !exe.is_file() {
-            return Err(format!("the staged update lost {}", exe.display()));
-        }
+        let exe_meta = std::fs::symlink_metadata(&exe)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .ok_or_else(|| format!("the staged update lost {}", exe.display()))?;
+        let companion_dll = match self.config.companion_dll.as_deref() {
+            Some(dll_name) => {
+                let dll = dir.join(dll_name);
+                let meta = std::fs::symlink_metadata(&dll).ok();
+                if meta.as_ref().is_some_and(|m| m.file_type().is_file()) {
+                    Some(dll)
+                } else if meta.is_some()
+                    || require_companion_dll
+                    || exe_meta.len() < THIN_LAUNCHER_MAX_BYTES
+                {
+                    return Err(format!("the staged update lost {}", dll.display()));
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         verify_publisher_policy_supported(&self.config.trust.windows_publisher)
             .map_err(|e| e.to_string())?;
         #[cfg(feature = "authenticode")]
@@ -348,14 +353,13 @@ impl WindowsPlatform {
         ) {
             crate::authenticode::verify_file(&exe, &self.config.trust.windows_publisher)
                 .map_err(|e| e.to_string())?;
-            if let Some(ref dll_name) = self.config.companion_dll {
-                let dll = dir.join(dll_name);
-                if dll.is_file() {
-                    crate::authenticode::verify_file(&dll, &self.config.trust.windows_publisher)
-                        .map_err(|e| e.to_string())?;
-                }
+            if let Some(ref dll) = companion_dll {
+                crate::authenticode::verify_file(dll, &self.config.trust.windows_publisher)
+                    .map_err(|e| e.to_string())?;
             }
         }
+        #[cfg(not(feature = "authenticode"))]
+        let _ = companion_dll;
         Ok(())
     }
 
@@ -428,7 +432,7 @@ impl Platform for WindowsPlatform {
                 let missing_url = || {
                     format!(
                         "no external installer download URL available for target {}-setup",
-                        windows_target_prefix()
+                        stage::windows_target_prefix()
                     )
                 };
                 match delivery {
@@ -503,7 +507,7 @@ impl Platform for WindowsPlatform {
         if let Some(st) = self.staged.lock().ok().and_then(|s| s.clone())
             && st.version == cand.offer.version
             && st.dir.is_dir()
-            && self.verify_quick(&st.dir).is_ok()
+            && self.verify_quick(&st.dir, st.had_companion_dll).is_ok()
         {
             let primary_hit = st.sha256.eq_ignore_ascii_case(&primary_sha);
             let fallback_hit = !primary_hit
@@ -544,11 +548,12 @@ impl Platform for WindowsPlatform {
             .map(|d| (d, fb_sha))
         });
         if let Some((staged_dir, matched_sha)) = matched_persisted {
-            if let Err(e) = self.verify_quick(&staged_dir) {
+            if let Err(e) = self.verify_quick(&staged_dir, false) {
                 self.last_stage_allows_fallback
                     .store(false, Ordering::Release);
                 return Err(e);
             }
+            let had_companion_dll = self.has_regular_companion_dll(&staged_dir);
             if self.config.prewarm {
                 first_start(&staged_dir.join(&self.exe_name));
             }
@@ -558,6 +563,7 @@ impl Platform for WindowsPlatform {
                     version: cand.offer.version.clone(),
                     sha256: matched_sha,
                     dir: staged_dir,
+                    had_companion_dll,
                 })
             });
             if let Some(prev) = prev
@@ -647,12 +653,26 @@ impl Platform for WindowsPlatform {
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             self.store.as_ref(),
-        )
-        .map(|r| r.version);
-        receipt::peek_apply_failure_info(
+        );
+        let installed_sha = self
+            .store
+            .load()
+            .ok()
+            .and_then(|d| {
+                d.installed_sha256_for(&self.config.current_version)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                installed
+                    .as_ref()
+                    .filter(|r| r.version == self.config.current_version && !r.sha256.is_empty())
+                    .map(|r| r.sha256.clone())
+            });
+        receipt::peek_apply_failure_info_with_digest(
             &self.updates_dir,
             &self.config.current_version,
-            installed.as_deref(),
+            installed.as_ref().map(|r| r.version.as_str()),
+            installed_sha.as_deref(),
             Some(self.hooks.as_ref()),
         )
     }
@@ -747,44 +767,6 @@ pub fn beside(root: &Path, what: &str) -> PathBuf {
 }
 
 pub(crate) use plain::{dir_name, parse_pid_prefix, strip_prefix_ci, strip_suffix_ci};
-
-fn resolve_owned(root: &Path, config: &UpdaterConfig, opts: &WindowsOptions) -> bool {
-    if opts.force_owned
-        || matches!(
-            config.trust.windows_publisher,
-            crate::trust::WindowsPublisherPolicy::Disabled
-        )
-    {
-        return true;
-    }
-    #[cfg(feature = "win-install")]
-    if let Some(ref spec) = opts.product {
-        if crate::win_install::has_receipt(spec, root) {
-            return true;
-        }
-        if crate::win_install::installed_by_setup(spec, root) {
-            return crate::win_install::write_receipt(spec, root).is_ok();
-        }
-        return false;
-    }
-    let _ = root;
-    false
-}
-
-fn windows_target_prefix() -> &'static str {
-    match TargetArch::current() {
-        Some(TargetArch::Aarch64) => "windows-arm64",
-        _ => "windows-x64",
-    }
-}
-
-fn default_windows_targets() -> Vec<String> {
-    let keys: &[&str] = match TargetArch::current() {
-        Some(TargetArch::Aarch64) => &["windows-arm64-zst", "windows-aarch64", "windows-arm64"],
-        _ => &["windows-x64-zst", "windows-x86_64", "windows-x64"],
-    };
-    keys.iter().map(|s| (*s).to_owned()).collect()
-}
 
 pub(crate) fn log(message: &str) {
     eprintln!("{message}");

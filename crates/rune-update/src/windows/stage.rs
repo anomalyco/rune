@@ -7,11 +7,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+use crate::config::UpdaterConfig;
 use crate::feed::FeedCandidate;
-use crate::model::{DeltaPatch, Payload, PayloadFormat, UpdateError};
+use crate::model::{DeltaPatch, Payload, PayloadFormat, TargetArch, UpdateError};
 use crate::platform::{Report, StageStep};
 
-use super::{SEQ, Staged, WindowsPlatform, beside, bundle, first_start, flush, plain, receipt};
+use super::{
+    SEQ, Staged, WindowsOptions, WindowsPlatform, beside, bundle, first_start, flush, plain,
+    receipt, verify_publisher_policy_supported,
+};
 
 struct DirCleanupGuard(PathBuf);
 
@@ -118,11 +122,40 @@ impl WindowsPlatform {
         if self.config.prewarm {
             first_start(&dest.join(&self.exe_name));
         }
+        let had_companion_dll = self.has_regular_companion_dll(&dest);
         Ok(Staged {
             version: cand.offer.version.clone(),
             sha256: target_sha,
             dir: dest,
+            had_companion_dll,
         })
+    }
+
+    pub(super) fn has_regular_companion_dll(&self, dir: &Path) -> bool {
+        self.config.companion_dll.as_deref().is_some_and(|dll| {
+            std::fs::symlink_metadata(dir.join(dll)).is_ok_and(|m| m.file_type().is_file())
+        })
+    }
+
+    pub(super) fn verify_dir(&self, app: &Path) -> Result<(), String> {
+        if !app.join(&self.exe_name).is_file() {
+            return Err(format!("the update has no {}", self.exe_name));
+        }
+        verify_publisher_policy_supported(&self.config.trust.windows_publisher)
+            .map_err(|e| e.to_string())?;
+        #[cfg(feature = "authenticode")]
+        if !matches!(
+            self.config.trust.windows_publisher,
+            crate::trust::WindowsPublisherPolicy::Disabled
+        ) {
+            let mut files = Vec::new();
+            bundle::binaries(app, &mut files);
+            for file in &files {
+                crate::authenticode::verify_file(file, &self.config.trust.windows_publisher)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
 
     fn unpack_full_payload(
@@ -189,6 +222,44 @@ impl WindowsPlatform {
             ))),
         }
     }
+}
+
+pub(super) fn resolve_owned(root: &Path, config: &UpdaterConfig, opts: &WindowsOptions) -> bool {
+    if opts.force_owned
+        || matches!(
+            config.trust.windows_publisher,
+            crate::trust::WindowsPublisherPolicy::Disabled
+        )
+    {
+        return true;
+    }
+    #[cfg(feature = "win-install")]
+    if let Some(ref spec) = opts.product {
+        if crate::win_install::has_receipt(spec, root) {
+            return true;
+        }
+        if crate::win_install::installed_by_setup(spec, root) {
+            return crate::win_install::write_receipt(spec, root).is_ok();
+        }
+        return false;
+    }
+    let _ = root;
+    false
+}
+
+pub(super) fn windows_target_prefix() -> &'static str {
+    match TargetArch::current() {
+        Some(TargetArch::Aarch64) => "windows-arm64",
+        _ => "windows-x64",
+    }
+}
+
+pub(super) fn default_windows_targets() -> Vec<String> {
+    let keys: &[&str] = match TargetArch::current() {
+        Some(TargetArch::Aarch64) => &["windows-arm64-zst", "windows-aarch64", "windows-arm64"],
+        _ => &["windows-x64-zst", "windows-x86_64", "windows-x64"],
+    };
+    keys.iter().map(|s| (*s).to_owned()).collect()
 }
 
 #[cfg(all(test, feature = "ed25519-sign"))]
@@ -379,6 +450,7 @@ mod tests {
             version: "2.0.0".to_owned(),
             sha256: fb_sha_hex,
             dir: cached_fb_dir,
+            had_companion_dll: false,
         });
         assert!(
             plat.stage(&|_, _, _| {}).is_err(),
