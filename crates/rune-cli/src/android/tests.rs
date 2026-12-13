@@ -638,6 +638,7 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
         28,
         Some(Path::new("compiled.zip")),
         Some(Path::new("gen")),
+        None,
         Path::new("base.apk"),
     );
     assert!(link.contains(&OsString::from("--min-sdk-version")));

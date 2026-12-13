@@ -69,6 +69,36 @@ bash scripts/android-run.sh --abi arm64-v8a    # arm64 device or emulator
 adb logcat -s Rune
 ```
 
+### Opt-in compact release APKs (download size vs. installed size)
+
+By default—including under `--release`—both `rune android build`/`run` and `scripts/android-run.sh` store `lib/<abi>/*.so` **uncompressed and 16 KiB-aligned** (`zipalign -P 16 4`) and run `d8`. Uncompressed page-aligned native libraries let Android `mmap` `.so` code directly from the APK without extracting a second copy onto device storage during installation (keeping installed storage smaller and preserving Android 15+ 16 KiB page-size direct-mapping compatibility), at the cost of a larger `.apk` download artifact.
+
+When minimizing APK download size matters more than direct-from-APK mapping, opt in with composable flags (or the `--compact` shorthand):
+
+- `--compress-native-libs` (`compress_native_libs = true`): deflates `lib/<abi>/*.so` and `classes*.dex` at maximum compression (level 9) and stages a copy of `AndroidManifest.xml` with `android:extractNativeLibs="true"` on `<application>` if omitted. If `AndroidManifest.xml` explicitly sets `android:extractNativeLibs="false"`, packaging stops with an error rather than overriding your manifest decision. Compressed libraries reduce `.apk` download size substantially, but Android extracts them into app storage at install time (increasing installed disk footprint and install time instead of `mmap`ing directly from the APK).
+- `--minify` (`minify = true`) + repeatable `--proguard-rules <file>` (`proguard_rules = [...]`): shrinks and optimizes `classes*.dex` with R8 (`com.android.tools.r8.R8` from `build-tools/lib/d8.jar`, warning and falling back to `d8` if R8 or `java` is unavailable), combining `aapt2 link --proguard` manifest rules, Rune's shipped `crates/rune/android/proguard-rules.pro` (keeping `dev.rune.**` for JNI/callbacks and suppressing compile-only `org.jetbrains.annotations.**` warnings), and any consumer rules. Shrinking DEX does not change native-library extraction or `mmap` behavior.
+- `--compact` (`compact = true`): shorthand enabling both `--compress-native-libs` and `--minify`.
+
+```sh
+# Cross-platform CLI (`rune android build`)
+rune android build --release --abi arm64-v8a --compact
+rune android build --release --abi arm64-v8a --minify --proguard-rules android/proguard-rules.pro
+
+# Repo helper script (`scripts/android-run.sh`)
+bash scripts/android-run.sh --build-only --release --abi arm64-v8a --compact
+```
+
+Equivalent project defaults can be configured in `Cargo.toml` under `[package.metadata.rune.android]` or in `rune.toml` under `[android]`:
+
+```toml
+[android]
+compact = true
+# Or enable each tradeoff independently:
+# compress_native_libs = true
+# minify = true
+proguard_rules = ["android/proguard-rules.pro"]
+```
+
 ## Writing an Android Rune app
 
 Compile your crate as a `cdylib` and export the entry point with `rune::android_main!`:

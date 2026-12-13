@@ -393,4 +393,8 @@ fn rune_binary_android_help_lists_build_run_and_key_flags() {
     assert!(text.contains("--split-per-abi"));
     assert!(text.contains("--keystore"));
     assert!(text.contains("--res"));
+    assert!(text.contains("--compress-native-libs"));
+    assert!(text.contains("--minify"));
+    assert!(text.contains("--proguard-rules"));
+    assert!(text.contains("--compact"));
 }

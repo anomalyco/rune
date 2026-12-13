@@ -99,6 +99,10 @@ pub struct FileAndroidConfig {
     pub features: Option<Vec<String>>,
     pub no_default_features: Option<bool>,
     pub release: Option<bool>,
+    pub compress_native_libs: Option<bool>,
+    pub minify: Option<bool>,
+    pub compact: Option<bool>,
+    pub proguard_rules: Option<Vec<PathBuf>>,
     pub abis: Option<Vec<AndroidAbi>>,
     pub split_per_abi: Option<bool>,
     pub manifest: Option<PathBuf>,
@@ -124,6 +128,9 @@ pub struct ResolvedAndroidConfig {
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub release: bool,
+    pub compress_native_libs: bool,
+    pub minify: bool,
+    pub proguard_rules: Vec<PathBuf>,
     pub abis: Vec<AndroidAbi>,
     pub abis_explicit: bool,
     pub split_per_abi: bool,
@@ -185,7 +192,17 @@ pub fn resolve_android_config_with_env(
 
     let no_default_features = args.no_default_features || merged.no_default_features.unwrap_or(false);
     let release = args.release || merged.release.unwrap_or(false);
+    let compress_native_libs =
+        args.compress_native_libs || args.compact || merged.compress_native_libs.unwrap_or(false);
+    let minify = args.minify || args.compact || merged.minify.unwrap_or(false);
     let split_per_abi = args.split_per_abi || merged.split_per_abi.unwrap_or(false);
+    let mut proguard_rules = merged.proguard_rules.unwrap_or_default();
+    for rules in &args.proguard_rules {
+        let resolved = resolve_relative(cwd, rules);
+        if !proguard_rules.contains(&resolved) {
+            proguard_rules.push(resolved);
+        }
+    }
 
     let (abis, abis_explicit) = if !args.abis.is_empty() {
         (dedup_abis(&args.abis), true)
@@ -273,6 +290,9 @@ pub fn resolve_android_config_with_env(
         features,
         no_default_features,
         release,
+        compress_native_libs,
+        minify,
+        proguard_rules,
         abis,
         abis_explicit,
         split_per_abi,
@@ -569,6 +589,23 @@ fn parse_android_table(
     if let Some(item) = table.get("release") {
         cfg.release = Some(expect_bool(item, "release", path)?);
     }
+    if let Some(item) = table.get("compress_native_libs") {
+        cfg.compress_native_libs = Some(expect_bool(item, "compress_native_libs", path)?);
+    }
+    if let Some(item) = table.get("minify") {
+        cfg.minify = Some(expect_bool(item, "minify", path)?);
+    }
+    if let Some(item) = table.get("compact") {
+        cfg.compact = Some(expect_bool(item, "compact", path)?);
+    }
+    if let Some(item) = table.get("proguard_rules") {
+        let raw = expect_string_array(item, "proguard_rules", path)?;
+        cfg.proguard_rules = Some(raw.into_iter().map(|s| resolve_relative(base_dir, Path::new(&s))).collect());
+    }
+    if let Some(compact) = cfg.compact {
+        cfg.compress_native_libs.get_or_insert(compact);
+        cfg.minify.get_or_insert(compact);
+    }
     if let Some(item) = table.get("abis") {
         let raw = expect_string_array(item, "abis", path)?;
         if raw.is_empty() {
@@ -638,6 +675,10 @@ fn apply_overlay(dst: &mut FileAndroidConfig, src: FileAndroidConfig) {
     if src.features.is_some() { dst.features = src.features; }
     if src.no_default_features.is_some() { dst.no_default_features = src.no_default_features; }
     if src.release.is_some() { dst.release = src.release; }
+    if src.compress_native_libs.is_some() { dst.compress_native_libs = src.compress_native_libs; }
+    if src.minify.is_some() { dst.minify = src.minify; }
+    if src.compact.is_some() { dst.compact = src.compact; }
+    if src.proguard_rules.is_some() { dst.proguard_rules = src.proguard_rules; }
     if src.abis.is_some() { dst.abis = src.abis; }
     if src.split_per_abi.is_some() { dst.split_per_abi = src.split_per_abi; }
     if src.manifest.is_some() { dst.manifest = src.manifest; }

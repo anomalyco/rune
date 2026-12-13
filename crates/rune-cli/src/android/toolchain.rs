@@ -52,6 +52,7 @@ pub struct AndroidToolchain {
     pub build_tools_version: String,
     pub aapt2: PathBuf,
     pub d8: PathBuf,
+    pub d8_jar: Option<PathBuf>,
     pub zipalign: PathBuf,
     pub apksigner: PathBuf,
     pub adb: Option<PathBuf>,
@@ -60,6 +61,7 @@ pub struct AndroidToolchain {
     pub llvm_readelf: PathBuf,
     pub kotlinc: PathBuf,
     pub kotlin_stdlib_jar: PathBuf,
+    pub java: Option<PathBuf>,
     pub javac: Option<PathBuf>,
     pub keytool: Option<PathBuf>,
 }
@@ -204,6 +206,7 @@ pub fn discover_toolchain(
         ))
     })?;
 
+    let java = resolve_jdk_tool(host, "java", env);
     let javac = resolve_jdk_tool(host, "javac", env);
     let keytool = resolve_jdk_tool(host, "keytool", env);
 
@@ -218,6 +221,7 @@ pub fn discover_toolchain(
         build_tools_version: bt.version,
         aapt2: bt.aapt2,
         d8: bt.d8,
+        d8_jar: bt.d8_jar,
         zipalign: bt.zipalign,
         apksigner: bt.apksigner,
         adb,
@@ -226,6 +230,7 @@ pub fn discover_toolchain(
         llvm_readelf,
         kotlinc,
         kotlin_stdlib_jar,
+        java,
         javac,
         keytool,
     })
@@ -356,6 +361,7 @@ struct DiscoveredBuildTools {
     version: String,
     aapt2: PathBuf,
     d8: PathBuf,
+    d8_jar: Option<PathBuf>,
     zipalign: PathBuf,
     apksigner: PathBuf,
 }
@@ -397,11 +403,14 @@ fn resolve_build_tools(host: HostOs, sdk_dir: &Path) -> Result<DiscoveredBuildTo
         if let (Some(aapt2), Some(d8), Some(zipalign), Some(apksigner)) =
             (aapt2, d8, zipalign, apksigner)
         {
+            let d8_jar_candidate = dir.join("lib").join("d8.jar");
+            let d8_jar = d8_jar_candidate.is_file().then_some(d8_jar_candidate);
             return Ok(DiscoveredBuildTools {
                 dir,
                 version,
                 aapt2,
                 d8,
+                d8_jar,
                 zipalign,
                 apksigner,
             });
