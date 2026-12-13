@@ -200,6 +200,16 @@ impl UpdateEngine {
         self.feed.external_artifact_url(&ctx, target_slug)
     }
 
+    /// Resolves **strictly** the canonical manual installer download URL for `installer_slug`
+    /// (for example `windows-x64-setup`, `macos-arm64-dmg`, or `linux-x64-appimage`) via
+    /// [`Feed::external_artifact_url`], never substituting an in-app `.tar.zst` archive or
+    /// fallback payload URL. Returns `None` when absent or blank.
+    pub fn external_installer_url_strict(&self, installer_slug: &str) -> Option<String> {
+        self.external_download_url(installer_slug)
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
+    }
+
     /// Resolves an external download URL, preferring [`Feed::external_artifact_url`] for
     /// `target_slug` and falling back to the candidate's fallback or primary payload URL.
     pub fn external_download_url_for(

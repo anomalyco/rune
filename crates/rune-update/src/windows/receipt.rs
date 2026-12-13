@@ -238,30 +238,47 @@ pub fn at(
     });
     if staged_hit {
         let _lock = acquire_stage_lock(root)?;
-        if let Ok(mut data) = store.load()
-            && let Some(val) = data.staged_bundle.as_ref()
-            && let Ok(mut r) = Release::deserialize(val)
-            && bundle::matches_id_for_version(root, exe_name, companion_dll, &r.bundle, &r.version)
-        {
-            if r.bundle.dll_len.is_none() && r.bundle.dll_sha256.is_none() {
-                let Ok(full) = bundle::identify(root, exe_name, companion_dll) else {
-                    return None;
+        let mut promoted: Option<Release> = None;
+        store
+            .modify(&mut |data| {
+                let Some(val) = data.staged_bundle.as_ref() else {
+                    return false;
                 };
-                r.bundle = full;
-            } else {
-                r.bundle.file_id = bundle::current_file_id(root, exe_name, companion_dll);
-            }
-            if let Ok(value) = serde_json::to_value(&r) {
-                data.installed_bundle = Some(value);
-            }
-            data.clear_failed_apply_if_succeeded(&r.version);
-            data.installed_release = Some(InstalledRelease {
-                version: r.version.clone(),
-                sha256: r.sha256.clone(),
-                sequence: data.installed_release.as_ref().and_then(|i| i.sequence),
-            });
-            data.staged_bundle = None;
-            store.save(&data).ok();
+                let Ok(mut r) = Release::deserialize(val) else {
+                    return false;
+                };
+                if !bundle::matches_id_for_version(
+                    root,
+                    exe_name,
+                    companion_dll,
+                    &r.bundle,
+                    &r.version,
+                ) {
+                    return false;
+                }
+                if r.bundle.dll_len.is_none() && r.bundle.dll_sha256.is_none() {
+                    let Ok(full) = bundle::identify(root, exe_name, companion_dll) else {
+                        return false;
+                    };
+                    r.bundle = full;
+                } else {
+                    r.bundle.file_id = bundle::current_file_id(root, exe_name, companion_dll);
+                }
+                if let Ok(value) = serde_json::to_value(&r) {
+                    data.installed_bundle = Some(value);
+                }
+                data.clear_failed_apply_on_install();
+                data.installed_release = Some(InstalledRelease {
+                    version: r.version.clone(),
+                    sha256: r.sha256.clone(),
+                    sequence: data.installed_release.as_ref().and_then(|i| i.sequence),
+                });
+                data.staged_bundle = None;
+                promoted = Some(r);
+                true
+            })
+            .ok();
+        if let Some(r) = promoted {
             #[cfg(feature = "win-install")]
             if let Some(dir) = r.staged_dir_name(root) {
                 crate::win_install::ready::clear_stage_receipt_unlocked(root, Some(&dir));

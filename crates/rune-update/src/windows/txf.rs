@@ -32,23 +32,18 @@ pub fn publish_transacted(
     };
     if let Err(e) = tx.rename(root, previous) {
         drop(tx);
-        if tx_not_supported(&e) {
+        if tx_not_supported(&e) && root.exists() && stage.exists() {
             return Err(TransactedError::Unsupported(e));
         }
         return Err(TransactedError::Failed(e));
     }
     if let Err(e) = tx.rename(stage, root) {
         drop(tx);
-        if tx_not_supported(&e) {
-            return Err(TransactedError::Unsupported(e));
-        }
         return Err(TransactedError::Failed(e));
     }
-    match tx.commit() {
-        Ok(()) => Ok(Mode::Transacted),
-        Err(e) if tx_not_supported(&e) => Err(TransactedError::Unsupported(e)),
-        Err(e) => Err(TransactedError::Failed(e)),
-    }
+    tx.commit()
+        .map(|()| Mode::Transacted)
+        .map_err(TransactedError::Failed)
 }
 
 /// Attempts a KTM-transacted handle-bound retirement of `old`.
@@ -60,14 +55,12 @@ pub fn retire_transacted(old: &Path, guard_exe: Option<&str>) -> Result<Mode, Tr
     };
     if let Err(e) = unlink_node(Some(&tx), old, guard_exe) {
         drop(tx);
-        if tx_not_supported(&e) {
+        if tx_not_supported(&e) && old.exists() {
             return Err(TransactedError::Unsupported(e));
         }
         return Err(TransactedError::Failed(e));
     }
-    match tx.commit() {
-        Ok(()) => Ok(Mode::Transacted),
-        Err(e) if tx_not_supported(&e) => Err(TransactedError::Unsupported(e)),
-        Err(e) => Err(TransactedError::Failed(e)),
-    }
+    tx.commit()
+        .map(|()| Mode::Transacted)
+        .map_err(TransactedError::Failed)
 }

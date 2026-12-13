@@ -104,21 +104,16 @@ impl ProductSpec {
     }
 
     pub fn with_shortcut_basename(mut self, basename: impl Into<String>) -> Self {
-        let b = basename.into();
-        let trimmed = b.trim();
-        self.shortcut_basename = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self.shortcut_basename = Some(basename.into());
         self
     }
 
-    /// Returns `<shortcut_basename>.lnk` (falling back to `<name>.lnk` when unset or blank).
-    pub fn shortcut_file_name(&self) -> String {
-        let base = self
-            .shortcut_basename
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.name);
-        format!("{base}.lnk")
+    /// Validates and returns `<shortcut_basename>.lnk` (or `<name>.lnk` when `shortcut_basename`
+    /// is `None`) as a single legal Windows filename.
+    pub fn shortcut_file_name(&self) -> Result<String, String> {
+        let raw = self.shortcut_basename.as_deref().unwrap_or(&self.name);
+        let stem = validate_windows_filename_stem(raw)?;
+        Ok(format!("{stem}.lnk"))
     }
 
     pub fn with_folder(mut self, folder: impl Into<String>) -> Self {
@@ -231,6 +226,69 @@ impl ProductSpec {
             h & 0xffff_ffff_ffff
         )
     }
+}
+
+fn is_reserved_windows_device_name(stem: &str) -> bool {
+    let head = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        head.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_windows_filename_stem(raw: &str) -> Result<&str, String> {
+    if raw.ends_with(' ') || raw.ends_with('.') {
+        return Err(format!(
+            "shortcut basename {raw:?} must not end with a space or dot"
+        ));
+    }
+    let stem = raw.trim();
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err(format!("shortcut basename {raw:?} is empty or relative"));
+    }
+    if stem.ends_with('.') {
+        return Err(format!(
+            "shortcut basename {raw:?} must not end with a trailing dot"
+        ));
+    }
+    if stem.chars().any(|c| {
+        c == '/'
+            || c == '\\'
+            || c == '\0'
+            || (c as u32) < 0x20
+            || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err(format!(
+            "shortcut basename {raw:?} contains illegal path or Windows filename characters"
+        ));
+    }
+    if is_reserved_windows_device_name(stem) {
+        return Err(format!(
+            "shortcut basename {raw:?} uses a reserved Windows device name"
+        ));
+    }
+    Ok(stem)
 }
 
 /// Derives a safe folder name from a display name by removing parentheses and normalizing spaces.

@@ -418,26 +418,41 @@ pub fn sync_installed_receipt(
         return;
     };
     if file_id(running_exe) == Some((r.dev, r.ino)) {
-        if let Ok(mut data) = store.load() {
-            data.clear_failed_apply_if_succeeded(&r.version);
-            data.installed_release = Some(InstalledRelease {
-                version: r.version,
-                sha256: r.sha256,
-                sequence: data.installed_release.and_then(|prev| prev.sequence),
-            });
-            store.save(&data).ok();
-        }
+        let ver = r.version.clone();
+        let sha = r.sha256.clone();
+        store
+            .modify(&mut |data| {
+                let already = data
+                    .installed_release
+                    .as_ref()
+                    .is_some_and(|cur| cur.version == ver && cur.sha256.eq_ignore_ascii_case(&sha));
+                if !already {
+                    data.installed_release = Some(InstalledRelease {
+                        version: ver.clone(),
+                        sha256: sha.clone(),
+                        sequence: data.installed_release.as_ref().and_then(|p| p.sequence),
+                    });
+                    data.clear_failed_apply_on_install();
+                    true
+                } else {
+                    data.clear_failed_apply_if_succeeded(&ver)
+                }
+            })
+            .ok();
     } else if file_id(installed_exe) != Some((r.dev, r.ino)) {
         std::fs::remove_file(updates.join(INSTALLED_RECEIPT)).ok();
-        if let Ok(mut data) = store.load()
-            && data
-                .installed_release
-                .as_ref()
-                .is_some_and(|cur| cur.version == r.version && cur.sha256 == r.sha256)
-        {
-            data.installed_release = None;
-            store.save(&data).ok();
-        }
+        store
+            .modify(&mut |data| {
+                let matches = data
+                    .installed_release
+                    .as_ref()
+                    .is_some_and(|cur| cur.version == r.version && cur.sha256 == r.sha256);
+                if matches {
+                    data.installed_release = None;
+                }
+                matches
+            })
+            .ok();
     }
 }
 
@@ -650,12 +665,15 @@ pub fn sweep_startup_workspace(
 
 /// Records the newly installed release version and SHA-256 into `store`.
 pub fn record_installed_in_store(store: &dyn UpdateStore, version: String, sha256: String) {
-    if let Ok(mut data) = store.load() {
-        data.installed_release = Some(InstalledRelease {
-            version,
-            sha256,
-            sequence: data.installed_release.and_then(|r| r.sequence),
-        });
-        store.save(&data).ok();
-    }
+    store
+        .modify(&mut |data| {
+            data.clear_failed_apply_on_install();
+            data.installed_release = Some(InstalledRelease {
+                version: version.clone(),
+                sha256: sha256.clone(),
+                sequence: data.installed_release.as_ref().and_then(|r| r.sequence),
+            });
+            true
+        })
+        .ok();
 }

@@ -326,27 +326,22 @@ pub(super) fn is_allowed_existing_legacy_xdg_install_with_env(
         .map(|p| p.home.clone())
         .or_else(|| get_env("HOME").map(PathBuf::from))
         .filter(|h| h.is_absolute());
-    let mut data_homes = Vec::with_capacity(3);
-    for cand in [
-        xdg_paths.map(|p| p.data_home.clone()),
-        get_env("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
-        home.as_ref().map(|h| h.join(".local/share")),
-    ]
-    .into_iter()
-    .flatten()
+    let effective_data_home = xdg_paths
+        .map(|p| p.data_home.clone())
+        .or_else(|| {
+            get_env("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
+        .filter(|p| p.is_absolute());
+    let Some(data_home) = effective_data_home else {
+        return false;
+    };
+    let expected = data_home.join(rel);
+    let exp_lex = normalize_lexical(&expected);
+    if !resolve_posix_path(&expected).is_some_and(|exp_posix| norm == exp_lex && posix == exp_posix)
     {
-        if cand.is_absolute() && !data_homes.contains(&cand) {
-            data_homes.push(cand);
-        }
-    }
-    let matches_legacy_slot = data_homes.iter().any(|dh| {
-        let expected = dh.join(rel);
-        let exp_lex = normalize_lexical(&expected);
-        resolve_posix_path(&expected).is_some_and(|exp_posix| norm == exp_lex && posix == exp_posix)
-    });
-    if !matches_legacy_slot {
         return false;
     }
     for key in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
@@ -372,6 +367,26 @@ pub(super) fn is_allowed_existing_legacy_xdg_install_with_env(
         return false;
     };
     if meta.file_type().is_symlink() || !meta.is_dir() || (uid != 0 && meta.uid() != uid) {
+        return false;
+    }
+    let bin_dir = prefix.join("bin");
+    let Ok(bin_dir_meta) = fs::symlink_metadata(&bin_dir) else {
+        return false;
+    };
+    if bin_dir_meta.file_type().is_symlink()
+        || !bin_dir_meta.is_dir()
+        || (uid != 0 && bin_dir_meta.uid() != uid)
+    {
+        return false;
+    }
+    let bin_path = bin_dir.join(&cfg.package_name);
+    let Ok(bin_meta) = fs::symlink_metadata(&bin_path) else {
+        return false;
+    };
+    if bin_meta.file_type().is_symlink()
+        || !bin_meta.is_file()
+        || (uid != 0 && bin_meta.uid() != uid)
+    {
         return false;
     }
     !has_user_data_sentinels(prefix, cfg)

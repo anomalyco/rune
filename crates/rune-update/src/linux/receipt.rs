@@ -486,25 +486,30 @@ pub fn sync_installed_receipt(
     if let Some(r) = read_installed_receipt(updates) {
         if file_id(placed) == Some((r.dev, r.ino)) {
             if r.version == running_version {
-                if let Ok(mut data) = store.load() {
-                    let already_matches = data.installed_release.as_ref().is_some_and(|cur| {
-                        cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
-                    });
-                    let cleared_failed = data.clear_failed_apply_if_succeeded(running_version);
-                    if !already_matches || cleared_failed {
-                        if !already_matches {
+                let ver = r.version.clone();
+                let sha = r.sha256.clone();
+                store
+                    .modify(&mut |data| {
+                        let already_matches = data.installed_release.as_ref().is_some_and(|cur| {
+                            cur.version == ver && cur.sha256.eq_ignore_ascii_case(&sha)
+                        });
+                        let cleared = if !already_matches {
                             data.installed_release = Some(InstalledRelease {
-                                version: r.version,
-                                sha256: r.sha256,
+                                version: ver.clone(),
+                                sha256: sha.clone(),
                                 sequence: data
                                     .installed_release
                                     .as_ref()
                                     .and_then(|prev| prev.sequence),
                             });
-                        }
-                        store.save(&data).ok();
-                    }
-                }
+                            data.clear_failed_apply_on_install();
+                            true
+                        } else {
+                            data.clear_failed_apply_if_succeeded(running_version)
+                        };
+                        !already_matches || cleared
+                    })
+                    .ok();
                 return;
             }
         } else {
@@ -513,17 +518,20 @@ pub fn sync_installed_receipt(
             cleared_receipt = Some(r);
         }
     }
-    if let Ok(mut data) = store.load()
-        && data.installed_release.as_ref().is_some_and(|cur| {
-            cur.version != running_version
-                || cleared_receipt.as_ref().is_some_and(|r| {
-                    cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
-                })
+    store
+        .modify(&mut |data| {
+            let stale = data.installed_release.as_ref().is_some_and(|cur| {
+                cur.version != running_version
+                    || cleared_receipt.as_ref().is_some_and(|r| {
+                        cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
+                    })
+            });
+            if stale {
+                data.installed_release = None;
+            }
+            stale
         })
-    {
-        data.installed_release = None;
-        store.save(&data).ok();
-    }
+        .ok();
 }
 
 pub fn record_apply_failure(updates: &Path, version: &str, message: &str) {

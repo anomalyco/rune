@@ -138,6 +138,12 @@ impl MacPlatform {
                 .map(|()| fb.checksum.to_hex())
         };
 
+        let is_quarantined_sha = |sha: &str| {
+            self.store
+                .load()
+                .ok()
+                .is_some_and(|d| d.is_quarantined(&cand.offer.version, Some(sha)))
+        };
         if let Ok(slot) = self.staged.lock()
             && let Some(st) = slot.as_ref()
             && st.version == cand.offer.version
@@ -145,6 +151,7 @@ impl MacPlatform {
         {
             let primary_hit = st.sha256.eq_ignore_ascii_case(&target_sha);
             let fallback_hit = !primary_hit
+                && !is_quarantined_sha(&st.sha256)
                 && verified_fallback_sha().is_some_and(|fb| st.sha256.eq_ignore_ascii_case(&fb));
             if primary_hit || fallback_hit {
                 return Ok(());
@@ -155,6 +162,7 @@ impl MacPlatform {
         }
         if let Some(fb_sha) = verified_fallback_sha()
             && fb_sha.len() == 64
+            && !is_quarantined_sha(&fb_sha)
             && self.adopt_persisted_stage(&cand.offer.version, &fb_sha)?
         {
             return Ok(());

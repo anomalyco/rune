@@ -108,9 +108,20 @@ pub trait Platform: Send + Sync + 'static {
         })
     }
 
-    /// Version and optional SHA-256 digest of the active staged or checked release candidate.
+    /// Version and optional SHA-256 digest of the most recently checked release candidate.
     fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
         None
+    }
+
+    /// Actual SHA-256 digest of the payload currently staged on disk/in memory (whether primary
+    /// archive or fallback payload).
+    fn staged_digest(&self) -> Option<String> {
+        None
+    }
+
+    /// Returns `true` when the previous installation is still intact at its install path.
+    fn is_install_intact(&self) -> bool {
+        true
     }
 }
 

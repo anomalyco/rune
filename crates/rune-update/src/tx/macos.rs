@@ -353,16 +353,23 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                     std::fs::remove_dir_all(&incoming).ok();
                 }
                 let mut msg = format!("could not move update into place: {err}");
-                if let Err(restore_err) = restore_res {
+                let restore_failed = if let Err(restore_err) = restore_res {
                     msg.push_str(&format!(
                         "; failed to restore previous bundle from {}: {restore_err}",
                         outgoing.display()
                     ));
-                }
+                    true
+                } else {
+                    false
+                };
                 if let Some(re_err) = restage_err {
                     msg.push_str(&format!("; failed to return staged bundle: {re_err}"));
                 }
-                return Err(UpdateError::handoff(msg));
+                return Err(if restore_failed {
+                    UpdateError::rollback_failed(msg)
+                } else {
+                    UpdateError::handoff(msg)
+                });
             }
             Ok(SwapHandle {
                 live_path: live_path.to_path_buf(),

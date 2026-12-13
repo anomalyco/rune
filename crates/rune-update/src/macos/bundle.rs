@@ -690,6 +690,26 @@ pub fn swap_atomic(staged: &Path, dest: &Path) -> Result<SwapHandle, String> {
     tx_mac::swap(dest, staged).map_err(|e| e.to_string())
 }
 
+/// Like [`swap_atomic`], returning a typed [`crate::store::ApplyFailureKind`] so failed rollbacks
+/// and verification rejections are never collapsed into `MechanismBlocked`.
+pub fn swap_atomic_typed(
+    staged: &Path,
+    dest: &Path,
+) -> Result<SwapHandle, (crate::store::ApplyFailureKind, String)> {
+    tx_mac::swap(dest, staged).map_err(|e| {
+        let kind = match e.kind() {
+            crate::model::UpdateErrorKind::RollbackFailed(_) => {
+                crate::store::ApplyFailureKind::RollbackFailed
+            }
+            crate::model::UpdateErrorKind::Verification(_) => {
+                crate::store::ApplyFailureKind::VerificationFailed
+            }
+            _ => crate::store::ApplyFailureKind::MechanismBlocked,
+        };
+        (kind, e.to_string())
+    })
+}
+
 /// Reverses an uncommitted swap via [`crate::tx::macos::rollback`].
 pub fn rollback_swap(swapped: &SwapHandle) -> Result<(), String> {
     tx_mac::rollback(swapped).map_err(|e| e.to_string())

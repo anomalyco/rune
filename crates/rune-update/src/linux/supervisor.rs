@@ -306,17 +306,6 @@ pub fn run_with_argv(
     let record_fail = |kind: ApplyFailureKind, msg: &str| {
         receipt::record_apply_failure_classified(&a.updates, &a.version, digest, kind, msg);
     };
-    let classify_swap = |reason: &str| {
-        if reason.contains("SHA-256")
-            || reason.contains("mismatch")
-            || reason.contains("signature")
-            || reason.contains("verification")
-        {
-            ApplyFailureKind::VerificationFailed
-        } else {
-            ApplyFailureKind::MechanismBlocked
-        }
-    };
 
     loop {
         let next_event = match effect {
@@ -364,15 +353,25 @@ pub fn run_with_argv(
                         timing.log(&format!("swapped {} via {}", a.version, swap.method));
                         HandoffEvent::QuitOnlySwapped(swap)
                     }
-                    Err(SwapError::PreserveStage(reason)) => {
+                    Err(err @ SwapError::PreserveStage(_)) => {
+                        let kind = err.kind();
+                        let SwapError::PreserveStage(reason) = err else {
+                            unreachable!()
+                        };
                         timing.log(&reason);
-                        record_fail(classify_swap(&reason), &reason);
+                        record_fail(kind, &reason);
                         timing.flush_json(false, Some(&reason));
                         return 1;
                     }
-                    Err(SwapError::RetireStage(e)) => {
-                        failure_kind = classify_swap(&e);
-                        HandoffEvent::QuitOnlySwapFailed(e)
+                    Err(err) => {
+                        failure_kind = err.kind();
+                        let reason = match err {
+                            SwapError::RetireStage(r)
+                            | SwapError::Verification(r)
+                            | SwapError::RollbackFailed(r)
+                            | SwapError::PreserveStage(r) => r,
+                        };
+                        HandoffEvent::QuitOnlySwapFailed(reason)
                     }
                 }
             }
@@ -452,15 +451,25 @@ pub fn run_with_argv(
                             },
                         }
                     }
-                    Err(SwapError::PreserveStage(reason)) => {
+                    Err(err @ SwapError::PreserveStage(_)) => {
+                        let kind = err.kind();
+                        let SwapError::PreserveStage(reason) = err else {
+                            unreachable!()
+                        };
                         timing.log(&reason);
-                        record_fail(classify_swap(&reason), &reason);
+                        record_fail(kind, &reason);
                         spawn::write_ctrl_error(a.ctrl_fd, &reason);
                         timing.flush_json(false, Some(&reason));
                         return 1;
                     }
-                    Err(SwapError::RetireStage(reason)) => {
-                        failure_kind = classify_swap(&reason);
+                    Err(err) => {
+                        failure_kind = err.kind();
+                        let reason = match err {
+                            SwapError::RetireStage(r)
+                            | SwapError::Verification(r)
+                            | SwapError::RollbackFailed(r)
+                            | SwapError::PreserveStage(r) => r,
+                        };
                         HandoffEvent::SwapOrSpawnFailed { swap: None, reason }
                     }
                 }

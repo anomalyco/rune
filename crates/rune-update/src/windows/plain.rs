@@ -14,7 +14,7 @@ pub use crate::tx::windows::{
 };
 
 use super::txf::{self, Mode, TransactedError};
-use super::{bundle, dir_name, receipt, strip_prefix_ci};
+use super::{bundle, receipt};
 
 /// Publishes `stage` into `root` (moving `root` aside to `previous`), preferring KTM TxF and
 /// falling back to [`publish_plain`] on explicit `tx_not_supported` errors.
@@ -157,4 +157,50 @@ pub(super) fn open_external_system(clean: &str) -> Result<(), String> {
         Ok(s) => Err(format!("Could not open the download ({s})")),
         Err(e) => Err(format!("Could not open the download: {e}")),
     }
+}
+
+pub(crate) fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_pid_prefix(rest: &str) -> Option<u32> {
+    rest.split_once('-')?.0.parse().ok()
+}
+
+pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let len = prefix.len();
+    s.is_char_boundary(len)
+        .then(|| s[..len].eq_ignore_ascii_case(prefix).then_some(&s[len..]))
+        .flatten()
+}
+
+pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    s.is_char_boundary(start)
+        .then(|| {
+            s[start..]
+                .eq_ignore_ascii_case(suffix)
+                .then_some(&s[..start])
+        })
+        .flatten()
+}
+
+pub(super) fn check_replaceable(root: &Path) -> Result<(), String> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| "The install folder has no parent folder.".to_owned())?;
+    let probe = parent.join(format!(
+        ".rune-update-write-probe-{}-{}",
+        std::process::id(),
+        super::SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|_| format!("{} is not writable.", parent.display()))?;
+    std::fs::remove_file(&probe).ok();
+    Ok(())
 }

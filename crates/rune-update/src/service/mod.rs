@@ -113,7 +113,9 @@ pub struct UpdaterService {
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
     failed_apply: Option<FailedApply>,
-    active_digest: Option<(String, Option<String>)>,
+    checked_digest: Option<(String, Option<String>)>,
+    staged_digest: Option<(String, Option<String>)>,
+    pending_staged_digest: Option<Option<String>>,
     handoff_quit: bool,
     install_on_quit_active: bool,
     quit_handle: Option<std::thread::JoinHandle<()>>,
@@ -198,7 +200,9 @@ impl UpdaterService {
             auto_check: AutoCheckState::default(),
             stage_backoff: StageBackoff::Ready,
             failed_apply: None,
-            active_digest: None,
+            checked_digest: None,
+            staged_digest: None,
+            pending_staged_digest: None,
             handoff_quit: false,
             install_on_quit_active: false,
             quit_handle: None,
@@ -266,12 +270,12 @@ impl UpdaterService {
         }
     }
 
-    fn is_build_quarantined(&self, version: &str) -> bool {
+    fn is_checked_quarantined(&self, version: &str) -> bool {
         let Some(ref failed) = self.failed_apply else {
             return false;
         };
         let digest = self
-            .active_digest
+            .checked_digest
             .as_ref()
             .filter(|(v, _)| v == version)
             .and_then(|(_, d)| d.clone())
@@ -281,6 +285,25 @@ impl UpdaterService {
                     .and_then(|p| p.pending_version_digest())
                     .filter(|(v, _)| v == version)
                     .and_then(|(_, d)| d)
+            });
+        failed.is_quarantined(version, digest.as_deref())
+    }
+
+    fn is_staged_quarantined(&self, version: &str) -> bool {
+        let Some(ref failed) = self.failed_apply else {
+            return false;
+        };
+        let digest = self
+            .staged_digest
+            .as_ref()
+            .filter(|(v, _)| v == version)
+            .and_then(|(_, d)| d.clone())
+            .or_else(|| self.platform.get().and_then(|p| p.staged_digest()))
+            .or_else(|| {
+                self.checked_digest
+                    .as_ref()
+                    .filter(|(v, _)| v == version)
+                    .and_then(|(_, d)| d.clone())
             });
         failed.is_quarantined(version, digest.as_deref())
     }
@@ -358,7 +381,7 @@ impl UpdaterService {
                 && machine::can_install_on_quit(&self.state)
                 && !self
                     .ready_version_now()
-                    .is_some_and(|v| self.is_build_quarantined(v))
+                    .is_some_and(|v| self.is_staged_quarantined(v))
                 && self
                     .platform
                     .get()
@@ -413,15 +436,25 @@ impl UpdaterService {
         let had_pending_quit = self.pending_quit_attempt.is_some();
         loop {
             match self.messages.try_recv() {
-                Ok(Message::Started(platform, event, failed_apply)) => {
+                Ok(Message::Started(platform, event, failed_apply, init_staged_digest)) => {
                     self.snapshot.version = platform.version().to_owned();
                     self.failed_apply = failed_apply;
+                    if let Event::Started {
+                        persisted: Some(ref ver),
+                        ..
+                    } = event
+                    {
+                        self.staged_digest = Some((ver.clone(), init_staged_digest));
+                    }
                     self.platform.set(platform).ok();
                     self.revision += 1;
                     self.dispatch(event);
                 }
                 Ok(Message::CandidateDigest(ver, digest)) => {
-                    self.active_digest = Some((ver, digest));
+                    self.checked_digest = Some((ver, digest));
+                }
+                Ok(Message::StagedDigest(digest)) => {
+                    self.pending_staged_digest = Some(digest);
                 }
                 Ok(Message::FailedApply(failed_apply)) => {
                     self.failed_apply = failed_apply;
@@ -454,7 +487,7 @@ impl UpdaterService {
         }
         if (self.auto_install_on_ready || self.platform.get().is_some_and(|p| p.auto_install()))
             && let View::Ready(ref ver) = self.snapshot.state
-            && !self.is_build_quarantined(ver)
+            && !self.is_staged_quarantined(ver)
             && self.auto_install_attempted_version.as_deref() != Some(ver.as_str())
         {
             self.auto_install_attempted_version = Some(ver.clone());
@@ -597,7 +630,7 @@ impl UpdaterService {
             Event::CheckSucceeded(attempt, Some(machine::Target::Restart(version)))
                 if self.scheduled_check_only(*attempt) =>
             {
-                if self.is_build_quarantined(version) {
+                if self.is_checked_quarantined(version) {
                     event = Event::CheckSucceeded(*attempt, None);
                 } else if let Some(reason) =
                     self.stage_backoff.blocks(version, now()).map(str::to_owned)
@@ -623,6 +656,19 @@ impl UpdaterService {
                     .step(AutoCheckEvent::EnteredReady { now: now() });
             } else if was_ready && !is_ready {
                 self.auto_check.step(AutoCheckEvent::LeftReady);
+            }
+        }
+        if stage_succeeded && let View::Ready(ref ver) = view {
+            let staged_dig = self
+                .pending_staged_digest
+                .take()
+                .flatten()
+                .or_else(|| self.platform.get().and_then(|p| p.staged_digest()));
+            self.staged_digest = Some((ver.clone(), staged_dig));
+        } else if !matches!(view, View::Ready(_)) {
+            self.pending_staged_digest = None;
+            if !matches!(self.state, State::Installing { .. }) {
+                self.staged_digest = None;
             }
         }
         if view != self.snapshot.state && !matches!(self.state, State::Disposed(_)) {

@@ -29,8 +29,14 @@ pub(super) enum Job {
 }
 
 pub(super) enum Message {
-    Started(Arc<dyn Platform>, Event, Option<FailedApply>),
+    Started(
+        Arc<dyn Platform>,
+        Event,
+        Option<FailedApply>,
+        Option<String>,
+    ),
     CandidateDigest(String, Option<String>),
+    StagedDigest(Option<String>),
     FailedApply(Option<FailedApply>),
     Tick,
     Event(Event),
@@ -133,35 +139,38 @@ impl Worker {
                     self.send(Message::Event(Event::Unavailable));
                     return ControlFlow::Break(());
                 };
-                let mut data = match self.store.load() {
-                    Ok(d) => d,
-                    Err(err) => {
-                        eprintln!("updater: failed to load persisted state: {err}");
-                        StoreData::default()
-                    }
-                };
-                let mut dirty = data.clear_failed_apply_if_succeeded(platform.version());
                 let last_failure = platform.take_last_apply_failure();
-                if let Some(ref failure) = last_failure
-                    && !failure.version.is_empty()
-                    && failure.version != platform.version()
-                {
-                    data.record_apply_failure(
-                        &failure.version,
-                        failure.digest.as_deref(),
-                        failure.kind,
-                    );
-                    if failure.kind == ApplyFailureKind::ReplacementCrashed
-                        && data.ready_version.as_deref() == Some(failure.version.as_str())
+                let mut loaded_snapshot: Option<StoreData> = None;
+                // Never overwrite persisted store state if `load()` returns an error.
+                if let Err(err) = self.store.modify(&mut |data| {
+                    let mut dirty = data.clear_failed_apply_if_succeeded(platform.version());
+                    if let Some(ref failure) = last_failure
+                        && !failure.version.is_empty()
+                        && failure.version != platform.version()
                     {
-                        data.ready_version = None;
+                        data.record_apply_failure(
+                            &failure.version,
+                            failure.digest.as_deref(),
+                            failure.kind,
+                        );
+                        if failure.kind == ApplyFailureKind::ReplacementCrashed
+                            && data.ready_version.as_deref() == Some(failure.version.as_str())
+                        {
+                            data.ready_version = None;
+                        }
+                        dirty = true;
                     }
-                    dirty = true;
+                    loaded_snapshot = Some(data.clone());
+                    dirty
+                }) {
+                    eprintln!("updater: failed to load/update persisted state: {err}");
                 }
-                if dirty && let Err(err) = self.store.save(&data) {
-                    eprintln!("updater: failed to persist apply failure state: {err}");
-                }
-                let persisted = data.ready_version.filter(|v| !v.is_empty());
+                let (persisted, failed_apply) = match loaded_snapshot {
+                    Some(d) => (d.ready_version.filter(|v| !v.is_empty()), d.failed_apply),
+                    None => (None, None),
+                };
+                let initial_staged_digest =
+                    persisted.as_ref().and_then(|_| platform.staged_digest());
                 if !self.send(Message::Started(
                     platform.clone(),
                     Event::Started {
@@ -169,7 +178,8 @@ impl Worker {
                         persisted,
                         external: platform.external(),
                     },
-                    data.failed_apply,
+                    failed_apply,
+                    initial_staged_digest,
                 )) {
                     return ControlFlow::Break(());
                 }
@@ -220,7 +230,10 @@ impl Worker {
                 };
                 let event =
                     match platform.stage(&|step, done, total| self.staged(step, done, total)) {
-                        Ok(()) => Event::StageSucceeded(a),
+                        Ok(()) => {
+                            let _ = self.send(Message::StagedDigest(platform.staged_digest()));
+                            Event::StageSucceeded(a)
+                        }
                         Err(e) => match platform.fallback_download_url() {
                             Some(url) => Event::StageFallback(a, url, e),
                             None => Event::StageFailed(a, e),
@@ -238,6 +251,7 @@ impl Worker {
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
+                let staged_dig = platform.staged_digest();
                 let pending = platform.pending_version_digest();
                 let event = match platform.install() {
                     Ok(()) => Event::RestartSucceeded(a),
@@ -249,26 +263,48 @@ impl Worker {
                         let (ver, digest) = if let Some(ref f) = classified
                             && !f.version.is_empty()
                         {
-                            (Some(f.version.clone()), f.digest.clone())
+                            (Some(f.version.clone()), f.digest.clone().or(staged_dig))
+                        } else if let Some(tv) = target_version {
+                            let d = staged_dig.or_else(|| {
+                                pending
+                                    .as_ref()
+                                    .filter(|(pv, _)| *pv == tv)
+                                    .and_then(|(_, pd)| pd.clone())
+                            });
+                            (Some(tv), d)
                         } else if let Some((pv, pd)) = pending {
-                            (Some(pv), pd)
+                            (Some(pv), staged_dig.or(pd))
                         } else {
-                            (target_version, None)
+                            (None, staged_dig)
                         };
+                        let mut persisted_failure: Option<FailedApply> = None;
                         if let Some(ref v) = ver
                             && !v.is_empty()
                             && v != platform.version()
-                            && let Ok(mut data) = self.store.load()
+                            && self
+                                .store
+                                .modify(&mut |data| {
+                                    data.record_apply_failure(v, digest.as_deref(), kind);
+                                    persisted_failure = data.failed_apply.clone();
+                                    true
+                                })
+                                .is_ok()
                         {
-                            data.record_apply_failure(v, digest.as_deref(), kind);
-                            if self.store.save(&data).is_ok() {
-                                let _ = self.send(Message::FailedApply(data.failed_apply));
-                            }
+                            let _ = self.send(Message::FailedApply(persisted_failure.clone()));
                         }
-                        match platform.fallback_download_url() {
-                            Some(url) if kind == ApplyFailureKind::MechanismBlocked => {
-                                Event::RestartFallback(a, url, e)
-                            }
+                        let fallback_eligible = kind == ApplyFailureKind::MechanismBlocked
+                            && ver.as_deref().is_some_and(|v| {
+                                persisted_failure
+                                    .as_ref()
+                                    .is_some_and(|f| f.is_mechanism_blocked(v))
+                            })
+                            && platform.is_install_intact();
+                        match platform
+                            .fallback_download_url()
+                            .map(|u| u.trim().to_owned())
+                            .filter(|u| !u.is_empty())
+                        {
+                            Some(url) if fallback_eligible => Event::RestartFallback(a, url, e),
                             _ if !platform.has_staged() => Event::RestartInvalidated(a, e),
                             _ => Event::RestartFailed(a, e),
                         }

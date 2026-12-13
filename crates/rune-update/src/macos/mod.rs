@@ -466,11 +466,7 @@ impl Platform for MacPlatform {
             && self.bundle.path.join(&self.exe_rel).is_file()
         {
             let dmg_target = self.external_target_slug(plat);
-            if let Some(url) = engine
-                .external_download_url_for(Some(&cand), &dmg_target, true)
-                .map(|u| u.trim().to_owned())
-                .filter(|u| !u.is_empty())
-            {
+            if let Some(url) = engine.external_installer_url_strict(&dmg_target) {
                 return Ok(Some(Target::External { version, url }));
             }
         }
@@ -531,14 +527,16 @@ impl Platform for MacPlatform {
     fn fallback_download_url(&self) -> Option<String> {
         let engine = self.engine.as_ref()?;
         let dmg_target = self.external_target_slug(current_mac_platform());
-        let found = self.found.lock().ok().and_then(|g| g.clone());
-        engine.external_download_url_for(found.as_ref(), &dmg_target, true)
+        engine.external_installer_url_strict(&dmg_target)
     }
     fn has_staged(&self) -> bool {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
     }
+    fn is_install_intact(&self) -> bool {
+        self.bundle.path.join(&self.exe_rel).is_file()
+    }
     fn take_last_error(&self) -> Option<String> {
-        receipt::take_apply_failure(&self.updates_dir).map(|raw| self.hooks.format_error(&raw))
+        self.take_last_apply_failure().map(|f| f.message)
     }
 
     fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
@@ -557,15 +555,19 @@ impl Platform for MacPlatform {
     }
 
     fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
-        if let Ok(g) = self.staged.lock()
-            && let Some(ref s) = *g
+        if let Ok(g) = self.found.lock()
+            && let Some(ref c) = *g
         {
-            return Some((s.version.clone(), Some(s.sha256.clone())));
+            let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
+            return Some((c.offer.version.clone(), sha));
         }
-        let g = self.found.lock().ok()?;
-        let c = g.as_ref()?;
-        let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
-        Some((c.offer.version.clone(), sha))
+        let g = self.staged.lock().ok()?;
+        let s = g.as_ref()?;
+        Some((s.version.clone(), Some(s.sha256.clone())))
+    }
+
+    fn staged_digest(&self) -> Option<String> {
+        self.staged.lock().ok()?.as_ref().map(|s| s.sha256.clone())
     }
 }
 

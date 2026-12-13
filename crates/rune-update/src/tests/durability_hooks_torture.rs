@@ -197,19 +197,21 @@ fn product_spec_shortcut_basename_avoids_sibling_collision() {
         "1.0.0",
     );
     assert_eq!(base.shortcut_basename, None);
-    assert_eq!(base.shortcut_file_name(), "Acme Dev.lnk");
+    assert_eq!(base.shortcut_file_name().unwrap(), "Acme Dev.lnk");
 
     let local = base
         .clone()
         .with_app_id("com.example.acme.local")
         .with_shortcut_basename("Acme Dev (Local)");
     assert_eq!(local.shortcut_basename.as_deref(), Some("Acme Dev (Local)"));
-    assert_eq!(local.shortcut_file_name(), "Acme Dev (Local).lnk");
-    assert_ne!(local.shortcut_file_name(), base.shortcut_file_name());
+    assert_eq!(local.shortcut_file_name().unwrap(), "Acme Dev (Local).lnk");
+    assert_ne!(
+        local.shortcut_file_name().unwrap(),
+        base.shortcut_file_name().unwrap()
+    );
 
     let blank = base.clone().with_shortcut_basename("   ");
-    assert_eq!(blank.shortcut_basename, None);
-    assert_eq!(blank.shortcut_file_name(), "Acme Dev.lnk");
+    assert!(blank.shortcut_file_name().is_err());
 }
 
 #[cfg(all(windows, feature = "local-tx"))]
@@ -217,13 +219,14 @@ fn product_spec_shortcut_basename_avoids_sibling_collision() {
 fn windows_txf_error_range_fallback_covers_6700_to_6899() {
     use crate::tx::windows::{tx_not_supported, tx_not_supported_code};
 
-    for code in [1_u32, 50, 6700, 6716, 6722, 6805, 6899] {
+    for code in [1_u32, 50, 6700, 6704, 6706, 6716, 6722, 6805, 6899] {
         assert!(tx_not_supported_code(code), "code {code} must fall back");
         assert!(tx_not_supported(&std::io::Error::from_raw_os_error(
             code as i32
         )));
     }
-    for code in [5_u32, 32, 33, 6699, 6900] {
+    // 6705 (ERROR_TRANSACTION_ALREADY_COMMITTED) + non-KTM errors must NOT trigger Plain fallback!
+    for code in [5_u32, 32, 33, 6699, 6705, 6900] {
         assert!(
             !tx_not_supported_code(code),
             "code {code} must NOT trigger TxF fallback"
@@ -652,8 +655,23 @@ mod linux_tests {
         );
         assert!(uninstall_linux_in(&dev_alias, Some(&legacy_dir), Some(&xdg)).is_err());
 
-        // Existing matching-channel receipt in `$XDG_DATA_HOME/acme-app` updates & uninstalls cleanly.
+        // Receipt-only `$XDG_DATA_HOME/acme-app` (missing regular owned `bin/acme`) MUST be REFUSED!
         write_install_receipt(&legacy_dir, &receipt("beta")).unwrap();
+        assert!(
+            install_linux_in(
+                &dev_alias,
+                Some(&legacy_dir),
+                Some(&src_exe),
+                false,
+                Some(&xdg),
+            )
+            .is_err()
+        );
+        assert!(uninstall_linux_in(&dev_alias, Some(&legacy_dir), Some(&xdg)).is_err());
+
+        // Real legacy install (`install.json` + regular owned `bin/acme`) updates & uninstalls cleanly.
+        std::fs::create_dir_all(legacy_dir.join("bin")).unwrap();
+        std::fs::copy(&src_exe, legacy_dir.join("bin/acme")).unwrap();
         install_linux_in(
             &dev_alias,
             Some(&legacy_dir),
@@ -723,9 +741,14 @@ mod linux_tests {
         u.trust.signature_mode = crate::trust::SignatureMode::Disabled;
         let cfg = LinuxUpdateConfig::from_updater(&u).with_package_name("acme");
         let store = Arc::new(MemoryUpdateStore::default());
+        let (target_key, ext_key) = if cfg!(target_arch = "aarch64") {
+            ("linux-arm64-zst", "linux-arm64-appimage")
+        } else {
+            ("linux-x64-zst", "linux-x64-appimage")
+        };
         let feed = Arc::new(StaticTestFeed {
-            target_key: "linux-x64-zst",
-            ext_key: "linux-x64-appimage",
+            target_key,
+            ext_key,
             ext_url: "https://example.test/acme-2.0.0.AppImage",
         });
         let plat = Linux::new(

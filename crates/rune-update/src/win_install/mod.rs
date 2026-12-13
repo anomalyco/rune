@@ -99,9 +99,10 @@ mod ops {
         }
         let clsid = spec.toast_activator();
         let workdir = folders::profile().unwrap_or_else(|| root.to_path_buf());
+        let link_file = spec.shortcut_file_name()?;
         let start = folders::programs()
             .ok_or("no Start menu folder")?
-            .join(spec.shortcut_file_name());
+            .join(&link_file);
         shortcut::create(
             &start,
             &exe,
@@ -113,7 +114,7 @@ mod ops {
         if desktop_shortcut {
             let desktop = folders::desktop()
                 .ok_or("no Desktop folder")?
-                .join(spec.shortcut_file_name());
+                .join(&link_file);
             shortcut::create(
                 &desktop,
                 &exe,
@@ -144,7 +145,7 @@ mod ops {
         let mut refreshed_links = false;
         if exe.is_file() {
             let clsid = spec.toast_activator();
-            let link_file = spec.shortcut_file_name();
+            let link_file = spec.shortcut_file_name()?;
             for link in [folders::programs(), folders::desktop()]
                 .into_iter()
                 .flatten()
@@ -219,11 +220,12 @@ mod ops {
             folders::desktop(),
             folders::taskbar_pins(),
         ];
-        let link_file = spec.shortcut_file_name();
-        for link in links.into_iter().flatten().map(|dir| dir.join(&link_file)) {
-            let ours = shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe));
-            if ours && std::fs::remove_file(&link).is_ok() {
-                done.push(format!("removed {}", link.display()));
+        if let Ok(link_file) = spec.shortcut_file_name() {
+            for link in links.into_iter().flatten().map(|dir| dir.join(&link_file)) {
+                let ours = shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe));
+                if ours && std::fs::remove_file(&link).is_ok() {
+                    done.push(format!("removed {}", link.display()));
+                }
             }
         }
         done.extend(registry::remove_entry(spec));

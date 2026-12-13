@@ -245,7 +245,7 @@ pub fn run_supervisor(
                         }
                     }
                 }
-                let next_ev = match bundle::swap_atomic(&a.staged, &a.dest) {
+                let next_ev = match bundle::swap_atomic_typed(&a.staged, &a.dest) {
                     Ok(swapped) => {
                         timing.swapped_via = Some(swapped.strategy);
                         timing.mark("helper.swapped");
@@ -263,9 +263,9 @@ pub fn run_supervisor(
                         );
                         HandoffEvent::Swapped(swapped)
                     }
-                    Err(e) => {
+                    Err((kind, e)) => {
                         timing.log(&format!("swap failed: {e}"));
-                        failure_kind = ApplyFailureKind::MechanismBlocked;
+                        failure_kind = kind;
                         HandoffEvent::SwapFailed(e)
                     }
                 };
