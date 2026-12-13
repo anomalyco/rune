@@ -23,7 +23,7 @@ use super::LinuxUpdateConfig;
 use super::dirfd::{self, VerifiedDir};
 use super::receipt::{self, StagedMeta};
 use super::spawn::{self, SpawnedChild};
-use super::swap::{self, SwapRecord};
+use super::swap::{self, SwapError, SwapRecord};
 use super::xdg;
 
 #[derive(Clone, Copy)]
@@ -242,7 +242,11 @@ pub fn run_with_argv(
     }
 
     let cfg = match config_override {
-        Some(c) => c.clone(),
+        Some(c) => {
+            let mut merged = c.clone();
+            merged.merge_supervisor_env(&a.bin_name);
+            merged
+        }
         None => LinuxUpdateConfig::from_supervisor_env(&a.bin_name),
     };
     if a.unpacked && a.bin_name.is_empty() {
@@ -296,7 +300,6 @@ pub fn run_with_argv(
         },
     );
     let mut stderr_buf: Vec<u8> = Vec::new();
-    let mut _install_lock: Option<crate::tx::InstallLock> = None;
 
     loop {
         let next_event = match effect {
@@ -310,16 +313,6 @@ pub fn run_with_argv(
                 }
             }
             HandoffEffect::PerformQuitOnlySwap => {
-                match crate::tx::InstallLock::acquire(&a.dest, false) {
-                    Ok(lock) => _install_lock = Some(lock),
-                    Err(e) => {
-                        let reason = format!("could not acquire install lock: {e}");
-                        timing.log(&reason);
-                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
-                        timing.flush_json(false, Some(&reason));
-                        return 1;
-                    }
-                }
                 let swap_res = if a.unpacked {
                     swap::prewarm_and_swap_unpacked(
                         &a.dest,
@@ -354,21 +347,16 @@ pub fn run_with_argv(
                         timing.log(&format!("swapped {} via {}", a.version, swap.method));
                         HandoffEvent::QuitOnlySwapped(swap)
                     }
-                    Err(e) => HandoffEvent::QuitOnlySwapFailed(e),
-                }
-            }
-            HandoffEffect::PrewarmSwapAndSpawn => {
-                match crate::tx::InstallLock::acquire(&a.dest, false) {
-                    Ok(lock) => _install_lock = Some(lock),
-                    Err(e) => {
-                        let reason = format!("could not acquire install lock: {e}");
+                    Err(SwapError::PreserveStage(reason)) => {
                         timing.log(&reason);
                         receipt::record_apply_failure(&a.updates, &a.version, &reason);
-                        spawn::write_ctrl_error(a.ctrl_fd, &reason);
                         timing.flush_json(false, Some(&reason));
                         return 1;
                     }
+                    Err(SwapError::RetireStage(e)) => HandoffEvent::QuitOnlySwapFailed(e),
                 }
+            }
+            HandoffEffect::PrewarmSwapAndSpawn => {
                 let swap_res = if a.unpacked {
                     swap::prewarm_and_swap_unpacked(
                         &a.dest,
@@ -444,7 +432,16 @@ pub fn run_with_argv(
                             },
                         }
                     }
-                    Err(reason) => HandoffEvent::SwapOrSpawnFailed { swap: None, reason },
+                    Err(SwapError::PreserveStage(reason)) => {
+                        timing.log(&reason);
+                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                        spawn::write_ctrl_error(a.ctrl_fd, &reason);
+                        timing.flush_json(false, Some(&reason));
+                        return 1;
+                    }
+                    Err(SwapError::RetireStage(reason)) => {
+                        HandoffEvent::SwapOrSpawnFailed { swap: None, reason }
+                    }
                 }
             }
             HandoffEffect::RetrySpawnWithExtract {
@@ -678,6 +675,9 @@ pub fn run_with_argv(
                     Ok(()) => {
                         timing.mark("helper.rolled_back");
                         retire_failed_stage(&a, &cfg);
+                        // Persist apply-error.json strictly BEFORE relaunching the restored build
+                        // so its startup `take_last_error()` read never races with the supervisor.
+                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
                         match spawn::spawn_restored_detached(
                             &launch_exe,
                             &clean_args,
@@ -692,15 +692,16 @@ pub fn run_with_argv(
                             Err(e) => {
                                 timing.log(&format!("failed to relaunch restored build: {e}"));
                                 reason = format!("{reason}; relaunch failed: {e}");
+                                receipt::record_apply_failure(&a.updates, &a.version, &reason);
                             }
                         }
                     }
                     Err(rb_err) => {
                         timing.log(&format!("rollback failed: {rb_err}"));
                         reason = format!("{reason}; rollback failed: {rb_err}");
+                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
                     }
                 }
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }
