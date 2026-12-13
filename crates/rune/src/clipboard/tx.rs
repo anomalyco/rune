@@ -332,18 +332,6 @@ impl Tx {
         *paste = paste.saturating_add(1);
     }
 
-    /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
-    /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
-    /// nothing readable. HTML is sanitised, and on macOS made from RTF when that's all there
-    /// is. Nothing is pasted anywhere. The web asks the browser, which may prompt or refuse.
-    ///
-    /// ```
-    /// # use rune::Tx;
-    /// # struct Composer { preview: Option<String> }
-    /// # fn _read(tx: &mut Tx) {
-    /// tx.read_clipboard(|s: &mut Composer, content, _| s.preview = content.html().map(Into::into));
-    /// # }
-    /// ```
     /// Copy a multi-MIME [`ClipboardOffer`](crate::ClipboardOffer) in one atomic clipboard write
     /// (custom MIME types, lazy providers, and optional `on_lost` ownership notice).
     ///
@@ -392,6 +380,18 @@ impl Tx {
         self.set_copy(crate::ClipboardWrite::offer(offer), Some(cb));
     }
 
+    /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
+    /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
+    /// nothing readable. HTML is sanitised, and on macOS made from RTF when that's all there
+    /// is. Nothing is pasted anywhere. The web asks the browser, which may prompt or refuse.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Composer { preview: Option<String> }
+    /// # fn _read(tx: &mut Tx) {
+    /// tx.read_clipboard(|s: &mut Composer, content, _| s.preview = content.html().map(Into::into));
+    /// # }
+    /// ```
     pub fn read_clipboard<S: 'static>(&mut self, f: impl FnOnce(&mut S, &crate::ClipboardContent, &mut Tx) + 'static) {
         let f: ReadFn = Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }

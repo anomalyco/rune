@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 mod primary;
+mod requests;
 pub(crate) mod tx;
 pub(crate) mod watch;
 #[cfg(target_arch = "wasm32")]
@@ -45,6 +46,7 @@ pub(crate) use rune_transfer::clipboard::{
 };
 #[allow(unused_imports)]
 pub(crate) use rune_transfer::clipboard::{mime, uri_list};
+pub use requests::{ClipboardReadKind, ClipboardReadRequest};
 pub use watch::on_changed;
 
 #[cfg(target_arch = "wasm32")]
@@ -335,70 +337,81 @@ impl Client {
         for paste in pending.pastes {
             self.read_for(paste_queued_purpose(rt, paste));
         }
-        for id in pending.reads {
-            self.read_for(Purpose::Read(id));
-        }
-        for id in pending.format_lists {
-            rune_transfer::clipboard::native::send_request(Request::Formats {
-                id,
-                reply: self.sender.clone(),
-                wake: self.wake.clone(),
-            });
-        }
-        for (id, mime) in pending.format_reads {
-            rune_transfer::clipboard::native::send_request(Request::ReadFormat {
-                id,
-                mime,
-                reply: self.sender.clone(),
-                wake: self.wake.clone(),
-            });
-        }
-        #[cfg(target_os = "linux")]
-        {
-            for id in pending.primary_reads {
-                rune_transfer::clipboard::native::send_request(Request::ReadPrimary {
-                    id,
-                    reply: self.sender.clone(),
-                    wake: self.wake.clone(),
-                });
-            }
-            for (id, mime) in pending.primary_format_reads {
-                if !is_valid_mime(&mime) {
-                    if self
-                        .sender
-                        .send(Reply::FormatData { id, data: None })
-                        .is_ok()
-                    {
-                        (self.wake)();
-                    }
-                } else {
-                    rune_transfer::clipboard::native::send_request(Request::ReadPrimaryFormat {
-                        id,
+        for req in pending.reads {
+            match req.kind {
+                ClipboardReadKind::Content => self.read_for(Purpose::Read(req.id)),
+                ClipboardReadKind::Formats => {
+                    rune_transfer::clipboard::native::send_request(Request::Formats {
+                        id: req.id,
+                        reply: self.sender.clone(),
+                        wake: self.wake.clone(),
+                    });
+                }
+                ClipboardReadKind::Format { mime } => {
+                    rune_transfer::clipboard::native::send_request(Request::ReadFormat {
+                        id: req.id,
                         mime,
                         reply: self.sender.clone(),
                         wake: self.wake.clone(),
                     });
                 }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            for id in pending.primary_reads {
-                if self
-                    .sender
-                    .send(Reply::PrimaryText { id, text: None })
-                    .is_ok()
-                {
-                    (self.wake)();
+                #[cfg(target_os = "linux")]
+                ClipboardReadKind::PrimarySelection => {
+                    rune_transfer::clipboard::native::send_request(Request::ReadPrimary {
+                        id: req.id,
+                        reply: self.sender.clone(),
+                        wake: self.wake.clone(),
+                    });
                 }
-            }
-            for (id, _mime) in pending.primary_format_reads {
-                if self
-                    .sender
-                    .send(Reply::FormatData { id, data: None })
-                    .is_ok()
-                {
-                    (self.wake)();
+                #[cfg(not(target_os = "linux"))]
+                ClipboardReadKind::PrimarySelection => {
+                    if self
+                        .sender
+                        .send(Reply::PrimaryText {
+                            id: req.id,
+                            text: None,
+                        })
+                        .is_ok()
+                    {
+                        (self.wake)();
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                ClipboardReadKind::PrimarySelectionFormat { mime } => {
+                    if !is_valid_mime(&mime) {
+                        if self
+                            .sender
+                            .send(Reply::FormatData {
+                                id: req.id,
+                                data: None,
+                            })
+                            .is_ok()
+                        {
+                            (self.wake)();
+                        }
+                    } else {
+                        rune_transfer::clipboard::native::send_request(
+                            Request::ReadPrimaryFormat {
+                                id: req.id,
+                                mime,
+                                reply: self.sender.clone(),
+                                wake: self.wake.clone(),
+                            },
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                ClipboardReadKind::PrimarySelectionFormat { mime: _ } => {
+                    if self
+                        .sender
+                        .send(Reply::FormatData {
+                            id: req.id,
+                            data: None,
+                        })
+                        .is_ok()
+                    {
+                        (self.wake)();
+                    }
                 }
             }
         }
@@ -435,23 +448,11 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {
         Reply::Content {
             purpose: Purpose::Read(id),
             content,
-        } => {
-            rt.read_result(id, content);
-            true
-        }
-        Reply::PrimaryText { id, text } => {
-            rt.primary_read_result(id, text);
-            true
-        }
+        } => rt.read_result(id, content),
+        Reply::PrimaryText { id, text } => rt.primary_read_result(id, text),
         Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
-        Reply::Formats { id, formats } => {
-            rt.formats_result(id, formats);
-            true
-        }
-        Reply::FormatData { id, data } => {
-            rt.format_read_result(id, data);
-            true
-        }
+        Reply::Formats { id, formats } => rt.formats_result(id, formats),
+        Reply::FormatData { id, data } => rt.format_read_result(id, data),
     }
 }
 
@@ -487,51 +488,55 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
             }
         }
     }
-    let pastes = pending
-        .pastes
-        .into_iter()
-        .map(|req| paste_queued_purpose(rt, req));
-    let reads = pastes.chain(pending.reads.into_iter().map(Purpose::Read));
-    for purpose in reads.collect::<Vec<_>>() {
-        if let Some(reply) = m.answer(purpose) {
+    for paste in pending.pastes {
+        if let Some(reply) = m.answer(paste_queued_purpose(rt, paste)) {
             let _ = deliver(rt, reply);
         }
     }
-    for id in pending.format_lists {
-        let _ = deliver(
-            rt,
-            Reply::Formats {
-                id,
-                formats: m.available_formats(),
-            },
-        );
-    }
-    for (id, mime) in pending.format_reads {
-        let _ = deliver(
-            rt,
-            Reply::FormatData {
-                id,
-                data: m.read_format(&mime),
-            },
-        );
-    }
-    for id in pending.primary_reads {
-        let _ = deliver(
-            rt,
-            Reply::PrimaryText {
-                id,
-                text: m.primary_text(),
-            },
-        );
-    }
-    for (id, mime) in pending.primary_format_reads {
-        let _ = deliver(
-            rt,
-            Reply::FormatData {
-                id,
-                data: m.read_primary_format(&mime),
-            },
-        );
+    for req in pending.reads {
+        match req.kind {
+            ClipboardReadKind::Content => {
+                if let Some(reply) = m.answer(Purpose::Read(req.id)) {
+                    let _ = deliver(rt, reply);
+                }
+            }
+            ClipboardReadKind::Formats => {
+                let _ = deliver(
+                    rt,
+                    Reply::Formats {
+                        id: req.id,
+                        formats: m.available_formats(),
+                    },
+                );
+            }
+            ClipboardReadKind::Format { mime } => {
+                let _ = deliver(
+                    rt,
+                    Reply::FormatData {
+                        id: req.id,
+                        data: m.read_format(&mime),
+                    },
+                );
+            }
+            ClipboardReadKind::PrimarySelection => {
+                let _ = deliver(
+                    rt,
+                    Reply::PrimaryText {
+                        id: req.id,
+                        text: m.primary_text(),
+                    },
+                );
+            }
+            ClipboardReadKind::PrimarySelectionFormat { mime } => {
+                let _ = deliver(
+                    rt,
+                    Reply::FormatData {
+                        id: req.id,
+                        data: m.read_primary_format(&mime),
+                    },
+                );
+            }
+        }
     }
 }
 
