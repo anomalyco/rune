@@ -11,17 +11,18 @@
 //! quit is already under way), the delegate marks the app quitting with that captured
 //! [`QuitReason`](super::QuitReason) and returns `NSTerminateNow` immediately — bit-identical to
 //! an app without the hook. When at least one live host registers a quit-request hook, the
-//! delegate steps `quit::request` to `Asking { reason }`, wakes the event loop with
-//! `WakeEvent::QuitRequest`, and returns `NSTerminateLater`. AppKit enters
+//! delegate steps `quit::request` to `Asking { reason, action: Exit, mac: MacReply::Open }`, wakes
+//! the event loop with `WakeEvent::QuitRequest`, and returns `NSTerminateLater`. AppKit enters
 //! `NSModalPanelRunLoopMode`, where winit's common-mode proxy and observers still deliver the
 //! wake. Once hooks decide, Rune schedules one `CFRunLoopPerformBlock` in
 //! `kCFRunLoopCommonModes` so `replyToApplicationShouldTerminate:` runs outside any winit
 //! handler (`Loop::Idle`) and synchronous `applicationWillTerminate:` can never re-enter winit's
-//! `EventHandler` borrow.
+//! `EventHandler` borrow. App-initiated requests (`MacReply::None`) never call
+//! `replyToApplicationShouldTerminate:`.
 
 #![allow(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,16 +32,12 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{MainThreadMarker, class, msg_send, sel};
 use objc2_app_kit::NSApplication;
 
-use super::request::{self, ReplyDecision, RequestEffect, RequestEvent};
+use super::request::{self, ConsentEffect, ConsentEvent, ReplyDecision};
 use super::{QuitReason, mac_ae};
-
-type WakeRequest = Box<dyn Fn() -> bool>;
 
 thread_local! {
     /// The delegate class Rune added the method to.
     static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
-    /// Wakes the event loop with `WakeEvent::QuitRequest`; `None` before `install`.
-    static WAKE_REQUEST: RefCell<Option<WakeRequest>> = const { RefCell::new(None) };
 }
 
 /// True when an existing non-winit delegate already implements `applicationShouldTerminate:`.
@@ -121,42 +118,58 @@ extern "C" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> 
 
 fn terminate_reply() -> usize {
     let reason = current_quit_reason();
-    let effects = request::send(RequestEvent::OsQuitRequested {
-        has_hooks: request::has_hooks(),
+    let effects = request::send(ConsentEvent::OsQuitRequested {
+        has_hooks: request::has_mac_terminate_hooks(),
         quitting: super::quitting(),
         reason,
     });
+    let mut reply = None;
+    let mut pending_callbacks = Vec::new();
     for effect in effects {
         match effect {
-            RequestEffect::ReturnNow => {
-                // Windows::exiting carries out the quit's effects.
-                let _ = super::send(super::Event::Start {
-                    ending: false,
-                    after: super::After::Exit,
-                    reason,
-                });
-                return TERMINATE_NOW;
-            }
-            RequestEffect::WakeAndReturnLater => {
-                let woke = WAKE_REQUEST
-                    .try_with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|f| f())))
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false);
-                if woke {
-                    return TERMINATE_LATER;
+            ConsentEffect::ResolveToken { token, allow } => {
+                if let Some(cb) = request::take_callback(token) {
+                    pending_callbacks.push((cb, allow));
                 }
-                let _ = request::send(RequestEvent::WakeFailed);
+            }
+            ConsentEffect::ReturnMacNow => {
                 let _ = super::send(super::Event::Start {
                     ending: false,
                     after: super::After::Exit,
                     reason,
                 });
-                return TERMINATE_NOW;
+                reply = Some(TERMINATE_NOW);
             }
-            RequestEffect::ReturnLater => return TERMINATE_LATER,
-            RequestEffect::ScheduleReply | RequestEffect::SendReply { .. } | RequestEffect::SuppressExit => {}
+            ConsentEffect::WakeAndReturnMacLater => {
+                if request::wake_loop() {
+                    reply = Some(TERMINATE_LATER);
+                } else {
+                    for fail_effect in request::send(ConsentEvent::WakeFailed) {
+                        if let ConsentEffect::ResolveToken { token, allow } = fail_effect
+                            && let Some(cb) = request::take_callback(token)
+                        {
+                            pending_callbacks.push((cb, allow));
+                        }
+                    }
+                    let _ = super::send(super::Event::Start {
+                        ending: false,
+                        after: super::After::Exit,
+                        reason,
+                    });
+                    reply = Some(TERMINATE_NOW);
+                }
+            }
+            ConsentEffect::ReturnMacLater => reply = Some(TERMINATE_LATER),
+            ConsentEffect::ScheduleMacReply => schedule_reply(),
+            ConsentEffect::WakeLoop
+            | ConsentEffect::SendMacReply { .. }
+            | ConsentEffect::SuppressExit
+            | ConsentEffect::ExecuteAction { .. } => {}
         }
+    }
+    request::resolve_callbacks_off_ffi(pending_callbacks);
+    if let Some(code) = reply {
+        return code;
     }
     let _ = super::send(super::Event::Start {
         ending: false,
@@ -174,29 +187,9 @@ pub(super) fn warn_if_foreign_delegate() {
     }
 }
 
-pub(super) fn finish_quit_request(allow: bool) {
-    for effect in request::send(RequestEvent::Decided { allow }) {
-        if effect == RequestEffect::ScheduleReply {
-            schedule_reply();
-        }
-    }
-}
-
-pub(super) fn programmatic_quit() -> bool {
-    let mut suppress_exit = false;
-    for effect in request::send(RequestEvent::ProgrammaticQuit) {
-        match effect {
-            RequestEffect::ScheduleReply => schedule_reply(),
-            RequestEffect::SuppressExit => suppress_exit = true,
-            _ => {}
-        }
-    }
-    suppress_exit
-}
-
 pub(super) fn on_loop_idle() {
-    for effect in request::send(RequestEvent::LoopIdle) {
-        if effect == RequestEffect::ScheduleReply {
+    for effect in request::send(ConsentEvent::LoopIdle) {
+        if effect == ConsentEffect::ScheduleMacReply {
             schedule_reply();
         }
     }
@@ -204,7 +197,7 @@ pub(super) fn on_loop_idle() {
 
 /// Schedules one main-run-loop block in `kCFRunLoopCommonModes` so it runs inside AppKit's
 /// `NSModalPanelRunLoopMode` once the active winit handler has returned (`Loop::Idle`).
-fn schedule_reply() {
+pub(super) fn schedule_reply() {
     let ran = Cell::new(false);
     let block = RcBlock::new(move || {
         if ran.replace(true) {
@@ -223,8 +216,8 @@ fn schedule_reply() {
 
 fn flush_reply() {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    for effect in request::send(RequestEvent::FlushReply { loop_state: super::loop_state() }) {
-        if let RequestEffect::SendReply { decision } = effect {
+    for effect in request::send(ConsentEvent::FlushReply { loop_state: super::loop_state() }) {
+        if let ConsentEffect::SendMacReply { decision } = effect {
             let allow = match decision {
                 ReplyDecision::Allow(reason) => {
                     let _ = super::send(super::Event::Start {
@@ -277,8 +270,7 @@ pub(super) fn order_out_own_windows() {
     });
 }
 
-pub(super) fn install(wake_request: impl Fn() -> bool + 'static) {
-    WAKE_REQUEST.with(|w| *w.borrow_mut() = Some(Box::new(wake_request)));
+pub(super) fn install() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     let selector = sel!(applicationShouldTerminate:);
@@ -296,7 +288,7 @@ pub(super) fn install(wake_request: impl Fn() -> bool + 'static) {
         let answers: bool = msg_send![delegate, respondsToSelector: selector];
         if answers {
             FOREIGN_DELEGATE.store(true, Ordering::Relaxed);
-            if request::has_hooks() {
+            if request::has_mac_terminate_hooks() {
                 warn_if_foreign_delegate();
             }
             return;

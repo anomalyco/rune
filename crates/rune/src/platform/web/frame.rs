@@ -141,7 +141,7 @@ impl FrameHost for WebFrameHost<'_> {
         self.r.sync_band(self.window);
         self.r.sync_web_images();
         self.r.sync_native_views();
-        if self.r.app.rt_mut().shell_request.take().is_some() {
+        if self.r.take_quit_or_consent() {
             self.should_end = true;
             return;
         }
@@ -636,7 +636,7 @@ impl FrameHost for WebFrameHost<'_> {
         if self.drawn && !self.r.app.rt().is_panicked() {
             self.r.app.inspect_frame();
         }
-        if self.r.app.rt_mut().shell_request.take().is_some() {
+        if self.r.take_quit_or_consent() {
             self.should_end = true;
             return;
         }

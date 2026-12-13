@@ -202,7 +202,7 @@ impl RuntimeCore {
             .max(t.prev_loop_dirty_max_end);
         let max_possible_suffix = total_len.saturating_sub(suffix_floor);
         let (suffix_len, suffix_has_layers) = if total_len == k.instances.len()
-            && frontier.saturating_add(max_possible_suffix) >= MIN_UPLOAD_PREFIX_INSTANCES
+            && max_possible_suffix > 0
         {
             self.compute_certified_upload_suffix_in(
                 n,

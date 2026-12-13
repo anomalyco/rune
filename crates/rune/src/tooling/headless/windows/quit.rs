@@ -1,17 +1,26 @@
-//! Programmatic `Shell::Quit` (`Tx::quit()`) and bounded `App::on_quit_cleanup` lifecycle for
-//! non-`--desktop` headless [`WindowPool`] runs.
+//! Programmatic `Shell::Quit` (`Tx::quit()`), cross-platform `QuitConsentState`
+//! (`Tx::request_quit*`, `Tx::request_relaunch*`, `Tx::cancel_quit`, `AppHandle::request_quit*`,
+//! `AppHandle::request_quit_then`, `AppHandle::cancel_quit`, last-main-window `CloseRequested`),
+//! and bounded `App::on_quit_cleanup` lifecycle for non-`--desktop` headless [`WindowPool`] runs.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::app::QuitDecisionCallback;
+use crate::app::HandleQuitConsent;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::desktop::displays::VirtualDesktop;
+use crate::quit::QuitConsentTx;
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
-use crate::quit::{ScopedQuit, with_scoped_quit};
+use crate::quit::request::{
+    ConsentAction, ConsentEffect, ConsentEvent, ConsentToken, QuitConsentState,
+    step as consent_step,
+};
+use crate::quit::{After, ScopedQuit, with_scoped_quit};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tooling::Args;
-use crate::{QuitReason, QuitResponse};
+use crate::{CloseResponse, QuitReason, QuitResponse};
 
 use super::{HostedWindow, WindowPool};
 
@@ -35,6 +44,71 @@ impl Drop for PoolQuit {
         if let Self::WaitingCleanup { barrier, .. } = self {
             barrier.close();
         }
+    }
+}
+
+/// Per-`WindowPool` quit-consent driver backed by the shared [`QuitConsentState`] machine so
+/// parallel headless tests stay isolated from process-wide globals.
+pub(super) struct PoolConsent {
+    state: QuitConsentState,
+    next_token: u64,
+    callbacks: Vec<(ConsentToken, QuitDecisionCallback)>,
+    quit_after: After,
+    quit_reason: Option<QuitReason>,
+}
+
+impl Default for PoolConsent {
+    fn default() -> Self {
+        Self {
+            state: QuitConsentState::Idle,
+            next_token: 0,
+            callbacks: Vec::new(),
+            quit_after: After::Exit,
+            quit_reason: None,
+        }
+    }
+}
+
+impl PoolConsent {
+    fn register(&mut self, cb: QuitDecisionCallback) -> ConsentToken {
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let token = ConsentToken(self.next_token);
+        self.callbacks.push((token, cb));
+        token
+    }
+
+    fn resolve(&mut self, token: ConsentToken, allow: bool) {
+        if let Some(idx) = self.callbacks.iter().position(|(t, _)| *t == token) {
+            let (_, cb) = self.callbacks.swap_remove(idx);
+            cb.resolve(allow);
+        }
+    }
+
+    fn reset(&mut self) {
+        let effects = consent_step(&mut self.state, ConsentEvent::Reset);
+        for effect in effects {
+            if let ConsentEffect::ResolveToken { token, allow } = effect {
+                self.resolve(token, allow);
+            }
+        }
+        for (_, cb) in self.callbacks.drain(..) {
+            cb.resolve(false);
+        }
+    }
+
+    fn on_os_session_end(&mut self) {
+        let effects = consent_step(&mut self.state, ConsentEvent::OsSessionEnd);
+        for effect in effects {
+            if let ConsentEffect::ResolveToken { token, allow } = effect {
+                self.resolve(token, allow);
+            }
+        }
+    }
+}
+
+impl Drop for PoolConsent {
+    fn drop(&mut self) {
+        self.reset();
     }
 }
 
@@ -64,6 +138,7 @@ impl HostedWindow {
         self.app.cancel_user_presence();
         self.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
         self.app.rt_mut().shell_request = None;
+        let _ = self.app.rt_mut().take_quit_consent();
         let _ = self.app.rt_mut().take_user_close_request();
         if !self.life.finished() {
             self.app.release_compositor_gpu();
@@ -97,12 +172,57 @@ impl WindowPool {
         }
     }
 
+    pub(in crate::tooling::headless) fn has_quit_request_hooks(&self) -> bool {
+        self.windows
+            .iter()
+            .any(|w| !w.finished() && w.app.has_quit_request())
+    }
+
+    pub(in crate::tooling::headless) fn live_main_windows(&self) -> usize {
+        self.windows
+            .iter()
+            .filter(|w| !w.finished() && !w.keep_running)
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn consent_state(&self) -> QuitConsentState {
+        self.consent.state
+    }
+
+    #[cfg(test)]
+    pub(super) fn quit_after(&self) -> After {
+        self.consent.quit_after
+    }
+
+    #[cfg(test)]
+    pub(super) fn quit_reason(&self) -> Option<QuitReason> {
+        self.consent.quit_reason
+    }
+
     /// Begins a quit across all live hosted windows (`Tx::quit()` bypasses `on_quit_request` and
     /// skips `on_close`), running `on_quit` once per live window followed by any registered
     /// `on_quit_cleanup` hooks on non-`SessionEnd` quits. Repeated interactive quits coalesce
     /// without re-running hooks or extending an active deadline; `SessionEnd` cuts an active wait
     /// short immediately.
     pub(in crate::tooling::headless) fn begin_quit(&mut self, reason: QuitReason, now_t: f64) {
+        self.begin_quit_with_after(After::Exit, reason, now_t);
+    }
+
+    pub(in crate::tooling::headless) fn begin_quit_with_after(
+        &mut self,
+        after: After,
+        reason: QuitReason,
+        now_t: f64,
+    ) {
+        if reason.is_session_end() {
+            self.consent.on_os_session_end();
+        }
+        self.consent.quit_after = self.consent.quit_after.max(after);
+        self.consent.quit_reason = Some(match self.consent.quit_reason {
+            Some(prev) => prev.merge(reason),
+            None => reason,
+        });
         match &self.quit {
             PoolQuit::Exited => return,
             PoolQuit::WaitingCleanup { barrier, .. } => {
@@ -148,6 +268,7 @@ impl WindowPool {
             w.app.cancel_shares();
             w.app.cancel_user_presence();
             w.app.rt_mut().shell_request = None;
+            let _ = w.app.rt_mut().take_quit_consent();
             let _ = w.app.rt_mut().take_user_close_request();
             if !w.app.keep_visible_during_quit_cleanup() {
                 w.hide();
@@ -194,10 +315,230 @@ impl WindowPool {
 
     fn finish_quit(&mut self) {
         self.quit = PoolQuit::Exited;
+        self.consent.reset();
         self.pointer_captured = None;
         self.active = None;
         for w in &mut self.windows {
             w.finish_for_quit();
+        }
+    }
+
+    fn apply_consent_effects(
+        &mut self,
+        effects: crate::machine::Effects<ConsentEffect>,
+        now_t: f64,
+    ) {
+        let mut wake = false;
+        let mut execute = None;
+        let mut suppress_exit = false;
+        for effect in effects {
+            match effect {
+                ConsentEffect::ResolveToken { token, allow } => {
+                    self.consent.resolve(token, allow);
+                }
+                ConsentEffect::WakeLoop => wake = true,
+                ConsentEffect::ExecuteAction { reason, action } => execute = Some((reason, action)),
+                ConsentEffect::SuppressExit => suppress_exit = true,
+                ConsentEffect::ReturnMacNow
+                | ConsentEffect::WakeAndReturnMacLater
+                | ConsentEffect::ReturnMacLater
+                | ConsentEffect::ScheduleMacReply
+                | ConsentEffect::SendMacReply { .. } => {}
+            }
+        }
+        if wake {
+            self.run_consent_asking(now_t);
+            return;
+        }
+        if let Some((reason, action)) = execute
+            && !suppress_exit
+        {
+            match action {
+                ConsentAction::Exit => self.begin_quit_with_after(After::Exit, reason, now_t),
+                ConsentAction::Relaunch => {
+                    self.begin_quit_with_after(After::Relaunch, reason, now_t);
+                }
+                ConsentAction::CloseLastWindow { slot } => {
+                    self.finish_last_window_close(slot, reason, now_t);
+                }
+                ConsentAction::Handoff { .. } => {}
+            }
+        }
+    }
+
+    fn finish_last_window_close(&mut self, slot: usize, reason: QuitReason, now_t: f64) {
+        if let Some(w) = self.windows.get_mut(slot)
+            && !w.finished()
+        {
+            // Preserve `on_close` -> `on_quit` -> `on_quit_cleanup` ordering:
+            // run `on_close` first, then start quit while `w` is still alive for `on_quit` and
+            // `on_quit_cleanup`.
+            w.app.run_on_close();
+            if !w.app.keep_visible_during_quit_cleanup() {
+                w.hide();
+            }
+        }
+        self.begin_quit_with_after(After::Exit, reason, now_t);
+    }
+
+    fn run_consent_asking(&mut self, now_t: f64) {
+        let Some((reason, _, _)) = self.consent.state.asking() else {
+            return;
+        };
+        let mut deferred = false;
+        for i in 0..self.windows.len() {
+            if self.windows[i].finished() {
+                continue;
+            }
+            let (resp, hook_shell, hook_consent) = {
+                let w = &mut self.windows[i];
+                let prev_shell = w.app.rt_mut().shell_request.take();
+                let prev_consent = w.app.rt_mut().take_quit_consent();
+                let resp = w.app.ask_quit_request(reason);
+                let hook_shell = w.app.rt_mut().shell_request.take();
+                let hook_consent = w.app.rt_mut().take_quit_consent();
+                w.app.rt_mut().shell_request = prev_shell;
+                if let Some(prev) = prev_consent {
+                    w.app.rt_mut().quit_consent = Some(prev);
+                }
+                (resp, hook_shell, hook_consent)
+            };
+            let mut hook_called_quit = false;
+            if let Some(shell @ (Shell::Quit | Shell::Relaunch)) = hook_shell {
+                hook_called_quit = true;
+                let after = shell.after().unwrap_or(After::Exit);
+                self.handle_programmatic_quit(after, now_t);
+                if self.consent.state.asking().is_none() {
+                    return;
+                }
+            }
+            if matches!(hook_consent, Some(QuitConsentTx::Cancel)) {
+                self.cancel_quit();
+                return;
+            }
+            if !hook_called_quit && resp == Some(QuitResponse::Defer) {
+                deferred = true;
+                break;
+            }
+        }
+        let effects = consent_step(&mut self.consent.state, ConsentEvent::Decided { allow: !deferred });
+        self.apply_consent_effects(effects, now_t);
+    }
+
+    /// Processes an unconditional programmatic quit (`Tx::quit`, `AppHandle::quit`,
+    /// `AppHandle::relaunch`) through `QuitConsentState`, preserving deferred `Handoff` chaining,
+    /// `HandoffApproved` `QuitReason`, and `PendingRelaunch` upgrades.
+    pub(in crate::tooling::headless) fn handle_programmatic_quit(&mut self, after: After, now_t: f64) {
+        let effects = consent_step(&mut self.consent.state, ConsentEvent::ProgrammaticQuit { after });
+        if effects.is_empty() {
+            self.begin_quit_with_after(after, QuitReason::User, now_t);
+            return;
+        }
+        self.apply_consent_effects(effects, now_t);
+    }
+
+    /// Processes a consent-gated `Tx::request_quit*`, `Tx::request_relaunch*`, or `Tx::cancel_quit`.
+    pub(in crate::tooling::headless) fn handle_tx_consent(
+        &mut self,
+        consent: QuitConsentTx,
+        now_t: f64,
+    ) {
+        match consent {
+            QuitConsentTx::Request { after, reason } => {
+                let has_hooks = self.has_quit_request_hooks();
+                let quitting = self.quitting();
+                let effects = consent_step(
+                    &mut self.consent.state,
+                    ConsentEvent::AppQuitRequested {
+                        has_hooks,
+                        quitting,
+                        reason,
+                        action: ConsentAction::from_after(after),
+                    },
+                );
+                self.apply_consent_effects(effects, now_t);
+            }
+            QuitConsentTx::Cancel => self.cancel_quit(),
+        }
+    }
+
+    /// Processes a consent-gated `AppHandle::request_quit*`, `AppHandle::request_quit_then`, or
+    /// `AppHandle::cancel_quit`.
+    pub(in crate::tooling::headless) fn handle_app_consent(
+        &mut self,
+        consent: HandleQuitConsent,
+        now_t: f64,
+    ) {
+        match consent {
+            HandleQuitConsent::Request { after, reason } => {
+                self.handle_tx_consent(QuitConsentTx::Request { after, reason }, now_t);
+            }
+            HandleQuitConsent::Handoff { reason, on_decision } => {
+                let has_hooks = self.has_quit_request_hooks();
+                let quitting = self.quitting();
+                let token = self.consent.register(on_decision);
+                let effects = consent_step(
+                    &mut self.consent.state,
+                    ConsentEvent::AppQuitRequested {
+                        has_hooks,
+                        quitting,
+                        reason,
+                        action: ConsentAction::Handoff { token },
+                    },
+                );
+                self.apply_consent_effects(effects, now_t);
+            }
+            HandleQuitConsent::Cancel => self.cancel_quit(),
+        }
+    }
+
+    /// Cancels any pending deferred quit or approved handoff in this headless pool.
+    pub(in crate::tooling::headless) fn cancel_quit(&mut self) {
+        let effects = consent_step(&mut self.consent.state, ConsentEvent::CancelQuit);
+        for effect in effects {
+            if let ConsentEffect::ResolveToken { token, allow } = effect {
+                self.consent.resolve(token, allow);
+            }
+        }
+    }
+
+    /// Handles a close request on `slot`: runs `on_close_request` first; if allowed and `slot` is
+    /// the last main window while `on_quit_request` hooks exist, routes through
+    /// `QuitConsentState` (`ConsentAction::CloseLastWindow { slot }`), preserving
+    /// `on_close` -> `on_quit` -> `on_quit_cleanup` ordering. Closing 1 of 2+ main windows skips
+    /// `on_quit_request`.
+    pub(in crate::tooling::headless) fn close_requested_at(&mut self, slot: usize, now_t: f64) {
+        if self.quitting() {
+            return;
+        }
+        let keep_running = {
+            let Some(w) = self.windows.get_mut(slot) else {
+                return;
+            };
+            if !w.life.closes(w.keep_running, true) {
+                return;
+            }
+            if w.app.ask_close_request() == CloseResponse::Defer {
+                return;
+            }
+            w.keep_running
+        };
+        let is_last_main = !keep_running && self.live_main_windows() == 1;
+        if is_last_main && self.has_quit_request_hooks() {
+            let effects = consent_step(
+                &mut self.consent.state,
+                ConsentEvent::AppQuitRequested {
+                    has_hooks: true,
+                    quitting: false,
+                    reason: QuitReason::User,
+                    action: ConsentAction::CloseLastWindow { slot },
+                },
+            );
+            self.apply_consent_effects(effects, now_t);
+            return;
+        }
+        if let Some(w) = self.windows.get_mut(slot) {
+            w.close();
         }
     }
 
@@ -210,6 +551,9 @@ impl WindowPool {
         reason: QuitReason,
         now_t: f64,
     ) -> bool {
+        if reason.is_session_end() {
+            self.consent.on_os_session_end();
+        }
         if self.quitting() {
             if reason.is_session_end() {
                 self.begin_quit(reason, now_t);

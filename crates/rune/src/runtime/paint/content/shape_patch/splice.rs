@@ -4,6 +4,7 @@
 use std::iter::repeat_n;
 
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
+use crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind;
 
 use super::*;
 
@@ -67,6 +68,35 @@ fn shift_u32(v: u32, delta: isize) -> u32 {
 }
 
 impl RuntimeCore {
+    fn is_unlifted_shape_leaf(&self, i: usize) -> bool {
+        let Some(n) = self.tree.nodes.get(i) else {
+            return false;
+        };
+        if n.vis.paint_order != 0
+            || n.vis_flags.raise()
+            || self.paint.is_lifted_anchor(i)
+            || self
+                .paint
+                .keep
+                .recs
+                .get(i)
+                .is_none_or(|r| r.capture_slot != 0)
+        {
+            return false;
+        }
+        let mut cur = n.parent();
+        while let Some(p) = cur {
+            let Some(pn) = self.tree.nodes.get(p) else {
+                return false;
+            };
+            if pn.vis_flags.raise() || self.paint.is_lifted_anchor(p) {
+                return false;
+            }
+            cur = pn.parent();
+        }
+        true
+    }
+
     /// Attempts to splice every dirty `El::shape_with_rev` leaf node directly into
     /// `self.instances` in [`crate::el::PassiveShapeMode::Live`], avoiding a second full-tree
     /// `build()`. Validates all dirty nodes before mutating any state so a fallback to
@@ -267,16 +297,48 @@ impl RuntimeCore {
                     .get(base_end)
                     .is_some_and(|q| q.params[1] == KIND_LAYER_END);
             if new_len != old_len {
-                // Shifting splices sort patches in reverse preorder and shift `PaintKeep` records
-                // by preorder index without shifting `PaintKeep::dot_cycles`, so they require
-                // storage paint order and no lifted, looping, or dot-cycle passes.
-                if has_loops
-                    || self.paint.fast.last_build_tree_order
+                let out_of_preorder = self.paint.fast.last_build_tree_order
                     || self.tree.has_raise
-                    || self.paint.has_lifted_anchors()
-                    || !self.paint.keep.dot_cycles.is_empty()
-                    || !self.paint.host_dot_cycles().is_empty()
+                    || self.paint.has_lifted_anchors();
+                if !self.is_unlifted_shape_leaf(i)
+                    || (old_len == 0 && out_of_preorder)
+                    || self
+                        .paint
+                        .keep
+                        .cycles
+                        .shape_conflicts_with_step_slots(i, abs_start, abs_end)
                 {
+                    ok = false;
+                    break;
+                }
+                let splits_dot_cycle = self.paint.keep.dot_cycles.iter().any(|kd| {
+                    if self
+                        .paint
+                        .keep
+                        .recs
+                        .get(kd.node)
+                        .is_none_or(|r| r.capture_slot != 0)
+                    {
+                        return false;
+                    }
+                    match &kd.kind {
+                        KeptDotKind::Gpu(g) => {
+                            let dc_start = g.slot.first_inst;
+                            let dc_end = dc_start.saturating_add(g.slot.count);
+                            if old_len == 0 {
+                                base_start > dc_start && base_start < dc_end
+                            } else {
+                                base_start < dc_end && dc_start < base_end
+                            }
+                        }
+                        KeptDotKind::Ca(cand) => {
+                            old_len > 0
+                                && base_start < cand.after_instance
+                                && cand.after_instance < base_end
+                        }
+                    }
+                });
+                if splits_dot_cycle {
                     ok = false;
                     break;
                 }
@@ -341,10 +403,12 @@ impl RuntimeCore {
 
         let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
-        // Apply highest preorder index first so earlier `abs_start..abs_end` indices remain valid.
-        patches.sort_unstable_by_key(|p| std::cmp::Reverse(p.node_idx));
+        // Apply highest instance offset first so earlier `abs_start..abs_end` and
+        // `base_start..base_end` spans stay valid even under `last_build_tree_order`.
+        patches.sort_unstable_by_key(|p| std::cmp::Reverse((p.painted, p.abs_start, p.node_idx)));
         let mut any_active = false;
         let mut any_delta = false;
+        let mut any_neg_delta = false;
         let mut any_in_layer = false;
         let mut dirty_min = pre_len;
         let mut dirty_max_end = 0usize;
@@ -426,6 +490,44 @@ impl RuntimeCore {
                     if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
                         slot.rel_inst[1] = shift_u32(slot.rel_inst[1], delta);
                     }
+                    {
+                        let k = &mut self.paint.keep;
+                        for kd in &mut k.dot_cycles {
+                            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != 0) {
+                                continue;
+                            }
+                            match &mut kd.kind {
+                                KeptDotKind::Gpu(g) => {
+                                    if g.slot.first_inst >= p.base_end {
+                                        g.slot.first_inst =
+                                            (g.slot.first_inst as isize + delta) as usize;
+                                    }
+                                }
+                                KeptDotKind::Ca(cand) => {
+                                    if cand.after_instance > p.base_end
+                                        || (cand.after_instance == p.base_end
+                                            && (old_len > 0 || kd.node > p.node_idx))
+                                    {
+                                        cand.after_instance =
+                                            (cand.after_instance as isize + delta) as usize;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if delta > 0 {
+                        let d = delta as usize;
+                        self.paint.keep.cycles.shift_after(p.abs_end, d);
+                        if let Some(cp) = self.paint.keep.cycles.caret_pulse.as_mut() {
+                            for (idx, _) in &mut cp.rects {
+                                if *idx >= p.abs_end {
+                                    *idx += d;
+                                }
+                            }
+                        }
+                    } else {
+                        any_neg_delta = true;
+                    }
                 }
                 if retained_active && let Some(bridge) = self.paint.present.as_deref_mut() {
                     bridge.splice_base_instances(
@@ -444,7 +546,32 @@ impl RuntimeCore {
                 if self.track_marks && p.mark != 0 && new_len > 0 {
                     self.paint.has_compositor_markers = true;
                 }
-                self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev, p.shape_flags);
+                if delta != 0 && old_len > 0 {
+                    let be = p.base_end as u32;
+                    let recs = &mut self.paint.keep.recs;
+                    for rec in recs.iter_mut() {
+                        if rec.capture_slot != 0 {
+                            continue;
+                        }
+                        if rec.inst[0] >= be {
+                            rec.inst[0] = shift_u32(rec.inst[0], delta);
+                            rec.inst[1] = shift_u32(rec.inst[1], delta);
+                        }
+                    }
+                    let mut cur = Some(p.node_idx);
+                    while let Some(idx) = cur {
+                        if let Some(rec) = recs.get_mut(idx)
+                            && rec.capture_slot == 0
+                            && rec.inst[1] >= be
+                        {
+                            rec.inst[1] = shift_u32(rec.inst[1], delta);
+                        }
+                        cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
+                    }
+                    self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
+                } else {
+                    self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev, p.shape_flags);
+                }
             } else {
                 self.paint
                     .fast
@@ -484,7 +611,7 @@ impl RuntimeCore {
         }
         // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
         // pre-splice paint id; preserve `CyclePaint` slots when zero-shift spliced beside loops.
-        if has_loops {
+        if has_loops && !any_neg_delta {
             self.paint.keep.cycles.bump_paint();
         } else {
             self.paint.keep.cycles.begin(self.commit.commits);

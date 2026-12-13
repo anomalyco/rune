@@ -311,7 +311,7 @@ pub(super) fn drag_move(
         return None;
     }
     if drag.reordering() {
-        auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
+        let _ = auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
     }
     let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
     let (dx, dy) = (d.dx, d.dy);

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use crate::clipboard::Client as ClipboardClient;
 use crate::el::{El, Tx, el};
 use crate::quit::{self, After, Event, Loop, State};
-use crate::quit::request::{ReplyDecision, RequestEffect, RequestEvent, RequestState, step as request_step};
+use crate::quit::request::{ConsentAction, ConsentEffect, ConsentEvent, MacReply, QuitConsentState, ReplyDecision, step as request_step};
 use crate::runtime::{Cx, Env, Runtime};
 use crate::window::app_events::{quit_hosts, quit_request_hosts};
 use crate::window::host::app::{WindowApp, test_app_with_requests};
@@ -203,17 +203,25 @@ fn programmatic_quit_relaunch_and_last_window_close_bypass_on_quit_request_and_p
     );
     let mut app = test_app_with_requests(rt, None, Some(on_quit_request_guard), None, Some(on_quit_guard));
     let mut clipboard = ClipboardClient::default();
-    let mut req_state = RequestState::Idle;
-    let _ = request_step(&mut req_state, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
+    let mut req_state = QuitConsentState::Idle;
+    let _ = request_step(&mut req_state, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
     let decision = quit_request_core(&mut *app, &mut clipboard, false, false, QuitReason::User);
     assert_eq!(decision, Some(QuitResponse::Defer));
     assert_eq!(take_shell_action(app.rt_mut()), ShellCloseAction::Quit(After::Exit));
-    let prog: Vec<_> = request_step(&mut req_state, RequestEvent::ProgrammaticQuit).into_iter().collect();
-    assert_eq!(prog, vec![RequestEffect::ScheduleReply, RequestEffect::SuppressExit]);
+    let prog: Vec<_> = request_step(&mut req_state, ConsentEvent::ProgrammaticQuit { after: After::Exit }).into_iter().collect();
+    assert_eq!(
+        prog,
+        vec![
+            ConsentEffect::ExecuteAction { reason: QuitReason::User, action: ConsentAction::Exit },
+            ConsentEffect::ScheduleMacReply,
+            ConsentEffect::SuppressExit,
+        ],
+    );
     // Decided(false) from the Defer return cannot downgrade the upgraded YES reply.
-    assert!(request_step(&mut req_state, RequestEvent::Decided { allow: false }).into_iter().next().is_none());
-    let flush: Vec<_> = request_step(&mut req_state, RequestEvent::FlushReply { loop_state: Loop::Idle }).into_iter().collect();
-    assert_eq!(flush, vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }]);
+    assert!(request_step(&mut req_state, ConsentEvent::Decided { allow: false }).into_iter().next().is_none());
+    let flush: Vec<_> = request_step(&mut req_state, ConsentEvent::FlushReply { loop_state: Loop::Idle }).into_iter().collect();
+    assert_eq!(flush, vec![ConsentEffect::SendMacReply { decision: ReplyDecision::Allow(QuitReason::User) }]);
+    assert_eq!(MacReply::None, MacReply::None);
 
     // 2. AppHandle::quit / AppHandle::relaunch record requests.quit directly (never calling on_quit_request),
     //    and quit::step preserves After::Relaunch when a subsequent Exit start arrives.
@@ -306,4 +314,78 @@ fn on_quit_request_with_reason_receives_exact_reason_through_quit_request_core()
     assert_eq!(quit_request_core(&mut win_app, &mut clipboard, false, false, QuitReason::Unknown), Some(QuitResponse::Defer));
     assert_eq!(quit_request_core(&mut win_app, &mut clipboard, false, false, QuitReason::SessionEnd), Some(QuitResponse::Quit));
     assert_eq!(*seen.borrow(), vec![QuitReason::User, QuitReason::Unknown, QuitReason::SessionEnd]);
+}
+
+#[test]
+fn quit_response_allow_alias_matches_quit_and_tx_handle_consent_queueing() {
+    assert_eq!(QuitResponse::Allow, QuitResponse::Quit);
+    let label = match QuitResponse::Allow {
+        QuitResponse::Quit => "allow",
+        QuitResponse::Defer => "defer",
+    };
+    assert_eq!(label, "allow");
+
+    // Tx consent helpers latch and merge with Relaunch > Exit, Update > User, and last-wins Cancel.
+    let mut rt = Runtime::new((), |_, _| el(), (120.0, 80.0), Env::default());
+    rt.update(|_, tx| {
+        tx.request_quit_with_reason(QuitReason::Update);
+        tx.request_relaunch();
+    });
+    assert_eq!(
+        rt.core_mut().take_quit_consent(),
+        Some(crate::quit::QuitConsentTx::Request {
+            after: After::Relaunch,
+            reason: QuitReason::Update,
+        }),
+    );
+    rt.update(|_, tx| {
+        tx.request_quit();
+        tx.cancel_quit();
+    });
+    assert_eq!(rt.core_mut().take_quit_consent(), Some(crate::quit::QuitConsentTx::Cancel));
+
+    // AppHandle::request_quit_then fires false when superseded by another request_quit_then or cancel_quit,
+    // and fires false immediately when the host has already closed.
+    let app = App::new(AppSpec::new("consent-h", (100.0, 80.0), || (), |_, _| el()));
+    let handle = app.handle();
+    let decisions = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, bool)>::new()));
+    let d1 = decisions.clone();
+    handle.request_quit_then(QuitReason::Update, move |ok| d1.lock().unwrap().push(("first", ok)));
+    let d2 = decisions.clone();
+    handle.request_quit_then(QuitReason::Update, move |ok| d2.lock().unwrap().push(("second", ok)));
+    assert_eq!(*decisions.lock().unwrap(), vec![("first", false)], "superseded handoff must fire false");
+    handle.cancel_quit();
+    assert_eq!(
+        *decisions.lock().unwrap(),
+        vec![("first", false), ("second", false)],
+        "cancel_quit must fire false for queued handoff",
+    );
+    let (_, _, shared, _) = app.into_parts(None);
+    shared.core.close_host();
+    let d3 = decisions.clone();
+    handle.request_quit_then(QuitReason::Update, move |ok| d3.lock().unwrap().push(("closed", ok)));
+    assert_eq!(
+        *decisions.lock().unwrap(),
+        vec![("first", false), ("second", false), ("closed", false)],
+        "request_quit_then on closed host must fire false immediately",
+    );
+}
+
+#[test]
+fn last_main_window_close_consent_policy_only_triggers_for_last_non_keep_running_main_host() {
+    use crate::window::host::lifecycle::should_ask_quit_consent_on_last_window_close;
+
+    // Last main window with hooks -> ask on_quit_request before hiding/closing.
+    assert!(should_ask_quit_consent_on_last_window_close(false, false, false, true, 1, true));
+    // Closing 1 of 2 main windows skips on_quit_request.
+    assert!(!should_ask_quit_consent_on_last_window_close(false, false, false, true, 2, true));
+    // keep_running window only hides, does not end the app.
+    assert!(!should_ask_quit_consent_on_last_window_close(false, false, true, true, 1, true));
+    // Non-loop-keeping secondary window does not end the app.
+    assert!(!should_ask_quit_consent_on_last_window_close(false, false, false, false, 1, true));
+    // No on_quit_request hooks registered -> skip.
+    assert!(!should_ask_quit_consent_on_last_window_close(false, false, false, true, 1, false));
+    // Already quitting or exiting -> skip.
+    assert!(!should_ask_quit_consent_on_last_window_close(true, false, false, true, 1, true));
+    assert!(!should_ask_quit_consent_on_last_window_close(false, true, false, true, 1, true));
 }

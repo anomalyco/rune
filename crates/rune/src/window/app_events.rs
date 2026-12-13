@@ -135,6 +135,7 @@ impl Windows {
     /// logout does: the OS may end the process next. With `hide`, every window leaves the screen
     /// first, so the quit looks done the moment it starts and the hooks run unseen.
     pub(super) fn quit(&mut self, event_loop: &ActiveEventLoop, ending: bool, hide: bool) {
+        crate::quit::on_os_session_end();
         self.cancel_wayland_flash_for_session_end(event_loop);
         let was_cleanup_active = self.quit_cleanup.is_active();
         let cleanup_step = abort_quit_cleanup_hosts(&mut self.quit_cleanup);
@@ -218,12 +219,15 @@ impl Windows {
         }
     }
 
-    /// Handles a pending macOS `NSTerminateLater` quit request: asks live non-finished hosts in
-    /// registration order until one defers or all allow, enters the interactive quit cleanup phase
-    /// when applicable (replying `NO` so AppKit returns to `kCFRunLoopDefaultMode` while Rune holds
-    /// the event loop open), and schedules the single native reply.
+    /// Handles a pending application-level quit consent request (macOS `NSTerminateLater`,
+    /// cross-platform `Tx::request_quit*` / `AppHandle::request_quit*`, or last-main-window
+    /// `CloseRequested`): asks live non-finished hosts in registration order until one defers or
+    /// all allow, enters the interactive quit cleanup phase when applicable, and executes the
+    /// resolved action (`Exit`, `Relaunch`, `CloseLastWindow`, or `Handoff`), replying to AppKit
+    /// iff `MacReply::Open`.
     pub(super) fn quit_request(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(reason) = crate::quit::quit_request_asking_reason() else {
+        use crate::quit::request::{ConsentAction, MacReply};
+        let Some((reason, _, _)) = crate::quit::quit_request_asking() else {
             return;
         };
         if self.quit_cleanup.is_active() {
@@ -232,34 +236,72 @@ impl Windows {
                 for host in self.hosts.iter_mut().flatten() {
                     host.vanish();
                 }
-                crate::quit::finish_quit_request(true);
+                let _ = crate::quit::finish_quit_request(true);
             } else {
-                crate::quit::finish_quit_request(false);
+                let _ = crate::quit::finish_quit_request(false);
             }
             return;
         }
         let allow = quit_request_hosts(
             &mut self.hosts,
             |h| {
-                if crate::quit::cleanup::has_pending_quit() {
+                if crate::quit::cleanup::has_pending_quit()
+                    || crate::quit::quit_request_asking().is_none()
+                {
                     return Some(crate::QuitResponse::Quit);
                 }
                 h.quit_request_hook(event_loop, reason)
             },
             |h| h.finished(),
         );
+        let Some((reason, action, mac)) = crate::quit::quit_request_asking() else {
+            return;
+        };
         let pending = crate::quit::cleanup::take_pending_quit();
         if pending.is_none() && !allow {
-            crate::quit::finish_quit_request(false);
+            let _ = crate::quit::finish_quit_request(false);
             return;
         }
-        let after = pending.map_or(crate::quit::After::Exit, |p| p.after);
+        if matches!(action, ConsentAction::Handoff { .. }) {
+            let _ = crate::quit::finish_quit_request(true);
+            return;
+        }
+        if matches!(action, ConsentAction::CloseLastWindow { .. })
+            && pending.is_none()
+            && mac == MacReply::None
+        {
+            if let Some((exec_reason, ConsentAction::CloseLastWindow { slot })) =
+                crate::quit::finish_quit_request(true)
+            {
+                if let Some(Some(host)) = self.hosts.get_mut(slot)
+                    && !host.finished()
+                {
+                    host.close_after_quit_consent(event_loop);
+                    return;
+                }
+                let _ = crate::quit::send(crate::quit::Event::Start {
+                    ending: false,
+                    after: crate::quit::After::Exit,
+                    reason: exec_reason,
+                });
+                for host in self.hosts.iter_mut().flatten() {
+                    host.cancel_menus();
+                }
+                event_loop.exit();
+            }
+            return;
+        }
+        let after = pending.map_or(action.after(), |p| action.after().max(p.after));
         let merged_reason = pending.map_or(reason, |p| reason.merge(p.reason));
-        let terminate_open = pending.is_none();
+        let terminate_open = pending.is_none() && mac == MacReply::Open;
         let has_cleanup = !collect_quit_cleanup_hooks(&self.hosts).0.is_empty();
         if !merged_reason.is_session_end() && has_cleanup {
             self.begin_quit_cleanup(event_loop, after, merged_reason, terminate_open);
-            crate::quit::finish_quit_request(!self.quit_cleanup.is_active());
+            if mac == MacReply::Open {
+                let _ = crate::quit::finish_quit_request(!self.quit_cleanup.is_active());
+            } else {
+                crate::quit::reset_quit_request();
+            }
             return;
         }
         if after == crate::quit::After::Relaunch {
@@ -269,7 +311,19 @@ impl Windows {
                 reason: merged_reason,
             });
         }
-        crate::quit::finish_quit_request(true);
+        if let Some((exec_reason, exec_action)) = crate::quit::finish_quit_request(true) {
+            let final_after = after.max(exec_action.after());
+            let final_reason = merged_reason.merge(exec_reason);
+            let _ = crate::quit::send(crate::quit::Event::Start {
+                ending: false,
+                after: final_after,
+                reason: final_reason,
+            });
+            for host in self.hosts.iter_mut().flatten() {
+                host.cancel_menus();
+            }
+            event_loop.exit();
+        }
     }
 
     /// Delivers a system sleep, wake, or screen-lock transition to every live host's

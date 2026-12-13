@@ -532,6 +532,7 @@ impl Browser {
             fonts: page_fonts,
             cursor,
             lifecycle,
+            quit_consent: Default::default(),
             _network,
             #[cfg(debug_assertions)]
             _dev_state,

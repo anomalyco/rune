@@ -202,7 +202,7 @@ pub(super) fn run(
                     poll_hidden_window(&mut pool.windows[i], &mut clocks[i], now);
                     rendered_any = true;
                     if pool.windows[i].app.rt_mut().take_user_close_request() && !pool.quitting() {
-                        pool.windows[i].close_requested();
+                        pool.close_requested_at(i, now_t);
                     }
                 }
                 continue;
@@ -222,7 +222,7 @@ pub(super) fn run(
                 )?;
                 rendered_any = true;
                 if pool.windows[i].app.rt_mut().take_user_close_request() && !pool.quitting() {
-                    pool.windows[i].close_requested();
+                    pool.close_requested_at(i, now_t);
                 }
                 if !pool.windows[i].finished() && window_wants_paced_ticks(&pool.windows[i]) {
                     next_ticks[i] = Some(next_paced_tick(next_ticks[i], now, tick_dur));
@@ -346,7 +346,7 @@ fn render_initial_frames(
             now_t,
         )?;
         if pool.windows[i].app.rt_mut().take_user_close_request() && !pool.quitting() {
-            pool.windows[i].close_requested();
+            pool.close_requested_at(i, now_t);
         }
         if !pool.windows[i].finished() && window_wants_paced_ticks(&pool.windows[i]) {
             next_ticks[i] = Some(next_paced_tick(None, now, tick_dur));

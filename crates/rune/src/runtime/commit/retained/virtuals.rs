@@ -385,7 +385,7 @@ impl Measurement<'_> {
                     );
                 });
             plan.window_size_read = plan.window_size_read.merge(row_window_reads);
-            if let Some(reason) = el_splice_blocker(child) {
+            if let Some(reason) = el_splice_blocker(child, &plan.path, None) {
                 result = Err(reason);
                 break;
             }

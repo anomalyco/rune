@@ -44,6 +44,7 @@ impl RuntimeCore {
             ime_area: None,
             copy_request: None,
             shell_request: None,
+            quit_consent: None,
             wall_start: None,
             events: Vec::new(),
             stats: FrameStats::default(),

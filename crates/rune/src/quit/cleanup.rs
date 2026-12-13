@@ -294,10 +294,15 @@ mod desktop {
         ACTIVE.load(Ordering::Acquire)
     }
 
+    /// Number of currently live loop-keeping main hosts.
+    pub(crate) fn live_main_hosts() -> usize {
+        LIVE_MAIN_HOSTS.load(Ordering::Acquire)
+    }
+
     /// `true` when closing a single live main window now will end the app with cleanup hooks
     /// registered, so an opted-in window should defer hiding/destroying itself.
     pub(crate) fn should_hold_last_window_visible() -> bool {
-        has_hooks() && LIVE_MAIN_HOSTS.load(Ordering::Acquire) == 1
+        has_hooks() && live_main_hosts() == 1
     }
 
     /// Records a pending interactive quit to be started across all hosts in the same loop turn.

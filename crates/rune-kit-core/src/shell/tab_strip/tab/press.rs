@@ -1,11 +1,11 @@
-//! A tab's press, drag and release handlers: select early, reorder and tear out.
+//! A tab's press, drag and release handlers: select early, reorder, drop onto, and tear out.
 
 use std::rc::Rc;
 
 use rune::{Drag, Tx};
 
 use super::super::auto_scroll;
-use super::super::drag::{Lane, Release, TabDragState};
+use super::super::drag::{Lane, Release, TabDragState, cross_axis_contains};
 use super::super::TabTearMove;
 
 pub(in super::super) struct DragTarget {
@@ -40,23 +40,33 @@ pub(in super::super) fn drag_move(
     tx: &mut Tx,
 ) -> Option<TabTearMove> {
     drag.note_travel([d.dx, d.dy]);
-    // A strip that neither reorders nor lets a tab tear out (`TabStrip::tear_out`) only
-    // selects: its tabs stay put under a drag.
-    if !can_reorder && t.lane.tear.is_none() {
+    let can_drop_onto = auto_scroll::with_drop_onto_snapshot(&t.auto, |snap| snap.allow.iter().any(|&a| a));
+    // A strip that neither reorders, drops onto, nor lets a tab tear out (`TabStrip::tear_out`)
+    // only selects: its tabs stay put under a drag.
+    if !can_reorder && !can_drop_onto && t.lane.tear.is_none() {
         tx.live_only();
         return None;
     }
     // Near an end the strip scrolls under the dragged tab, which keeps to the pointer.
-    if drag.reordering() {
-        auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
-    }
+    let auto_scrolling = drag.reordering() && auto_scroll::step(&t.auto, &t.scroll, t.vertical, d, tx);
     let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
     let (dx, dy) = (d.dx, d.dy);
     let (along, across) = if t.vertical { (dy + scrolled, dx) } else { (dx + scrolled, dy) };
+    let in_cross_bounds = cross_axis_contains(auto_scroll::rect(&t.auto), d.window_point(), t.vertical);
     let was_torn = drag.torn_out();
-    if drag.follow(&t.lane, along, across, [dx, dy]) {
+    let step = auto_scroll::with_drop_onto_snapshot(&t.auto, |snap| {
+        drag.follow(&t.lane, id, along, across, [dx, dy], t.vertical, in_cross_bounds, tx.clock(), snap)
+    });
+    if let Some(wait) = step.dwell_wait
+        && (!auto_scrolling || wait < auto_scroll::FRAME)
+    {
+        tx.drag_repeat_after(wait);
+    }
+    if step.changed {
         // The tabs it passes spring aside; it follows the pointer exactly.
         tx.animated();
+    } else if tx.drag_repeat() && !auto_scrolling {
+        tx.live_only();
     }
     let torn = drag.torn_out();
     (want_tear_move && (torn || was_torn)).then(|| TabTearMove {

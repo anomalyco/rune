@@ -404,22 +404,85 @@ impl RuntimeCore {
 
     /// Colour, hover or decorative motion must not extend the anchor's lifetime.
     pub(in crate::runtime) fn finish_keeps(&mut self) {
-        if self.scroll.requests.is_empty() { return; }
+        if self.scroll.requests.is_empty() {
+            return;
+        }
         let mut requests = std::mem::take(&mut self.scroll.requests);
-        let animating = |viewport: &str| self.tree.nodes.iter().any(|n| {
-            let within = n.path == viewport || (n.path.starts_with(viewport)
-                && n.path.as_bytes().get(viewport.len()) == Some(&b'/'));
-            within && (self.scene.store().is_animating(n.id, prop::FRAME)
-                || self.scene.store().is_animating(n.id, prop::TRAVEL)
-                || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
-                || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
-        });
-        let gliding = |viewport: &str| self.tree.path_ids.get(viewport)
-            .and_then(|id| self.scroll.scrolls.get(id))
-            .is_some_and(|st| st.glide().is_some());
+        let store = self.scene.store();
+        let nodes = &self.tree.nodes;
+        let node_index = &self.tree.node_index;
+        let index_valid = node_index.len() == nodes.len();
+        let has_scene_active = store.active_len() > 0;
+        let has_moving_grows = self.motion.grows.values().any(|g| g.moving());
+        let has_slack_scrolls = self
+            .scroll
+            .scrolls
+            .values()
+            .any(|st| st.slack.height() != 0.0 || st.slack.moving());
+        let path_within = |path: &str, viewport: &str| {
+            path == viewport
+                || (path.starts_with(viewport)
+                    && path.as_bytes().get(viewport.len()) == Some(&b'/'))
+        };
+        let animating = |viewport: &str| {
+            if !has_scene_active && !has_moving_grows && !has_slack_scrolls {
+                return false;
+            }
+            if !index_valid {
+                return nodes.iter().any(|n| {
+                    path_within(n.path.as_str(), viewport)
+                        && (store.is_animating(n.id, prop::FRAME)
+                            || store.is_animating(n.id, prop::TRAVEL)
+                            || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
+                            || self
+                                .scroll
+                                .scrolls
+                                .get(&n.id)
+                                .is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
+                });
+            }
+            let vp_id = self.tree.path_ids.get(viewport).copied();
+            let id_within = |id: NodeId| {
+                if vp_id == Some(id) {
+                    return node_index
+                        .get(&id)
+                        .and_then(|&idx| nodes.get(idx))
+                        .is_some_and(|n| n.path == viewport);
+                }
+                node_index
+                    .get(&id)
+                    .and_then(|&idx| nodes.get(idx))
+                    .is_some_and(|n| path_within(n.path.as_str(), viewport))
+            };
+            (has_scene_active
+                && store.active().any(|(id, prop_id)| {
+                    (prop_id == prop::FRAME.id || prop_id == prop::TRAVEL.id) && id_within(id)
+                }))
+                || (has_moving_grows
+                    && self
+                        .motion
+                        .grows
+                        .iter()
+                        .any(|(&id, g)| g.moving() && id_within(id)))
+                || (has_slack_scrolls
+                    && self.scroll.scrolls.iter().any(|(&id, st)| {
+                        (st.slack.height() != 0.0 || st.slack.moving()) && id_within(id)
+                    }))
+        };
+        let gliding = |viewport: &str| {
+            self.tree
+                .path_ids
+                .get(viewport)
+                .and_then(|id| self.scroll.scrolls.get(id))
+                .is_some_and(|st| st.glide().is_some())
+        };
         // A glide keeps its reveal until it lands; otherwise a reveal lasts while its viewport's
         // subtree moves with its target in it.
-        requests.step(requests::Finish { animating, gliding, mounted: |r: &Reveal| self.reveal_mounted(r) });
+        requests.step(requests::Finish {
+            animating,
+            gliding,
+            mounted: |r: &Reveal| self.reveal_mounted(r),
+        });
         self.scroll.requests = requests;
     }
 

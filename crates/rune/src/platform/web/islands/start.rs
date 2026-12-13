@@ -487,6 +487,7 @@ impl IslandManager {
                 window_key, window_handle, owns_gpu_device, shares_gpu_device, gpu_device_lost: false, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 lifecycle,
+                quit_consent: Default::default(),
                 _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
