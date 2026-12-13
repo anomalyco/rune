@@ -133,6 +133,7 @@ impl HostedWindow {
             shortcuts,
             menus,
             transparent: true,
+            cpu_first: crate::CpuFirst::Auto,
             resize_anchor: crate::ResizeAnchor::TopLeft,
             app_options,
             keep_running: true,
