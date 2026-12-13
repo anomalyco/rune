@@ -58,13 +58,27 @@ pub(in super::super) fn detect_fast_scroll_delta(
         (size.0 as f32).min(i32::MAX as f32),
         (size.1 as f32).min(i32::MAX as f32),
     );
-    let mut tally = [(0i32, 0i32, 0u32); 4];
-    let step = (min_len / 32).max(1);
-    for k in 0..32usize {
-        let idx = k * step;
-        if idx >= min_len {
-            break;
+    // Score candidates by `(hits, Reverse(dist), dx, dy)` (matching `vote_axis`) using
+    // non-aliasing evenly spread indices so repeating row backgrounds cannot alias onto a distant
+    // delta with fewer matching probes than the real scroll shift.
+    let mut best: Option<(u32, std::cmp::Reverse<u32>, i32, i32)> = None;
+    let consider = |best: &mut Option<(u32, std::cmp::Reverse<u32>, i32, i32)>,
+                    hits: u32,
+                    dx: i32,
+                    dy: i32| {
+        if hits < MIN_SCROLL_VOTES {
+            return;
         }
+        let dist = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+        let cand = (hits, std::cmp::Reverse(dist), dx, dy);
+        if best.is_none_or(|cur| cand > cur) {
+            *best = Some(cand);
+        }
+    };
+    let mut tally = [(0i32, 0i32, 0u32); 4];
+    let samples = min_len.min(32);
+    for k in 0..samples {
+        let idx = (k * min_len) / samples;
         let (o, n) = (&old_mid[idx], &new_mid[idx]);
         if !is_scroll_voter(o) || !is_scroll_voter(n) {
             continue;
@@ -77,13 +91,19 @@ pub(in super::super) fn detect_fast_scroll_delta(
                 slot.0 = dx;
                 slot.1 = dy;
                 slot.2 += 1;
-                if slot.2 >= MIN_SCROLL_VOTES {
-                    return Some((dx, dy));
-                }
                 break;
             }
         }
     }
+    for &(dx, dy, count) in &tally {
+        consider(&mut best, count, dx, dy);
+    }
+    if best.is_some_and(|(hits, _, _, _)| hits.saturating_mul(2) >= samples as u32) {
+        return best.map(|(_, _, dx, dy)| (dx, dy));
+    }
+    let probes = new_mid.len().min(32);
+    let mut tested = [(0isize, 0i32, 0i32); 24];
+    let mut tested_len = 0usize;
     for anchor_base in [new_mid.len() / 4, new_mid.len() / 2, (new_mid.len() * 3) / 4] {
         let Some(nj) = (anchor_base..(anchor_base + 16).min(new_mid.len()))
             .find(|&j| is_scroll_voter(&new_mid[j]))
@@ -91,42 +111,63 @@ pub(in super::super) fn detect_fast_scroll_delta(
             continue;
         };
         let n = &new_mid[nj];
-        let lo = nj.saturating_sub(128);
-        let hi = (nj + 129).min(old_mid.len());
-        for (oi, o) in old_mid.iter().enumerate().take(hi).skip(lo) {
-            if o.rect[2] != n.rect[2]
-                || o.rect[3] != n.rect[3]
-                || o.params != n.params
-                || o.uv != n.uv
-                || o.fill != n.fill
-                || !is_scroll_voter(o)
-            {
-                continue;
+        let mut anchor_tested = 0usize;
+        // Scan outward from `nj` so nearby virtual-list shifts are scored before distant repeats.
+        for step_d in 1..=128usize {
+            if anchor_tested >= 8 || tested_len >= tested.len() {
+                break;
             }
-            let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
-                continue;
-            };
-            let shift = oi as isize - nj as isize;
-            let p_step = (new_mid.len() / 24).max(1);
-            let mut hits = 0u32;
-            for pk in 0..24usize {
-                let pj = pk * p_step;
-                let pi = pj as isize + shift;
-                if pj >= new_mid.len() || pi < 0 || pi as usize >= old_mid.len() {
+            let candidates = [
+                (nj + step_d < old_mid.len()).then_some(nj + step_d),
+                nj.checked_sub(step_d).filter(|&oi| oi < old_mid.len()),
+            ];
+            for oi in candidates.into_iter().flatten() {
+                if anchor_tested >= 8 || tested_len >= tested.len() {
+                    break;
+                }
+                let o = &old_mid[oi];
+                if o.rect[2] != n.rect[2]
+                    || o.rect[3] != n.rect[3]
+                    || o.params != n.params
+                    || o.uv != n.uv
+                    || o.fill != n.fill
+                    || !is_scroll_voter(o)
+                {
                     continue;
                 }
-                if is_scroll_voter(&new_mid[pj])
-                    && moved_by(&new_mid[pj], &old_mid[pi as usize], dx, dy)
-                {
-                    hits += 1;
-                    if hits >= MIN_SCROLL_VOTES {
-                        return Some((dx, dy));
+                let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
+                    continue;
+                };
+                let shift = oi as isize - nj as isize;
+                if tested[..tested_len].contains(&(shift, dx, dy)) {
+                    continue;
+                }
+                tested[tested_len] = (shift, dx, dy);
+                tested_len += 1;
+                anchor_tested += 1;
+                let mut hits = 0u32;
+                for pk in 0..probes {
+                    let pj = (pk * new_mid.len()) / probes;
+                    let pi = pj as isize + shift;
+                    if pi < 0 || pi as usize >= old_mid.len() {
+                        continue;
                     }
+                    if is_scroll_voter(&new_mid[pj])
+                        && moved_by(&new_mid[pj], &old_mid[pi as usize], dx, dy)
+                    {
+                        hits += 1;
+                    }
+                }
+                consider(&mut best, hits, dx, dy);
+                if best.is_some_and(|(h, _, _, _)| {
+                    h.saturating_mul(4) >= (probes as u32).saturating_mul(3)
+                }) {
+                    return best.map(|(_, _, bdx, bdy)| (bdx, bdy));
                 }
             }
         }
     }
-    None
+    best.map(|(_, _, dx, dy)| (dx, dy))
 }
 
 /// Computes the exact `vote_rect` for a hinted integer scroll delta `(dx, dy)` in one linear

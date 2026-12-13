@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Rejects a `ScrollBlit` whose redraw strip area is not strictly smaller than `InlineArea::Rects`
+/// (e.g., when a static opaque overlay already narrows partial damage more tightly than scrolling).
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn scroll_beats_area(now: &InlineArea, sp: &scroll::ScrollPlan, size: (u32, u32)) -> bool {
+    if !scroll::prefer_scroll_over_area(now, sp, size) {
+        return false;
+    }
+    match now {
+        InlineArea::All | InlineArea::Many => true,
+        InlineArea::Rects(existing) => {
+            let existing_area: u64 = existing.iter().map(|&r| area_u64(r)).sum();
+            let sp_dirty_area: u64 = sp
+                .draw
+                .iter()
+                .map(|&[_, _, w, h]| u64::from(w).saturating_mul(u64::from(h)))
+                .sum();
+            sp_dirty_area < existing_area
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn collect_scroll_image_damage(
     instances: &[Instance],
@@ -627,7 +649,7 @@ impl Damage {
                         && why != "image"
                     {
                         if let Some((sp, img_first_idx)) = preplanned_scroll.take() {
-                            if scroll::prefer_scroll_over_area(&now, &sp, size) {
+                            if scroll_beats_area(&now, &sp, size) {
                                 if img_first_idx.is_some() {
                                     first_dirty_image = img_first_idx;
                                 }
@@ -645,7 +667,7 @@ impl Damage {
                             && let Some(sp) = scroll::plan_scroll(
                                 last, instances, size, &extra_dirty, skip_prefix, None, &mut self.scroll,
                             )
-                            && scroll::prefer_scroll_over_area(&now, &sp, size)
+                            && scroll_beats_area(&now, &sp, size)
                         {
                             if img_first_idx.is_some() {
                                 first_dirty_image = img_first_idx;

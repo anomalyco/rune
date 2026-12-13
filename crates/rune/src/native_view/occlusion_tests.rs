@@ -86,8 +86,10 @@ fn non_modal_anchored_popover_occludes_native_view_and_closing_restores_it() {
     assert_eq!(shown_win[0].clip_region, None);
 
     // Open anchored popover overlapping the native view: exact physical-pixel occluder is recorded.
-    rt.state.popover_open = true;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.popover_open = true;
+        tx.instant();
+    });
     rt.frame(0.016);
     assert_eq!(rt.native_views().len(), 1);
     let draw = &rt.native_views()[0];
@@ -145,8 +147,10 @@ fn non_modal_anchored_popover_occludes_native_view_and_closing_restores_it() {
     );
 
     // Close popover: native view immediately returns to unoccluded state.
-    rt.state.popover_open = false;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.popover_open = false;
+        tx.instant();
+    });
     rt.frame(0.032);
     assert_eq!(rt.native_views().len(), 1);
     assert!(rt.native_views()[0].occluders.is_empty());
@@ -343,23 +347,29 @@ fn presented_detects_non_modal_occlusion_open_move_and_close() {
     assert!(presented.as_ref().is_some_and(|p| p.unchanged(&rt, &cfg, false, None)));
 
     // Opening popover invalidates Presented.
-    rt.state.popover_x = Some(30.0);
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.popover_x = Some(30.0);
+        tx.instant();
+    });
     rt.frame(0.016);
     assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
     Presented::record(&mut presented, &rt, &cfg, false);
     assert!(presented.as_ref().is_some_and(|p| p.unchanged(&rt, &cfg, false, None)));
 
     // Moving popover invalidates Presented.
-    rt.state.popover_x = Some(70.0);
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.popover_x = Some(70.0);
+        tx.instant();
+    });
     rt.frame(0.032);
     assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
     Presented::record(&mut presented, &rt, &cfg, false);
 
     // Closing popover invalidates Presented and clears occluders.
-    rt.state.popover_x = None;
-    rt.invalidate();
+    rt.update(|s, tx| {
+        s.popover_x = None;
+        tx.instant();
+    });
     rt.frame(0.048);
     assert!(rt.native_views()[0].occluders.is_empty());
     assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));

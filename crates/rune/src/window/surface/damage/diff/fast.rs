@@ -1,4 +1,6 @@
-use crate::render::{Instance, Kind};
+use crate::render::{
+    Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MOTION_BLUR_PARAM, layer_blur,
+};
 
 use super::super::RectList;
 use super::super::trim::{FAST_BLOCK, same_block};
@@ -170,6 +172,53 @@ fn collect_run_pairs(
     }
 }
 
+/// Matches `layers::layer_is_spatial`: any `Kind::Layer` with non-finite bounds/clip/blur,
+/// blur sigma `> 0`, a layer transform, motion blur, or drop shadow requires full scope expansion
+/// in `expand_changed_layers` whenever a descendant changes.
+#[inline]
+fn layer_is_spatial(inst: &Instance) -> bool {
+    !inst.rect.iter().all(|v| v.is_finite())
+        || !inst.clip.iter().all(|v| v.is_finite())
+        || !inst.params[2].is_finite()
+        || layer_blur::sigma(inst.params[2]) > 0.0
+        || inst.layer_transform().is_some()
+        || inst.params[3] == LAYER_MOTION_BLUR_PARAM
+        || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+}
+
+/// Returns `true` when `old_prefix` underflows or leaves a spatial `Kind::Layer` open across
+/// `old`, or when `old` contains any unchanged spatial `Kind::Layer` that could surround a
+/// changed child and require `expand_changed_layers`.
+fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instance]) -> bool {
+    let mut depth = 0usize;
+    let mut spatial_depth: Option<usize> = None;
+    for inst in old_prefix {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if spatial_depth.is_none() && layer_is_spatial(inst) {
+                    spatial_depth = Some(depth);
+                }
+                depth += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return true;
+                };
+                depth = next;
+                if spatial_depth == Some(depth) {
+                    spatial_depth = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if spatial_depth.is_some() {
+        return true;
+    }
+    old.iter()
+        .any(|inst| inst.kind() == Some(Kind::Layer) && layer_is_spatial(inst))
+}
+
 /// Zero-HashMap fast path for equal-length trimmed slices `old` and `new`.
 ///
 /// When `old.len() == new.len()`, byte-identical indices contribute `+1 - 1 = 0` to multiset counts
@@ -180,7 +229,9 @@ fn collect_run_pairs(
 /// Returns `None` (delegating cleanly to the general multiset diff) whenever:
 /// - mismatched indices reach `FAST_DIFF_MAX`,
 /// - any mismatched entry is `Kind::Layer` or `Kind::LayerEnd` (which can alter enclosing layer
-///   stacks or require full-scope expansion), or
+///   stacks or require full-scope expansion),
+/// - `old_prefix` leaves an open spatial layer (or underflows) or `old` contains an unchanged
+///   spatial `Kind::Layer` (which requires `expand_changed_layers` for changed children), or
 /// - any hash in the mismatched subset cancels to net count `0` (e.g. swaps `[A, B] -> [B, A]` or
 ///   moves across unchanged middle items that require the full order check).
 pub(super) fn try_same_len_fast_diff(
@@ -224,6 +275,9 @@ pub(super) fn try_same_len_fast_diff(
     let m = s.diffs.len();
     if m == 0 {
         return Some((InlineArea::Rects(RectList::new()), 0));
+    }
+    if has_enclosing_or_middle_spatial_layer(old_prefix, old) {
+        return None;
     }
     s.each.clear();
     s.sym_holes.clear();
