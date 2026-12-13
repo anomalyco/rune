@@ -42,6 +42,10 @@ pub use self::window::{PlatformSpecificWindowAttributes, Window, WindowId};
 
 pub(crate) use self::keyboard::KeyEventExtra;
 use self::web_sys as backend;
+
+pub(crate) fn detach_all_web_listeners() {
+    backend::detach_all();
+}
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
 pub(crate) use crate::platform_impl::Fullscreen;
 pub(crate) use cursor::{

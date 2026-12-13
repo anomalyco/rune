@@ -167,23 +167,26 @@ pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str
 /// fallback runs pick up host-page CSS `@font-face` fonts as soon as they finish loading.
 pub(super) struct FontWatch {
     dispose: js_sys::Function,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _cb: Closure<dyn FnMut()>,
 }
 
 impl FontWatch {
     pub(super) fn start(wake: impl Fn() + 'static) -> Self {
         let cb = Closure::<dyn FnMut()>::new(move || {
+            if super::panic_hook::is_panicked() {
+                return;
+            }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             crate::text::fonts::platform_face::bump_generation();
             wake();
         });
         let dispose = super::platform::watch_document_fonts(cb.as_ref().unchecked_ref());
-        Self { dispose, _cb: cb }
-    }
-
-    /// Clones the JS dispose function for panic-time teardown without borrowing `Running`.
-    pub(super) fn panic_dispose(&self) -> js_sys::Function {
-        self.dispose.clone()
+        let cleanup_dispose = dispose.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            cleanup_dispose.call0(&JsValue::UNDEFINED).ok();
+        });
+        Self { dispose, _panic_cleanup, _cb: cb }
     }
 }
 

@@ -1,10 +1,14 @@
+use js_sys::Function;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::EventTarget;
 
+use super::detach::DetachGuard;
+
 pub struct EventListenerHandle<T: ?Sized> {
     target: EventTarget,
     event_type: &'static str,
+    _detach: DetachGuard,
     listener: Closure<T>,
 }
 
@@ -14,10 +18,16 @@ impl<T: ?Sized> EventListenerHandle<T> {
         U: Into<EventTarget>,
     {
         let target = target.into();
+        let listener_fn: &Function = listener.as_ref().unchecked_ref();
         target
-            .add_event_listener_with_callback(event_type, listener.as_ref().unchecked_ref())
+            .add_event_listener_with_callback(event_type, listener_fn)
             .expect("Failed to add event listener");
-        EventListenerHandle { target, event_type, listener }
+        let detach_target = target.clone();
+        let detach_fn = listener_fn.clone();
+        let _detach = DetachGuard::new(move || {
+            let _ = detach_target.remove_event_listener_with_callback(event_type, &detach_fn);
+        });
+        EventListenerHandle { target, event_type, _detach, listener }
     }
 }
 

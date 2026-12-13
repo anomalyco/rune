@@ -223,22 +223,87 @@ await canvas.click();
 
 ## Panics on `wasm32` (`runepanic`)
 
-On `wasm32-unknown-unknown` (`panic = "abort"`), `std::panic::catch_unwind` cannot resume
-execution or render an in-canvas fallback UI after a panic traps the WebAssembly instance. During
-startup (`App::run`, `App::try_run`, and `rune::web::mount_island`), Rune installs a
+During startup (`App::run`, `App::try_run`, and `rune::web::mount_island`), Rune installs a
 re-entrancy-guarded panic hook that chains any previously installed `std::panic::set_hook`
-handler, logs the panic and stack trace to `console.error`, latches the web host dead so no
-further frames are scheduled, invokes any registered `App::on_panic` callback when app state is
-not already borrowed on the panicking call stack, marks active canvases with
-`data-rune-panicked="true"` (or `document.documentElement` if no canvas exists yet), and
-dispatches a bubbling, cancelable `runepanic` DOM `CustomEvent` on `canvas[data-rune-canvas]`
-(falling back to `window` before a canvas exists) with `detail: { message, location, phase }`:
+handler and logs the panic and stack trace to `console.error`.
+
+### Island attribution and teardown (`panic = "abort"`)
+
+On default `wasm32-unknown-unknown` (`panic = "abort"`), a panic traps the WebAssembly instance
+and stops every island sharing that module. Before the trap lands, Rune's panic hook:
+
+1. **Attributes the island.** Active-island RAII guards track which canvas's view, input handler,
+   or frame is running. `runepanic` is dispatched as a bubbling, cancelable DOM `CustomEvent` with
+   `detail: { message, location, phase, island }` directly on the panicking island's `<canvas>`
+   (which also gets `data-rune-panic-source="true"`). For panics belonging to no island—such as an
+   `AppHandle::update` closure—`detail.island` is `null` and `runepanic` dispatches on `window`
+   instead of naming the primary canvas. All stopped canvases receive `data-rune-panicked="true"`
+   (or `document.documentElement` if no canvas is mounted yet).
+2. **Disconnects all observers and listeners.** Rune runs the same idempotent teardown exposed as
+   `rune::web::shutdown()`: detaching JS input bridges, viewport and font watchers, page
+   lifecycle/location/network/dev-state listeners, WebGPU/WebGL watches, active `WasmWorker`s,
+   pending timers/rAF callbacks, and all `winit` per-canvas `ResizeObserver`,
+   `IntersectionObserver`, `MediaQueryList`, and DOM event listeners, then unconfiguring WebGPU
+   canvases and destroying owned/shared GPU devices before invoking any reachable `App::on_panic`.
 
 ```js
 window.addEventListener('runepanic', (event) => {
-  const { message, location, phase } = event.detail;
-  console.error(`Rune panicked in ${phase}${location ? ` at ${location}` : ''}: ${message}`);
+  const { message, location, phase, island } = event.detail;
+  console.error(
+    `Rune panicked in ${phase}${island ? ` (island #${island})` : ''}${location ? ` at ${location}` : ''}: ${message}`,
+  );
   document.getElementById('reload-banner').hidden = false;
+});
+```
+
+### Per-island containment (`panic = "unwind"`)
+
+When built with nightly `wasm32` unwinding (`-Cpanic=unwind -Ctarget-feature=+exception-handling`
+with `-Zbuild-std=std,panic_unwind`), `App::recover_panics(true)` (and `App::recover_panics_with`
+/ `App::on_panic`) propagates to shared-state sibling `WebIsland`s and catches panics per island
+across view, commit, layout, paint, and input dispatch. While a recovery scope is active on the
+call stack, Rune's web panic hook logs the stack trace and forwards to chained hooks without
+latching the module dead or tearing down sibling islands.
+
+### Restarting a panicked instance in place
+
+To recover cleanly from an abort-mode panic without reloading the whole page:
+
+1. **Compile once asynchronously.** Use `WebAssembly.compileStreaming(fetch('./app_bg.wasm'))` at
+   page load and reuse the compiled `WebAssembly.Module` across restarts (synchronous
+   `new WebAssembly.Module(bytes)` fails on Chromium's main thread for binaries over 8 MB).
+2. **Release the dead glue module.** `scripts/web-build.sh` appends `export function releaseInstance()`
+   to the generated `app.js` (and `app-webgl.js`), clearing module-scope `wasm` / `wasmInstance`
+   / `wasmModule` / cached memory views and turning `FinalizationRegistry` callbacks into no-ops
+   so the dead instance and its linear memory can be garbage collected.
+3. **Mount fresh canvases and a fresh glue copy.** Replace the panicked `<canvas>` elements with
+   fresh `<canvas>` nodes (HTML permanently locks a canvas to its first rendering context) and
+   dynamically `import()` a fresh cache-busted glue copy (`./app.js?restart=${Date.now()}`).
+4. **Avoid top-level `await` holding the old exports.** Boot from an `async function` rather than
+   top-level `await` in a `<script type="module">`: V8 retains a finished top-level-await
+   module's generator, whose registers can keep the previous `init()` result and its
+   `WebAssembly.Memory` alive.
+
+```js
+const compiledModule = await WebAssembly.compileStreaming(fetch('./app_bg.wasm'));
+let glue = null;
+
+async function boot(ids) {
+  const next = await import(`./app.js?boot=${Date.now()}`);
+  await next.default({ module_or_path: compiledModule });
+  glue = next;
+}
+
+window.addEventListener('runepanic', async () => {
+  const dead = glue;
+  glue = null;
+  dead?.releaseInstance();
+  for (const id of ['island', 'second']) {
+    const fresh = document.createElement('canvas');
+    fresh.id = id;
+    document.getElementById(id)?.replaceWith(fresh);
+  }
+  await boot(['island', 'second']);
 });
 ```
 

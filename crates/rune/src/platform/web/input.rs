@@ -128,6 +128,7 @@ pub(super) enum CopyStamp {
 
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _callback: Closure<dyn FnMut(String)>,
     _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
     dispose_viewport: js_sys::Function,
@@ -189,8 +190,11 @@ impl Bridge {
             // A DOM event fired synchronously by page JavaScript Rune called mid-frame is dropped
             // rather than re-entering.
             let Ok(mut running) = running.try_borrow_mut() else { return };
-            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-            if let Some(r) = &mut *running && r.input_fast_event(tag, arg0, x, y, &fast_window) {
+            if let Some(r) = &mut *running
+                && super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
+                    r.input_fast_event(tag, arg0, x, y, &fast_window)
+                }) == Some(true)
+            {
                 fast_window.request_redraw();
             }
         });
@@ -200,8 +204,11 @@ impl Bridge {
             let event = zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
                 let Ok(mut running) = running.try_borrow_mut() else { return };
-                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-                if let Some(r) = &mut *running && r.apply_fast_viewport(vp, &window) {
+                if let Some(r) = &mut *running
+                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                        r.apply_fast_viewport(vp, &window)
+                    }) == Some(true)
+                {
                     window.request_redraw();
                 }
                 return;
@@ -210,8 +217,13 @@ impl Bridge {
                 // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
                 // same-tab router tearing the route down) is dropped rather than re-entering.
                 let Ok(mut running) = running.try_borrow_mut() else { return };
-                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-                if let Some(r) = &mut *running && r.input_event(&mut event, &window) { window.request_redraw(); }
+                if let Some(r) = &mut *running
+                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                        r.input_event(&mut event, &window)
+                    }) == Some(true)
+                {
+                    window.request_redraw();
+                }
             }
         });
         // A page's canvas is sized by its style and reports no safe area: the page lays out
@@ -220,7 +232,13 @@ impl Bridge {
         let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus, fast_callback.as_ref().unchecked_ref());
-        Self { handle, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
+        let cleanup_viewport = dispose_viewport.clone();
+        let cleanup_handle = handle.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            cleanup_viewport.call0(&JsValue::NULL).ok();
+            destroy(&cleanup_handle);
+        });
+        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,

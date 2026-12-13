@@ -438,6 +438,7 @@ impl Measurement<'_> {
         let mut cx = fresh_cx(self);
         let mut memo = self.enter_memo(emptied, &cx);
         if self.app.has_panic_fallback() {
+            let _scope = panic_recovery::RecoveryScopeGuard::enter();
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.lend_built(&mut *text, tx, force_all, keep_windows, |this| {
                     let (root, cx) = this.app.panic_fallback(report, cx, this.viewport).expect("has_panic_fallback guarantees Some");

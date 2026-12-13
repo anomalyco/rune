@@ -3,10 +3,13 @@ use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use super::detach::DetachGuard;
+
 pub struct AnimationFrameHandler {
     window: web_sys::Window,
     closure: Closure<dyn FnMut()>,
     handle: Rc<Cell<Option<i32>>>,
+    _detach: DetachGuard,
 }
 
 impl AnimationFrameHandler {
@@ -16,8 +19,15 @@ impl AnimationFrameHandler {
             let handle = handle.clone();
             move || handle.set(None)
         });
+        let detach_window = window.clone();
+        let detach_handle = handle.clone();
+        let _detach = DetachGuard::new(move || {
+            if let Some(id) = detach_handle.take() {
+                let _ = detach_window.cancel_animation_frame(id);
+            }
+        });
 
-        Self { window, closure, handle }
+        Self { window, closure, handle, _detach }
     }
 
     pub fn on_animation_frame<F>(&mut self, mut f: F)

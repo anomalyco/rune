@@ -3,8 +3,11 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, IntersectionObserver, IntersectionObserverEntry};
 
+use super::detach::DetachGuard;
+
 pub(super) struct IntersectionObserverHandle {
     observer: IntersectionObserver,
+    _detach: DetachGuard,
     _closure: Closure<dyn FnMut(Array)>,
 }
 
@@ -24,8 +27,10 @@ impl IntersectionObserverHandle {
             // we don't provide any `options`
             .expect("Invalid `options`");
         observer.observe(element);
+        let detach_observer = observer.clone();
+        let _detach = DetachGuard::new(move || detach_observer.disconnect());
 
-        Self { observer, _closure: closure }
+        Self { observer, _detach, _closure: closure }
     }
 }
 

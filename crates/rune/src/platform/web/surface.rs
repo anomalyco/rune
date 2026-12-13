@@ -41,7 +41,11 @@ impl ResizeRedraw {
         if self.step(web_math::ResizeRedrawEvent::Resized) != Some(web_math::ResizeRedrawEffect::QueueMicrotask) { return; }
         let proxy = self.proxy.clone();
         let event = self.event;
-        let callback = wasm_bindgen::closure::Closure::once_into_js(move || { proxy.send_event(event).ok(); });
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if !super::panic_hook::is_panicked() {
+                proxy.send_event(event).ok();
+            }
+        });
         match web_sys::window() {
             Some(window) => window.queue_microtask(callback.unchecked_ref()),
             None => { self.step(web_math::ResizeRedrawEvent::Drawing); }

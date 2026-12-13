@@ -101,6 +101,7 @@ struct LiveWorkerClosures {
 struct LiveWorker {
     id: Attempt,
     handle: JsValue,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     closures: Option<LiveWorkerClosures>,
 }
 
@@ -115,6 +116,7 @@ impl Drop for LiveWorker {
 
 struct ActiveTimer {
     id: i32,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     cb: Option<Closure<dyn FnMut()>>,
 }
 
@@ -130,6 +132,7 @@ impl Drop for ActiveTimer {
 struct ActiveFetch {
     attempt: Attempt,
     handle: JsValue,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     on_done: Option<Closure<dyn FnMut(JsValue)>>,
 }
 
@@ -368,7 +371,11 @@ fn start_fetch(cell: &Rc<RefCell<Inner>>, attempt: Attempt) {
         drive(&strong, WorkerEvent::ModuleFetched { attempt, ok, now: now_ms_js() });
     });
     let handle = fetch_wasm_module_js(&url, max_bytes, timeout_ms, on_done.as_ref().unchecked_ref());
-    let active = ActiveFetch { attempt, handle, on_done: Some(on_done) };
+    let cleanup_handle = handle.clone();
+    let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+        abort_fetch_handle_js(&cleanup_handle);
+    });
+    let active = ActiveFetch { attempt, handle, _panic_cleanup, on_done: Some(on_done) };
     if matches!(cell.borrow().machine.status(), WasmWorkerStatus::Loading) {
         let prev = cell.borrow_mut().fetch.replace(active);
         drop(prev);
@@ -436,9 +443,14 @@ fn spawn(cell: &Rc<RefCell<Inner>>, id: Attempt) -> bool {
         return false;
     }
 
+    let cleanup_handle = handle.clone();
+    let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+        terminate_worker_handle_js(&cleanup_handle);
+    });
     let prev = cell.borrow_mut().live.replace(LiveWorker {
         id,
         handle,
+        _panic_cleanup,
         closures: Some(LiveWorkerClosures {
             _on_ready: on_ready,
             _on_init_err: on_init_err,
@@ -461,6 +473,9 @@ fn arm_timer(cell: &Rc<RefCell<Inner>>, attempt: Attempt, due: f64) {
     });
     let ms = (due - now_ms_js()).ceil().clamp(0.0, f64::from(i32::MAX)) as i32;
     let id = schedule_timer_js(ms, cb.as_ref().unchecked_ref());
-    let prev = cell.borrow_mut().timer.replace(ActiveTimer { id, cb: Some(cb) });
+    let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+        cancel_timer_js(id);
+    });
+    let prev = cell.borrow_mut().timer.replace(ActiveTimer { id, _panic_cleanup, cb: Some(cb) });
     drop(prev);
 }

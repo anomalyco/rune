@@ -26,6 +26,7 @@ extern "C" {
 pub struct WebSurfaceHandle {
     id: String,
     dispose: js_sys::Function,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _on_push: Closure<dyn FnMut(JsValue) -> String>,
     _on_clear: Closure<dyn FnMut()>,
 }
@@ -90,9 +91,14 @@ pub fn register_surface(
         on_push.as_ref().unchecked_ref(),
         on_clear.as_ref().unchecked_ref(),
     );
+    let cleanup_dispose = dispose.clone();
+    let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+        cleanup_dispose.call0(&JsValue::UNDEFINED).ok();
+    });
     Ok(WebSurfaceHandle {
         id,
         dispose,
+        _panic_cleanup,
         _on_push: on_push,
         _on_clear: on_clear,
     })

@@ -48,16 +48,16 @@ fn share_webgpu_canvas(
 
 /// Clones the WebGPU handles from `gpu` when its backend is `BrowserWebGpu` so sibling islands
 /// can create surfaces on the same device without requesting a second adapter or device.
-pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<crate::render::Gpu> {
+pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<super::SharedWebGpu> {
     if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
         return None;
     }
-    Some(crate::render::Gpu::from_device(
+    Some(super::SharedWebGpu::new(crate::render::Gpu::from_device(
         gpu.instance.clone(),
         gpu.adapter.clone(),
         gpu.device.clone(),
         gpu.queue.clone(),
-    ))
+    )))
 }
 
 struct IslandSlot {
@@ -78,7 +78,7 @@ struct IslandSlot {
     pending: Option<PendingIsland>,
     occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
-    _panic_target: super::panic_hook::TargetGuard,
+    panic_target: super::panic_hook::TargetGuard,
 }
 
 impl IslandSlot {
@@ -298,7 +298,10 @@ impl IslandManager {
             r.frame_reports.note_input_dispatch(at);
             r.note_frame_cap_input(&slot.window, at);
         }
-        if r.window_input(&event, &slot.window) {
+        if frame::run_with_island_recovery(r, &slot.window, crate::PanicPhase::Handler, |r| {
+            r.window_input(&event, &slot.window)
+        }) == Some(true)
+        {
             r.request_redraw(&slot.window);
             return true;
         }
@@ -489,6 +492,8 @@ impl IslandManager {
                 !slot.shared.is_visible(),
                 r.suspended,
             );
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
             if covered {
                 if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);

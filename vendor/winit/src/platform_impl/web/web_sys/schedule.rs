@@ -10,9 +10,12 @@ use web_sys::{
 
 use crate::platform::web::{PollStrategy, WaitUntilStrategy};
 
+use super::detach::DetachGuard;
+
 #[derive(Debug)]
 pub struct Schedule {
     _closure: Closure<dyn FnMut()>,
+    _detach: DetachGuard,
     inner: Inner,
 }
 
@@ -102,7 +105,9 @@ impl Schedule {
                 .catch(handler);
         });
 
-        Schedule { _closure: closure, inner: Inner::Scheduler { controller } }
+        let detach_controller = controller.clone();
+        let _detach = DetachGuard::new(move || detach_controller.abort());
+        Schedule { _closure: closure, _detach, inner: Inner::Scheduler { controller } }
     }
 
     fn new_idle_callback<F>(window: web_sys::Window, f: F) -> Schedule
@@ -114,7 +119,9 @@ impl Schedule {
             .request_idle_callback(closure.as_ref().unchecked_ref())
             .expect("Failed to request idle callback");
 
-        Schedule { _closure: closure, inner: Inner::IdleCallback { window, handle } }
+        let detach_window = window.clone();
+        let _detach = DetachGuard::new(move || detach_window.cancel_idle_callback(handle));
+        Schedule { _closure: closure, _detach, inner: Inner::IdleCallback { window, handle } }
     }
 
     fn new_timeout<F>(window: web_sys::Window, f: F, duration: Option<Duration>) -> Schedule
@@ -156,8 +163,16 @@ impl Schedule {
         }
         .expect("Failed to set timeout");
 
+        let detach_window = window.clone();
+        let detach_port = port_1.clone();
+        let _detach = DetachGuard::new(move || {
+            detach_window.clear_timeout_with_handle(handle);
+            detach_port.close();
+            detach_port.set_onmessage(None);
+        });
         Schedule {
             _closure: closure,
+            _detach,
             inner: Inner::Timeout {
                 window,
                 handle,
@@ -202,7 +217,12 @@ impl Schedule {
             })
             .expect("`Worker.postMessage()` is not expected to fail");
 
-        Schedule { _closure: closure, inner: Inner::Worker(port_1) }
+        let detach_port = port_1.clone();
+        let _detach = DetachGuard::new(move || {
+            detach_port.close();
+            detach_port.set_onmessage(None);
+        });
+        Schedule { _closure: closure, _detach, inner: Inner::Worker(port_1) }
     }
 }
 

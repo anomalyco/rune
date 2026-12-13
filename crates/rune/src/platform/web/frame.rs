@@ -10,6 +10,7 @@ use crate::time::Instant;
 use crate::window::Missed;
 use super::{Browser, Running, Wake, after, draw::HandingOver, error, full_faces, gpu::{self, Draw}, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent}}};
 mod loops;
+pub(super) use super::panic_hook::run_with_island_recovery;
 pub(super) use super::surface::{CPU_MAX_DIM, ResizeRedraw, band_css, set_band_height};
 
 enum WebDrawable {
@@ -615,7 +616,12 @@ impl FrameHost for WebFrameHost<'_> {
             // first, not after what the app starts once it shows (about 9 ms in OpenCode's).
             if let Some(mut ready) = self.r.on_ready.take() {
                 let key = self.r.window_key.clone();
-                after(Duration::ZERO, move || ready(&crate::WindowHandle::new(&key)));
+                let target = self.r.panic_target.clone();
+                after(Duration::ZERO, move || {
+                    let _island = target.enter();
+                    let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                    ready(&crate::WindowHandle::new(&key));
+                });
             }
             page_fonts::share_later(self.r.fonts, self.r.shared.clone());
             let proxy = self.proxy.clone();
@@ -691,16 +697,19 @@ pub(super) fn redraw_island(
     window: &Arc<Window>,
     proxy: &EventLoopProxy<Wake>,
 ) -> (Option<String>, bool) {
-    r.ensure_webgpu_surface_configured();
-    if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
-        r.last_presented = None;
-    }
-    let mut host = WebFrameHost::new(r, window, proxy);
-    let saved = host.frame_scope.saved_attempt();
-    let _ = host_step::run(&mut host);
-    host.frame_scope.end();
-    host.r.frame_reports.end_attempt(saved);
-    (host.fatal_error, host.should_end)
+    run_with_island_recovery(r, window, crate::PanicPhase::View, |r| {
+        r.ensure_webgpu_surface_configured();
+        if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
+            r.last_presented = None;
+        }
+        let mut host = WebFrameHost::new(r, window, proxy);
+        let saved = host.frame_scope.saved_attempt();
+        let _ = host_step::run(&mut host);
+        host.frame_scope.end();
+        host.r.frame_reports.end_attempt(saved);
+        (host.fatal_error, host.should_end)
+    })
+    .unwrap_or((None, false))
 }
 
 impl Browser {
@@ -713,20 +722,22 @@ impl Browser {
         if self.terminal.failed() { return; }
         self.maybe_restore_webgl();
         self.poll_handover_timeout();
-        let (fatal_error, should_end, try_gpu_came, handover_completed, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document) = {
+        let Some((fatal_error, should_end, try_gpu_came, handover_completed, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document)) = ({
             let mut running = self.running.borrow_mut();
             let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
-            r.ensure_webgpu_surface_configured();
-            if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
-                r.last_presented = None;
-            }
-            let mut host = WebFrameHost::new(r, window, &self.proxy);
-            let saved = host.frame_scope.saved_attempt();
-            let _ = host_step::run(&mut host);
-            host.frame_scope.end();
-            host.r.frame_reports.end_attempt(saved);
-            (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_completed, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
-        };
+            run_with_island_recovery(r, window, crate::PanicPhase::View, |r| {
+                r.ensure_webgpu_surface_configured();
+                if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
+                    r.last_presented = None;
+                }
+                let mut host = WebFrameHost::new(r, window, &self.proxy);
+                let saved = host.frame_scope.saved_attempt();
+                let _ = host_step::run(&mut host);
+                host.frame_scope.end();
+                host.r.frame_reports.end_attempt(saved);
+                (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_completed, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
+            })
+        }) else { return };
         if let Some(msg) = fatal_error {
             if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
                 self.enter_terminal_gpu_loss(msg);

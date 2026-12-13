@@ -331,6 +331,8 @@ impl Running {
         now: Instant,
         primary_ran: bool,
     ) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
         let child_due = self.in_canvas.manager.any_covered_timer_due(now);
         let child_dirty = child_due && self.in_canvas.covered_wake_due(now);
         let mut should_end = false;

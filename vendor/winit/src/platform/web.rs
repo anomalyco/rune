@@ -463,3 +463,15 @@ impl Display for CustomCursorError {
 }
 
 impl Error for CustomCursorError {}
+
+/// Disconnects every browser observer (`ResizeObserver`, `IntersectionObserver`),
+/// `MediaQueryList` listener, DOM event listener, pending `requestAnimationFrame`, and
+/// scheduled timer owned by winit's web backend.
+///
+/// Safe to invoke from a `wasm32` panic hook (without borrowing winit's event-loop or
+/// canvas `RefCell`s) so tearing down or restarting a module in place leaves no dead
+/// observers firing back into the old instance.
+pub fn detach_all_web_listeners() {
+    #[cfg(web_platform)]
+    crate::platform_impl::detach_all_web_listeners();
+}

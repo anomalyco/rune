@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, hasNavigatorGpu, isSoftwareDevice, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, disposeAllGpuWatches, hasNavigatorGpu, isSoftwareDevice, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -143,7 +143,7 @@ test('dispatchPanic marks canvas with data-rune-panicked and emits bubbling canc
         dispatchEvent(ev) { dispatched.push(ev); return true; },
     };
 
-    const prevented = dispatchPanic(canvas, 'index out of bounds', 'src/view.rs:42:9', 'view');
+    const prevented = dispatchPanic(canvas, 'index out of bounds', 'src/view.rs:42:9', 'view', 'second');
     assert.equal(prevented, false);
     assert.equal(attrs.get('data-rune-panicked'), 'true');
     assert.equal(dispatched.length, 1);
@@ -154,6 +154,7 @@ test('dispatchPanic marks canvas with data-rune-panicked and emits bubbling canc
         message: 'index out of bounds',
         location: 'src/view.rs:42:9',
         phase: 'view',
+        island: 'second',
     });
 
     const canceledCanvas = {
@@ -200,6 +201,22 @@ test('dispatchPanic falls back to window and documentElement when no canvas exis
             message: 'startup boom',
             location: null,
             phase: 'update',
+            island: null,
+        });
+
+        // Unattributed panic when canvases already exist: dispatches on window with island: null
+        // without marking documentElement when markDocument is false.
+        docAttrs.clear();
+        dispatched.length = 0;
+        const preventedUpdate = dispatchPanic(null, 'update boom', null, 'update', null, false);
+        assert.equal(preventedUpdate, false);
+        assert.equal(docAttrs.has('data-rune-panicked'), false);
+        assert.equal(dispatched.length, 1);
+        assert.deepEqual(dispatched[0].detail, {
+            message: 'update boom',
+            location: null,
+            phase: 'update',
+            island: null,
         });
     } finally {
         if (origWindow === undefined) delete globalThis.window;
@@ -276,4 +293,32 @@ test('watchGpu notifies globalThis.__runeWebGpuReady and tolerates throwing hook
         if (origReady === undefined) delete globalThis.__runeWebGpuReady;
         else globalThis.__runeWebGpuReady = origReady;
     }
+});
+
+test('disposeAllGpuWatches removes uncapturederror listeners and mutes pending device.lost promises', async () => {
+    const listeners = new Set();
+    let resolveLost;
+    const device = {
+        addEventListener(type, fn) { if (type === 'uncapturederror') listeners.add(fn); },
+        removeEventListener(type, fn) { if (type === 'uncapturederror') listeners.delete(fn); },
+        lost: new Promise((resolve) => { resolveLost = resolve; }),
+    };
+    const errors = [];
+    const lost = [];
+    watchGpu(
+        device,
+        (kind, msg) => errors.push([kind, msg]),
+        (reason, msg) => lost.push([reason, msg]),
+        true,
+    );
+    assert.equal(listeners.size, 1);
+    disposeAllGpuWatches();
+    assert.equal(listeners.size, 0);
+    // Repeated disposeAllGpuWatches is idempotent.
+    disposeAllGpuWatches();
+
+    resolveLost({ reason: 'destroyed', message: 'shutdown' });
+    await device.lost;
+    assert.deepEqual(errors, []);
+    assert.deepEqual(lost, []);
 });
