@@ -373,3 +373,620 @@ fn frozen_v1_staged_installed_and_apply_error_receipt_roundtrips() {
 
     std::fs::remove_dir_all(&sb).ok();
 }
+
+#[test]
+fn v1_to_v2_supervisor_options_merge_env_preserves_compiled_defaults_and_launch_mode_env() {
+    use std::collections::HashMap;
+
+    use rune_update::macos::spawn::{ENV_EXCLUDED_SIBLINGS, ENV_LAUNCH_MODE, ENV_LEGACY_PREFIX};
+    use rune_update::macos::{SupervisorOptions, WarmConfig};
+
+    let compiled = SupervisorOptions {
+        legacy_env_prefix: Some("OPENCODE_UPDATE".to_owned()),
+        gui_exe_names: vec!["host-gui".to_owned()],
+        excluded_sibling_binaries: vec!["host-cli".to_owned(), "host-pty".to_owned()],
+        warm: WarmConfig {
+            mac_dylib_prefix: Some("libhost_".to_owned()),
+            mac_bundle_fonts: vec!["Inter.ttf".to_owned()],
+            data_files: vec!["state.sqlite".to_owned()],
+            disable_env_vars: vec!["HOST_IMAGE_PAGES".to_owned()],
+        },
+        launch_mode_env: Some("HOST_RUNE_UPDATE_LAUNCH".to_owned()),
+        force_nsworkspace: false,
+        ..SupervisorOptions::default()
+    };
+
+    // 1. Simulated v1 -> v2 handoff: zero RUNE_UPDATE_* env vars set -> 100% compiled-in preserved.
+    let v1_handoff = compiled.merge_env_with(|_| None);
+    assert_eq!(
+        v1_handoff.legacy_env_prefix.as_deref(),
+        Some("OPENCODE_UPDATE")
+    );
+    assert_eq!(v1_handoff.gui_exe_names, vec!["host-gui"]);
+    assert_eq!(
+        v1_handoff.excluded_sibling_binaries,
+        vec!["host-cli", "host-pty"]
+    );
+    assert_eq!(
+        v1_handoff.warm.mac_dylib_prefix.as_deref(),
+        Some("libhost_")
+    );
+    assert_eq!(v1_handoff.warm.mac_bundle_fonts, vec!["Inter.ttf"]);
+    assert_eq!(v1_handoff.warm.data_files, vec!["state.sqlite"]);
+    assert_eq!(v1_handoff.warm.disable_env_vars, vec!["HOST_IMAGE_PAGES"]);
+    assert_eq!(
+        v1_handoff.launch_mode_env.as_deref(),
+        Some("HOST_RUNE_UPDATE_LAUNCH")
+    );
+    assert!(!v1_handoff.force_nsworkspace);
+    assert!(!v1_handoff.warm.is_disabled_with(|_| None));
+    assert!(
+        v1_handoff
+            .warm
+            .is_disabled_with(|k| (k == "HOST_IMAGE_PAGES").then(|| OsString::from("off")))
+    );
+    assert!(
+        v1_handoff
+            .warm
+            .is_disabled_with(|k| (k == "HOST_IMAGE_PAGES").then(|| OsString::from("helper-off")))
+    );
+
+    // 2. Host-specific launch_mode_env=nsworkspace triggers force_nsworkspace while preserving defaults.
+    let ns_via_host_env = compiled.merge_env_with(|k| {
+        (k == "HOST_RUNE_UPDATE_LAUNCH").then(|| OsString::from("nsworkspace"))
+    });
+    assert!(ns_via_host_env.force_nsworkspace);
+    assert_eq!(
+        ns_via_host_env.legacy_env_prefix.as_deref(),
+        Some("OPENCODE_UPDATE")
+    );
+    assert_eq!(
+        ns_via_host_env.warm.disable_env_vars,
+        vec!["HOST_IMAGE_PAGES"]
+    );
+
+    // 3. Explicit RUNE_UPDATE_* env overrides only targeted fields on top of compiled defaults.
+    let overrides: HashMap<&str, &str> = HashMap::from([
+        (ENV_LEGACY_PREFIX, "CUSTOM_UPD"),
+        (ENV_EXCLUDED_SIBLINGS, "alt-cli:alt-helper"),
+        (ENV_LAUNCH_MODE, "nsworkspace"),
+    ]);
+    let v2_handoff = compiled.merge_env_with(|k| overrides.get(k).map(OsString::from));
+    assert_eq!(v2_handoff.legacy_env_prefix.as_deref(), Some("CUSTOM_UPD"));
+    assert_eq!(
+        v2_handoff.excluded_sibling_binaries,
+        vec!["alt-cli", "alt-helper"]
+    );
+    assert_eq!(v2_handoff.gui_exe_names, vec!["host-gui"]);
+    assert_eq!(v2_handoff.warm.disable_env_vars, vec!["HOST_IMAGE_PAGES"]);
+    assert!(v2_handoff.force_nsworkspace);
+}
+
+#[cfg(all(
+    feature = "tar-zst",
+    feature = "delta",
+    feature = "packaging",
+    feature = "test-hooks"
+))]
+#[test]
+fn macos_dogfood_parity_streaming_delta_chain_zip_fallback_locks_and_policies() {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rune_update::config::UpdaterConfig;
+    use rune_update::delta::{DiffOptions, create_patch};
+    use rune_update::engine::UpdateEngine;
+    use rune_update::feed::AnomalyFeed;
+    use rune_update::hooks::{ExternalOpen, UpdateHooks};
+    use rune_update::machine::Target;
+    use rune_update::macos::bundle::bundle_info;
+    use rune_update::macos::{MacPlatform, MacUpdateConfig};
+    use rune_update::model::PatchFormat;
+    use rune_update::packaging::manifest::{
+        DeltaArtifactInput, ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest,
+        generate_keypair, sha256_checksum,
+    };
+    use rune_update::platform::{Platform as _, StageStep};
+    use rune_update::store::{MemoryUpdateStore, UpdateStore as _};
+    use rune_update::tar_zst::{PackOptions, pack_dir_to_writer};
+    use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
+    use rune_update::trust::{MacTeamPolicy, SignatureMode, TrustPolicy};
+    use rune_update::tx::InstallLock;
+
+    struct MapTransport {
+        routes: Mutex<HashMap<String, Vec<u8>>>,
+        hits: Mutex<Vec<String>>,
+    }
+    impl MapTransport {
+        fn new() -> Self {
+            Self {
+                routes: Mutex::new(HashMap::new()),
+                hits: Mutex::new(Vec::new()),
+            }
+        }
+        fn insert(&self, url: impl Into<String>, body: Vec<u8>) {
+            self.routes.lock().unwrap().insert(url.into(), body);
+        }
+        fn take_hits(&self) -> Vec<String> {
+            std::mem::take(&mut *self.hits.lock().unwrap())
+        }
+    }
+    impl Transport for MapTransport {
+        fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.hits.lock().unwrap().push(req.url.clone());
+            let Some(body) = self.routes.lock().unwrap().get(&req.url).cloned() else {
+                return Ok(HttpResponse {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: Box::new(Cursor::new(Vec::new())),
+                });
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-length".to_owned(), body.len().to_string())],
+                body: Box::new(Cursor::new(body)),
+            })
+        }
+    }
+
+    struct RecordingHooks {
+        external_result: Mutex<Result<ExternalOpen, String>>,
+        preflights: AtomicUsize,
+        opens: AtomicUsize,
+    }
+    impl UpdateHooks for RecordingHooks {
+        fn preflight_external_url(&self, url: &str) -> Result<(), String> {
+            self.preflights.fetch_add(1, Ordering::SeqCst);
+            if rune_update::feed::allowed_update_url(url) {
+                Ok(())
+            } else {
+                Err(format!("refusing URL {url}"))
+            }
+        }
+        fn open_external_url(&self, _url: &str) -> Result<ExternalOpen, String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            self.external_result.lock().unwrap().clone()
+        }
+        fn format_error(&self, err: &str) -> String {
+            format!("[formatted] {err}")
+        }
+    }
+
+    struct RestoreModeGuard(PathBuf, u32);
+    impl Drop for RestoreModeGuard {
+        fn drop(&mut self) {
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1)).ok();
+        }
+    }
+
+    let sb = support::unique_sandbox("mac-dogfood-parity");
+    let apps_dir = sb.join("Applications");
+    let updates_dir = sb.join("updates");
+    let build_root = sb.join("builds");
+    std::fs::create_dir_all(&apps_dir).unwrap();
+    std::fs::create_dir_all(&updates_dir).unwrap();
+
+    let (bundle_id, exe_name) = ("app.dogfood.stable", "dogfood-gui");
+    let build_bundle = |parent: &Path, bid: &str, ver: &str, fw_payload: &[u8]| -> PathBuf {
+        let app = parent.join("Dogfood.app");
+        let macos = app.join("Contents/MacOS");
+        let fw = app.join("Contents/Frameworks/Foo.framework");
+        let fw_res = fw.join("Versions/A/Resources");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&fw_res).unwrap();
+        std::fs::write(fw_res.join("data.bin"), fw_payload).unwrap();
+        let fw_plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{bid}.foo</string><key>CFBundleName</key><string>Foo</string><key>CFBundleExecutable</key><string>Foo</string><key>CFBundleShortVersionString</key><string>{ver}</string><key>CFBundleVersion</key><string>{ver}</string><key>CFBundlePackageType</key><string>FMWK</string></dict></plist>\n"
+        );
+        std::fs::write(fw_res.join("Info.plist"), fw_plist).unwrap();
+        let probe_bin = Path::new(env!("CARGO_BIN_EXE_rune-update-probe"));
+        std::fs::copy(probe_bin, fw.join("Versions/A/Foo")).unwrap();
+        symlink("A", fw.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Foo", fw.join("Foo")).unwrap();
+        symlink("Versions/Current/Resources", fw.join("Resources")).unwrap();
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{bid}</string><key>CFBundleName</key><string>{exe_name}</string><key>CFBundleExecutable</key><string>{exe_name}</string><key>CFBundleShortVersionString</key><string>{ver}</string><key>CFBundleVersion</key><string>{ver}</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>\n"
+        );
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        let exe = macos.join(exe_name);
+        support::probe_builder::stamp_probe_binary(
+            probe_bin,
+            &exe,
+            &support::probe_builder::ProbeSpec {
+                app: "dogfood",
+                version: ver,
+                channel: "dev",
+                mode: "happy",
+                extra_u64: 0,
+            },
+        )
+        .unwrap();
+        let cs = Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(cs.success(), "ad-hoc codesign failed");
+        app
+    };
+
+    let pack_zst = |app_parent: &Path| -> Vec<u8> {
+        let mut out = Vec::new();
+        pack_dir_to_writer(
+            app_parent,
+            &mut out,
+            &PackOptions {
+                zstd_level: 1,
+                symlinks: true,
+                portable_names: false,
+                ..PackOptions::default()
+            },
+        )
+        .expect("pack_dir_to_writer");
+        out
+    };
+
+    let pack_zip = |app_dir: &Path, out_zip: &Path| -> Vec<u8> {
+        let st = Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(app_dir)
+            .arg(out_zip)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ditto zip failed");
+        std::fs::read(out_zip).unwrap()
+    };
+
+    // Build v1 (installed), v2 (.tar.zst), v3 (delta-chained from v2), and v4 (.zip fallback).
+    let live_app = build_bundle(&apps_dir, bundle_id, "1.0.0", b"fw-v1-bytes");
+    let live_exe = live_app.join("Contents/MacOS").join(exe_name);
+    let v2_parent = build_root.join("v2");
+    let v2_app = build_bundle(&v2_parent, bundle_id, "2.0.0", b"fw-v2-bytes-updated");
+    let v3_parent = build_root.join("v3");
+    let v3_app = build_bundle(&v3_parent, bundle_id, "3.0.0", b"fw-v3-bytes-chained");
+    let v4_parent = build_root.join("v4");
+    let v4_app = build_bundle(&v4_parent, bundle_id, "4.0.0", b"fw-v4-zip-fallback");
+
+    let v2_zst = pack_zst(&v2_parent);
+    let v2_sha = sha256_checksum(&v2_zst);
+    let v3_zst = pack_zst(&v3_parent);
+    let v3_sha = sha256_checksum(&v3_zst);
+    let v2_to_v3_path = build_root.join("v2-to-v3.ocpatch");
+    create_patch(
+        &v2_app,
+        &v3_app,
+        &v2_to_v3_path,
+        &DiffOptions {
+            from_sha256: Some(v2_sha.to_hex()),
+            to_sha256: Some(v3_sha.to_hex()),
+            zstd_level: 1,
+            ..DiffOptions::ocpatch_v1()
+        },
+    )
+    .expect("create v2->v3 ocpatch");
+    let v2_to_v3_bytes = std::fs::read(&v2_to_v3_path).unwrap();
+    assert!(
+        (v2_to_v3_bytes.len() as u64) < (v3_zst.len() as u64),
+        "v2->v3 delta must be smaller than full v3 archive"
+    );
+    let v4_zip = pack_zip(&v4_app, &build_root.join("v4.zip"));
+    let v4_bad_zst = b"CORRUPT_NOT_ZSTD_BYTES_FOR_FALLBACK_TEST".to_vec();
+
+    let (zst_key, zip_key, dmg_key) = if cfg!(target_arch = "aarch64") {
+        ("macos-arm64-zst", "macos-arm64", "macos-arm64-dmg")
+    } else {
+        ("macos-x64-zst", "macos-x64", "macos-x64-dmg")
+    };
+
+    let kp = generate_keypair().unwrap();
+    let base_url = "https://updates.example.test/release";
+    let manifest_url = format!("{base_url}/dogfood/desktop/dev.json");
+    let transport = Arc::new(MapTransport::new());
+    let store = Arc::new(MemoryUpdateStore::default());
+    let feed = Arc::new(AnomalyFeed::new(base_url, "dogfood", "desktop", "dev"));
+
+    let mut cfg = UpdaterConfig::new("Dogfood", "1.0.0")
+        .with_updates_dir(&updates_dir)
+        .with_trust(TrustPolicy {
+            signature_mode: SignatureMode::Required,
+            ed25519_public_keys: vec![kp.public_key],
+            mac_team: MacTeamPolicy::Disabled,
+            enforce_monotonic_sequence: true,
+            ..TrustPolicy::default()
+        });
+    cfg.bundle_id = bundle_id.to_owned();
+    cfg.prewarm = false;
+
+    let engine = Arc::new(UpdateEngine::new(
+        cfg.clone(),
+        feed,
+        transport.clone(),
+        store.clone(),
+    ));
+    let hooks = Arc::new(RecordingHooks {
+        external_result: Mutex::new(Ok(ExternalOpen::Handled)),
+        preflights: AtomicUsize::new(0),
+        opens: AtomicUsize::new(0),
+    });
+
+    // allowed_bundle_ids accepts sibling channel bundle ID while rejecting unrelated IDs.
+    let beta_app = build_bundle(&build_root.join("beta"), "app.dogfood.beta", "1.0.0", b"b");
+    let dev_app = build_bundle(&build_root.join("dev"), "app.dogfood.dev", "1.0.0", b"d");
+    let mac_cfg_beta = MacUpdateConfig {
+        allowed_bundle_ids: vec!["app.dogfood.beta".to_owned()],
+        require_gatekeeper: Some(false),
+        ..MacUpdateConfig::default()
+    };
+    assert!(
+        MacPlatform::with_engine(
+            &beta_app.join("Contents/MacOS").join(exe_name),
+            cfg.clone(),
+            mac_cfg_beta.clone(),
+            engine.clone(),
+            hooks.clone(),
+        )
+        .is_some(),
+        "allowed_bundle_ids must accept configured beta bundle ID"
+    );
+    assert!(
+        MacPlatform::with_engine(
+            &dev_app.join("Contents/MacOS").join(exe_name),
+            cfg.clone(),
+            mac_cfg_beta,
+            engine.clone(),
+            hooks.clone(),
+        )
+        .is_none(),
+        "allowed_bundle_ids must reject unconfigured dev bundle ID"
+    );
+
+    let plat = MacPlatform::with_engine(
+        &live_exe,
+        cfg,
+        MacUpdateConfig {
+            require_gatekeeper: Some(false),
+            ..MacUpdateConfig::default()
+        },
+        engine.clone(),
+        hooks.clone(),
+    )
+    .expect("construct MacPlatform::with_engine");
+
+    let sign_manifest = |seq: u64, ver: &str, targets: Vec<TargetArtifactInput>| -> Vec<u8> {
+        build_and_sign_manifest(
+            &ManifestBuildInput {
+                app: "dogfood".into(),
+                artifact: "desktop".into(),
+                channel: "dev".into(),
+                sequence: seq,
+                version: ver.into(),
+                rollout_percent: 100,
+                required: false,
+                notes: None,
+                targets,
+            },
+            Some(kp.secret_key()),
+        )
+        .unwrap()
+        .into_bytes()
+    };
+
+    // 1. NoTarget => Err (never silently Ok(None)).
+    transport.insert(
+        &manifest_url,
+        sign_manifest(
+            1,
+            "2.0.0",
+            vec![TargetArtifactInput {
+                target_key: "windows-x64-zst".into(),
+                url: "files/win.tar.zst".into(),
+                size: 4,
+                checksum: sha256_checksum(b"win1"),
+                patches: Vec::new(),
+            }],
+        ),
+    );
+    assert!(
+        plat.check().is_err(),
+        "FeedOutcome::NoTarget must surface Err instead of Ok(None)"
+    );
+
+    // 2. v1 -> v2 streaming .tar.zst with nested Framework symlink + AnomalyFeed macos-*-zst key.
+    let v2_url = format!("{base_url}/dogfood/desktop/files/v2.tar.zst");
+    transport.insert(
+        &manifest_url,
+        sign_manifest(
+            2,
+            "2.0.0",
+            vec![TargetArtifactInput {
+                target_key: zst_key.into(),
+                url: "files/v2.tar.zst".into(),
+                size: v2_zst.len() as u64,
+                checksum: v2_sha,
+                patches: Vec::new(),
+            }],
+        ),
+    );
+    transport.insert(&v2_url, v2_zst);
+    assert_eq!(plat.check().unwrap(), Some(Target::Restart("2.0.0".into())));
+    let steps_v2: Mutex<Vec<StageStep>> = Mutex::new(Vec::new());
+    plat.stage(&|step, _, _| steps_v2.lock().unwrap().push(step))
+        .expect("stage v2 streaming tar.zst");
+    let s2 = steps_v2.into_inner().unwrap();
+    assert!(s2.contains(&StageStep::Downloading { delta: false }));
+    assert!(s2.contains(&StageStep::Unpacking) && s2.contains(&StageStep::Verifying));
+    let _ = transport.take_hits();
+
+    // 3. v2 -> v3 delta-chained directly from staged v2 bundle (v3 full archive NEVER fetched!).
+    let v3_url = format!("{base_url}/dogfood/desktop/files/v3.tar.zst");
+    let v3_patch_url = format!("{base_url}/dogfood/desktop/files/v2-v3.ocpatch");
+    transport.insert(
+        &manifest_url,
+        sign_manifest(
+            3,
+            "3.0.0",
+            vec![TargetArtifactInput {
+                target_key: zst_key.into(),
+                url: "files/v3.tar.zst".into(),
+                size: v3_zst.len() as u64,
+                checksum: v3_sha,
+                patches: vec![DeltaArtifactInput {
+                    format: PatchFormat::OcPatchV1,
+                    url: "files/v2-v3.ocpatch".into(),
+                    size: v2_to_v3_bytes.len() as u64,
+                    checksum: sha256_checksum(&v2_to_v3_bytes),
+                    from_sha256: v2_sha.to_hex(),
+                    to_sha256: Some(v3_sha.to_hex()),
+                }],
+            }],
+        ),
+    );
+    transport.insert(&v3_patch_url, v2_to_v3_bytes);
+    assert_eq!(plat.check().unwrap(), Some(Target::Restart("3.0.0".into())));
+    let steps_v3: Mutex<Vec<StageStep>> = Mutex::new(Vec::new());
+    plat.stage(&|step, _, _| steps_v3.lock().unwrap().push(step))
+        .expect("stage v3 chained delta from staged v2");
+    let hits_v3 = transport.take_hits();
+    assert!(hits_v3.contains(&v3_patch_url) && !hits_v3.contains(&v3_url));
+    let s3 = steps_v3.into_inner().unwrap();
+    assert!(
+        s3.contains(&StageStep::Downloading { delta: true }) && s3.contains(&StageStep::Patching)
+    );
+
+    // apply_sync persists installed_release in engine.store() and leaves ZERO lock dotfiles in apps_dir!
+    plat.apply_sync().expect("apply_sync v3");
+    assert_eq!(bundle_info(&live_app).unwrap().version, "3.0.0");
+    assert_eq!(
+        std::fs::read_link(live_app.join("Contents/Frameworks/Foo.framework/Versions/Current"))
+            .unwrap(),
+        PathBuf::from("A")
+    );
+    assert_eq!(
+        std::fs::read(
+            live_app.join("Contents/Frameworks/Foo.framework/Versions/Current/Resources/data.bin")
+        )
+        .unwrap(),
+        b"fw-v3-bytes-chained"
+    );
+    let persisted = store
+        .load()
+        .unwrap()
+        .installed_release
+        .expect("shared store");
+    assert_eq!(persisted.version, "3.0.0");
+    assert_eq!(persisted.sha256, v3_sha.to_hex());
+    assert!(!InstallLock::lock_path_for(&live_app).unwrap().exists());
+    assert!(updates_dir.join("install.lock").exists());
+
+    // 4. Corrupt .tar.zst -> Ed25519-verified .zip (ditto) fallback + <target>-dmg external URL.
+    let v4_zst_url = format!("{base_url}/dogfood/desktop/files/v4-bad.tar.zst");
+    let v4_zip_url = format!("{base_url}/dogfood/desktop/files/v4.zip");
+    let v4_manifest = sign_manifest(
+        4,
+        "4.0.0",
+        vec![
+            TargetArtifactInput {
+                target_key: zst_key.into(),
+                url: "files/v4-bad.tar.zst".into(),
+                size: v4_bad_zst.len() as u64,
+                checksum: sha256_checksum(&v4_bad_zst),
+                patches: Vec::new(),
+            },
+            TargetArtifactInput {
+                target_key: zip_key.into(),
+                url: "files/v4.zip".into(),
+                size: v4_zip.len() as u64,
+                checksum: sha256_checksum(&v4_zip),
+                patches: Vec::new(),
+            },
+        ],
+    );
+    transport.insert(&manifest_url, v4_manifest);
+    transport.insert(&v4_zst_url, v4_bad_zst);
+    transport.insert(&v4_zip_url, v4_zip);
+
+    // First verify non-replaceable .app returns <target>-dmg external URL (not raw .tar.zst).
+    {
+        let _restore = RestoreModeGuard(apps_dir.clone(), 0o755);
+        std::fs::set_permissions(&apps_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_plat = MacPlatform::with_engine(
+            &live_exe,
+            UpdaterConfig::new("Dogfood", "3.0.0")
+                .with_updates_dir(&updates_dir)
+                .with_trust(engine.config().trust.clone()),
+            MacUpdateConfig {
+                allow_any_bundle_id: true,
+                require_gatekeeper: Some(false),
+                ..MacUpdateConfig::default()
+            },
+            engine.clone(),
+            hooks.clone(),
+        )
+        .unwrap();
+        let expected_dmg = format!("{base_url}/dogfood/desktop/dev/{dmg_key}");
+        assert_eq!(
+            ro_plat.check().unwrap(),
+            Some(Target::External {
+                version: "4.0.0".into(),
+                url: expected_dmg.clone(),
+            })
+        );
+        assert_eq!(ro_plat.fallback_download_url(), Some(expected_dmg));
+    }
+
+    // Re-stage v4 writable: corrupt .tar.zst falls back to verified .zip (ditto).
+    let plat_v3 = MacPlatform::with_engine(
+        &live_exe,
+        UpdaterConfig::new("Dogfood", "3.0.0")
+            .with_updates_dir(&updates_dir)
+            .with_trust(engine.config().trust.clone()),
+        MacUpdateConfig {
+            allow_any_bundle_id: true,
+            require_gatekeeper: Some(false),
+            ..MacUpdateConfig::default()
+        },
+        engine,
+        hooks.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        plat_v3.check().unwrap(),
+        Some(Target::Restart("4.0.0".into()))
+    );
+    plat_v3
+        .stage(&|_, _, _| {})
+        .expect("corrupt .tar.zst must fall back to verified .zip");
+    plat_v3.apply_sync().expect("apply_sync v4 zip fallback");
+    assert_eq!(bundle_info(&live_app).unwrap().version, "4.0.0");
+
+    // 5. ExternalOpen::Handled and Err never fall through to /usr/bin/open; format_error wired.
+    assert!(
+        plat_v3
+            .external_install("https://updates.example.test/app.dmg")
+            .is_ok()
+    );
+    assert_eq!(hooks.preflights.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.opens.load(Ordering::SeqCst), 1);
+    *hooks.external_result.lock().unwrap() = Err("hook refused open".into());
+    assert_eq!(
+        plat_v3.external_install("https://updates.example.test/app.dmg"),
+        Err("hook refused open".into())
+    );
+    assert_eq!(hooks.preflights.load(Ordering::SeqCst), 2);
+    assert_eq!(hooks.opens.load(Ordering::SeqCst), 2);
+
+    rune_update::macos::receipt::record_apply_failure(&updates_dir, "4.1.0", "disk full");
+    assert_eq!(
+        plat_v3.take_last_error().as_deref(),
+        Some("[formatted] Could not install 4.1.0: disk full")
+    );
+    assert_eq!(plat_v3.take_last_error(), None);
+
+    std::fs::remove_dir_all(&sb).ok();
+}

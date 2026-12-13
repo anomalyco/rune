@@ -656,18 +656,17 @@ pub fn verify_bundle(
         )));
     }
 
-    if allowed_teams.is_empty() {
-        return Ok(());
-    }
-    let team_ok = info
-        .team
-        .as_deref()
-        .is_some_and(|t| allowed_teams.contains(&t));
-    if !team_ok {
-        return Err(rejected(format_args!(
-            "update signing team {:?} did not match policy {:?}",
-            info.team, allowed_teams
-        )));
+    if !allowed_teams.is_empty() {
+        let team_ok = info
+            .team
+            .as_deref()
+            .is_some_and(|t| allowed_teams.contains(&t));
+        if !team_ok {
+            return Err(rejected(format_args!(
+                "update signing team {:?} did not match policy {:?}",
+                info.team, allowed_teams
+            )));
+        }
     }
 
     if check_gatekeeper {

@@ -747,17 +747,27 @@ fn macos_cjk_bundle_path_install_on_quit_and_ready_adoption() {
     assert!(plat2.adopt_persisted_stage("2.0.0", &zip_sha).unwrap());
     let quit_args = plat2.build_handoff_args(false, 0).unwrap();
     assert!(!quit_args.relaunch);
+    let app_parent_lock = InstallLock::lock_path_for(&app_dir).unwrap();
     {
-        let _held = InstallLock::acquire(&app_dir, false).expect("hold competing install lock");
+        let _held = InstallLock::acquire_in_dir(&updates, receipt::INSTALL_LOCK_NAME, false)
+            .expect("hold competing updates-dir install lock");
         assert_eq!(
             run_supervisor(&quit_args, &SupervisorOptions::default(), None),
             1
         );
     }
+    assert!(
+        !app_parent_lock.exists(),
+        "run_supervisor must never create a lock dotfile inside /Applications"
+    );
     assert_eq!(bundle_info(&app_dir).unwrap().version, "1.0.0");
     assert_eq!(
         run_supervisor(&quit_args, &SupervisorOptions::default(), None),
         0
+    );
+    assert!(
+        !app_parent_lock.exists(),
+        "run_supervisor must leave zero lock dotfiles beside the .app bundle"
     );
     assert_eq!(bundle_info(&app_dir).unwrap().version, "2.0.0");
     assert!(read_staged_receipt(&updates).is_none());

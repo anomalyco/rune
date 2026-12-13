@@ -12,8 +12,7 @@
 //!    `ready-*` workspace only after the replacement is live.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -29,7 +28,8 @@ use super::spawn::{
     ENV_EXCLUDED_SIBLINGS, ENV_GUI_EXES, ENV_LAUNCH_MODE, ENV_LEGACY_PREFIX, ReadyPipe, SpawnPlan,
     SpawnedChild, terminate_and_reap, terminate_stale_siblings,
 };
-use super::warm::{WarmConfig, WarmDone, now_realtime_us, spawn_page_cache_warm};
+use super::timing::Timing;
+use super::warm::{WarmConfig, WarmDone, spawn_page_cache_warm};
 use super::{bundle, ls_fallback, receipt};
 
 /// Optional `v2` supervisor configuration passed out-of-band (via env or direct call), keeping
@@ -40,6 +40,9 @@ pub struct SupervisorOptions {
     pub gui_exe_names: Vec<String>,
     pub excluded_sibling_binaries: Vec<String>,
     pub warm: WarmConfig,
+    /// Optional host-specific launch-mode override env var (e.g. `MYAPP_UPDATE_LAUNCH`)
+    /// checked alongside `RUNE_UPDATE_LAUNCH` for `"nsworkspace"`.
+    pub launch_mode_env: Option<String>,
     pub force_nsworkspace: bool,
     pub exit_wait_timeout: Duration,
     pub main_timeout: Duration,
@@ -54,6 +57,7 @@ impl Default for SupervisorOptions {
             gui_exe_names: Vec::new(),
             excluded_sibling_binaries: Vec::new(),
             warm: WarmConfig::default(),
+            launch_mode_env: None,
             force_nsworkspace: false,
             exit_wait_timeout: EXIT_WAIT_TIMEOUT,
             main_timeout: FIRST_FRAME_TIMEOUT,
@@ -67,32 +71,53 @@ impl SupervisorOptions {
     /// Builds supervisor options from `RUNE_UPDATE_*` environment variables (and active
     /// `FaultPlan::timeouts` under `test`/`test-hooks`).
     pub fn from_env() -> Self {
-        let split_csv = |key: &str| -> Vec<String> {
-            rune_core::env::var(key)
-                .map(|v| {
-                    v.split(':')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
+        Self::default().merge_env()
+    }
+
+    /// Overlays explicit `RUNE_UPDATE_*` (and `self.launch_mode_env`) environment variables on
+    /// top of compiled-in `self`, preserving host defaults across `v1 -> v2` handoffs where the
+    /// older parent passes zero `RUNE_UPDATE_*` env vars.
+    pub fn merge_env(&self) -> Self {
+        let mut merged = self.merge_env_with(rune_core::env::var_os);
+        apply_fault_plan_timeouts(&mut merged);
+        merged
+    }
+
+    /// Pure testable variant of [`Self::merge_env`] reading environment values via `get`.
+    pub fn merge_env_with(&self, get: impl Fn(&str) -> Option<OsString>) -> Self {
+        let get_str = |key: &str| -> Option<String> { get(key)?.into_string().ok() };
+        let split_csv = |key: &str| -> Option<Vec<String>> {
+            let v = get_str(key)?;
+            let items: Vec<String> = v
+                .split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (!items.is_empty()).then_some(items)
         };
-        let legacy_env_prefix = rune_core::env::var(ENV_LEGACY_PREFIX)
+        let legacy_env_prefix = get_str(ENV_LEGACY_PREFIX)
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let force_nsworkspace =
-            rune_core::env::var_os(ENV_LAUNCH_MODE).is_some_and(|v| v == "nsworkspace");
-        let mut opts = Self {
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.legacy_env_prefix.clone());
+        let env_launch_ns = get(ENV_LAUNCH_MODE).is_some_and(|v| v == "nsworkspace")
+            || self
+                .launch_mode_env
+                .as_deref()
+                .is_some_and(|key| get(key).is_some_and(|v| v == "nsworkspace"));
+        Self {
             legacy_env_prefix,
-            gui_exe_names: split_csv(ENV_GUI_EXES),
-            excluded_sibling_binaries: split_csv(ENV_EXCLUDED_SIBLINGS),
-            warm: WarmConfig::from_env(),
-            force_nsworkspace,
-            ..Self::default()
-        };
-        apply_fault_plan_timeouts(&mut opts);
-        opts
+            gui_exe_names: split_csv(ENV_GUI_EXES).unwrap_or_else(|| self.gui_exe_names.clone()),
+            excluded_sibling_binaries: split_csv(ENV_EXCLUDED_SIBLINGS)
+                .unwrap_or_else(|| self.excluded_sibling_binaries.clone()),
+            warm: self.warm.merge_env_with(&get),
+            launch_mode_env: self.launch_mode_env.clone(),
+            force_nsworkspace: self.force_nsworkspace || env_launch_ns,
+            exit_wait_timeout: self.exit_wait_timeout,
+            main_timeout: self.main_timeout,
+            first_frame_timeout: self.first_frame_timeout,
+            fallback_survival_window: self.fallback_survival_window,
+        }
     }
 }
 
@@ -121,6 +146,15 @@ fn apply_fault_plan_timeouts(_opts: &mut SupervisorOptions) {}
 /// Intercepts `--apply-update …` early in `main` before AppKit / `NSApplication` initializes and
 /// exits directly with the supervisor's status code.
 pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
+    run_if_asked_with(data_dir, SupervisorOptions::default());
+}
+
+/// Intercepts `--apply-update …` early in `main`, merging explicit `RUNE_UPDATE_*` env vars on top
+/// of `default_opts` so `v1 -> v2` handoffs preserve compiled-in host options.
+pub fn run_if_asked_with(
+    data_dir: impl FnOnce() -> Option<PathBuf>,
+    default_opts: SupervisorOptions,
+) {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.first().and_then(|s| s.to_str()) != Some("--apply-update") {
         return;
@@ -128,108 +162,7 @@ pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
     let Some(parsed) = parse_macos_apply_argv(&args) else {
         std::process::exit(2);
     };
-    let opts = SupervisorOptions::from_env();
-    std::process::exit(run_supervisor(&parsed, &opts, data_dir()));
-}
-
-struct Timing {
-    updates: PathBuf,
-    pid: u32,
-    wait_pid: u32,
-    version: String,
-    relaunch: bool,
-    started_mono: Instant,
-    entered_us: u64,
-    swapped_via: Option<&'static str>,
-    launched_via: Option<&'static str>,
-    marks: Vec<(&'static str, u64, u64)>,
-}
-
-impl Timing {
-    fn new(a: &MacosApplyArgs) -> Self {
-        let mut t = Self {
-            updates: a.updates.clone(),
-            pid: std::process::id(),
-            wait_pid: a.wait,
-            version: a.version.clone(),
-            relaunch: a.relaunch,
-            started_mono: now(),
-            entered_us: now_realtime_us(),
-            swapped_via: None,
-            launched_via: None,
-            marks: Vec::with_capacity(14),
-        };
-        t.marks.push(("helper.entered", t.entered_us, 0));
-        t
-    }
-
-    fn mark(&mut self, name: &'static str) {
-        let wall_us = now_realtime_us();
-        let delta_us = self.started_mono.elapsed().as_micros() as u64;
-        self.marks.push((name, wall_us, delta_us));
-    }
-
-    fn log(&self, line: &str) {
-        std::fs::create_dir_all(&self.updates).ok();
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.updates.join("apply.log"))
-        {
-            writeln!(
-                f,
-                "[pid {}] {line} [+{} us]",
-                self.pid,
-                self.started_mono.elapsed().as_micros()
-            )
-            .ok();
-        }
-    }
-
-    fn collect_warm(&mut self, warm_done: Option<&WarmDone>) {
-        let Some(slot) = warm_done else { return };
-        let Ok(mut guard) = slot.try_lock() else {
-            return;
-        };
-        if let Some((wall_us, delta_us, bytes, files)) = guard.take() {
-            self.marks.push(("helper.warm_done", wall_us, delta_us));
-            self.log(&format!(
-                "prefetched {bytes} bytes across {files} files (done at +{delta_us} us)"
-            ));
-        }
-    }
-
-    fn flush_json(&self, ok: bool, error: Option<&str>) {
-        std::fs::create_dir_all(&self.updates).ok();
-        let mut marks_wall = serde_json::Map::new();
-        let mut marks_delta = serde_json::Map::new();
-        for &(name, wall, delta) in &self.marks {
-            marks_wall.insert(name.to_owned(), serde_json::Value::from(wall));
-            marks_delta.insert(name.to_owned(), serde_json::Value::from(delta));
-        }
-        let payload = serde_json::json!({
-            "pid": self.pid,
-            "wait_pid": self.wait_pid,
-            "version": self.version,
-            "relaunch": self.relaunch,
-            "ok": ok,
-            "error": error,
-            "swapped_via": self.swapped_via,
-            "launched_via": self.launched_via,
-            "entered_realtime_us": self.entered_us,
-            "marks_realtime_us": marks_wall,
-            "marks_delta_us": marks_delta,
-        });
-        let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
-            return;
-        };
-        let tmp = self.updates.join(format!("apply-timing.tmp-{}", self.pid));
-        if std::fs::write(&tmp, &bytes).is_ok()
-            && std::fs::rename(&tmp, self.updates.join("apply-timing.json")).is_err()
-        {
-            std::fs::remove_file(&tmp).ok();
-        }
-    }
+    std::process::exit(run_supervisor(&parsed, &default_opts, data_dir()));
 }
 
 /// Runs the macOS update handoff supervisor state machine to completion and returns exit code
@@ -239,6 +172,7 @@ pub fn run_supervisor(
     opts: &SupervisorOptions,
     data_dir: Option<PathBuf>,
 ) -> i32 {
+    let opts = opts.merge_env();
     let mut timing = Timing::new(a);
     timing.log(&format!(
         "installing {} from {} into {} (wait pid {}, relaunch={})",
@@ -292,7 +226,8 @@ pub fn run_supervisor(
 
             HandoffEffect::SwapBundle => {
                 if _install_lock.is_none() {
-                    match InstallLock::acquire(&a.dest, false) {
+                    match InstallLock::acquire_in_dir(&a.updates, receipt::INSTALL_LOCK_NAME, false)
+                    {
                         Ok(lock) => _install_lock = Some(lock),
                         Err(e) => {
                             let msg = format!("could not acquire install lock: {e}");

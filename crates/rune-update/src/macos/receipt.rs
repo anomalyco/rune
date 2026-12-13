@@ -21,6 +21,7 @@ use crate::store::{InstalledRelease, UpdateStore};
 pub const INSTALLED_RECEIPT: &str = "installed-bundle.json";
 pub const STAGED_RECEIPT: &str = "staged-bundle.json";
 pub const APPLY_ERROR_RECEIPT: &str = "apply-error.json";
+pub const INSTALL_LOCK_NAME: &str = "install.lock";
 
 /// Returns the current effective UID (`geteuid(2)`).
 #[allow(unsafe_code)]
