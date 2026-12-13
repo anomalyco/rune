@@ -42,8 +42,12 @@ pub use export_ring::EXPORT_FLAG_SATURATED;
 pub use export_ring::EXPORT_FLAG_STAGE_VALID;
 pub use export_ring::EXPORT_FLAG_TRIGGER_HIT;
 pub use export_ring::ExportFrame;
+pub use export_ring::GateSkipCounts;
 pub use fast_paths::DamageFastPathsReport;
 pub use fast_paths::FastPathsReport;
+pub use fast_paths::PacingFastPathsReport;
+pub use fast_paths::PaintKeepFastPathsReport;
+pub use fast_paths::PoseFastPathsReport;
 pub use fast_paths::RemountFastPathsReport;
 pub use fast_paths::UploadFastPathsReport;
 pub use monitor::APP_CACHE_SLOTS;
@@ -78,6 +82,17 @@ pub use rune_perf::live::BudgetVerdict;
 pub use rune_perf::live::CacheCounts;
 pub use rune_perf::live::LatencyHistogram;
 pub use rune_perf::live::Quantile;
+pub use rune_present::CompletedPresentTime;
+pub use rune_present::FrameExecPath;
+pub use rune_present::FramePacingCode;
+pub use rune_present::PacingFastPathSnapshot;
+pub use rune_present::PaintKeepFastPathSnapshot;
+pub use rune_present::PaintKeepMissReason;
+pub use rune_present::PoseDirtySubreason;
+pub use rune_present::PoseFastPathSnapshot;
+pub use rune_present::PoseNoArmedReason;
+pub use rune_present::PoseRejectReason;
+pub use rune_present::PoseTelemetry;
 pub use spans::EXPORT_TOP_SPANS;
 pub use spans::HostAttribution;
 pub use spans::HostSpanEntry;
@@ -98,6 +113,8 @@ pub use stages::default_stage_group;
 
 #[cfg(test)]
 mod chrome_trace_tests;
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]

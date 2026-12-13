@@ -511,7 +511,7 @@ fn ca_link_state_deduplicates_range_pause_and_invalidate() {
     let mut state = CaLinkState::new(true);
     assert!(state.is_paused());
     assert!(!state.is_invalidated());
-    assert_eq!(state.applied_range(), FrameRateRange::DEFAULT);
+    assert_eq!(state.applied_range(), Some(FrameRateRange::DEFAULT));
 
     // 60 Hz panel / uncapped default emits zero preferredFrameRateRange writes.
     assert_eq!(state.set_desired_range(None), None);
@@ -664,6 +664,9 @@ mod test_mocks {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum MockOp { Paused(bool), Range(FrameRateRange) }
+
     #[derive(Default)]
     pub(super) struct MockLinkRecorder {
         pub(super) timestamp_bits: AtomicU64,
@@ -671,6 +674,7 @@ mod test_mocks {
         pub(super) duration_bits: AtomicU64,
         pub(super) paused_writes: Mutex<Vec<bool>>,
         pub(super) range_writes: Mutex<Vec<FrameRateRange>>,
+        pub(super) ops: Mutex<Vec<MockOp>>,
         pub(super) invalidations: AtomicUsize,
         retained_target: AtomicPtr<AnyObject>,
     }
@@ -732,11 +736,13 @@ mod test_mocks {
             #[unsafe(method(setPaused:))]
             fn set_paused(&self, paused: bool) {
                 crate::sync::lock_unpoisoned(&self.ivars().rec.paused_writes).push(paused);
+                crate::sync::lock_unpoisoned(&self.ivars().rec.ops).push(MockOp::Paused(paused));
             }
 
             #[unsafe(method(setPreferredFrameRateRange:))]
             fn set_preferred_frame_rate_range(&self, range: FrameRateRange) {
                 crate::sync::lock_unpoisoned(&self.ivars().rec.range_writes).push(range);
+                crate::sync::lock_unpoisoned(&self.ivars().rec.ops).push(MockOp::Range(range));
             }
 
             #[unsafe(method(invalidate))]
@@ -864,7 +870,7 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
     use objc2::msg_send;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::AnyObject;
-    use test_mocks::{MockLinkRecorder, MockViewSupported};
+    use test_mocks::{MockLinkRecorder, MockOp, MockViewSupported};
 
     let drop_probe = Arc::new(());
     let r120 = range(80.0, 120.0, 120.0);
@@ -906,11 +912,27 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         ca.fire_test_tick();
         assert_eq!(*crate::sync::lock_unpoisoned(&ticks), vec![(200.0, 200.0 + p120, p120)]);
 
-        // Low Power Mode / 60 Hz cap resets CAFrameRateRange to DEFAULT while staying unpaused.
+        // Live range mutation pause-brackets (Paused(true) -> Range -> Paused(false)); repeats no-op.
         ca.set_desired_range(None);
+        ca.set_desired_range(None);
+        assert_eq!(*crate::sync::lock_unpoisoned(&rec.range_writes), vec![r120, FrameRateRange::DEFAULT]);
+        assert_eq!(
+            *crate::sync::lock_unpoisoned(&rec.ops),
+            vec![
+                MockOp::Paused(true), MockOp::Range(r120), MockOp::Paused(false),
+                MockOp::Paused(true), MockOp::Range(FrameRateRange::DEFAULT), MockOp::Paused(false),
+            ],
+        );
+
+        // Pausing while holding a ProMotion range invalidates cache so unpause re-emits it without
+        // pause-bracketing the paused write.
+        ca.set_desired_range(Some(r120));
+        ca.set_paused(true);
+        ca.set_desired_range(Some(r120));
+        ca.set_paused(false);
         assert_eq!(
             *crate::sync::lock_unpoisoned(&rec.range_writes),
-            vec![r120, FrameRateRange::DEFAULT],
+            vec![r120, FrameRateRange::DEFAULT, r120, r120],
         );
 
         // Retain the target temporarily to verify post-invalidate callbacks are disarmed.
@@ -929,10 +951,13 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         ca.set_paused(true);
         ca.set_paused(false);
         ca.set_desired_range(Some(r120));
-        assert_eq!(*crate::sync::lock_unpoisoned(&rec.paused_writes), vec![true, false]);
+        assert_eq!(
+            *crate::sync::lock_unpoisoned(&rec.paused_writes),
+            vec![true, false, true, false, true, false, true, false],
+        );
         assert_eq!(
             *crate::sync::lock_unpoisoned(&rec.range_writes),
-            vec![r120, FrameRateRange::DEFAULT],
+            vec![r120, FrameRateRange::DEFAULT, r120, r120],
         );
 
         // Even a stray callback delivered after invalidate is ignored cleanly.

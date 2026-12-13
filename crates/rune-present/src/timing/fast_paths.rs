@@ -6,6 +6,12 @@
 //! resets, gate gaps, or window switches, and omit unavailable GPU upload counters on CPU-only
 //! frames without copying payloads into [`super::encoded::FrameEncoded`] or [`super::encoded::FrameCacheCounts`].
 
+mod diagnostics;
+
+pub use diagnostics::{
+    PacingFastPathSnapshot, PaintKeepFastPathSnapshot, PaintKeepMissReason, PoseFastPathSnapshot,
+};
+
 /// First cross-boundary dependency that prevented a bounded remount, by category.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CrossBoundaryCounts {
@@ -396,6 +402,9 @@ pub struct FrameFastPaths {
     remount: RemountFastPathSnapshot,
     upload: Option<UploadFastPathSnapshot>,
     damage: Option<super::gpu::DamageFastPathSnapshot>,
+    paint_keep: Option<PaintKeepFastPathSnapshot>,
+    pose: Option<PoseFastPathSnapshot>,
+    pacing: Option<PacingFastPathSnapshot>,
 }
 
 impl FrameFastPaths {
@@ -413,6 +422,9 @@ impl FrameFastPaths {
             remount,
             upload,
             damage: None,
+            paint_keep: None,
+            pose: None,
+            pacing: None,
         }
     }
 
@@ -420,6 +432,27 @@ impl FrameFastPaths {
     #[inline]
     pub const fn with_damage(mut self, damage: Option<super::gpu::DamageFastPathSnapshot>) -> Self {
         self.damage = damage;
+        self
+    }
+
+    /// Attaches cumulative paint-keep reuse and miss-reason totals for this window.
+    #[inline]
+    pub const fn with_paint_keep(mut self, paint_keep: Option<PaintKeepFastPathSnapshot>) -> Self {
+        self.paint_keep = paint_keep;
+        self
+    }
+
+    /// Attaches cumulative GPU pose-only retained scroll totals for this window.
+    #[inline]
+    pub const fn with_pose(mut self, pose: Option<PoseFastPathSnapshot>) -> Self {
+        self.pose = pose;
+        self
+    }
+
+    /// Attaches cumulative display-link pacing, acquire-miss, and scanout totals for this window.
+    #[inline]
+    pub const fn with_pacing(mut self, pacing: Option<PacingFastPathSnapshot>) -> Self {
+        self.pacing = pacing;
         self
     }
 
@@ -455,8 +488,25 @@ impl FrameFastPaths {
     pub const fn damage(&self) -> Option<&super::gpu::DamageFastPathSnapshot> {
         self.damage.as_ref()
     }
-}
 
+    /// Cumulative paint-keep hit/miss and build-path totals when supplied by the host.
+    #[inline]
+    pub const fn paint_keep(&self) -> Option<&PaintKeepFastPathSnapshot> {
+        self.paint_keep.as_ref()
+    }
+
+    /// Cumulative GPU pose-only retained scroll totals when supplied by the host.
+    #[inline]
+    pub const fn pose(&self) -> Option<&PoseFastPathSnapshot> {
+        self.pose.as_ref()
+    }
+
+    /// Cumulative display-link pacing, acquire-miss, and scanout totals when supplied by the host.
+    #[inline]
+    pub const fn pacing(&self) -> Option<&PacingFastPathSnapshot> {
+        self.pacing.as_ref()
+    }
+}
 #[cfg(test)]
 #[path = "fast_paths_tests.rs"]
 mod tests;

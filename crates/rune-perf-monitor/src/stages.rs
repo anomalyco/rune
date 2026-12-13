@@ -6,13 +6,13 @@ use procwatch::alloc::ThreadTraffic;
 use rune::time::Instant;
 use rune::{FrameStage, FrameStageEvent, StageBoundary};
 
-pub(crate) const KNOWN_STAGES: usize = 20;
+pub(crate) const KNOWN_STAGES: usize = 24;
 /// Total stage slots exported in `dictionaries.stages` and `ExportFrame::stages_us`
-/// (20 known stages plus `"other"` at index `20`).
+/// (24 known stages plus `"other"` at index `24`).
 pub const EXPORT_STAGE_COUNT: usize = KNOWN_STAGES + 1;
 pub(crate) const MAX_STACK_DEPTH: usize = 64;
 
-/// Canonical stable wire names matching [`ALL_STAGES`] at indices `0..20` plus `"other"` at `20`.
+/// Canonical stable wire names matching [`ALL_STAGES`] at indices `0..24` plus `"other"` at `24`.
 pub const STAGE_NAMES: [&str; EXPORT_STAGE_COUNT] = [
     "redraw",
     "display_link",
@@ -34,6 +34,10 @@ pub const STAGE_NAMES: [&str; EXPORT_STAGE_COUNT] = [
     "input",
     "motion",
     "a11y",
+    "poll",
+    "damage",
+    "occlude",
+    "layers",
     "other",
 ];
 
@@ -59,6 +63,10 @@ pub(crate) const ALL_STAGES: [FrameStage; KNOWN_STAGES] = [
     FrameStage::Input,
     FrameStage::Motion,
     FrameStage::A11y,
+    FrameStage::Poll,
+    FrameStage::Damage,
+    FrameStage::Occlude,
+    FrameStage::Layers,
 ];
 
 #[inline]
@@ -84,6 +92,10 @@ pub(crate) fn stage_index(stage: FrameStage) -> Option<usize> {
         FrameStage::Input => Some(17),
         FrameStage::Motion => Some(18),
         FrameStage::A11y => Some(19),
+        FrameStage::Poll => Some(20),
+        FrameStage::Damage => Some(21),
+        FrameStage::Occlude => Some(22),
+        FrameStage::Layers => Some(23),
         _ => None,
     }
 }
@@ -118,15 +130,19 @@ pub fn default_stage_group(stage: FrameStage) -> StageGroup {
         | FrameStage::Runtime
         | FrameStage::Input
         | FrameStage::Motion
-        | FrameStage::A11y => StageGroup::Host,
+        | FrameStage::A11y
+        | FrameStage::Poll => StageGroup::Host,
         FrameStage::View | FrameStage::Commit => StageGroup::View,
         FrameStage::Layout | FrameStage::Apply => StageGroup::Layout,
         FrameStage::Text
         | FrameStage::GlyphAtlas
         | FrameStage::TextWarm
         | FrameStage::SystemFontFallback => StageGroup::Text,
-        FrameStage::Paint => StageGroup::Paint,
-        FrameStage::Upload | FrameStage::Encode | FrameStage::Submit => StageGroup::EncodeSubmit,
+        FrameStage::Paint | FrameStage::Occlude | FrameStage::Layers => StageGroup::Paint,
+        FrameStage::Upload
+        | FrameStage::Encode
+        | FrameStage::Submit
+        | FrameStage::Damage => StageGroup::EncodeSubmit,
         FrameStage::DisplayLink | FrameStage::Acquire | FrameStage::Present => StageGroup::Pacing,
         _ => StageGroup::Other,
     }
@@ -150,7 +166,7 @@ pub struct StageTimes {
     known_ns: [u32; KNOWN_STAGES],
     other_ns: u32,
 }
-const _: () = assert!(std::mem::size_of::<StageTimes>() == 84);
+const _: () = assert!(std::mem::size_of::<StageTimes>() == 100);
 
 impl StageTimes {
     pub fn get(&self, stage: FrameStage) -> Duration {

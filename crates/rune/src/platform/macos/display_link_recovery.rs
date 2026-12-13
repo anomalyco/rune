@@ -164,8 +164,11 @@ pub(crate) enum DisplayNotice {
     Sleep,
     /// `NSWorkspaceScreensDidWakeNotification` or `NSWorkspaceDidWakeNotification`.
     Wake,
-    /// `NSApplicationDidChangeScreenParametersNotification`.
+    /// `NSApplicationDidChangeScreenParametersNotification` or per-window
+    /// `NSWindowDidChangeScreenNotification`.
     Reconfigured,
+    /// `NSWorkspaceActiveSpaceDidChangeNotification`.
+    SpaceChanged,
 }
 
 /// Lock-free signal bridging macOS notification observer blocks to `DisplayLink` on the main
@@ -176,23 +179,44 @@ pub(crate) enum DisplayNotice {
 pub(crate) struct WakeSignal {
     stale: AtomicBool,
     hw_running: AtomicBool,
+    active: AtomicBool,
     wake_queued: AtomicBool,
 }
 
 impl WakeSignal {
-    /// Updates whether the underlying `CVDisplayLink` is running (`Active` or `Coasting`).
+    /// Updates whether the underlying display link is running (`Active` or `Coasting`).
+    /// Stopping the hardware link (`false`) also clears active pacing.
     pub(crate) fn set_hw_running(&self, running: bool) {
+        if !running {
+            self.active.store(false, Ordering::SeqCst);
+        }
         self.hw_running.store(running, Ordering::SeqCst);
     }
 
+    /// Updates whether the display link is actively pacing frames (`LinkState::Active`), as
+    /// opposed to idle `Coasting` or `Stopped`.
+    pub(crate) fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::SeqCst);
+    }
+
     /// Records a notification. Returns `true` when the observer should emit one `DisplayTick`
-    /// wake to rebuild a currently running link immediately without waiting for user input.
-    /// Sleep notifications and notices on already-stopped links only latch `stale` (zero wakes).
+    /// wake to rebuild immediately without waiting for user input:
+    /// - `Sleep` only latches `stale` (zero wakes).
+    /// - `Wake` / `Reconfigured` wake while the hardware link is running (`Active` or `Coasting`).
+    /// - `SpaceChanged` wakes ONLY while actively pacing (`hw_running && active`), never while
+    ///   stopped or coasting idle.
     pub(crate) fn record_notice(&self, notice: DisplayNotice) -> bool {
         self.stale.store(true, Ordering::SeqCst);
-        matches!(notice, DisplayNotice::Wake | DisplayNotice::Reconfigured)
-            && self.hw_running.load(Ordering::SeqCst)
-            && !self.wake_queued.swap(true, Ordering::SeqCst)
+        let should_wake = match notice {
+            DisplayNotice::Sleep => false,
+            DisplayNotice::Wake | DisplayNotice::Reconfigured => {
+                self.hw_running.load(Ordering::SeqCst)
+            }
+            DisplayNotice::SpaceChanged => {
+                self.hw_running.load(Ordering::SeqCst) && self.active.load(Ordering::SeqCst)
+            }
+        };
+        should_wake && !self.wake_queued.swap(true, Ordering::SeqCst)
     }
 
     /// Consumes a pending stale mark with zero atomic RMWs on the steady-state hot path.
@@ -236,7 +260,11 @@ mod native {
     }
 
     impl DisplayWakeObserver {
-        pub(crate) fn new(signal: Arc<WakeSignal>, wake: crate::runtime::Waker) -> Option<Self> {
+        pub(crate) fn new(
+            window: &winit::window::Window,
+            signal: Arc<WakeSignal>,
+            wake: crate::runtime::Waker,
+        ) -> Option<Self> {
             let _mtm = MainThreadMarker::new()?;
             let workspace_center: Option<Retained<AnyObject>> =
                 AnyClass::get(c"NSWorkspace").and_then(|cls| {
@@ -255,26 +283,34 @@ mod native {
                     // SAFETY: `+[NSNotificationCenter defaultCenter]` is a Foundation singleton.
                     unsafe { msg_send![cls, defaultCenter] }
                 });
-            Self::from_centers(workspace_center, default_center, signal, wake)
+            let ns_win = crate::platform::macos::ns_window(window);
+            let window_obj: Option<&AnyObject> = ns_win.as_deref().map(|w| {
+                let obj: &AnyObject = w;
+                obj
+            });
+            Self::from_centers(workspace_center, default_center, window_obj, signal, wake)
         }
 
         pub(crate) fn from_centers(
             workspace_center: Option<Retained<AnyObject>>,
             default_center: Option<Retained<AnyObject>>,
+            window_obj: Option<&AnyObject>,
             signal: Arc<WakeSignal>,
             wake: crate::runtime::Waker,
         ) -> Option<Self> {
-            let mut workspace_tokens = Vec::with_capacity(if workspace_center.is_some() { 4 } else { 0 });
+            let mut workspace_tokens =
+                Vec::with_capacity(if workspace_center.is_some() { 5 } else { 0 });
             if let Some(center) = &workspace_center {
                 for (name, notice) in [
                     ("NSWorkspaceScreensDidSleepNotification", DisplayNotice::Sleep),
                     ("NSWorkspaceWillSleepNotification", DisplayNotice::Sleep),
                     ("NSWorkspaceScreensDidWakeNotification", DisplayNotice::Wake),
                     ("NSWorkspaceDidWakeNotification", DisplayNotice::Wake),
+                    ("NSWorkspaceActiveSpaceDidChangeNotification", DisplayNotice::SpaceChanged),
                 ] {
                     let signal = Arc::clone(&signal);
                     let wake = Arc::clone(&wake);
-                    if let Some(token) = add_observer(center, name, move || {
+                    if let Some(token) = add_observer(center, name, None, move || {
                         if signal.record_notice(notice) {
                             wake();
                         }
@@ -283,20 +319,41 @@ mod native {
                     }
                 }
             }
-            let mut default_tokens = Vec::with_capacity(usize::from(default_center.is_some()));
+            let mut default_tokens = Vec::with_capacity(if default_center.is_some() {
+                1 + usize::from(window_obj.is_some())
+            } else {
+                0
+            });
             if let Some(center) = &default_center {
-                let signal = Arc::clone(&signal);
-                let wake = Arc::clone(&wake);
+                let signal_params = Arc::clone(&signal);
+                let wake_params = Arc::clone(&wake);
                 if let Some(token) = add_observer(
                     center,
                     "NSApplicationDidChangeScreenParametersNotification",
+                    None,
                     move || {
-                        if signal.record_notice(DisplayNotice::Reconfigured) {
-                            wake();
+                        if signal_params.record_notice(DisplayNotice::Reconfigured) {
+                            wake_params();
                         }
                     },
                 ) {
                     default_tokens.push(token);
+                }
+                if let Some(window_obj) = window_obj {
+                    let signal_win = Arc::clone(&signal);
+                    let wake_win = Arc::clone(&wake);
+                    if let Some(token) = add_observer(
+                        center,
+                        "NSWindowDidChangeScreenNotification",
+                        Some(window_obj),
+                        move || {
+                            if signal_win.record_notice(DisplayNotice::Reconfigured) {
+                                wake_win();
+                            }
+                        },
+                    ) {
+                        default_tokens.push(token);
+                    }
                 }
             }
             if workspace_tokens.is_empty() && default_tokens.is_empty() {
@@ -330,6 +387,7 @@ mod native {
     fn add_observer(
         center: &AnyObject,
         name: &str,
+        object: Option<&AnyObject>,
         handler: impl Fn() + 'static,
     ) -> Option<Retained<AnyObject>> {
         let block = block2::RcBlock::new(move |_: *mut AnyObject| {
@@ -338,14 +396,16 @@ mod native {
             }
         });
         let ns_name = NSString::from_str(name);
-        // SAFETY: `center` is a live `NSNotificationCenter`;
+        let object_ptr: *const AnyObject = object.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: `center` is a live `NSNotificationCenter` and `object_ptr` is either null or a
+        // live Objective-C object valid for the registration call;
         // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained opaque
         // observer token removed in `DisplayWakeObserver::drop`.
         unsafe {
             msg_send![
                 center,
                 addObserverForName: &*ns_name,
-                object: std::ptr::null::<AnyObject>(),
+                object: object_ptr,
                 queue: std::ptr::null::<AnyObject>(),
                 usingBlock: &*block
             ]
@@ -359,3 +419,114 @@ pub(crate) use native::DisplayWakeObserver;
 #[cfg(test)]
 #[path = "display_link_recovery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod space_change_tests {
+    use super::{DisplayNotice, WakeSignal};
+
+    #[test]
+    fn space_changed_notice_latches_stale_with_zero_idle_wakes_and_coalesces_active_wakes() {
+        let sig = WakeSignal::default();
+
+        // Stopped/idle link: Space transition latches stale with zero wakes.
+        assert!(!sig.record_notice(DisplayNotice::SpaceChanged));
+        assert!(sig.take_stale());
+        assert!(!sig.take_stale());
+
+        // Coasting idle CVDisplayLink (hw_running == true, active == false): Space transition
+        // latches stale with ZERO idle wakes.
+        sig.set_hw_running(true);
+        assert!(!sig.record_notice(DisplayNotice::SpaceChanged));
+        assert!(sig.take_stale());
+        assert!(!sig.take_stale());
+
+        // Actively pacing link (hw_running && active): coalesces into one wake and latches stale.
+        sig.set_active(true);
+        assert!(sig.record_notice(DisplayNotice::SpaceChanged));
+        assert!(!sig.record_notice(DisplayNotice::SpaceChanged));
+        assert!(!sig.record_notice(DisplayNotice::Reconfigured));
+        assert!(sig.take_stale());
+        assert!(!sig.take_stale());
+
+        // Dropping back to coasting (active == false) suppresses SpaceChanged wakes again.
+        sig.set_active(false);
+        assert!(!sig.record_notice(DisplayNotice::SpaceChanged));
+        assert!(sig.take_stale());
+
+        // Stopping hardware also clears active so restarting hw without active stays silent.
+        sig.set_active(true);
+        sig.set_hw_running(false);
+        assert!(!sig.record_notice(DisplayNotice::SpaceChanged));
+        assert!(sig.take_stale());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn macos_active_space_did_change_notification_latches_stale_with_zero_idle_wakes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2_foundation::NSString;
+
+        let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
+        // SAFETY: `NSNotificationCenter` is a Foundation class whose `+new` returns a retained instance.
+        let workspace: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+        let signal = Arc::new(WakeSignal::default());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+
+        let observer = super::DisplayWakeObserver::from_centers(
+            Some(workspace.clone()),
+            None,
+            None,
+            Arc::clone(&signal),
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .expect("register DisplayWakeObserver on test workspace notification center");
+
+        let post_space_change = || {
+            let ns_name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
+            // SAFETY: `workspace` is a live local `NSNotificationCenter` owned by this test.
+            unsafe {
+                let _: () = msg_send![
+                    &*workspace,
+                    postNotificationName: &*ns_name,
+                    object: std::ptr::null::<AnyObject>()
+                ];
+            }
+        };
+
+        // Idle/stopped link: active-Space change latches stale with 0 wakes.
+        post_space_change();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(signal.take_stale());
+        assert!(!signal.take_stale());
+
+        // Coasting idle CVDisplayLink (hw_running && !active): still 0 idle wakes.
+        signal.set_hw_running(true);
+        post_space_change();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(signal.take_stale());
+        assert!(!signal.take_stale());
+
+        // Active link: burst of Space transitions emits 1 coalesced wake and latches stale.
+        signal.set_active(true);
+        post_space_change();
+        post_space_change();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(signal.take_stale());
+        assert!(!signal.take_stale());
+
+        // Dropping observer removes the Space-change token cleanly.
+        drop(observer);
+        post_space_change();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(!signal.take_stale());
+    }
+}

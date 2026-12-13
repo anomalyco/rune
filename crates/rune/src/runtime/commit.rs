@@ -10,6 +10,7 @@ macro_rules! measurement {
             window_key: $core.host.window_key.clone(),
             current_url: $core.host.current_url.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
+            double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
             pointer_mode: $core.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.

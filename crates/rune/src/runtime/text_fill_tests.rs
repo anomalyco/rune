@@ -169,6 +169,7 @@ fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
             PointerButton::Primary,
             false,
             None,
+            0,
         ));
     }
     assert_eq!(shaped_count(&rt, "doc-a"), a0);
@@ -198,6 +199,7 @@ fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
             PointerButton::Primary,
             false,
             None,
+            0,
         ));
     }
     assert!(shaped_count(&rt, "doc-a") > a0);
@@ -246,7 +248,7 @@ fn frame_emits_input_motion_and_nested_text_stages_and_skips_idle_text_fill() {
     rt.core_mut()
         .frame
         .queue
-        .push(Action::Press(btn_path, PointerButton::Primary, false, None));
+        .push(Action::Press(btn_path, PointerButton::Primary, false, None, 0));
     {
         let _scope = obs.scope_stages(Some(1));
         let _rt_guard = crate::frame::stage::StageGuard::enter(FrameStage::Runtime);

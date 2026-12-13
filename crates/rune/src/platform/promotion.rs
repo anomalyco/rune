@@ -83,6 +83,28 @@ pub(crate) fn hz_period_ns(hz: f64) -> Option<u64> {
     u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
 }
 
+/// Computes the actual delivered cadence interval (`target_timestamp - timestamp`) in nanoseconds
+/// from a `CADisplayLink` callback, rejecting non-finite, zero, negative, or `> 1.0 s` readings.
+///
+/// Unlike [`ca_period_ns`] (which stays anchored to `CADisplayLink.duration` so `DisplayLinkCore`'s
+/// nominal `hw_period` and 120 Hz budget remain intact), this exposes the real spacing QuartzCore
+/// scheduled for the upcoming presentation so [`ProMotionWatchdog`] can detect a wedged link.
+pub(crate) fn ca_actual_interval_ns(timestamp: f64, target_timestamp: f64) -> Option<u64> {
+    if !timestamp.is_finite()
+        || timestamp <= 0.0
+        || !target_timestamp.is_finite()
+        || target_timestamp <= timestamp
+    {
+        return None;
+    }
+    let delta = target_timestamp - timestamp;
+    if !delta.is_finite() || delta <= 0.0 || delta > 1.0 {
+        return None;
+    }
+    let period = Duration::try_from_secs_f64(delta).ok()?;
+    u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
+}
+
 /// Computes a display refresh period in nanoseconds from `CADisplayLink` `CFTimeInterval`
 /// properties (`duration`, falling back to `target_timestamp - timestamp`).
 ///
@@ -90,19 +112,40 @@ pub(crate) fn hz_period_ns(hz: f64) -> Option<u64> {
 /// does not corrupt `DisplayLinkCore`'s hardware refresh period, and rejects non-finite, zero,
 /// negative, or `> 1.0 s` readings.
 pub(crate) fn ca_period_ns(timestamp: f64, target_timestamp: f64, duration: f64) -> Option<u64> {
-    let secs = if duration.is_finite() && duration > 0.0 && duration <= 1.0 {
-        duration
-    } else if timestamp.is_finite()
-        && timestamp > 0.0
-        && target_timestamp.is_finite()
-        && target_timestamp > timestamp
-    {
-        let delta = target_timestamp - timestamp;
-        if delta.is_finite() && delta > 0.0 && delta <= 1.0 { delta } else { return None }
+    if duration.is_finite() && duration > 0.0 && duration <= 1.0 {
+        let period = Duration::try_from_secs_f64(duration).ok()?;
+        u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
     } else {
+        ca_actual_interval_ns(timestamp, target_timestamp)
+    }
+}
+
+/// Measures the average inter-callback period in nanoseconds between two `CACurrentMediaTime`
+/// timestamps (`targetTimestamp` or callback fire time) across `callbacks` `CADisplayLink`
+/// invocations (`>= 1`).
+///
+/// Dividing by `callbacks` prevents main-thread coalescing (for example, 2 healthy 120 Hz ticks
+/// coalesced during a 16 ms render) from masquerading as a 60 Hz wedge, while catching
+/// `NSDisplayLink1` wedging at 60 Hz even when nominal `CADisplayLink.duration` still reports
+/// `8.33 ms` (`120 Hz`).
+pub(crate) fn ca_actual_period_ns(
+    prev_secs: f64,
+    curr_secs: f64,
+    callbacks: u64,
+) -> Option<u64> {
+    if callbacks == 0
+        || !prev_secs.is_finite()
+        || !curr_secs.is_finite()
+        || prev_secs <= 0.0
+        || curr_secs <= prev_secs
+    {
         return None;
-    };
-    let period = Duration::try_from_secs_f64(secs).ok()?;
+    }
+    let delta = (curr_secs - prev_secs) / callbacks as f64;
+    if !delta.is_finite() || delta <= 0.0 || delta > 1.0 {
+        return None;
+    }
+    let period = Duration::try_from_secs_f64(delta).ok()?;
     u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
 }
 
@@ -168,12 +211,13 @@ pub(crate) fn media_tick_age(media_now: f64, media_fired: f64) -> Duration {
 ///
 /// Starts paused with [`FrameRateRange::DEFAULT`] so 60 Hz panels emit zero
 /// `setPreferredFrameRateRange:` writes, active 120 Hz ProMotion streams emit only on real range
-/// changes, and post-invalidation calls are strict no-ops.
+/// changes, pausing invalidates cached non-default votes so the next unpause always re-asserts
+/// `preferredFrameRateRange`, and post-invalidation calls are strict no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CaLinkState {
     paused: bool,
     supports_range: bool,
-    applied_range: FrameRateRange,
+    applied_range: Option<FrameRateRange>,
     invalidated: bool,
 }
 
@@ -182,7 +226,7 @@ impl CaLinkState {
         Self {
             paused: true,
             supports_range,
-            applied_range: FrameRateRange::DEFAULT,
+            applied_range: Some(FrameRateRange::DEFAULT),
             invalidated: false,
         }
     }
@@ -196,37 +240,67 @@ impl CaLinkState {
             return None;
         }
         let next = resolved_frame_rate_range(desired);
-        if next != self.applied_range {
-            self.applied_range = next;
+        if self.applied_range != Some(next) {
+            self.applied_range = Some(next);
             Some(next)
         } else {
             None
         }
     }
 
+    /// Like [`Self::set_desired_range`], also returning `pause_bracket = !self.paused` so live
+    /// `preferredFrameRateRange` mutations on a running `CADisplayLink` are bracketed with
+    /// `setPaused: true` / `setPaused: false`.
+    pub(crate) fn plan_range_update(
+        &mut self,
+        desired: Option<FrameRateRange>,
+    ) -> Option<(FrameRateRange, bool)> {
+        let range = self.set_desired_range(desired)?;
+        Some((range, !self.paused))
+    }
+
     /// Returns `true` iff `setPaused:` should be sent to `CADisplayLink`.
+    ///
+    /// Transitioning to `paused == true` invalidates any cached non-default `applied_range` so the
+    /// next unpause always re-emits `setPreferredFrameRateRange:` (or writes
+    /// `CAFrameRateRangeDefault` if a cap or 60 Hz panel took effect while paused) while keeping
+    /// steady 60 Hz panels at zero range writes.
     pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
-        if self.invalidated || self.paused == paused { return false; }
+        if self.invalidated || self.paused == paused {
+            return false;
+        }
         self.paused = paused;
+        if paused && self.applied_range != Some(FrameRateRange::DEFAULT) {
+            self.applied_range = None;
+        }
         true
     }
 
     /// Marks the link invalidated; returns `true` once on the live -> invalidated transition.
     pub(crate) fn invalidate(&mut self) -> bool {
-        if self.invalidated { return false; }
+        if self.invalidated {
+            return false;
+        }
         self.invalidated = true;
         self.paused = true;
+        self.applied_range = None;
         true
     }
 
     #[cfg(test)]
-    pub(crate) const fn is_paused(&self) -> bool { self.paused }
+    pub(crate) const fn is_paused(&self) -> bool {
+        self.paused
+    }
 
     #[cfg(test)]
-    pub(crate) const fn is_invalidated(&self) -> bool { self.invalidated }
+    pub(crate) const fn is_invalidated(&self) -> bool {
+        self.invalidated
+    }
 
     #[cfg(test)]
-    pub(crate) const fn applied_range(&self) -> FrameRateRange { self.applied_range }
+    pub(crate) const fn applied_range(&self) -> Option<FrameRateRange> {
+        self.applied_range
+    }
 }
 
 /// Whether an active pacing cap itself targets a sub-60 Hz cadence (`< SUB_60_THRESHOLD_HZ`).
@@ -429,3 +503,128 @@ pub(crate) use native::{CaDisplayLink, PromotionHint, current_media_time, screen
 #[cfg(test)]
 #[path = "promotion_tests.rs"]
 mod tests;
+
+/// Consecutive slow active `CADisplayLink` ticks (`actual_period >= hw_period * 3 / 2`) required
+/// while voting ProMotion (`preferred > HIGH_REFRESH_THRESHOLD_HZ`) within CPU budget before
+/// [`ProMotionWatchdog`] requests a `DisplayLink::rebuild`.
+pub(crate) const WATCHDOG_WEDGED_TICKS: u8 = 6;
+
+/// Exponential cooldown schedule gating consecutive [`ProMotionWatchdog`] rebuilds so OS-enforced
+/// 60 Hz caps (Accessibility "Limit Frame Rate", Low Power Mode, AirPlay mirroring) never thrash.
+pub(crate) const WATCHDOG_COOLDOWNS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+];
+
+/// Pure, clock-injected closed-loop watchdog detecting a wedged macOS 14+ ProMotion
+/// `CADisplayLink`.
+///
+/// Triggers a rebuild when an active `CaDisplayLink` voting `preferred > HIGH_REFRESH_THRESHOLD_HZ`
+/// (`60.5 Hz`) with prior CPU work `< hw_period` delivers `actual_period >= hw_period * 3 / 2`
+/// (`>= 12.5 ms` on a 120 Hz panel, catching `16.67 ms` and `25.00 ms` ticks) for
+/// [`WATCHDOG_WEDGED_TICKS`] consecutive active ticks. Consecutive rebuilds back off along
+/// [`WATCHDOG_COOLDOWNS`] and reset immediately on any tick with `actual_period < hw_period * 3 / 2`
+/// or an explicit uncover / sleep-wake / Space-change rebuild.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProMotionWatchdog {
+    slow_streak: u8,
+    backoff_step: usize,
+    cooldown_until: Option<Instant>,
+}
+
+impl ProMotionWatchdog {
+    pub(crate) const fn new() -> Self {
+        Self { slow_streak: 0, backoff_step: 0, cooldown_until: None }
+    }
+
+    /// Clears the consecutive slow-tick streak while preserving any active OS-cap backoff
+    /// (called on idle pause/stop or transactional live-resize frames).
+    pub(crate) fn reset_streak(&mut self) {
+        self.slow_streak = 0;
+    }
+
+    /// Resets streak and exponential backoff completely (called on any healthy `< 1.5x` tick or
+    /// explicit uncover / sleep-wake / Space-change / monitor-change rebuild).
+    pub(crate) fn reset(&mut self) {
+        self.slow_streak = 0;
+        self.backoff_step = 0;
+        self.cooldown_until = None;
+    }
+
+    /// Records one consumed `CADisplayLink` tick observation and returns `true` when the caller
+    /// should rebuild the display link.
+    ///
+    /// - Missing/invalid `actual_period` breaks the consecutive slow-tick streak without losing
+    ///   active backoff.
+    /// - Any healthy tick (`actual_period < hw_period * 3 / 2`) resets streak and exponential
+    ///   backoff immediately, even on non-voting ticks.
+    /// - Counting toward a rebuild requires an active `CaDisplayLink`, a ProMotion vote
+    ///   (`preferred > HIGH_REFRESH_THRESHOLD_HZ`), and a measured prior frame CPU duration
+    ///   strictly below `hw_period` (`Some(work) if work < hw_period`).
+    pub(crate) fn observe(
+        &mut self,
+        now: Instant,
+        active_ca: bool,
+        desired: Option<FrameRateRange>,
+        hw_period: Duration,
+        actual_period: Option<Duration>,
+        cpu_work: Option<Duration>,
+    ) -> bool {
+        let hw_ns = hw_period.as_nanos();
+        let Some(actual_ns) = actual_period.map(|d| d.as_nanos()).filter(|&ns| ns > 0) else {
+            self.slow_streak = 0;
+            return false;
+        };
+        if hw_ns == 0 {
+            self.slow_streak = 0;
+            return false;
+        }
+        let is_slow = actual_ns.saturating_mul(2) >= hw_ns.saturating_mul(3);
+        if !is_slow {
+            self.reset();
+            return false;
+        }
+        let voting_high = active_ca
+            && desired.is_some_and(|r| {
+                let pref = f64::from(r.preferred);
+                pref.is_finite() && pref > HIGH_REFRESH_THRESHOLD_HZ
+            });
+        if !voting_high || !cpu_work.is_some_and(|work| work < hw_period) {
+            self.slow_streak = 0;
+            return false;
+        }
+        self.slow_streak = self.slow_streak.saturating_add(1);
+        if self.slow_streak < WATCHDOG_WEDGED_TICKS {
+            return false;
+        }
+        if self.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.slow_streak = 0;
+        let idx = self.backoff_step.min(WATCHDOG_COOLDOWNS.len() - 1);
+        let cooldown = WATCHDOG_COOLDOWNS[idx];
+        self.backoff_step = (self.backoff_step + 1).min(WATCHDOG_COOLDOWNS.len() - 1);
+        self.cooldown_until = Some(now.checked_add(cooldown).unwrap_or(now));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn slow_streak(&self) -> u8 { self.slow_streak }
+
+    #[cfg(test)]
+    pub(crate) const fn backoff_step(&self) -> usize { self.backoff_step }
+
+    #[cfg(test)]
+    pub(crate) const fn cooldown_until(&self) -> Option<Instant> { self.cooldown_until }
+}
+
+#[cfg(test)]
+#[path = "promotion/reassert_tests.rs"]
+mod reassert_tests;
+
+#[cfg(test)]
+#[path = "promotion/watchdog_tests.rs"]
+mod watchdog_tests;

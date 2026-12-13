@@ -49,7 +49,7 @@ pub(crate) mod app_drag;
 mod app_events;
 mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]
-mod chrome;
+pub(crate) mod chrome;
 mod color_scheme;
 pub(crate) mod cpu_first;
 #[cfg(all(

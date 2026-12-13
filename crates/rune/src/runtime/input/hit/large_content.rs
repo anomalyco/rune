@@ -202,6 +202,7 @@ impl RuntimeCore {
             crate::PointerButton::Primary,
             true,
             press_point,
+            1,
         ));
         true
     }

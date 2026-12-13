@@ -756,5 +756,143 @@ fn oversized_a11y_tree_shrinks_4096_buffers_on_return_to_1050_nodes() {
     assert!(mirror.by_key("item-1050").is_none());
 }
 
+#[test]
+fn expanded_transform_containers_and_line_cache_preserve_full_parity() {
+    struct S {
+        pad: f32,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut list = col()
+            .key("list")
+            .role("list")
+            .size(360.0, 320.0)
+            .padding(s.pad);
+        for i in 0..8 {
+            list = list.child(
+                row()
+                    .key(format!("li-{i}"))
+                    .role("listitem")
+                    .size(280.0, 24.0)
+                    .child(
+                        text(format!("Selectable item {i}"))
+                            .key(format!("li-txt-{i}"))
+                            .selectable(true)
+                            .size(240.0, 20.0),
+                    ),
+            );
+        }
+        col().size(380.0, 360.0).child(list)
+    }
+
+    let mut rt = Runtime::new(S { pad: 0.0 }, view, (380.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Role::ListItem with child establishes a transform container, and LineCache holds
+    // bounded local Arc<[Line]> entries for the selectable texts.
+    let li2 = mirror.by_key("li-2").expect("li-2").1;
+    assert_eq!(li2.role(), Role::ListItem);
+    assert!(
+        li2.transform().is_some(),
+        "non-origin ListItem container emits Affine::translate"
+    );
+    {
+        let tree = rt.core().semantic_view().a11y().expect("active tree");
+        let lc = tree.line_cache.borrow();
+        assert!(lc.len() >= 8 && lc.len() <= 256, "line_cache len={}", lc.len());
+        assert!(
+            lc.entry_bytes() <= 256 * 1024,
+            "line_cache bytes={}",
+            lc.entry_bytes()
+        );
+    }
+
+    // Shift list items rigidly: each ListItem's descendant subtree stays skipped with
+    // CHECK_SENT + mirror parity.
+    rt.update(|s, _| s.pad = 16.0);
+    let shift_upd = step_and_assert(&mut rt, &mut link, &mut mirror, "rigid listitem shift");
+    let stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats.subtrees_skipped >= 8,
+        "expected clean ListItem descendants skipped: {stats:?}"
+    );
+    assert!(
+        !shift_upd.nodes.iter().any(|(_, n)| n.role() == Role::TextRun),
+        "rigid ListItem shift must not re-emit descendant TextRun nodes"
+    );
+
+    // rest() clears and shrinks LineCache.
+    rt.core_mut()
+        .semantic_host()
+        .a11y_mut()
+        .expect("active tree")
+        .rest();
+    assert_eq!(
+        rt.core()
+            .semantic_view()
+            .a11y()
+            .expect("active tree")
+            .line_cache
+            .borrow()
+            .len(),
+        0,
+        "rest() must clear LineCache"
+    );
+}
+
+#[test]
+fn same_topology_and_zero_delta_copy_subtree_preserve_full_parity() {
+    struct S {
+        off: LiveValue<[f32; 2]>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").size(320.0, 500.0);
+        for i in 0..16 {
+            let mut card = make_card(i, &format!("Body {i}"));
+            if i == 15 {
+                card = card.live_offset(&s.off);
+            }
+            root = root.child(card);
+        }
+        root
+    }
+
+    let off = LiveValue::new([0.0f32, 0.0]);
+    let mut rt = Runtime::new(
+        S { off: off.clone() },
+        view,
+        (320.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Non-committing live offset + announcement: same commits + same nodes_gen exercises
+    // same_topology, skipped Step 3, and zero-delta bulk copy_subtree for all 15 sibling cards.
+    let commits_before = rt.core().semantic_view().commits();
+    off.set([10.0, 4.0]);
+    rt.frame(0.0);
+    assert_eq!(rt.core().semantic_view().commits(), commits_before);
+    rt.update_if(|_, tx| {
+        tx.announce("moved", LiveRegion::Polite);
+        false
+    });
+    let _ = step_and_assert(
+        &mut rt,
+        &mut link,
+        &mut mirror,
+        "same_topology + zero-delta copy",
+    );
+    let stats = rt.core().a11y_last_walk_stats();
+    assert_eq!(
+        stats.content_hashed, 0,
+        "same_topology must skip Step 3 content hashing: {stats:?}"
+    );
+    assert!(
+        stats.subtrees_skipped >= 15,
+        "zero-delta copy_subtree must reuse all 15 clean sibling cards: {stats:?}"
+    );
+}
+
 #[path = "cache_context_tests.rs"]
 mod context_tests;

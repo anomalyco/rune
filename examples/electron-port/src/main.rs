@@ -1,14 +1,18 @@
 //! Electron-to-Rune desktop port demo: two shared-state document windows with restored geometry,
 //! native menu bar + row context menu, file dialogs, system tray, background notifications,
-//! `electronport://open/<id>` deep links with single-instance routing, unsaved-changes close/quit
-//! consent, and a Dock / taskbar unsaved badge.
+//! `electronport://open/<id>` deep links with single-instance routing, `rune-update` auto-update
+//! and `rune::handoff` startup hygiene, unsaved-changes close/quit consent, and a Dock / taskbar
+//! unsaved badge.
 
 #![forbid(unsafe_code)]
 
 mod desktop;
+mod loopback_feed;
+mod persistence;
 mod state;
 #[cfg(test)]
 mod tests;
+mod update_demo;
 mod view;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +26,8 @@ use state::{
 };
 
 fn main() {
+    rune::handoff::Handoff::new().init();
+
     let headless = rune::is_headless();
     rune::set_app_id(APP_ID);
     rune::url_schemes([URL_SCHEME]);
@@ -61,15 +67,31 @@ fn main() {
             ("deep-link", |s: &mut Workspace| {
                 s.open_deep_link_state("architecture");
             }),
+            ("update-ready", |s: &mut Workspace| {
+                s.updater.set_scene_ready();
+                s.status = "Update v0.2.0 staged & verified — ready to restart".into();
+            }),
+            ("update-restart", |s: &mut Workspace| {
+                s.docs[0].dirty = true;
+                s.updater.set_scene_awaiting_quit();
+                s.prompt = UnsavedPrompt::UpdateRestart;
+                s.status =
+                    "Restart to Update paused by on_quit_request (1 unsaved document)".into();
+            }),
         ],
-        ..AppSpec::new("Electron Port", (760.0, 500.0), Workspace::default_for_scene, view::view)
+        ..AppSpec::new(
+            "Electron Port",
+            (760.0, 500.0),
+            Workspace::default_for_scene,
+            view::view,
+        )
     };
 
     let mut base = App::new(spec)
         .keep_running()
         .on_placement(desktop::on_placement)
         .on_close_request(desktop::on_close_request)
-        .on_quit_request(desktop::on_quit_request)
+        .on_quit_request_with_reason(desktop::on_quit_request_with_reason)
         .on_quit(desktop::on_quit)
         .on_open_url(desktop::on_open_url);
     if let Some(saved) = main_placement {
@@ -115,6 +137,7 @@ fn main() {
 
     app.init(move || {
         let mut ws = Workspace::new(prefs, main_placement, secondary_placement);
+        ws.updater.attach(init_handle.clone());
         ws.app_handle = Some(init_handle);
         ws.secondary_window = Some(init_secondary);
         ws
@@ -127,6 +150,7 @@ fn main() {
         });
     })
     .on_ready(move |_: &WindowHandle| {
+        rune::handoff::signal_ready();
         if !headless && !tray_installed.swap(true, Ordering::AcqRel) {
             desktop::install_tray(
                 ready_handle.clone(),

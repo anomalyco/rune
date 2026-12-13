@@ -7,7 +7,9 @@
 
 use std::ops::Range;
 
-use super::{clip_geometry_full, clip_geometry_ranges, compute, last_stamp_stats};
+use super::{
+    clip_geometry_full, clip_geometry_ranges, compute, last_stamp_stats, urgent_a11y_props_hash,
+};
 use crate::{Cx, El, Env, Live, Runtime, ScrollSpec, col, el, row, text};
 
 fn cached_clip_ranges<S: 'static>(rt: &Runtime<S>) -> Vec<Range<usize>> {
@@ -433,5 +435,77 @@ fn mutations_inside_and_outside_a11y_clip_and_scrolls_match_full_scan() {
     assert_eq!(
         compute(&mut rt.core_mut().semantic_host()).clip_geometry,
         clip_geometry_full(rt.core().semantic_view()),
+    );
+}
+
+#[test]
+fn live_layout_tick_reuses_cached_urgent_props_without_recomputing() {
+    struct S {
+        w: Live<f32>,
+        expanded: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(320.0, 200.0)
+            .child(el().key("pane").w(120.0).h(40.0).live_width(&s.w))
+            .child(
+                el().key("toggle")
+                    .role("button")
+                    .label("Menu")
+                    .expanded(s.expanded)
+                    .size(100.0, 24.0),
+            )
+    }
+
+    let w = Live::new(120.0f32);
+    let mut rt = Runtime::new(
+        S {
+            w: w.clone(),
+            expanded: false,
+        },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.a11y_activate("UrgentDecoupled");
+    let _ = rt.a11y_update().expect("initial TreeUpdate");
+    assert!(last_stamp_stats().urgent_recomputed);
+    let s0 = compute(&mut rt.core_mut().semantic_host());
+    assert!(last_stamp_stats().cache_hit);
+    assert!(!last_stamp_stats().urgent_recomputed);
+
+    // Mutate live_width: bumps live_layout_gen without a commit or live_text_gen bump.
+    let commits_before = rt.core().semantic_view().commits();
+    let layout_before = rt.core().semantic_view().live_layout_gen();
+    w.set(180.0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().semantic_view().commits(), commits_before);
+    assert_ne!(rt.core().semantic_view().live_layout_gen(), layout_before);
+
+    let s1 = compute(&mut rt.core_mut().semantic_host());
+    assert!(
+        !last_stamp_stats().cache_hit,
+        "live_layout change invalidates StampKeyId"
+    );
+    assert!(
+        !last_stamp_stats().urgent_recomputed,
+        "live_layout-only tick must reuse cached urgent_props without re-scanning urgent properties"
+    );
+    assert_eq!(s1.urgent_props, s0.urgent_props);
+    assert_eq!(
+        s1.urgent_props,
+        urgent_a11y_props_hash(rt.core().semantic_view())
+    );
+
+    // Commit changing expanded must recompute urgent_props in the single stamp pass.
+    rt.update(|s, _| s.expanded = true);
+    rt.frame(0.0);
+    let s2 = compute(&mut rt.core_mut().semantic_host());
+    assert!(last_stamp_stats().urgent_recomputed);
+    assert_ne!(s2.urgent_props, s1.urgent_props);
+    assert_eq!(
+        s2.urgent_props,
+        urgent_a11y_props_hash(rt.core().semantic_view())
     );
 }

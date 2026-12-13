@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::timing::encoded::{FrameEncoded, SavedAttempt};
+use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, SavedAttempt};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use crate::timing::stage::{
@@ -119,6 +119,18 @@ impl ObservationSlot {
     /// when invoked while this window's own `FrameStageScope` is open.
     pub fn deliver_gpu_meta(&self, meta: &GpuMeta) {
         self.deliver_with(FrameObservation::GpuMeta(meta), true);
+    }
+
+    /// Delivers `FrameObservation::PresentedTime(completed)` outside any `RefCell` borrow,
+    /// including when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_presented_time(&self, completed: CompletedPresentTime) {
+        self.deliver_with(FrameObservation::PresentedTime(completed), true);
+    }
+
+    /// Delivers `FrameObservation::GateSkip(code)` outside any `RefCell` borrow, including
+    /// when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_gate_skip(&self, code: FramePacingCode) {
+        self.deliver_with(FrameObservation::GateSkip(code), true);
     }
 }
 

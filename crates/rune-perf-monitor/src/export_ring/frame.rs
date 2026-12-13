@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use rune::FrameOutcome;
+use rune_present::{FrameExecPath, FramePacingCode};
 
 use crate::spans::{EXPORT_TOP_SPANS, HostSpanEntry, MAX_HOST_SPANS, nanos_to_us_round_u64};
 use crate::stages::EXPORT_STAGE_COUNT;
@@ -22,18 +23,22 @@ pub const EXPORT_FLAG_HAS_GPU_STATS: u16 = 1 << 6;
 
 /// Sentinel for absent `Option<u32>` microsecond fields on [`ExportFrame`].
 const NONE_US: u32 = u32::MAX;
-/// Sentinel for absent 24-bit `Option<u32>` microsecond fields (`gpu_us`).
+/// Sentinel for absent 24-bit `Option<u32>` microsecond fields (`gpu_us`, `present_wait_us`, `present_dt_us`).
 const NONE_U24: u32 = 0x00FF_FFFF;
 /// Maximum representable 24-bit optional microsecond value (`16,777,214 us` ≈ `16.777 s`).
 const MAX_OPT_U24_US: u32 = 0x00FF_FFFE;
 /// Sentinel for absent `damage_pct` (`0..=100` are valid).
 const NONE_DAMAGE_PCT: u8 = u8::MAX;
+/// Sentinel for absent `target_lag_ten_us` (`i16::MIN` = `None`; valid range ±327.67 ms in 10 us units).
+const NONE_LAG_TEN_US: i16 = i16::MIN;
 /// Maximum 23-bit microsecond value per packed host span (`8,388,607 us` ≈ `8.389 s`).
 const MAX_HOST_SPAN_US: u32 = (1 << 23) - 1;
 /// Maximum 24-bit microsecond value for packed stage and scalar fields (`16,777,215 us` ≈ `16.777 s`).
 const MAX_U24_US: u32 = 0x00FF_FFFF;
+/// Maximum representable 4-bit paint-pass count.
+const MAX_PAINT_PASSES: u8 = 0x0F;
 
-const _: () = assert!(EXPORT_STAGE_COUNT == 21);
+const _: () = assert!(EXPORT_STAGE_COUNT == 25);
 const _: () = assert!(EXPORT_STAGE_COUNT <= 32);
 const _: () = assert!(MAX_HOST_SPANS <= 16);
 
@@ -104,6 +109,38 @@ fn decode_opt_u24(b: [u8; 3]) -> Option<u32> {
 }
 
 #[inline]
+fn encode_opt_lag_ten_us(v: Option<i32>, saturated: &mut bool) -> i16 {
+    let Some(us) = v else {
+        return NONE_LAG_TEN_US;
+    };
+    let rounded = if us >= 0 {
+        (i64::from(us) + 5) / 10
+    } else {
+        (i64::from(us) - 5) / 10
+    };
+    if rounded < i64::from(i16::MIN + 1) {
+        *saturated = true;
+        i16::MIN + 1
+    } else if rounded > i64::from(i16::MAX) {
+        *saturated = true;
+        i16::MAX
+    } else {
+        rounded as i16
+    }
+}
+
+#[inline]
+fn pack_paint_pacing(paint_passes: u8, pacing_code: FramePacingCode, saturated: &mut bool) -> u8 {
+    let passes = if paint_passes > MAX_PAINT_PASSES {
+        *saturated = true;
+        MAX_PAINT_PASSES
+    } else {
+        paint_passes
+    };
+    (passes << 4) | (pacing_code.as_u8() & 0x0F)
+}
+
+#[inline]
 fn pack_host_span(e: HostSpanEntry, saturated: &mut bool) -> u32 {
     let us = if e.us > MAX_HOST_SPAN_US {
         *saturated = true;
@@ -123,7 +160,7 @@ fn unpack_host_span(raw: u32) -> HostSpanEntry {
     }
 }
 
-/// Interns an optional static system name into `table`, returning `0` for `None` or a 1-based
+/// Interns an optional static string into `table`, returning `0` for `None` or a 1-based
 /// index (`1..=255`). Sets `*saturated` and returns `0` if `table` already holds 255 names.
 pub(crate) fn intern_top_system_into(
     table: &mut Vec<&'static str>,
@@ -165,9 +202,16 @@ pub(crate) struct ExportFrameParts {
     pub(crate) draw_calls: u16,
     pub(crate) render_passes: u8,
     pub(crate) damage_pct: Option<u8>,
+    pub(crate) exec_path: FrameExecPath,
+    pub(crate) whole_why_idx: u8,
+    pub(crate) paint_passes: u8,
+    pub(crate) pacing_code: FramePacingCode,
+    pub(crate) present_wait_us: Option<u32>,
+    pub(crate) present_dt_us: Option<u32>,
+    pub(crate) target_lag_us: Option<i32>,
 }
 
-/// Compact microsecond record retained inside the lazy rolling export ring (`<= 160 B`).
+/// Compact microsecond record retained inside the lazy rolling export ring (`== 176 B`, 0 padding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportFrame {
     pub seq: u64,
@@ -188,6 +232,8 @@ pub struct ExportFrame {
     pub flags: u16,
     /// GPU draw calls encoded during this frame (valid when [`Self::has_gpu_stats`] is true).
     draw_calls_raw: u16,
+    /// Signed scanout target lag in 10-microsecond units (`i16::MIN` = `None`).
+    target_lag_ten_us: i16,
     pub outcome: FrameOutcome,
     /// Number of populated entries in [`Self::host_spans_iter`] (`0..=EXPORT_TOP_SPANS`).
     pub host_span_len: u8,
@@ -197,6 +243,12 @@ pub struct ExportFrame {
     render_passes_raw: u8,
     /// Surface damage percentage `0..=100` (`NONE_DAMAGE_PCT` = `None`).
     damage_pct_raw: u8,
+    /// Canonical [`FrameExecPath`] discriminant.
+    exec_path_raw: u8,
+    /// 1-based index into the ring/export `whole_reasons` table (`0` = `None`).
+    whole_why_idx: u8,
+    /// Packed `(paint_passes:4 << 4) | (pacing_code:4)`.
+    paint_pacing_packed: u8,
     /// Async hardware GPU render time in 24-bit microseconds (`NONE_U24` = `None`).
     gpu_us_raw: [u8; 3],
     /// Total pacing call time (`DisplayLink + Acquire + Present`) in 24-bit microseconds.
@@ -207,17 +259,24 @@ pub struct ExportFrame {
     runtime_uninstrumented_us_raw: [u8; 3],
     /// Rounded duration of the resolved top system in 24-bit microseconds.
     top_system_us_raw: [u8; 3],
-    /// Exclusive Rune [`rune::FrameStage`] durations packed as 21 × 24-bit microsecond slots (`<= 16.78 s`).
+    /// Elapsed CPU wait from submit (`at`) to `present_returned` in 24-bit us (`NONE_U24` = `None`).
+    present_wait_us_raw: [u8; 3],
+    /// Async scanout-to-scanout delta in 24-bit microseconds (`NONE_U24` = `None`).
+    present_dt_us_raw: [u8; 3],
+    /// Exclusive Rune [`rune::FrameStage`] durations packed as 25 × 24-bit microsecond slots (`<= 16.78 s`).
     stages_us_raw: [[u8; 3]; EXPORT_STAGE_COUNT],
 }
-const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 160);
+const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 176);
 
 impl ExportFrame {
     pub(crate) fn from_parts(p: ExportFrameParts) -> Self {
         let mut saturated = (p.flags & EXPORT_FLAG_SATURATED) != 0;
         let span_len = usize::from(p.host_span_len).min(EXPORT_TOP_SPANS);
         let mut host_spans_packed = [0u32; EXPORT_TOP_SPANS];
-        for (dst, &src) in host_spans_packed[..span_len].iter_mut().zip(&p.host_spans[..span_len]) {
+        for (dst, &src) in host_spans_packed[..span_len]
+            .iter_mut()
+            .zip(&p.host_spans[..span_len])
+        {
             *dst = pack_host_span(src, &mut saturated);
         }
         let mut stages_us_raw = [[0u8; 3]; EXPORT_STAGE_COUNT];
@@ -237,7 +296,11 @@ impl ExportFrame {
         let runtime_uninstrumented_us_raw = pack_u24(p.runtime_uninstrumented_us, &mut saturated);
         let top_system_us_raw = pack_u24(p.top_system_us, &mut saturated);
         let gpu_us_raw = encode_opt_u24(p.gpu_us, &mut saturated);
+        let present_wait_us_raw = encode_opt_u24(p.present_wait_us, &mut saturated);
+        let present_dt_us_raw = encode_opt_u24(p.present_dt_us, &mut saturated);
+        let target_lag_ten_us = encode_opt_lag_ten_us(p.target_lag_us, &mut saturated);
         let damage_pct_raw = p.damage_pct.map_or(NONE_DAMAGE_PCT, |pct| pct.min(100));
+        let paint_pacing_packed = pack_paint_pacing(p.paint_passes, p.pacing_code, &mut saturated);
         let mut flags = p.flags;
         if saturated {
             flags |= EXPORT_FLAG_SATURATED;
@@ -253,16 +316,22 @@ impl ExportFrame {
             poll_count: p.poll_count,
             flags,
             draw_calls_raw: p.draw_calls,
+            target_lag_ten_us,
             outcome: p.outcome,
             host_span_len: p.host_span_len,
             top_system_idx: p.top_system_idx,
             render_passes_raw: p.render_passes,
             damage_pct_raw,
+            exec_path_raw: p.exec_path.as_u8(),
+            whole_why_idx: p.whole_why_idx,
+            paint_pacing_packed,
             gpu_us_raw,
             pacing_us_raw,
             omitted_host_us_raw,
             runtime_uninstrumented_us_raw,
             top_system_us_raw,
+            present_wait_us_raw,
+            present_dt_us_raw,
             stages_us_raw,
         }
     }
@@ -294,9 +363,79 @@ impl ExportFrame {
         (self.damage_pct_raw <= 100).then_some(self.damage_pct_raw)
     }
     #[inline]
+    pub fn exec_path(&self) -> FrameExecPath {
+        FrameExecPath::from_u8(self.exec_path_raw)
+    }
+    #[inline]
+    pub fn whole_why_idx(&self) -> u8 {
+        self.whole_why_idx
+    }
+    #[inline]
+    pub fn whole_why_from(&self, table: &[&'static str]) -> Option<&'static str> {
+        self.whole_why_idx
+            .checked_sub(1)
+            .and_then(|i| table.get(usize::from(i)).copied())
+    }
+    #[inline]
+    pub(crate) fn set_whole_why_idx(&mut self, idx: u8, saturated: bool) {
+        self.whole_why_idx = idx;
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
+    }
+    #[inline]
+    pub fn paint_passes(&self) -> u8 {
+        self.paint_pacing_packed >> 4
+    }
+    #[inline]
+    pub fn pacing_code(&self) -> FramePacingCode {
+        FramePacingCode::from_u8(self.paint_pacing_packed & 0x0F)
+    }
+    #[inline]
+    pub fn present_wait_us(&self) -> Option<u32> {
+        decode_opt_u24(self.present_wait_us_raw)
+    }
+    #[inline]
+    pub fn present_dt_us(&self) -> Option<u32> {
+        decode_opt_u24(self.present_dt_us_raw)
+    }
+    #[inline]
+    pub fn target_lag_us(&self) -> Option<i32> {
+        (self.target_lag_ten_us != NONE_LAG_TEN_US)
+            .then_some(i32::from(self.target_lag_ten_us) * 10)
+    }
+    /// Returns `true` when this frame carries any non-default diagnostic tail column value.
+    #[inline]
+    pub fn has_diag_cols(&self) -> bool {
+        self.exec_path_raw != 0
+            || self.whole_why_idx != 0
+            || self.paint_passes() != 1
+            || (self.paint_pacing_packed & 0x0F) != 0
+            || self.present_wait_us().is_some()
+            || self.present_dt_us().is_some()
+            || self.target_lag_ten_us != NONE_LAG_TEN_US
+    }
+    #[inline]
     pub(crate) fn set_gpu_us(&mut self, gpu_us: u32) {
         let mut saturated = false;
         self.gpu_us_raw = encode_opt_u24(Some(gpu_us), &mut saturated);
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
+    }
+    #[inline]
+    pub(crate) fn set_presented_time(
+        &mut self,
+        present_dt_us: Option<u32>,
+        target_lag_us: Option<i32>,
+    ) {
+        let mut saturated = false;
+        if let Some(dt) = present_dt_us {
+            self.present_dt_us_raw = encode_opt_u24(Some(dt), &mut saturated);
+        }
+        if let Some(lag) = target_lag_us {
+            self.target_lag_ten_us = encode_opt_lag_ten_us(Some(lag), &mut saturated);
+        }
         if saturated {
             self.flags |= EXPORT_FLAG_SATURATED;
         }
@@ -401,5 +540,61 @@ impl ExportFrame {
             .iter()
             .copied()
             .map(unpack_host_span)
+    }
+
+    /// Merges a post-encoded [`crate::spans::HostSpanSummary`] (such as post-frame
+    /// `FrameStage::A11y` host spans) into this frame's packed top-8 host spans, poll count,
+    /// and top system.
+    pub(crate) fn merge_host_spans(
+        &mut self,
+        extra: crate::spans::HostSpanSummary,
+        top_systems: &mut Vec<&'static str>,
+    ) {
+        let mut base = crate::spans::HostSpanSummary {
+            entries: [HostSpanEntry::default(); EXPORT_TOP_SPANS],
+            len: self.host_span_len.min(EXPORT_TOP_SPANS as u8),
+            omitted_us: if self.host_valid() {
+                self.omitted_host_us()
+            } else {
+                0
+            },
+            poll_count: self.poll_count,
+            top_system: self.top_system_from(top_systems),
+            top_system_us: self.top_system_us(),
+            ..Default::default()
+        };
+        if self.host_valid() {
+            for (dst, src) in base.entries.iter_mut().zip(self.host_spans_iter()) {
+                *dst = src;
+            }
+        } else {
+            base.len = 0;
+        }
+        let merged = crate::spans::merge_summaries(base, extra);
+        let mut saturated = (self.flags & EXPORT_FLAG_SATURATED) != 0;
+        let span_len = usize::from(merged.len).min(EXPORT_TOP_SPANS);
+        self.host_spans_packed = [0u32; EXPORT_TOP_SPANS];
+        for (dst, &src) in self.host_spans_packed[..span_len]
+            .iter_mut()
+            .zip(&merged.entries[..span_len])
+        {
+            *dst = pack_host_span(src, &mut saturated);
+        }
+        self.host_span_len = span_len as u8;
+        self.omitted_host_us_raw = pack_u24(merged.omitted_us, &mut saturated);
+        self.poll_count = merged.poll_count;
+        if merged.top_system.is_some() && merged.top_system_us > self.top_system_us() {
+            let idx = intern_top_system_into(top_systems, merged.top_system, &mut saturated);
+            self.top_system_idx = idx;
+            self.top_system_us_raw = if idx == 0 {
+                [0; 3]
+            } else {
+                pack_u24(merged.top_system_us, &mut saturated)
+            };
+        }
+        self.flags |= EXPORT_FLAG_HOST_VALID;
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
     }
 }

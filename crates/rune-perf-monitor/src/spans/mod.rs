@@ -10,8 +10,10 @@ use rune::{FrameGate, FrameStage, FrameStageEvent, StageBoundary};
 use crate::stages::{KNOWN_STAGES, stage_index};
 
 mod machine;
+mod merge;
 
 use machine::{HostSpanScratch, ScratchEvent, StepResult};
+pub(crate) use merge::merge_summaries;
 
 /// Maximum number of host-registered sub-span descriptors per [`HostSpanTable`].
 pub const MAX_HOST_SPANS: usize = 16;
@@ -423,8 +425,8 @@ impl HostSpanHandle {
         false
     }
 
-    pub(crate) fn on_stage(&self, event: &FrameStageEvent) {
-        self.on_stage_parts(event.at(), event.stage(), event.boundary(), event.seq());
+    pub(crate) fn on_stage(&self, event: &FrameStageEvent) -> Option<(Option<u64>, HostSpanSummary)> {
+        self.on_stage_parts(event.at(), event.stage(), event.boundary(), event.seq())
     }
 
     pub(crate) fn on_stage_parts(
@@ -433,9 +435,16 @@ impl HostSpanHandle {
         stage: FrameStage,
         boundary: StageBoundary,
         seq: Option<u64>,
-    ) {
-        if let Some(mut s) = self.try_lock() {
-            let _ = s.step(ScratchEvent::Stage { at, stage, boundary, seq });
+    ) -> Option<(Option<u64>, HostSpanSummary)> {
+        let mut s = self.try_lock()?;
+        match s.step(ScratchEvent::Stage {
+            at,
+            stage,
+            boundary,
+            seq,
+        }) {
+            StepResult::PostA11yClosed { seq, summary } => Some((seq, summary)),
+            _ => None,
         }
     }
 

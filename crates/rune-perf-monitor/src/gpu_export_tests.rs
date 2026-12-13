@@ -22,8 +22,8 @@ fn t(base: Instant, us: u64) -> Instant {
 }
 
 #[test]
-fn export_frame_packs_gpu_stats_and_backfill_within_160_byte_lock() {
-    assert!(std::mem::size_of::<ExportFrame>() <= 160);
+fn export_frame_packs_gpu_stats_and_backfill_within_176_byte_lock() {
+    assert!(std::mem::size_of::<ExportFrame>() <= 176);
 
     let mut frame = ExportFrame::from_parts(ExportFrameParts {
         seq: 7,
@@ -47,6 +47,13 @@ fn export_frame_packs_gpu_stats_and_backfill_within_160_byte_lock() {
         draw_calls: 42,
         render_passes: 4,
         damage_pct: Some(19),
+        exec_path: crate::FrameExecPath::Unknown,
+        whole_why_idx: 0,
+        paint_passes: 1,
+        pacing_code: crate::FramePacingCode::Unknown,
+        present_wait_us: None,
+        present_dt_us: None,
+        target_lag_us: None,
     });
     assert!(frame.has_gpu_stats());
     assert_eq!(frame.gpu_us(), None);
@@ -140,10 +147,22 @@ fn async_gpu_time_backfills_exact_seq_and_exports_20_columns_and_gpu_summary() {
         .iter()
         .map(Json::as_str)
         .collect();
-    assert_eq!(cols.len(), 20);
+    assert_eq!(cols.len(), 27);
     assert_eq!(
-        &cols[16..],
+        &cols[16..20],
         &["gpuUs", "drawCalls", "renderPasses", "damagePct"]
+    );
+    assert_eq!(
+        &cols[20..],
+        &[
+            "path",
+            "wholeWhy",
+            "paintPasses",
+            "pacing",
+            "presentWaitUs",
+            "presentDtUs",
+            "targetLagUs"
+        ]
     );
 
     let rows = parsed.get("frames").get("rows").as_arr();
@@ -306,6 +325,7 @@ fn export_meta_and_gpu_meta_json_round_trip_and_optional_omission() {
         tab_count: 5,
         running_plugin_count: 1,
         server_count: 3,
+        ..Default::default()
     };
 
     let exp = mon.capture_export_at(base, meta, None, "active");
@@ -501,7 +521,7 @@ fn active_frame_scope_delivers_gpu_meta_same_frame_and_async_gpu_time_through_ob
         .iter()
         .map(Json::as_str)
         .collect();
-    assert_eq!(cols.len(), 20);
+    assert_eq!(cols.len(), 27);
     let rows = parsed.get("frames").get("rows").as_arr();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].as_arr()[16].as_f64(), 910.0);
