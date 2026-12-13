@@ -130,7 +130,7 @@ impl RuntimeCore {
                 || self.tree.nodes[i]
                     .input
                     .as_deref()
-                    .is_some_and(|inp| inp.edit.is_secure())
+                    .is_some_and(|inp| inp.edit.is_secure() || !inp.accepts_text_drop)
             {
                 return false;
             }

@@ -59,7 +59,7 @@ pub(crate) struct StagedRegion {
     pub(crate) duplicate_in_pass: bool,
     pub(crate) had_static_children: bool,
     pub(crate) had_on_path: bool,
-    pub(crate) window_size_read: crate::runtime::WindowSizeRead,
+    pub(crate) region_reads: crate::memo::RetainedRegionReads,
     #[cfg(debug_assertions)]
     pub(crate) snapshot: Vec<String>,
 }
@@ -74,7 +74,7 @@ pub(crate) struct MountedRegion {
     pub(crate) duplicate_in_pass: bool,
     pub(crate) had_static_children: bool,
     pub(crate) had_on_path: bool,
-    pub(crate) window_size_read: crate::runtime::WindowSizeRead,
+    pub(crate) region_reads: crate::memo::RetainedRegionReads,
     #[cfg(debug_assertions)]
     pub(crate) snapshot: Vec<String>,
 }
@@ -94,8 +94,8 @@ pub(crate) struct RetainedRegistry {
     /// True when the committed tree contains any `aspect_fit` or `anchored_fit` node.
     pub(crate) has_non_reusable_global: bool,
     pub(crate) has_redacted: bool,
-    window_size_read: crate::runtime::WindowSizeRead,
-    unmounted_window_size_read: crate::runtime::WindowSizeRead,
+    region_reads: crate::memo::RetainedRegionReads,
+    unmounted_region_reads: crate::memo::RetainedRegionReads,
     pub(crate) stats: RetainedStats,
     gauge: procwatch::Lease,
     #[cfg(test)]
@@ -115,8 +115,8 @@ impl Default for RetainedRegistry {
             env_stamp: None,
             has_non_reusable_global: false,
             has_redacted: false,
-            window_size_read: crate::runtime::WindowSizeRead::NONE,
-            unmounted_window_size_read: crate::runtime::WindowSizeRead::NONE,
+            region_reads: crate::memo::RetainedRegionReads::NONE,
+            unmounted_region_reads: crate::memo::RetainedRegionReads::NONE,
             stats: RetainedStats::default(),
             gauge: procwatch::Lease::empty(&RETAINED_GAUGE),
             #[cfg(test)]
@@ -149,20 +149,30 @@ impl RetainedRegistry {
     pub(crate) fn is_active(&self) -> bool {
         !self.mounted.is_empty()
             || !self.staged.is_empty()
-            || self.window_size_read != crate::runtime::WindowSizeRead::NONE
+            || !self.region_reads.is_empty()
     }
 
     #[inline]
     pub(crate) fn window_size_read(&self) -> crate::runtime::WindowSizeRead {
-        self.window_size_read
+        self.region_reads.window_size
     }
 
-    fn recompute_window_size_read(&mut self) {
-        let mut mask = self.unmounted_window_size_read;
+    #[inline]
+    pub(crate) fn clock_generation_read(&self) -> bool {
+        self.region_reads.clock_generation
+    }
+
+    #[inline]
+    pub(crate) fn wall_wake(&self) -> Option<i128> {
+        self.region_reads.wall_wake
+    }
+
+    fn recompute_region_reads(&mut self) {
+        let mut reads = self.unmounted_region_reads;
         for entry in self.mounted.values() {
-            mask = mask.merge(entry.window_size_read);
+            reads = reads.merge(entry.region_reads);
         }
-        self.window_size_read = mask;
+        self.region_reads = reads;
     }
 
     #[inline]
@@ -415,12 +425,12 @@ impl RetainedRegistry {
             self.mounted.reserve(staged.len());
             self.path_to_id.reserve(staged.len());
         }
-        self.unmounted_window_size_read = crate::runtime::WindowSizeRead::NONE;
+        self.unmounted_region_reads = crate::memo::RetainedRegionReads::NONE;
 
         for item in staged {
             let Some(hub) = item.hub.upgrade() else {
-                self.unmounted_window_size_read =
-                    self.unmounted_window_size_read.merge(item.window_size_read);
+                self.unmounted_region_reads =
+                    self.unmounted_region_reads.merge(item.region_reads);
                 continue;
             };
             let prev_entry = prev.remove(&item.id);
@@ -429,8 +439,8 @@ impl RetainedRegistry {
                 .is_some_and(|old| old.path == item.path);
             let Some(generation) = hub.mount(self.window_id, same_path, &self.ingress, wake) else {
                 // Already mounted in another live window: keep first window's mount intact.
-                self.unmounted_window_size_read =
-                    self.unmounted_window_size_read.merge(item.window_size_read);
+                self.unmounted_region_reads =
+                    self.unmounted_region_reads.merge(item.region_reads);
                 continue;
             };
             self.path_to_id.insert(item.path.clone(), item.id);
@@ -446,7 +456,7 @@ impl RetainedRegistry {
                     duplicate_in_pass: item.duplicate_in_pass,
                     had_static_children: item.had_static_children,
                     had_on_path: item.had_on_path,
-                    window_size_read: item.window_size_read,
+                    region_reads: item.region_reads,
                     #[cfg(debug_assertions)]
                     snapshot: item.snapshot,
                 },
@@ -461,7 +471,7 @@ impl RetainedRegistry {
             }
         }
 
-        self.recompute_window_size_read();
+        self.recompute_region_reads();
         self.env_stamp = Some(env_stamp);
         self.cache_global_node_flags(present_nodes);
         self.sync_gauge();
@@ -473,12 +483,12 @@ impl RetainedRegistry {
         &mut self,
         present_nodes: &[Node],
         env_stamp: EnvStamp,
-        updated_window_reads: Vec<(u64, crate::runtime::WindowSizeRead)>,
+        updated_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
         #[cfg(debug_assertions)] updated_snapshots: Vec<(u64, Vec<String>)>,
     ) {
-        for (id, read) in updated_window_reads {
+        for (id, reads) in updated_region_reads {
             if let Some(entry) = self.mounted.get_mut(&id) {
-                entry.window_size_read = read;
+                entry.region_reads = reads;
             }
         }
         #[cfg(debug_assertions)]
@@ -487,7 +497,7 @@ impl RetainedRegistry {
                 entry.snapshot = snap;
             }
         }
-        self.recompute_window_size_read();
+        self.recompute_region_reads();
         self.env_stamp = Some(env_stamp);
         self.cache_global_node_flags(present_nodes);
         self.sync_gauge();
@@ -521,7 +531,7 @@ impl RetainedRegistry {
                 .is_some_and(|hub| hub.current_generation() == entry.generation)
         });
         self.path_to_id.retain(|_, id| self.mounted.contains_key(id));
-        self.recompute_window_size_read();
+        self.recompute_region_reads();
         self.sync_gauge();
     }
 

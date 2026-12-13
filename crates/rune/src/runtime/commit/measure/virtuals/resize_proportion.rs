@@ -493,6 +493,9 @@ fn tx_targets_viewport_direct(tx: &Tx, scroll_path: &str) -> bool {
                 && r.anchor == ScrollKeyAnchor::None
                 && path_matches_selector(scroll_path, &r.key)
         })
+        || cold.scroll_flings.iter().any(|(k, [_, vy])| {
+            vy.is_finite() && *vy != 0.0 && path_matches_selector(scroll_path, k)
+        })
 }
 
 /// Whether `tx` carries a row- or descendant-level vertical reveal / keyed anchor targeting `v`

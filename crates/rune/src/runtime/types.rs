@@ -227,6 +227,13 @@ pub(crate) struct ScrollState {
     pub(crate) frame_keep_y: f64,
     /// Whether any hand, wheel, glide, momentum, or touch scroll moved this viewport on the frame.
     pub(crate) frame_scroll_motion: bool,
+    /// Whether an in-flight `Tx::fling` momentum or elastic edge return owns `[x, y]` with
+    /// touch-parity `TOUCH_END_COAST_VEL` stop cutoff and rubber-band rebound
+    /// (`runtime/scroll/fling.rs`).
+    pub(super) coast_elastic: [bool; 2],
+    /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
+    /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
+    pub(super) fling_snap: [bool; 2],
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.

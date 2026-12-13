@@ -122,7 +122,8 @@ impl Bar {
         }
         let strip_len = len + 2.0 * t.arrow;
         let a = t.along();
-        let (top, h) = thumb_along(at, len, t.min_thumb, a, t.pixels);
+        let min_thumb = t.min_thumb_for(len);
+        let (top, h) = thumb_along(at, len, min_thumb, a, t.pixels);
         // Down a vertical bar, or along a horizontal one from its start, its right edge right to
         // left.
         let along = match (t.thumb_only, t.x, self.rtl()) {
@@ -174,7 +175,7 @@ impl Bar {
                         BarPress::Pages { toward: if y < top { -1 } else { 1 } }
                     } else {
                         let grab = if on_thumb { y - top } else { h / 2.0 };
-                        let to = offset_along(at, len, y - grab, t.min_thumb, a, t.pixels);
+                        let to = offset_along(at, len, y - grab, min_thumb, a, t.pixels);
                         BarPress::Thumb { grab, prev_to: to, prev_at: now, cur_to: to, cur_at: now }
                     }
                 };
@@ -202,7 +203,7 @@ impl Bar {
                 let mut target_offset = None;
                 let press = self.step(|g| match g.moved(d.window_point()) {
                     Some(BarPress::Thumb { grab, prev_to, prev_at, cur_to, cur_at }) => {
-                        let to = offset_along(at, len, y - *grab, t.min_thumb, a, t.pixels);
+                        let to = offset_along(at, len, y - *grab, min_thumb, a, t.pixels);
                         if t.row_pitch <= 0.0 {
                             *prev_to = to;
                             *prev_at = now;

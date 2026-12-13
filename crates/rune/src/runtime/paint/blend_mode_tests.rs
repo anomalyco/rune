@@ -712,6 +712,7 @@ fn integer_aligned_outer_layer_isolates_porter_duff_masking_on_cpu_and_gpu() {
             renderer.prepare(&g.device, &g.queue, &mut atlas, &insts, (w, h));
             let mut encoder = g.device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &target.view, black);
+            target.copy(&mut encoder);
             renderer.submit(&g.queue, encoder);
             let gpu_rgba = target.read(&g.device);
 

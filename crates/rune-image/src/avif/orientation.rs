@@ -56,12 +56,12 @@ impl AvifOrientation {
     }
 
     /// Returns `true` when the composed transform swaps width and height (90° or 270° turn).
-    pub(super) const fn swaps_axes(self) -> bool {
+    pub(crate) const fn swaps_axes(self) -> bool {
         (self.cw_turns & 1) == 1
     }
 
     /// Returns display `[width, height]` after applying this transform to encoded `(w, h)`.
-    pub(super) const fn upright_dimensions(self, w: u32, h: u32) -> [u32; 2] {
+    pub(crate) const fn upright_dimensions(self, w: u32, h: u32) -> [u32; 2] {
         if self.swaps_axes() { [h, w] } else { [w, h] }
     }
 

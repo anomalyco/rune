@@ -318,6 +318,8 @@ pub struct DeltaPatch {
     pub from_sha256: String,
     pub to_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
 
@@ -332,6 +334,39 @@ pub struct Payload {
     pub signature: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deltas: Vec<DeltaPatch>,
+}
+
+impl Payload {
+    /// Selects the best applicable delta patch for the currently installed or staged build.
+    ///
+    /// Ignores zero-byte patches and patches that are not strictly smaller than the full archive
+    /// (`patch.size > 0 && patch.size < self.size`). Prefers an exact ASCII case-insensitive
+    /// `from_sha256` match when `installed_sha256` is known, then falls back to
+    /// `from_version == Some(running_version)` when no installed digest matched.
+    pub fn select_delta(
+        &self,
+        installed_sha256: Option<&str>,
+        running_version: &str,
+    ) -> Option<&DeltaPatch> {
+        let eligible = |patch: &&DeltaPatch| patch.size > 0 && patch.size < self.size;
+        if let Some(sha) = installed_sha256.filter(|s| !s.is_empty())
+            && let Some(hit) = self
+                .deltas
+                .iter()
+                .filter(eligible)
+                .find(|p| p.from_sha256.eq_ignore_ascii_case(sha))
+        {
+            return Some(hit);
+        }
+        if !running_version.is_empty() {
+            return self
+                .deltas
+                .iter()
+                .filter(eligible)
+                .find(|p| p.from_version.as_deref() == Some(running_version));
+        }
+        None
+    }
 }
 
 /// How an offered update will be delivered to the user.

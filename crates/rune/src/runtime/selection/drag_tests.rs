@@ -711,3 +711,100 @@ fn cross_field_move_cancels_when_target_max_len_would_truncate_payload() {
     assert_eq!(rt.state.partial.text, "wotarget box");
     assert!(rt.state.partial.focused);
 }
+
+#[test]
+fn accepts_text_drop_false_rejects_drops_and_pairs_with_drag_selection_false_to_clear_targets() {
+    struct DropOptOut {
+        src: TextEdit,
+        field: TextEdit,
+        drag_sel: bool,
+        accept_drop: bool,
+        show_src: bool,
+    }
+
+    fn opt_out_view(s: &DropOptOut, _: &mut Cx<DropOptOut>) -> El {
+        let st = style();
+        let mut root = col().w_full().h_full().padding(8.0).gap(6.0);
+        if s.show_src {
+            root = root.child(
+                text_input(&s.src, st)
+                    .single_line()
+                    .key("src")
+                    .size(280.0, 24.0)
+                    .on_edit(|s: &mut DropOptOut| &mut s.src),
+            );
+        }
+        root.child(
+            text_input(&s.field, st)
+                .single_line()
+                .key("field")
+                .size(280.0, 24.0)
+                .drag_selection(s.drag_sel)
+                .accepts_text_drop(s.accept_drop)
+                .on_edit(|s: &mut DropOptOut| &mut s.field),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        DropOptOut {
+            src: TextEdit::new("hello world"),
+            field: TextEdit::new("target"),
+            drag_sel: true,
+            accept_drop: true,
+            show_src: false,
+        },
+        opt_out_view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.set_os_drag(true);
+    rt.frame(0.0);
+
+    // Default editable text_input enables both drag-out and text-drop targets.
+    assert!(rt.core().has_drag_out());
+    assert!(rt.core().has_drop_targets());
+
+    // accepts_text_drop(false) alone clears has_drop_targets() and rejects external text drops.
+    rt.update(|s, _| s.accept_drop = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().has_drag_out());
+    assert!(!rt.core().has_drop_targets());
+    let dst_pt = byte_edge(&rt, "field", 0);
+    rt.drop_text("blocked", Some(dst_pt));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.field.text, "target");
+
+    // Pairing drag_selection(false) + accepts_text_drop(false) leaves neither drag-out nor drop targets.
+    rt.update(|s, _| s.drag_sel = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().has_drag_out());
+    assert!(!rt.core().has_drop_targets());
+
+    // drag_selection(false) alone still keeps has_drop_targets() true and accepts text drops.
+    rt.update(|s, _| s.accept_drop = true);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().has_drag_out());
+    assert!(rt.core().has_drop_targets());
+    rt.drop_text("ok ", Some(dst_pt));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.field.text, "ok target");
+
+    // Cross-field text selection drag into an accepts_text_drop(false) field is also rejected.
+    rt.update(|s, _| {
+        s.show_src = true;
+        s.accept_drop = false;
+        s.field.focused = false;
+        s.src.focused = true;
+        s.src.set_selection(6, 11);
+    });
+    rt.frame(1.0);
+    let src_pt = point_at(&rt, "src", 8, 0.5);
+    let field_pt = byte_edge(&rt, "field", 0);
+    rt.pointer_down(src_pt.0, src_pt.1);
+    rt.pointer_move(field_pt.0, field_pt.1);
+    rt.pointer_up(field_pt.0, field_pt.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.src.text, "hello world");
+    assert_eq!(rt.state.field.text, "ok target");
+}

@@ -386,3 +386,67 @@ fn metal_log_zero_present_time_advances_landed_and_wakes_shadow_without_pollutin
     assert_eq!(log.landed(), 3);
     assert_eq!(log.on_screen(), 2);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_tracks_scanout_cadence_and_gated_completed_present_times() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::untraced();
+    log.set_expected_period(Duration::from_millis(16));
+    let now = crate::time::now();
+
+    // Gate off: monotonic scanout counters update, but observation ring stays silent.
+    log.record_obs_submitted(1, 10, Some(now + Duration::from_millis(10)));
+    assert!(!log.record_presented_with(1, 100.010, || (now, 100.0)));
+    let mut delivered = Vec::new();
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert!(delivered.is_empty());
+
+    // Enable gated observation: correlate drawable seqs to frame seqs and compute dt + target lag.
+    log.set_obs_active(true);
+    let target2 = now + Duration::from_millis(26);
+    let target3 = now + Duration::from_millis(42);
+    let target4 = now + Duration::from_millis(58);
+    log.record_obs_submitted(2, 20, Some(target2));
+    log.record_obs_submitted(3, 21, Some(target3));
+    log.record_obs_submitted(4, 22, Some(target4));
+    log.record_obs_submitted(5, 23, None);
+
+    // Drawable 2 lands 1 ms late (dt = 17 ms from drawable 1 -> normal).
+    assert!(!log.record_presented_with(2, 100.027, || (now, 100.0)));
+    // Drawable 3 bunches 1 ms after drawable 2 (< 2 ms -> bunched_under_2ms).
+    assert!(!log.record_presented_with(3, 100.028, || (now, 100.0)));
+    // Drawable 4 lands 32 ms after drawable 3 (> 1.5 * 16 ms = 24 ms -> missed_over_1p5x).
+    assert!(!log.record_presented_with(4, 100.060, || (now, 100.0)));
+    // Drawable 5 skipped by Metal (presentedTime == 0.0 -> metal_skipped_drawables).
+    assert!(!log.record_presented_with(5, 0.0, || (now, 100.0)));
+
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert_eq!(delivered.len(), 3);
+    assert_eq!(delivered[0].seq, 20);
+    assert_eq!(delivered[0].present_dt_us, None);
+    assert_eq!(delivered[0].target_lag_us, Some(1_000));
+    assert_eq!(delivered[1].seq, 21);
+    assert_eq!(delivered[1].present_dt_us, Some(1_000));
+    assert_eq!(delivered[1].target_lag_us, Some(-14_000));
+    assert_eq!(delivered[2].seq, 22);
+    assert_eq!(delivered[2].present_dt_us, Some(32_000));
+    assert_eq!(delivered[2].target_lag_us, Some(2_000));
+
+    // Early completion arriving before record_obs_submitted is retained and delivered once registered.
+    assert!(!log.record_presented_with(6, 100.076, || (now, 100.0)));
+    delivered.clear();
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert!(delivered.is_empty(), "early completion must wait for registration");
+    log.record_obs_submitted(6, 24, Some(now + Duration::from_millis(75)));
+    log.drain_obs_presented(|pt| delivered.push(pt));
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].seq, 24);
+    assert_eq!(delivered[0].target_lag_us, Some(1_000));
+
+    let sc = log.scanout_snapshot();
+    assert_eq!(sc.presented, 5);
+    assert_eq!(sc.bunched_under_2ms, 1);
+    assert_eq!(sc.missed_over_1p5x, 1);
+    assert_eq!(sc.metal_skipped_drawables, 1);
+}

@@ -163,7 +163,7 @@ fn has_data_control(display_ptr: usize) -> Option<bool> {
 }
 
 /// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
-/// focused clipboard writes on `window`'s `wl_display` (without spawning `WaylandWatch`).
+/// focused clipboard writes on `window`'s `wl_display`.
 pub(crate) fn ensure_clipboard_for_window(window: &winit::window::Window) {
     if let Ok(handle) = window.display_handle() {
         ensure_clipboard_for_display(handle.as_raw());
@@ -172,7 +172,7 @@ pub(crate) fn ensure_clipboard_for_window(window: &winit::window::Window) {
 
 /// Lazily binds the display's shared `wl_data_device` and unwatched `serial::wire` listener for
 /// focused clipboard writes on `event_loop`'s `wl_display` (covering layer-shell-only apps with
-/// no regular window, without spawning `WaylandWatch`).
+/// no regular window).
 pub(crate) fn ensure_clipboard_for_event_loop(event_loop: &winit::event_loop::ActiveEventLoop) {
     if let Ok(handle) = event_loop.display_handle() {
         ensure_clipboard_for_display(handle.as_raw());
@@ -256,18 +256,21 @@ pub(crate) fn dispatch_pending_clipboard() {
     }).ok();
 }
 
-/// True strictly while a live controller on this thread owns a clipboard `wl_data_source` without
-/// a `WaylandWatch` reader thread, so `window::wayland_wake` arms `wake_on_wayland_read`.
-pub(crate) fn needs_clipboard_wake() -> bool {
+/// True while any live data-device controller on this thread has registered drop targets, an
+/// active outgoing or in-app drag, an owned clipboard `wl_data_source`, or an active focused
+/// clipboard watch, so `window::wayland_wake` arms `wake_on_wayland_read`.
+pub(crate) fn needs_wayland_wake() -> bool {
     CONTROLLERS.try_with(|map| {
-        map.borrow().values().any(Controller::needs_clipboard_wake)
+        map.borrow().values().any(Controller::needs_wayland_wake)
     }).unwrap_or(false)
 }
 
-/// Syscall-free check for already-read events queued on a controller needing clipboard wake.
-pub(crate) fn has_pending_clipboard_events() -> bool {
+/// Syscall-free check for already-read Wayland events on a live watched controller, or queued
+/// drop/`app_drag` steps (including terminal `AppDragStep::End` after display loss) waiting to
+/// drain.
+pub(crate) fn has_pending_wayland_events() -> bool {
     CONTROLLERS.try_with(|map| {
-        map.borrow().values().any(Controller::has_pending_clipboard_events)
+        map.borrow().values().any(Controller::has_pending_wayland_events)
     }).unwrap_or(false)
 }
 
@@ -291,20 +294,13 @@ pub(crate) fn mark_display_dead(display_ptr: usize) {
 }
 
 #[cfg(test)]
-pub(crate) fn has_watch(display_ptr: usize) -> bool {
-    CONTROLLERS.try_with(|map| {
-        map.borrow().get(&display_ptr).is_some_and(|c| c.watch.is_some())
-    }).unwrap_or(false)
-}
-
-#[cfg(test)]
 pub(crate) fn has_controller(display_ptr: usize) -> bool {
     CONTROLLERS.try_with(|map| map.borrow().contains_key(&display_ptr)).unwrap_or(false)
 }
 
-/// Performs a single non-blocking socket read into libwayland's event queues when no
-/// `WaylandWatch` thread is active, used for synchronous UI-thread clipboard calls (`direct_wait`)
-/// and GNOME worker read commands woken by a user event rather than a Wayland fd read.
+/// Performs a single non-blocking socket read into libwayland's event queues, used for
+/// synchronous UI-thread clipboard calls (`direct_wait`) and GNOME worker read commands woken by
+/// a user event rather than a Wayland fd read.
 #[allow(unsafe_code)]
 fn read_socket_nonblocking(queue: &EventQueue<QueueState>) {
     let Some(guard) = queue.prepare_read() else { return };
@@ -335,7 +331,7 @@ pub(crate) fn pump_clipboard() {
     CONTROLLERS.try_with(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
             for controller in map.values_mut().filter(|c| c.clipboard_rx.is_some() || c.state.clipboard.is_some()) {
-                if !controller.is_dead() && controller.watch.is_none() {
+                if !controller.is_dead() {
                     read_socket_nonblocking(&controller.queue);
                 }
                 let _ = controller.pump();
@@ -550,16 +546,20 @@ impl Controller {
         self.dead || foreign_connection_is_dead(&self.conn)
     }
 
-    pub(super) fn needs_clipboard_wake(&self) -> bool {
+    pub(super) fn needs_wayland_wake(&self) -> bool {
         !self.is_dead()
-            && self.watch.is_none()
-            && (self.state.clipboard.is_some()
+            && (!self.state.windows.is_empty()
+                || self.state.drag_source.is_active()
+                || self.state.app_drag.is_active()
+                || self.state.clipboard.is_some()
                 || (!self.clipboard_holds.is_empty()
                     && crate::clipboard::watch::is_wayland_focused_active()))
     }
 
-    pub(super) fn has_pending_clipboard_events(&self) -> bool {
-        self.needs_clipboard_wake() && self.queue.prepare_read().is_none()
+    pub(super) fn has_pending_wayland_events(&self) -> bool {
+        self.state.windows.has_pending_steps()
+            || self.state.app_drag.has_pending_steps()
+            || (self.needs_wayland_wake() && self.queue.prepare_read().is_none())
     }
 
     /// Flushes queued requests if `needs_flush` is set; returns `false` on fatal display errors.
@@ -582,7 +582,6 @@ impl Controller {
     /// `libwayland-client` (`wl_data_source.destroy`).
     pub(super) fn mark_dead_and_abandon_clipboard(&mut self, fire_lost: bool) {
         self.dead = true;
-        self.watch = None;
         self.state.needs_flush = false;
         if let Some(owned) = self.state.clipboard.take() {
             std::mem::forget(owned.source);
@@ -622,7 +621,7 @@ impl Controller {
     }
 
     /// Drains up to 64 pending worker `ClipboardCmd`s, doing a non-blocking socket read first for
-    /// peer reads/format queries when no `WaylandWatch` thread is active. Returns `true` on error.
+    /// peer reads/format queries. Returns `true` on error.
     pub(super) fn pump_clipboard_cmds(&mut self) -> bool {
         let cmds: Vec<ClipboardCmd> = self
             .clipboard_rx
@@ -632,8 +631,9 @@ impl Controller {
         if cmds.is_empty() {
             return false;
         }
-        let needs_read = self.watch.is_none()
-            && cmds.iter().any(|c| matches!(c, ClipboardCmd::Formats { .. } | ClipboardCmd::Read { .. }));
+        let needs_read = cmds
+            .iter()
+            .any(|c| matches!(c, ClipboardCmd::Formats { .. } | ClipboardCmd::Read { .. }));
         if needs_read {
             read_socket_nonblocking(&self.queue);
             if !drain_queue(&mut self.queue, &mut self.state) || foreign_connection_is_dead(&self.conn) {

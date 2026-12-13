@@ -40,6 +40,11 @@ pub(super) fn should_warm_linux_gpu(has_render_node: bool, cpu_first: Option<&Os
     has_render_node && cpu_first != Some(OsStr::new("only"))
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn should_exit_after_appimage_install(env_val: Option<&OsStr>) -> bool {
+    env_val.is_some_and(|v| v == "1" || v == "true")
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn exit_immediate(code: libc::c_int) -> ! {
@@ -96,8 +101,8 @@ pub(super) fn run_macos_with_arg(arg1: Option<&str>, banner: Option<&str>) {
 }
 
 /// Linux: intercepts `--version` when `RUNE_STAGE_WARM=1` or `OPENCODE_STAGE_WARM=1` and a
-/// banner was supplied, prints and flushes the banner, scrubs stage-warm env vars and ignores
-/// `SIGPIPE`, redirects fd `1` to `/dev/null` via checked `dup3(..., O_CLOEXEC)`, arms a
+/// banner was supplied, prints and flushes the banner, ignores `SIGPIPE`, redirects fd `1` to
+/// `/dev/null` via checked `dup3(..., O_CLOEXEC)`, arms a
 /// fail-closed 3 s `_exit(0)` watchdog, warms system fonts and headless GPU caches when a DRM
 /// render node is available, and exits `0`.
 #[cfg(target_os = "linux")]
@@ -172,11 +177,9 @@ fn has_drm_render_node() -> bool {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn prepare_linux_stage_warm_env() {
-    // SAFETY: invoked once on the main thread strictly before spawning the watchdog or any worker
-    // thread; removes stage-warm env vars so children never inherit them and ignores `SIGPIPE`.
+    // SAFETY: ignores `SIGPIPE` before flushing/warm-up so a closed stdout/stderr pipe never
+    // terminates the short-lived stage-warm process. Does not mutate the process environment.
     unsafe {
-        std::env::remove_var("RUNE_STAGE_WARM");
-        std::env::remove_var("OPENCODE_STAGE_WARM");
         let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 }
@@ -187,14 +190,33 @@ fn redirect_fd_to_devnull(target_fd: libc::c_int) -> bool {
     // SAFETY: replaces `target_fd` (fd 1 after banner flush) with `/dev/null` via
     // `dup3(..., O_CLOEXEC)` so fontconfig or Vulkan/Mesa logs never corrupt the version output.
     unsafe {
-        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        let devnull = loop {
+            let fd = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break fd;
+        };
         if devnull < 0 {
             return false;
         }
         if devnull == target_fd {
-            return libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0;
+            return loop {
+                let rc = libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break rc >= 0;
+            };
         }
-        let rc = libc::dup3(devnull, target_fd, libc::O_CLOEXEC);
+        let rc = loop {
+            let r = libc::dup3(devnull, target_fd, libc::O_CLOEXEC);
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break r;
+        };
+        // Never retry `close` on `EINTR` on Linux (the descriptor is already closed).
         let _ = libc::close(devnull);
         rc >= 0
     }

@@ -372,6 +372,8 @@ pub use timeline::{
 };
 pub use tokens::contrast::TextShortfall;
 pub use tokens::css;
+pub use tokens::ext::KitExt;
+pub use tokens::ext::KitExtensions;
 pub use tokens::find_highlight::FindHighlightColors;
 pub use tokens::glyphs;
 pub use tokens::kit;

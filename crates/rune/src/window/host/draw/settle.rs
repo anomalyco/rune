@@ -53,16 +53,17 @@ pub(crate) fn emit_fast_paths_if_observed(
     rt: &RuntimeCore,
     renderer: Option<&crate::render::Renderer>,
 ) {
-    emit_fast_paths_with_damage_if_observed(reports, encoded, rt, renderer, None);
+    emit_fast_paths_full_if_observed(reports, encoded, rt, renderer, None, None);
 }
 
 #[inline]
-pub(super) fn emit_fast_paths_with_damage_if_observed(
+pub(super) fn emit_fast_paths_full_if_observed(
     reports: &crate::frame::encoded::FrameReports,
     encoded: Option<Instant>,
     rt: &RuntimeCore,
     renderer: Option<&crate::render::Renderer>,
     damage: Option<crate::DamageFastPathSnapshot>,
+    pacing: Option<crate::frame::stage::PacingFastPathSnapshot>,
 ) {
     if encoded.is_none() {
         return;
@@ -76,7 +77,10 @@ pub(super) fn emit_fast_paths_with_damage_if_observed(
         rt.fast_path_remount_snapshot(),
         renderer.map(crate::render::Renderer::fast_path_upload_snapshot),
     )
-    .with_damage(damage);
+    .with_damage(damage)
+    .with_paint_keep(Some(rt.fast_path_paint_keep_snapshot()))
+    .with_pose(Some(rt.fast_path_pose_snapshot()))
+    .with_pacing(pacing);
     reports.deliver_fast_paths(&snapshot);
 }
 
@@ -165,6 +169,19 @@ impl WindowFrame<'_> {
             }
         }
         self.state.frame_scope.end();
+        gpu_telemetry::drain_display_link_gate_skips(self.host);
+        #[cfg(target_os = "macos")]
+        if let (Some(frame_seq), Some(drawable_seq)) =
+            (self.host.frame_reports.next_seq(), self.state.drawable)
+        {
+            gpu_telemetry::record_macos_submitted_present(
+                self.host,
+                drawable_seq,
+                frame_seq,
+                info.presents_at,
+            );
+        }
+        let is_pose_arm = gpu_telemetry::pending_whole_why(self.host) == Some("retained pose arm");
         gpu_telemetry::deliver_post_frame_telemetry(self.host, self.state.encoded);
         let cache = if self.state.ran_loop_step {
             crate::FrameCacheCounts::default()
@@ -172,7 +189,26 @@ impl WindowFrame<'_> {
             self.host.app.rt().cache_counts()
         };
         self.host.frame_reports.set_cache_counts(cache);
-        emit_fast_paths_with_damage_if_observed(
+        let exec_path = if self.state.pose_plan.is_some() {
+            crate::frame::stage::FrameExecPath::PoseOnly
+        } else if is_pose_arm {
+            crate::frame::stage::FrameExecPath::PoseArm
+        } else if self.state.ran_loop_step {
+            crate::frame::stage::FrameExecPath::LoopOnly
+        } else {
+            self.host.app.rt().last_frame_exec_path()
+        };
+        let paint_passes = if self.state.ran_loop_step || self.state.pose_plan.is_some() {
+            0
+        } else {
+            self.host.app.rt().last_frame_paint_passes()
+        };
+        let pacing_code = self.current_pacing_code();
+        self.host.frame_reports.set_exec_path(exec_path);
+        self.host.frame_reports.set_pacing_code(pacing_code);
+        self.host.frame_reports.set_paint_passes(paint_passes);
+        let pacing_snap = gpu_telemetry::sync_and_snapshot_pacing(self.host, submitted);
+        emit_fast_paths_full_if_observed(
             &self.host.frame_reports,
             self.state.encoded,
             self.host.app.rt(),
@@ -181,6 +217,7 @@ impl WindowFrame<'_> {
                 .gpu_telemetry
                 .as_deref()
                 .map(gpu_telemetry::WindowGpuTelemetry::damage_snapshot),
+            pacing_snap,
         );
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(

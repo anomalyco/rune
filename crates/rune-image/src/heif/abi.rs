@@ -6,8 +6,10 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
+use std::ops::Deref;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, TryLockError};
 
 use super::HeifError;
 
@@ -21,6 +23,9 @@ pub(super) const HEIF_ERROR_UNSUPPORTED_FILETYPE: c_int = 3;
 pub(super) const HEIF_ERROR_MEMORY_ALLOCATION_ERROR: c_int = 6;
 /// `heif_suberror_Security_limit_exceeded`.
 pub(super) const HEIF_SUBERROR_SECURITY_LIMIT_EXCEEDED: c_int = 1000;
+
+/// `heif_compression_HEVC`.
+pub(super) const HEIF_COMPRESSION_HEVC: c_int = 1;
 
 /// `heif_colorspace_RGB`.
 pub(super) const HEIF_COLORSPACE_RGB: c_int = 1;
@@ -91,6 +96,8 @@ pub(super) struct HeifColorProfileNclx {
 }
 
 type HeifInitFn = unsafe extern "C" fn(*mut c_void) -> RawHeifError;
+type HeifDeinitFn = unsafe extern "C" fn();
+type HaveDecoderForFormatFn = unsafe extern "C" fn(c_int) -> c_int;
 type ContextAllocFn = unsafe extern "C" fn() -> *mut HeifContext;
 type ContextFreeFn = unsafe extern "C" fn(*mut HeifContext);
 type ContextReadFromMemoryFn =
@@ -120,8 +127,12 @@ type ImageChannelIntFn = unsafe extern "C" fn(*const HeifImage, c_int) -> c_int;
 type ImageGetPlaneReadonlyFn =
     unsafe extern "C" fn(*const HeifImage, c_int, *mut c_int) -> *const u8;
 
-/// Resolved `libheif` 1.x function table backed by a process-resident shared library handle.
+/// Resolved `libheif` 1.x function table backed by a releasable dynamic library handle.
 pub(super) struct LibHeif {
+    handle: *mut c_void,
+    initialized: bool,
+    deinit: Option<HeifDeinitFn>,
+    pub(super) have_decoder_for_format: HaveDecoderForFormatFn,
     pub(super) context_alloc: ContextAllocFn,
     pub(super) context_free: ContextFreeFn,
     pub(super) context_read_without_copy: Option<ContextReadFromMemoryFn>,
@@ -148,11 +159,68 @@ pub(super) struct LibHeif {
     pub(super) image_get_plane_readonly: ImageGetPlaneReadonlyFn,
 }
 
-// SAFETY: `LibHeif` holds only plain C function pointers resolved from a resident shared library
-// handle that stays loaded for the process lifetime.
+impl LibHeif {
+    /// Whether [`release`] can unload this handle without leaving `libheif`'s `heif_init`
+    /// reference count unbalanced.
+    fn can_release(&self) -> bool {
+        !self.initialized || self.deinit.is_some()
+    }
+}
+
+impl Drop for LibHeif {
+    fn drop(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        if self.initialized {
+            let Some(deinit) = self.deinit else {
+                // `heif_init` succeeded without a matching `heif_deinit`; keep the library
+                // resident rather than unloading with an unbalanced init refcount.
+                return;
+            };
+            // SAFETY: `heif_init(NULL)` succeeded when `self` was created and exclusive
+            // ownership (`RwLockWriteGuard` in `release` or unshared owner) guarantees no
+            // concurrent `libheif` calls are in flight.
+            unsafe { deinit() };
+        }
+        // SAFETY: `self.handle` was returned non-null by `dlopen` / `LoadLibraryW` and no
+        // resolved function pointers from `self` remain reachable once `self` drops.
+        unsafe { close_library(self.handle) };
+    }
+}
+
+// SAFETY: `LibHeif` owns a dynamic library handle (`dlopen` / `LoadLibraryW`) and plain C function
+// pointers resolved from it; ownership can move across threads and closing happens only under
+// exclusive access when no borrows exist.
 unsafe impl Send for LibHeif {}
-// SAFETY: `LibHeif` is immutable and every `heif_context` is created and used per decode call.
+// SAFETY: `LibHeif` is immutable while shared under `RwLockReadGuard`, and every `heif_context` is
+// created and used independently per decode call.
 unsafe impl Sync for LibHeif {}
+
+enum LibState {
+    Unloaded,
+    Loaded(LibHeif),
+    Failed(HeifError),
+}
+
+static LIBHEIF: RwLock<LibState> = RwLock::new(LibState::Unloaded);
+
+/// Read-locked guard pinning the loaded `libheif` function table for the duration of a decode or
+/// capability check so [`release`] cannot unload the dynamic library while symbols are in use.
+pub(super) struct LibGuard(RwLockReadGuard<'static, LibState>);
+
+impl Deref for LibGuard {
+    type Target = LibHeif;
+
+    fn deref(&self) -> &Self::Target {
+        match &*self.0 {
+            LibState::Loaded(lib) => lib,
+            LibState::Unloaded | LibState::Failed(_) => {
+                unreachable!("LibGuard is constructed only while LibState::Loaded is held")
+            }
+        }
+    }
+}
 
 /// Extracts a safe owned Rust message from a `libheif` error struct.
 pub(super) fn error_message(err: RawHeifError) -> String {
@@ -182,13 +250,89 @@ pub(super) fn map_error(err: RawHeifError) -> HeifError {
     }
 }
 
-/// Loads `libheif` once per process and returns the resolved function table.
-pub(super) fn load() -> Result<&'static LibHeif, HeifError> {
-    static LIBHEIF: OnceLock<Result<LibHeif, HeifError>> = OnceLock::new();
-    LIBHEIF
-        .get_or_init(|| try_load_from_names(DEFAULT_CANDIDATES))
-        .as_ref()
-        .map_err(Clone::clone)
+/// Loads `libheif` on demand (reusing the resident handle when already loaded) and returns a read
+/// guard keeping the library pinned until dropped.
+pub(super) fn load() -> Result<LibGuard, HeifError> {
+    loop {
+        {
+            let guard = LIBHEIF.read().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                LibState::Loaded(_) => return Ok(LibGuard(guard)),
+                LibState::Failed(err) => return Err(err.clone()),
+                LibState::Unloaded => {}
+            }
+        }
+        let mut guard = LIBHEIF.write().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            LibState::Loaded(_) => {}
+            LibState::Failed(err) => return Err(err.clone()),
+            LibState::Unloaded => match try_load_from_names(DEFAULT_CANDIDATES) {
+                Ok(lib) => *guard = LibState::Loaded(lib),
+                Err(err) => {
+                    *guard = LibState::Failed(err.clone());
+                    return Err(err);
+                }
+            },
+        }
+    }
+}
+
+/// Non-blocking unload of `libheif` when no decode or probe currently holds a read lock.
+///
+/// Returns `false` without unloading if `heif_init` succeeded without a matching `heif_deinit`
+/// symbol, so `libheif`'s internal initialization reference count is never left unbalanced.
+pub(super) fn release() -> bool {
+    let mut guard = match LIBHEIF.try_write() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+    match &*guard {
+        LibState::Loaded(lib) if lib.can_release() => {}
+        _ => return false,
+    }
+    let prev = std::mem::replace(&mut *guard, LibState::Unloaded);
+    // Drop under the write lock so `heif_deinit` + `dlclose`/`FreeLibrary` cannot race with a
+    // concurrent `load()`.
+    drop(prev);
+    true
+}
+
+/// Probes whether system `libheif` can load and has an HEVC decoder plugin, caching the boolean
+/// result in an `AtomicU8` so subsequent calls take a single atomic load without re-`dlopen`ing
+/// `libheif`, even after [`release`]. Cold initialization is serialized by a lightweight mutex so
+/// concurrent first calls cannot race with [`release`] and reopen `libheif` after caching.
+pub(super) fn hevc_decoder_available() -> bool {
+    const UNKNOWN: u8 = 0;
+    const UNAVAILABLE: u8 = 1;
+    const AVAILABLE: u8 = 2;
+
+    static CACHE: AtomicU8 = AtomicU8::new(UNKNOWN);
+    static PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+    match CACHE.load(Ordering::Acquire) {
+        AVAILABLE => return true,
+        UNAVAILABLE => return false,
+        _ => {}
+    }
+
+    let _probe_guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match CACHE.load(Ordering::Acquire) {
+        AVAILABLE => return true,
+        UNAVAILABLE => return false,
+        _ => {}
+    }
+
+    let available = match load() {
+        Ok(lib) => {
+            // SAFETY: `lib` holds a read lock on the loaded `libheif` handle and
+            // `HEIF_COMPRESSION_HEVC` (`1`) is a valid `heif_compression_format` enumerator.
+            unsafe { (lib.have_decoder_for_format)(HEIF_COMPRESSION_HEVC) != 0 }
+        }
+        Err(_) => false,
+    };
+    CACHE.store(if available { AVAILABLE } else { UNAVAILABLE }, Ordering::Release);
+    available
 }
 
 #[cfg(all(unix, target_os = "macos"))]
@@ -209,10 +353,17 @@ const DEFAULT_CANDIDATES: &[&str] = &["heif.dll", "libheif.dll", "libheif-1.dll"
 ///
 /// # Safety
 /// `handle` must be a live non-null dynamic library handle (`dlopen` on Unix, `LoadLibraryW` on
-/// Windows) that remains open for the process lifetime if this function returns `Ok`.
+/// Windows). Ownership of `handle` transfers to the returned [`LibHeif`] on `Ok`; on `Err` the
+/// caller remains responsible for closing `handle`.
 unsafe fn resolve_table(handle: *mut c_void) -> Result<LibHeif, String> {
     // SAFETY: Caller guarantees `handle` is live; each signature matches `libheif/heif.h` 1.x ABI.
     let init: Option<HeifInitFn> = unsafe { sym_opt(handle, c"heif_init") };
+    let deinit: Option<HeifDeinitFn> = if init.is_some() {
+        // SAFETY: Caller guarantees `handle` is live and `heif_deinit` matches `libheif/heif.h` 1.x C ABI.
+        unsafe { sym_opt(handle, c"heif_deinit") }
+    } else {
+        None
+    };
     // SAFETY: Each symbol signature matches `libheif/heif.h` 1.x C ABI.
     let context_read_without_copy: Option<ContextReadFromMemoryFn> =
         unsafe { sym_opt(handle, c"heif_context_read_from_memory_without_copy") };
@@ -224,8 +375,12 @@ unsafe fn resolve_table(handle: *mut c_void) -> Result<LibHeif, String> {
     }
 
     // SAFETY: Every required and optional symbol signature below matches `libheif/heif.h` 1.x ABI.
-    let table = unsafe {
+    let mut table = unsafe {
         LibHeif {
+            handle: ptr::null_mut(),
+            initialized: false,
+            deinit: None,
+            have_decoder_for_format: sym_req(handle, c"heif_have_decoder_for_format")?,
             context_alloc: sym_req(handle, c"heif_context_alloc")?,
             context_free: sym_req(handle, c"heif_context_free")?,
             context_read_without_copy,
@@ -277,14 +432,28 @@ unsafe fn resolve_table(handle: *mut c_void) -> Result<LibHeif, String> {
         }
     };
 
+    let mut initialized = false;
     if let Some(heif_init) = init {
         // SAFETY: `heif_init(NULL)` initializes libheif's modular decoder plugins once on load.
         let err = unsafe { heif_init(ptr::null_mut()) };
         if err.code != HEIF_ERROR_OK {
             return Err(format!("heif_init failed: {}", error_message(err)));
         }
+        initialized = true;
     }
+    table.initialized = initialized;
+    table.deinit = deinit;
+    table.handle = handle;
     Ok(table)
+}
+
+#[cfg(unix)]
+unsafe fn close_library(handle: *mut c_void) {
+    // SAFETY: Caller guarantees `handle` is a live non-null handle returned by `dlopen` and no
+    // symbols resolved from it remain in use.
+    unsafe {
+        libc::dlclose(handle);
+    }
 }
 
 #[cfg(unix)]
@@ -298,13 +467,13 @@ pub(super) fn try_load_from_names(candidates: &[&CStr]) -> Result<LibHeif, HeifE
             last_err = format!("{}: {}", soname.to_string_lossy(), last_dlerror());
             continue;
         }
-        // SAFETY: `handle` is non-null from `dlopen`; closed below on error or kept resident on Ok.
+        // SAFETY: `handle` is non-null from `dlopen`; closed below on error or owned by `LibHeif` on Ok.
         match unsafe { resolve_table(handle) } {
             Ok(table) => return Ok(table),
             Err(err) => {
                 // SAFETY: `handle` came from `dlopen` above and no symbols from it are retained.
                 unsafe {
-                    libc::dlclose(handle);
+                    close_library(handle);
                 }
                 last_err = format!("{}: {err}", soname.to_string_lossy());
             }
@@ -358,6 +527,15 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
+unsafe fn close_library(handle: *mut c_void) {
+    // SAFETY: Caller guarantees `handle` is a live non-null `HMODULE` returned by `LoadLibraryW`
+    // and no symbols resolved from it remain in use.
+    unsafe {
+        FreeLibrary(handle);
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn try_load_from_names(candidates: &[&str]) -> Result<LibHeif, HeifError> {
     let mut last_err = String::new();
     for &dll in candidates {
@@ -368,13 +546,13 @@ pub(super) fn try_load_from_names(candidates: &[&str]) -> Result<LibHeif, HeifEr
             last_err = format!("{dll}: library not found");
             continue;
         }
-        // SAFETY: `handle` is non-null from `LoadLibraryW`; freed below on error or kept resident on Ok.
+        // SAFETY: `handle` is non-null from `LoadLibraryW`; freed below on error or owned by `LibHeif` on Ok.
         match unsafe { resolve_table(handle) } {
             Ok(table) => return Ok(table),
             Err(err) => {
                 // SAFETY: `handle` came from `LoadLibraryW` above and no symbols from it are retained.
                 unsafe {
-                    FreeLibrary(handle);
+                    close_library(handle);
                 }
                 last_err = format!("{dll}: {err}");
             }

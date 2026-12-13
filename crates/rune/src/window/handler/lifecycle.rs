@@ -94,7 +94,7 @@ impl Windows {
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
             this.network_watch.sync(&this.hosts, &this.proxy);
-            this.clock_watch.start(&this.proxy);
+            this.clock_watch.sync(&mut this.hosts, &this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -201,6 +201,7 @@ impl Windows {
                 if let Some(status) = this.network_watch.latest() {
                     this.network_status(event_loop, status);
                 }
+                this.clock_watch.sync(&mut this.hosts, &this.proxy);
             }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);
@@ -209,31 +210,33 @@ impl Windows {
                 this.cleanup(event_loop);
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) =
+            let (primary_watch, primary_pending, drop_watch, drop_pending) =
                 if wayland && !event_loop.exiting() {
                     let pw = crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
                     let pp = pw && crate::platform::wayland::primary_selection::wire::has_pending_events();
-                    let cw = crate::platform::wayland::drop::needs_clipboard_wake();
-                    let cp = cw && crate::platform::wayland::drop::has_pending_clipboard_events();
-                    (pw, pp, cw, cp)
+                    let dw = crate::platform::wayland::drop::needs_wayland_wake();
+                    let dp = crate::platform::wayland::drop::has_pending_wayland_events();
+                    (pw, pp, dw, dp)
                 } else {
                     (false, false, false, false)
                 };
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) = (false, false, false, false);
+            let (primary_watch, primary_pending, drop_watch, drop_pending) = (false, false, false, false);
             let has_display_watch = wayland
                 && !event_loop.exiting()
                 && (display_queue::has_watches()
                     || this.display_watch.needs_wayland_wake()
                     || this.session_lock.needs_wayland_wake()
                     || primary_watch
-                    || clipboard_watch);
-            let has_pending_display = has_display_watch
-                && (display_queue::has_pending()
-                    || this.display_watch.has_pending_wayland_events()
-                    || this.session_lock.has_pending_wayland_events()
-                    || primary_pending
-                    || clipboard_pending);
+                    || drop_watch);
+            let has_pending_display = wayland
+                && !event_loop.exiting()
+                && (drop_pending
+                    || (has_display_watch
+                        && (display_queue::has_pending()
+                            || this.display_watch.has_pending_wayland_events()
+                            || this.session_lock.has_pending_wayland_events()
+                            || primary_pending)));
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync

@@ -157,7 +157,7 @@ pub(crate) struct CxCore {
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
     pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
     pub(super) network_status_read: std::cell::Cell<bool>,
-    pub(super) clock_generation: Rc<std::cell::Cell<u64>>,
+    pub(super) clock_generation: Rc<std::cell::Cell<u64>>, pub(super) clock_generation_read: std::cell::Cell<bool>,
     pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(super) wall_wake: std::cell::Cell<Option<i128>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
@@ -238,7 +238,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read),
         ] {
             dst.set(dst.get() || src.get());
         }

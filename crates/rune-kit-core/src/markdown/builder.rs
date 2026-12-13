@@ -188,12 +188,12 @@ impl Markdown {
         /// the text is whole. Pair with [`Self::streaming_motion`]`(false)` to keep this structural
         /// streaming behaviour without visual motion or transitions.
         [set] streaming(on: bool) => streaming;
-        /// Windows large GFM tables (`> 32` body rows) inside an enclosing vertical scroll
-        /// viewport via [`El::virtual_rows_erased`] so only visible rows plus overscan are built
-        /// and laid out (`false` by default). Keeps the header row mounted at the top of the table
-        /// frame above the virtualized body (scrolling with the enclosing document), preserves
-        /// independent horizontal table scrolling and cross-row selection/copy, and appends
-        /// streaming rows in `O(1)` without clearing measured row heights.
+        /// Windows large GFM tables (`> 32` body rows) and long top-level block sequences (`> 32`
+        /// blocks) inside an enclosing vertical scroll viewport via [`El::virtual_rows_erased`] so
+        /// only visible blocks/rows plus overscan are built and laid out (`false` by default).
+        /// Keeps table headers mounted above virtualized bodies, preserves independent horizontal
+        /// table scrolling and full-document selection/copy across unmounted blocks and table rows,
+        /// and appends streaming blocks/rows in `O(1)` without clearing measured heights.
         [set] windowed(on: bool) => windowed;
         /// Keeps GFM task list checkboxes read-only (unfocusable and unpressable), even when an
         /// [`Self::on_task`] or [`Self::on_task_tx`] handler was set.

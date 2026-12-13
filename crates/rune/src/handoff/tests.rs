@@ -78,6 +78,28 @@ fn stage_warm_trigger_predicates_match_platform_contracts() {
         Some(OsStr::new("only"))
     ));
     assert!(!stage_warm::should_warm_linux_gpu(false, None));
+
+    assert!(stage_warm::should_exit_after_appimage_install(one));
+    assert!(stage_warm::should_exit_after_appimage_install(Some(
+        OsStr::new("true")
+    )));
+    assert!(!stage_warm::should_exit_after_appimage_install(zero));
+    assert!(!stage_warm::should_exit_after_appimage_install(Some(
+        OsStr::new("false")
+    )));
+    assert!(!stage_warm::should_exit_after_appimage_install(None));
+
+    // Verify granular phase exports remain available on all targets.
+    let _: unsafe fn(Option<&str>) = enter_main;
+    let _: fn() = enter_if_not_yet;
+    let _: fn(Option<&str>) = enter_if_not_yet_with_legacy;
+    let _: unsafe fn(Handoff<'static>) = Handoff::init_scrubbing;
+    let _: fn() = shed_pca_compat_layers;
+    let _: fn() = leave_install_folder;
+    let _: fn(Option<&str>) = stage_warm_macos_if_asked;
+    let _: fn(&str) = stage_warm_linux_on_version_if_asked;
+    let _: fn() = exit_after_appimage_install_if_asked;
+    let _: fn() -> Option<&'static Path> = ready_dir_cached;
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -159,6 +181,27 @@ mod subprocess_stage_warm_tests {
             assert!(
                 stdout.ends_with("rune-test-app 1.2.3 (dev)\n"),
                 "{env_key}: nothing must be written to fd 1 after banner flush: {stdout:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_exit_after_appimage_install_exits_zero() {
+        if rune_core::env::var(CHILD_MODE).as_deref() == Some("appimage_exit") {
+            exit_after_appimage_install_if_asked();
+            std::process::exit(99);
+        }
+        for val in ["1", "true"] {
+            let output = spawn_self(
+                "handoff::tests::subprocess_stage_warm_tests::linux_exit_after_appimage_install_exits_zero",
+                "appimage_exit",
+                &[("APPIMAGE_EXIT_AFTER_INSTALL", val)],
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "APPIMAGE_EXIT_AFTER_INSTALL={val} must exit 0"
             );
         }
     }

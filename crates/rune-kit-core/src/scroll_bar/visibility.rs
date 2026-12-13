@@ -10,8 +10,6 @@ use std::time::Duration;
 
 use rune::machine::Effects;
 
-/// How long after a pulse's hold its fade-out has run.
-pub(super) const FADE_TAIL: f64 = 0.35;
 /// How long a length glide runs, through which the scrolls that follow it (a feed keeping to its
 /// end) glide too rather than cutting it short.
 const GLIDE_SPAN: f64 = 0.5;
@@ -34,8 +32,8 @@ pub(super) enum BarState {
 pub(super) enum Phase {
     /// Faded out at rest.
     Hidden,
-    /// A scroll's fade: up until `until`, its hold and fade over.
-    Pulsing { until: f64 },
+    /// A scroll's fade: holds at full opacity until `hold_until`, then fades out until `until`.
+    Pulsing { hold_until: f64, until: f64 },
     /// Held up by the pointer or a press, until both let it go.
     Held,
     /// Held up by the pointer or a press while a recent scroll's hold lasts until `hold_until`
@@ -66,6 +64,7 @@ pub(super) struct Follow {
     pub revealed: bool,
     pub now: f64,
     pub hold: Duration,
+    pub fade_tail: f64,
 }
 
 /// Something that can change what a bar shows.
@@ -76,7 +75,7 @@ pub(super) enum Event {
     /// Something holds an overlay bar up: the pointer at its edge or over its target, or a press.
     Hold,
     /// Nothing holds it any more: it fades, or drops at once where the whole area reveals it.
-    LetGo { pressed: bool, revealed: bool, area_reveals: bool, now: f64, hold: Duration },
+    LetGo { pressed: bool, revealed: bool, area_reveals: bool, now: f64, hold: Duration, fade_tail: f64 },
 }
 
 /// What a step asks the bar to do.
@@ -123,7 +122,7 @@ impl BarState {
     #[cfg(test)]
     pub(super) fn pulse_until(self) -> f64 {
         match self {
-            Self::Overlay { phase: Phase::Pulsing { until }, .. } => until,
+            Self::Overlay { phase: Phase::Pulsing { until, .. }, .. } => until,
             Self::Overlay { phase: Phase::Held | Phase::HeldScrolled { .. }, .. } => f64::INFINITY,
             _ => -1.0,
         }
@@ -141,7 +140,7 @@ impl Phase {
     fn visible(self, now: f64) -> bool {
         match self {
             Self::Hidden => false,
-            Self::Pulsing { until } => now < until,
+            Self::Pulsing { until, .. } => now < until,
             Self::Held | Self::HeldScrolled { .. } => true,
         }
     }
@@ -152,21 +151,29 @@ pub(super) fn step(state: &mut BarState, event: Event) -> Effects<Effect> {
     match event {
         Event::Follow(f) => follow(state, f),
         Event::Hold => hold(state),
-        Event::LetGo { pressed, revealed, area_reveals, now, hold } => {
+        Event::LetGo { pressed, revealed, area_reveals, now, hold, fade_tail } => {
             let BarState::Overlay { phase: prev_phase, glide } = *state else { return Effects::none() };
             if pressed || revealed {
                 return Effects::none();
             }
+            let fade_tail = if fade_tail.is_finite() { fade_tail.max(0.0) } else { 0.0 };
             let (phase, opacity) = if area_reveals {
                 match prev_phase {
                     Phase::HeldScrolled { hold_until } if now < hold_until => {
                         let remaining = Duration::from_secs_f64((hold_until - now).max(0.0));
-                        (Phase::Pulsing { until: hold_until + FADE_TAIL }, Opacity::Pulse { hold: remaining })
+                        (
+                            Phase::Pulsing { hold_until, until: hold_until + fade_tail },
+                            Opacity::Pulse { hold: remaining },
+                        )
                     }
                     _ => (Phase::Hidden, Opacity::Set(0.0)),
                 }
             } else {
-                (Phase::Pulsing { until: now + (hold.as_secs_f64() + FADE_TAIL) }, Opacity::Pulse { hold })
+                let hold_secs = hold.as_secs_f64();
+                (
+                    Phase::Pulsing { hold_until: now + hold_secs, until: now + (hold_secs + fade_tail) },
+                    Opacity::Pulse { hold },
+                )
             };
             *state = BarState::Overlay { phase, glide };
             Effects::one(Effect::Opacity(opacity))
@@ -179,7 +186,7 @@ fn hold(state: &mut BarState) -> Effects<Effect> {
     match *state {
         BarState::Overlay { phase, glide } => {
             let next = match phase {
-                Phase::Pulsing { until } => Phase::HeldScrolled { hold_until: until - FADE_TAIL },
+                Phase::Pulsing { hold_until, .. } => Phase::HeldScrolled { hold_until },
                 Phase::HeldScrolled { hold_until } => Phase::HeldScrolled { hold_until },
                 Phase::Hidden | Phase::Held => Phase::Held,
             };
@@ -232,8 +239,8 @@ fn follow(state: &mut BarState, f: Follow) -> Effects<Effect> {
                 BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, .. } if f.now < hold_until => {
                     Phase::HeldScrolled { hold_until }
                 }
-                BarState::Overlay { phase: Phase::Pulsing { until }, .. } if f.now < until - FADE_TAIL => {
-                    Phase::HeldScrolled { hold_until: until - FADE_TAIL }
+                BarState::Overlay { phase: Phase::Pulsing { hold_until, .. }, .. } if f.now < hold_until => {
+                    Phase::HeldScrolled { hold_until }
                 }
                 _ => Phase::Held,
             }
@@ -243,7 +250,14 @@ fn follow(state: &mut BarState, f: Follow) -> Effects<Effect> {
         return effects;
     }
 
-    let pulse = |f: &Follow| (Phase::Pulsing { until: f.now + (f.hold.as_secs_f64() + FADE_TAIL) }, Some(Opacity::Pulse { hold: f.hold }));
+    let pulse = |f: &Follow| {
+        let hold_secs = f.hold.as_secs_f64();
+        let fade_tail = if f.fade_tail.is_finite() { f.fade_tail.max(0.0) } else { 0.0 };
+        (
+            Phase::Pulsing { hold_until: f.now + hold_secs, until: f.now + (hold_secs + fade_tail) },
+            Some(Opacity::Pulse { hold: f.hold }),
+        )
+    };
     let (phase, opacity) = match prev {
         BarState::Always { .. } => {
             if f.scrolled && !f.instant {

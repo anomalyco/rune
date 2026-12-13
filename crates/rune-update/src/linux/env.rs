@@ -210,6 +210,9 @@ fn matches_legacy_scrub(key: &str, legacy_prefix: Option<&str>) -> bool {
     else {
         return false;
     };
+    if super::detect::derive_legacy_stage_warm_env(Some(prefix)).as_deref() == Some(key) {
+        return true;
+    }
     let Some(rest) = key.strip_prefix(prefix).and_then(|s| s.strip_prefix('_')) else {
         return false;
     };
@@ -375,6 +378,72 @@ impl super::LinuxUpdateConfig {
         }
     }
 
+    /// Applies any explicitly set `RUNE_UPDATE_*` environment overrides onto `self` while
+    /// preserving compiled-in host configuration for unset variables (so `v1 -> v2` handoffs
+    /// inherit 100% of host settings and `v2 -> v2` honors explicit env overrides).
+    pub fn merge_supervisor_env(&mut self, fallback_bin_name: &str) {
+        self.merge_supervisor_env_with(fallback_bin_name, rune_core::env::var);
+    }
+
+    /// Same as [`Self::merge_supervisor_env`] using an injected environment lookup closure.
+    pub fn merge_supervisor_env_with(
+        &mut self,
+        fallback_bin_name: &str,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) {
+        if let Some(app_name) = get_env("RUNE_UPDATE_APP_NAME").filter(|s| !s.is_empty()) {
+            self.updater.app_name = app_name;
+        }
+        if let Some(legacy) = get_env("RUNE_UPDATE_LEGACY_PREFIX").filter(|s| !s.is_empty()) {
+            self.updater.legacy_env_prefix = Some(legacy);
+        }
+        if let Some(raw) = get_env("RUNE_UPDATE_GUI_EXES") {
+            self.updater.gui_exe_names = split_colon(&raw);
+        }
+        if let Some(raw) = get_env("RUNE_UPDATE_EXCLUDED_SIBLINGS") {
+            self.updater.excluded_sibling_binaries = split_colon(&raw);
+        }
+        if let Some(pkg) = get_env("RUNE_UPDATE_PACKAGE_NAME").filter(|s| !s.is_empty()) {
+            self.package_name = pkg;
+        } else if self.package_name.is_empty() && !fallback_bin_name.is_empty() {
+            self.package_name = fallback_bin_name.to_owned();
+        }
+        if let Some(wm) = get_env("RUNE_UPDATE_WM_CLASS").filter(|s| !s.is_empty()) {
+            self.wm_class = wm;
+        }
+        if let Some(scheme) = get_env("RUNE_UPDATE_URL_SCHEME").filter(|s| !s.is_empty()) {
+            self.url_scheme = scheme;
+        }
+        if let Some(p) = get_env("RUNE_UPDATE_STAGE_ROOT_PREFIX").filter(|s| !s.is_empty()) {
+            self.stage_root_prefix = p;
+        }
+        if let Some(raw) = get_env("RUNE_UPDATE_LEGACY_STAGE_ROOTS") {
+            self.legacy_stage_root_prefixes = split_colon(&raw);
+        }
+        if let Some(m) = get_env("RUNE_UPDATE_MANAGED_MARKER").filter(|s| !s.is_empty()) {
+            self.managed_desktop_marker = m;
+        }
+        if let Some(raw) = get_env("RUNE_UPDATE_LEGACY_MARKERS") {
+            self.legacy_desktop_markers = raw
+                .split('\x1f')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(k) = get_env("RUNE_UPDATE_DESKTOP_PREFIX_KEY").filter(|s| !s.is_empty()) {
+            self.desktop_prefix_key = k;
+        }
+        if let Some(raw) = get_env("RUNE_UPDATE_LEGACY_PREFIX_KEYS") {
+            self.legacy_desktop_prefix_keys = split_colon(&raw);
+        }
+        if let Some(raw) = get_env("RUNE_UPDATE_PREWARM_FILES") {
+            self.prewarm_data_files = split_colon(&raw);
+        }
+        if let Some(inner) = get_env("RUNE_UPDATE_APPIMAGE_INNER_BIN").filter(|s| !s.is_empty()) {
+            self.appimage_inner_bin = Some(inner);
+        }
+    }
+
     /// Reconstructs supervisor metadata from `RUNE_UPDATE_*` env vars (falling back cleanly when
     /// invoked by a `v1` parent that set none of them).
     pub(crate) fn from_supervisor_env(fallback_bin_name: &str) -> Self {
@@ -387,69 +456,12 @@ impl super::LinuxUpdateConfig {
                     fallback_bin_name.to_owned()
                 }
             });
-        let mut updater = UpdaterConfig::new(app_name, "0.0.0");
-        if let Some(legacy) =
-            rune_core::env::var("RUNE_UPDATE_LEGACY_PREFIX").filter(|s| !s.is_empty())
-        {
-            updater.legacy_env_prefix = Some(legacy);
-        }
-        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_GUI_EXES") {
-            updater.gui_exe_names = split_colon(&raw);
-        }
-        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_EXCLUDED_SIBLINGS") {
-            updater.excluded_sibling_binaries = split_colon(&raw);
-        }
-
+        let updater = UpdaterConfig::new(app_name, "0.0.0");
         let mut cfg = Self::from_updater(&updater);
-        if let Some(pkg) = rune_core::env::var("RUNE_UPDATE_PACKAGE_NAME").filter(|s| !s.is_empty())
-        {
-            cfg.package_name = pkg;
-        } else if !fallback_bin_name.is_empty() {
+        if !fallback_bin_name.is_empty() {
             cfg.package_name = fallback_bin_name.to_owned();
         }
-        if let Some(wm) = rune_core::env::var("RUNE_UPDATE_WM_CLASS").filter(|s| !s.is_empty()) {
-            cfg.wm_class = wm;
-        }
-        if let Some(scheme) =
-            rune_core::env::var("RUNE_UPDATE_URL_SCHEME").filter(|s| !s.is_empty())
-        {
-            cfg.url_scheme = scheme;
-        }
-        if let Some(p) =
-            rune_core::env::var("RUNE_UPDATE_STAGE_ROOT_PREFIX").filter(|s| !s.is_empty())
-        {
-            cfg.stage_root_prefix = p;
-        }
-        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_LEGACY_STAGE_ROOTS") {
-            cfg.legacy_stage_root_prefixes = split_colon(&raw);
-        }
-        if let Some(m) = rune_core::env::var("RUNE_UPDATE_MANAGED_MARKER").filter(|s| !s.is_empty())
-        {
-            cfg.managed_desktop_marker = m;
-        }
-        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_LEGACY_MARKERS") {
-            cfg.legacy_desktop_markers = raw
-                .split('\x1f')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-        }
-        if let Some(k) =
-            rune_core::env::var("RUNE_UPDATE_DESKTOP_PREFIX_KEY").filter(|s| !s.is_empty())
-        {
-            cfg.desktop_prefix_key = k;
-        }
-        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_LEGACY_PREFIX_KEYS") {
-            cfg.legacy_desktop_prefix_keys = split_colon(&raw);
-        }
-        if let Some(raw) = rune_core::env::var("RUNE_UPDATE_PREWARM_FILES") {
-            cfg.prewarm_data_files = split_colon(&raw);
-        }
-        if let Some(inner) =
-            rune_core::env::var("RUNE_UPDATE_APPIMAGE_INNER_BIN").filter(|s| !s.is_empty())
-        {
-            cfg.appimage_inner_bin = Some(inner);
-        }
+        cfg.merge_supervisor_env(fallback_bin_name);
         cfg
     }
 }

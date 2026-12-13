@@ -10,6 +10,21 @@ use super::super::{Block, Dialect, InputTransform};
 use super::{PARSES, REPARSED_BLOCKS};
 use super::{Meta, Parsed, bytes, deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def, table_tail};
 
+#[cfg(test)]
+thread_local! {
+    static BLOCK_EXTEND_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn reset_block_extend_clones() {
+    BLOCK_EXTEND_CLONES.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn block_extend_clones() -> usize {
+    BLOCK_EXTEND_CLONES.with(std::cell::Cell::get)
+}
+
 pub(super) enum ExtendPlan {
     DeepTail {
         base_len: usize,
@@ -277,15 +292,25 @@ pub(super) fn extend_owned(
     } = base;
 
     let (blocks, blocks_cloned, dropped_blocks_bytes) = splice_counted(blocks_rc, cut.blocks, tail, bytes::block_heap_bytes);
-    let (mut meta, _) = rc_into_vec(meta_rc);
+    let (mut meta, meta_cloned) = rc_into_vec(meta_rc);
     let dropped_meta_bytes: usize = meta[cut.blocks..].iter().map(|p| p.heap_bytes()).sum();
     meta.truncate(cut.blocks);
     meta.extend(tail_meta);
     meta_bytes = meta_bytes.saturating_sub(dropped_meta_bytes) + added_meta_bytes;
     let (sources, sources_cloned, dropped_sources_bytes) = splice_counted(sources_rc, cut.sources, tail_sources, bytes::source_heap_bytes);
-    let tasks = splice_vec(tasks_rc, cut.tasks, tail_tasks);
-    let starts = splice_vec(starts_rc, cut.blocks, tail_starts);
+    let (mut tasks, tasks_cloned) = rc_into_vec(tasks_rc);
+    tasks.truncate(cut.tasks);
+    tasks.extend(tail_tasks);
+    let (mut starts, starts_cloned) = rc_into_vec(starts_rc);
+    starts.truncate(cut.blocks);
+    starts.extend(tail_starts);
     let (maps, maps_cloned, dropped_maps_bytes) = splice_counted(maps_rc, cut.blocks, shifted_maps, bytes::block_map_heap_bytes);
+    #[cfg(test)]
+    if blocks_cloned || meta_cloned || sources_cloned || tasks_cloned || starts_cloned || maps_cloned {
+        BLOCK_EXTEND_CLONES.with(|n| n.set(n.get() + 1));
+    }
+    #[cfg(not(test))]
+    let _ = (meta_cloned, tasks_cloned, starts_cloned);
     if blocks_cloned || sources_cloned || maps_cloned {
         ast_bytes = bytes::doc_ast_bytes(&blocks, &maps, &sources);
     } else {

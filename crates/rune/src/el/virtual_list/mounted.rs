@@ -185,6 +185,9 @@ impl VirtualList {
         if pinned {
             full_start = self.pinned_window_start(full_start, full_end);
         }
+        const PACED_TAIL_ROWS: usize = 6;
+        let continuing_fill = self.overscan_fill != OverscanFill::Settled;
+        let mut scroll_fill = false;
         let (mut start, mut end) = match budget {
             SelectBudget::Scroll(shown) if !pinned => {
                 let rows = self.row_count();
@@ -197,11 +200,16 @@ impl VirtualList {
                         first_k < self.keys.len() && !shown.contains(self.keys[first_k].as_str())
                     });
                 let buffer_floor = vp * f64::from((self.overscan_vp() * 0.5).min(1.0));
-                let low_buffer = (full_start < cur.start
-                    && (offset - (pad + self.row_end(cur.start.min(rows)))) < buffer_floor)
-                    || (cur.end < full_end
-                        && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor);
-                let cap = if uncovered || low_buffer { INDEXED_BUDGET } else { INDEXED_PACED_BUDGET };
+                let low_buffer = buffer_floor > 0.0
+                    && ((full_start < cur.start
+                        && (offset - (pad + self.row_end(cur.start.min(rows)))) < buffer_floor)
+                        || (cur.end < full_end
+                            && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor));
+                let heavy_tail = continuing_fill
+                    && (cur.start.saturating_sub(full_start) > PACED_TAIL_ROWS
+                        || full_end.saturating_sub(cur.end) > PACED_TAIL_ROWS);
+                scroll_fill = uncovered || low_buffer;
+                let cap = if scroll_fill || heavy_tail { INDEXED_BUDGET } else { INDEXED_PACED_BUDGET };
                 let budget_px = vp * f64::from(cap.min(self.overscan_vp()));
                 self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
             }
@@ -247,10 +255,8 @@ impl VirtualList {
         self.anchor = if disable { None } else { self.anchor_at(offset) };
         end = end.max(start);
         if committing {
-            let continuing_fill = self.overscan_fill != OverscanFill::Settled;
-            let in_fill = pinned
-                || matches!(budget, SelectBudget::UnpinnedFirst(_))
-                || (matches!(budget, SelectBudget::Scroll(_)) && continuing_fill);
+            let scroll_filling = matches!(budget, SelectBudget::Scroll(_)) && (continuing_fill || scroll_fill);
+            let in_fill = pinned || matches!(budget, SelectBudget::UnpinnedFirst(_)) || scroll_filling;
             let has_more = start > full_start || end < full_end;
             let can_expand = start < end && (start > 0 || (!pinned && end < self.row_count()));
             self.overscan_fill = if in_fill && has_more {
@@ -261,7 +267,7 @@ impl VirtualList {
                     SelectBudget::PinnedFirst(_)
                         | SelectBudget::PinnedFill(_)
                         | SelectBudget::UnpinnedFirst(_)
-                ) || (matches!(budget, SelectBudget::Scroll(_)) && continuing_fill))
+                ) || scroll_filling)
             {
                 OverscanFill::Verifying {
                     offset_bits: offset.to_bits(),

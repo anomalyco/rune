@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
+use super::symlink::SymlinkTracker;
 use super::unpack::safe_component;
 use super::{Error, MAX_WINDOW_LOG};
 
@@ -104,6 +105,7 @@ pub fn pack_dir_to_writer<W: Write>(
 
     let mut stats = PackStats::default();
     let mut io_buf = vec![0u8; PACK_IO_BUF_BYTES];
+    let mut symlinks = SymlinkTracker::new();
 
     let base_prefix = if let Some(root) = opts.root_prefix {
         write_entry_header(&mut encoder, &format!("{root}/"), "", 0o755, 0, b'5')?;
@@ -117,10 +119,12 @@ pub fn pack_dir_to_writer<W: Write>(
         src_dir,
         &base_prefix,
         opts,
+        &mut symlinks,
         &mut encoder,
         &mut io_buf,
         &mut stats,
     )?;
+    symlinks.validate_pack_chains(src_dir, opts.root_prefix)?;
 
     // Two 512-byte zero blocks mark POSIX tar EOF.
     let eof = [0u8; 1024];
@@ -140,6 +144,7 @@ fn walk_and_pack<W: Write>(
     dir: &Path,
     prefix: &str,
     opts: &PackOptions<'_>,
+    symlinks: &mut SymlinkTracker,
     out: &mut W,
     io_buf: &mut [u8],
     stats: &mut PackStats,
@@ -171,6 +176,7 @@ fn walk_and_pack<W: Write>(
         };
         let meta = fs::symlink_metadata(&full)
             .map_err(|e| Error::write(format!("could not stat {}", full.display()), e))?;
+        let rel_path = Path::new(&rel);
         if meta.file_type().is_symlink() {
             if !opts.symlinks {
                 return Err(Error::format(format!(
@@ -183,13 +189,16 @@ fn walk_and_pack<W: Write>(
             let Some(target_str) = target.to_str() else {
                 return Err(Error::format(format!("non-UTF-8 symlink target at {rel}")));
             };
+            symlinks.record_for_pack(rel_path, target_str, opts.root_prefix)?;
             write_entry_header(out, &rel, target_str, 0o777, 0, b'2')?;
             stats.symlinks += 1;
         } else if meta.is_dir() {
+            symlinks.check_not_under_symlink(rel_path)?;
             write_entry_header(out, &format!("{rel}/"), "", 0o755, 0, b'5')?;
             stats.dirs += 1;
-            walk_and_pack(&full, &rel, opts, out, io_buf, stats)?;
+            walk_and_pack(&full, &rel, opts, symlinks, out, io_buf, stats)?;
         } else if meta.is_file() {
+            symlinks.check_not_under_symlink(rel_path)?;
             let size = meta.len();
             let mode = normalized_file_mode(&meta);
             write_entry_header(out, &rel, "", mode, size, b'0')?;

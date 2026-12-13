@@ -122,9 +122,10 @@ fn drain_fd(fd: libc::c_int) {
 
 /// Background Linux watcher monitoring `CLOCK_REALTIME` discontinuities via `timerfd`
 /// (`TFD_TIMER_CANCEL_ON_SET`) and `/etc/localtime` changes via `inotify`. Dropping signals the
-/// `eventfd` so the worker exits immediately without blocking the UI thread.
+/// `eventfd` and joins the worker thread cleanly.
 pub(super) struct LinuxClockWatch {
     stop_fd: Arc<OwnedFd>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LinuxClockWatch {
@@ -172,7 +173,17 @@ impl LinuxClockWatch {
                 )
             });
 
-        spawned.ok().map(|_| Self { stop_fd })
+        spawned.ok().map(|thread| Self { stop_fd, thread: Some(thread) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_fd_weak(&self) -> std::sync::Weak<OwnedFd> {
+        Arc::downgrade(&self.stop_fd)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_thread(&self) -> bool {
+        self.thread.is_some()
     }
 }
 
@@ -188,6 +199,11 @@ impl Drop for LinuxClockWatch {
                 std::mem::size_of::<u64>(),
             );
             _ = written;
+        }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("rune: Linux clock watcher thread panicked");
         }
     }
 }

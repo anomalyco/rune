@@ -1,0 +1,1 @@
+- `El::stretch_bottom()` keeps a card's bottom corners on the moving edge of a growth row, including when the fold reverses before it settles. Its contents keep their layout.

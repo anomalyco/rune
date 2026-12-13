@@ -7,6 +7,7 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub const ENV_WARM_DYLIB_PREFIX: &str = "RUNE_UPDATE_WARM_DYLIB_PREFIX";
 pub const ENV_WARM_FONTS: &str = "RUNE_UPDATE_WARM_FONTS";
 /// Environment variable passing colon-separated profile data filenames to warm.
 pub const ENV_WARM_DATA_FILES: &str = "RUNE_UPDATE_WARM_DATA_FILES";
+/// Environment variable passing colon-separated env var names that disable page-cache warming.
+pub const ENV_WARM_DISABLE_ENV_VARS: &str = "RUNE_UPDATE_WARM_DISABLE_ENV_VARS";
 
 /// Parameterized page-cache prewarm configuration (zero app-specific hardcoded filenames).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,34 +50,61 @@ pub struct WarmConfig {
 impl WarmConfig {
     /// Reconstructs `WarmConfig` from `RUNE_UPDATE_WARM_*` helper environment variables.
     pub fn from_env() -> Self {
-        let split_list = |key: &str| -> Vec<String> {
-            rune_core::env::var(key)
-                .map(|v| {
-                    v.split(':')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
+        Self::default().merge_env()
+    }
+
+    /// Overlays explicit `RUNE_UPDATE_WARM_*` environment variables on top of `self`, preserving
+    /// compiled-in defaults (including `disable_env_vars`) when env vars are unset or empty.
+    pub fn merge_env(&self) -> Self {
+        self.merge_env_with(rune_core::env::var_os)
+    }
+
+    /// Pure testable variant of [`Self::merge_env`] reading environment values via `get`.
+    pub fn merge_env_with(&self, get: impl Fn(&str) -> Option<OsString>) -> Self {
+        let get_str = |key: &str| -> Option<String> { get(key)?.into_string().ok() };
+        let split_files = |key: &str| -> Option<Vec<String>> {
+            let v = get_str(key)?;
+            let items: Vec<String> = v
+                .split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
+                .map(str::to_owned)
+                .collect();
+            (!items.is_empty()).then_some(items)
         };
-        let mac_dylib_prefix = rune_core::env::var(ENV_WARM_DYLIB_PREFIX)
+        let split_env_keys = |key: &str| -> Option<Vec<String>> {
+            let v = get_str(key)?;
+            let items: Vec<String> = v
+                .split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(['=', '\0']))
+                .map(str::to_owned)
+                .collect();
+            (!items.is_empty()).then_some(items)
+        };
+        let mac_dylib_prefix = get_str(ENV_WARM_DYLIB_PREFIX)
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && !s.contains(['/', '\\']));
+            .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
+            .or_else(|| self.mac_dylib_prefix.clone());
         Self {
             mac_dylib_prefix,
-            mac_bundle_fonts: split_list(ENV_WARM_FONTS),
-            data_files: split_list(ENV_WARM_DATA_FILES),
-            disable_env_vars: Vec::new(),
+            mac_bundle_fonts: split_files(ENV_WARM_FONTS)
+                .unwrap_or_else(|| self.mac_bundle_fonts.clone()),
+            data_files: split_files(ENV_WARM_DATA_FILES).unwrap_or_else(|| self.data_files.clone()),
+            disable_env_vars: split_env_keys(ENV_WARM_DISABLE_ENV_VARS)
+                .unwrap_or_else(|| self.disable_env_vars.clone()),
         }
     }
 
     /// Returns `true` when page-cache warming is disabled via `RUNE_IMAGE_PAGES` or a configured
     /// disable environment variable (`off` or `helper-off`).
     pub fn is_disabled(&self) -> bool {
-        let is_off = |key: &str| {
-            rune_core::env::var_os(key).is_some_and(|v| v == "off" || v == "helper-off")
-        };
+        self.is_disabled_with(rune_core::env::var_os)
+    }
+
+    /// Pure testable variant of [`Self::is_disabled`] reading environment values via `get`.
+    pub fn is_disabled_with(&self, get: impl Fn(&str) -> Option<OsString>) -> bool {
+        let is_off = |key: &str| get(key).is_some_and(|v| v == "off" || v == "helper-off");
         if is_off("RUNE_IMAGE_PAGES") {
             return true;
         }
@@ -389,5 +419,8 @@ pub fn propagate_helper_env(
     }
     if !warm.data_files.is_empty() {
         cmd.env(ENV_WARM_DATA_FILES, warm.data_files.join(":"));
+    }
+    if !warm.disable_env_vars.is_empty() {
+        cmd.env(ENV_WARM_DISABLE_ENV_VARS, warm.disable_env_vars.join(":"));
     }
 }

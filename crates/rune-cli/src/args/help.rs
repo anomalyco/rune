@@ -1,5 +1,143 @@
 //! Help text for every `rune` command.
 
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use crate::external;
+
+const BUILTIN_SUMMARIES: &[(&str, &str)] = &[
+    (
+        "new",
+        "Create a new Rune application with pinned dependencies and hot reload wired in",
+    ),
+    (
+        "dev",
+        "Run the app with guarded hot patching (or automatic watch-and-restart fallback)",
+    ),
+    (
+        "check",
+        "Verify Rune git/[patch.crates-io] pins and run `cargo check`",
+    ),
+    (
+        "pins",
+        "Sync Rune git revs, [patch.crates-io], and .rune-pin.json, or check pins only",
+    ),
+    (
+        "doctor",
+        "Check Rust toolchain, `dx` 0.7.10 status, platform libraries, and project config",
+    ),
+    (
+        "preview",
+        "Build or verify an offline static-first story preview bundle",
+    ),
+    (
+        "capture",
+        "Inspect, diff, or save privacy-safe observed .runecap diagnostic bundles",
+    ),
+    (
+        "replay",
+        "Validate a declared fixture replay plan and pinpoint semantic divergence",
+    ),
+    (
+        "inspect",
+        "Query, control, capture, or bridge MCP over a live --inspect-socket",
+    ),
+    (
+        "android",
+        "Build, sign, install, and launch Android APKs (Windows, macOS, Linux)",
+    ),
+    ("help", "Show help for a command"),
+    ("version", "Show version and pinned Rune revision"),
+];
+
+/// Returns `true` if `topic` names a built-in `rune` command.
+pub fn is_builtin_topic(topic: &str) -> bool {
+    matches!(
+        topic,
+        "new"
+            | "dev"
+            | "check"
+            | "pins"
+            | "doctor"
+            | "preview"
+            | "capture"
+            | "replay"
+            | "inspect"
+            | "android"
+            | "help"
+            | "version"
+    )
+}
+
+/// Renders help for `topic`, appending discovered external commands to the root help text.
+pub fn render_help(topic: Option<&str>) -> String {
+    if let Some(topic) = topic {
+        return help_text(Some(topic)).to_string();
+    }
+    let dirs = external::search_dirs();
+    render_help_with_dirs(None, &dirs)
+}
+
+/// Renders help for `topic` using explicit external-command search directories.
+pub fn render_help_with_dirs(topic: Option<&str>, dirs: &[PathBuf]) -> String {
+    let mut out = help_text(topic).to_string();
+    if topic.is_some() {
+        return out;
+    }
+    let externals = external::list_in_dirs(dirs);
+    if externals.is_empty() {
+        return out;
+    }
+    let width = externals
+        .iter()
+        .map(|cmd| cmd.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(11);
+    out.push_str("\nExternal commands:\n");
+    for cmd in externals {
+        writeln!(
+            out,
+            "  {:<width$}  (external: {})",
+            cmd.name,
+            cmd.program.display()
+        )
+        .ok();
+    }
+    out
+}
+
+/// Renders `rune --list` output for built-in and installed external commands.
+pub fn render_list() -> String {
+    let dirs = external::search_dirs();
+    render_list_with_dirs(&dirs)
+}
+
+/// Renders `rune --list` output using explicit external-command search directories.
+pub fn render_list_with_dirs(dirs: &[PathBuf]) -> String {
+    let externals = external::list_in_dirs(dirs);
+    let width = BUILTIN_SUMMARIES
+        .iter()
+        .map(|(name, _)| name.len())
+        .chain(externals.iter().map(|cmd| cmd.name.len()))
+        .max()
+        .unwrap_or(7);
+    let mut out = String::from("Installed commands:\n");
+    for (name, summary) in BUILTIN_SUMMARIES {
+        writeln!(out, "  {name:<width$}  {summary}").ok();
+    }
+    for cmd in externals {
+        writeln!(
+            out,
+            "  {:<width$}  (external: {})",
+            cmd.name,
+            cmd.program.display()
+        )
+        .ok();
+    }
+    out
+}
+
 pub fn help_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("new") => "Create a new Rune application project.
@@ -153,6 +291,7 @@ Commands:
   help [cmd]   Show help for a command
 
 Flags:
+  --list         List built-in and installed external commands
   -h, --help     Show help
   -V, --version  Show version and pinned Rune revision
 ",

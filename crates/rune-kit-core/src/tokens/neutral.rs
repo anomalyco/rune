@@ -144,6 +144,7 @@ impl Kit {
             forced: None,
             metrics: crate::Metrics::default(),
             roles: crate::TextRoles::default(),
+            extensions: crate::KitExtensions::default(),
         }
     }
 }

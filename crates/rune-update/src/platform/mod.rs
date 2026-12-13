@@ -69,6 +69,13 @@ pub trait Platform: Send + Sync + 'static {
         Err("External installer is unavailable".to_owned())
     }
 
+    /// Opens an already-preflighted external download URL via the OS default opener without
+    /// re-running per-platform hooks (used by [`crate::service::UpdaterService`] after its
+    /// authoritative [`crate::hooks::UpdateHooks`] returned `ExternalOpen::UseSystemDefault`).
+    fn external_install_system(&self, url: &str) -> Result<(), String> {
+        self.external_install(url)
+    }
+
     fn fallback_download_url(&self) -> Option<String> {
         None
     }
@@ -79,6 +86,25 @@ pub trait Platform: Send + Sync + 'static {
 
     fn take_last_error(&self) -> Option<String> {
         None
+    }
+}
+
+/// Validates `url` through [`crate::hooks::UpdateHooks::preflight_external_url`] strictly once,
+/// then dispatches to [`crate::hooks::UpdateHooks::open_external_url`], invoking `os_opener` only
+/// when the hook returns `Ok(ExternalOpen::UseSystemDefault)`.
+pub fn open_external_with_hooks(
+    url: &str,
+    hooks: &dyn crate::hooks::UpdateHooks,
+    os_opener: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let clean = url.trim();
+    if clean.is_empty() {
+        return Err("External download URL is empty".to_owned());
+    }
+    hooks.preflight_external_url(clean)?;
+    match hooks.open_external_url(clean)? {
+        crate::hooks::ExternalOpen::Handled => Ok(()),
+        crate::hooks::ExternalOpen::UseSystemDefault => os_opener(clean),
     }
 }
 

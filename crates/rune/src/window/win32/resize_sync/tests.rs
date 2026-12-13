@@ -692,6 +692,7 @@ fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
                 paced_for_stats: true,
                 next_tick: None,
                 base_format: format,
+                damage_snapshot: None,
             };
             run_drag_frame(
                 sync,
