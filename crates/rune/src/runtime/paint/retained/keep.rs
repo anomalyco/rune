@@ -28,8 +28,8 @@ pub(in crate::runtime::paint) const ACTIVE_CAPTURE_SLOT: u8 = u8::MAX;
 const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
 
 #[derive(Clone, Copy, Debug)]
-struct RetainedUnpainted {
-    node: u32,
+pub(super) struct RetainedUnpainted {
+    pub(super) node: u32,
     rect_px: [f32; 4],
 }
 
@@ -75,11 +75,18 @@ pub(in crate::runtime::paint) struct RetainedKeepState {
     prev_help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
     cur_overlay: Vec<[f32; 4]>,
     prev_overlay: Vec<[f32; 4]>,
-    cur_unpainted: Vec<RetainedUnpainted>,
+    pub(super) cur_unpainted: Vec<RetainedUnpainted>,
     prev_unpainted: Vec<RetainedUnpainted>,
-    open_unpainted_start: usize,
+    pub(super) open_unpainted_start: usize,
     drawn_rect_groups: Vec<RetainedDrawnRectGroup>,
     drawn_rect_entries: Vec<([f32; 4], crate::Live<[f32; 4]>)>,
+    pub(super) close_ineligible: [Option<(
+        RetainedLayerId,
+        u64,
+        u64,
+        crate::present::LayerTraits,
+        crate::present::FallbackReason,
+    )>; 4],
     node_unpainted: bool,
 }
 
@@ -211,6 +218,7 @@ impl RetainedKeepState {
         shrink_tight_clear(&mut self.prev_unpainted, tf(self.cur_unpainted.len(), slot_cap));
         shrink_tight_vec(&mut self.drawn_rect_groups, slot_cap);
         shrink_tight_vec(&mut self.drawn_rect_entries, cap);
+        if idle_rest { self.close_ineligible = [None; 4]; }
         self.open_unpainted_start = 0;
         self.node_unpainted = false;
     }
@@ -249,21 +257,10 @@ impl RetainedKeepState {
         live_hits: usize,
     ) {
         let dummy_slot = RetainedKeepSlot {
-            layer_id: RetainedLayerId(1),
-            content_idx: 0,
-            content_key: LayerContentKey::default(),
-            cull_rect_px: [0.0; 4],
-            budget_exceeded: false,
-            hits_base: 0,
-            hits_len: live_hits,
-            wheel_base: 0,
-            wheel_len: 0,
-            help_base: 0,
-            help_len: 0,
-            overlay_base: 0,
-            overlay_len: 0,
-            unpainted_base: 0,
-            unpainted_len: 0,
+            layer_id: RetainedLayerId(1), content_idx: 0, content_key: LayerContentKey::default(),
+            cull_rect_px: [0.0; 4], budget_exceeded: false, hits_base: 0, hits_len: live_hits,
+            wheel_base: 0, wheel_len: 0, help_base: 0, help_len: 0,
+            overlay_base: 0, overlay_len: 0, unpainted_base: 0, unpainted_len: 0,
         };
         self.cur_slots.clear();
         self.cur_slots.reserve_exact(slots);

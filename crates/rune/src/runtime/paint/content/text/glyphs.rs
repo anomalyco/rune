@@ -270,9 +270,10 @@ impl RuntimeCore {
                 let cell = [r_origin[0] - x * raster, r_origin[1]];
                 self.text.glyphs_in_scaled(r, at, cell, raster, &mut self.paint.glyph_scratch);
                 if place_masks {
-                    let mut masks = Vec::new();
+                    let saved = self.paint.glyph_scratch.len();
                     self.text.set_emit(crate::text::outline::Emit::Atlas);
-                    self.text.glyphs_in_scaled(r, at, cell, raster, &mut masks);
+                    self.text.glyphs_in_scaled(r, at, cell, raster, &mut self.paint.glyph_scratch);
+                    self.paint.glyph_scratch.truncate(saved);
                     self.text.set_emit(crate::text::outline::Emit::Outline);
                 }
                 tk / raster
@@ -290,14 +291,16 @@ impl RuntimeCore {
                 }
                 if place_masks && !secret {
                     if let Some(tab) = tabular {
-                        let mut masks = Vec::new();
+                        let saved = self.paint.glyph_scratch.len();
                         self.text.set_emit(crate::text::outline::Emit::Atlas);
-                        self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band, &mut masks);
+                        self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band, &mut self.paint.glyph_scratch);
+                        self.paint.glyph_scratch.truncate(saved);
                         self.text.set_emit(crate::text::outline::Emit::Outline);
                     } else if let Some(layout) = shared {
-                        let mut masks = Vec::new();
+                        let saved = self.paint.glyph_scratch.len();
                         self.text.set_emit(crate::text::outline::Emit::Atlas);
-                        self.text.glyphs_in_lines_cached(layout, emit_lines, r_origin, raster, bytes, &mut masks);
+                        self.text.glyphs_in_lines_cached(layout, emit_lines, r_origin, raster, bytes, &mut self.paint.glyph_scratch);
+                        self.paint.glyph_scratch.truncate(saved);
                         self.text.set_emit(crate::text::outline::Emit::Outline);
                     }
                 }

@@ -218,6 +218,26 @@ impl RuntimeCore {
         self.scroll_rigid_motion_y(i, st)
     }
 
+    /// Whether any enclosing scroll viewport or growth stack above node `i` is currently running
+    /// a pinned/growth `hold_corr` rigid glide (which preserves per-pixel Windfoil outlines).
+    #[inline]
+    pub(in crate::runtime::paint) fn enclosing_scroll_held_growth(&self, i: usize) -> bool {
+        if !self.paint.pixel_snap.has_any_held_rigid() {
+            return false;
+        }
+        let mut cur = Some(i);
+        while let Some(p) = cur {
+            let pn = &self.tree.nodes[p];
+            if (pn.scroll.is_some() || pn.growth.is_some())
+                && self.paint.pixel_snap.has_held_rigid(pn.id)
+            {
+                return true;
+            }
+            cur = pn.parent();
+        }
+        false
+    }
+
     /// Whether any enclosing vertical scroll viewport above node `i` snapped Y to `Rest` on this
     /// paint frame (e.g. a `wheel_glide(false)` discrete notch or `scroll_to_instant` jump).
     #[inline]
@@ -320,16 +340,20 @@ impl RuntimeCore {
                     None
                 };
                 let env_override = scroll_pixel_snap_env();
-                let fast_axis_query = |vel_mode: Option<(f64, bool)>| -> (bool, bool, bool) {
-                    let Some((vel, is_momentum)) = vel_mode else {
-                        return (false, false, false);
-                    };
-                    (
+                let fast_axis_query = |vel_mode: Option<(f64, bool)>| -> Option<(bool, bool, bool)> {
+                    let (vel, is_momentum) = vel_mode?;
+                    Some((
                         should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false),
                         should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true),
                         is_momentum,
-                    )
+                    ))
                 };
+                let direct_thresholds = (env_override != Some(false) && s.is_finite() && s > 0.0)
+                    .then_some((
+                        FAST_WHEEL_SNAP_ENTER_PX_PER_SEC,
+                        FAST_WHEEL_SNAP_EXIT_PX_PER_SEC,
+                        self.time_scale,
+                    ));
                 let touch_y = self
                     .pointer
                     .touch_scroll()
@@ -340,24 +364,31 @@ impl RuntimeCore {
                     .is_some_and(|ts| ts.id() == id && ts.horizontal());
                 let x_driven =
                     n.scroll_axes.x() && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
-                let fast_x_q = if n.scroll_axes.x() && !touch_x && !pcold.rigid_gliding[0] {
-                    fast_axis_query(scroll_driver_velocity_x(st.x.motion))
-                } else {
-                    (false, false, false)
-                };
-                let fast_y_q = if n.scroll.is_some()
+                let x_can_fast = n.scroll_axes.x() && !touch_x && !pcold.rigid_gliding[0];
+                let y_can_fast = n.scroll.is_some()
                     && !hold_corr_y
                     && !touch_y
                     && st.slack.height() == 0.0
-                    && !pcold.rigid_gliding[1]
-                {
-                    fast_axis_query(scroll_driver_velocity_y(st.mode))
-                } else {
-                    (false, false, false)
-                };
+                    && !pcold.rigid_gliding[1];
+                let fast_x_driver = x_can_fast
+                    .then(|| fast_axis_query(scroll_driver_velocity_x(st.x.motion)))
+                    .flatten();
+                let fast_y_driver = y_can_fast
+                    .then(|| fast_axis_query(scroll_driver_velocity_y(st.mode)))
+                    .flatten();
+                let fast_x_direct = (x_can_fast && fast_x_driver.is_none())
+                    .then_some(direct_thresholds)
+                    .flatten();
+                let fast_y_direct = (y_can_fast && !reflow_only_y && fast_y_driver.is_none())
+                    .then_some(direct_thresholds)
+                    .flatten();
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
-                let [fast_scroll_x, fast_scroll_y] =
-                    self.paint.pixel_snap.prepare_rigid_fast_snap(id, raw, [fast_x_q, fast_y_q]);
+                let [fast_scroll_x, fast_scroll_y] = self.paint.pixel_snap.prepare_rigid_fast_snap(
+                    id,
+                    raw,
+                    [fast_x_driver, fast_y_driver],
+                    [fast_x_direct, fast_y_direct],
+                );
                 let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
                     id,
                     raw,

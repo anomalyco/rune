@@ -606,6 +606,10 @@ impl RuntimeCore {
             }
         }
         if let Some(reason) = traits.first_unsupported() {
+            if cap.fixed_viewport_box && self.retained_presenter_scroll_idle(&cap.spec) {
+                self.close_passthrough_ineligible_scrollport(cap, traits, reason, true);
+                return;
+            }
             if cap.cycles_active {
                 self.paint.keep.cycles.end_retained_capture(false);
             }
@@ -622,14 +626,15 @@ impl RuntimeCore {
         let virtual_window =
             self.build_virtual_window_certificate(&cap, base_scroll_offset, &mut painted_coverage);
         if self.should_passthrough_ineligible_scrollport_close(&cap, &painted_coverage) {
-            if cap.cycles_active {
-                self.paint.keep.cycles.end_retained_capture(false);
-            }
-            self.invalidate_retained_keep_capture(&cap);
-            self.apply_retained_fallback(
+            let memoize = painted_coverage.has_inner_layers_or_effects
+                || painted_coverage.enclosing_layer_depth > 0
+                || painted_coverage.clip_provenance
+                    != crate::present::ClipProvenance::ProvenFixedRect;
+            self.close_passthrough_ineligible_scrollport(
                 cap,
                 LayerTraits::SUPPORTED_2D,
                 crate::present::FallbackReason::StickyOverlap,
+                memoize,
             );
             return;
         }

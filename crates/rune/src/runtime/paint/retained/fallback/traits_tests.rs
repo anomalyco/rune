@@ -566,3 +566,165 @@ fn inner_momentum_fling_invalidates_armed_outer_pose_before_outer_wheel() {
         "inner horizontal momentum fling must advance on the next frame"
     );
 }
+
+#[test]
+fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint_keep() {
+    use crate::runtime::paint::retained::keep::BASE_CAPTURE_SLOT;
+
+    // Case A: Nested rounded clip & translucent group inside a retained scrollport are pre-detected
+    // in `detect_subtree_traits` and route directly to zero-overscan open-time pass-through.
+    fn predetected_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..32usize).map(|i| {
+            if i == 0 {
+                el().key("nested-round-row")
+                    .size(180.0, 32.0)
+                    .fill(CARD_A)
+                    .radius(8.0)
+                    .clip_rounded(8.0)
+                    .child(
+                        el().size(140.0, 24.0)
+                            .fill(CARD_B)
+                            .radius(6.0)
+                            .clip_rounded(6.0),
+                    )
+            } else {
+                el().key(format!("plain-row-{i}"))
+                    .size(180.0, 28.0)
+                    .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+                    .child(text(format!("Row {i}")).color(Color::WHITE))
+            }
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(410)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 1000.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("pre-scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 180.0)
+                .scroll(ScrollSpec::default())
+                .gap(4.0)
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut pre = Runtime::new((), predetected_view, (240.0, 220.0), Env::new(true, 1.0));
+    pre.set_paint_keep_strict(true);
+    pre.set_paint_keep_copies(true);
+    settle(&mut pre);
+    assert!(
+        pre.present_layer_content(RetainedLayerId(410)).is_none(),
+        "nested rounded-clip inner layer must route to open-time pass-through"
+    );
+    let r2 = pre
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("plain-row-2"))
+        .expect("plain-row-2");
+    assert_eq!(pre.core().paint.keep.recs[r2].capture_slot, BASE_CAPTURE_SLOT);
+    assert!(pre.core().paint.keep.recs[r2].keep);
+
+    pre.pointer_move(100.0, 100.0);
+    let _ = pre.frame(1.0 / 60.0);
+    let mut pre_kept = 0usize;
+    for step in 1..=8 {
+        pre.wheel_event(WheelEvent::new(0.0, -12.0).at(100.0, 100.0).precise(true));
+        let _ = pre.frame(1.0 / 60.0);
+        if pre.paint_keep_last_kept() > 0 {
+            pre_kept += 1;
+        }
+        assert_eq!(pre.paint_keep_mismatches(), 0, "pre step={step}: PaintKeep mismatch");
+    }
+    assert!(
+        pre_kept >= 5,
+        "open-time pass-through must preserve PaintKeep reuse across scroll frames (got {pre_kept}/8)"
+    );
+
+    // Case B: Paint-time-only rounded clip cut (`cut != mask` under plain rectangular clip)
+    // falls back at close on Frame 0, preserves `rec.keep = true` (`BASE_CAPTURE_SLOT = 0`) on
+    // unclipped interior siblings, and memoizes `(layer_id, commit_gen, nodes_gen)` so subsequent
+    // scroll frames on the same tree route directly to open-time pass-through with PaintKeep reuse.
+    fn close_cut_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..32usize).map(|i| {
+            if i == 0 {
+                el().key("cut-wrapper")
+                    .size(180.0, 20.0)
+                    .clip_fade(0.0, 0.0, 0.0, 0.0)
+                    .child(
+                        el().size(180.0, 36.0)
+                            .fill(CARD_A)
+                            .radius(8.0)
+                            .clip_rounded(8.0)
+                            .child(el().size(120.0, 16.0).fill(CARD_B)),
+                    )
+            } else {
+                el().key(format!("interior-row-{i}"))
+                    .size(180.0, 24.0)
+                    .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+                    .child(text(format!("Interior {i}")).color(Color::WHITE))
+            }
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(411)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 960.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("cut-scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec::default())
+                .gap(4.0)
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut cut = Runtime::new((), close_cut_view, (240.0, 240.0), Env::new(true, 1.0));
+    cut.set_paint_keep_strict(true);
+    cut.set_paint_keep_copies(true);
+    let _ = cut.frame(0.0);
+    assert!(
+        cut.present_layer_content(RetainedLayerId(411)).is_none(),
+        "paint-time rounded clip cut must fall back to pass-through"
+    );
+    let int_row = cut
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("interior-row-2"))
+        .expect("interior-row-2");
+    assert_eq!(
+        cut.core().paint.keep.recs[int_row].capture_slot,
+        BASE_CAPTURE_SLOT,
+        "unclipped interior row must be re-tagged to BASE_CAPTURE_SLOT on close passthrough"
+    );
+    assert!(
+        cut.core().paint.keep.recs[int_row].keep,
+        "unclipped interior row must preserve rec.keep = true on stationary close passthrough"
+    );
+
+    let cg0 = cut.core().commit.commit_gen();
+    let ng0 = cut.core().tree.nodes_gen();
+    cut.pointer_move(100.0, 100.0);
+    let mut cut_kept = 0usize;
+    for step in 1..=8 {
+        cut.wheel_event(WheelEvent::new(0.0, -10.0).at(100.0, 100.0).precise(true));
+        let _ = cut.frame(1.0 / 60.0);
+        assert_eq!(cut.core().commit.commit_gen(), cg0);
+        assert_eq!(cut.core().tree.nodes_gen(), ng0);
+        if cut.paint_keep_last_kept() > 0 {
+            cut_kept += 1;
+        }
+        assert_eq!(cut.paint_keep_mismatches(), 0, "close-memo step={step}: PaintKeep mismatch");
+    }
+    assert!(
+        cut_kept >= 5,
+        "close-memo scroll frames must preserve PaintKeep reuse (got {cut_kept}/8)"
+    );
+}
