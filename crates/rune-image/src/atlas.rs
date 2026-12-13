@@ -27,22 +27,22 @@ pub use standalone::StandaloneUpload;
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub const IMAGE_ATLAS_MAX_PAGES: usize = 10;
-/// Maximum retained atlas pages when evicting unshown slots across frames (tightened on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Maximum retained atlas pages when evicting unshown slots across frames (tightened on browser `wasm32`).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub const IMAGE_ATLAS_MAX_PAGES: usize = 4;
 /// Maximum retained decoded pixel bytes across atlas pages (40 MiB: 10 full 1024×1024 pages).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub const IMAGE_ATLAS_MAX_BYTES: usize = 40 * 1024 * 1024;
-/// Maximum retained decoded pixel bytes across atlas pages (16 MiB on `wasm32`: exact 4 × 4 MiB match).
-#[cfg(target_arch = "wasm32")]
+/// Maximum retained decoded pixel bytes across atlas pages (16 MiB on browser `wasm32`: exact 4 × 4 MiB match).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub const IMAGE_ATLAS_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum retained slot entries in the atlas.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub const IMAGE_ATLAS_MAX_SLOTS: usize = 2560;
-/// Maximum retained slot entries in the atlas (tightened on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Maximum retained slot entries in the atlas (tightened on browser `wasm32`).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub const IMAGE_ATLAS_MAX_SLOTS: usize = 1024;
 
 /// The largest texture side of any GPU that draws images in this process (`limit_side`).
