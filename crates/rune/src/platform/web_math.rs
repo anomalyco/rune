@@ -27,7 +27,9 @@ pub(crate) mod wasm_worker;
 pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
     GpuStartPhase, GpuStartup, GpuStartupEffect, GpuStartupEvent, SurfaceHealth,
-    SurfaceHealthEffect, SurfaceHealthEvent, needs_ready_yield,
+    SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction, gpu_reveal_needs_redraw,
+    needs_ready_yield, plan_web_surface_resize, should_unconfigure_web_surface,
+    web_surface_covered,
 };
 
 /// The canvas's size in device pixels. `css` is the canvas's CSS box and `reported` what winit

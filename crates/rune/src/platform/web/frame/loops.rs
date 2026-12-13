@@ -271,12 +271,17 @@ impl Running {
                     dirty_from_rest |= self.give_back_visible(true).1;
                 }
             }
+            if self.unconfigure_webgpu_surface() {
+                dirty_from_rest = true;
+            }
             let mut should_end = self.flush_pending_unseen_rest(window);
             if self.in_canvas.step_rest_unseen() {
                 self.last_presented = None;
                 dirty_from_rest = true;
             }
-            if self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0)) {
+            if self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0))
+                || self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured)
+            {
                 self.frame_touch.mark_full();
                 self.last_presented = None;
                 dirty_from_rest = true;
@@ -288,14 +293,27 @@ impl Running {
             should_end |= self.app.rt_mut().shell_request.take().is_some();
             (false, should_end)
         } else {
-            let reveal_redraw = self.draw.cpu_mut().map_or(outcome.reveal_redraw, |cpu| {
+            let was_gpu_unconfigured = self
+                .draw
+                .gpu()
+                .is_some_and(super::super::gpu::is_unconfigured);
+            let gpu_reveal = web_math::gpu_reveal_needs_redraw(
+                outcome.reveal_redraw,
+                was_gpu_unconfigured,
+                hidden,
+                self.suspended,
+            );
+            let reveal_redraw = self.draw.cpu_mut().map_or(gpu_reveal, |cpu| {
                 web_math::cpu_canvas::cpu_reveal_needs_redraw(
-                    outcome.reveal_redraw,
+                    gpu_reveal,
                     cpu.size(),
                     hidden,
                     self.suspended,
                 )
             });
+            if !hidden && !self.suspended && was_gpu_unconfigured {
+                self.reconfigure_webgpu_surface();
+            }
             if reveal_redraw && !outcome.reveal_redraw {
                 self.frame_touch.mark_full();
                 self.last_presented = None;
@@ -483,6 +501,11 @@ impl Running {
                 rt.invalidate();
                 self.last_presented = None;
                 needs_redraw |= !all;
+                invalidated = true;
+            }
+            if all && super::super::gpu::unconfigure_surface(side) {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
                 invalidated = true;
             }
         }

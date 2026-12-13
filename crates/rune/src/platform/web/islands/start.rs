@@ -363,10 +363,14 @@ impl IslandManager {
                 Some(ready) => {
                     let side = match gpu::gpu_side(
                         ready,
-                        physical,
+                        gpu::GpuSideConfig {
+                            canvas: Some(canvas.clone()),
+                            size: physical,
+                            start_covered: web_math::web_surface_covered(!doc_visible, false, slot.occluded),
+                            transparent,
+                            policy: gpu_loss_policy,
+                        },
                         app.rt_mut(),
-                        transparent,
-                        gpu_loss_policy,
                         slot.lost.clone(),
                         proxy.clone(),
                     ) {

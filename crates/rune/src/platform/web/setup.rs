@@ -313,10 +313,14 @@ impl Browser {
         let draw = match gpu {
             Some(ready) => match gpu::gpu_side(
                 ready,
-                physical,
+                gpu::GpuSideConfig {
+                    canvas: window.canvas(),
+                    size: physical,
+                    start_covered: web_math::web_surface_covered(!doc_visible, false, self.occluded),
+                    transparent: self.transparent,
+                    policy: self.gpu_loss_policy,
+                },
                 app.rt_mut(),
-                self.transparent,
-                self.gpu_loss_policy,
                 self.lost.clone(),
                 self.proxy.clone(),
             ) {

@@ -22,6 +22,8 @@ extern "C" {
     fn dispatch_panic_js(canvas: &JsValue, message: &str, location: &JsValue, phase: &str) -> bool;
     #[wasm_bindgen(js_name = canvasHiddenOrDetached)]
     fn canvas_hidden_or_detached_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
+    #[wasm_bindgen(js_name = unconfigureWebGpuCanvas)]
+    fn unconfigure_webgpu_canvas_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
     #[wasm_bindgen(js_name = watchGpu)]
     fn watch_gpu(device: &JsValue, on_error: &js_sys::Function, on_lost: &js_sys::Function, terminal: bool);
     #[wasm_bindgen(js_name = restoreGpu)]
@@ -84,6 +86,12 @@ pub(super) fn dispatch_panic(
 /// Whether `canvas` is detached from the document or has no CSS layout box (`display: none` / `hidden`).
 pub(super) fn canvas_hidden_or_detached(canvas: &web_sys::HtmlCanvasElement) -> bool {
     canvas_hidden_or_detached_js(canvas)
+}
+
+/// Calls `GPUCanvasContext.unconfigure()` on a WebGPU canvas so Chromium releases its swap-buffer
+/// pool. Must only be called when the canvas's active backend is `wgpu::Backend::BrowserWebGpu`.
+pub(super) fn unconfigure_webgpu_canvas(canvas: &web_sys::HtmlCanvasElement) {
+    let _ = unconfigure_webgpu_canvas_js(canvas);
 }
 
 /// Validation, out-of-memory and internal error scopes on the JS device.
