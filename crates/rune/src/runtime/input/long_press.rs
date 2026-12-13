@@ -20,10 +20,9 @@ struct ArmedMouse {
     pos: (f32, f32),
     due: f64,
     slop: Option<f32>,
-    kind: crate::PointerKind,
     press_mods: crate::Mods,
     activation: Option<crate::PressActivation>,
-    telemetry: Option<crate::el::PointerTelemetry>,
+    telemetry: crate::el::PointerTelemetry,
 }
 
 struct ArmedTouch {
@@ -327,8 +326,10 @@ impl RuntimeCore {
         if self.pointer_position_locked() {
             return;
         }
-        let kind = self.pointer.current_telemetry_with_touch(false).kind;
-        let Some((path, custom_delay)) = self.long_press_target(origin.0, origin.1, kind) else {
+        let telemetry = self.pointer.current_telemetry_with_touch(false);
+        let Some((path, custom_delay)) =
+            self.long_press_target(origin.0, origin.1, telemetry.kind)
+        else {
             return;
         };
         let delay = custom_delay.unwrap_or_else(|| self.touch_long_press());
@@ -339,23 +340,29 @@ impl RuntimeCore {
             pos: origin,
             due: now + delay,
             slop,
-            kind,
             press_mods: self.kbd.held_mods,
             activation,
-            telemetry: self.scoped_pointer_telemetry(),
+            telemetry,
         });
     }
 
     /// Tracks pointer drift for an armed mouse/pen hold, cancelling permanently past the element's
     /// `El::click_slop` (or `CLICK_SLOP` when unset).
+    ///
+    /// Preserves the originating pointer kind and `pointer_id` via `drag_telemetry` so a stray
+    /// mouse move or second pointer within slop never overwrites an armed pen hold's telemetry.
     pub(super) fn step_mouse_long_press_move(&mut self, x: f32, y: f32) {
-        let telemetry = self.scoped_pointer_telemetry();
+        let Some(prev) = self.pointer.long_press.mouse_armed.as_ref().map(|a| a.telemetry) else {
+            return;
+        };
+        let mut telemetry = self.pointer.drag_telemetry(prev);
+        if telemetry.id == 0 {
+            telemetry.id = prev.id;
+        }
         let Some(armed) = self.pointer.long_press.mouse_armed.as_mut() else { return };
         if press_run::within_drag_slop_of(armed.origin, (x, y), false, armed.slop) {
             armed.pos = (x, y);
-            if let Some(telemetry) = telemetry {
-                armed.telemetry = Some(telemetry);
-            }
+            armed.telemetry = telemetry;
         } else {
             self.pointer.long_press.mouse_armed = None;
         }
@@ -367,22 +374,17 @@ impl RuntimeCore {
             return;
         }
         let Some(armed) = self.pointer.long_press.mouse_armed.take() else { return };
-        let fire = |rt: &mut Self| {
+        self.with_pointer_telemetry(armed.telemetry, |rt| {
             let _ = rt.fire_long_press_target(
                 &armed.path,
                 armed.pos,
                 false,
-                armed.kind,
+                armed.telemetry.kind,
                 armed.press_mods,
                 armed.activation,
                 None,
             );
-        };
-        if let Some(telemetry) = armed.telemetry {
-            self.with_pointer_telemetry(telemetry, fire);
-        } else {
-            fire(self);
-        }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -688,8 +690,12 @@ impl RuntimeCore {
     /// exclude the held pointer; cancels an active `on_long_press_drag` under the same liveness
     /// conditions or refreshes its fallback handler when still live.
     pub(in crate::runtime) fn sync_long_press(&mut self) {
-        if let Some((path, kind)) =
-            self.pointer.long_press.mouse_armed.as_ref().map(|a| (a.path.clone(), a.kind))
+        if let Some((path, kind)) = self
+            .pointer
+            .long_press
+            .mouse_armed
+            .as_ref()
+            .map(|a| (a.path.clone(), a.telemetry.kind))
             && self.live_long_press_index(&path, kind).is_none()
         {
             self.pointer.long_press.disarm_mouse();

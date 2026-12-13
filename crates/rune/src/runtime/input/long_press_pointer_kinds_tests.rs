@@ -566,3 +566,74 @@ fn mask_change_invalidates_keep_epoch_memo_reuse_and_disarms_active_holds_via_sy
     assert_eq!(rt.state.long_presses, [PointerKind::Mouse, PointerKind::Mouse]);
     assert_eq!(rt.state.presses, 3);
 }
+
+#[test]
+fn pen_only_long_press_preserves_telemetry_across_intervening_mouse_move_within_slop() {
+    #[derive(Default)]
+    struct S {
+        presses: usize,
+        long_presses: Vec<(PointerKind, u64, Option<PointerMetrics>)>,
+        drag_downs: Vec<(PointerKind, u64, Option<PointerMetrics>)>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(160.0, 120.0).child(
+            el().key("pen-card")
+                .size(160.0, 120.0)
+                .on_press(|s: &mut S| s.presses += 1)
+                .on_long_press(|s: &mut S, ev: PointerEvent, _| {
+                    s.long_presses.push((ev.pointer_kind(), ev.pointer_id(), ev.metrics()));
+                })
+                .on_long_press_drag(|s: &mut S, d: &mut Drag, _| {
+                    if d.phase == Phase::Down {
+                        s.drag_downs.push((d.pointer_kind(), d.pointer_id(), d.metrics()));
+                    }
+                })
+                .long_press_pointer_kinds([PointerKind::Pen]),
+        )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (160.0, 120.0), Env::default());
+    rt.frame(0.0);
+
+    let m0 = PointerMetrics { pressure: Some(0.35), ..PointerMetrics::default() };
+    let m1 = PointerMetrics { pressure: Some(0.75), ..PointerMetrics::default() };
+    let stray_pen = PointerMetrics { pressure: Some(0.95), ..PointerMetrics::default() };
+
+    // 1. Pen hold with stray Mouse move and stray second Pen move within slop preserves pen
+    //    telemetry so pen-only on_long_press and on_long_press_drag fire without dropping.
+    rt.pointer_down_with(50.0, 50.0, PointerKind::Pen, 7, Some(m0));
+    assert_eq!(rt.next_wake(), Some(Duration::from_millis(500)));
+    rt.pointer_move_with(51.0, 50.0, PointerKind::Mouse, 0, None);
+    rt.pointer_move(51.5, 50.0);
+    rt.pointer_move_with(51.0, 50.5, PointerKind::Pen, 99, Some(stray_pen));
+    rt.frame(0.5);
+    assert_eq!(rt.state.long_presses, [(PointerKind::Pen, 7, Some(m0))]);
+    assert_eq!(rt.state.drag_downs, [(PointerKind::Pen, 7, Some(m0))]);
+    rt.pointer_up_with(51.0, 50.5, PointerKind::Pen, 7, Some(m0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.presses, 0);
+
+    // 2. Same-pen move updates metrics, and a subsequent stray mouse move within slop keeps them.
+    rt.pointer_down_with(50.0, 50.0, PointerKind::Pen, 7, Some(m0));
+    rt.pointer_move_with(51.0, 51.0, PointerKind::Pen, 7, Some(m1));
+    rt.pointer_move_with(52.0, 51.0, PointerKind::Mouse, 0, None);
+    rt.frame(0.5);
+    assert_eq!(
+        rt.state.long_presses,
+        [
+            (PointerKind::Pen, 7, Some(m0)),
+            (PointerKind::Pen, 7, Some(m1)),
+        ]
+    );
+    assert_eq!(
+        rt.state.drag_downs,
+        [
+            (PointerKind::Pen, 7, Some(m0)),
+            (PointerKind::Pen, 7, Some(m1)),
+        ]
+    );
+    rt.pointer_up_with(52.0, 51.0, PointerKind::Pen, 7, Some(m1));
+    rt.frame(0.0);
+    assert_eq!(rt.state.presses, 0);
+}
