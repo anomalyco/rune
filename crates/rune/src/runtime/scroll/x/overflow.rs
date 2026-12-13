@@ -49,6 +49,9 @@ impl requests::ScrollTables {
         if elastic && !stepped.moving {
             st.coast_elastic[0] = false;
         }
+        if !matches!(st.x.motion, XMotion::Glide { snap: true, .. }) {
+            st.fling_snap[0] = false;
+        }
         if stepped.by_hand {
             st.moved();
         }

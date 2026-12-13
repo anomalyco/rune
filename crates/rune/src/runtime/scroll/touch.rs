@@ -403,16 +403,19 @@ impl RuntimeCore {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.halt();
                         st.coast_elastic[1] = false;
+                        st.fling_snap[1] = false;
                     }
                     self.cancel_glide_reveal_for(id);
                 }
                 TouchEffect::StopAcross(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id)
                         && (matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. })
-                            || st.coast_elastic[0])
+                            || st.coast_elastic[0]
+                            || st.fling_snap[0])
                     {
                         st.x.motion = XMotion::Rest;
                         st.coast_elastic[0] = false;
+                        st.fling_snap[0] = false;
                     }
                 }
                 TouchEffect::Fling { id, horizontal, velocity, touch_origin } => {
@@ -461,7 +464,9 @@ impl RuntimeCore {
                     let clamped = raw.clamp(0.0, max);
                     *offset = if allow_rubber { rubber_band(raw, max) } else { clamped };
                     let moved = (*offset - before).abs() > 1e-6;
-                    st.coast_elastic[if horizontal { 0 } else { 1 }] = false;
+                    let axis = if horizontal { 0 } else { 1 };
+                    st.coast_elastic[axis] = false;
+                    st.fling_snap[axis] = false;
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
                     if moved {

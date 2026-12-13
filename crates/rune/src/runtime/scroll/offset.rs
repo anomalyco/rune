@@ -113,7 +113,6 @@ impl RuntimeCore {
                 st.halt();
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
-                st.coast_elastic = [false; 2];
             }
             self.paint.pixel_snap.snap_rigid(id);
             let viewport = self.tree.nodes[i].path.as_str();

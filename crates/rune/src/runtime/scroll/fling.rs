@@ -126,6 +126,7 @@ impl RuntimeCore {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         let axis = if h { 0 } else { 1 };
                         st.coast_elastic[axis] = false;
+                        st.fling_snap[axis] = false;
                         if h {
                             let before = st.x.offset;
                             st.x.offset = st.x.offset.clamp(0.0, st.x.max);
@@ -187,6 +188,7 @@ impl RuntimeCore {
                 if at_wall {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.coast_elastic[axis] = false;
+                        st.fling_snap[axis] = false;
                         if h {
                             st.x.offset = st.x.offset.clamp(0.0, st.x.max);
                             st.x.motion = XMotion::Rest;
@@ -206,6 +208,12 @@ impl RuntimeCore {
                 ) {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.coast_elastic[axis] = false;
+                        let gliding = if h {
+                            matches!(st.x.motion, XMotion::Glide { snap: true, .. })
+                        } else {
+                            matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. })
+                        };
+                        st.fling_snap[axis] = gliding;
                     }
                     any_started |= offset_vel.abs() >= scroll_touch::TOUCH_END_COAST_VEL;
                     continue;
@@ -229,10 +237,12 @@ impl RuntimeCore {
                             st.halt();
                         }
                         st.coast_elastic[axis] = true;
+                        st.fling_snap[axis] = false;
                     }
                     any_started = true;
                 } else if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.coast_elastic[axis] = false;
+                    st.fling_snap[axis] = false;
                     if h {
                         st.x.motion = XMotion::Rest;
                     } else {

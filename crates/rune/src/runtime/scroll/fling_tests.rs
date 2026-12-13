@@ -637,3 +637,120 @@ fn tx_fling_same_turn_ordering_with_stop_scroll_and_scroll_to_instant() {
     assert_eq!(scroll_state(&rt, "list").coast(), 0.0);
     assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
 }
+
+fn snap_x_view(_: &(), _: &mut Cx<()>) -> El {
+    let items = row().h_full().children((0..10).map(|k| {
+        el().key(format!("sx{k}"))
+            .size(200.0, 100.0)
+            .scroll_snap_align(ScrollSnapAlign::Start)
+    }));
+    col().size(200.0, 100.0).child(
+        col()
+            .key("snap_x")
+            .size(200.0, 100.0)
+            .scroll_x()
+            .scroll_snap_type(ScrollSnapType::x_mandatory())
+            .child(items),
+    )
+}
+
+#[test]
+fn tx_fling_followed_by_programmatic_runtime_fling_uses_programmatic_cutoff() {
+    // 1. Vertical: Tx::fling followed by programmatic Runtime::fling at 5 pt/s
+    // (below TOUCH_END_COAST_VEL = 10 pt/s, above programmatic 1 pt/s cutoff).
+    let mut rt = Runtime::new(
+        ListState { rows: 100, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling("list", [0.0, -900.0]));
+    for _ in 0..3 {
+        assert!(rt.frame(DT));
+    }
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, true]);
+
+    let before_prog = scroll_state(&rt, "list").offset;
+    rt.fling(100.0, 100.0, -5.0);
+    assert_eq!(
+        scroll_state(&rt, "list").coast_elastic,
+        [false, false],
+        "Runtime::fling must clear stale coast_elastic from an earlier Tx::fling"
+    );
+    let frames = settle(&mut rt, 200);
+    let delta = scroll_state(&rt, "list").offset - before_prog;
+    assert!(
+        frames > 10 && delta > 1.5 && delta < 3.0,
+        "programmatic Runtime::fling at 5 pt/s must decay to 1 pt/s (~2.0 pt over ~48 frames), got {delta:.2} pt in {frames} frames"
+    );
+
+    // 2. Horizontal: Tx::fling followed by programmatic Runtime::fling_xy at 5 pt/s.
+    let mut rt_x = Runtime::new(Direction::Ltr, strip_view, (200.0, 100.0), Env::new(true, 1.0));
+    rt_x.frame(0.0);
+    rt_x.update(|_, tx| tx.fling("strip", [-900.0, 0.0]));
+    for _ in 0..3 {
+        assert!(rt_x.frame(DT));
+    }
+    assert_eq!(scroll_state(&rt_x, "strip").coast_elastic, [true, false]);
+
+    let before_x = scroll_state(&rt_x, "strip").x.offset;
+    rt_x.fling_xy(100.0, 50.0, -5.0, 0.0);
+    assert_eq!(
+        scroll_state(&rt_x, "strip").coast_elastic,
+        [false, false],
+        "Runtime::fling_xy must clear stale coast_elastic from an earlier Tx::fling"
+    );
+    let frames_x = settle(&mut rt_x, 200);
+    let delta_x = scroll_state(&rt_x, "strip").x.offset - before_x;
+    assert!(
+        frames_x > 10 && delta_x > 1.5 && delta_x < 3.0,
+        "programmatic Runtime::fling_xy at 5 pt/s must decay to 1 pt/s (~2.0 pt over ~48 frames), got {delta_x:.2} pt in {frames_x} frames"
+    );
+}
+
+#[test]
+fn mouse_press_interrupts_tx_fling_css_scroll_snap_glide() {
+    // 1. Vertical CSS Scroll Snap glide started by Tx::fling halts on mouse press.
+    let mut rt = Runtime::new((), snap_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling("snap", [0.0, -900.0]));
+    assert!(rt.frame(0.0));
+    assert_eq!(scroll_state(&rt, "snap").fling_snap, [false, true]);
+    assert!(scroll_state(&rt, "snap").glide().is_some());
+
+    for _ in 0..3 {
+        assert!(rt.frame(DT));
+    }
+    let mid_y = scroll_state(&rt, "snap").offset;
+    assert!(mid_y > 10.0 && mid_y < 390.0, "expected mid-glide offset, got {mid_y:.1}");
+
+    rt.pointer_down(100.0, 100.0);
+    assert!(scroll_state(&rt, "snap").glide().is_none(), "mouse down must halt Tx::fling snap glide");
+    assert_eq!(scroll_state(&rt, "snap").fling_snap, [false, false]);
+    assert!(!rt.frame(DT), "halted Tx::fling snap glide must stay idle");
+    assert_eq!(scroll_state(&rt, "snap").offset, mid_y);
+
+    // 2. Horizontal CSS Scroll Snap glide started by Tx::fling halts on mouse press.
+    let mut rt_x = Runtime::new((), snap_x_view, (200.0, 100.0), Env::new(true, 1.0));
+    rt_x.frame(0.0);
+    rt_x.update(|_, tx| tx.fling("snap_x", [-900.0, 0.0]));
+    assert!(rt_x.frame(0.0));
+    assert_eq!(scroll_state(&rt_x, "snap_x").fling_snap, [true, false]);
+    assert!(matches!(scroll_state(&rt_x, "snap_x").x.motion, XMotion::Glide { snap: true, .. }));
+
+    for _ in 0..3 {
+        assert!(rt_x.frame(DT));
+    }
+    let mid_x = scroll_state(&rt_x, "snap_x").x.offset;
+    assert!(mid_x > 10.0 && mid_x < 390.0, "expected mid-glide x offset, got {mid_x:.1}");
+
+    rt_x.pointer_down(100.0, 50.0);
+    assert!(
+        matches!(scroll_state(&rt_x, "snap_x").x.motion, XMotion::Rest),
+        "mouse down must halt horizontal Tx::fling snap glide"
+    );
+    assert_eq!(scroll_state(&rt_x, "snap_x").fling_snap, [false, false]);
+    assert!(!rt_x.frame(DT), "halted horizontal Tx::fling snap glide must stay idle");
+    assert_eq!(scroll_state(&rt_x, "snap_x").x.offset, mid_x);
+}

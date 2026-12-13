@@ -448,6 +448,7 @@ pub(super) fn sync_scroll_viewports(
             e.spring = None;
             e.x.motion = XMotion::Rest;
             e.coast_elastic = [false; 2];
+            e.fling_snap = [false; 2];
             e.still();
             continue;
         }
@@ -457,6 +458,7 @@ pub(super) fn sync_scroll_viewports(
             e.max = 0.0;
             e.held = false;
             e.coast_elastic = [false; 2];
+            e.fling_snap = [false; 2];
             e.still();
             let _ = e.snap_phase.step(SnapEvent::Concealed);
             e.slack = scroll_bottom::Slack::landed(viewport);

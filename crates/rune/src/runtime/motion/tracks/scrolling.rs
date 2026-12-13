@@ -326,10 +326,11 @@ impl RuntimeCore {
             }
             if elastic_y {
                 st.frame_scroll_motion = true;
+                let vel = st.coast();
                 let (next_v, elastic_moving, source, moved) =
                     crate::runtime::scroll_fling::step_elastic_coast(
                         &mut st.offset,
-                        st.coast(),
+                        vel,
                         st.max,
                         dt,
                         allow_rubber_y,
@@ -461,6 +462,9 @@ impl RuntimeCore {
                     }
                     ScrollMode::Pinned(_) | ScrollMode::Rest(_) => {}
                 }
+            }
+            if !matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. }) {
+                st.fling_snap[1] = false;
             }
             if !st.coast_elastic[1] {
                 let clamped = st.offset.clamp(0.0, st.max);

@@ -461,11 +461,23 @@ impl RuntimeCore {
                             st.coast_elastic[0] = false;
                             settled = true;
                         }
+                    } else if st.fling_snap[0] {
+                        st.fling_snap[0] = false;
+                        if matches!(st.x.motion, XMotion::Glide { snap: true, .. }) {
+                            st.x.motion = XMotion::Rest;
+                            settled = true;
+                        }
                     }
                     if st.coast_elastic[1] {
                         st.halt();
                         if st.offset >= 0.0 && st.offset <= st.max {
                             st.coast_elastic[1] = false;
+                            settled = true;
+                        }
+                    } else if st.fling_snap[1] {
+                        st.fling_snap[1] = false;
+                        if matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. }) {
+                            st.halt();
                             settled = true;
                         }
                     }
@@ -488,7 +500,7 @@ impl RuntimeCore {
                 }
                 let axis = if horizontal { 0 } else { 1 };
                 if let Some(st) = self.scroll.scrolls.get_mut(&id)
-                    && (interrupted || st.coast_elastic[axis])
+                    && (interrupted || st.coast_elastic[axis] || st.fling_snap[axis])
                 {
                     if horizontal {
                         st.x.offset = st.x.offset.clamp(0.0, st.x.max);
@@ -498,6 +510,7 @@ impl RuntimeCore {
                         st.halt();
                     }
                     st.coast_elastic[axis] = false;
+                    st.fling_snap[axis] = false;
                     interrupted = true;
                 }
                 if interrupted {
