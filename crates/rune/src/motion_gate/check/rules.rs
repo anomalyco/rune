@@ -16,7 +16,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "step-snap", threshold: 3.0, means: "a visible edge steps at least this many pt in one frame from rest with no user input, even when followed by settle frames" },
     Rule { kind: "excursion", threshold: 2.0, means: "a visible element's screen-space vertical center travels out and back by at least this many pt within 2 s with no user input (total variation minus net displacement)" },
     Rule { kind: "ink-overlap", threshold: 0.15, means: "two non-ancestor visible ink leaves not sharing a MotionIntent::COMPOSITE ancestor overlap by more than this share of the smaller leaf" },
-    Rule { kind: "scroll-fight", threshold: 2.0, means: "a pinned scroll's offset moves against its content extent or reverses by at least this many pt within 0.5 s with no user scroll" },
+    Rule { kind: "scroll-fight", threshold: 0.5, means: "a pinned scroll's offset moves against its content extent or reverses by more than this many pt within 0.5 s with no user scroll" },
     Rule { kind: "pinned-tail-jitter", threshold: 0.75, means: "a constant-height visible element under a pinned scroll or an anchored sticky header drifted or lurched out-and-back by at least this many device px while scrolling" },
     Rule { kind: "fold-header-overlap", threshold: 0.5, means: "lifted body content inside a collapsing fold peeked above its held sticky header or collided with it without opaque occlusion" },
     Rule { kind: "transient-dwell", threshold: 0.12, means: "a visible element or its words appear and vanish or change again in under this many seconds with no user input" },
