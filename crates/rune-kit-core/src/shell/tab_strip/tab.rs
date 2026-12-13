@@ -346,9 +346,10 @@ fn lead(avatar: Option<El>, glyph: Option<&'static rune::Icon>, active: bool, ba
     }
     // The dot sits on the avatar's corner, which is cut clear 4.5 around it (`tab-nav.css`:
     // `radial-gradient(circle 4.5px at 100% 0, transparent 4px, black 5px)`).
-    let mark = row().key("mark").size(a, a).center().cutout_circle([a, 0.0], 4.0, 5.0).child(mark);
+    let b = k.text_size(BADGE);
+    let mark = row().key("mark").size(a, a).center().cutout_circle([a, 0.0], k.text_size(4.0), k.text_size(5.0)).child(mark);
     row().key("avatar").size(a, a).center().child(mark).a11y_hidden().child(
-        el().key("badge").absolute(a - BADGE / 2.0, -BADGE / 2.0).size(BADGE, BADGE).radius(BADGE / 2.0).fill(dot_color(status, k)),
+        el().key("badge").absolute(a - b / 2.0, -b / 2.0).size(b, b).radius(b / 2.0).fill(dot_color(status, k)),
     )
 }
 
