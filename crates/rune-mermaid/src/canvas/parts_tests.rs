@@ -176,8 +176,8 @@ fn turned_horizontal_flowchart_keeps_parallel_arrows_on_the_fitted_node() {
 
     let mut rt = Runtime::new((TURNED_LR.to_owned(), true), diagram, (260.0, 520.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert!(find(&rt, "e:B>C|v").is_some(), "expected turned primary edge e:B>C|v");
-    assert!(find(&rt, "e:B>C~1|v").is_some(), "expected turned parallel edge e:B>C~1|v");
+    assert!(find(&rt, "e:B>C").is_some(), "expected turned primary edge e:B>C");
+    assert!(find(&rt, "e:B>C~1").is_some(), "expected turned parallel edge e:B>C~1");
     let before = find(&rt, "n:C").unwrap().rect;
     rt.update(|s, tx| {
         tx.instant();
@@ -203,64 +203,69 @@ fn turned_horizontal_flowchart_keeps_parallel_arrows_on_the_fitted_node() {
     assert!(mid && find(&rt, "n:C").unwrap().rect[3] < before[3] * 0.85);
 }
 
-#[test]
-fn turning_routes_retire_before_nodes_cross_their_labels() {
-    fn diagram(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
-        let mut paint = DiagramStyle::neutral(true);
-        paint.max_width = if s.1 { 320.0 } else { 920.0 };
-        col().key("stack").w_full().growth(rune::GrowthSpec::default())
-            .child(col().key("reply").w_full().streaming(true)
-                .children(render_streaming(&s.0, &paint, Hover::Edges, paint.text)))
-    }
-
-    let graph = "flowchart LR
+const LOOP: &str = "flowchart LR
   A[Source] -->|begin| B[Waiting]
   B -->|continue| C[Checking]
   C -->|ready| D[Complete]
   D -->|restart process| A
 ";
-    let mut rt = Runtime::new((graph.to_owned(), false), diagram, (960.0, 800.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    let before = find(&rt, "n:C").unwrap().rect;
-    let key = "e:D>A.t0";
-    let original = find(&rt, key).unwrap();
-    assert!(find(&rt, "e:D>A").is_some());
-    rt.update(|s, tx| {
-        tx.instant();
-        s.1 = true;
-    });
-    let mut faded = false;
-    let mut gliding = false;
-    for tick in 0..85 {
-        rt.frame(1.0 / 120.0);
-        let items = rt.elements();
-        let get = |k: &str| items.iter().find(|e| e.key.as_deref() == Some(k));
-        let label = get(key).unwrap();
-        assert_eq!(label.path, original.path);
-        assert!(get("e:D>A|v.t0").is_none());
-        let node = get("n:C").unwrap().rect;
-        let travel = node[1] - before[1];
-        faded |= label.opacity > 0.0 && label.opacity < 1.0;
-        gliding |= (10.0..80.0).contains(&travel);
-        if travel > 1.0 {
-            assert!(get("e:D>A").is_none_or(|e| e.opacity == 0.0),
-                "tick {tick}: retired path still visible as the ports move");
+
+fn diagram(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+    let mut paint = DiagramStyle::neutral(true);
+    paint.max_width = if s.1 { 320.0 } else { 920.0 };
+    col().key("stack").w_full().growth(rune::GrowthSpec::default())
+        .child(col().key("reply").w_full().streaming(true)
+            .children(render_streaming(&s.0, &paint, Hover::Edges, paint.text)))
+}
+
+#[test]
+fn routes_keep_their_labels_and_ports_through_both_turns() {
+    let rt = Runtime::new((LOOP.to_owned(), false), diagram, (960.0, 800.0), Env::new(true, 1.0));
+    let mut run = rune::motion_gate::Run::new(rt, 120.0);
+    run.step();
+    let before = find(&run.rt, "n:C").unwrap().rect;
+    for narrow in [true, false] {
+        run.act("change width", |rt| rt.update(|s, tx| {
+            if narrow { tx.instant(); }
+            s.1 = narrow;
+        }));
+        let mut gliding = false;
+        for _ in 0..75 {
+            run.step();
+            let rect = find(&run.rt, "n:C").unwrap().rect;
+            gliding |= (10.0..80.0).contains(&(rect[1] - before[1]));
+            for key in ["e:A>B", "e:D>A", "e:A>B.t0", "e:D>A.t0"] {
+                let element = find(&run.rt, key).unwrap();
+                assert_eq!(element.opacity, 1.0, "lost {key} on turn");
+            }
         }
-        for tag in ["e:A>B.t0", "e:B>C.t0", "e:C>D.t0", key] {
-            let tag = get(tag).unwrap();
-            if tag.opacity == 0.0 {
-                continue;
-            }
-            for id in ["n:A", "n:B", "n:C", "n:D"] {
-                let [x, y, w, h] = get(id).unwrap().rect;
-                let [l, t, tw, th] = tag.rect;
-                assert!(l + tw <= x || t + th <= y || l >= x + w || t >= y + h,
-                    "tick {tick}: {:?} at {:?} crosses {id} at {:?}, opacity {}", tag.key, tag.rect, [x,y,w,h], tag.opacity);
-            }
+        assert!(gliding);
+        assert_eq!(find(&run.rt, "n:C").unwrap().rect[1] > before[1] + 80.0, narrow);
+    }
+    let issues: Vec<_> = rune::motion_gate::check(&run.rec).into_iter()
+        .filter(|f| matches!(f.kind, "ink-overlap" | "remount")).collect();
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn upright_first_mount_and_rapid_appends_keep_the_existing_edge_live() {
+    let mut rt = Runtime::new((LOOP.to_owned(), true), diagram, (960.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let initial = find(&rt, "n:C").unwrap().rect;
+    assert!(initial[1] > find(&rt, "n:B").unwrap().rect[1]);
+    for _ in 0..50 {
+        rt.frame(1.0 / 120.0);
+        assert_eq!(find(&rt, "e:A>B.t0").unwrap().opacity, 1.0);
+    }
+    for i in 0..4 {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.0.push_str(&format!("  A --> Z{i}[Another wide branch {i}]\n"));
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 120.0);
+            assert_eq!(find(&rt, "e:A>B.t0").unwrap().opacity, 1.0);
         }
     }
-    assert!(faded && gliding);
-    assert_eq!(find(&rt, key).unwrap().opacity, 1.0);
-    assert_eq!(find(&rt, "e:D>A|v").unwrap().opacity, 1.0);
-    assert!(find(&rt, "n:C").unwrap().rect[1] > before[1] + 80.0);
+    assert_ne!(find(&rt, "n:C").unwrap().rect, initial, "no progress during a burst");
 }

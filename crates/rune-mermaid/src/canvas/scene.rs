@@ -1,6 +1,4 @@
-use rune::{
-    AnimExt, Beat, Color, Curve, Easing, El, Sequence, TextHighlight, Transition, canvas, col, el, text,
-};
+use rune::{Color, El, TextHighlight, Transition, canvas, col, el, text};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::measure;
@@ -10,26 +8,9 @@ use crate::DiagramStyle;
 
 mod edge;
 
-// A route is cut around its label. Retire the whole route before its ports move, then draw
-// the new one from those moving ports. The words have one owner throughout: fade them through
-// the turn because a straight glide between two clear label slots can cross a node.
-const RETIRE: f32 = 0.075;
-const REDRAW: f32 = RETIRE + 0.095;
-const LABEL: f32 = REDRAW + 0.070;
-const TURN: &[Beat] = &[
-    Beat::new(0.0),
-    Beat::new(RETIRE as f64).opacity(0.0).easing(Easing::EASE_OUT),
-    Beat::new(LABEL as f64).opacity(0.0),
-    Beat::new((LABEL + 0.12) as f64).easing(Easing::EASE_OUT),
-];
-
-fn fitted(e: El, streaming: bool, turning: bool) -> El {
+fn fitted(e: El, streaming: bool) -> El {
     const FIT: rune::Spring = rune::Spring::new(0.24, 0.0);
-    if !streaming {
-        return e;
-    }
-    let fit = FIT.delay(if turning { RETIRE } else { 0.0 });
-    e.reflow_motion(fit).offset_motion(fit).scale_motion(fit)
+    if streaming { e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT) } else { e }
 }
 
 type Marks<'a> = Option<&'a dyn Fn(&str) -> Vec<TextHighlight>>;
@@ -181,9 +162,6 @@ impl Scene {
         // Fit destinations before springing them. Multiplying a springing canvas size by a
         // second, shrinking scale spring makes edges overshoot and reverse between updates.
         let scale = self.scale;
-        let turned = streaming && self.pieces.iter().any(|p| {
-            p.kind == Some(Kind::Edge) && p.key.ends_with("|v")
-        });
         let mut body = el()
             .key("fit")
             .absolute(0.0, 0.0)
@@ -192,21 +170,20 @@ impl Scene {
         let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
             .filter(|p| streaming && p.kind == Some(Kind::Node))
             .map(|p| (p.key.as_str(), p)).collect();
+        let tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
+            .filter(|((_, kind), _)| streaming && *kind == Some(Kind::Edge))
+            .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, label)))
+            .collect();
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
             let mut piece = p.el(streaming, scale);
             if streaming && p.kind == Some(Kind::Edge) {
-                piece = edge::linked(piece, p, &nodes, scale);
-                if turned {
-                    piece = piece.enter_in_instant().enter_delay(REDRAW);
-                } else if p.key.contains('>') {
-                    let draw = Transition::draw();
-                    piece = piece
-                        .transition(Transition::asymmetric(draw, Transition::opacity()))
-                        .transition_motion(draw.springs.enter, Curve::tween(RETIRE, Easing::EASE_OUT));
-                }
+                piece = edge::linked(piece, p, &nodes, tags.get(p.key.as_str()).copied(), scale);
             }
-            body = body.child(fitted(piece, streaming, turned).a11y_hidden());
+            if streaming && p.kind == Some(Kind::Node) {
+                piece = piece.paint_order(1);
+            }
+            body = body.child(fitted(piece, streaming).a11y_hidden());
         }
         let label = |l: &Label, color: Color| {
             // A point of slack so rounding never breaks a measured line.
@@ -222,30 +199,40 @@ impl Scene {
             }
             if l.wrap { t.wrap() } else { t }
         };
-        // Node labels and hover groups are placed by offset, as pieces are ([`Piece::el`]).
+        // Labels and hover groups are placed by offset, as pieces are ([`Piece::el`]).
         for (l, (key, kind)) in self.labels.iter().zip(&self.label_keys) {
             let (enter, delay) = kind.map_or((Transition::opacity(), 0.0), |k| k.label_enter());
-            let x = (l.at[0] - 1.0) * scale;
-            let y = l.at[1] * scale;
             let mut t = marked(label(l, l.color), key, marks)
+                .absolute(0.0, 0.0)
+                .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
                 .origin(0.0, 0.0)
                 .scale(scale)
                 .key(key.clone())
                 .transition(still(enter));
-            if *kind == Some(Kind::Edge) && key.contains('>') {
-                // A sequence reserves Rune's offset channel. Move the label on its reflow
-                // frame instead, keeping the same placement before and after the turn.
-                t = t.absolute(x, y);
-                if turned {
-                    t = t.sequence(Sequence::new(TURN));
-                }
-            } else {
-                t = t.absolute(0.0, 0.0).offset(x, y);
-            }
             if streaming && delay > 0.0 {
                 t = t.enter_delay(delay);
             }
-            body = body.child(fitted(t, streaming, turned));
+            if streaming && *kind == Some(Kind::Node) {
+                // Keep a node's text on the same solid paper as its outline. A connector
+                // (including the chip) passing under that node cannot show through the text.
+                if let Some(node) = key.strip_suffix(".t0").and_then(|id| nodes.get(id))
+                    && let [rune::shape::Op::Fill { color, .. } | rune::shape::Op::FillDiagram { color, .. },
+                        rune::shape::Op::Stroke { .. }] = node.shape.ops.as_slice()
+                    && color.a == 1.0
+                {
+                    t = el().key(format!("{key}.paper"))
+                        .absolute(0.0, 0.0)
+                        .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
+                        .origin(0.0, 0.0)
+                        .scale(scale)
+                        .size(l.size[0] + 2.0, l.size[1])
+                        .fill(*color)
+                        .transition(enter)
+                        .child(t.offset(0.0, 0.0).scale(1.0).transition(Transition::none()));
+                }
+                t = t.paint_order(1);
+            }
+            body = body.child(fitted(t, streaming));
         }
         // Over the labels, so a lit label's backing covers the one it lights. Unlit until
         // hovered, so they never animate in and their drawing moves at once. One a streaming
@@ -286,7 +273,7 @@ impl Scene {
                 Transition::none()
             };
             body = body.child(
-                el().key(s.key.clone())
+                el().key(s.key.clone()).paint_order(2)
                     .absolute(0.0, 0.0)
                     .offset(r[0] * scale, r[1] * scale)
                     .size(r[2] * scale, r[3] * scale)

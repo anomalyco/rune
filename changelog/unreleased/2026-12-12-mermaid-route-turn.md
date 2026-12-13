@@ -1,1 +1,1 @@
-- Streaming Mermaid flowcharts now fade out horizontal routes with their labels before the nodes glide into a vertical layout. Labels no longer hang over other nodes or leave broken arrows behind.
+- Streaming Mermaid flowcharts keep arrows and labels together when the layout turns. Moving nodes now pass in front of the connectors.

@@ -163,8 +163,7 @@ pub(crate) struct Canvas {
     /// Where each node, edge and frame's drawing starts ([`Canvas::part`]), and their names.
     pub(crate) marks: Vec<Mark>,
     pub(crate) names: Names,
-    /// A horizontal diagram turned vertical to fit: its edges are keyed apart from the
-    /// horizontal ones'.
+    /// A horizontal diagram turned vertical to fit. Its origin changes, not its identity.
     pub(crate) turned: bool,
 }
 
