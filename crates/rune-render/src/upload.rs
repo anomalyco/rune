@@ -112,19 +112,31 @@ pub(crate) const fn plan_globals_write(
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const WASM_WIDE_HOLE_COALESCE_MAX: usize = 64;
 
-/// Maximum cumulative skipped compact-glyph slots bridged across one dirty wide span on `wasm32`
-/// (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`.
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) const WASM_WIDE_COALESCE_MAX_SKIPPED: usize = 256;
+/// Maximum single skipped compact-glyph hole (in instances) bridged between adjacent dirty wide
+/// sub-spans on native backends (`32 * 128 B = 4 KiB`) to cut fragmented staging copies.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) const NATIVE_WIDE_HOLE_COALESCE_MAX: usize = 32;
 
-#[cfg(any(target_arch = "wasm32", test))]
+/// Active per-target maximum compact-glyph hole bridged between adjacent dirty wide sub-spans.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const WIDE_HOLE_COALESCE_MAX: usize = WASM_WIDE_HOLE_COALESCE_MAX;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const WIDE_HOLE_COALESCE_MAX: usize = NATIVE_WIDE_HOLE_COALESCE_MAX;
+
+/// Maximum cumulative skipped compact-glyph slots bridged across one dirty wide span
+/// (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`.
+pub(crate) const WIDE_COALESCE_MAX_SKIPPED: usize = 256;
+
+#[cfg(test)]
+pub(crate) const WASM_WIDE_COALESCE_MAX_SKIPPED: usize = WIDE_COALESCE_MAX_SKIPPED;
+
 pub(crate) fn for_each_excluding_coalesced(
     span: std::ops::Range<usize>,
     excluded: &[std::ops::Range<u32>],
     max_hole: usize,
     mut emit: impl FnMut(std::ops::Range<usize>),
 ) {
-    let max_total_skipped = WASM_WIDE_COALESCE_MAX_SKIPPED.min(span.len() / 4);
+    let max_total_skipped = WIDE_COALESCE_MAX_SKIPPED.min(span.len() / 4);
     let mut total_skipped = 0usize;
     let mut open: Option<std::ops::Range<usize>> = None;
     draw::compact_glyph::for_each_excluding(span, excluded, |sub| match &mut open {
@@ -714,8 +726,17 @@ impl Renderer {
         // scope untouched under matching renderer state, keeps the last frame's layer plan.
         let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
             || (has_layers
-                && !write_out.layers_touched
-                && self.can_keep_unchanged_layers(instances.len(), viewport, &staging));
+                && if !write_out.layers_touched {
+                    self.can_keep_unchanged_layers(instances.len(), viewport, &staging)
+                } else {
+                    write_out.same_layer_structure
+                        && self.try_keep_inline_only_layers(
+                            instances,
+                            viewport,
+                            &staging,
+                            write_out.first_changed.unwrap_or(0),
+                        )
+                });
         if !layers_kept {
             let scoped = has_layers && write_out.same_layer_structure;
             self.prepare_layers_inner(
