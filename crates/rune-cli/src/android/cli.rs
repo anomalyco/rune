@@ -19,7 +19,7 @@ Build options (shared by `build` and `run`):
   --no-default-features           Pass --no-default-features to Cargo
   --release                       Build native libraries in release profile
   --compress-native-libs          Deflate lib/<abi>/*.so and classes*.dex (level 9) and set
-                                  android:extractNativeLibs="true" if omitted (opt-in)
+                                  android:extractNativeLibs=\"true\" if omitted (opt-in)
   --minify                        Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
   --proguard-rules <file>         Extra R8/ProGuard keep rules file (repeatable)
   --compact                       Shorthand enabling --compress-native-libs and --minify

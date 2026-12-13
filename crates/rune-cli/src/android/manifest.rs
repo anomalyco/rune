@@ -61,13 +61,21 @@ pub fn parse_android_manifest(xml: &str) -> Result<ParsedAndroidManifest, CliErr
     })
 }
 
-/// Outcome of ensuring `android:extractNativeLibs="true"` on `<application>`.
+/// Standard Android XML namespace URI for `android:*` attributes.
+pub const ANDROID_NS_URI: &str = "http://schemas.android.com/apk/res/android";
+
+/// Outcome of ensuring `extractNativeLibs="true"` on `<application>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractNativeLibsPatch {
-    /// The manifest already sets `android:extractNativeLibs="true"`.
+    /// The manifest already sets `extractNativeLibs="true"` in the Android namespace.
     AlreadyEnabled,
-    /// Rewritten XML text with `android:extractNativeLibs="true"` added to `<application>`.
+    /// Rewritten XML text with `extractNativeLibs="true"` added to `<application>`.
     Patched(String),
+}
+
+enum AndroidNs<'a> {
+    Declared(&'a str),
+    Undeclared { android_prefix_taken: bool },
 }
 
 /// Reads `AndroidManifest.xml` and prepares it for `--compress-native-libs`.
@@ -89,46 +97,101 @@ pub fn prepare_manifest_for_compressed_libs(
     })
 }
 
-/// Ensures `<application>` in `AndroidManifest.xml` enables `android:extractNativeLibs="true"`.
+/// Ensures `<application>` in `AndroidManifest.xml` enables `extractNativeLibs="true"` in the
+/// `http://schemas.android.com/apk/res/android` namespace.
 ///
-/// Fails with a clear conflict error when the manifest explicitly sets
-/// `android:extractNativeLibs="false"` (or any value other than `"true"`).
+/// Resolves any declared `xmlns:<prefix>="http://schemas.android.com/apk/res/android"` prefix
+/// (falling back to declaring `xmlns:android` only if no Android namespace is present), checks
+/// exact XML attributes (never substrings inside other attribute values), and fails with a clear
+/// conflict error when `extractNativeLibs="false"` (or another non-`"true"` value) is explicitly set.
 pub fn ensure_extract_native_libs_true(xml: &str) -> Result<ExtractNativeLibsPatch, CliError> {
     let Some((start, end)) = find_opening_tag_span(xml, "application") else {
         return Err(CliError::new(
             "missing `<application>` element required for `android:extractNativeLibs=\"true\"`",
         ));
     };
-    let tag = &xml[start..end];
-    if let Some(raw_val) = extract_attr(tag, "android:extractNativeLibs") {
+    let app_tag = &xml[start..end];
+    let manifest_tag = find_opening_tag_span(xml, "manifest").map(|(s, e)| &xml[s..e]);
+    let ns = resolve_android_ns_prefix(manifest_tag, app_tag);
+
+    let (attr_name, insertion) = match ns {
+        AndroidNs::Declared(prefix) => (
+            format!("{prefix}:extractNativeLibs"),
+            format!("{prefix}:extractNativeLibs=\"true\""),
+        ),
+        AndroidNs::Undeclared {
+            android_prefix_taken: false,
+        } => (
+            "android:extractNativeLibs".to_string(),
+            format!("xmlns:android=\"{ANDROID_NS_URI}\" android:extractNativeLibs=\"true\""),
+        ),
+        AndroidNs::Undeclared {
+            android_prefix_taken: true,
+        } => (
+            "rune_android:extractNativeLibs".to_string(),
+            format!(
+                "xmlns:rune_android=\"{ANDROID_NS_URI}\" rune_android:extractNativeLibs=\"true\""
+            ),
+        ),
+    };
+
+    if let Some(raw_val) = extract_attr(app_tag, &attr_name) {
         let val = raw_val.trim();
         if val.eq_ignore_ascii_case("true") {
             return Ok(ExtractNativeLibsPatch::AlreadyEnabled);
         }
         if val.eq_ignore_ascii_case("false") {
-            return Err(CliError::new(
-                "explicitly sets `android:extractNativeLibs=\"false\"`, which conflicts with `--compress-native-libs` / `--compact` (`compress_native_libs = true`); remove `android:extractNativeLibs=\"false\"`, set it to `\"true\"`, or disable compressed native libraries",
-            ));
+            return Err(error_fmt(format_args!(
+                "explicitly sets `{attr_name}=\"false\"`, which conflicts with `--compress-native-libs` / `--compact` (`compress_native_libs = true`); remove `{attr_name}=\"false\"`, set it to `\"true\"`, or disable compressed native libraries"
+            )));
         }
         return Err(error_fmt(format_args!(
-            "explicitly sets `android:extractNativeLibs=\"{val}\"` which cannot be combined with `--compress-native-libs` / `--compact`; set it to `\"true\"` or omit it"
+            "explicitly sets `{attr_name}=\"{val}\"` which cannot be combined with `--compress-native-libs` / `--compact`; set it to `\"true\"` or omit it"
         )));
     }
 
-    let close_len = if tag.ends_with("/>") { 2 } else { 1 };
+    let close_len = if app_tag.ends_with("/>") { 2 } else { 1 };
     let insert_at = end - close_len;
     let needs_leading_space = !xml[..insert_at].ends_with(|c: char| c.is_ascii_whitespace());
-    let mut patched = String::with_capacity(xml.len() + 36);
+    let mut patched = String::with_capacity(xml.len() + insertion.len() + 2);
     patched.push_str(&xml[..insert_at]);
     if needs_leading_space {
         patched.push(' ');
     }
-    patched.push_str("android:extractNativeLibs=\"true\"");
+    patched.push_str(&insertion);
     if close_len == 2 && !needs_leading_space {
         patched.push(' ');
     }
     patched.push_str(&xml[insert_at..]);
     Ok(ExtractNativeLibsPatch::Patched(patched))
+}
+
+fn resolve_android_ns_prefix<'a>(
+    manifest_tag: Option<&'a str>,
+    app_tag: &'a str,
+) -> AndroidNs<'a> {
+    let mut seen_prefixes: Vec<&'a str> = Vec::new();
+    let mut android_prefix_taken = false;
+    // `<application>` namespace declarations shadow `<manifest>` declarations.
+    for tag in std::iter::once(app_tag).chain(manifest_tag) {
+        for (name, val) in iter_tag_attrs(tag) {
+            if let Some(prefix) = name.strip_prefix("xmlns:")
+                && !prefix.is_empty()
+                && !seen_prefixes.contains(&prefix)
+            {
+                seen_prefixes.push(prefix);
+                if val.trim() == ANDROID_NS_URI {
+                    return AndroidNs::Declared(prefix);
+                }
+                if prefix == "android" {
+                    android_prefix_taken = true;
+                }
+            }
+        }
+    }
+    AndroidNs::Undeclared {
+        android_prefix_taken,
+    }
 }
 
 fn strip_xml_comments(xml: &str) -> String {
@@ -156,6 +219,13 @@ fn find_opening_tag_span(xml: &str, tag_name: &str) -> Option<(usize, usize)> {
         if bytes[idx..].starts_with(b"<!--") {
             if let Some(end_rel) = xml[idx + 4..].find("-->") {
                 idx += 4 + end_rel + 3;
+                continue;
+            }
+            return None;
+        }
+        if bytes[idx..].starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = xml[idx + 9..].find("]]>") {
+                idx += 9 + end_rel + 3;
                 continue;
             }
             return None;
@@ -328,17 +398,35 @@ fn find_tag_end(slice: &str) -> Option<usize> {
 }
 
 fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    iter_tag_attrs(tag)
+        .into_iter()
+        .find(|(name, _)| *name == attr_name)
+        .map(|(_, val)| val)
+}
+
+fn iter_tag_attrs(tag: &str) -> Vec<(&str, &str)> {
     let bytes = tag.as_bytes();
     let mut idx = 0usize;
+    // Skip leading `<` and the element tag name itself.
+    while idx < bytes.len() && (bytes[idx] == b'<' || bytes[idx].is_ascii_whitespace()) {
+        idx += 1;
+    }
+    while idx < bytes.len()
+        && !bytes[idx].is_ascii_whitespace()
+        && bytes[idx] != b'>'
+        && bytes[idx] != b'/'
+    {
+        idx += 1;
+    }
+
+    let mut attrs = Vec::new();
     while idx < bytes.len() {
-        // Skip tag opening `<name` or whitespace.
-        while idx < bytes.len() && (bytes[idx] == b'<' || bytes[idx].is_ascii_whitespace()) {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
             idx += 1;
         }
         if idx >= bytes.len() || bytes[idx] == b'>' || bytes[idx] == b'/' {
             break;
         }
-        // Read token (tag name or attribute name).
         let name_start = idx;
         while idx < bytes.len()
             && !bytes[idx].is_ascii_whitespace()
@@ -368,11 +456,11 @@ fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
                 if idx < bytes.len() {
                     idx += 1;
                 }
-                if name == attr_name {
-                    return Some(val);
+                if !name.is_empty() {
+                    attrs.push((name, val));
                 }
             }
         }
     }
-    None
+    attrs
 }

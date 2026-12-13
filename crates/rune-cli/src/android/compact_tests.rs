@@ -210,23 +210,67 @@ fn manifest_patching_injects_extract_native_libs_and_rejects_explicit_false() {
         ExtractNativeLibsPatch::AlreadyEnabled
     );
 
-    // Self-closing <application/> tag works too.
-    let self_closing = r#"<manifest package="dev.rune.demo"><application android:label="App" /></manifest>"#;
+    // Self-closing <application/> tag with declared xmlns:android injects only the attribute.
+    let self_closing = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.rune.demo"><application android:label="App" /></manifest>"#;
     let patched_sc = match ensure_extract_native_libs_true(self_closing).unwrap() {
         ExtractNativeLibsPatch::Patched(xml) => xml,
         other => panic!("expected Patched, got {other:?}"),
     };
     assert_eq!(
         patched_sc,
-        r#"<manifest package="dev.rune.demo"><application android:label="App" android:extractNativeLibs="true" /></manifest>"#
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.rune.demo"><application android:label="App" android:extractNativeLibs="true" /></manifest>"#
     );
     assert_eq!(
         parse_android_manifest(&patched_sc).unwrap().package,
         "dev.rune.demo"
     );
 
+    // Missing Android namespace declaration injects xmlns:android cleanly on <application>.
+    let no_ns = r#"<manifest package="dev.rune.demo"><application /></manifest>"#;
+    let patched_no_ns = match ensure_extract_native_libs_true(no_ns).unwrap() {
+        ExtractNativeLibsPatch::Patched(xml) => xml,
+        other => panic!("expected Patched, got {other:?}"),
+    };
+    assert_eq!(
+        patched_no_ns,
+        r#"<manifest package="dev.rune.demo"><application xmlns:android="http://schemas.android.com/apk/res/android" android:extractNativeLibs="true" /></manifest>"#
+    );
+
+    // Custom Android namespace prefix (`xmlns:a=...`) is resolved for both injection and conflict checks.
+    let custom_prefix = r#"<manifest xmlns:a="http://schemas.android.com/apk/res/android" package="dev.rune.demo"><application a:label='Example a:extractNativeLibs="false"' /></manifest>"#;
+    let patched_custom = match ensure_extract_native_libs_true(custom_prefix).unwrap() {
+        ExtractNativeLibsPatch::Patched(xml) => xml,
+        other => panic!("expected Patched, got {other:?}"),
+    };
+    assert!(patched_custom.contains(r#"a:extractNativeLibs="true""#));
+    assert!(!patched_custom.contains("xmlns:android"));
+    assert_eq!(
+        ensure_extract_native_libs_true(&patched_custom).unwrap(),
+        ExtractNativeLibsPatch::AlreadyEnabled
+    );
+
+    let custom_false = r#"<manifest xmlns:a="http://schemas.android.com/apk/res/android" package="dev.rune.demo"><application a:extractNativeLibs="false" /></manifest>"#;
+    let custom_err = ensure_extract_native_libs_true(custom_false).unwrap_err();
+    assert!(custom_err.message.contains(r#"a:extractNativeLibs="false""#));
+
+    // Attribute value containing android:extractNativeLibs="false" must NOT trigger a false conflict.
+    let attr_substring = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.rune.demo"><application android:label='Example android:extractNativeLibs="false"' /></manifest>"#;
+    let patched_sub = match ensure_extract_native_libs_true(attr_substring).unwrap() {
+        ExtractNativeLibsPatch::Patched(xml) => xml,
+        other => panic!("expected Patched, got {other:?}"),
+    };
+    assert!(patched_sub.contains(r#"android:extractNativeLibs="true""#));
+
+    // When `xmlns:android` is bound to a non-Android URI, use an unused fallback prefix.
+    let other_ns = r#"<manifest xmlns:android="https://example.com/other" package="dev.rune.demo"><application /></manifest>"#;
+    let patched_other = match ensure_extract_native_libs_true(other_ns).unwrap() {
+        ExtractNativeLibsPatch::Patched(xml) => xml,
+        other => panic!("expected Patched, got {other:?}"),
+    };
+    assert!(patched_other.contains(r#"xmlns:rune_android="http://schemas.android.com/apk/res/android" rune_android:extractNativeLibs="true""#));
+
     // Explicit android:extractNativeLibs="false" fails with a clear conflict error.
-    let explicit_false = r#"<manifest package="dev.rune.demo"><application android:extractNativeLibs="false" /></manifest>"#;
+    let explicit_false = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.rune.demo"><application android:extractNativeLibs="false" /></manifest>"#;
     let err = ensure_extract_native_libs_true(explicit_false).unwrap_err();
     assert!(err.message.contains("extractNativeLibs"));
     assert!(err.message.contains("false"));
@@ -444,6 +488,22 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
         resolve_rune_proguard_rules(&kt_dir, None),
         Some(shipped_rules.clone())
     );
+
+    // Metadata-resolved rules take precedence over rune_kotlin_dir sibling lookup.
+    let pinned_rules = tmp.path().join("pinned-rune/android/proguard-rules.pro");
+    touch(&pinned_rules);
+    assert_eq!(
+        resolve_rune_proguard_rules(&kt_dir, Some(&pinned_rules)),
+        Some(pinned_rules)
+    );
+
+    // Custom `--rune-kotlin-dir` must NEVER walk arbitrary ancestors to pick up unrelated rules.
+    let custom_repo = tmp.path().join("consumer-repo");
+    let unrelated_rules = custom_repo.join("proguard-rules.pro");
+    let custom_kt = custom_repo.join("vendor/kotlin/dev/rune");
+    touch(&unrelated_rules);
+    touch(&custom_kt.join("RuneActivity.kt"));
+    assert_eq!(resolve_rune_proguard_rules(&custom_kt, None), None);
 
     // Toolchain discovers `java` and `build-tools/<ver>/lib/d8.jar` when present,
     // and `run_dex_compiler` falls back to `d8` when `java` or `d8.jar` is unavailable.

@@ -144,32 +144,44 @@ pub fn build_aapt2_compile_args(res_dir: &Path, compiled_zip: &Path) -> Vec<OsSt
     ]
 }
 
-/// Fallback R8/ProGuard keep rules matching `crates/rune/android/proguard-rules.pro`
-/// when building against an older pinned `rune` checkout that does not yet ship the file.
-pub const DEFAULT_RUNE_PROGUARD_RULES: &str = "\
-# Default R8 / ProGuard keep rules shipped by Rune's Android host.
--keep class dev.rune.** { *; }
--dontwarn org.jetbrains.annotations.**
-";
+/// Bundled R8/ProGuard keep rules matching `crates/rune/android/proguard-rules.pro`
+/// used when building against an older pinned `rune` checkout that does not yet ship the file.
+pub const DEFAULT_RUNE_PROGUARD_RULES: &str =
+    include_str!("../../../rune/android/proguard-rules.pro");
 
-/// Locates Rune's shipped `android/proguard-rules.pro` relative to `rune_kotlin_dir`
-/// (or from `cargo metadata` resolution).
+/// Locates Rune's shipped `android/proguard-rules.pro`.
+///
+/// Prefers the pinned `rune` crate's metadata-resolved `android/proguard-rules.pro`. Only falls
+/// back to the sibling `android/proguard-rules.pro` when `rune_kotlin_dir` matches Rune's
+/// canonical `.../android/src/main/java/dev/rune` directory layout (never walking arbitrary
+/// ancestor directories that could pick up an unrelated consumer `proguard-rules.pro`).
 pub fn resolve_rune_proguard_rules(
     rune_kotlin_dir: &Path,
     metadata_rules: Option<&Path>,
 ) -> Option<PathBuf> {
-    let mut cur = Some(rune_kotlin_dir);
-    for _ in 0..=5 {
-        let Some(dir) = cur else {
-            break;
-        };
-        let candidate = dir.join("proguard-rules.pro");
-        if candidate.is_file() {
+    if let Some(rules) = metadata_rules.filter(|p| p.is_file()) {
+        return Some(rules.to_path_buf());
+    }
+    let expected_suffix = ["android", "src", "main", "java", "dev", "rune"];
+    let components: Vec<&str> = rune_kotlin_dir
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if components.len() >= expected_suffix.len()
+        && components[components.len() - expected_suffix.len()..] == expected_suffix
+    {
+        let android_dir = rune_kotlin_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent);
+        if let Some(candidate) = android_dir.map(|d| d.join("proguard-rules.pro"))
+            && candidate.is_file()
+        {
             return Some(candidate);
         }
-        cur = dir.parent();
     }
-    metadata_rules.filter(|p| p.is_file()).map(Path::to_path_buf)
+    None
 }
 
 /// Constructs `aapt2 link` arguments, including `--min-sdk-version`, optional `--proguard`

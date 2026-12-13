@@ -83,60 +83,45 @@ fi
 
 prepare_manifest_for_compressed_libs() {
   python3 - "$1" "${2:-}" <<'PY'
-import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+ATTR = f"{{{ANDROID_NS}}}extractNativeLibs"
 
 src = Path(sys.argv[1])
 dst = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
-xml = src.read_text(encoding="utf-8")
 
-pos = 0
-n = len(xml)
-span = None
-while pos < n:
-    if xml.startswith("<!--", pos):
-        end = xml.find("-->", pos + 4)
-        if end == -1:
-            break
-        pos = end + 3
-        continue
-    if xml.startswith("<application", pos):
-        after = pos + len("<application")
-        if after < n and xml[after] in " \t\r\n>/":
-            quote = None
-            j = after
-            while j < n:
-                ch = xml[j]
-                if quote is not None:
-                    if ch == quote:
-                        quote = None
-                elif ch in "\"'":
-                    quote = ch
-                elif ch == ">":
-                    span = (pos, j + 1)
-                    break
-                j += 1
-            if span is not None:
-                break
-    pos += 1
+prefixes = {}
+try:
+    for _, (prefix, uri) in ET.iterparse(src, events=("start-ns",)):
+        if prefix and uri not in prefixes:
+            prefixes[uri] = prefix
+            ET.register_namespace(prefix, uri)
+    tree = ET.parse(src)
+except ET.ParseError as err:
+    sys.stderr.write(f"error: failed to parse {src}: {err}\n")
+    sys.exit(1)
 
-if span is None:
+if ANDROID_NS not in prefixes:
+    fallback_prefix = "rune_android" if "android" in prefixes.values() else "android"
+    ET.register_namespace(fallback_prefix, ANDROID_NS)
+
+root = tree.getroot()
+app = root.find("application")
+if app is None:
     sys.stderr.write(
         f"error: {src} is missing an <application> element required for --compress-native-libs\n"
     )
     sys.exit(1)
 
-tag = xml[span[0]:span[1]]
-match = re.search(
-    r"""(?:^|[\s])android:extractNativeLibs\s*=\s*(?:"([^"]*)"|'([^']*)')""",
-    tag,
-)
-if match:
-    val = (match.group(1) if match.group(1) is not None else match.group(2)).strip()
-    if val.lower() == "true":
+val = app.attrib.get(ATTR)
+if val is not None:
+    norm = val.strip().lower()
+    if norm == "true":
         sys.exit(0)
-    if val.lower() == "false":
+    if norm == "false":
         sys.stderr.write(
             f'error: {src} explicitly sets android:extractNativeLibs="false", which conflicts with '
             '--compress-native-libs / --compact; remove android:extractNativeLibs="false", '
@@ -144,19 +129,14 @@ if match:
         )
         sys.exit(1)
     sys.stderr.write(
-        f'error: {src} explicitly sets android:extractNativeLibs="{val}", which cannot be '
+        f'error: {src} explicitly sets android:extractNativeLibs="{val.strip()}", which cannot be '
         'combined with --compress-native-libs / --compact; set it to "true" or omit it\n'
     )
     sys.exit(1)
 
 if dst is not None:
-    close_len = 2 if tag.endswith("/>") else 1
-    insert_at = span[1] - close_len
-    needs_space = insert_at > 0 and not xml[insert_at - 1].isspace()
-    lead = " " if needs_space else ""
-    trail = " " if (close_len == 2 and not needs_space) else ""
-    patched = xml[:insert_at] + lead + 'android:extractNativeLibs="true"' + trail + xml[insert_at:]
-    dst.write_text(patched, encoding="utf-8")
+    app.set(ATTR, "true")
+    tree.write(dst, encoding="utf-8", xml_declaration=True)
     print(str(dst))
 PY
 }
