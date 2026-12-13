@@ -151,8 +151,15 @@ fn outer_virtual_scrollport_retains_pose_with_stationary_nested_vertical_scrolle
         .present_arm_pose_headless([240, 180])
         .expect("outer scrollport with stationary nested vertical scroller must arm PoseOnly");
 
-    // 2. Wheel targeting the outer scrollport (over row 2 at y = 135) steps PoseOnly with 0 views.
+    // 2. Wheel targeting the outer scrollport (over row 2 at y = 135) steps PoseOnly with 0 views
+    //    and leaves the stationary inner scroller's observers completely quiet.
     let views0 = rt.state.views.get();
+    let inner_scroll_events0 = rt.state.inner_scroll_events.get();
+    let inner_visible_events0 = rt.state.inner_visible_events.get();
+    assert!(
+        inner_visible_events0 >= 1,
+        "inner virtual_rows must have reported its initial visible range before arming"
+    );
     rt.wheel_event(
         WheelEvent::new(0.0, -24.0)
             .at(100.0, 135.0)
@@ -167,6 +174,16 @@ fn outer_virtual_scrollport_retains_pose_with_stationary_nested_vertical_scrolle
         rt.state.views.get(),
         views0,
         "outer PoseOnly must run 0 view rebuilds"
+    );
+    assert_eq!(
+        rt.state.inner_scroll_events.get(),
+        inner_scroll_events0,
+        "outer PoseOnly must not fire inner on_scroll_offset"
+    );
+    assert_eq!(
+        rt.state.inner_visible_events.get(),
+        inner_visible_events0,
+        "outer PoseOnly must not fire inner on_visible_rows"
     );
     assert!((scroll_y_of(&rt, "outer-scroll") - 24.0).abs() < 1e-3);
     assert_eq!(scroll_y_of(&rt, "inner-vlist-scroll"), 0.0);
@@ -192,6 +209,11 @@ fn outer_virtual_scrollport_retains_pose_with_stationary_nested_vertical_scrolle
     );
     assert!((scroll_y_of(&rt, "inner-vlist-scroll") - 10.0).abs() < 1e-3);
     assert!((scroll_y_of(&rt, "outer-scroll") - 24.0).abs() < 1e-3);
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.inner_scroll_events.get() > inner_scroll_events0,
+        "inner on_scroll_offset must fire once the inner scroller scrolls"
+    );
 }
 
 #[test]
@@ -282,4 +304,265 @@ fn active_inner_vertical_scroller_glide_blocks_outer_pose_only_until_settled() {
     let _ = rt
         .present_arm_pose_headless([240, 180])
         .expect("outer scrollport must arm PoseOnly once inner scroller settles");
+}
+
+#[test]
+fn nested_partially_mounted_virtual_list_spacers_clipped_to_inner_scrollport() {
+    struct State {
+        views: Rc<Cell<u64>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        let outer_list = col()
+            .key("outer-list")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                30,
+                64.0,
+                |_: &State, i| format!("po-{i}").into(),
+                |_: &State, i| {
+                    if i == 0 {
+                        let inner_list = col()
+                            .key("inner-long-list")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                60,
+                                20.0,
+                                |_: &State, j| format!("pi-{j}").into(),
+                                |_: &State, j| {
+                                    el().size(180.0, 20.0)
+                                        .fill(if j % 2 == 0 { CARD_A } else { CARD_B })
+                                        .child(text(format!("diff line {j}")))
+                                },
+                            );
+                        col().key("card-0").size(190.0, 64.0).child(
+                            col()
+                                .key("inner-long-scroll")
+                                .size(190.0, 48.0)
+                                .scroll(ScrollSpec::default())
+                                .child(inner_list),
+                        )
+                    } else {
+                        el().size(190.0, 64.0)
+                            .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+                            .child(text(format!("turn {i}")))
+                    }
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(73))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("outer-scroll")
+                .absolute(10.0, 10.0)
+                .size(210.0, 150.0)
+                .scroll(ScrollSpec::default())
+                .child(outer_list)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            views: Rc::new(Cell::new(0)),
+        },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Scroll the long nested virtual list to the middle so it has BOTH leading and trailing
+    // unmounted spacers, then advance past nudge/refill settlement.
+    rt.update(|_, tx| tx.scroll_to_instant("inner-long-scroll", 0.0, 500.0));
+    for _ in 0..32 {
+        let _ = rt.frame(1.0 / 30.0);
+    }
+
+    let inner_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("inner-long-list"))
+        .expect("inner-long-list node")
+        .path
+        .as_str()
+        .to_owned();
+    let v = &rt.core().commit.virtuals[&inner_path];
+    let cur = v.mounted_row_range();
+    assert!(
+        cur.start > 0 && v.before_f64 > 0.0,
+        "inner virtual list must have a leading unmounted spacer, got mounted={cur:?}, before={}",
+        v.before_f64
+    );
+    assert!(
+        cur.end < v.row_count() && v.after_f64 > 0.0,
+        "inner virtual list must have a trailing unmounted spacer, got mounted={cur:?}, after={}",
+        v.after_f64
+    );
+
+    // Outer scrollport must capture Eligible without its proven coverage truncated by the inner
+    // list's clipped leading/trailing spacers.
+    let content = rt
+        .present_layer_content(RetainedLayerId(73))
+        .expect("partially mounted nested virtual list must not block outer retained capture");
+    assert!(
+        content.painted_coverage.painted_interval.max_y >= 190.0,
+        "outer painted_interval.max_y must not be truncated by inner clipped spacers, got {:?}",
+        content.painted_coverage.painted_interval
+    );
+    let _ = rt
+        .present_arm_pose_headless([240, 180])
+        .expect("outer scrollport with partially mounted nested virtual list must arm PoseOnly");
+
+    let views0 = rt.state.views.get();
+    rt.wheel_event(
+        WheelEvent::new(0.0, -30.0)
+            .at(100.0, 135.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let _ = rt
+        .present_step_pose_headless([240, 180])
+        .expect("outer PoseOnly scroll must step cleanly past inner clipped spacers");
+    assert_eq!(rt.state.views.get(), views0);
+    assert!((scroll_y_of(&rt, "outer-scroll") - 30.0).abs() < 1e-3);
+}
+
+#[test]
+fn inner_momentum_fling_invalidates_armed_outer_pose_before_outer_wheel() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let outer_list = col()
+            .key("outer-list")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                24,
+                60.0,
+                |_: &(), i| format!("fr-{i}").into(),
+                |_: &(), i| {
+                    if i == 0 {
+                        col().key("card-0").size(190.0, 60.0).child(
+                            col()
+                                .key("inner-fling")
+                                .size(190.0, 48.0)
+                                .scroll(ScrollSpec::default())
+                                .child(el().size(180.0, 300.0).fill(CARD_A)),
+                        )
+                    } else if i == 1 {
+                        col().key("card-1").size(190.0, 60.0).child(
+                            col()
+                                .key("inner-fling-x")
+                                .size(190.0, 48.0)
+                                .scroll_x()
+                                .child(el().size(500.0, 44.0).fill(CARD_B)),
+                        )
+                    } else {
+                        el().size(190.0, 60.0)
+                            .fill(CARD_A)
+                            .child(text(format!("row {i}")))
+                    }
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(74))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("outer-scroll")
+                .absolute(10.0, 10.0)
+                .size(210.0, 150.0)
+                .scroll(ScrollSpec::default())
+                .child(outer_list)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 180.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Part A: arm outer -> vertical inner fling -> outer wheel must NOT take PoseOnly.
+    let _ = rt
+        .present_arm_pose_headless([240, 180])
+        .expect("outer scrollport must arm PoseOnly");
+    let handoff_y = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::ScrollChainHandoff);
+    rt.fling(100.0, 30.0, -360.0);
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::ScrollChainHandoff),
+        handoff_y + 1,
+        "vertical fling on inner scroller must invalidate armed outer PoseOnly"
+    );
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, -20.0)
+            .at(100.0, 135.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    assert!(
+        rt.present_step_pose_headless([240, 180]).is_err(),
+        "outer wheel after inner vertical fling must not step PoseOnly and skip inner momentum"
+    );
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(
+        scroll_y_of(&rt, "inner-fling") > 0.0,
+        "inner vertical momentum fling must advance on the next frame"
+    );
+    assert!((scroll_y_of(&rt, "outer-scroll") - 20.0).abs() < 1e-3);
+
+    // Settle inner vertical fling so outer re-arms.
+    for _ in 0..300 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let _ = rt
+        .present_arm_pose_headless([240, 180])
+        .expect("outer scrollport must re-arm PoseOnly after inner vertical fling settles");
+
+    // Part B: arm outer -> horizontal inner fling_xy -> outer wheel must NOT take PoseOnly.
+    // Row 1 sits at doc y = 60..120; at outer scroll_y = 20, inner-fling-x spans screen y = 50..98.
+    let handoff_x = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::ScrollChainHandoff);
+    rt.fling_xy(100.0, 74.0, -360.0, 0.0);
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::ScrollChainHandoff),
+        handoff_x + 1,
+        "horizontal fling_xy on inner scroller must invalidate armed outer PoseOnly"
+    );
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(100.0, 135.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    assert!(
+        rt.present_step_pose_headless([240, 180]).is_err(),
+        "outer wheel after inner horizontal fling must not step PoseOnly and skip inner momentum"
+    );
+    let _ = rt.frame(1.0 / 60.0);
+    let inner_x_id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("inner-fling-x"))
+        .expect("inner-fling-x node")
+        .id;
+    assert!(
+        rt.core().scroll.scrolls[&inner_x_id].x.offset > 0.0,
+        "inner horizontal momentum fling must advance on the next frame"
+    );
 }

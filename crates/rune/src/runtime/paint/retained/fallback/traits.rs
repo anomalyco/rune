@@ -89,26 +89,8 @@ impl RuntimeCore {
                 if j > root_idx && self.has_inner_scroll_ancestor(root_idx, j) {
                     // A nested `.virtual_rows` owned by an inner scroller (e.g. a diff/log/tool
                     // card inside a row) stays stationary during outer `PoseOnly` scrolling; fail
-                    // closed while the inner list has active overscan fill, stale extents, or
-                    // unsettled row-growth motion.
-                    let inner_vlist_busy = self
-                        .commit
-                        .virtuals
-                        .get(node.path.as_str())
-                        .is_some_and(|v| {
-                            v.has_deferred_overscan_fill()
-                                || v.has_stale_extents()
-                                || v.is_restored_pending()
-                        })
-                        || self.motion.stacks.get(&node.id).is_some_and(|stack| {
-                            stack.moving
-                                || stack.growing
-                                || !stack.closing.is_empty()
-                                || !stack.pending_heights.is_empty()
-                                || stack.handoff.row().is_some()
-                                || !stack.runs.is_empty()
-                        });
-                    if inner_vlist_busy {
+                    // closed until its fill, mounted state, entering rows, and growth stack settle.
+                    if self.nested_virtual_list_unsettled(j) {
                         pose_blocked = true;
                     }
                 } else {
@@ -315,19 +297,75 @@ impl RuntimeCore {
         false
     }
 
-    /// Returns `true` when any strict ancestor of `node_idx` below `root_idx` is a scroll viewport.
-    fn has_inner_scroll_ancestor(&self, root_idx: usize, node_idx: usize) -> bool {
+    /// Returns the nearest strict ancestor of `node_idx` below `root_idx` that is a scroll
+    /// viewport, if any.
+    pub(in crate::runtime::paint::retained) fn inner_scroll_ancestor(
+        &self,
+        root_idx: usize,
+        node_idx: usize,
+    ) -> Option<usize> {
         let mut cur = self.tree.nodes[node_idx].parent();
         while let Some(p) = cur {
             if p == root_idx {
-                return false;
+                return None;
             }
             if self.tree.nodes[p].scroll.is_some() {
-                return true;
+                return Some(p);
             }
             cur = self.tree.nodes[p].parent();
         }
-        false
+        None
+    }
+
+    /// Returns `true` when any strict ancestor of `node_idx` below `root_idx` is a scroll viewport.
+    #[inline]
+    fn has_inner_scroll_ancestor(&self, root_idx: usize, node_idx: usize) -> bool {
+        self.inner_scroll_ancestor(root_idx, node_idx).is_some()
+    }
+
+    /// Returns `true` when a nested `.virtual_rows` list at `node_idx` (owned by an inner scroll
+    /// viewport) has pending fill, unmounted state, stale extents, unsettled entering rows, or
+    /// active growth-stack motion — mirroring `eligible_virtual_list_for_viewport`.
+    fn nested_virtual_list_unsettled(&self, node_idx: usize) -> bool {
+        let node = &self.tree.nodes[node_idx];
+        let list_path = node.path.as_str();
+        let Some(v) = self.commit.virtuals.get(list_path) else {
+            return true;
+        };
+        if (self.commit.virtual_fill.is_active() && self.virtual_window_changed())
+            || v.has_deferred_overscan_fill()
+            || v.has_stale_extents()
+            || v.is_restored_pending()
+            || v.mounted.is_none()
+        {
+            return true;
+        }
+        if !v.entering.is_empty() {
+            for key in &v.entering {
+                let row_path = crate::runtime::commit::path::node_path(list_path, Some(key), 0);
+                let Some(&id) = self.tree.path_ids.get(row_path.as_str()) else {
+                    continue;
+                };
+                if self.scene.phase(id) != Some(rune_motion::Phase::Present)
+                    || self
+                        .motion
+                        .grows
+                        .get(&id)
+                        .is_some_and(|g| g.moving() || (g.h <= 1e-4 && g.target > 1e-4))
+                {
+                    return true;
+                }
+            }
+        }
+        self.motion.stacks.get(&node.id).is_some_and(|stack| {
+            stack.moving
+                || stack.growing
+                || !stack.closing.is_empty()
+                || !stack.pending_heights.is_empty()
+                || stack.width_hold != crate::runtime::types::WidthHold::Off
+                || stack.handoff.row().is_some()
+                || !stack.runs.is_empty()
+        })
     }
 
     /// Returns `true` when an inner scroll viewport `id` has active scroll motion (glide, coast,
