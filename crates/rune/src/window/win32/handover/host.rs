@@ -299,6 +299,7 @@ impl Host {
         w.config = config;
         w.surface_ok = true;
         w.bump_swap_generation();
+        w.configure_compositor_pace(gpu.backend());
         if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
             w.surface_retries.note_software();
         }
@@ -565,6 +566,7 @@ impl Host {
         // From a hand-over: unregister waits and drop the swap chain before replacing `mode`,
         // which drops its DirectComposition `Handover`. DWM kept the window's own content, which
         // the CPU goes on drawing.
+        w.native.compositor_pace.disable();
         w.native.slot.reset();
         w.native.dxgi_present.reset();
         w.alpha = None;

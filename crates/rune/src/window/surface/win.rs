@@ -216,6 +216,7 @@ impl Drop for Win {
         self.shutdown_cpu_presenter();
         self.native.native_views.detach_all();
         self.a11y.take();
+        self.native.compositor_pace.stop();
         self.native.slot.reset();
         self.native.dxgi_present.reset();
         #[cfg(feature = "media")]
@@ -269,6 +270,11 @@ impl Win {
         let mut entry = self.display_hz.get();
         let _ = entry.step(DisplayHzEvent::Invalidate);
         self.display_hz.set(entry);
+        #[cfg(target_os = "windows")]
+        {
+            let hz = self.cached_display_hz();
+            self.native.compositor_pace.on_display_changed(hz);
+        }
     }
 
     /// Returns this window's monitor refresh rate in Hz using a `1 s` (`DISPLAY_HZ_TTL`) cache
@@ -422,7 +428,11 @@ impl Win {
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; only a failed configure drops the swap chain.
         #[cfg(target_os = "windows")]
-        self.native.slot.reconfigured(configured.is_ok());
+        {
+            self.native.slot.reconfigured(configured.is_ok());
+            let hz = self.cached_display_hz();
+            self.native.compositor_pace.on_surface_reconfigured(hz);
+        }
         #[cfg(target_os = "macos")]
         if configured.is_ok() {
             self.note_surface_configured();

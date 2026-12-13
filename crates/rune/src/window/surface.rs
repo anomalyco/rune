@@ -100,9 +100,15 @@ pub(crate) use presented::Presented;
 pub(crate) use presented::{PresentedSurface, resting_app_runtime_eligible};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{
-    ALLOW_NO_VSYNC, env_present_mode_override, env_vsync_override, pacing_for_present_mode,
-    resolve_present_mode,
+    ALLOW_NO_VSYNC, env_present_mode_override, env_vsync_override,
+    env_win32_compositor_clock_override, pacing_for_present_mode,
+    resolve_present_mode_with_compositor_clock, win32_compositor_clock_default_mailbox,
+    win32_compositor_clock_supported,
 };
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
+pub(crate) use policy::should_use_win32_compositor_pacer;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use policy::resolve_present_mode;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(crate) use policy::{present_mode_implies_vsync, present_mode_tracks_fifo_drain};
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -320,10 +326,11 @@ pub(crate) fn surface_config_with(
 }
 
 /// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using explicit
-/// present-mode policy inputs (builder mode + desktop env overrides) and `frame_latency`.
+/// present-mode policy inputs (builder mode + desktop env overrides + opt-in Win11 compositor
+/// clock) and `frame_latency`.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn surface_config_from_caps_with_policy(
+pub(crate) fn surface_config_from_caps_with_compositor_clock(
     caps: &wgpu::SurfaceCapabilities,
     backend: wgpu::Backend,
     (width, height): (u32, u32),
@@ -337,6 +344,7 @@ pub(crate) fn surface_config_from_caps_with_policy(
     env_vsync: Option<bool>,
     allow_no_vsync: bool,
     frame_latency: u32,
+    win32_compositor_clock_mailbox: bool,
 ) -> Option<wgpu::SurfaceConfiguration> {
     let (format, view_formats, color_space) =
         select_surface_format_with(caps, srgb_blend, wide_color, wide_color_blend)?;
@@ -352,7 +360,7 @@ pub(crate) fn surface_config_from_caps_with_policy(
         width,
         height,
         desired_maximum_frame_latency: frame_latency,
-        present_mode: resolve_present_mode(
+        present_mode: resolve_present_mode_with_compositor_clock(
             &caps.present_modes,
             frame_callback_paced,
             vsync,
@@ -361,10 +369,49 @@ pub(crate) fn surface_config_from_caps_with_policy(
             env_vsync,
             allow_no_vsync,
             frame_latency,
+            win32_compositor_clock_mailbox,
         ),
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats,
     })
+}
+
+/// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using explicit
+/// present-mode policy inputs (builder mode + desktop env overrides) and `frame_latency`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn surface_config_from_caps_with_policy(
+    caps: &wgpu::SurfaceCapabilities,
+    backend: wgpu::Backend,
+    size: (u32, u32),
+    srgb_blend: bool,
+    frame_callback_paced: bool,
+    wide_color: bool,
+    wide_color_blend: WideColorBlend,
+    vsync: bool,
+    requested_mode: Option<wgpu::PresentMode>,
+    env_present_mode: Option<wgpu::PresentMode>,
+    env_vsync: Option<bool>,
+    allow_no_vsync: bool,
+    frame_latency: u32,
+) -> Option<wgpu::SurfaceConfiguration> {
+    surface_config_from_caps_with_compositor_clock(
+        caps,
+        backend,
+        size,
+        srgb_blend,
+        frame_callback_paced,
+        wide_color,
+        wide_color_blend,
+        vsync,
+        requested_mode,
+        env_present_mode,
+        env_vsync,
+        allow_no_vsync,
+        frame_latency,
+        false,
+    )
 }
 
 /// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using
@@ -424,9 +471,15 @@ pub(crate) fn surface_config_with_present_mode(
     // such requests and 52 round trips; asked once, after 16 and 32. What follows is
     // `get_default_config`'s answer.
     let caps = surface.get_capabilities(adapter);
-    let config = surface_config_from_caps_with_policy(
+    let backend = adapter.get_info().backend;
+    let win32_compositor_clock_mailbox = win32_compositor_clock_default_mailbox(
+        env_win32_compositor_clock_override(),
+        win32_compositor_clock_supported(),
+        backend,
+    );
+    let config = surface_config_from_caps_with_compositor_clock(
         &caps,
-        adapter.get_info().backend,
+        backend,
         (width, height),
         srgb_blend,
         frame_callback_paced,
@@ -438,6 +491,7 @@ pub(crate) fn surface_config_with_present_mode(
         env_vsync_override(),
         ALLOW_NO_VSYNC,
         frame_latency,
+        win32_compositor_clock_mailbox,
     )?;
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
 }

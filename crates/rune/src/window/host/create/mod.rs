@@ -579,9 +579,20 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
+            let window_hz = window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .map(|mhz| mhz as f64 / 1000.0);
+            let compositor_pace = crate::window::win32::compositor_pace::CompositorPace::for_surface(
+                Some(self.frame_wake.clone()),
+                config.present_mode,
+                gpu.backend(),
+                window_hz,
+            );
             Native {
                 cloak,
                 frame,
+                compositor_pace,
                 slot,
                 mode,
                 a11y_start,

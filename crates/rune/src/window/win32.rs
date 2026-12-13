@@ -2,6 +2,7 @@
 //! deferred post-frame chores, occlusion look, covered redraws, swap-chain
 //! waitable slots and DirectComposition video layers.
 
+pub(crate) mod compositor_pace;
 pub(in crate::window) mod covered_draw;
 pub(in crate::window) mod cpu_frame;
 pub(in crate::window) mod handover;

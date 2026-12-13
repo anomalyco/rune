@@ -210,7 +210,7 @@ impl AnyHost for Host {
         });
     }
     fn has_active_file_dialog(&self) -> bool { self.file_dialog.is_active(self.app.rt()) }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn stop_pacing(&mut self) {
         if let Some(w) = &mut self.win { w.stop_pacing(); }
     }

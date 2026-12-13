@@ -24,9 +24,11 @@ use crate::window::surface::acquire;
 use crate::window::surface::{
     Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, reblend_core,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    RedrawEvent, TIMEOUT_RETRY, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    TIMEOUT_RETRY, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]

@@ -198,11 +198,16 @@ pub(in crate::window::host) fn prepare_window_render(
                         && compositor_active
                         && host.app.compositor_partial_frames(),
                 );
-                renderer.set_damage_copy_target(damage::copy_ring_target(
+                #[cfg(target_os = "windows")]
+                let compositor_mailbox_preserving = l.compositor_paced_mailbox_preserving();
+                #[cfg(not(target_os = "windows"))]
+                let compositor_mailbox_preserving = false;
+                renderer.set_damage_copy_target(damage::copy_ring_target_with_pacing(
                     l.surface.as_ref(),
                     swap,
                     l.config.present_mode,
                     whole.is_none() && corners == 0.0 && !compositor_active,
+                    compositor_mailbox_preserving,
                 ));
                 let loop_ok = !suppressed_unfocused
                     && looped.is_none_or(|p| {

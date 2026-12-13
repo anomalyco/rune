@@ -1,0 +1,401 @@
+//! Dynamic `dcomp.dll` loader and process-wide zero-idle-wake `DCompositionWaitForCompositorClock`
+//! thread for Windows 11 (build >= 22000).
+//!
+//! - On Windows 10 (`windows_build() < 22_000`) or when `DCompositionWaitForCompositorClock` is
+//!   absent from System32 `dcomp.dll`, [`is_supported`] returns `false` and zero Win32 events or
+//!   threads are ever allocated.
+//! - On Windows 11, at most ONE process-wide `"rune-dcomp-clock"` thread is spawned lazily on the
+//!   first active subscription.
+//! - While `active_subscribers == 0`, the thread resets its manual-reset control event under the
+//!   subscriber mutex, re-verifies `subscribers.is_empty()`, and blocks in
+//!   `WaitForSingleObject(ctrl_event, INFINITE)` -> zero wakeups, zero DWM calls, zero CPU.
+//! - While `active_subscribers > 0`, the thread waits in
+//!   `DCompositionWaitForCompositorClock(1, &ctrl_event, COMPOSITOR_WAIT_TIMEOUT_MS)` (never
+//!   `INFINITE`) and fans out subscriber wakers strictly outside the mutex lock inside
+//!   `catch_unwind`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
+};
+
+use crate::runtime::Waker;
+
+/// First Windows 11 build exposing `DCompositionWaitForCompositorClock` in `dcomp.dll`.
+pub(crate) const MIN_COMPOSITOR_CLOCK_BUILD: u32 = 22_000;
+
+/// Bounded wait timeout passed to `DCompositionWaitForCompositorClock` (ms, strictly within
+/// `40..=100 ms`, never `INFINITE`) so asleep, locked, RDP, or occluded desktops report
+/// `WAIT_TIMEOUT` instead of wedging active redraws.
+pub(crate) const COMPOSITOR_WAIT_TIMEOUT_MS: u32 = 50;
+
+/// `DWORD STDAPICALLTYPE DCompositionWaitForCompositorClock(UINT count, const HANDLE* handles, DWORD timeoutInMs)`.
+type WaitForCompositorClockFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
+
+/// Pure Windows build gate for `DCompositionWaitForCompositorClock` (Windows 11 build >= 22000).
+#[inline]
+pub(crate) const fn build_supports_compositor_clock(build: Option<u32>) -> bool {
+    matches!(build, Some(b) if b >= MIN_COMPOSITOR_CLOCK_BUILD)
+}
+
+/// Classified result of one `DCompositionWaitForCompositorClock(1, &ctrl_event, timeout_ms)` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockWaitResult {
+    /// `WAIT_OBJECT_0`: control event signaled (subscriber parked to 0 or hub shutting down).
+    ControlSignaled,
+    /// `WAIT_OBJECT_0 + 1`: DWM compositor clock vblank fired.
+    VblankTick,
+    /// `WAIT_TIMEOUT`: compositor clock did not tick within `timeout_ms` (asleep/locked/RDP/occluded).
+    Timeout,
+    /// `WAIT_FAILED` or unexpected error status.
+    Error,
+}
+
+/// Classifies the raw `DWORD` return code from `DCompositionWaitForCompositorClock(1, &ctrl_event, timeout_ms)`.
+#[inline]
+pub(crate) const fn classify_dcomp_wait_result(raw: u32) -> ClockWaitResult {
+    if raw == WAIT_OBJECT_0 {
+        ClockWaitResult::ControlSignaled
+    } else if raw == WAIT_OBJECT_0 + 1 {
+        ClockWaitResult::VblankTick
+    } else if raw == WAIT_TIMEOUT {
+        ClockWaitResult::Timeout
+    } else {
+        ClockWaitResult::Error
+    }
+}
+
+/// Monotonic shared compositor-clock counters readable without waking or initializing the worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClockCounters {
+    pub(crate) tick_seq: u64,
+    pub(crate) timeout_seq: u64,
+    pub(crate) error_seq: u64,
+}
+
+#[allow(unsafe_code)]
+fn resolve_wait_fn() -> Option<WaitForCompositorClockFn> {
+    static WAIT_FN: OnceLock<Option<WaitForCompositorClockFn>> = OnceLock::new();
+    *WAIT_FN.get_or_init(|| {
+        if !build_supports_compositor_clock(super::dark_mode::windows_build()) {
+            return None;
+        }
+        let module = super::load_system_dll("dcomp.dll");
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: `module` is a live System32 `dcomp.dll` `HMODULE` cached process-wide (never
+        // passed to `FreeLibrary`). `DCompositionWaitForCompositorClock` is a standard Windows 11
+        // `dcomp.dll` export with signature `unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32`.
+        unsafe {
+            GetProcAddress(
+                module,
+                c"DCompositionWaitForCompositorClock".as_ptr().cast(),
+            )
+            .map(|proc_ptr| {
+                std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    WaitForCompositorClockFn,
+                >(proc_ptr)
+            })
+        }
+    })
+}
+
+/// Whether this OS build and System32 `dcomp.dll` support `DCompositionWaitForCompositorClock`.
+///
+/// Returns `false` on Windows 10 without creating any Win32 event or background thread.
+pub(crate) fn is_supported() -> bool {
+    resolve_wait_fn().is_some()
+}
+
+/// Abstract wait/control seam so the shared subscriber hub and thread loop can be tested
+/// deterministically without real DWM hardware.
+pub(super) trait ClockBackend: Send + Sync + 'static {
+    fn reset_control(&self);
+    fn signal_control(&self);
+    fn wait_control_infinite(&self);
+    fn wait_compositor_clock(&self, timeout_ms: u32) -> ClockWaitResult;
+    fn backoff_after_error(&self, timeout_ms: u32);
+}
+
+struct Win32ClockBackend {
+    ctrl_event: HANDLE,
+    wait_fn: WaitForCompositorClockFn,
+}
+
+// SAFETY: `ctrl_event` is an owned Win32 manual-reset event kernel handle safe to signal, reset,
+// and wait on concurrently from any thread; `wait_fn` is a process-wide static function pointer.
+#[allow(unsafe_code)]
+unsafe impl Send for Win32ClockBackend {}
+// SAFETY: Win32 `SetEvent`, `ResetEvent`, `WaitForSingleObject`, and
+// `DCompositionWaitForCompositorClock` are thread-safe kernel/DWM operations on `HANDLE`.
+#[allow(unsafe_code)]
+unsafe impl Sync for Win32ClockBackend {}
+
+impl Win32ClockBackend {
+    #[allow(unsafe_code)]
+    fn new(wait_fn: WaitForCompositorClockFn) -> Option<Self> {
+        // SAFETY: creates an unnamed manual-reset Win32 event initially unsignaled; null check
+        // prevents invalid handle use.
+        let ctrl_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if ctrl_event.is_null() {
+            return None;
+        }
+        Some(Self {
+            ctrl_event,
+            wait_fn,
+        })
+    }
+}
+
+impl Drop for Win32ClockBackend {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.ctrl_event.is_null() {
+            // SAFETY: `ctrl_event` is uniquely owned by `self` and closed once on drop.
+            unsafe {
+                CloseHandle(self.ctrl_event);
+            }
+        }
+    }
+}
+
+impl ClockBackend for Win32ClockBackend {
+    #[allow(unsafe_code)]
+    fn reset_control(&self) {
+        // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
+        unsafe {
+            ResetEvent(self.ctrl_event);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn signal_control(&self) {
+        // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
+        unsafe {
+            SetEvent(self.ctrl_event);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn wait_control_infinite(&self) {
+        // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`.
+        unsafe {
+            WaitForSingleObject(self.ctrl_event, INFINITE);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn wait_compositor_clock(&self, timeout_ms: u32) -> ClockWaitResult {
+        let handles = [self.ctrl_event];
+        // SAFETY: `handles` is a 1-element array pointing to a valid live Win32 event handle owned
+        // by `self` for the duration of this call; `wait_fn` is `DCompositionWaitForCompositorClock`.
+        let raw = unsafe { (self.wait_fn)(1, handles.as_ptr(), timeout_ms) };
+        classify_dcomp_wait_result(raw)
+    }
+
+    #[allow(unsafe_code)]
+    fn backoff_after_error(&self, timeout_ms: u32) {
+        // SAFETY: `ctrl_event` is a valid live Win32 event handle owned by `self`; wakes early if
+        // all subscribers unsubscribe while preventing hot-spinning on persistent DComp errors.
+        unsafe {
+            WaitForSingleObject(self.ctrl_event, timeout_ms);
+        }
+    }
+}
+
+struct HubState {
+    next_id: u64,
+    subscribers: Vec<(u64, Waker)>,
+    shutdown: bool,
+}
+
+pub(super) struct HubInner<B: ClockBackend> {
+    backend: B,
+    tick_seq: AtomicU64,
+    timeout_seq: AtomicU64,
+    error_seq: AtomicU64,
+    state: Mutex<HubState>,
+}
+
+impl<B: ClockBackend> HubInner<B> {
+    pub(super) fn new(backend: B) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            tick_seq: AtomicU64::new(0),
+            timeout_seq: AtomicU64::new(0),
+            error_seq: AtomicU64::new(0),
+            state: Mutex::new(HubState {
+                next_id: 1,
+                subscribers: Vec::new(),
+                shutdown: false,
+            }),
+        })
+    }
+
+    pub(super) fn counters(&self) -> ClockCounters {
+        ClockCounters {
+            tick_seq: self.tick_seq.load(Ordering::Acquire),
+            timeout_seq: self.timeout_seq.load(Ordering::Acquire),
+            error_seq: self.error_seq.load(Ordering::Acquire),
+        }
+    }
+
+    pub(super) fn subscribe(&self, wake: Waker) -> u64 {
+        let mut state = crate::sync::lock_unpoisoned(&self.state);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        let was_empty = state.subscribers.is_empty();
+        state.subscribers.push((id, wake));
+        if was_empty {
+            // Signal under the mutex so the worker's `reset_control() + is_empty()` check cannot
+            // miss this 0 -> 1 transition and park forever.
+            self.backend.signal_control();
+        }
+        id
+    }
+
+    pub(super) fn unsubscribe(&self, id: u64) {
+        let mut state = crate::sync::lock_unpoisoned(&self.state);
+        if let Some(pos) = state.subscribers.iter().position(|(sid, _)| *sid == id) {
+            state.subscribers.swap_remove(pos);
+            if state.subscribers.is_empty() {
+                // Signal under the mutex so an in-flight `DCompositionWaitForCompositorClock`
+                // wakes on `WAIT_OBJECT_0` and parks immediately at 0 CPU.
+                self.backend.signal_control();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_subscribers(&self) -> usize {
+        crate::sync::lock_unpoisoned(&self.state).subscribers.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn shutdown(&self) {
+        let mut state = crate::sync::lock_unpoisoned(&self.state);
+        state.shutdown = true;
+        state.subscribers.clear();
+        self.backend.signal_control();
+    }
+}
+
+fn fanout_wakers<B: ClockBackend>(inner: &HubInner<B>, scratch: &mut Vec<Waker>) {
+    scratch.clear();
+    {
+        let state = crate::sync::lock_unpoisoned(&inner.state);
+        if state.shutdown || state.subscribers.is_empty() {
+            return;
+        }
+        scratch.extend(state.subscribers.iter().map(|(_, w)| Arc::clone(w)));
+    }
+    for wake in scratch.drain(..) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err() {
+            eprintln!("rune: compositor clock subscriber waker panicked");
+        }
+    }
+}
+
+pub(super) fn run_clock_loop<B: ClockBackend>(inner: Arc<HubInner<B>>, timeout_ms: u32) {
+    let mut wakers: Vec<Waker> = Vec::new();
+    loop {
+        let should_park = {
+            let state = crate::sync::lock_unpoisoned(&inner.state);
+            if state.shutdown {
+                return;
+            }
+            // Reset manual-reset `ctrl_event` while holding `state`, then re-check
+            // `subscribers.is_empty()` before unlocking so no 0 -> 1 or 1 -> 0 wake is lost.
+            inner.backend.reset_control();
+            state.subscribers.is_empty()
+        };
+        if should_park {
+            inner.backend.wait_control_infinite();
+            continue;
+        }
+        match inner.backend.wait_compositor_clock(timeout_ms) {
+            ClockWaitResult::ControlSignaled => {}
+            ClockWaitResult::VblankTick => {
+                inner.tick_seq.fetch_add(1, Ordering::Release);
+                fanout_wakers(&inner, &mut wakers);
+            }
+            ClockWaitResult::Timeout => {
+                inner.timeout_seq.fetch_add(1, Ordering::Release);
+                fanout_wakers(&inner, &mut wakers);
+            }
+            ClockWaitResult::Error => {
+                inner.error_seq.fetch_add(1, Ordering::Release);
+                fanout_wakers(&inner, &mut wakers);
+                inner.backend.backoff_after_error(timeout_ms);
+            }
+        }
+    }
+}
+
+static GLOBAL_HUB: OnceLock<Option<Arc<HubInner<Win32ClockBackend>>>> = OnceLock::new();
+
+fn global_hub_lazy() -> Option<&'static Arc<HubInner<Win32ClockBackend>>> {
+    let wait_fn = resolve_wait_fn()?;
+    GLOBAL_HUB
+        .get_or_init(|| {
+            let backend = Win32ClockBackend::new(wait_fn)?;
+            let inner = HubInner::new(backend);
+            let worker_inner = Arc::clone(&inner);
+            let spawned = std::thread::Builder::new()
+                .name("rune-dcomp-clock".into())
+                .spawn(move || run_clock_loop(worker_inner, COMPOSITOR_WAIT_TIMEOUT_MS));
+            if spawned.is_err() {
+                return None;
+            }
+            Some(inner)
+        })
+        .as_ref()
+}
+
+/// Active subscription to the process-wide Win11 compositor clock thread.
+///
+/// Dropping this handle immediately unsubscribes; when the last subscriber drops, the shared
+/// thread parks in `WaitForSingleObject(ctrl_event, INFINITE)` with zero idle wakeups.
+pub(crate) struct ClockSubscription {
+    hub: Arc<HubInner<Win32ClockBackend>>,
+    id: u64,
+}
+
+impl Drop for ClockSubscription {
+    fn drop(&mut self) {
+        self.hub.unsubscribe(self.id);
+    }
+}
+
+/// Subscribes `wake` to the process-wide Win11 compositor clock, lazily spawning
+/// `"rune-dcomp-clock"` on the first active subscription.
+///
+/// Returns `None` on Windows 10, missing `dcomp.dll` export, or event/thread creation failure.
+pub(crate) fn subscribe(wake: Waker) -> Option<ClockSubscription> {
+    let hub = global_hub_lazy()?;
+    let id = hub.subscribe(wake);
+    Some(ClockSubscription {
+        hub: Arc::clone(hub),
+        id,
+    })
+}
+
+/// Reads the current shared compositor-clock counters without spawning any thread or event.
+pub(crate) fn counters() -> ClockCounters {
+    GLOBAL_HUB
+        .get()
+        .and_then(Option::as_ref)
+        .map_or_else(ClockCounters::default, |hub| hub.counters())
+}
+
+
+
+#[cfg(test)]
+#[path = "compositor_clock_tests.rs"]
+mod tests;

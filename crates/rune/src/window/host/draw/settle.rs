@@ -144,6 +144,12 @@ impl WindowFrame<'_> {
                 crate::platform::ready_signal::ReadySource::Presented,
             );
         }
+        #[cfg(target_os = "windows")]
+        if self.from_display_tick
+            && let Some(l) = self.host.win.as_mut()
+        {
+            l.redraw_step(RedrawEvent::DrewOutsidePaint);
+        }
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
             l.native.copy_src.note_presented(self.state.used_copy_src);
