@@ -1,6 +1,7 @@
 //! Display-link slot updates, frame admission, and transitions between active and idle pacing.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use winit::window::Window;
 
@@ -93,9 +94,13 @@ impl DisplayLink {
             *slot = None;
             return Opportunity::Now;
         }
-        if rebuild_link && !pacing.rebuild_inner(window, false) {
-            *slot = None;
-            return Opportunity::Now;
+        if rebuild_link {
+            let rebuild_ok = pacing.rebuild_inner(window, false);
+            if !rebuild_ok {
+                *slot = None;
+                let _ = pacing.core.take_urgent();
+            }
+            return resolve_watchdog_rebuild_opportunity(opp, rebuild_ok);
         }
         opp
     }
@@ -149,6 +154,7 @@ impl DisplayLink {
                             backend.unpause_ca();
                         }
                         self.wake_signal.set_hw_running(true);
+                        self.wake_signal.set_active(true);
                     }
                     Some(false) => {
                         self.callback.arm_active();
@@ -162,6 +168,7 @@ impl DisplayLink {
                             return false;
                         }
                         self.wake_signal.set_hw_running(true);
+                        self.wake_signal.set_active(true);
                         self.refresh_power_state(crate::time::now());
                     }
                     None => {
@@ -171,6 +178,7 @@ impl DisplayLink {
                 },
                 LinkEffect::ResumeActive => {
                     self.callback.arm_active();
+                    self.wake_signal.set_active(true);
                     self.sync_promotion(crate::time::now());
                 }
                 LinkEffect::ArmCoast { .. } | LinkEffect::StopLink | LinkEffect::WakeToStop => {}
@@ -285,6 +293,10 @@ impl DisplayLink {
             return (Opportunity::Now, false);
         }
         let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
+        let actual_period_ns = consumed
+            .is_some()
+            .then(|| self.callback.take_actual_period_ns())
+            .flatten();
         let now = crate::time::now();
         if power_poll_due(self.last_power_check, now) {
             self.refresh_power_state(now);
@@ -323,8 +335,22 @@ impl DisplayLink {
         if let Some(reason) = skip {
             crate::frame::live_log::pacing_skip(reason);
         }
-        self.sync_promotion(now);
-        let rebuild_link = self.observe_promotion_watchdog(now, raw_target, raw_fired, consumed);
+        let desired = self.sync_promotion(now);
+        let mut rebuild_link =
+            self.observe_promotion_watchdog(now, raw_target, raw_fired, consumed);
+        if consumed.is_some() {
+            let last_cpu_work = self.last_cpu_work.take();
+            if self.cadence_watchdog.observe(
+                now,
+                self.backend.as_ref().is_some_and(NativeBackend::is_ca) && self.core.paced(),
+                desired,
+                hw_period,
+                actual_period_ns.map(Duration::from_nanos),
+                last_cpu_work,
+            ) {
+                rebuild_link = true;
+            }
+        }
         (opportunity, rebuild_link)
     }
 
@@ -349,6 +375,8 @@ impl DisplayLink {
     /// link stays stopped.
     pub(crate) fn coast(&mut self) {
         self.last_claim = None;
+        self.last_cpu_work = None;
+        self.cadence_watchdog.reset_streak();
         self.sync_period();
         if self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
             // Step `LinkEvent::CoastImmediate` without clearing pacing history (`last_tick`,
@@ -367,6 +395,7 @@ impl DisplayLink {
         for effect in self.core.coast() {
             if let LinkEffect::ArmCoast { ticks_left } = effect {
                 self.callback.arm_coast(ticks_left);
+                self.wake_signal.set_active(false);
             }
         }
         self.sync_promotion(crate::time::now());
@@ -393,6 +422,8 @@ impl DisplayLink {
     pub(crate) fn stop(&mut self) {
         self.last_claim = None;
         self.prev_watchdog_tick = None;
+        self.last_cpu_work = None;
+        self.cadence_watchdog.reset_streak();
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
@@ -403,5 +434,20 @@ impl DisplayLink {
         if let Some(backend) = &mut self.backend {
             backend.clear_cv_promotion();
         }
+    }
+}
+
+/// Resolves the admitted frame opportunity after a watchdog-triggered `DisplayLink::rebuild`.
+/// When rebuild fails while `opportunity` was `Opportunity::Wait`, promotes to `Opportunity::Now`
+/// so the host draws a fallback frame and arms retry instead of stranding the window without an
+/// active display link.
+pub(super) fn resolve_watchdog_rebuild_opportunity(
+    opportunity: Opportunity,
+    rebuild_ok: bool,
+) -> Opportunity {
+    if !rebuild_ok && matches!(opportunity, Opportunity::Wait) {
+        Opportunity::Now
+    } else {
+        opportunity
     }
 }

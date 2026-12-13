@@ -45,8 +45,8 @@ use super::macos::display_link_recovery::{
     step_attachment,
 };
 use super::promotion::{
-    FrameRateRange, compute_promotion_range, effective_refresh_hz, hz_period_ns, is_sub_60_cap,
-    screen_max_refresh_hz,
+    FrameRateRange, ProMotionWatchdog, compute_promotion_range, effective_refresh_hz, hz_period_ns,
+    is_sub_60_cap, screen_max_refresh_hz,
 };
 use crate::time::Instant;
 
@@ -257,6 +257,8 @@ pub(crate) struct DisplayLink {
     /// cadence; cleared on pause, stop, detach, and rebuild so resume gaps are never counted.
     prev_watchdog_tick: Option<(u64, f64)>,
     stats: DisplayLinkStats,
+    cadence_watchdog: ProMotionWatchdog,
+    last_cpu_work: Option<Duration>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -332,7 +334,7 @@ impl DisplayLink {
             .flatten()
     }
 
-    fn sync_promotion(&mut self, now: Instant) {
+    fn sync_promotion(&mut self, now: Instant) -> Option<FrameRateRange> {
         // Vote ProMotion and hardware sub-60 Hz `CAFrameRateRange`s strictly in `LinkState::Active`
         // (never `Coasting` or `Stopped`) so ProMotion drops immediately when motion settles.
         let active = self.core.paced();
@@ -340,6 +342,7 @@ impl DisplayLink {
         if let Some(backend) = &mut self.backend {
             backend.sync_promotion(active, desired);
         }
+        desired
     }
 
     fn reassert_promotion(&mut self, now: Instant) {
@@ -352,6 +355,7 @@ impl DisplayLink {
 
     pub(super) fn reset_watchdog(&mut self) {
         let _ = step_promotion_watchdog(&mut self.watchdog, PromotionWatchdogEvent::Reset);
+        self.cadence_watchdog.reset();
     }
 
     pub(super) fn watchdog_now_ns(&self, now: Instant) -> u64 {
@@ -397,6 +401,8 @@ impl DisplayLink {
             watchdog_origin: crate::time::now(),
             prev_watchdog_tick: None,
             stats: DisplayLinkStats::default(),
+            cadence_watchdog: ProMotionWatchdog::new(),
+            last_cpu_work: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -432,6 +438,8 @@ impl DisplayLink {
     fn reset_core_for_rebuild(&mut self) {
         self.last_claim = None;
         self.prev_watchdog_tick = None;
+        self.last_cpu_work = None;
+        self.cadence_watchdog.reset_streak();
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
@@ -655,6 +663,7 @@ impl DisplayLink {
         target: Instant,
         cpu_work: Duration,
     ) {
+        self.last_cpu_work = Some(cpu_work);
         self.sync_period();
         self.core.note_submitted(drawable_seq, target, cpu_work);
     }
@@ -665,6 +674,8 @@ impl DisplayLink {
     }
 
     pub(crate) fn note_transactional_frame(&mut self) {
+        self.last_cpu_work = None;
+        self.cadence_watchdog.reset_streak();
         self.core.note_transactional_frame();
         self.stats.record_transactional();
     }
