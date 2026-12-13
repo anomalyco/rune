@@ -645,7 +645,7 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
         let rows = (0..18usize).map(|i| {
             el().key(format!("badge-card-{i}"))
                 .size(180.0, 44.0)
-                .pad(10.0)
+                .p(10.0)
                 .fill(CARD_A)
                 .radius(8.0)
                 .clip_rounded(8.0)
