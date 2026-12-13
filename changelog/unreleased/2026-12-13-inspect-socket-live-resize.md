@@ -1,0 +1,1 @@
+- `rune`: fix live-window `--inspect-socket` scripted `resize` gestures compounding each eased step's cumulative offset onto the current viewport instead of anchoring the starting size in `HostInspectState::resize_from`, matching headless `step_resize` and clearing the anchor on explicit `window.resize`.

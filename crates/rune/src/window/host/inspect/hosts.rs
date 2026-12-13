@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::tooling::inspect_socket::MAX_PENDING_SNAPS;
 use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_OVERLOADED, ERR_WINDOW};
+use crate::tooling::inspect_socket::query::MAX_RESIZE_DIMENSION;
 use crate::tooling::inspect_socket::transport::{
     ReplyHandle, SnapWriteJob, SnapWriter, try_increment_bounded,
 };
@@ -327,14 +328,17 @@ impl Host {
         active_drag_out: &mut Option<SyntheticDragOut>,
     ) -> Result<(), String> {
         if let Kind::Resize(dw, dh) = ev.kind {
-            let (cw, ch) = self.app.rt().window_viewport();
-            let scale = self.app.rt().window_scale();
-            let nw = (cw + dw).clamp(1.0, 16_384.0);
-            let nh = (ch + dh).clamp(1.0, 16_384.0);
-            if let Some(w) = &self.win {
-                let _ = crate::window::chrome::request_inner_size(&w.window, (nw, nh));
-            }
-            self.app.rt_mut().set_viewport((nw, nh), scale);
+            let win = self.win.as_ref();
+            apply_live_inspect_resize(
+                self.app.rt_mut(),
+                &mut self.inspect.resize_from,
+                (dw, dh),
+                |target| {
+                    if let Some(w) = win {
+                        let _ = crate::window::chrome::request_inner_size(&w.window, target);
+                    }
+                },
+            );
             return Ok(());
         }
         let key = self.native_handle.key();
@@ -442,3 +446,37 @@ impl Host {
         true
     }
 }
+
+/// Applies one scripted `Kind::Resize(dw, dh)` step onto a live inspect-socket window runtime.
+///
+/// `eased_input::resize` emits `(0, 0)` on the opening step followed by cumulative offsets from
+/// that starting size. Captures the current logical viewport into `resize_from` on `(0, 0)` (or
+/// lazily when a non-zero offset arrives without a preceding anchor), clamps the target size to
+/// `[1.0, MAX_RESIZE_DIMENSION]`, forwards the target to `request_size`, and updates `rt`'s
+/// viewport immediately.
+pub(super) fn apply_live_inspect_resize(
+    rt: &mut crate::runtime::RuntimeCore,
+    resize_from: &mut Option<(f32, f32)>,
+    (dw, dh): (f32, f32),
+    request_size: impl FnOnce((f32, f32)),
+) {
+    let from = if (dw, dh) == (0.0, 0.0) {
+        let current = rt.window_viewport();
+        *resize_from = Some(current);
+        current
+    } else {
+        *resize_from.get_or_insert_with(|| rt.window_viewport())
+    };
+    let clamp_axis = |base: f32, delta: f32| {
+        let sum = if delta.is_nan() { base } else { base + delta };
+        sum.clamp(1.0, MAX_RESIZE_DIMENSION)
+    };
+    let target = (clamp_axis(from.0, dw), clamp_axis(from.1, dh));
+    let scale = rt.window_scale();
+    request_size(target);
+    rt.set_viewport(target, scale);
+}
+
+#[cfg(test)]
+#[path = "hosts_tests.rs"]
+mod tests;
