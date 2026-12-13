@@ -151,6 +151,8 @@ pub(crate) fn group_border(paint: &crate::DiagramStyle) -> Color {
 #[derive(Default)]
 pub(crate) struct Canvas {
     pub(crate) ops: Vec<Op>,
+    /// First op of a labelled connector and its local destination-side op range.
+    pub(crate) route_cuts: Vec<(usize, std::ops::Range<usize>)>,
     /// Preserved exact Bézier/polygon specs for opt-in analytic fills, sorted by index in `ops`
     /// (empty / 0 B unless `DiagramStyle::analytic_fills` is enabled).
     pub(crate) op_paths: Vec<(usize, [f32; 2], rune::shape::DiagramPathSpec)>,
@@ -341,6 +343,7 @@ impl Canvas {
         );
         self.op_paths
             .extend(other.op_paths.into_iter().map(|(i, o, s)| (i + base, o, s)));
+        self.route_cuts.extend(other.route_cuts.into_iter().map(|(i, cut)| (i + base, cut)));
         self.ops.extend(other.ops);
         self.labels.extend(other.labels);
         self.traces.extend(other.traces.into_iter().map(|t| Trace {

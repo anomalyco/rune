@@ -111,18 +111,28 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                     curve_box[2] >= rect[0] && curve_box[0] <= rect[2] && curve_box[3] >= rect[1] && curve_box[1] <= rect[3]
                 };
                 let others = all_gaps.iter().filter(|&&(j, _)| j != i).map(|&(_, g)| g);
-                let mut runs = vec![r.curve.clone()];
-                // Cut into a scratch list swapped back each time, so the outer list keeps its
-                // allocation across every rect the curve crosses instead of a fresh one per cut.
-                let mut cut: Vec<Vec<[f32; 2]>> = Vec::new();
-                for rect in gap.iter().copied().chain(titles.iter().copied()).chain(others) {
-                    if hits_curve(rect) {
-                        cut.extend(runs.iter().flat_map(|run| outside(run, rect)));
-                        std::mem::swap(&mut runs, &mut cut);
-                        cut.clear();
+                // Cut the edge's own label first. Further cuts (titles and other labels)
+                // and dash expansion must preserve which side of this gap owns each op.
+                let mut runs = match *gap {
+                    Some(g) if hits_curve(g) => outside(&r.curve, g),
+                    _ => vec![r.curve.clone()],
+                };
+                let mut split = (runs.len() == 2).then_some(1);
+                let mut cut = Vec::new();
+                for rect in titles.iter().copied().chain(others).filter(|&r| hits_curve(r)) {
+                    let mut before = 0;
+                    for (j, run) in runs.iter().enumerate() {
+                        cut.extend(outside(run, rect));
+                        if split.is_some_and(|n| j < n) {
+                            before = cut.len();
+                        }
                     }
+                    split = split.map(|_| before);
+                    std::mem::swap(&mut runs, &mut cut);
+                    cut.clear();
                 }
-                connector(c, &runs, [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)], e, paint);
+                let tips = [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)];
+                draw_connector(c, &runs, tips, e, paint, split);
                 if let (Some(m), Some(at), Some(g)) = (&labels[i], r.label, *gap) {
                     // Every label sits on a chip a shade off what's behind it, so it reads as the
                     // edge's tag (and hides a subgraph's border it lands on, as the line does).
@@ -187,15 +197,31 @@ fn inside_span(a: [f32; 2], b: [f32; 2], rect: [f32; 4]) -> Option<(f32, f32)> {
 /// Draws `e` along `runs` (its curve, broken where a label sits) with its heads at `tips`
 /// (`[start, end]`, each a tip and the unit direction it points).
 pub(crate) fn connector(c: &mut Canvas, runs: &[Vec<[f32; 2]>], tips: [([f32; 2], [f32; 2]); 2], e: &Edge, paint: &DiagramStyle) {
+    draw_connector(c, runs, tips, e, paint, None);
+}
+
+fn draw_connector(c: &mut Canvas, runs: &[Vec<[f32; 2]>], tips: [([f32; 2], [f32; 2]); 2], e: &Edge, paint: &DiagramStyle, split: Option<usize>) {
+    if e.line == Line::Invisible { return; }
+    let start = c.ops.len();
     let (color, width) = pen(e, paint);
-    for run in runs {
-        match e.line {
-            Line::Invisible => return,
-            Line::Dotted => c.dashed(run, width, color, 3.0, 3.0),
-            _ => c.stroke(run.clone(), false, width, color),
+    let mut far = None;
+    for (i, run) in runs.iter().enumerate() {
+        if split == Some(i) {
+            far = Some(c.ops.len() - start);
+        }
+        if e.line == Line::Dotted {
+            c.dashed(run, width, color, 3.0, 3.0);
+        } else {
+            c.stroke(run.clone(), false, width, color);
         }
     }
+    if split == Some(runs.len()) {
+        far = Some(c.ops.len() - start);
+    }
     head(c, e.end, tips[1].0, tips[1].1, width, color, paint);
+    if let Some(first) = far {
+        c.route_cuts.push((start, first..c.ops.len() - start));
+    }
     head(c, e.start, tips[0].0, tips[0].1, width, color, paint);
 }
 

@@ -252,6 +252,8 @@ fn piece(
         let q = map(p);
         [q[0] - b[0], q[1] - b[1]]
     };
+    let far = c.route_cuts.binary_search_by_key(&op_range.start, |(i, _)| *i)
+        .ok().map(|i| c.route_cuts[i].1.clone());
     let mut has_analytic = false;
     let mut shape = Shape::new();
     for idx in op_range {
@@ -296,6 +298,7 @@ fn piece(
         at: [b[0], b[1]],
         size,
         shape,
+        far,
         analytic: has_analytic,
     })
 }
