@@ -21,7 +21,7 @@ impl IslandManager {
         &mut self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<Wake>,
-        shared_webgpu: &mut Option<crate::render::Gpu>,
+        shared_webgpu: &mut Option<super::super::SharedWebGpu>,
     ) {
         let batch = std::mem::take(&mut *self.queued.borrow_mut());
         for mut pending in batch {
@@ -74,6 +74,7 @@ impl IslandManager {
                 }
             };
             canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
+            canvas.remove_attribute(web_math::panic::PANIC_SOURCE_DOM_ATTR).ok();
             canvas.set_attribute("data-rune-canvas", "").ok();
             if !canvas.has_attribute("tabindex") {
                 canvas.set_attribute("tabindex", "0").ok();
@@ -179,7 +180,7 @@ impl IslandManager {
             let resize_redraw = frame::ResizeRedraw::new_event(proxy.clone(), Wake::IslandResizeRedraw(window_id));
             let running: Rc<RefCell<Option<Running>>> = Rc::default();
             let panic_target = super::super::panic_hook::register_target(
-                false,
+                Some(pending.canvas_id.clone()),
                 Some(canvas.clone()),
                 pending.shared.clone(),
                 Rc::downgrade(&running),
@@ -202,7 +203,7 @@ impl IslandManager {
                 pending: Some(pending),
                 occluded: false,
                 lost: Rc::default(),
-                _panic_target: panic_target,
+                panic_target,
             });
             for sub in extra {
                 if let Err(err) = self.enqueue(sub) {
@@ -217,7 +218,7 @@ impl IslandManager {
     pub(in crate::platform::web) fn try_start_ready(
         &mut self,
         proxy: &EventLoopProxy<Wake>,
-        shared_webgpu: &mut Option<crate::render::Gpu>,
+        shared_webgpu: &mut Option<super::super::SharedWebGpu>,
     ) {
         let mut failed_ids = Vec::new();
         let mut spawned_sub_islands = Vec::new();
@@ -297,13 +298,18 @@ impl IslandManager {
             let wake: crate::Waker = Arc::new(move || { wake_proxy.send_event(Wake::Islands).ok(); });
             let live_proxy = proxy.clone();
             let live_wake: crate::Waker = Arc::new(move || { live_proxy.send_event(Wake::Live).ok(); });
-            let StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability, prewarm_shaders } = pending.start(
-                fonts,
-                (size.width as f32 / scale, size.height as f32 / scale),
-                Env::new(dark, scale),
-                wake.clone(),
-                live_wake,
-            );
+            let target_ref = slot.panic_target.target_ref();
+            let StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability, prewarm_shaders } = {
+                let _island = target_ref.enter();
+                let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::View);
+                pending.start(
+                    fonts,
+                    (size.width as f32 / scale, size.height as f32 / scale),
+                    Env::new(dark, scale),
+                    wake.clone(),
+                    live_wake,
+                )
+            };
             if let Some(href) = super::super::current_url() {
                 crate::platform::web_history::set_live_page_url(Some(&href));
             }
@@ -326,7 +332,11 @@ impl IslandManager {
                     rt.host.set_fit_height(true);
                     rt.set_viewport((w, spec_size.1), scale);
                 }
-                let h = app.content_height();
+                let h = {
+                    let _island = target_ref.enter();
+                    let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::View);
+                    app.content_height()
+                };
                 app.rt_mut().set_viewport((w, h), scale);
                 size.height = (h * scale).round().max(1.0) as u32;
                 if let Some(canvas) = slot.window.canvas() {
@@ -445,7 +455,6 @@ impl IslandManager {
                 font_window.request_redraw();
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
-            let _panic_cleanup = super::super::panic_hook::register_canvas_cleanup(input.handle.clone(), _font_watch.panic_dispose());
             let doc_focused = web_sys::window().and_then(|w| w.document()).is_none_or(|d| d.has_focus().unwrap_or(true));
             let mut run = Running {
                 draw, app, shared: slot.shared.clone(), proxy: proxy.clone(),
@@ -461,9 +470,10 @@ impl IslandManager {
                 _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
-                _font_watch, _location_watch, _panic_cleanup, _menus: menus, shortcuts, input,
+                _font_watch, _location_watch, panic_target: target_ref, _gpu_panic_cleanup: None, _menus: menus, shortcuts, input,
                 web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
             };
+            run.sync_gpu_panic_state();
             run.note_redraw_requested();
             *slot.running.borrow_mut() = Some(run);
             slot.window.request_redraw();

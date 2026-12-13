@@ -364,8 +364,9 @@ impl RuntimeCore {
             .panic_recovery_enabled()
             .then(|| action_path(&action).map(str::to_owned))
             .flatten();
-        let _panic_loc =
-            panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
+        let _panic_loc = self
+            .panic_recovery_enabled()
+            .then(|| panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled()));
         let caught = if self.panic_recovery_enabled() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_action_inner(app, action, &mut one)

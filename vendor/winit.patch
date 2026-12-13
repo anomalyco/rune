@@ -11732,3 +11732,336 @@ index 9f63e84cb1..a6fffbf4e2 100644
              callback(entry.is_intersecting());
          });
          let observer = IntersectionObserver::new(closure.as_ref().unchecked_ref())
+diff --git a/src/platform/web.rs b/src/platform/web.rs
+index f257ca416b..46c53c9660 100644
+--- a/src/platform/web.rs
++++ b/src/platform/web.rs
+@@ -464,2 +464,14 @@ impl Display for CustomCursorError {
+
+ impl Error for CustomCursorError {}
++
++/// Disconnects every browser observer (`ResizeObserver`, `IntersectionObserver`),
++/// `MediaQueryList` listener, DOM event listener, pending `requestAnimationFrame`, and
++/// scheduled timer owned by winit's web backend.
++///
++/// Safe to invoke from a `wasm32` panic hook (without borrowing winit's event-loop or
++/// canvas `RefCell`s) so tearing down or restarting a module in place leaves no dead
++/// observers firing back into the old instance.
++pub fn detach_all_web_listeners() {
++    #[cfg(web_platform)]
++    crate::platform_impl::detach_all_web_listeners();
++}
+diff --git a/src/platform_impl/web/mod.rs b/src/platform_impl/web/mod.rs
+index 969d8bb188..fbbd6e2cc7 100644
+--- a/src/platform_impl/web/mod.rs
++++ b/src/platform_impl/web/mod.rs
+@@ -43,4 +43,8 @@ pub use self::window::{PlatformSpecificWindowAttributes, Window, WindowId};
+ pub(crate) use self::keyboard::KeyEventExtra;
+ use self::web_sys as backend;
++
++pub(crate) fn detach_all_web_listeners() {
++    backend::detach_all();
++}
+ pub(crate) use crate::icon::NoIcon as PlatformIcon;
+ pub(crate) use crate::platform_impl::Fullscreen;
+diff --git a/src/platform_impl/web/web_sys/animation_frame.rs b/src/platform_impl/web/web_sys/animation_frame.rs
+index 17aa8f6808..4666062b96 100644
+--- a/src/platform_impl/web/web_sys/animation_frame.rs
++++ b/src/platform_impl/web/web_sys/animation_frame.rs
+@@ -4,8 +4,11 @@ use wasm_bindgen::closure::Closure;
+ use wasm_bindgen::JsCast;
+
++use super::detach::DetachGuard;
++
+ pub struct AnimationFrameHandler {
+     window: web_sys::Window,
+     closure: Closure<dyn FnMut()>,
+     handle: Rc<Cell<Option<i32>>>,
++    _detach: DetachGuard,
+ }
+
+@@ -17,6 +20,13 @@ impl AnimationFrameHandler {
+             move || handle.set(None)
+         });
++        let detach_window = window.clone();
++        let detach_handle = handle.clone();
++        let _detach = DetachGuard::new(move || {
++            if let Some(id) = detach_handle.take() {
++                let _ = detach_window.cancel_animation_frame(id);
++            }
++        });
+
+-        Self { window, closure, handle }
++        Self { window, closure, handle, _detach }
+     }
+
+diff --git a/src/platform_impl/web/web_sys/detach.rs b/src/platform_impl/web/web_sys/detach.rs
+new file mode 100644
+index 0000000000..3868e7907e
+--- /dev/null
++++ b/src/platform_impl/web/web_sys/detach.rs
+@@ -0,0 +1,66 @@
++//! Thread-local detach registry for winit's web backend observers, DOM listeners, media-query
++//! listeners, animation-frame requests, and scheduled timers.
++//!
++//! Allows fatal `wasm32` panic teardown (`winit::platform::web::detach_all_web_listeners`) to
++//! disconnect every browser callback immediately using cloned JS handles without borrowing
++//! `Canvas` or `Runner` `RefCell`s that may be held on the panicking call stack.
++
++use std::cell::RefCell;
++
++struct Entry {
++    id: u64,
++    detach: Box<dyn FnOnce()>,
++}
++
++#[derive(Default)]
++struct Registry {
++    next_id: u64,
++    entries: Vec<Entry>,
++}
++
++thread_local! {
++    static REGISTRY: RefCell<Registry> = RefCell::default();
++}
++
++#[derive(Debug)]
++pub(crate) struct DetachGuard(u64);
++
++impl DetachGuard {
++    pub(crate) fn new(detach: impl FnOnce() + 'static) -> Self {
++        let id = REGISTRY.with(|reg| {
++            let mut reg = reg.borrow_mut();
++            let id = reg.next_id.wrapping_add(1).max(1);
++            reg.next_id = id;
++            reg.entries.push(Entry { id, detach: Box::new(detach) });
++            id
++        });
++        Self(id)
++    }
++}
++
++impl Drop for DetachGuard {
++    fn drop(&mut self) {
++        let id = self.0;
++        REGISTRY
++            .try_with(|reg| {
++                if let Ok(mut reg) = reg.try_borrow_mut() {
++                    reg.entries.retain(|entry| entry.id != id);
++                }
++            })
++            .ok();
++    }
++}
++
++/// Disconnects every registered browser observer, DOM event listener, media-query listener,
++/// animation-frame request, and scheduled timer owned by winit's web backend.
++pub(crate) fn detach_all() {
++    let entries = REGISTRY.with(|reg| {
++        let Ok(mut reg) = reg.try_borrow_mut() else {
++            return Vec::new();
++        };
++        std::mem::take(&mut reg.entries)
++    });
++    for entry in entries.into_iter().rev() {
++        (entry.detach)();
++    }
++}
+diff --git a/src/platform_impl/web/web_sys/event_handle.rs b/src/platform_impl/web/web_sys/event_handle.rs
+index 4474af3ca5..dea768cd12 100644
+--- a/src/platform_impl/web/web_sys/event_handle.rs
++++ b/src/platform_impl/web/web_sys/event_handle.rs
+@@ -1,9 +1,13 @@
++use js_sys::Function;
+ use wasm_bindgen::prelude::Closure;
+ use wasm_bindgen::JsCast;
+ use web_sys::EventTarget;
+
++use super::detach::DetachGuard;
++
+ pub struct EventListenerHandle<T: ?Sized> {
+     target: EventTarget,
+     event_type: &'static str,
++    _detach: DetachGuard,
+     listener: Closure<T>,
+ }
+@@ -15,8 +19,14 @@ impl<T: ?Sized> EventListenerHandle<T> {
+     {
+         let target = target.into();
++        let listener_fn: &Function = listener.as_ref().unchecked_ref();
+         target
+-            .add_event_listener_with_callback(event_type, listener.as_ref().unchecked_ref())
++            .add_event_listener_with_callback(event_type, listener_fn)
+             .expect("Failed to add event listener");
+-        EventListenerHandle { target, event_type, listener }
++        let detach_target = target.clone();
++        let detach_fn = listener_fn.clone();
++        let _detach = DetachGuard::new(move || {
++            let _ = detach_target.remove_event_listener_with_callback(event_type, &detach_fn);
++        });
++        EventListenerHandle { target, event_type, _detach, listener }
+     }
+ }
+diff --git a/src/platform_impl/web/web_sys/intersection_handle.rs b/src/platform_impl/web/web_sys/intersection_handle.rs
+index a6fffbf4e2..405bd809d5 100644
+--- a/src/platform_impl/web/web_sys/intersection_handle.rs
++++ b/src/platform_impl/web/web_sys/intersection_handle.rs
+@@ -4,6 +4,9 @@ use wasm_bindgen::JsCast;
+ use web_sys::{Element, IntersectionObserver, IntersectionObserverEntry};
+
++use super::detach::DetachGuard;
++
+ pub(super) struct IntersectionObserverHandle {
+     observer: IntersectionObserver,
++    _detach: DetachGuard,
+     _closure: Closure<dyn FnMut(Array)>,
+ }
+@@ -25,6 +28,8 @@ impl IntersectionObserverHandle {
+             .expect("Invalid `options`");
+         observer.observe(element);
++        let detach_observer = observer.clone();
++        let _detach = DetachGuard::new(move || detach_observer.disconnect());
+
+-        Self { observer, _closure: closure }
++        Self { observer, _detach, _closure: closure }
+     }
+ }
+diff --git a/src/platform_impl/web/web_sys/media_query_handle.rs b/src/platform_impl/web/web_sys/media_query_handle.rs
+index 766157a681..960a4410bb 100644
+--- a/src/platform_impl/web/web_sys/media_query_handle.rs
++++ b/src/platform_impl/web/web_sys/media_query_handle.rs
+@@ -1,8 +1,12 @@
++use js_sys::Function;
+ use wasm_bindgen::prelude::Closure;
+ use wasm_bindgen::JsCast;
+ use web_sys::MediaQueryList;
+
++use super::detach::DetachGuard;
++
+ pub(super) struct MediaQueryListHandle {
+     mql: MediaQueryList,
++    _detach: DetachGuard,
+     closure: Closure<dyn FnMut()>,
+ }
+@@ -25,8 +29,13 @@ impl MediaQueryListHandle {
+         // `MediaQueryListEvent` instead of cloning the `MediaQueryList`.
+         // Requires Safari v14.
+-        mql.add_listener_with_opt_callback(Some(closure.as_ref().unchecked_ref()))
+-            .expect("Invalid listener");
++        let listener_fn: &Function = closure.as_ref().unchecked_ref();
++        mql.add_listener_with_opt_callback(Some(listener_fn)).expect("Invalid listener");
++        let detach_mql = mql.clone();
++        let detach_fn = listener_fn.clone();
++        let _detach = DetachGuard::new(move || {
++            let _ = detach_mql.remove_listener_with_opt_callback(Some(&detach_fn));
++        });
+
+-        Self { mql, closure }
++        Self { mql, _detach, closure }
+     }
+
+diff --git a/src/platform_impl/web/web_sys/mod.rs b/src/platform_impl/web/web_sys/mod.rs
+index 08962b49bc..b69c8bfa50 100644
+--- a/src/platform_impl/web/web_sys/mod.rs
++++ b/src/platform_impl/web/web_sys/mod.rs
+@@ -1,4 +1,5 @@
+ mod animation_frame;
+ mod canvas;
++mod detach;
+ pub mod event;
+ mod event_handle;
+@@ -13,4 +14,5 @@ use std::sync::OnceLock;
+
+ pub use self::canvas::{Canvas, Style};
++pub(crate) use self::detach::detach_all;
+ pub use self::event::ButtonsState;
+ pub use self::event_handle::EventListenerHandle;
+diff --git a/src/platform_impl/web/web_sys/resize_scaling.rs b/src/platform_impl/web/web_sys/resize_scaling.rs
+index 4d10b3ac01..2380a23f2f 100644
+--- a/src/platform_impl/web/web_sys/resize_scaling.rs
++++ b/src/platform_impl/web/web_sys/resize_scaling.rs
+@@ -12,4 +12,5 @@ use crate::dpi::{LogicalSize, PhysicalSize};
+ use super::super::backend;
+ use super::canvas::Style;
++use super::detach::DetachGuard;
+ use super::media_query_handle::MediaQueryListHandle;
+
+@@ -56,4 +57,5 @@ struct ResizeScaleInternal {
+     mql: RefCell<MediaQueryListHandle>,
+     observer: ResizeObserver,
++    _observer_detach: DetachGuard,
+     _observer_closure: Closure<dyn FnMut(Array, ResizeObserver)>,
+     scale_handler: Box<dyn Fn(PhysicalSize<u32>, f64)>,
+@@ -99,4 +101,6 @@ impl ResizeScaleInternal {
+             });
+             let observer = Self::create_observer(&canvas, observer_closure.as_ref());
++            let detach_observer = observer.clone();
++            let _observer_detach = DetachGuard::new(move || detach_observer.disconnect());
+
+             Self {
+@@ -107,4 +111,5 @@ impl ResizeScaleInternal {
+                 mql: RefCell::new(mql),
+                 observer,
++                _observer_detach,
+                 _observer_closure: observer_closure,
+                 scale_handler: Box::new(scale_handler),
+diff --git a/src/platform_impl/web/web_sys/schedule.rs b/src/platform_impl/web/web_sys/schedule.rs
+index eb9706843d..1c1d7870d3 100644
+--- a/src/platform_impl/web/web_sys/schedule.rs
++++ b/src/platform_impl/web/web_sys/schedule.rs
+@@ -11,7 +11,10 @@ use web_sys::{
+ use crate::platform::web::{PollStrategy, WaitUntilStrategy};
+
++use super::detach::DetachGuard;
++
+ #[derive(Debug)]
+ pub struct Schedule {
+     _closure: Closure<dyn FnMut()>,
++    _detach: DetachGuard,
+     inner: Inner,
+ }
+@@ -103,5 +106,7 @@ impl Schedule {
+         });
+
+-        Schedule { _closure: closure, inner: Inner::Scheduler { controller } }
++        let detach_controller = controller.clone();
++        let _detach = DetachGuard::new(move || detach_controller.abort());
++        Schedule { _closure: closure, _detach, inner: Inner::Scheduler { controller } }
+     }
+
+@@ -115,5 +120,7 @@ impl Schedule {
+             .expect("Failed to request idle callback");
+
+-        Schedule { _closure: closure, inner: Inner::IdleCallback { window, handle } }
++        let detach_window = window.clone();
++        let _detach = DetachGuard::new(move || detach_window.cancel_idle_callback(handle));
++        Schedule { _closure: closure, _detach, inner: Inner::IdleCallback { window, handle } }
+     }
+
+@@ -157,6 +164,14 @@ impl Schedule {
+         .expect("Failed to set timeout");
+
++        let detach_window = window.clone();
++        let detach_port = port_1.clone();
++        let _detach = DetachGuard::new(move || {
++            detach_window.clear_timeout_with_handle(handle);
++            detach_port.close();
++            detach_port.set_onmessage(None);
++        });
+         Schedule {
+             _closure: closure,
++            _detach,
+             inner: Inner::Timeout {
+                 window,
+@@ -203,5 +218,10 @@ impl Schedule {
+             .expect("`Worker.postMessage()` is not expected to fail");
+
+-        Schedule { _closure: closure, inner: Inner::Worker(port_1) }
++        let detach_port = port_1.clone();
++        let _detach = DetachGuard::new(move || {
++            detach_port.close();
++            detach_port.set_onmessage(None);
++        });
++        Schedule { _closure: closure, _detach, inner: Inner::Worker(port_1) }
+     }
+ }

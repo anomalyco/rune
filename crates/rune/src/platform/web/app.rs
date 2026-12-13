@@ -456,6 +456,7 @@ impl<S: 'static> TypedWebApp<S> {
             // so initial state `S` and `Tx::wake_after` / `Tx::wake_at` deadlines land before
             // Frame 0 commits for both primary web apps and web islands.
             {
+                let _no_island = super::panic_hook::enter_no_island();
                 let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
                 super::super::web_math::drain_web_startup_updates(
                     &shortcuts,

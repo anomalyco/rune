@@ -11,6 +11,7 @@ use crate::dpi::{LogicalSize, PhysicalSize};
 
 use super::super::backend;
 use super::canvas::Style;
+use super::detach::DetachGuard;
 use super::media_query_handle::MediaQueryListHandle;
 
 use std::cell::{Cell, RefCell};
@@ -55,6 +56,7 @@ struct ResizeScaleInternal {
     style: Style,
     mql: RefCell<MediaQueryListHandle>,
     observer: ResizeObserver,
+    _observer_detach: DetachGuard,
     _observer_closure: Closure<dyn FnMut(Array, ResizeObserver)>,
     scale_handler: Box<dyn Fn(PhysicalSize<u32>, f64)>,
     resize_handler: Box<dyn Fn(PhysicalSize<u32>)>,
@@ -98,6 +100,8 @@ impl ResizeScaleInternal {
                 }
             });
             let observer = Self::create_observer(&canvas, observer_closure.as_ref());
+            let detach_observer = observer.clone();
+            let _observer_detach = DetachGuard::new(move || detach_observer.disconnect());
 
             Self {
                 window,
@@ -106,6 +110,7 @@ impl ResizeScaleInternal {
                 style,
                 mql: RefCell::new(mql),
                 observer,
+                _observer_detach,
                 _observer_closure: observer_closure,
                 scale_handler: Box::new(scale_handler),
                 resize_handler: Box::new(resize_handler),

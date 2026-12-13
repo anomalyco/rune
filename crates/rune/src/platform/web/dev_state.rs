@@ -44,6 +44,7 @@ fn store_bytes(key: &str, bytes: &[u8]) {
 /// Unregisters the `window.__runeDevSave` and `pagehide` save callback when `Running` drops.
 pub(super) struct Guard {
     dispose: js_sys::Function,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _closure: Closure<dyn Fn()>,
 }
 
@@ -56,13 +57,19 @@ impl Drop for Guard {
 /// Installs the reload save hook for a running web app with `App::dev_state` configured.
 pub(super) fn install(key: String, running: Weak<RefCell<Option<super::Running>>>) -> Guard {
     let closure = Closure::<dyn Fn()>::new(move || {
+        if super::panic_hook::is_panicked() { return; }
         let Some(cell) = running.upgrade() else { return };
         let Ok(mut guard) = cell.try_borrow_mut() else { return };
         let Some(r) = guard.as_mut() else { return };
+        let _island = r.panic_target.enter();
         if let Some(bytes) = r.app.save_dev_state() {
             store_bytes(&key, &bytes);
         }
     });
     let dispose = install_dev_state_save(closure.as_ref().unchecked_ref());
-    Guard { dispose, _closure: closure }
+    let cleanup_dispose = dispose.clone();
+    let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+        cleanup_dispose.call0(&JsValue::UNDEFINED).ok();
+    });
+    Guard { dispose, _panic_cleanup, _closure: closure }
 }

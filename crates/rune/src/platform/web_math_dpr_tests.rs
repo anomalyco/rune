@@ -167,15 +167,16 @@ fn panic_teardown_runs_cleanups_before_chained_hook_and_blocks_reentry() {
     let mut state = PanicTeardownState::default();
     assert_eq!(state, PanicTeardownState::Live);
 
-    // First panic runs MarkAndDispatch -> RunCleanupHooks -> InvokeChainedHook -> InvokeAppOnPanicAndDrop.
+    // First panic runs RunCleanupHooks -> MarkAndDispatch -> InvokeChainedHook -> InvokeAppOnPanicAndDrop
+    // so all observers/listeners are disconnected before host runepanic listeners can call releaseInstance().
     let first: Vec<_> = step_panic_teardown(&mut state, PanicTeardownEvent::Enter)
         .into_iter()
         .collect();
     assert_eq!(
         first,
         vec![
-            PanicTeardownEffect::MarkAndDispatch,
             PanicTeardownEffect::RunCleanupHooks,
+            PanicTeardownEffect::MarkAndDispatch,
             PanicTeardownEffect::InvokeChainedHook,
             PanicTeardownEffect::InvokeAppOnPanicAndDrop,
         ],

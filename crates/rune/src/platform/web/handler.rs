@@ -153,10 +153,9 @@ impl ApplicationHandler<Wake> for Browser {
         let canvas = window.canvas().expect("winit web canvas");
         // The app's own canvas, for pages and tests to find beside the CPU-first one (`data-rune-cpu`).
         canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
+        canvas.remove_attribute(web_math::panic::PANIC_SOURCE_DOM_ATTR).ok();
         canvas.set_attribute("data-rune-canvas", "").ok();
-        if let Some(target) = &self.panic_target {
-            panic_hook::set_target_canvas(target, Some(canvas.clone()));
-        }
+        if let Some(target) = &mut self.panic_target { panic_hook::set_target_canvas(target, Some(canvas.clone())); }
         if !canvas.has_attribute("tabindex") {
             canvas.set_attribute("tabindex", "0").ok();
         }
@@ -278,8 +277,9 @@ impl ApplicationHandler<Wake> for Browser {
                     let mut running = self.running.borrow_mut();
                     if let Some(r) = &mut *running
                         && r.app.state_group() == Some(group_id)
-                        && r.app.sync_shared_state()
                     {
+                        let _island = r.panic_target.enter();
+                        if r.app.sync_shared_state() {
                         r.frame_touch.mark_full();
                         if web_math::raf_wake::web_canvas_wake_covered(
                             r.raf_wake,
@@ -294,6 +294,7 @@ impl ApplicationHandler<Wake> for Browser {
                             should_end = r.app.rt_mut().shell_request.take().is_some();
                         } else {
                             needs_redraw = true;
+                        }
                         }
                     }
                 }
@@ -425,6 +426,7 @@ impl ApplicationHandler<Wake> for Browser {
                     let (in_canvas_changed, in_canvas_quit) = r.drain_in_canvas();
                     let stale_before = r.app.rt().stale();
                     let (had_updates, any_updated) = {
+                        let _no_island = panic_hook::enter_no_island();
                         let _phase = panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
                         r.app.drain_updates_checked()
@@ -476,6 +478,8 @@ impl ApplicationHandler<Wake> for Browser {
                             r.app.rt_mut().schedule_pending_wakes();
                         }
                         web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
+                            let _island = r.panic_target.enter();
+                            let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
                             r.app.rt_mut().cancel_timer_frame();
                             match r.app.app_wake() {
                                 Some(false) => {
@@ -575,10 +579,9 @@ impl ApplicationHandler<Wake> for Browser {
             r.frame_reports.note_input_dispatch(at);
             r.note_frame_cap_input(window, at);
         }
-        {
-            let _phase = panic_hook::enter_phase(crate::PanicPhase::Handler);
-            if r.window_input(&event, window) { r.request_redraw(window); return; }
-        }
+        if super::frame::run_with_island_recovery(r, window, crate::PanicPhase::Handler, |r| {
+            r.window_input(&event, window)
+        }) == Some(true) { r.request_redraw(window); return; }
         match event {
             // Reconfiguring the surface clears the canvas. These arrive from winit's
             // ResizeObserver, after this frame's rAF and before it paints, so a requested redraw
@@ -636,6 +639,7 @@ impl ApplicationHandler<Wake> for Browser {
             if let Ok(mut running) = running
                 && let Some(r) = &mut *running
             {
+                let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !self.shared.is_visible();
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
@@ -771,9 +775,7 @@ impl ApplicationHandler<Wake> for Browser {
             drop(ready.renderer);
             ready.gpu.device.destroy();
         }
-        if let Some(gpu) = self.shared_webgpu.take() {
-            gpu.device.destroy();
-        }
+        if let Some(shared) = self.shared_webgpu.take() { shared.gpu.device.destroy(); }
         if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() { canvas.remove(); }
         std::mem::take(&mut self.borrowed).give_back();
         INSETS.set([0.0; 4]);

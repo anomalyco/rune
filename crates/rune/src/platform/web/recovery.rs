@@ -93,6 +93,7 @@ impl Browser {
         }
         side.gpu.device.destroy();
         drop(side);
+        r.sync_gpu_panic_state();
         r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
         r.in_canvas.release_gpu();
@@ -371,6 +372,7 @@ impl Browser {
                     match mode.step(WebDrawEvent::WebGpuRecovered).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
                             r.draw = Draw::Gpu(side);
+                            r.sync_gpu_panic_state();
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.text.atlas.resident_caches.clear();
@@ -390,6 +392,7 @@ impl Browser {
                                 unreachable!("checked above")
                             };
                             r.draw = Draw::handing_over(cpu, side, Some(barrier));
+                            r.sync_gpu_panic_state();
                             if restored { crate::marks::mark("web.gpu.restored"); }
                             crate::marks::mark("web.gpu.ready");
                         }

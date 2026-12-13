@@ -1,63 +1,90 @@
 //! Web (`wasm32`) panic hook: chains cleanly with any previously installed panic hook, logs panics
-//! (with JS stack traces) to `console.error`, latches the web host dead so no further frames run,
-//! marks active canvases with `data-rune-panicked="true"`, dispatches a bubbling, cancelable
-//! `runepanic` DOM `CustomEvent` (`detail: { message, location, phase }`), invokes registered JS
-//! listener disposal hooks so dead listeners cannot call back into poisoned Wasm, and invokes any
-//! reachable `App::on_panic` callback before wasm aborts.
+//! (with JS stack traces) to `console.error`, latches the web host dead on fatal panics so no
+//! further frames run, marks active canvases with `data-rune-panicked="true"` (and the attributed
+//! island's canvas with `data-rune-panic-source="true"`), dispatches a bubbling, cancelable
+//! `runepanic` DOM `CustomEvent` (`detail: { message, location, phase, island }`), disconnects all
+//! registered JS and winit observers/listeners/timers so restarting in place leaves no callbacks
+//! firing into the dead instance, and invokes any reachable `App::on_panic` callback before wasm
+//! aborts.
+//!
+//! When built with `panic = "unwind"` and an opt-in recovery (`catch_unwind`) scope is active on
+//! the panicking stack, fatal module-wide teardown is deferred so the recovery scope contains the
+//! panic to its single island while sibling islands continue running.
 
 use std::cell::{Cell, RefCell};
 use std::panic::PanicHookInfo;
 use std::rc::Weak;
 use std::sync::{Arc, Once, atomic::Ordering};
 
-use wasm_bindgen::prelude::*;
-
 use crate::app::SharedCore;
 
 use super::web_math::panic::{
-    PanicTeardownEffect, PanicTeardownEvent, PanicTeardownState, step_panic_teardown,
+    ActiveIsland, ActiveIslandStack, CleanupRegistry, PanicTargetMeta, PanicTeardownEffect,
+    PanicTeardownEvent, PanicTeardownState, normalize_island_id, resolve_panic_dispatch,
+    should_defer_fatal_teardown, step_panic_teardown,
 };
 use super::{Running, health, web_math};
 
-#[wasm_bindgen(module = "/src/platform/web/bridge.js")]
-extern "C" {
-    #[wasm_bindgen(js_name = destroy)]
-    fn destroy_bridge(handle: &JsValue);
-}
-
 struct PanicTarget {
     id: u64,
-    primary: bool,
+    canvas_id: Option<String>,
     canvas: Option<web_sys::HtmlCanvasElement>,
+    is_webgpu: bool,
     shared: Arc<SharedCore>,
     running: Weak<RefCell<Option<Running>>>,
-}
-
-struct PanicCleanup {
-    id: u64,
-    dispose: Box<dyn FnOnce()>,
 }
 
 #[derive(Default)]
 struct PanicRegistry {
     next_id: u64,
     targets: Vec<PanicTarget>,
-    cleanups: Vec<PanicCleanup>,
+    cleanups: CleanupRegistry,
 }
 
 thread_local! {
     static GATE: web_math::panic::PanicGate = const { web_math::panic::PanicGate::new() };
     static TEARDOWN: Cell<PanicTeardownState> = const { Cell::new(PanicTeardownState::Live) };
     static PHASE: Cell<crate::PanicPhase> = const { Cell::new(crate::PanicPhase::Update) };
+    static ACTIVE_ISLAND: ActiveIslandStack = const { ActiveIslandStack::new() };
     static REGISTRY: RefCell<PanicRegistry> = RefCell::default();
 }
 
+/// Lightweight cloneable handle identifying a registered primary or sibling island target for
+/// O(1) active-island attribution without borrowing [`REGISTRY`].
+#[derive(Clone, Debug)]
+pub(super) struct TargetRef {
+    pub(super) id: u64,
+    pub(super) canvas_id: Option<String>,
+}
+
+impl TargetRef {
+    /// Pushes this island onto [`ACTIVE_ISLAND`] for the duration of the returned RAII guard.
+    pub(super) fn enter(&self) -> IslandScopeGuard {
+        ACTIVE_ISLAND.with(|stack| {
+            stack.push(Some(ActiveIsland::new(self.id, self.canvas_id.clone())));
+        });
+        IslandScopeGuard
+    }
+}
+
 /// RAII registration handle removing a web host or island canvas from [`REGISTRY`] on clean drop.
-pub(super) struct TargetGuard(u64);
+pub(super) struct TargetGuard {
+    id: u64,
+    canvas_id: Option<String>,
+}
+
+impl TargetGuard {
+    pub(super) fn target_ref(&self) -> TargetRef {
+        TargetRef {
+            id: self.id,
+            canvas_id: self.canvas_id.clone(),
+        }
+    }
+}
 
 impl Drop for TargetGuard {
     fn drop(&mut self) {
-        let id = self.0;
+        let id = self.id;
         REGISTRY
             .try_with(|reg| {
                 if let Ok(mut reg) = reg.try_borrow_mut() {
@@ -69,7 +96,8 @@ impl Drop for TargetGuard {
 }
 
 /// RAII handle removing a JS-only panic cleanup hook on normal clean shutdown so it only fires on
-/// fatal panics (including panics while `Running`'s `RefCell` is borrowed on the active stack).
+/// fatal panics or explicit `rune::web::shutdown()` (including panics while `Running`'s `RefCell`
+/// is borrowed on the active stack).
 pub(super) struct CleanupGuard(u64);
 
 impl Drop for CleanupGuard {
@@ -78,7 +106,7 @@ impl Drop for CleanupGuard {
         REGISTRY
             .try_with(|reg| {
                 if let Ok(mut reg) = reg.try_borrow_mut() {
-                    reg.cleanups.retain(|cleanup| cleanup.id != id);
+                    reg.cleanups.unregister(id);
                 }
             })
             .ok();
@@ -93,6 +121,16 @@ impl Drop for PhaseGuard {
     fn drop(&mut self) {
         let prev = self.0;
         PHASE.try_with(|phase| phase.set(prev)).ok();
+    }
+}
+
+/// RAII guard popping an active-island attribution frame from [`ACTIVE_ISLAND`] on drop (including
+/// unwinds).
+pub(super) struct IslandScopeGuard;
+
+impl Drop for IslandScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_ISLAND.try_with(ActiveIslandStack::pop).ok();
     }
 }
 
@@ -122,8 +160,8 @@ pub(super) fn install() {
     });
 }
 
-/// Whether the web host has already latched a panic and should stop scheduling frames or running
-/// callbacks.
+/// Whether the web host has already latched a fatal panic or explicit shutdown and should stop
+/// scheduling frames or running callbacks.
 pub(super) fn is_panicked() -> bool {
     GATE.with(web_math::panic::PanicGate::is_panicked)
 }
@@ -134,70 +172,131 @@ pub(super) fn enter_phase(phase: crate::PanicPhase) -> PhaseGuard {
     PhaseGuard(prev)
 }
 
-/// Registers a primary web app or mounted island so the panic hook can mark its canvas
-/// (`data-rune-panicked="true"`), dispatch `runepanic`, stop scheduling, and invoke `App::on_panic`.
+/// Explicitly clears active-island attribution for non-island work (such as `AppHandle::update`)
+/// for the duration of the returned guard, even when nested inside an outer island scope.
+pub(super) fn enter_no_island() -> IslandScopeGuard {
+    ACTIVE_ISLAND.with(|stack| stack.push(None));
+    IslandScopeGuard
+}
+
+/// Runs `body` inside `r`'s active-island attribution scope and `phase`. When opt-in panic
+/// recovery (`App::recover_panics`) is enabled on a `panic = "unwind"` build, catches panics
+/// escaping commit, layout, paint, render, settle, or input handling so the failure is contained
+/// to this island's fallback UI while sibling islands keep running.
+pub(super) fn run_with_island_recovery<R>(
+    r: &mut Running,
+    window: &winit::window::Window,
+    phase: crate::PanicPhase,
+    body: impl FnOnce(&mut Running) -> R,
+) -> Option<R> {
+    let _island = r.panic_target.enter();
+    let _phase = enter_phase(phase);
+    if !r.app.rt().panic_recovery_enabled() {
+        return Some(body(r));
+    }
+    let was_panicked = r.app.rt().is_panicked();
+    let capture_loc = r.app.rt().panic_location_capture_enabled();
+    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(r))) {
+        Ok(res) => Some(res),
+        Err(payload) => {
+            let mut payload = Some(payload);
+            r.app.with_driver(&mut |core, driver| {
+                if let Some(p) = payload.take() {
+                    core.handle_caught_panic(driver, phase, p);
+                }
+            });
+            let is_repeat = r
+                .app
+                .rt()
+                .panic_report()
+                .is_some_and(crate::PanicReport::is_repeat);
+            r.last_presented = None;
+            r.frame_touch.mark_full();
+            if web_math::panic::should_redraw_after_recovered_panic(was_panicked, is_repeat) {
+                r.request_redraw(window);
+            }
+            None
+        }
+    }
+}
+
+/// Registers a primary web app or mounted island so the panic hook can attribute panics to its
+/// canvas, mark it `data-rune-panicked="true"`, dispatch `runepanic`, stop scheduling, unconfigure
+/// WebGPU surfaces, and invoke `App::on_panic`.
 pub(super) fn register_target(
-    primary: bool,
+    canvas_id: Option<String>,
     canvas: Option<web_sys::HtmlCanvasElement>,
     shared: Arc<SharedCore>,
     running: Weak<RefCell<Option<Running>>>,
 ) -> TargetGuard {
+    let resolved_id = normalize_island_id(canvas_id)
+        .or_else(|| canvas.as_ref().and_then(|c| normalize_island_id(Some(c.id()))));
     let id = REGISTRY.with(|reg| {
         let mut reg = reg.borrow_mut();
         let id = reg.next_id.wrapping_add(1).max(1);
         reg.next_id = id;
         reg.targets.push(PanicTarget {
             id,
-            primary,
+            canvas_id: resolved_id.clone(),
             canvas,
+            is_webgpu: false,
             shared,
             running,
         });
         id
     });
-    TargetGuard(id)
+    TargetGuard { id, canvas_id: resolved_id }
 }
 
 /// Updates the `<canvas>` attached to a previously registered target once `resumed` creates it.
 pub(super) fn set_target_canvas(
-    guard: &TargetGuard,
+    guard: &mut TargetGuard,
     canvas: Option<web_sys::HtmlCanvasElement>,
 ) {
-    let id = guard.0;
+    let id = guard.id;
+    let discovered_id = guard
+        .canvas_id
+        .clone()
+        .or_else(|| canvas.as_ref().and_then(|c| normalize_island_id(Some(c.id()))));
+    guard.canvas_id = discovered_id.clone();
     REGISTRY.with(|reg| {
         if let Ok(mut reg) = reg.try_borrow_mut()
             && let Some(target) = reg.targets.iter_mut().find(|t| t.id == id)
         {
             target.canvas = canvas;
+            if target.canvas_id.is_none() {
+                target.canvas_id = discovered_id;
+            }
         }
     });
 }
 
-/// Registers a JS-only listener disposal hook invoked during fatal panic teardown even when
-/// `Running`'s `RefCell` is currently borrowed on the panicking stack.
-pub(super) fn register_cleanup(dispose: impl FnOnce() + 'static) -> CleanupGuard {
-    let id = REGISTRY.with(|reg| {
-        let mut reg = reg.borrow_mut();
-        let id = reg.next_id.wrapping_add(1).max(1);
-        reg.next_id = id;
-        reg.cleanups.push(PanicCleanup {
-            id,
-            dispose: Box::new(dispose),
-        });
-        id
+/// Records whether `target_id`'s canvas is locked to a WebGPU context so fatal teardown can safely
+/// call `GPUCanvasContext.unconfigure()` even while `Running` is borrowed on the panicking stack.
+pub(super) fn set_target_webgpu(target_id: u64, is_webgpu: bool) {
+    REGISTRY.with(|reg| {
+        if let Ok(mut reg) = reg.try_borrow_mut()
+            && let Some(target) = reg.targets.iter_mut().find(|t| t.id == target_id)
+        {
+            target.is_webgpu = is_webgpu;
+        }
     });
+}
+
+/// Registers a JS-only observer/listener/timer/device disposal hook invoked during fatal panic
+/// teardown or `rune::web::shutdown()` even when `Running`'s `RefCell` is currently borrowed on
+/// the panicking stack.
+pub(super) fn register_cleanup(dispose: impl FnOnce() + 'static) -> CleanupGuard {
+    let id = REGISTRY.with(|reg| reg.borrow_mut().cleanups.register(Box::new(dispose)));
     CleanupGuard(id)
 }
 
-/// Registers panic-time disposal for a running canvas's JS input bridge and `document.fonts`
-/// watcher using cloned JS handles (never borrowing `Running`).
-pub(super) fn register_canvas_cleanup(
-    input_handle: JsValue,
-    font_dispose: js_sys::Function,
-) -> CleanupGuard {
+/// Registers panic/shutdown-time destruction of a `wgpu::Device` (skipped when the returned guard
+/// is dropped cleanly on normal exit).
+pub(super) fn register_gpu_device(device: wgpu::Device) -> CleanupGuard {
     register_cleanup(move || {
-        destroy_bridge(&input_handle);
-        let _ = font_dispose.call0(&JsValue::UNDEFINED);
+        device.destroy();
     })
 }
 
@@ -206,10 +305,66 @@ fn run_registered_cleanups() {
         let Ok(mut reg) = reg.try_borrow_mut() else {
             return Vec::new();
         };
-        std::mem::take(&mut reg.cleanups)
+        reg.cleanups.take_all()
     });
-    for cleanup in cleanups {
-        (cleanup.dispose)();
+    for dispose in cleanups {
+        dispose();
+    }
+}
+
+fn unconfigure_registered_webgpu_canvases() {
+    let canvases: Vec<web_sys::HtmlCanvasElement> = REGISTRY.with(|reg| {
+        let Ok(reg) = reg.try_borrow() else {
+            return Vec::new();
+        };
+        reg.targets
+            .iter()
+            .filter(|t| t.is_webgpu)
+            .filter_map(|t| t.canvas.clone())
+            .collect()
+    });
+    for canvas in canvases {
+        health::unconfigure_webgpu_canvas(&canvas);
+    }
+}
+
+/// Disconnects all Rune and winit web observers, DOM listeners, timers, rAF callbacks, GPU watches,
+/// and WebGPU swap buffers without borrowing `Running` or winit's `Canvas`/`Runner` `RefCell`s.
+fn disconnect_all_observers_and_listeners() {
+    super::platform::dispose_all_viewports();
+    super::platform::dispose_all_clipboard_writes();
+    health::dispose_all_gpu_watches();
+    unconfigure_registered_webgpu_canvases();
+    run_registered_cleanups();
+    winit::platform::web::detach_all_web_listeners();
+    super::page::clear_for_shutdown();
+}
+
+/// Explicit idempotent teardown for `rune::web::shutdown()`: latches the module stopped, marks all
+/// targets quitting, detaches every Rune and winit observer/listener/timer, unconfigures WebGPU
+/// canvases, and drops any unborrowed `Running` instances.
+pub(super) fn run_shutdown() {
+    GATE.with(web_math::panic::PanicGate::latch_shutdown);
+    let runnings = REGISTRY.with(|reg| {
+        let Ok(reg) = reg.try_borrow() else {
+            return Vec::new();
+        };
+        for target in &reg.targets {
+            target.shared.quitting.store(true, Ordering::Release);
+        }
+        reg.targets.iter().map(|t| t.running.clone()).collect::<Vec<_>>()
+    });
+    disconnect_all_observers_and_listeners();
+    for weak_running in runnings {
+        let Some(rc) = weak_running.upgrade() else {
+            continue;
+        };
+        let Ok(mut slot) = rc.try_borrow_mut() else {
+            continue;
+        };
+        if let Some(r) = slot.take() {
+            r.panic_teardown();
+        }
     }
 }
 
@@ -217,6 +372,18 @@ fn handle_panic(
     info: &PanicHookInfo<'_>,
     prev: &(dyn Fn(&PanicHookInfo<'_>) + Sync + Send),
 ) {
+    // When built with `panic = "unwind"` and executing inside an opt-in recovery (`catch_unwind`)
+    // scope, keep the web host alive so the enclosing recovery scope contains the panic to its
+    // island. Still log the stack trace and invoke the chained hook (for `capture_panic_location`).
+    if should_defer_fatal_teardown(
+        cfg!(panic = "unwind"),
+        crate::runtime::panic_recovery::in_recovery_scope(),
+    ) {
+        console_error_panic_hook::hook(info);
+        prev(info);
+        return;
+    }
+
     let status = GATE.with(web_math::panic::PanicGate::enter_status);
     if status == web_math::panic::PanicEnterStatus::Reentrant {
         return;
@@ -234,29 +401,60 @@ fn handle_panic(
     let _hook_guard = ActiveHookGuard;
 
     let phase = PHASE.with(Cell::get);
-    let panic_info = web_math::panic::WebPanicInfo::from_hook_info(info, phase);
+    let active_island = ACTIVE_ISLAND.with(ActiveIslandStack::current);
+
+    let targets = REGISTRY.with(|reg| {
+        let Ok(reg) = reg.try_borrow() else {
+            return Vec::new();
+        };
+        reg.targets
+            .iter()
+            .map(|t| {
+                (
+                    t.id,
+                    t.canvas_id.clone(),
+                    t.canvas.clone(),
+                    t.shared.clone(),
+                    t.running.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let metas: Vec<PanicTargetMeta> = targets
+        .iter()
+        .map(|(id, canvas_id, canvas, _, _)| PanicTargetMeta {
+            id: *id,
+            has_canvas: canvas.is_some(),
+            canvas_id: canvas_id.clone(),
+        })
+        .collect();
+    let plan = resolve_panic_dispatch(&metas, active_island.as_ref());
+    let panic_info = web_math::panic::WebPanicInfo::from_hook_info(info, phase, plan.island.clone());
 
     // Always report the panic and JS stack trace to `console.error`.
     console_error_panic_hook::hook(info);
 
-    let mut runnings = Vec::new();
+    for (_, _, _, shared, _) in &targets {
+        shared.quitting.store(true, Ordering::Release);
+    }
+    let runnings: Vec<_> = targets
+        .iter()
+        .map(|(_, _, _, _, running)| running.clone())
+        .collect();
+
     for effect in effects {
         match effect {
+            PanicTeardownEffect::RunCleanupHooks => {
+                // Detach every live Rune and winit observer/listener/timer BEFORE dispatching
+                // `runepanic` so even a host listener that synchronously calls `releaseInstance()`
+                // cannot race Rust observer teardown or leave callbacks firing into released Wasm.
+                disconnect_all_observers_and_listeners();
+            }
             PanicTeardownEffect::MarkAndDispatch => {
                 let console_msg = panic_info.console_message();
-                let targets = REGISTRY.with(|reg| {
-                    let Ok(reg) = reg.try_borrow() else {
-                        return Vec::new();
-                    };
-                    reg.targets
-                        .iter()
-                        .map(|t| (t.primary, t.canvas.clone(), t.shared.clone(), t.running.clone()))
-                        .collect::<Vec<_>>()
-                });
-
                 let mut event_canvas: Option<web_sys::HtmlCanvasElement> = None;
-                for (primary, canvas, shared, _) in &targets {
-                    shared.quitting.store(true, Ordering::Release);
+                for (id, _, canvas, shared, _) in &targets {
                     shared.try_set_window_error(Some(console_msg.clone()));
                     if let Some(c) = canvas {
                         c.set_attribute(
@@ -264,7 +462,12 @@ fn handle_panic(
                             web_math::panic::PANIC_DOM_ATTR_VALUE,
                         )
                         .ok();
-                        if *primary || event_canvas.is_none() {
+                        if plan.target_id == Some(*id) {
+                            c.set_attribute(
+                                web_math::panic::PANIC_SOURCE_DOM_ATTR,
+                                web_math::panic::PANIC_DOM_ATTR_VALUE,
+                            )
+                            .ok();
                             event_canvas = Some(c.clone());
                         }
                     }
@@ -275,19 +478,9 @@ fn handle_panic(
                     &panic_info.message,
                     panic_info.location.as_deref(),
                     panic_info.phase.as_str(),
+                    plan.island.as_deref(),
+                    plan.mark_document,
                 );
-
-                runnings = targets
-                    .into_iter()
-                    .map(|(_, _, _, running)| running)
-                    .collect();
-            }
-            PanicTeardownEffect::RunCleanupHooks => {
-                // Detach live JS bridge, viewport, and font listeners before any chained hook or
-                // `App::on_panic` runs, so even a nested abort cannot leave DOM listeners
-                // calling back into poisoned Wasm.
-                super::platform::dispose_all_viewports();
-                run_registered_cleanups();
             }
             PanicTeardownEffect::InvokeChainedHook => {
                 prev(info);

@@ -17,6 +17,8 @@ use std::panic::Location;
 use std::sync::Once;
 
 thread_local! {
+    /// Nesting depth of active opt-in panic recovery (`catch_unwind`) scopes on this thread.
+    static RECOVERY_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// Whether the innermost active recovery scope on this thread opted into location capture.
     static CAPTURE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Most recent `file:line:col` recorded by Rune's chained panic hook for the innermost active
@@ -24,6 +26,39 @@ thread_local! {
     static LAST_PANIC_LOCATION: RefCell<Option<String>> = const { RefCell::new(None) };
     #[cfg(test)]
     static HOOK_INSTALL_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether the current thread is executing inside an opt-in panic recovery (`catch_unwind`) scope.
+///
+/// Used by Rune's `wasm32` panic hook under `panic = "unwind"` so panics that will be caught and
+/// contained to a single island do not latch the entire module dead.
+#[inline]
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn in_recovery_scope() -> bool {
+    RECOVERY_SCOPE_DEPTH.try_with(|d| d.get() > 0).unwrap_or(false)
+}
+
+/// Lightweight RAII guard marking an active `catch_unwind` recovery boundary without changing
+/// location-capture state.
+pub(crate) struct RecoveryScopeGuard;
+
+impl RecoveryScopeGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        RECOVERY_SCOPE_DEPTH
+            .try_with(|d| d.set(d.get().saturating_add(1)))
+            .ok();
+        Self
+    }
+}
+
+impl Drop for RecoveryScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        RECOVERY_SCOPE_DEPTH
+            .try_with(|d| d.set(d.get().saturating_sub(1)))
+            .ok();
+    }
 }
 
 static LOCATION_HOOK_INSTALLED: Once = Once::new();
@@ -86,26 +121,28 @@ enum ScopeMode {
 /// When `capture_location` is `false` (the default), this guard never touches
 /// `std::panic::set_hook` and never reads or clears any outer scope's captured location.
 pub(crate) struct LocationScopeGuard {
+    _recovery: RecoveryScopeGuard,
     mode: ScopeMode,
 }
 
 impl LocationScopeGuard {
     #[inline]
     pub(crate) fn enter(capture_location: bool) -> Self {
+        let _recovery = RecoveryScopeGuard::enter();
         if !capture_location {
             let outer_active = CAPTURE_ACTIVE.try_with(Cell::get).unwrap_or(false);
             if !outer_active {
-                return Self { mode: ScopeMode::Noop };
+                return Self { _recovery, mode: ScopeMode::Noop };
             }
             CAPTURE_ACTIVE.try_with(|c| c.set(false)).ok();
-            return Self { mode: ScopeMode::PausedOuter };
+            return Self { _recovery, mode: ScopeMode::PausedOuter };
         }
-        Self::enter_active()
+        Self::enter_active(_recovery)
     }
 
     #[cold]
     #[inline(never)]
-    fn enter_active() -> Self {
+    fn enter_active(_recovery: RecoveryScopeGuard) -> Self {
         ensure_location_hook_installed();
         let prev_active = CAPTURE_ACTIVE.try_with(|c| c.replace(true)).unwrap_or(false);
         let saved_location = LAST_PANIC_LOCATION
@@ -113,6 +150,7 @@ impl LocationScopeGuard {
             .ok()
             .flatten();
         Self {
+            _recovery,
             mode: ScopeMode::Active {
                 prev_active,
                 saved_location,

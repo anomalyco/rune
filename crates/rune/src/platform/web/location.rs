@@ -14,6 +14,7 @@ use super::{Draw, Running, page, platform};
 /// sync hook active while a web app or sibling island is running, removing all of them on drop.
 pub(super) struct LocationWatch {
     dispose: js_sys::Function,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _cb: Closure<dyn FnMut(String)>,
     sync_id: u64,
 }
@@ -22,18 +23,26 @@ impl LocationWatch {
     pub(super) fn start(running: Weak<RefCell<Option<Running>>>, window: Arc<Window>) -> Self {
         let (cb_running, cb_window) = (running.clone(), window.clone());
         let cb = Closure::<dyn FnMut(String)>::new(move |href: String| {
+            if super::panic_hook::is_panicked() { return; }
             crate::platform::web_history::set_live_page_url(Some(&href));
             let Some(running) = cb_running.upgrade() else { return };
             let Ok(mut running) = running.try_borrow_mut() else {
                 page::defer_url_sync(&href);
                 return;
             };
-            if let Some(r) = &mut *running && r.on_location_change(&href) {
-                r.request_redraw(&cb_window);
+            if let Some(r) = &mut *running {
+                let _island = r.panic_target.enter();
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
+                if r.on_location_change(&href) {
+                    r.request_redraw(&cb_window);
+                }
             }
         });
         let dispose = platform::watch_location(cb.as_ref().unchecked_ref());
         let sync_id = page::register_url_sync(move |href| {
+            if super::panic_hook::is_panicked() {
+                return UrlSyncOutcome::Gone;
+            }
             let Some(rc) = running.upgrade() else {
                 return UrlSyncOutcome::Gone;
             };
@@ -43,12 +52,19 @@ impl LocationWatch {
             let Some(r) = &mut *guard else {
                 return UrlSyncOutcome::Deferred;
             };
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
             if r.sync_programmatic_url(href) {
                 r.request_redraw(&window);
             }
             UrlSyncOutcome::Synced
         });
-        Self { dispose, _cb: cb, sync_id }
+        let cleanup_dispose = dispose.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            page::unregister_url_sync(sync_id);
+            cleanup_dispose.call0(&JsValue::UNDEFINED).ok();
+        });
+        Self { dispose, _panic_cleanup, _cb: cb, sync_id }
     }
 }
 

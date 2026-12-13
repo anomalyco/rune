@@ -27,7 +27,10 @@ use crate::tok::TextStyle;
 use super::{AppDriver, CommitWhy, Env, RuntimeCore};
 
 mod location;
-pub(crate) use location::{LocationScopeGuard, format_panic_context, take_captured_location};
+pub(crate) use location::{
+    LocationScopeGuard, RecoveryScopeGuard, format_panic_context, in_recovery_scope,
+    take_captured_location,
+};
 #[cfg(test)]
 pub(crate) use location::{hook_install_attempts_on_this_thread, record_location_for_test, record_location_into_active_slot_for_test};
 
@@ -506,9 +509,14 @@ impl RuntimeCore {
         self.commit.panic.enabled() && self.commit.panic.capture_location()
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn set_panic_recovery_enabled(&mut self, enabled: bool) {
         self.commit.panic.set_enabled(enabled);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn set_panic_location_capture_enabled(&mut self, enabled: bool) {
+        self.commit.panic.set_capture_location(enabled);
     }
 
     #[inline]
@@ -611,6 +619,7 @@ impl RuntimeCore {
         }
         self.commit.panic.set_in_hook(true);
         let mut one = self.transaction(app);
+        let _scope = RecoveryScopeGuard::enter();
         let ok = catch_unwind(AssertUnwindSafe(|| app.on_panic(report, &mut one))).is_ok();
         if ok {
             self.latch_requests(app, &mut one);

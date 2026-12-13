@@ -1,9 +1,13 @@
+use js_sys::Function;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::MediaQueryList;
 
+use super::detach::DetachGuard;
+
 pub(super) struct MediaQueryListHandle {
     mql: MediaQueryList,
+    _detach: DetachGuard,
     closure: Closure<dyn FnMut()>,
 }
 
@@ -24,10 +28,15 @@ impl MediaQueryListHandle {
         // TODO: Replace obsolete `addListener()` with `addEventListener()` and use
         // `MediaQueryListEvent` instead of cloning the `MediaQueryList`.
         // Requires Safari v14.
-        mql.add_listener_with_opt_callback(Some(closure.as_ref().unchecked_ref()))
-            .expect("Invalid listener");
+        let listener_fn: &Function = closure.as_ref().unchecked_ref();
+        mql.add_listener_with_opt_callback(Some(listener_fn)).expect("Invalid listener");
+        let detach_mql = mql.clone();
+        let detach_fn = listener_fn.clone();
+        let _detach = DetachGuard::new(move || {
+            let _ = detach_mql.remove_listener_with_opt_callback(Some(&detach_fn));
+        });
 
-        Self { mql, closure }
+        Self { mql, _detach, closure }
     }
 
     pub fn mql(&self) -> &MediaQueryList {

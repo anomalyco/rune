@@ -28,6 +28,8 @@ pub(crate) const SHARED_ISLANDS_UNSUPPORTED_ERR: &str =
 /// Single-threaded shared state cell owned by a primary web app and all of its shared-state
 /// [`WebIsland<S>`] canvases.
 type MutateHook = Box<dyn Fn(u64)>;
+type SharedPanicFallback<S> = Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>;
+type SharedOnPanic<S> = Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>;
 
 pub(crate) struct SharedStateCell<S: 'static> {
     group_id: u64,
@@ -35,6 +37,10 @@ pub(crate) struct SharedStateCell<S: 'static> {
     version: Cell<u64>,
     on_mutate: RefCell<Option<MutateHook>>,
     turn_scope: Cell<Option<crate::app::TurnScope<S>>>,
+    recover_panics: Cell<bool>,
+    capture_panic_location: Cell<bool>,
+    panic_fallback: RefCell<Option<SharedPanicFallback<S>>>,
+    on_panic: RefCell<Option<SharedOnPanic<S>>>,
 }
 
 impl<S: 'static> SharedStateCell<S> {
@@ -45,6 +51,10 @@ impl<S: 'static> SharedStateCell<S> {
             version: Cell::new(1),
             on_mutate: RefCell::new(None),
             turn_scope: Cell::new(None),
+            recover_panics: Cell::new(false),
+            capture_panic_location: Cell::new(false),
+            panic_fallback: RefCell::new(None),
+            on_panic: RefCell::new(None),
         }
     }
 
@@ -54,6 +64,19 @@ impl<S: 'static> SharedStateCell<S> {
 
     pub(crate) fn turn_scope(&self) -> Option<crate::app::TurnScope<S>> {
         self.turn_scope.get()
+    }
+
+    pub(crate) fn set_panic_policy(
+        &self,
+        recover: bool,
+        capture_location: bool,
+        fallback: Option<SharedPanicFallback<S>>,
+        on_panic: Option<SharedOnPanic<S>>,
+    ) {
+        self.recover_panics.set(recover);
+        self.capture_panic_location.set(capture_location);
+        *self.panic_fallback.borrow_mut() = fallback;
+        *self.on_panic.borrow_mut() = on_panic;
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -158,6 +181,12 @@ impl<S: 'static> SharedIslandRuntime<S> {
         core.enable_view_reads();
         let state = Rc::new(SharedStateCell::new(state));
         state.set_turn_scope(hooks.turn_scope);
+        state.set_panic_policy(
+            core.panic_recovery_enabled(),
+            core.panic_location_capture_enabled(),
+            hooks.panic_fallback.clone(),
+            hooks.on_panic.clone(),
+        );
         let seen_version = state.version();
         Self {
             core: Some(core),
@@ -210,10 +239,14 @@ impl<S: 'static> SharedIslandRuntime<S> {
         core.host.keep_awake = defaults.keep_awake;
         core.host.web_automation = defaults.web_automation;
         core.host.set_fit_height(island.fit_content_height);
+        core.set_panic_recovery_enabled(state.recover_panics.get());
+        core.set_panic_location_capture_enabled(state.capture_panic_location.get());
         let mut hooks = RuntimeHooks::new(island.view);
         hooks.on_focus = island.on_focus;
         hooks.on_focus_exit = island.on_focus_exit;
         hooks.turn_scope = state.turn_scope();
+        hooks.panic_fallback = state.panic_fallback.borrow().clone();
+        hooks.on_panic = state.on_panic.borrow().clone();
         let seen_version = state.version();
         Self {
             core: Some(core),

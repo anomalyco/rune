@@ -110,6 +110,29 @@ pub(super) fn vacate() {
     }
 }
 
+/// Drops all page-level host hooks, queued follow-up apps, and URL sync registrations without
+/// spawning a replacement app (used by fatal panic teardown and `rune::web::shutdown()`).
+pub(super) fn clear_for_shutdown() {
+    PAGE.try_with(|cell| {
+        if let Ok(mut page) = cell.try_borrow_mut() {
+            page.live = None;
+            page.router = None;
+            page.url_wake = None;
+            page.host = None;
+            page.next = None;
+        }
+    })
+    .ok();
+    URL_SYNC
+        .try_with(|cell| {
+            if let Ok(mut hub) = cell.try_borrow_mut() {
+                hub.clear();
+            }
+        })
+        .ok();
+    crate::platform::web_history::clear_live_page_url();
+}
+
 /// The running app's `App::same_tab_router`, which routed `href` when it returns true.
 pub(super) fn route(href: &str) -> bool {
     let router = PAGE.with_borrow(|page| page.router.clone());

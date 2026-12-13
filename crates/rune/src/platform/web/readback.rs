@@ -124,9 +124,16 @@ pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadl
         for effect in effects {
             match effect {
                 GlSyncPollEffect::RequestAnimationFrame { attempt } => {
+                    if super::panic_hook::is_panicked() { return; }
                     let Some(window) = web_sys::window() else { return };
-                    let lp_cb = Rc::clone(lp);
+                    let lp_cb = std::panic::AssertUnwindSafe(Rc::clone(lp));
+                    let cleanup_slot: Rc<RefCell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
+                    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
                     let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+                        let std::panic::AssertUnwindSafe(lp_cb) = lp_cb;
+                        let _ = cb_slot.borrow_mut().take();
+                        if super::panic_hook::is_panicked() { return; }
                         let event = match lp_cb.weak.upgrade() {
                             Some(flag) if !flag.get() => {
                                 GlSyncPollEvent::AnimationFrame { attempt, now: Instant::now() }
@@ -136,8 +143,16 @@ pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadl
                         let eff = lp_cb.state.borrow_mut().step(&mut lp_cb.seq.borrow_mut(), event);
                         apply(&lp_cb, eff);
                     });
-                    if window.request_animation_frame(cb.unchecked_ref()).is_err() {
-                        let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
+                    match window.request_animation_frame(cb.unchecked_ref()) {
+                        Ok(raf_id) => {
+                            let cleanup_win = window.clone();
+                            *cleanup_slot.borrow_mut() = Some(super::panic_hook::register_cleanup(move || {
+                                cleanup_win.cancel_animation_frame(raf_id).ok();
+                            }));
+                        }
+                        Err(_) => {
+                            let _ = lp.state.borrow_mut().step(&mut lp.seq.borrow_mut(), GlSyncPollEvent::Cancel);
+                        }
                     }
                 }
                 GlSyncPollEffect::PollDevice { attempt } => {
