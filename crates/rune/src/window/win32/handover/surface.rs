@@ -58,7 +58,7 @@ pub(in crate::window) enum GpuJob {
     /// `allow_software`: whether a software adapter (WARP) may be accepted if hardware fails;
     /// false for automatic idle and cosmetic-only hardware probes, true for hard `NeedsGpu`
     /// escalation or explicit adapter overrides.
-    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<Vec<crate::render::Instance>>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool, allow_software: bool },
+    Building { slot: Arc<Mutex<Option<PrepareOutcome>>>, latest: Arc<Mutex<super::WarmInstances>>, thread: std::thread::JoinHandle<()>, since: Instant, raised: bool, tries: u8, animating: bool, ready: Option<Instant>, urgent: bool, allow_software: bool },
     /// It failed `TRIES` times: the window stays on the CPU.
     Failed,
 }

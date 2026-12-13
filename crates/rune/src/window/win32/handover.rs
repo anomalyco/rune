@@ -29,8 +29,12 @@ use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error,
 use crate::window::CpuFirst;
 pub(crate) use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
 use crate::time::Instant;
+#[cfg(all(target_os = "windows", test))]
+pub(in crate::window::win32) use crate::window::warm_frame::warm_frame;
 #[cfg(target_os = "windows")]
-pub(in crate::window::win32) use crate::window::warm_frame::{warm_frame, warm_instances};
+pub(in crate::window::win32) use crate::window::warm_frame::{
+    WarmInstances, warm_frame_prepared, warm_instances,
+};
 #[cfg(target_os = "windows")]
 use crate::window::WakeEvent;
 #[cfg(target_os = "windows")]

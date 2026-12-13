@@ -708,3 +708,107 @@ fn give_back_releases_idle_backdrop_blur_handles_and_recreates_lazily() {
     assert!(renderer.backdrop_blur.is_none(), "give_back(true) must release hidden BackdropBlur handles");
     assert_eq!(renderer.residency().owner(ResourceOwner::BlurSurfaces).allocations, 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn visible_idle_give_back_releases_backdrop_and_pyramid_textures_and_tracks_6mip_up_and_cpu_gauge() {
+    use crate::render::backdrop_blur::{BACKDROP_BLUR_CPU_GAUGE, MIPS};
+    use crate::render::{GpuResourceKind, mip_chain_bytes};
+
+    assert_eq!(BACKDROP_BLUR_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let images = crate::pixels::ImageAtlas::default();
+    let size = (256, 256);
+
+    let blurred = [
+        rect([0.0, 0.0, 256.0, 256.0], [0.2, 0.3, 0.4, 1.0]),
+        blur([32.0, 32.0, 96.0, 48.0], 8.0),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &blurred, size);
+    {
+        let bb = renderer.backdrop_blur.as_ref().expect("backdrop blur allocated");
+        let pyr = bb.pyramid.as_ref().expect("pyramid allocated");
+        assert_eq!(pyr.down.len(), MIPS as usize);
+        assert_eq!(pyr.up.len(), (MIPS - 1).max(1) as usize);
+        assert_eq!(pyr._down_texture.mip_level_count(), MIPS);
+        assert_eq!(pyr._up_texture.mip_level_count(), (MIPS - 1).max(1));
+        let bpp = u64::from(bb.warmed.format.block_copy_size(None).unwrap_or(4));
+        let expected_pyr = mip_chain_bytes(pyr.size[0], pyr.size[1], MIPS, 1, bpp)
+            + mip_chain_bytes(pyr.size[0], pyr.size[1], (MIPS - 1).max(1), 1, bpp);
+        let (pyr_bytes, pyr_allocs, _, _, _) = bb.residency_bytes();
+        assert_eq!((pyr_bytes, pyr_allocs), (expected_pyr, 2));
+        if procwatch::gauges_enabled() {
+            assert_eq!(bb.cpu_gauge.bytes(), bb.cpu_heap_bytes());
+            assert!(bb.cpu_gauge.bytes() > 0);
+        }
+    }
+
+    // Visible idle rest (`give_back(false)`) must drop backdrop copies and pyramid textures to 0 B
+    // immediately while keeping the lightweight `BackdropBlur` shell for the two-step contract.
+    let before = renderer.gpu_resource_usage();
+    assert!(before.bytes(GpuResourceKind::BackdropCopies) > 0);
+    assert!(before.bytes(GpuResourceKind::BackdropBlurPyramid) > 1024);
+
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert!(renderer.backdrops.is_empty(), "visible idle rest must drop pooled backdrop copies");
+    let bb = renderer.backdrop_blur.as_ref().expect("active blur shell stays live on first idle rest");
+    assert!(bb.pyramid.is_none(), "visible idle rest must drop blur pyramid textures");
+    assert!(bb.first.is_empty(), "visible idle rest must unbind dropped backdrop textures");
+    if procwatch::gauges_enabled() {
+        assert_eq!(bb.cpu_gauge.bytes(), bb.cpu_heap_bytes());
+    }
+    let after = renderer.gpu_resource_usage();
+    assert_eq!(after.bytes(GpuResourceKind::BackdropCopies), 0);
+    assert!(after.bytes(GpuResourceKind::BackdropBlurPyramid) < before.bytes(GpuResourceKind::BackdropBlurPyramid));
+
+    // Next draw recreates backdrops and pyramid cleanly.
+    renderer.prepare(device, queue, &mut text.atlas, &blurred, size);
+    assert!(!renderer.backdrops.is_empty());
+    assert!(renderer.backdrop_blur.as_ref().is_some_and(|b| b.pyramid.is_some()));
+    let target = Offscreen::new(device, size.0, size.1);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(queue, enc);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fully_occluded_root_backdrop_blur_skips_allocation_and_recreates_when_uncovered() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let size = (256, 256);
+    let target = Offscreen::new(device, size.0, size.1);
+
+    // Root-pass blur panel completely covered by a larger opaque rect on top.
+    let occluded = [
+        rect([0.0, 0.0, 256.0, 256.0], [0.1, 0.2, 0.3, 1.0]),
+        blur([40.0, 40.0, 120.0, 80.0], 8.0),
+        rect([0.0, 0.0, 256.0, 256.0], [0.8, 0.2, 0.1, 1.0]),
+    ];
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &occluded, size);
+    assert!(renderer.backdrops.is_empty(), "occluded root blur must allocate zero backdrop copies");
+    assert!(renderer.backdrop_blur.is_none(), "occluded root blur must allocate zero BackdropBlur state");
+    assert!(!renderer.has_backdrop_blur());
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(queue, enc);
+    assert!(pollster::block_on(scope.pop()).is_none(), "drawing occluded blur must emit zero validation errors");
+
+    // Removing the covering rect uncovers the blur and allocates/draws normally.
+    let visible = [
+        rect([0.0, 0.0, 256.0, 256.0], [0.1, 0.2, 0.3, 1.0]),
+        blur([40.0, 40.0, 120.0, 80.0], 8.0),
+    ];
+    renderer.prepare_ui(device, queue, &mut text.atlas, &visible, size);
+    assert!(!renderer.backdrops.is_empty());
+    assert!(renderer.has_backdrop_blur());
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(queue, enc);
+}
