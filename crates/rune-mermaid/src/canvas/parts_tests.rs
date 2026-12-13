@@ -319,23 +319,28 @@ fn centred_diagram_keeps_its_screen_position_when_width_retargets() {
 
 #[test]
 fn the_rounded_card_follows_the_drawing_through_interrupted_shrinks() {
-    fn view(s: &(f32, bool), _: &mut Cx<(f32, bool)>) -> El {
+    type State = (f32, bool, bool);
+    fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut paint = DiagramStyle::neutral(true);
         paint.max_width = s.0;
         paint.line = rune::Color::srgb(0x00ff00);
-        let card = render_streaming(LOOP, &paint, Hover::Off, paint.text).unwrap().key("card");
+        let render = if s.2 { render_with_hover } else { render_streaming };
+        let card = render(LOOP, &paint, Hover::Off, paint.text).unwrap().key("card");
         col().w_full().growth(rune::GrowthSpec::default())
-            .child(col().key("reply").w_full().streaming(true)
+            .child(col().key("reply").w_full().streaming(!s.2)
                 .child(if s.1 { card.scroll_x() } else { card }))
     }
     // At 570 the diagram only scales. Returning wide must spring the border
     // with the drawing even though the row already has the room.
-    for (narrow, scroll) in [(320.0, false), (320.0, true), (570.0, false)] {
+    // Closing the stream during the first turn must keep the rising edge too.
+    for (narrow, scroll, close) in [(320.0, false, false), (320.0, true, false), (570.0, false, false), (320.0, false, true)] {
         let width = if scroll { 480.0 } else { 960.0 };
-        let mut rt = Runtime::new((920.0, scroll), view, (width, 900.0), Env::new(true, 2.0));
-        for k in 0..=255 {
+        let mut rt = Runtime::new((920.0, scroll, false), view, (width, 900.0), Env::new(true, 2.0));
+        for k in 0..=if close { 75 } else { 255 } {
             if matches!(k, 1 | 76 | 151 | 157 | 164 | 173) {
                 rt.update(|s, tx| { tx.instant(); s.0 = if s.0 == 920.0 { narrow } else { 920.0 }; });
+            } else if close && k == 4 {
+                rt.update(|s, tx| { tx.instant(); s.2 = true; });
             } else if scroll && k == 120 {
                 rt.update(|_, tx| tx.scroll_to_x("card", 80.0));
             }

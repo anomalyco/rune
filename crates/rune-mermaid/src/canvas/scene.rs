@@ -111,11 +111,13 @@ impl Scene {
             .fill(paint.surface)
             .border(0.5, paint.surface_border)
             .clip_rounded(6.0)
+            // The row can still be rising after the last line arrives.
+            .growth_card(0.0, 2.0 * CARD_PAD)
             .animate_layout()
             .transition(still(Transition::opacity()));
         if streaming {
             let rank = self.rank_motion();
-            card = card.reflow_motion(FIT).reflow_turn(rank, rank).growth_card(0.0, 2.0 * CARD_PAD);
+            card = card.reflow_motion(FIT).reflow_turn(rank, rank);
         }
         if self.size[0] > room(paint) + 0.5 {
             // Shrunk as far as `min_scale` lets it and still too wide: its sides fade out under
