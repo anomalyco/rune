@@ -86,9 +86,10 @@ impl TextEdit {
         Self::from_rich_parts(text.into(), marks, blocks, Vec::new(), allow_color)
     }
 
-    /// Internal constructor for `html::parse_html` that keeps parsed [`Mark::Color`] marks until
-    /// [`from_html`](Self::from_html), [`from_html_with_color`](Self::from_html_with_color), or
-    /// [`paste_html`](Self::paste_html) applies the target field's allowed-mark mask.
+    /// Internal constructor for `html::parse_html_with` that keeps parsed [`Mark::Color`] marks
+    /// until [`from_html`](Self::from_html), [`from_html_with_color`](Self::from_html_with_color),
+    /// [`from_html_with`](Self::from_html_with), or [`paste_html`](Self::paste_html) applies the
+    /// target field's allowed-mark mask.
     pub(crate) fn from_parsed_html(
         text: String,
         marks: Vec<MarkRange>,
@@ -118,12 +119,11 @@ impl TextEdit {
     /// [`TextEdit`].
     /// Unknown tags keep their text and strip the wrapper; `<script>` and `<style>` are dropped.
     /// Text colours (`style="color:..."`, `<font color>`) are stripped by default; use
-    /// [`from_html_with_color`](Self::from_html_with_color) to load saved coloured HTML.
+    /// [`from_html_with_color`](Self::from_html_with_color) to load saved coloured HTML, or
+    /// [`from_html_with_images`](Self::from_html_with_images) /
+    /// [`from_html_with`](Self::from_html_with) to map `<img>` elements into [`Mark::Pill`]s.
     pub fn from_html(html_str: &str) -> TextEdit {
-        let mut edit = html::parse_html(html_str).rich();
-        edit.allowed_marks = None;
-        edit.sync_invariants();
-        edit
+        Self::from_html_inner(html_str, false, true, None)
     }
 
     /// Like [`from_html`](Self::from_html), but opts the returned field into [`Mark::Color`]
@@ -136,13 +136,95 @@ impl TextEdit {
     /// assert_eq!(edit.active_color(), Some("#d93025"));
     /// ```
     pub fn from_html_with_color(html_str: &str) -> TextEdit {
-        html::parse_html(html_str).rich().allow_color(true)
+        Self::from_html_inner(html_str, true, true, None)
+    }
+
+    /// Like [`from_html`](Self::from_html), mapping each `<img src="..." alt="...">` element to a
+    /// [`Mark::Pill`] via `import_image`. Returning `None` skips the image.
+    ///
+    /// ```
+    /// use rune_edit::{HtmlPill, TextEdit};
+    /// let edit = TextEdit::from_html_with_images(
+    ///     r#"<p>See <img src="https://example.com/a.png" alt="chart"></p>"#,
+    ///     |_src, alt| Some(HtmlPill::from_alt("img:1", alt)),
+    /// );
+    /// assert_eq!(edit.text, "See chart");
+    /// assert_eq!(edit.pills().count(), 1);
+    /// ```
+    #[inline]
+    pub fn from_html_with_images<F>(html_str: &str, mut import_image: F) -> TextEdit
+    where
+        F: FnMut(&str, Option<&str>) -> Option<HtmlPill>,
+    {
+        Self::from_html_inner(html_str, false, true, Some(&mut import_image))
+    }
+
+    /// Like [`from_html`](Self::from_html), configured by [`HtmlOptions`] (text colour,
+    /// `<span data-pill>` handling, and `<img>` import).
+    #[inline]
+    pub fn from_html_with<I, E>(html_str: &str, mut options: HtmlOptions<I, E>) -> TextEdit
+    where
+        I: FnMut(&str, Option<&str>) -> Option<HtmlPill>,
+    {
+        let keep_data_pills = options.keep_pills.unwrap_or(true);
+        let import = options
+            .import_image
+            .as_mut()
+            .map(|f| f as &mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>);
+        Self::from_html_inner(html_str, options.allow_color, keep_data_pills, import)
+    }
+
+    fn from_html_inner(
+        html_str: &str,
+        allow_color: bool,
+        keep_data_pills: bool,
+        import_image: Option<&mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>>,
+    ) -> TextEdit {
+        let mut edit = html::parse_html_with(html_str, keep_data_pills, import_image).rich();
+        if allow_color {
+            edit = edit.allow_color(true);
+        } else {
+            edit.allowed_marks = None;
+            edit.sync_invariants();
+        }
+        edit
     }
 
     /// Serialize the entire document's text, inline marks, and paragraph blocks to safe HTML.
     pub fn to_html(&self) -> String {
+        self.to_html_inner(None)
+    }
+
+    /// Like [`to_html`](Self::to_html), mapping each [`Mark::Pill`] to an `<img>` element via
+    /// `export_image(id, label)`. Returning `None` (or an empty/unsafe `src`) falls back to
+    /// `<span data-pill="...">`.
+    #[inline]
+    pub fn to_html_with_images<F>(&self, mut export_image: F) -> String
+    where
+        F: FnMut(&str, &str) -> Option<HtmlImage>,
+    {
+        self.to_html_inner(Some(&mut export_image))
+    }
+
+    /// Like [`to_html`](Self::to_html), configured by [`HtmlOptions`].
+    #[inline]
+    pub fn to_html_with<I, E>(&self, mut options: HtmlOptions<I, E>) -> String
+    where
+        E: FnMut(&str, &str) -> Option<HtmlImage>,
+    {
+        let export = options
+            .export_image
+            .as_mut()
+            .map(|f| f as &mut dyn FnMut(&str, &str) -> Option<HtmlImage>);
+        self.to_html_inner(export)
+    }
+
+    fn to_html_inner(
+        &self,
+        export_image: Option<&mut dyn FnMut(&str, &str) -> Option<HtmlImage>>,
+    ) -> String {
         let e = self.synced();
-        html::serialize_html(&e, 0..e.text.len())
+        html::serialize_html_with(&e, 0..e.text.len(), export_image)
     }
 
     /// `self` with marks, blocks and caret fitted to `text`, which an app may have assigned
@@ -155,11 +237,43 @@ impl TextEdit {
 
     /// Serialize the current selection (`self.range()`) to HTML, or `""` when the selection is empty.
     pub fn selected_html(&self) -> String {
+        self.selected_html_inner(None)
+    }
+
+    /// Like [`selected_html`](Self::selected_html), mapping each wholly selected [`Mark::Pill`] to
+    /// an `<img>` element via `export_image(id, label)`. Does not invoke `export_image` when the
+    /// selection is empty, the field is secure, or a pill is only partially covered by the
+    /// selection.
+    #[inline]
+    pub fn selected_html_with_images<F>(&self, mut export_image: F) -> String
+    where
+        F: FnMut(&str, &str) -> Option<HtmlImage>,
+    {
+        self.selected_html_inner(Some(&mut export_image))
+    }
+
+    /// Like [`selected_html`](Self::selected_html), configured by [`HtmlOptions`].
+    #[inline]
+    pub fn selected_html_with<I, E>(&self, mut options: HtmlOptions<I, E>) -> String
+    where
+        E: FnMut(&str, &str) -> Option<HtmlImage>,
+    {
+        let export = options
+            .export_image
+            .as_mut()
+            .map(|f| f as &mut dyn FnMut(&str, &str) -> Option<HtmlImage>);
+        self.selected_html_inner(export)
+    }
+
+    fn selected_html_inner(
+        &self,
+        export_image: Option<&mut dyn FnMut(&str, &str) -> Option<HtmlImage>>,
+    ) -> String {
         let (a, b) = self.range();
         if a == b || self.secure {
             return String::new();
         }
-        html::serialize_html(&self.synced(), a..b)
+        html::serialize_html_with(&self.synced(), a..b, export_image)
     }
 
     /// Inline [`MarkRange`]s on `self.text`, sorted by start byte.

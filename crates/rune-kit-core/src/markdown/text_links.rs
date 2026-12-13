@@ -50,6 +50,7 @@ type Edits = Box<[Edit]>;
 type LinkedDoc = (Rc<Vec<Block>>, Rc<Vec<BlockMap>>, Meta);
 type RowRes = (Vec<Inline>, PreRow, Box<[Edits]>);
 
+#[derive(Clone)]
 pub(super) struct TextLinksWire {
     /// 128-bit digest of `(TypeId::of::<F>(), key)`.
     pub(super) id: (u64, u64),
