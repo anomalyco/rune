@@ -219,6 +219,12 @@ impl El {
             rev: Rc<std::cell::Cell<u64>>,
             build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
         ) => crate::el::visual::ShapeBuilder::new_rev(rev, build);
+        /// Build a connector from two keyed siblings' presented rectangles relative
+        /// to this canvas, before painting. For axis-aligned, unrotated siblings.
+        [shape_builder] shape_between(
+            keys: [String; 2],
+            build: impl Fn(Option<[[f32; 4]; 2]>, Shape) -> Shape + 'static,
+        ) => crate::el::visual::ShapeBuilder::between(keys, build);
         /// Paints a live, thread-safe [`LiveShape`](crate::LiveShape) over the element's fill and
         /// under any text, updating without rebuilding or laying out the view.
         ///

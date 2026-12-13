@@ -64,15 +64,19 @@ pub enum TableShrink {
 /// any cell can still grow, so gaps receive space only after every cell reaches its natural width.
 const WIDEST_FIRST_CELL_GROW: f32 = 1_048_576.0;
 
-/// Horizontal layout spring shared by a streaming table's outer frame, body card, rules and cells.
+/// Layout spring shared by a streaming table's outer frame, body card, rules and cells.
 const COL_SPRING: rune::Spring = rune::Spring::new(0.20, 0.0);
 
 fn frame_ring(color: Color) -> rune::Shadow {
     rune::Shadow { spread: 0.5, color, inset: true, ..rune::Shadow::default() }
 }
 
-fn col_motion(e: El, live_cols: bool) -> El {
+fn outer_motion(e: El, live_cols: bool) -> El {
     if live_cols { e.animate_layout().animated_changes().frame_motion(COL_SPRING) } else { e }
+}
+
+fn col_motion(e: El, live_cols: bool) -> El {
+    if live_cols { e.reflow_motion(COL_SPRING) } else { e }
 }
 
 fn table_root_motion(e: El, live_cols: bool) -> El {
@@ -480,7 +484,9 @@ impl Renderer<'_> {
             viewport = viewport.scroll_edge_fade(self.s.table_fade);
         }
         let viewport = col_motion(viewport, live_cols).child(col_motion(rows, live_cols));
-        let decor = table_root_motion(decor, live_cols);
+        // The surrounding growth track drives the stationary frame's bottom.
+        // Only the scrolling contents and their clips should chase line breaks.
+        let decor = if live_cols { outer_motion(decor, true).instant_entrances() } else { decor };
         // Keep the `scroll-scroll-area` wrapper in place whenever a scroll bar is configured so
         // crossing `over` (`false -> true`) mid-stream preserves every descendant's key path,
         // active column springs, reveal tracks and text selection without mounting a bar on fitting
@@ -488,10 +494,10 @@ impl Renderer<'_> {
         let Some([thumb, hover]) = self.s.table_bar else { return decor.child(viewport) };
         if !over {
             let (_, _, outer, viewport) = viewport.wrap_scroll_area(("markdown/table", 0, 0));
-            return decor.child(col_motion(outer, live_cols).child(viewport));
+            return decor.child(outer_motion(outer, live_cols).child(viewport));
         }
         let bar = crate::ScrollBarStyle::table_overlay(thumb, hover).horizontal();
-        decor.child(col_motion(crate::ScrollBar::scroll_bar_styled(viewport, bar), live_cols))
+        decor.child(outer_motion(crate::ScrollBar::scroll_bar_styled(viewport, bar), live_cols))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -547,7 +553,7 @@ impl Renderer<'_> {
             let min_col_w =
                 widths.and_then(|w| w.get(j)).copied().unwrap_or(if self.scroll_wide { *natural } else { *min });
             let min_inner_w = (min_col_w - self.pad_left(j, pad_x) - pad_x).max(0.0);
-            let single_line_aligned = (align != Align::Start || dir.or(table_dir) == Some(rune::Direction::Rtl))
+            let single_line_aligned = !live_cols && (align != Align::Start || dir.or(table_dir) == Some(rune::Direction::Rtl))
                 && !self.wrap_anywhere
                 && !inl.text.is_empty()
                 && !inl.text.contains('\n')

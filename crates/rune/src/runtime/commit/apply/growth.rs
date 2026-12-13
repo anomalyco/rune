@@ -141,6 +141,13 @@ impl RuntimeCore {
         let mut order = std::mem::take(&mut scratch.order);
         let mut order_seen = std::mem::take(&mut scratch.order_seen);
         merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old| {
+            // A refresh may cut new removals, but an exit already owns its space through
+            // the last closing sample, even when the remaining ink has faded out.
+            if existed && !replaced && !concealing && !self.reduced_motion && pinned_id != Some(old)
+                && stack.closing.contains_key(&old) && self.motion.grows.contains_key(&old)
+            {
+                return true;
+            }
             if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && pinned_id != Some(old) && !(is_virtual && unseen_ids.contains(&old)) {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
@@ -213,8 +220,9 @@ impl RuntimeCore {
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
             }
-            let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id, j, &mut scratch.old_finder))));
-            let hidden = if glide.is_some() { self.fold_hidden_above(nodes, j, h) } else { None };
+            let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
+            let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, j, h));
+            let glide = nodes[j].glide.map(|s| (s, self.fold_limit(id, j, hidden.is_some(), &mut scratch.old_finder)));
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
@@ -292,8 +300,11 @@ impl RuntimeCore {
             stack.handoff.sync_row_heights(&self.motion.grows);
         }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
+        // Below the viewport only extent changes. Above it both extent and offset
+        // change. Propagate both to containing folds before computing the end slack.
+        let below: f32 = held_folds.iter().map(|&(_, cut)| cut).sum();
+        self.cut_enclosing_shutting_folds(nodes, c, hidden_cut + below);
         if hidden_cut > 0.0 {
-            self.cut_enclosing_shutting_folds(nodes, c, hidden_cut);
             self.scroll_by_cut(nodes, c, hidden_cut);
         }
         if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }

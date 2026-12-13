@@ -644,6 +644,9 @@ impl GrowTrack {
                 let base = if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 0.5 };
                 (base / (1.0 + b.abs())).max(1.0 / 128.0)
             }
+            // The final fraction up to the lower clip edge still shows. Only the
+            // distance beyond that edge is safe to land in one step.
+            (Stage::StopAt(_), _) => SETTLE,
             _ => if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 1.0 },
         };
         if self.stage.is_set() && rem.abs() < stage_eps {

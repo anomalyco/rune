@@ -6,6 +6,7 @@ use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextEdit, TextStyle, c
 
 use super::relayout::take_lay_out_text_calls;
 use super::{MRect, can_keep_reused_text_layout, seq_columns_height_changed};
+use crate::runtime::tracks;
 use crate::runtime::types::Node;
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
@@ -801,23 +802,26 @@ fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
     let tables = &rt.tree.tables;
     let base = node_by_key(&rt, "plain").clone();
     let w = super::content_width(&base, tables);
-    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false));
-    // Stale epoch, scale mismatch, width mismatch all reject.
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, true));
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 2.0, false));
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w + 1.0, 1.0, false));
+    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, None));
+    // Stale epoch, scale mismatch, width mismatch, and active/stale ReflowState all reject.
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, true, None));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 2.0, false, None));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w + 1.0, 1.0, false, None));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, Some(tracks::ReflowState { width: base.local.w, live: true })));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, Some(tracks::ReflowState { width: base.local.w - 4.0, live: false })));
+    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, Some(tracks::ReflowState { width: base.local.w, live: false })));
 
     // Redacted, advance_in, and input reject.
     let mut redacted = base.clone();
     redacted.text_mut().unwrap().redacted = true;
-    assert!(!can_keep_reused_text_layout(&redacted, redacted.text_spec().unwrap(), &base, tables, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&redacted, redacted.text_spec().unwrap(), &base, tables, w, 1.0, false, None));
 
     let mut adv = base.clone();
     adv.text_mut().unwrap().cold.advance_in = Some((Run::new("AB"), 0));
-    assert!(!can_keep_reused_text_layout(&adv, adv.text_spec().unwrap(), &base, tables, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&adv, adv.text_spec().unwrap(), &base, tables, w, 1.0, false, None));
 
     let inp = node_by_key(&rt, "inp").clone();
-    assert!(!can_keep_reused_text_layout(&inp, inp.text_spec().unwrap(), &inp, tables, super::content_width(&inp, tables), 1.0, false));
+    assert!(!can_keep_reused_text_layout(&inp, inp.text_spec().unwrap(), &inp, tables, super::content_width(&inp, tables), 1.0, false, None));
 
     // Sequential columns height change rejects; matching height accepts.
     let mut seq = base.clone();
@@ -826,7 +830,7 @@ fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
     taller.local = MRect::new(0.0, 0.0, seq.local.w, seq.local.h + 12.0);
     assert!(!seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &seq, tables));
     assert!(seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &taller, tables));
-    assert!(!can_keep_reused_text_layout(&taller, taller.text_spec().unwrap(), &seq, tables, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&taller, taller.text_spec().unwrap(), &seq, tables, w, 1.0, false, None));
 
     // Direct Node::take_moved check: non-secure keeps text_layout, secure clears it.
     let mut plain_slot = base.clone();

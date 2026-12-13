@@ -182,6 +182,22 @@ impl RuntimeCore {
         scratch.time_scales = time_scales;
         scratch.exit_parents = exit_parents;
         self.tree.nodes = nodes;
+        if !self.motion.reflow_widths.is_empty() {
+            let (tree, scene) = (&self.tree, &self.scene);
+            self.motion.reflow_widths.retain(|&id, last| {
+                let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else {
+                    return false;
+                };
+                let n = &tree.nodes[i];
+                if !n.text().is_some_and(|t| t.wrap) || !scene.store().is_animating(id, prop::FRAME) {
+                    return false;
+                }
+                let live = n.text_spec().is_some_and(|s| s.cold.live.is_some())
+                    && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
+                *last = tracks::ReflowState { width: n.local.w, live };
+                true
+            });
+        }
         next_summary.mark_valid(
             self.tree.nodes_gen(),
             present_len,

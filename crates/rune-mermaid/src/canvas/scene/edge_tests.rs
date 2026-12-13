@@ -1,0 +1,109 @@
+use std::collections::HashMap;
+
+use rune::{Color, LineCap, Shape, shape::Op};
+
+use super::{Piece, project, resolve_ends, strip_turned};
+use crate::canvas::model::Kind;
+
+fn node_piece(key: &str, at: [f32; 2], size: [f32; 2]) -> Piece {
+    Piece {
+        key: key.to_owned(),
+        kind: Some(Kind::Node),
+        at,
+        size,
+        shape: Shape::new(),
+        analytic: false,
+    }
+}
+
+fn assert_all_points_finite(shape: &Shape) {
+    for op in &shape.ops {
+        match op {
+            Op::Fill { points, .. } | Op::Stroke { points, .. } => {
+                for &[x, y] in points {
+                    assert!(x.is_finite() && y.is_finite(), "non-finite point [{x}, {y}] in {shape:?}");
+                }
+            }
+            Op::Segment { a, b, .. } => {
+                for &[x, y] in [a, b] {
+                    assert!(x.is_finite() && y.is_finite(), "non-finite segment [{x}, {y}] in {shape:?}");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn strip_turned_handles_plain_parallel_and_multi_run_turned_keys() {
+    assert_eq!(strip_turned("A>B"), ("A>B", false));
+    assert_eq!(strip_turned("A>B~1"), ("A>B~1", false));
+    assert_eq!(strip_turned("A>B|v"), ("A>B", true));
+    assert_eq!(strip_turned("A>B~1|v"), ("A>B~1", true));
+    assert_eq!(strip_turned("A>B|v~1"), ("A>B", true));
+    assert_eq!(strip_turned("A>B~2|v~3"), ("A>B~2", true));
+    assert_eq!(strip_turned("A>B|v~notnum"), ("A>B|v~notnum", false));
+}
+
+#[test]
+fn resolve_ends_tracks_turned_edges_parallel_runs_tilde_ids_and_turned_node_keys() {
+    let n_a = node_piece("n:A", [10.0, 0.0], [40.0, 20.0]);
+    let n_b = node_piece("n:B", [10.0, 80.0], [40.0, 20.0]);
+    let n_bt = node_piece("n:B~1", [60.0, 80.0], [40.0, 20.0]);
+    let nodes: HashMap<&str, &Piece> = [
+        (n_a.key.as_str(), &n_a),
+        (n_b.key.as_str(), &n_b),
+        (n_bt.key.as_str(), &n_bt),
+    ]
+    .into_iter()
+    .collect();
+
+    for (edge_key, expected_to) in [
+        ("e:A>B", "n:B"),
+        ("e:A>B~2", "n:B"),
+        ("e:A>B~2~1", "n:B"),
+        ("e:A>B|v", "n:B"),
+        ("e:A>B~2|v", "n:B"),
+        ("e:A>B|v~1", "n:B"),
+        ("e:A>B~2|v~1", "n:B"),
+        ("e:A>B~1|v", "n:B~1"),
+        ("e:A>B~1~1|v", "n:B~1"),
+    ] {
+        let [from, to] = resolve_ends(edge_key, &nodes)
+            .unwrap_or_else(|| panic!("expected resolved ends for {edge_key}"));
+        assert_eq!([from.key.as_str(), to.key.as_str()], ["n:A", expected_to], "key {edge_key}");
+    }
+
+    // Also resolves if node keys themselves carry `|v` when the edge is turned.
+    let n_av = node_piece("n:A|v", [10.0, 0.0], [40.0, 20.0]);
+    let n_bv = node_piece("n:B|v", [10.0, 80.0], [40.0, 20.0]);
+    let turned_nodes: HashMap<&str, &Piece> =
+        [(n_av.key.as_str(), &n_av), (n_bv.key.as_str(), &n_bv)]
+            .into_iter()
+            .collect();
+    let [from, to] = resolve_ends("e:A>B~1|v", &turned_nodes).expect("turned node keys");
+    assert_eq!([from.key.as_str(), to.key.as_str()], ["n:A|v", "n:B|v"]);
+    assert!(resolve_ends("e:A>B", &turned_nodes).is_none(), "unturned edge must not match |v nodes");
+}
+
+#[test]
+fn project_guards_zero_wire_sizes_without_nan_and_translates_endpoints() {
+    let base = Shape::new()
+        .stroke([[10.0, 10.0], [10.0, 45.0], [10.0, 90.0]], 1.5, Color::WHITE)
+        .fill([[6.0, 84.0], [14.0, 84.0], [10.0, 90.0]], Color::WHITE)
+        .segment([10.0, 10.0], [10.0, 90.0], 1.5, LineCap::Round, Color::WHITE);
+
+    for (targets, frames) in [
+        // Both nodes have 0.0 width & height (e.g. MD01 wire-decoded zero-size pieces).
+        ([[10.0, 10.0, 0.0, 0.0], [10.0, 90.0, 0.0, 0.0]], [[25.0, 18.0, 0.0, 0.0], [35.0, 110.0, 0.0, 0.0]]),
+        // Mixed zero width on source, zero height on destination, with non-zero frame sizes.
+        ([[10.0, 10.0, 0.0, 24.0], [10.0, 90.0, 40.0, 0.0]], [[20.0, 14.0, 12.0, 24.0], [30.0, 102.0, 40.0, 8.0]]),
+    ] {
+        let mut s = base.clone();
+        project(&mut s, targets, frames);
+        assert_all_points_finite(&s);
+        let Op::Stroke { points, .. } = &s.ops[0] else { panic!("expected stroke") };
+        assert!((points[0][0] - frames[0][0]).abs() < 1e-4 && (points[0][1] - frames[0][1]).abs() < 1e-4);
+        assert!((points[2][0] - frames[1][0]).abs() < 1e-4 && (points[2][1] - frames[1][1]).abs() < 1e-4);
+    }
+}

@@ -362,15 +362,10 @@ fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
     let overlay = show_overlay(style.track.show);
     let jumps = rune::system_scroller_jumps();
     let key = key.to_owned();
-    let certified_native = style.is_certified_vertical_native();
     let viewport = viewport.bind_path(move |viewport_path, patch| {
         let area_path = viewport_path.rsplit_once('/').map_or("", |(p, _)| p);
         let watch = kept(area_path);
-        if certified_native {
-            patch.native_scroll_chrome(pose_chrome::driver(watch, overlay));
-        } else {
-            patch.on_scroll_offset(move |at| watch.follow_with_corner(at, overlay, 0.0));
-        }
+        patch.native_scroll_chrome(pose_chrome::driver(watch, overlay));
     });
     outer
         .bind_path(move |area_path, patch| {
@@ -400,7 +395,7 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
     let h_overlay = show_overlay(horizontal.track.show);
     let jumps = rune::system_scroller_jumps();
     let key = key.to_owned();
-    // The two bars share an offset observer, so there is no vertical chrome driver to query.
+    // Keep vertical metrics available to the probe even before the paired driver has a style.
     let viewport = viewport.data(rune::motion_gate::VerticalThumbMetrics {
         min_thumb: vertical.track.min_thumb,
         device_pixels: vertical.track.pixels,
@@ -410,13 +405,7 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
         let area_path = viewport_path.rsplit_once('/').map_or("", |(p, _)| p);
         let v_watch = kept(area_path);
         let h_watch = kept(&[area_path, "#x"].concat());
-        patch.on_scroll_offset(move |at| {
-            let mut drawn = at;
-            drawn.viewport = at.drawn;
-            let (cv, ch) = resolve_corners(drawn, &v_watch.style(), &h_watch.style());
-            v_watch.follow_with_corner(at, v_overlay, cv);
-            h_watch.follow_with_corner(at, h_overlay, ch);
-        });
+        patch.native_scroll_chrome(pose_chrome::paired(v_watch, v_overlay, h_watch, h_overlay));
     });
     outer
         .bind_path(move |area_path, patch| {

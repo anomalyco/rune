@@ -35,6 +35,14 @@ pub(in crate::runtime) struct RetreatingShadow {
 }
 
 #[repr(C)]
+/// Last box width and layout mode (`live = true` while springing, `false` at rest) of a
+/// `reflow_motion` text node tracked by `wrap_presented_text`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct ReflowState {
+    pub(in crate::runtime) width: f32,
+    pub(in crate::runtime) live: bool,
+}
+
 pub(crate) struct MotionState {
     /// Elements flying from a matched one, with their scene target. They paint last.
     pub(in crate::runtime) flying: Vec<(NodeId, MRect)>,
@@ -82,6 +90,8 @@ pub(crate) struct MotionState {
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
     /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
     pub(super) ride_dy: HashMap<NodeId, f32>,
+    /// Last wrapped width and live-layout flag of text following an active frame spring.
+    pub(in crate::runtime) reflow_widths: HashMap<NodeId, ReflowState>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
     /// Intentional cuts landed on the current frame while tracing (`--trace`).
@@ -144,6 +154,7 @@ impl MotionState {
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
             ride_dy: HashMap::default(),
+            reflow_widths: HashMap::default(),
             landing_holds: Default::default(),
             landed: Default::default(),
             reveals: HashMap::default(),
@@ -188,6 +199,7 @@ impl MotionState {
         shrink_map(&mut self.fold_headers, 16);
         self.ride_dy.retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.ride_dy, 16);
+        shrink_map(&mut self.reflow_widths, 16);
         self.landing_holds.rest();
         self.landed.rest();
         shrink_map(&mut self.reveals, 32);
@@ -250,6 +262,7 @@ impl MotionState {
             .saturating_add(mb(&self.stacks))
             .saturating_add(mb(&self.fold_headers))
             .saturating_add(mb(&self.ride_dy))
+            .saturating_add(mb(&self.reflow_widths))
             .saturating_add(mb(&self.reveals))
             .saturating_add(vb(&self.reveals_kept))
             .saturating_add(vb(&self.matched))

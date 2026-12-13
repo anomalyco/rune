@@ -418,6 +418,31 @@ impl Measurement<'_> {
                 text_visited += 1;
             }
         }
+        if let Some(rw) = self.reflow_widths.filter(|m| !m.is_empty()) {
+            let exterior_reflows: Vec<usize> = rw
+                .keys()
+                .filter_map(|id| taffy.mounted_node_index(id.0))
+                .filter(|&i| {
+                    !(i > new_scroll_idx && i < new_scroll_end)
+                        && !emit_boundary.exterior_relayout_text.contains(&i)
+                })
+                .collect();
+            for i in exterior_reflows {
+                let mut rw_span_idx = 0usize;
+                if self.layout_remount_text_at(
+                    taffy,
+                    text,
+                    nodes,
+                    reused,
+                    &mut rw_span_idx,
+                    i,
+                    scale,
+                    &mut any_kept,
+                ) {
+                    text_visited += 1;
+                }
+            }
+        }
 
         self.record_remount_layout_work(taffy, placed_count, text_visited);
         if text.text_epoch() != start_text_epoch {
@@ -509,6 +534,11 @@ impl Measurement<'_> {
             .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
         let has_inline = text_layout::needs_inline_placement(spec);
         let is_live = spec.cold.live.is_some();
+        let reflow = reused_old.and_then(|old| {
+            self.reflow_widths
+                .filter(|m| !m.is_empty())
+                .and_then(|m| m.get(&old.id).copied())
+        });
         let kept_valid = reused_old.is_some_and(|old| {
             if is_live {
                 text_layout::can_keep_live_text_layout(
@@ -518,6 +548,7 @@ impl Measurement<'_> {
                     self.tables,
                     w,
                     epoch_stale,
+                    reflow,
                 )
             } else {
                 text_layout::can_keep_reused_text_layout(
@@ -528,6 +559,7 @@ impl Measurement<'_> {
                     w,
                     scale,
                     epoch_stale,
+                    reflow,
                 )
             }
         });
@@ -538,6 +570,7 @@ impl Measurement<'_> {
             }
             return true;
         }
+        let reflow_relaid = reflow.is_some();
         if is_live {
             if nodes[i]
                 .cold
@@ -548,6 +581,9 @@ impl Measurement<'_> {
                 nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                 if has_inline {
                     inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
+                    if reflow_relaid {
+                        inline::bump_inline_descendant_epochs(nodes, i);
+                    }
                 }
                 return true;
             }
@@ -559,11 +595,14 @@ impl Measurement<'_> {
             text_layout::release_non_paragraph_layout(&mut nodes[i]);
         }
         relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-        if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
+        if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) {
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
         }
         if has_inline {
             inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
+            if reflow_relaid {
+                inline::bump_inline_descendant_epochs(nodes, i);
+            }
         }
         true
     }

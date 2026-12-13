@@ -177,7 +177,7 @@ enum Init<P> {
 /// A [`Story`] with its state type erased. Its stage is a `Staged<P>`.
 pub(super) trait OwnStory {
     /// A new stage, from the app's real state if the story derives from it.
-    fn init(&self, real: &dyn Any, variant: usize) -> Box<dyn Any>;
+    fn init(&self, real: &dyn Any, variant: usize, now: f64) -> Box<dyn Any>;
     fn state<'a>(&self, stage: &'a mut dyn Any) -> &'a mut dyn Any;
     fn state_ref<'a>(&self, stage: &'a dyn Any) -> &'a dyn Any;
     fn view(&self, stage: &dyn Any, cx: &mut Cx<()>) -> El;
@@ -200,13 +200,13 @@ pub(super) trait OwnStory {
 }
 
 impl<P: 'static> OwnStory for Story<P> {
-    fn init(&self, real: &dyn Any, variant: usize) -> Box<dyn Any> {
+    fn init(&self, real: &dyn Any, variant: usize, now: f64) -> Box<dyn Any> {
         let mut state = match &self.init {
             Init::New(init) => init(),
             Init::Real(_, derive) => derive(real),
         };
         if let Some((_, apply)) = self.variants.get(variant) { apply(&mut state); }
-        Box::new(Staged::new(state))
+        Box::new(Staged::start(state, self.triggers.iter().find(|t| t.key == 'r'), now))
     }
     fn state<'a>(&self, stage: &'a mut dyn Any) -> &'a mut dyn Any {
         &mut Self::staged_mut(stage).state

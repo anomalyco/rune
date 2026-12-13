@@ -414,3 +414,13 @@ pub(in crate::runtime) fn place_inline_children_live(
         nodes[d].epoch = crate::runtime::paint_keep::next_epoch();
     }
 }
+
+/// Bumps `epoch` on every descendant in `parent_idx`'s subtree after a reused mid-reflow parent
+/// re-placed its inline children during commit measurement.
+pub(in crate::runtime) fn bump_inline_descendant_epochs(nodes: &mut [Node], parent_idx: usize) {
+    let mut sub_end = parent_idx + 1;
+    while sub_end < nodes.len() && nodes[sub_end].parent().is_some_and(|p| p >= parent_idx) {
+        nodes[sub_end].epoch = crate::runtime::paint_keep::next_epoch();
+        sub_end += 1;
+    }
+}

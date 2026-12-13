@@ -180,41 +180,36 @@ impl RuntimeCore {
         res.relaid_out || res.needs_virtual_commit
     }
 
-    fn sync_scroll_observers(
+    fn sync_scroll_updates(
         &mut self,
         app: &mut dyn AppDriver,
-        instant_scroll: bool,
         completions_queued: bool,
         sources: &mut u16,
         waits: &mut Option<f64>,
         animating: &mut bool,
-    ) -> bool {
-        let told_scroll = self.tell_scroll_offsets(instant_scroll);
-        if told_scroll {
-            let took = self.take_live_wake();
-            if self.latch_live(took) {
-                *sources |= AnimSource::LIVE;
-            }
-            let scroll_size = self.apply_live_sizes(app);
-            if scroll_size.needs_virtual_commit {
-                self.commit_virtual_scroll(app, &Tx::default());
-            }
-            if scroll_size.relaid_out || scroll_size.layout_reads_moved {
-                *sources |= AnimSource::LIVE;
-            }
-            let running = self.scene.store().running();
-            *waits = running
-                .then(|| self.scene.store().waiting_until())
-                .flatten();
-            if running && waits.is_none() {
-                *sources |= AnimSource::TRACKS;
-            } else {
-                *sources &= !AnimSource::TRACKS;
-            }
-            *animating = (*sources != 0) || completions_queued;
-            self.scene.present();
+    ) {
+        let took = self.take_live_wake();
+        if self.latch_live(took) {
+            *sources |= AnimSource::LIVE;
         }
-        told_scroll
+        let scroll_size = self.apply_live_sizes(app);
+        if scroll_size.needs_virtual_commit {
+            self.commit_virtual_scroll(app, &Tx::default());
+        }
+        if scroll_size.relaid_out || scroll_size.layout_reads_moved {
+            *sources |= AnimSource::LIVE;
+        }
+        let running = self.scene.store().running();
+        *waits = running
+            .then(|| self.scene.store().waiting_until())
+            .flatten();
+        if running && waits.is_none() {
+            *sources |= AnimSource::TRACKS;
+        } else {
+            *sources &= !AnimSource::TRACKS;
+        }
+        *animating = (*sources != 0) || completions_queued;
+        self.scene.present();
     }
 
     pub(in crate::runtime) fn step_motion(
@@ -341,17 +336,21 @@ impl RuntimeCore {
             animating |= source(reveals, AnimSource::REVEAL);
         }
         // Values set from `on_scroll_offset` show in the frame that scrolled.
-        let told_scroll = self.sync_scroll_observers(
-            app,
-            instant_scroll,
-            completions_queued,
-            &mut sources,
-            &mut waits,
-            &mut animating,
-        );
+        let told_scroll = self.tell_scroll_offsets(instant_scroll);
+        if told_scroll {
+            self.sync_scroll_updates(
+                app,
+                completions_queued,
+                &mut sources,
+                &mut waits,
+                &mut animating,
+            );
+        }
+        let wrapped_text = self.wrap_presented_text();
         self.paint
             .record_moved(self.scene.paint_changed().iter().copied());
         let filled_text = self.fill_text();
+        self.project_shape_links();
         if filled_text {
             animating = true;
             sources |= AnimSource::TEXT_FILL;
@@ -378,6 +377,7 @@ impl RuntimeCore {
             && !reveals
             && !told_scroll
             && !filled_text
+            && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
@@ -404,14 +404,14 @@ impl RuntimeCore {
             if !self.follow_keeps() {
                 break;
             }
-            if self.sync_scroll_observers(
-                app,
-                instant_scroll,
-                completions_queued,
-                &mut sources,
-                &mut waits,
-                &mut animating,
-            ) {
+            if self.project_kept_chrome(instant_scroll) {
+                self.sync_scroll_updates(
+                    app,
+                    completions_queued,
+                    &mut sources,
+                    &mut waits,
+                    &mut animating,
+                );
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
             }
@@ -431,14 +431,14 @@ impl RuntimeCore {
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
-            if self.sync_scroll_observers(
-                app,
-                instant_scroll,
-                completions_queued,
-                &mut sources,
-                &mut waits,
-                &mut animating,
-            ) {
+            if self.tell_scroll_offsets(instant_scroll) {
+                self.sync_scroll_updates(
+                    app,
+                    completions_queued,
+                    &mut sources,
+                    &mut waits,
+                    &mut animating,
+                );
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
             }

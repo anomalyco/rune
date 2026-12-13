@@ -311,6 +311,12 @@ pub(in crate::runtime) fn seq_columns_height_changed(spec: &TextSpec, old: &Node
     old_h != new_h
 }
 
+#[inline]
+fn laid_content_width(old: &Node, tables: &types::NodeTables, reflow: Option<tracks::ReflowState>) -> f32 {
+    let ins = tables.node_inset(old);
+    (reflow.map_or(old.local.w, |r| r.width) - ins[0] - ins[2]).max(0.0)
+}
+
 /// Whether a live text node moved from `old` can keep its preserved `text_layout`.
 #[inline]
 pub(in crate::runtime) fn can_keep_live_text_layout(
@@ -320,10 +326,12 @@ pub(in crate::runtime) fn can_keep_live_text_layout(
     tables: &types::NodeTables,
     w: f32,
     epoch_stale: bool,
+    reflow: Option<tracks::ReflowState>,
 ) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
-        && (!text_width_sensitive(spec) || content_width(old, tables) == w)
+        && !reflow.is_some_and(|r| r.live)
+        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
 }
 
 /// Drops a preserved non-paragraph layout so `TextSystem`'s cache holds the sole `Rc` reference
@@ -338,6 +346,7 @@ pub(in crate::runtime) fn release_non_paragraph_layout(node: &mut Node) {
 
 /// Whether a non-live text node moved from `old` can keep its preserved `text_layout` and
 /// `elided` state without calling `lay_out_text` again.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn can_keep_reused_text_layout(
     node: &Node,
@@ -347,15 +356,17 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
     w: f32,
     scale: f32,
     epoch_stale: bool,
+    reflow: Option<tracks::ReflowState>,
 ) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
+        && !reflow.is_some_and(|r| r.live)
         && node.input.is_none()
         && !spec.redacted
         && !node.is_secure()
         && spec.cold.advance_in.is_none()
         && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-        && (!text_width_sensitive(spec) || content_width(old, tables) == w)
+        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
         && !seq_columns_height_changed(spec, old, node, tables)
 }
 

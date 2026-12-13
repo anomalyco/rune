@@ -175,6 +175,7 @@ impl RuntimeCore {
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
             frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
+            reflow_widths: full.then_some(&self.motion.reflow_widths),
         });
         if !full {
             (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);

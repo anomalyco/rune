@@ -146,7 +146,6 @@ use commit::{Measured, Measurement, flatten};
 use commit::flatten::*;
 use commit::text_layout::*;
 
-#[cfg(test)]
 pub(crate) use input::action;
 pub(crate) use input::field_menu;
 pub use input::help_look::HelpLook;

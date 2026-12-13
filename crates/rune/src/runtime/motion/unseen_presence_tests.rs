@@ -461,3 +461,99 @@ fn hover_revealed_group_opacity_off_viewport_or_zero_clipped_still_lands_unseen(
         assert!((x - 376.0).abs() < 0.01, "{label}: expected landed x = 376.0, got {x}");
     }
 }
+
+#[test]
+fn held_fold_closes_only_the_visible_window_of_400_virtual_rows() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let rows = col().key("rows").w_full().whole_rows().growth(crate::GrowthSpec::default())
+            .virtual_rows(400, 36.0, |_: &bool, i| format!("title-{i}").into(),
+                |_: &bool, _| el().w_full().h(36.0).fill(Color::WHITE))
+            .virtual_overscan(0.5, 0.25);
+        let body = col().key("body").w_full().child(rows);
+        let group = col().key("group").w_full().fold_glide(Spring::new(0.2, 0.0))
+            .child(el().key("header").w_full().h(28.0).sticky_top(0.0).fill(Color::WHITE))
+            .child(if *open { body } else { body.h(0.0) });
+        col().key("vp").size(420.0, 640.0).scroll(ScrollSpec::stick_bottom())
+            .child(col().key("stack").w_full().growth(crate::GrowthSpec::default())
+                .child(el().key("history").w_full().h(2100.0))
+                .child(group)
+                .child(el().key("tail").w_full().h(240.0)))
+    }
+    let mut rt = Runtime::new(true, view, (420.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 2617.0));
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    rt.update(|open, tx| { *open = false; tx.keep_on_screen("header"); });
+    let mut sweeping = 0;
+    for frame in 0..90 {
+        rt.frame(1.0 / 120.0);
+        let els = rt.elements();
+        let rect = |key| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let header = rect("header");
+        let height = rect("group")[3];
+        assert!(height <= 641.0, "frame {frame}: springing hidden tail, h={height}");
+        if height > 100.0 {
+            sweeping += 1;
+            let shown = els.iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("title-"))
+                && e.visible[3] > 1.0 && e.visible[1] + e.visible[3] > header[1] + 28.0).count();
+            assert!(shown > 0, "frame {frame}: blank fold, h={height}, header={header:?}");
+        }
+    }
+    assert!(sweeping >= 5);
+}
+
+#[test]
+fn quiet_refresh_keeps_the_opacity_and_dropped_group_rest_curves() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let action = el().key("action").size(48.0, 20.0).fill(Color::WHITE)
+            .opacity_motion(Spring::new(0.32, 0.0));
+        col().child(if *open { action } else { action.opacity(0.4).group_opacity(0.2, 1.0) })
+    }
+    let run = |refresh| {
+        let mut rt = Runtime::new(false, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| *s = true);
+        (0..80).map(|i| {
+            if refresh && i == 8 { rt.update(|_, tx| tx.instant()); }
+            rt.frame(1.0 / 120.0);
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some("action")).unwrap().opacity
+        }).collect::<Vec<_>>()
+    };
+    let reference = run(false);
+    assert!(reference[8] > 0.1 && reference[8] < 0.95);
+    assert_eq!(run(true), reference);
+}
+
+#[test]
+fn quiet_refresh_preserves_closing_space_and_exit_never_regains_its_height() {
+    fn view(pending: &bool, _: &mut Cx<bool>) -> El {
+        let mut stack = col().w_full().growth(crate::GrowthSpec::default());
+        if *pending {
+            stack = stack.child(el().key("pending").size(100.0, 24.0).fill(Color::WHITE)
+                .fold_glide(Spring::new(0.12, 0.0))
+                .transition(crate::Transition::opacity())
+                .transition_motion(Spring::NONE, Spring::new(0.8, 0.0)));
+        }
+        stack.child(el().key("after").size(100.0, 24.0).fill(Color::WHITE))
+    }
+    let run = |refresh| {
+        let mut rt = Runtime::new(true, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| *s = false);
+        let mut prev = 24.0;
+        let mut positions = Vec::new();
+        for i in 0..80 {
+            if refresh && i == 4 { rt.update(|_, tx| tx.instant()); }
+            rt.frame(1.0 / 120.0);
+            let els = rt.elements();
+            let h = els.iter().find(|e| e.key.as_deref() == Some("pending")).map_or(0.0, |e| e.visible[3]);
+            assert!(h <= prev + 0.01, "frame {i}: exit reopened {prev} -> {h}");
+            prev = h;
+            positions.push(els.iter().find(|e| e.key.as_deref() == Some("after")).unwrap().rect[1]);
+        }
+        positions
+    };
+    let reference = run(false);
+    assert!(reference[4] > 0.0 && reference[4] < 24.0);
+    assert_eq!(run(true), reference);
+}
