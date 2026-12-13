@@ -142,6 +142,9 @@ fn text_children_unchanged(old_node: &NodeRef, new_node: &NodeRef) -> bool {
             (Some(oc), Some(nc)) => {
                 let od = oc.data();
                 let nd = nc.data();
+                if std::ptr::eq(od, nd) {
+                    continue;
+                }
                 if od.role() != nd.role()
                     || od.value() != nd.value()
                     || od.label() != nd.label()

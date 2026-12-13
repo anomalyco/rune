@@ -112,6 +112,7 @@ impl WalkBuf {
             walk: root_walk,
             role: Role::Window,
             print: 0,
+            text_sub_print: 0,
             live_sig: None,
             set_size: None,
         });

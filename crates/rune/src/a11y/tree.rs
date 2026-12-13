@@ -67,12 +67,28 @@ pub(super) fn icon_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (ICON
 pub(crate) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
 pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
 
+/// Whether `id` is a top-level sent node (an element slot, `ROOT`, `TOOLTIP`, or `ANNOUNCER`)
+/// rather than an element-owned sub-node (line, `lines_box`, link, block, or inline icon).
+#[inline]
+pub(super) const fn is_top_sent_id(id: u64) -> bool {
+    (id & ((1 << SUB) - 1)) == 0 || id == ROOT.0 || id == TOOLTIP.0 || id == ANNOUNCER.0
+}
+
 /// An activated tree: what the platform adapter holds, to diff the next update against.
 #[derive(Default)]
 pub(crate) struct A11yTree {
     /// Compact metadata per sent node: its fingerprint, pass, children, bounds, rare scroll/live
-    /// fields, and 128-bit content hash (without retaining cloned `accesskit::Node` payloads).
+    /// fields, and lazy 128-bit content hash (without retaining cloned `accesskit::Node` payloads).
     sent: HashMap<u64, Sent>,
+    /// Incrementally maintained sum of `Sent::heap_bytes()` across `sent` for O(1) `sync_gauge`.
+    sent_heap_bytes: usize,
+    /// Incrementally maintained count of top-level nodes (`is_top_sent_id`) currently in `sent`.
+    sent_top_count: usize,
+    /// Last emitted `text_sub_print` per element id with non-`lines_box` sub-nodes, allowing
+    /// `walk::build` to skip `text::text_nodes` when only non-text parent attributes changed.
+    sub_prints: HashMap<u64, u64>,
+    /// Bounded LRU cache of local shaped `Arc<[Line]>` slices for plain text nodes.
+    pub(super) line_cache: std::cell::RefCell<text::LineCache>,
     /// Counts updates, to find nodes an update no longer has.
     pass: u32,
     /// Latest [`SemanticRevision`] emitted by this active tree (`NONE` until first update).
@@ -124,6 +140,8 @@ pub(crate) struct A11yTree {
     changed_scratch: Vec<bool>,
     kept_boxes_scratch: Vec<AkId>,
     sub_stack: Vec<u64>,
+    hash_nids_scratch: Vec<(u64, u8)>,
+    reused_subs_scratch: Vec<AkId>,
     gauge: cache::A11yGauge,
     #[cfg(test)]
     last_stats: cache::A11yWalkStats,
@@ -162,9 +180,52 @@ impl A11yTree {
         self.sent.contains_key(&id.0)
     }
 
+    #[inline]
+    pub(super) fn sent_insert(&mut self, id: u64, sent: Sent) {
+        let new_bytes = sent.heap_bytes();
+        if let Some(prev) = self.sent.insert(id, sent) {
+            self.sent_heap_bytes = self.sent_heap_bytes - prev.heap_bytes() + new_bytes;
+        } else {
+            self.sent_heap_bytes += new_bytes;
+            if is_top_sent_id(id) {
+                self.sent_top_count += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn sent_remove(&mut self, id: u64) -> Option<Sent> {
+        let removed = self.sent.remove(&id)?;
+        self.sent_heap_bytes -= removed.heap_bytes();
+        if is_top_sent_id(id) {
+            self.sent_top_count -= 1;
+        }
+        Some(removed)
+    }
+
+    #[inline]
+    pub(super) fn sent_retain(&mut self, mut keep: impl FnMut(&u64, &mut Sent) -> bool) {
+        let heap = &mut self.sent_heap_bytes;
+        let top = &mut self.sent_top_count;
+        self.sent.retain(|id, sent| {
+            if keep(id, sent) {
+                true
+            } else {
+                *heap -= sent.heap_bytes();
+                if is_top_sent_id(*id) {
+                    *top -= 1;
+                }
+                false
+            }
+        });
+    }
+
     fn shrink_buffers(&mut self) {
         let cap = cache::target_cap(self.sent.len(), 64);
         if self.sent.capacity() > cap { self.sent.shrink_to(cap); }
+        let sp = cache::target_cap(self.sub_prints.len(), 16);
+        if self.sub_prints.capacity() > sp { self.sub_prints.shrink_to(sp); }
+        self.line_cache.borrow_mut().clear_and_shrink();
         let sc = cache::target_cap(self.scrollers.len(), 16);
         if self.scrollers.capacity() > sc { self.scrollers.shrink_to(sc); }
         let st = cache::target_cap(self.sticky_nodes.len(), 16);
@@ -181,6 +242,8 @@ impl A11yTree {
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > 64 { self.changed_scratch.shrink_to(0); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
+        self.hash_nids_scratch.clear(); if self.hash_nids_scratch.capacity() > 32 { self.hash_nids_scratch.shrink_to(32); }
+        self.reused_subs_scratch.clear(); if self.reused_subs_scratch.capacity() > 32 { self.reused_subs_scratch.shrink_to(32); }
     }
 
     /// Reclaims oversized `A11yTree` and `WalkCache` buffers with 2x capacity hysteresis
@@ -207,8 +270,10 @@ impl A11yTree {
     pub(super) fn sync_gauge(&mut self) {
         if !procwatch::gauges_enabled() { return; }
         let sent_table = self.sent.capacity() * std::mem::size_of::<(u64, Sent)>();
-        let sent_nodes: usize = self.sent.values().map(Sent::heap_bytes).sum();
-        let own = self.scrollers.capacity() * std::mem::size_of::<(usize, Walk)>()
+        let sent_nodes = self.sent_heap_bytes;
+        let own = self.sub_prints.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.line_cache.borrow().heap_bytes()
+            + self.scrollers.capacity() * std::mem::size_of::<(usize, Walk)>()
             + self.sticky_nodes.capacity() * std::mem::size_of::<(usize, [f64; 2])>()
             + self.long_fields.capacity() * std::mem::size_of::<usize>()
             + self.stamp_nodes.capacity() * std::mem::size_of::<usize>()
@@ -218,6 +283,8 @@ impl A11yTree {
             + self.changed_scratch.capacity()
             + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.sub_stack.capacity() * std::mem::size_of::<u64>()
+            + self.hash_nids_scratch.capacity() * std::mem::size_of::<(u64, u8)>()
+            + self.reused_subs_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.name.capacity();
         self.gauge.set(sent_table + sent_nodes + own + self.cache.heap_bytes());
     }
@@ -323,6 +390,7 @@ struct Slot {
     walk: Walk,
     role: Role,
     print: u64,
+    text_sub_print: u64,
     live_sig: Option<u64>,
     /// A set size an item's `El::position_in_set` gave this container, paired with the item's
     /// hierarchical level (`u32::MAX` when unset) so deeper items in a flat tree do not replace
@@ -605,7 +673,7 @@ pub(crate) fn accessibility_tree(view: SemanticView<'_>) -> TreeUpdate {
     let name = view.a11y().map_or("", |t| t.name.as_str());
     let mut nodes: Vec<(AkId, AkNode)> = walk::build(view, found.as_view(), &vec![true; found.slots.len()], name, false, &rels)
         .into_iter()
-        .map(|(id, n, _)| (id, n))
+        .map(|b| (b.id, b.node))
         .collect();
     for &(i, w, _) in &found.long_fields {
         nodes.extend(text::build_lines_box(view, i, &w));

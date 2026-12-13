@@ -75,6 +75,7 @@ pub(super) struct WalkCache {
     prev_caret_sel_hash: u64,
     prev_modal_active: bool,
     prev_has_exiting: bool,
+    prev_has_non_contiguous: bool,
     prev_focused: Option<NodeIx>,
     input_watch: Vec<(usize, u64)>,
     help_cut_watch: Vec<(u32, Option<NodeIx>)>,
@@ -298,7 +299,8 @@ impl WalkCache {
     }
 
     /// Reuses a clean cached subtree rooted at `o` into `self.next` starting at `i`, remapping
-    /// element and slot indices in place without visiting descendants.
+    /// element and slot indices in place without visiting descendants (or bulk-`memcpy`ing when
+    /// indices, slots, shifts, and output spans match with zero delta).
     fn copy_subtree(
         &mut self,
         i: usize,
@@ -311,6 +313,7 @@ impl WalkCache {
         let r = self.prev.nodes[o];
         let old_shift = self.prev.node_shift[o];
         let shift_delta = [new_shift[0] - old_shift[0], new_shift[1] - old_shift[1]];
+        let zero_shift = shift_delta[0] == 0.0 && shift_delta[1] == 0.0;
         let (outer, old_ss, new_ss) = (
             r.outer_slot as usize,
             r.slots.0 as usize,
@@ -322,59 +325,103 @@ impl WalkCache {
             self.next.sticky.len() as u32,
             self.next.modal_live.len() as u32,
         );
-        for s in &self.prev.slots[r.slots.range()] {
-            let mut copied = *s;
-            copied.element = copied.element.map(|oe| i + (oe - o));
-            copied.walk.slot = remap_slot(copied.walk.slot, outer, old_ss, new_ss, cur_slot);
-            copied.walk.shift = [
-                copied.walk.shift[0] + shift_delta[0],
-                copied.walk.shift[1] + shift_delta[1],
-            ];
-            self.next.slots.push(copied);
-            self.kid_prints.push(0);
-            self.slot_is_new.push(false);
+        let same_elem = i == o;
+        let same_slots = old_ss == new_ss && outer == cur_slot;
+        let slot_slice = &self.prev.slots[r.slots.range()];
+        if same_elem && same_slots && zero_shift {
+            self.next.slots.extend_from_slice(slot_slice);
+            self.kid_prints.resize(self.kid_prints.len() + slot_slice.len(), 0);
+            self.slot_is_new.resize(self.slot_is_new.len() + slot_slice.len(), false);
+        } else {
+            for s in slot_slice {
+                let mut copied = *s;
+                copied.element = copied.element.map(|oe| i + (oe - o));
+                copied.walk.slot = remap_slot(copied.walk.slot, outer, old_ss, new_ss, cur_slot);
+                copied.walk.shift = [
+                    copied.walk.shift[0] + shift_delta[0],
+                    copied.walk.shift[1] + shift_delta[1],
+                ];
+                self.next.slots.push(copied);
+                self.kid_prints.push(0);
+                self.slot_is_new.push(false);
+            }
         }
-        for &(old_parent, kid_id) in &self.prev.kids[r.kids.range()] {
-            let new_parent = if old_parent == outer {
-                self.kid_prints[cur_slot] = mix(self.kid_prints[cur_slot], kid_id.0);
-                cur_slot
-            } else {
-                new_ss + (old_parent - old_ss)
-            };
-            self.next.kids.push((new_parent, kid_id));
+        let kid_slice = &self.prev.kids[r.kids.range()];
+        if same_slots {
+            self.next.kids.extend_from_slice(kid_slice);
+            if self.slot_is_new[cur_slot] {
+                for &(old_parent, kid_id) in kid_slice {
+                    if old_parent == outer {
+                        self.kid_prints[cur_slot] = mix(self.kid_prints[cur_slot], kid_id.0);
+                    }
+                }
+            }
+        } else {
+            for &(old_parent, kid_id) in kid_slice {
+                let new_parent = if old_parent == outer {
+                    self.kid_prints[cur_slot] = mix(self.kid_prints[cur_slot], kid_id.0);
+                    cur_slot
+                } else {
+                    new_ss + (old_parent - old_ss)
+                };
+                self.next.kids.push((new_parent, kid_id));
+            }
         }
-        for &(old_elem, old_w) in &self.prev.scrollers[r.scrollers.range()] {
-            let mut copied_w = old_w;
-            copied_w.slot = remap_slot(copied_w.slot, outer, old_ss, new_ss, cur_slot);
-            copied_w.shift = [
-                copied_w.shift[0] + shift_delta[0],
-                copied_w.shift[1] + shift_delta[1],
-            ];
-            self.next.scrollers.push((i + (old_elem - o), copied_w));
+        let scroller_slice = &self.prev.scrollers[r.scrollers.range()];
+        if same_elem && same_slots && zero_shift {
+            self.next.scrollers.extend_from_slice(scroller_slice);
+        } else {
+            for &(old_elem, old_w) in scroller_slice {
+                let mut copied_w = old_w;
+                copied_w.slot = remap_slot(copied_w.slot, outer, old_ss, new_ss, cur_slot);
+                copied_w.shift = [
+                    copied_w.shift[0] + shift_delta[0],
+                    copied_w.shift[1] + shift_delta[1],
+                ];
+                self.next.scrollers.push((i + (old_elem - o), copied_w));
+            }
         }
-        for &(old_elem, origin) in &self.prev.sticky[r.sticky.range()] {
-            self.next.sticky.push((i + (old_elem - o), origin));
+        let sticky_slice = &self.prev.sticky[r.sticky.range()];
+        if same_elem {
+            self.next.sticky.extend_from_slice(sticky_slice);
+        } else {
+            for &(old_elem, origin) in sticky_slice {
+                self.next.sticky.push((i + (old_elem - o), origin));
+            }
         }
         self.next
             .modal_live
             .extend_from_slice(&self.prev.modal_live[r.modal_live.range()]);
         let new_ss_u32 = new_ss as u32;
-        for rel in 0..len {
-            let mut rec = self.prev.nodes[o + rel];
-            if rel == 0 {
-                rec.up = root_up;
+        if same_elem
+            && same_slots
+            && zero_shift
+            && r.kids.0 == new_ks
+            && r.scrollers.0 == new_scs
+            && r.sticky.0 == new_sts
+            && r.modal_live.0 == new_ms
+        {
+            self.next.nodes[i..i + len].copy_from_slice(&self.prev.nodes[o..o + len]);
+            self.next.nodes[i].up = root_up;
+            self.next.node_shift[i..i + len].copy_from_slice(&self.prev.node_shift[o..o + len]);
+        } else {
+            for rel in 0..len {
+                let mut rec = self.prev.nodes[o + rel];
+                if rel == 0 {
+                    rec.up = root_up;
+                }
+                rec.end = (i + (rec.end as usize - o)) as u32;
+                rec.slots = rec.slots.rebase(r.slots.0, new_ss_u32);
+                rec.kids = rec.kids.rebase(r.kids.0, new_ks);
+                rec.scrollers = rec.scrollers.rebase(r.scrollers.0, new_scs);
+                rec.sticky = rec.sticky.rebase(r.sticky.0, new_sts);
+                rec.modal_live = rec.modal_live.rebase(r.modal_live.0, new_ms);
+                rec.outer_slot =
+                    remap_slot(rec.outer_slot as usize, outer, old_ss, new_ss, cur_slot) as u32;
+                self.next.nodes[i + rel] = rec;
+                let os = self.prev.node_shift[o + rel];
+                self.next.node_shift[i + rel] = [os[0] + shift_delta[0], os[1] + shift_delta[1]];
             }
-            rec.end = (i + (rec.end as usize - o)) as u32;
-            rec.slots = rec.slots.rebase(r.slots.0, new_ss_u32);
-            rec.kids = rec.kids.rebase(r.kids.0, new_ks);
-            rec.scrollers = rec.scrollers.rebase(r.scrollers.0, new_scs);
-            rec.sticky = rec.sticky.rebase(r.sticky.0, new_sts);
-            rec.modal_live = rec.modal_live.rebase(r.modal_live.0, new_ms);
-            rec.outer_slot =
-                remap_slot(rec.outer_slot as usize, outer, old_ss, new_ss, cur_slot) as u32;
-            self.next.nodes[i + rel] = rec;
-            let os = self.prev.node_shift[o + rel];
-            self.next.node_shift[i + rel] = [os[0] + shift_delta[0], os[1] + shift_delta[1]];
         }
         r
     }

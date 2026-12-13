@@ -15,6 +15,7 @@ use crate::text::TextFlow;
 
 #[cfg(test)]
 mod custom_tests;
+mod line_cache;
 mod long_field;
 #[cfg(test)]
 mod long_field_tests;
@@ -27,9 +28,29 @@ mod spelling_tests;
 mod tests;
 mod uncopied;
 
+pub(in crate::a11y) use line_cache::{LineCache, text_sub_print};
 pub(in crate::a11y) use long_field::build_lines_box;
 pub(crate) use long_field::{lines_box_print, uses_long_field};
 pub(super) use runs::{Line, byte_at, lines};
+
+/// Local laid-out lines returned by [`node_lines_local`]: either an owned `Vec<Line>` or a
+/// zero-copy `Arc<[Line]>` hit from `A11yTree::line_cache`.
+pub(super) enum LocalLines {
+    Owned(Vec<Line>),
+    Cached(std::sync::Arc<[Line]>),
+}
+
+impl std::ops::Deref for LocalLines {
+    type Target = [Line];
+
+    #[inline]
+    fn deref(&self) -> &[Line] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Cached(a) => a,
+        }
+    }
+}
 
 /// Whether `spec` carries any replaced inline image with an accessible label (`InlineImage::label`).
 pub(super) fn has_replaced_labels(spec: &TextSpec) -> bool {
@@ -477,9 +498,67 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
 }
 
 /// Node `i`'s laid-out lines relative to the node's own top-left origin `[0, 0]`, so `text_nodes`
-/// can add container-local `base` in `f64` without `f32` translation drift.
-fn node_lines_local<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a, str>, Vec<Line>)> {
-    node_lines_with(view, i, true)
+/// can add container-local `base` in `f64` without `f32` translation drift. Caches plain shaped
+/// `TextLayout` results (`n.input.is_none()`, non-positioned, non-long-field) in
+/// `A11yTree::line_cache`.
+pub(super) fn node_lines_local<'a>(
+    view: SemanticView<'a>,
+    i: usize,
+) -> Option<(Cow<'a, str>, LocalLines)> {
+    if uses_long_field(view, i) {
+        return None;
+    }
+    let n = &view.nodes()[i];
+    let spec = n.text_spec()?;
+    if n.elided.is_some() {
+        return None;
+    }
+    if n.input.is_none() && spec.positioned().is_none() {
+        let tl = n.text_layout()?;
+        if !spec.by_line && matches!(tl, crate::text::TextLayout::Paragraphs(p) if p.waiting()) {
+            return None;
+        }
+        let layout = tl.view();
+        let content = drawn_text(view, i)?;
+        if !spec.by_line && content.len() > RUN_MAX_BYTES {
+            return None;
+        }
+        let (origin, px) = node_text_origin_with(view, i, spec, layout, true);
+        let cache_key = view
+            .a11y()
+            .map(|_| line_cache::LineCacheKey::new(n, spec, tl, content.len(), origin, px));
+        if let (Some(tree), Some(key)) = (view.a11y(), cache_key.as_ref())
+            && let Ok(mut cache) = tree.line_cache.try_borrow_mut()
+            && let Some(cached) = cache.get(key)
+        {
+            return Some((content, LocalLines::Cached(cached)));
+        }
+        if runs::layout_end_byte(layout, &content) != Some(content.len()) {
+            return None;
+        }
+        let mut lines = lines(layout, &content, &spec.cold.pills, px, origin);
+        if lines.len() > (LINK_BASE as usize - 2)
+            || lines.iter().map(|l| l.range.len()).sum::<usize>() != content.len()
+        {
+            return None;
+        }
+        if !spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty() {
+            uncopied::strip_lines(&content, spec, &mut lines);
+        }
+        lines = runs::chunk_lines(&content, lines);
+        if lines.len() > (LINK_BASE as usize - 2) {
+            return None;
+        }
+        if let (Some(tree), Some(key)) = (view.a11y(), cache_key) {
+            let arc: std::sync::Arc<[Line]> = std::sync::Arc::from(lines);
+            if let Ok(mut cache) = tree.line_cache.try_borrow_mut() {
+                cache.insert(key, std::sync::Arc::clone(&arc));
+            }
+            return Some((content, LocalLines::Cached(arc)));
+        }
+        return Some((content, LocalLines::Owned(lines)));
+    }
+    node_lines_with(view, i, true).map(|(c, l)| (c, LocalLines::Owned(l)))
 }
 
 fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<(Cow<'a, str>, Vec<Line>)> {
@@ -586,7 +665,7 @@ pub(super) fn caret_selection(view: SemanticView<'_>, host: usize) -> Option<Tex
     }
     let nodes = view.nodes();
     let pos_in = |ni: usize, byte: usize| -> Option<TextPosition> {
-        let (_, lines) = node_lines(view, ni)?;
+        let (_, lines) = node_lines_local(view, ni)?;
         let (k, c) = runs::position(&lines, byte)?;
         Some(TextPosition { node: line_id(nodes[ni].id, k), character_index: c })
     };
