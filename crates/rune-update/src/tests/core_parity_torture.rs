@@ -550,6 +550,23 @@ fn resolve_asset_url_redirects_timeouts_and_verified_body_reader_eintr_finish() 
         "https://cdn.example/v1/app.tar.zst?token=abc"
     );
     assert_eq!(
+        resolve_https_redirect(
+            "https://updates.example.com/release/app.tar.zst",
+            "?return=https://example.com"
+        )
+        .unwrap(),
+        "https://updates.example.com/release/app.tar.zst?return=https://example.com"
+    );
+    assert_eq!(
+        resolve_asset_url(
+            "https://updates.example.com/release/app.tar.zst",
+            "?return=https://example.com",
+            false
+        )
+        .unwrap(),
+        "https://updates.example.com/release/app.tar.zst?return=https://example.com"
+    );
+    assert_eq!(
         resolve_https_redirect("https://cdn.example/v1/manifest.json", "sub/").unwrap(),
         "https://cdn.example/v1/sub/"
     );

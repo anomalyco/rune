@@ -443,7 +443,8 @@ pub fn resolve_asset_url(
             "refusing protocol-relative asset URL: {raw_asset}"
         )));
     }
-    if raw_asset.contains("://") {
+    let before_qf = raw_asset.split(['?', '#']).next().unwrap_or(raw_asset);
+    if before_qf.contains("://") {
         if !allowed_update_url(raw_asset) {
             return Err(UpdateError::verification(format!(
                 "refusing insecure or invalid asset URL: {raw_asset}"

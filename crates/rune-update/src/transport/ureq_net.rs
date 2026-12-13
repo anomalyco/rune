@@ -250,7 +250,8 @@ pub(crate) fn resolve_https_redirect(
             "redirect has empty Location header".to_owned(),
         ));
     }
-    if trimmed.contains("://") && !trimmed.starts_with("https://") {
+    let before_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if before_qf.contains("://") && !trimmed.starts_with("https://") {
         return Err(TransportError::RedirectRefused(format!(
             "refusing redirect from HTTPS to non-HTTPS target: {trimmed}"
         )));
