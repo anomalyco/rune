@@ -691,7 +691,7 @@ fn negative_margin_slack_and_out_of_flow_child_dy() {
     let mut total_grown = 0.0f32;
     let mut still_moving = true;
     for _ in 0..180 {
-        still_moving = rt.step_growth(1.0 / 60.0);
+        still_moving = rt.core_mut().step_growth(1.0 / 60.0);
         if let Some(st) = rt.motion.stacks.get_mut(&stack_id) {
             total_grown += std::mem::take(&mut st.grown);
         }
