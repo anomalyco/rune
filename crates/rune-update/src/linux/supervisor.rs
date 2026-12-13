@@ -675,6 +675,9 @@ pub fn run_with_argv(
                     Ok(()) => {
                         timing.mark("helper.rolled_back");
                         retire_failed_stage(&a, &cfg);
+                        // Persist apply-error.json strictly BEFORE relaunching the restored build
+                        // so its startup `take_last_error()` read never races with the supervisor.
+                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
                         match spawn::spawn_restored_detached(
                             &launch_exe,
                             &clean_args,
@@ -689,15 +692,16 @@ pub fn run_with_argv(
                             Err(e) => {
                                 timing.log(&format!("failed to relaunch restored build: {e}"));
                                 reason = format!("{reason}; relaunch failed: {e}");
+                                receipt::record_apply_failure(&a.updates, &a.version, &reason);
                             }
                         }
                     }
                     Err(rb_err) => {
                         timing.log(&format!("rollback failed: {rb_err}"));
                         reason = format!("{reason}; rollback failed: {rb_err}");
+                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
                     }
                 }
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }

@@ -79,14 +79,18 @@ pub struct Linux {
 
 impl Linux {
     /// Builds a Linux updater backend sharing an injected [`UpdateEngine`] (including its feed,
-    /// transport, and store) and host [`UpdateHooks`]. Returns `None` for `BuildChannel::Local`
-    /// (unless `cfg.allow_local_channel` is set) or non-updatable Linux installs.
+    /// transport, store, and authoritative [`crate::config::UpdaterConfig`]) and host
+    /// [`UpdateHooks`]. Returns `None` for `BuildChannel::Local` (unless `cfg.allow_local_channel`
+    /// is set) or non-updatable Linux installs.
     pub fn with_engine(
         exe: &Path,
-        cfg: LinuxUpdateConfig,
+        mut cfg: LinuxUpdateConfig,
         engine: Arc<UpdateEngine>,
         hooks: Arc<dyn UpdateHooks>,
     ) -> Option<Self> {
+        // Treat `engine.config()` as the single authoritative `UpdaterConfig` across channel
+        // gating, startup housekeeping, feed checks, and staging.
+        cfg.updater = engine.config().clone();
         if cfg.updater.build_channel == BuildChannel::Local && !cfg.allow_local_channel {
             return None;
         }

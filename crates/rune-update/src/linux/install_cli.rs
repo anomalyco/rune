@@ -57,13 +57,60 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let a = normalize_lexical(a);
-    let b = normalize_lexical(b);
-    a == b || a.starts_with(&b) || b.starts_with(&a)
+/// Canonicalizes the nearest existing ancestor of `path` (following even dangling symlinks up to
+/// 16 hops) and re-appends any non-existing relative tail components, normalizing `.` and `..`.
+fn resolve_canonical_with_tail(path: &Path) -> PathBuf {
+    let mut current = normalize_lexical(path);
+    for _ in 0..16 {
+        let mut cur = current.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let next = loop {
+            if let Ok(canon) = fs::canonicalize(cur) {
+                let mut out = canon;
+                for seg in tail.into_iter().rev() {
+                    out.push(seg);
+                }
+                return normalize_lexical(&out);
+            }
+            if let Ok(target) = fs::read_link(cur) {
+                let mut resolved = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                };
+                for seg in tail.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                break normalize_lexical(&resolved);
+            }
+            let Some(name) = cur.file_name() else {
+                return current;
+            };
+            tail.push(name.to_os_string());
+            match cur.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+                _ => return current,
+            }
+        };
+        current = next;
+    }
+    current
 }
 
-fn collect_xdg_base_dirs(home: Option<&Path>, xdg_paths: Option<&xdg::XdgPaths>) -> Vec<PathBuf> {
+fn paths_overlap_resolved(cand_lex: &Path, cand_can: &Path, forb: &Path) -> bool {
+    let forb_lex = normalize_lexical(forb);
+    if cand_lex == forb_lex || cand_lex.starts_with(&forb_lex) || forb_lex.starts_with(cand_lex) {
+        return true;
+    }
+    let forb_can = resolve_canonical_with_tail(&forb_lex);
+    cand_can == forb_can || cand_can.starts_with(&forb_can) || forb_can.starts_with(cand_can)
+}
+
+fn collect_xdg_base_dirs(
+    home: Option<&Path>,
+    xdg_paths: Option<&xdg::XdgPaths>,
+    get_env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(8);
     let mut push_abs = |p: PathBuf| {
         if p.is_absolute() {
@@ -82,7 +129,7 @@ fn collect_xdg_base_dirs(home: Option<&Path>, xdg_paths: Option<&xdg::XdgPaths>)
         "XDG_STATE_HOME",
         "XDG_CACHE_HOME",
     ] {
-        if let Some(raw) = rune_core::env::var_os(key).filter(|v| !v.is_empty()) {
+        if let Some(raw) = get_env(key).filter(|v| !v.is_empty()) {
             push_abs(PathBuf::from(raw));
         }
     }
@@ -96,7 +143,8 @@ fn collect_xdg_base_dirs(home: Option<&Path>, xdg_paths: Option<&xdg::XdgPaths>)
 }
 
 /// Returns `true` when `prefix` is a reserved system, home, XDG data/config/state/cache, or
-/// configured `forbidden_data_dirs` directory (including parent/child overlap).
+/// configured `forbidden_data_dirs` directory (including canonicalized symlink and ancestor/child
+/// overlap).
 pub fn is_forbidden_prefix(prefix: &Path, cfg: &LinuxUpdateConfig) -> bool {
     is_forbidden_prefix_in(prefix, cfg, None)
 }
@@ -105,6 +153,16 @@ pub(super) fn is_forbidden_prefix_in(
     prefix: &Path,
     cfg: &LinuxUpdateConfig,
     xdg_paths: Option<&xdg::XdgPaths>,
+) -> bool {
+    is_forbidden_prefix_with_env(prefix, cfg, xdg_paths, rune_core::env::var_os)
+}
+
+/// Same as [`is_forbidden_prefix`] with explicit `xdg_paths` and environment lookup closure.
+pub fn is_forbidden_prefix_with_env(
+    prefix: &Path,
+    cfg: &LinuxUpdateConfig,
+    xdg_paths: Option<&xdg::XdgPaths>,
+    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> bool {
     if !prefix.is_absolute()
         || xdg::has_control_chars(prefix)
@@ -115,23 +173,28 @@ pub(super) fn is_forbidden_prefix_in(
         return true;
     }
     let norm = normalize_lexical(prefix);
-    if norm == Path::new("/") || norm == Path::new("/usr") || norm == Path::new("/usr/local") {
-        return true;
+    let canon = resolve_canonical_with_tail(&norm);
+    for sys in [Path::new("/"), Path::new("/usr"), Path::new("/usr/local")] {
+        let sys_can = resolve_canonical_with_tail(sys);
+        if norm == sys || canon == sys || canon == sys_can {
+            return true;
+        }
     }
     let home = xdg_paths
         .map(|p| p.home.clone())
-        .or_else(|| rune_core::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| get_env("HOME").map(PathBuf::from))
         .filter(|h| h.is_absolute())
         .map(|h| normalize_lexical(&h));
-    if let Some(ref h) = home
-        && norm == *h
-    {
-        return true;
+    if let Some(ref h) = home {
+        let home_can = resolve_canonical_with_tail(h);
+        if norm == *h || canon == home_can {
+            return true;
+        }
     }
 
-    let xdg_dirs = collect_xdg_base_dirs(home.as_deref(), xdg_paths);
+    let xdg_dirs = collect_xdg_base_dirs(home.as_deref(), xdg_paths, &get_env);
     for base in &xdg_dirs {
-        if paths_overlap(&norm, base) {
+        if paths_overlap_resolved(&norm, &canon, base) {
             return true;
         }
     }
@@ -143,18 +206,18 @@ pub(super) fn is_forbidden_prefix_in(
         }
         let cand = Path::new(trimmed);
         if cand.is_absolute() {
-            if paths_overlap(&norm, cand) {
+            if paths_overlap_resolved(&norm, &canon, cand) {
                 return true;
             }
             continue;
         }
         if let Some(ref h) = home
-            && paths_overlap(&norm, &h.join(cand))
+            && paths_overlap_resolved(&norm, &canon, &h.join(cand))
         {
             return true;
         }
         for base in &xdg_dirs {
-            if paths_overlap(&norm, &base.join(cand)) {
+            if paths_overlap_resolved(&norm, &canon, &base.join(cand)) {
                 return true;
             }
         }

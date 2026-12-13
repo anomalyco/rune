@@ -207,8 +207,19 @@ pub fn open_external_url_system(trimmed: &str) -> Result<(), String> {
     Err("Could not open the download: neither xdg-open nor gio found".to_owned())
 }
 
+/// Dispatches an external download URL through [`crate::platform::open_external_with_hooks`],
+/// invoking `os_opener` only when `hooks.open_external_url` returns
+/// `Ok(ExternalOpen::UseSystemDefault)`.
+pub fn open_external_url_with(
+    url: &str,
+    hooks: &dyn UpdateHooks,
+    os_opener: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::platform::open_external_with_hooks(url, hooks, os_opener)
+}
+
 pub fn open_external_url(url: &str, hooks: &dyn UpdateHooks) -> Result<(), String> {
-    crate::platform::open_external_with_hooks(url, hooks, open_external_url_system)
+    open_external_url_with(url, hooks, open_external_url_system)
 }
 /// Linux-specific updater configuration built cleanly from [`UpdaterConfig`] (zero hardcoded app
 /// slugs or app-specific compile-time `option_env!` reads).
@@ -256,8 +267,6 @@ impl LinuxUpdateConfig {
             format!("{}.sqlite", config.app_slug),
             format!("{}.db", config.app_slug),
         ];
-        let legacy_stage_warm_env =
-            derive_legacy_stage_warm_env(config.legacy_env_prefix.as_deref());
         Self {
             updater: config.clone(),
             package_name: config.app_slug.clone(),
@@ -275,7 +284,7 @@ impl LinuxUpdateConfig {
             prewarm_data_files: Vec::new(),
             extra_share_files: Vec::new(),
             appimage_inner_bin: Some(config.app_slug.clone()),
-            legacy_stage_warm_env,
+            legacy_stage_warm_env: None,
             allow_local_channel: false,
         }
     }
