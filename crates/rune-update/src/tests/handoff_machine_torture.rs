@@ -871,40 +871,25 @@ fn windows_post_publish_mismatch_outcome_and_handoff_relaunch() {
     };
 
     let cases = [
-        (true, true, true, PublishFailure::Restored, true, true),
-        (true, true, false, PublishFailure::Unrestored, false, false),
-        (true, false, true, PublishFailure::Unrestored, true, false),
-        (true, false, false, PublishFailure::Unrestored, false, false),
-        (false, true, true, PublishFailure::Restored, false, false),
-        (false, true, false, PublishFailure::Unrestored, false, false),
-        (false, false, true, PublishFailure::Unrestored, false, false),
-        (
-            false,
-            false,
-            false,
-            PublishFailure::Unrestored,
-            false,
-            false,
-        ),
+        (true, true, true, PublishFailure::Restored, true),
+        (true, true, false, PublishFailure::Unrestored, false),
+        (true, false, true, PublishFailure::Unrestored, false),
+        (true, false, false, PublishFailure::Unrestored, false),
+        (false, true, true, PublishFailure::Restored, false),
+        (false, true, false, PublishFailure::Unrestored, false),
+        (false, false, true, PublishFailure::Unrestored, false),
+        (false, false, false, PublishFailure::Unrestored, false),
     ];
 
-    for (
-        relaunch,
-        rollback_ok,
-        root_exe_exists,
-        want_status,
-        want_relaunch_runnable,
-        want_reopen_old,
-    ) in cases
-    {
-        let outcome = post_publish_mismatch_outcome(relaunch, rollback_ok, root_exe_exists);
+    for (relaunch, rollback_ok, restored_matches_prior, want_status, want_relaunch) in cases {
+        let outcome = post_publish_mismatch_outcome(relaunch, rollback_ok, restored_matches_prior);
         assert_eq!(
             outcome,
             PostPublishMismatchOutcome {
                 status: want_status,
-                relaunch_runnable: want_relaunch_runnable,
+                relaunch_verified: want_relaunch,
             },
-            "post_publish_mismatch_outcome({relaunch}, {rollback_ok}, {root_exe_exists})"
+            "post_publish_mismatch_outcome({relaunch}, {rollback_ok}, {restored_matches_prior})"
         );
 
         let mut st: HandoffState<LinearToken, LinearToken, LinearToken> = HandoffState::Init;
@@ -931,9 +916,9 @@ fn windows_post_publish_mismatch_outcome_and_handoff_relaunch() {
                 ..
             } => {
                 assert!(!retire_stage);
-                assert_eq!(reopen_old, want_reopen_old);
-                let final_relaunch = reopen_old || (outcome.relaunch_runnable && root_exe_exists);
-                assert_eq!(final_relaunch, relaunch && root_exe_exists);
+                // Strictly fail-closed: only verified Restored bundles are reopened.
+                assert_eq!(reopen_old, want_relaunch);
+                assert_eq!(reopen_old, outcome.relaunch_verified);
             }
             other => panic!("expected FailBeforeSwap, got {other:?}"),
         }

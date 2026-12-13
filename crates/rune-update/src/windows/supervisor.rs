@@ -173,7 +173,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
     use crate::store::ApplyFailureKind;
     let digest = (!args.sha256.is_empty()).then_some(args.sha256.as_str());
     let mut failure_kind = ApplyFailureKind::MechanismBlocked;
-    let mut relaunch_runnable_on_fail = false;
+    let mut allow_reopen = true;
     let record_fail = |kind: ApplyFailureKind, msg: &str| {
         receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, msg);
     };
@@ -203,11 +203,23 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 if let Some(guard) = warm_guard.take() {
                     guard.finish();
                 }
-                let expected = match bundle::identify(
-                    &args.staged,
-                    &args.exe,
-                    effective_cfg.companion_dll.as_deref(),
-                ) {
+                // Hold the exclusive install lock across prior-id capture, publish, post-publish
+                // identity verification, and rollback so no concurrent updater can interleave.
+                let _install_lock = match crate::tx::InstallLock::acquire(&args.root, false) {
+                    Ok(lock) => lock,
+                    Err(e) => {
+                        let reason = format!("install lock busy or unavailable: {e}");
+                        log.line(&reason);
+                        failure_kind = ApplyFailureKind::MechanismBlocked;
+                        event = HandoffEvent::PublishFailed {
+                            reason,
+                            status: PublishFailure::Unchanged,
+                        };
+                        continue;
+                    }
+                };
+                let dll = effective_cfg.companion_dll.as_deref();
+                let expected = match bundle::identify(&args.staged, &args.exe, dll) {
                     Ok(id) => id,
                     Err(e) => {
                         let reason = format!("staged bundle is unavailable: {e}");
@@ -221,22 +233,20 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     }
                 };
                 log.line("staged build identified");
+                let prior_id = bundle::identify(&args.root, &args.exe, dll).ok();
                 match publish_with_retry(&args.root, &args.staged, &old_dir, &log) {
                     Ok(mode) => {
-                        if !bundle::matches_id(
-                            &args.root,
-                            &args.exe,
-                            effective_cfg.companion_dll.as_deref(),
-                            &expected,
-                        ) {
+                        if !bundle::matches_id(&args.root, &args.exe, dll, &expected) {
                             let recovery = recover_post_publish_mismatch(
                                 args,
                                 &old_dir,
+                                dll,
+                                prior_id.as_ref(),
                                 effective_cfg.store.as_deref(),
                                 &log,
                             );
                             failure_kind = recovery.kind;
-                            relaunch_runnable_on_fail = recovery.relaunch_runnable;
+                            allow_reopen = recovery.relaunch_verified;
                             event = HandoffEvent::PublishFailed {
                                 reason: recovery.reason,
                                 status: recovery.status,
@@ -337,10 +347,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             }
             HandoffEffect::ReopenRestoredAndFail { swap, reason } => {
                 let _ = swap.mode;
-                record_fail(failure_kind, &reason);
-                if args.relaunch {
-                    spawn_app(args, None, &log).ok();
-                }
+                reopen_and_record_failure(args, digest, failure_kind, &reason, args.relaunch, &log);
                 return 1;
             }
             HandoffEffect::FinishRollbackFailed {
@@ -361,14 +368,17 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 if let Some(guard) = warm_guard.take() {
                     guard.finish();
                 }
-                record_fail(failure_kind, &reason);
                 if retire_stage {
                     retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
                 }
-                if reopen_old || (relaunch_runnable_on_fail && args.root.join(&args.exe).is_file())
-                {
-                    spawn_app(args, None, &log).ok();
-                }
+                reopen_and_record_failure(
+                    args,
+                    digest,
+                    failure_kind,
+                    &reason,
+                    reopen_old && allow_reopen,
+                    &log,
+                );
                 return 1;
             }
             HandoffEffect::FinalizeQuitOnly { swap } => {
@@ -491,92 +501,94 @@ fn retire_staged_if_safe(root: &Path, staged: &Path, exe_name: &str, log: &Apply
     }
 }
 
+pub(crate) fn reopen_and_record_failure(
+    args: &WindowsApplyArgs,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    reason: &str,
+    reopen: bool,
+    log: &ApplyLog,
+) {
+    receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, reason);
+    if reopen && let Err(err) = spawn_app(args, None, log) {
+        log.line(&format!("reopening previous install failed: {err}"));
+        let full = format!("{reason}; relaunch failed: {err}");
+        receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, &full);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PostPublishMismatchRecovery {
     pub(crate) reason: String,
     pub(crate) status: PublishFailure,
     pub(crate) kind: crate::store::ApplyFailureKind,
-    pub(crate) relaunch_runnable: bool,
+    pub(crate) relaunch_verified: bool,
 }
 
 pub(crate) fn recover_post_publish_mismatch(
     args: &WindowsApplyArgs,
     old_dir: &Path,
+    companion_dll: Option<&str>,
+    prior_id: Option<&bundle::BundleId>,
     store: Option<&dyn UpdateStore>,
     log: &ApplyLog,
 ) -> PostPublishMismatchRecovery {
     use crate::store::ApplyFailureKind;
 
-    let base_reason = "staged bundle could not be confirmed at install path";
-    log.line(base_reason);
-
-    let (rollback_ok, reason) = if old_dir.join(&args.exe).is_file() {
+    let base = "staged bundle could not be confirmed at install path";
+    log.line(base);
+    let (rollback_ok, detail) = if old_dir.join(&args.exe).is_file() {
         log.line(&format!(
             "rolling back {} after post-publish identity mismatch",
             args.version
         ));
         match rollback_published(&args.root, old_dir, &args.staged, &args.exe, store, log) {
-            Ok(()) => {
-                log.line("rollback restored previous install after identity mismatch");
-                (true, base_reason.to_owned())
-            }
-            Err(err) => {
-                log.line(&format!("rollback failed after identity mismatch: {err}"));
-                (false, format!("{base_reason}; rollback failed: {err}"))
-            }
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(format!("rollback failed: {err}"))),
         }
     } else if old_dir.exists() {
-        log.line(&format!(
-            "previous install backup {} is missing {}; skipping rollback",
+        let m = format!(
+            "previous backup at {} is missing {}",
             old_dir.display(),
             args.exe
-        ));
-        (
-            false,
-            format!(
-                "{base_reason}; previous backup at {} is missing {}",
-                old_dir.display(),
-                args.exe
-            ),
-        )
+        );
+        (false, Some(m))
     } else {
-        log.line(&format!(
-            "previous install backup {} unavailable for rollback after identity mismatch",
-            old_dir.display()
-        ));
-        (
-            false,
-            format!(
-                "{base_reason}; previous backup unavailable at {}",
-                old_dir.display()
-            ),
-        )
+        let m = format!("previous backup unavailable at {}", old_dir.display());
+        (false, Some(m))
     };
 
-    let root_exe_exists = args.root.join(&args.exe).is_file();
-    let outcome = post_publish_mismatch_outcome(args.relaunch, rollback_ok, root_exe_exists);
-    let reason = if rollback_ok && !root_exe_exists {
-        log.line("rollback completed, but executable is missing at install path");
-        format!(
-            "{reason}; rollback completed but {} is missing at install path",
-            args.exe
-        )
+    let restored_ok = rollback_ok
+        && prior_id.is_some_and(|id| bundle::matches_id(&args.root, &args.exe, companion_dll, id));
+    let outcome = post_publish_mismatch_outcome(args.relaunch, rollback_ok, restored_ok);
+    let detail = if rollback_ok && !restored_ok {
+        Some("restored bundle failed prior identity verification".to_owned())
     } else {
-        reason
+        detail
+    };
+    let reason = match detail {
+        Some(ref msg) => {
+            log.line(msg);
+            format!("{base}; {msg}")
+        }
+        None => {
+            log.line("rollback restored verified previous install after identity mismatch");
+            base.to_owned()
+        }
     };
     let kind = if outcome.status == PublishFailure::Restored {
         ApplyFailureKind::VerificationFailed
     } else {
         ApplyFailureKind::RollbackFailed
     };
-    if outcome.status == PublishFailure::Unrestored && outcome.relaunch_runnable {
-        log.line("rollback did not complete, but a runnable install remains at root; relaunching");
+    if outcome.status == PublishFailure::Unrestored && args.relaunch {
+        log.line("refusing to relaunch unverified install after rollback failure");
     }
     PostPublishMismatchRecovery {
         reason,
         status: outcome.status,
         kind,
-        relaunch_runnable: outcome.relaunch_runnable,
+        relaunch_verified: outcome.relaunch_verified,
     }
 }
 

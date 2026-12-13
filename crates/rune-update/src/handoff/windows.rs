@@ -154,36 +154,38 @@ impl PublishFailure {
     }
 }
 
-/// Outcome decision after a Windows publish swap completes on disk but post-publish identity
-/// verification fails.
+/// Fail-closed outcome decision after a Windows publish swap completes on disk but post-publish
+/// identity verification fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PostPublishMismatchOutcome {
     /// Status reported to [`HandoffEvent::PublishFailed`].
     pub status: PublishFailure,
-    /// Whether the supervisor should relaunch the executable currently present at `root`.
-    pub relaunch_runnable: bool,
+    /// Whether the supervisor may relaunch `root/<exe>` (strictly `true` only when `relaunch` was
+    /// requested and rollback restored a bundle verified against the pre-publish prior identity).
+    pub relaunch_verified: bool,
 }
 
-/// Decides the [`PublishFailure`] status and relaunch action after post-publish identity
-/// verification fails and rollback from `.old-*` has been attempted.
+/// Decides the [`PublishFailure`] status and fail-closed relaunch action after post-publish
+/// identity verification fails and rollback from `.old-*` has been attempted under the install
+/// lock.
 ///
-/// Reports [`PublishFailure::Restored`] only when rollback succeeded and `root/<exe>` exists.
-/// Even when rollback did not restore the prior bundle, `relaunch_runnable` stays `true` when
-/// `relaunch` was requested and a runnable `root/<exe>` is present so Restart never leaves the
-/// user with no running application.
+/// Reports [`PublishFailure::Restored`] and permits relaunch only when rollback succeeded and the
+/// restored bundle positively matches the pre-publish prior identity. Any unverified or corrupt
+/// bundle yields [`PublishFailure::Unrestored`] with `relaunch_verified = false`.
 pub const fn post_publish_mismatch_outcome(
     relaunch: bool,
     rollback_succeeded: bool,
-    root_exe_exists: bool,
+    restored_matches_prior: bool,
 ) -> PostPublishMismatchOutcome {
-    let status = if rollback_succeeded && root_exe_exists {
+    let restored = rollback_succeeded && restored_matches_prior;
+    let status = if restored {
         PublishFailure::Restored
     } else {
         PublishFailure::Unrestored
     };
     PostPublishMismatchOutcome {
         status,
-        relaunch_runnable: relaunch && root_exe_exists,
+        relaunch_verified: relaunch && restored,
     }
 }
 
