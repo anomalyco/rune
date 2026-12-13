@@ -160,8 +160,8 @@ fn escape_exempts_scroll_horizontal_scroll_and_clip_fade_soft_parents() {
     }
 
     let rt = run_once((), view, (300.0, 400.0));
-    let paths: Vec<&str> = rt
-        .overflow_warnings()
+    let warnings = rt.overflow_warnings();
+    let paths: Vec<&str> = warnings
         .iter()
         .filter(|w| w.kind == OverflowKind::Escape)
         .map(|w| w.path.as_str())
@@ -201,6 +201,14 @@ fn escape_exempts_anchored_overlays_portals_zero_width_parents_and_small_marks()
                     .anchored("anchor", Side::Bottom, Align::Start, 4.0)
                     .child(el().key("popover-child").w(160.0).h(20.0)),
             )
+            // Modal overlay and its subtree are exempt.
+            .child(
+                col()
+                    .key("modal-dialog")
+                    .w(80.0)
+                    .modal_trap()
+                    .child(el().key("modal-child").w(160.0).h(20.0)),
+            )
             // Zero-width anchor parent is exempt.
             .child(
                 el().key("zero-anchor")
@@ -222,8 +230,8 @@ fn escape_exempts_anchored_overlays_portals_zero_width_parents_and_small_marks()
     }
 
     let rt = run_once((), view, (300.0, 240.0));
-    let paths: Vec<&str> = rt
-        .overflow_warnings()
+    let warnings = rt.overflow_warnings();
+    let paths: Vec<&str> = warnings
         .iter()
         .filter(|w| w.kind == OverflowKind::Escape)
         .map(|w| w.path.as_str())
@@ -454,7 +462,7 @@ fn resize_stderr_warning_is_gated_behind_rune_overflow_warn_env() {
         assert!(capture.take().is_empty(), "default resize must emit nothing");
     }
 
-    // Opt-in (`RUNE_OVERFLOW_WARN=1`): emits the overflow notice on resize.
+    // Opt-in (`RUNE_OVERFLOW_WARN=1`): emits on actual viewport resize, not generic relayouts.
     {
         let _env = super::FakeOverflowWarnEnv::new(Some("1"));
         let capture = super::ResizeWarnCapture::new();
@@ -465,7 +473,50 @@ fn resize_stderr_warning_is_gated_behind_rune_overflow_warn_env() {
             emitted,
             vec!["overflow: root/fixed-wide 120.0pt past its parent"]
         );
+
+        // Non-resize relayout invalidation at the same viewport size must stay silent.
+        rt.core_mut().commit.relayout = true;
+        rt.frame(1.0 / 60.0);
+        assert!(
+            capture.take().is_empty(),
+            "non-resize relayout must not emit resize overflow warnings"
+        );
     }
+}
+
+#[test]
+fn animated_shrinking_reflow_text_does_not_report_spurious_unbreakable_word() {
+    fn view(width: &f32, _: &mut Cx<f32>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().key("root").size(400.0, 240.0).child(
+            text("alpha bravo charlie delta echo foxtrot golf hotel")
+                .key("lbl")
+                .w(*width)
+                .font(style)
+                .wrap()
+                .reflow_motion(crate::Spring::new(0.24, 0.0)),
+        )
+    }
+
+    let mut rt = Runtime::new(260.0f32, view, (400.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.overflow_warnings().is_empty());
+
+    rt.update(|w, tx| {
+        *w = 100.0;
+        tx.animated();
+    });
+    // Mid-spring: presented width is still wider than target 100 pt and text is wrapped at it.
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.core().motion.reflow_widths.is_empty(),
+        "expected active reflow_widths entry mid-spring"
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "mid-spring reflow prose must not emit spurious UnbreakableWord: {:?}",
+        rt.overflow_warnings()
+    );
 }
 
 #[test]

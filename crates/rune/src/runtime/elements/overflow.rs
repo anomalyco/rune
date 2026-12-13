@@ -85,7 +85,9 @@ fn rect_finite(r: [f32; 4]) -> bool {
 
 #[inline]
 fn is_overlay_or_portal(n: &Node) -> bool {
-    n.above.is_some() || n.portal_meta().is_some()
+    n.above.is_some()
+        || n.handlers.get().is_some_and(|h| h.modal.is_some())
+        || n.portal_meta().is_some()
 }
 
 #[inline]
@@ -301,7 +303,12 @@ impl RuntimeCore {
                 continue;
             }
             let ins = self.tree.tables.node_inset(n);
-            let box_w = (n.target[2] - n.target[0] - ins[0] - ins[2]).max(0.0);
+            let outer_w = self
+                .motion
+                .reflow_widths
+                .get(&n.id)
+                .map_or(n.target[2] - n.target[0], |reflow| reflow.width);
+            let box_w = (outer_w - ins[0] - ins[2]).max(0.0);
             if !box_w.is_finite() {
                 continue;
             }
