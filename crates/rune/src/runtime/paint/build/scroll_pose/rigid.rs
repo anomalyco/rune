@@ -485,3 +485,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "rigid_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rigid_atlas_tests.rs"]
+mod atlas_tests;
