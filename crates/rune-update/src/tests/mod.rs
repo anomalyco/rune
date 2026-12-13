@@ -10,6 +10,28 @@ mod machine_torture;
 mod schedule_torture;
 
 #[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod feed_crypto_torture;
+#[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod loopback_server;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod service_store_torture;
+
+#[cfg(all(
     feature = "tar-zst",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]

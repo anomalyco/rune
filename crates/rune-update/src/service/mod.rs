@@ -1,0 +1,633 @@
+//! Off-UI updater host service (`UpdaterService`) driving [`crate::machine::transition`],
+//! [`crate::schedule`], `Plan::AwaitingQuit` -> `Effect::AskQuit` quit-consent handoffs,
+//! distinct `handoff_quit()` vs `installs_on_quit()`, and `revision()` vs `progress_revision()`.
+
+#![forbid(unsafe_code)]
+
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+use rune_core::Waker;
+use rune_core::time::now;
+
+use crate::config::UpdaterConfig;
+use crate::hooks::{DefaultHooks, HandoffKind, ProfileLease, UpdateHooks};
+use crate::machine::{self, Attempt, Effect, Event, Plan, State, View};
+use crate::model::BuildChannel;
+use crate::platform::{Platform, StageStep};
+use crate::schedule::{
+    AutoCheckEffect, AutoCheckEvent, AutoCheckState, StageBackoff, ready_refresh_interval,
+};
+use crate::store::{MemoryUpdateStore, UpdateStore};
+
+mod worker;
+
+use self::worker::{Job, Message, Published, Worker, wake_all};
+
+/// Caller ticket returned by [`UpdaterService::check`] and [`UpdaterService::install`].
+pub type Ticket = u64;
+
+/// Factory creating the platform updater on the background worker thread (`None` when unsupported).
+pub type MakePlatform = Box<dyn FnOnce() -> Option<Arc<dyn Platform>> + Send>;
+
+/// Result reported by the host application's quit-consent flow (`App::on_quit_request`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitDecision {
+    /// All windows consented (or user clicked "Save & Quit"): proceed to `Effect::Restart`.
+    Approved,
+    /// User cancelled or OS session-end intervened: return cleanly to `Ready`.
+    Cancelled,
+    /// Host synchronously deferred without approving: return cleanly to `Ready`.
+    Deferred,
+}
+
+/// Host callback wired to `AppHandle::request_quit_then(QuitReason::Update, ...)` when the
+/// updater machine emits [`Effect::AskQuit`].
+pub type QuitRequester = Arc<dyn Fn(Attempt, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
+
+/// Staging progress published from the background worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub step: StageStep,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+impl Progress {
+    pub fn fraction(&self) -> Option<f64> {
+        (self.total > 0)
+            .then(|| (self.downloaded.min(self.total) as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
+}
+
+/// UI-facing snapshot of updater state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub state: View,
+    pub progress: Option<Progress>,
+    pub staging: Option<String>,
+    pub version: String,
+    pub channel: String,
+}
+
+/// Settled answer for a caller [`Ticket`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Checked(View),
+    Installed(Result<(), String>),
+}
+
+fn is_ready_view(view: &View) -> bool {
+    matches!(view, View::Ready(_) | View::DownloadRequired(_))
+}
+
+/// Host service driving the updater state machine and off-UI task queue.
+pub struct UpdaterService {
+    state: State,
+    snapshot: Snapshot,
+    revision: u64,
+    progress_revision: u64,
+    apply_error: Option<String>,
+    platform: OnceCell<Arc<dyn Platform>>,
+    store: Arc<dyn UpdateStore>,
+    hooks: Arc<dyn UpdateHooks>,
+    quit_requester: Option<QuitRequester>,
+    pending_quit_attempt: Option<Attempt>,
+    jobs: rune_core::task::Queue<Job>,
+    msg_tx: Sender<Message>,
+    messages: Receiver<Message>,
+    progress: Arc<Mutex<Published>>,
+    observed: Arc<AtomicBool>,
+    wakers: Arc<Mutex<Vec<Waker>>>,
+    stopped: Arc<AtomicBool>,
+    next: Ticket,
+    own: HashSet<Ticket>,
+    answers: HashMap<Ticket, Answer>,
+    build_channel: BuildChannel,
+    auto_check_enabled: bool,
+    auto_install_on_ready: bool,
+    install_on_quit_opt_in: bool,
+    auto_check: AutoCheckState,
+    stage_backoff: StageBackoff,
+    handoff_quit: bool,
+    install_on_quit_started: bool,
+}
+
+impl Drop for UpdaterService {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl UpdaterService {
+    /// Starts the updater service on a serial [`rune_core::task::queue`].
+    pub fn start(
+        config: &UpdaterConfig,
+        make: MakePlatform,
+        store: Option<Arc<dyn UpdateStore>>,
+        hooks: Option<Arc<dyn UpdateHooks>>,
+        quit_requester: Option<QuitRequester>,
+        waker: Option<Waker>,
+    ) -> Self {
+        let state = machine::init();
+        let (msg_tx, messages) = std::sync::mpsc::channel();
+        let progress = Arc::new(Mutex::new(Published::default()));
+        let observed = Arc::new(AtomicBool::new(false));
+        let wakers = Arc::new(Mutex::new(waker.into_iter().collect()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let store: Arc<dyn UpdateStore> =
+            store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
+        let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
+
+        let worker = Worker {
+            messages: msg_tx.clone(),
+            wakers: wakers.clone(),
+            progress: progress.clone(),
+            observed: observed.clone(),
+            stopped: stopped.clone(),
+            store: store.clone(),
+            hooks: hooks.clone(),
+            initial_delay: config.initial_delay,
+            check_interval: config.check_interval,
+        };
+        let mut platform_slot: Option<Arc<dyn Platform>> = None;
+        let queue_name = format!("{}-updater", config.app_slug);
+        let jobs = rune_core::task::queue(queue_name, move |job: Job| {
+            worker.handle(job, &mut platform_slot)
+        });
+        let init_ok = jobs.send(Job::Init(make)).is_ok();
+        let snapshot = Snapshot {
+            state: machine::view(&state),
+            progress: None,
+            staging: None,
+            version: config.current_version.clone(),
+            channel: config.feed_channel.clone(),
+        };
+        let mut service = Self {
+            state,
+            snapshot,
+            revision: 0,
+            progress_revision: 0,
+            apply_error: None,
+            platform: OnceCell::new(),
+            store,
+            hooks,
+            quit_requester,
+            pending_quit_attempt: None,
+            jobs,
+            msg_tx,
+            messages,
+            progress,
+            observed,
+            wakers,
+            stopped,
+            next: 0,
+            own: HashSet::new(),
+            answers: HashMap::new(),
+            build_channel: config.build_channel,
+            auto_check_enabled: config.auto_check,
+            auto_install_on_ready: config.auto_install_on_ready,
+            install_on_quit_opt_in: config.install_on_quit,
+            auto_check: AutoCheckState::default(),
+            stage_backoff: StageBackoff::Ready,
+            handoff_quit: false,
+            install_on_quit_started: false,
+        };
+        if !init_ok {
+            service.dispatch(Event::Unavailable);
+        }
+        service
+    }
+
+    pub fn add_waker(&self, waker: Waker) {
+        if let Ok(mut guard) = self.wakers.lock() {
+            guard.push(waker);
+        }
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Bumps whenever the view changes or an answer lands; silent background progress never moves it.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Bumps as staging advances *only* while a manual caller waits on the check.
+    pub fn progress_revision(&self) -> u64 {
+        self.progress_revision
+    }
+
+    pub fn is_manual_check_active(&self) -> bool {
+        machine::check_waiters(&self.state)
+            .iter()
+            .any(|w| !self.own.contains(w))
+    }
+
+    pub fn staging_version_now(&self) -> Option<&str> {
+        match &self.state {
+            State::Downloading { version, .. } => Some(version.as_str()),
+            State::Ready {
+                refresh: Some(machine::Refresh::Staging { next, .. }),
+                ..
+            } => Some(next.as_str()),
+            State::Installing {
+                plan: Plan::Staging { next, .. },
+                ..
+            } => Some(next.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn take_apply_error(&mut self) -> Option<String> {
+        self.apply_error.take()
+    }
+
+    pub fn check(&mut self) -> Ticket {
+        self.stage_backoff.reset();
+        let t = self.ticket();
+        self.dispatch(Event::CheckRequested(t));
+        t
+    }
+
+    pub fn install(&mut self) -> Ticket {
+        rune_core::marks::mark("update.click");
+        self.stage_backoff.reset();
+        let t = self.ticket();
+        self.dispatch(Event::InstallRequested(t));
+        t
+    }
+
+    pub fn take_answer(&mut self, t: Ticket) -> Option<Answer> {
+        self.answers.remove(&t)
+    }
+
+    pub fn forget(&mut self, t: Ticket) {
+        self.answers.remove(&t);
+        self.dispatch(Event::WaiterCancelled(t));
+    }
+
+    /// Pending quit-consent attempt awaiting host decision when no [`QuitRequester`] was injected.
+    pub fn pending_quit_consent(&self) -> Option<Attempt> {
+        self.pending_quit_attempt
+    }
+
+    /// Delivers [`Event::QuitApproved`] for an awaiting quit-consent attempt.
+    pub fn approve_quit(&mut self, attempt: Attempt) {
+        if self.pending_quit_attempt == Some(attempt) {
+            self.pending_quit_attempt = None;
+        }
+        self.dispatch(Event::QuitApproved(attempt));
+    }
+
+    /// Delivers [`Event::QuitCancelled`] for an awaiting quit-consent attempt.
+    pub fn cancel_quit(&mut self, attempt: Attempt) {
+        if self.pending_quit_attempt == Some(attempt) {
+            self.pending_quit_attempt = None;
+        }
+        self.dispatch(Event::QuitCancelled(attempt));
+    }
+
+    /// Delivers [`Event::QuitDeferred`] for an awaiting quit-consent attempt.
+    pub fn defer_quit(&mut self, attempt: Attempt) {
+        if self.pending_quit_attempt == Some(attempt) {
+            self.pending_quit_attempt = None;
+        }
+        self.dispatch(Event::QuitDeferred(attempt));
+    }
+
+    /// True once an active relaunch handoff handed off and the app must quit into the replacement
+    /// build. Strictly distinct from [`Self::installs_on_quit`].
+    pub fn handoff_quit(&self) -> bool {
+        self.handoff_quit
+    }
+
+    /// Consumes the relaunch-quit latch once.
+    pub fn take_handoff_quit(&mut self) -> bool {
+        std::mem::take(&mut self.handoff_quit)
+    }
+
+    /// Whether quitting while a verified update is staged will apply it passively on exit without
+    /// relaunching (`R-08`: strictly separate from [`Self::handoff_quit`]).
+    pub fn installs_on_quit(&self) -> bool {
+        !self.handoff_quit
+            && !machine::is_relaunch_handoff_active(&self.state)
+            && machine::can_install_on_quit(&self.state)
+            && self
+                .platform
+                .get()
+                .is_some_and(|p| self.install_on_quit_opt_in && p.installs_on_quit())
+    }
+
+    pub fn relaunches(&self) -> bool {
+        self.platform.get().is_some_and(|p| p.relaunches())
+    }
+
+    pub fn supports_install_on_quit(&self) -> bool {
+        self.platform
+            .get()
+            .is_some_and(|p| p.supports_install_on_quit())
+    }
+
+    pub fn set_auto_check_enabled(&mut self, enabled: bool) {
+        self.auto_check_enabled = enabled;
+    }
+
+    pub fn set_install_on_quit(&mut self, enabled: bool) {
+        self.install_on_quit_opt_in = enabled;
+    }
+
+    pub fn set_app_focused(&mut self, focused: bool) {
+        if !self.auto_check.needs_focus_update(focused) {
+            return;
+        }
+        if self.auto_check.step(AutoCheckEvent::FocusChanged {
+            focused,
+            now: now(),
+        }) == AutoCheckEffect::CheckNow
+            && self.auto_check_enabled
+        {
+            self.start_scheduled_check();
+        }
+    }
+
+    fn start_scheduled_check(&mut self) {
+        if self.hooks.holds_profile() == ProfileLease::NotHeld {
+            return;
+        }
+        let t = self.ticket();
+        self.own.insert(t);
+        self.dispatch(Event::CheckRequested(t));
+    }
+
+    /// Drains worker messages and updates the UI snapshot. Returns `true` if `revision()` changed
+    /// or a relaunch handoff quit is pending.
+    pub fn poll(&mut self) -> bool {
+        let before = self.revision;
+        loop {
+            match self.messages.try_recv() {
+                Ok(Message::Started(platform, event)) => {
+                    self.snapshot.version = platform.version().to_owned();
+                    self.platform.set(platform).ok();
+                    self.revision += 1;
+                    self.dispatch(event);
+                }
+                Ok(Message::Tick) => {
+                    if self.auto_check_enabled {
+                        let ready_refresh = ready_refresh_interval(self.build_channel);
+                        if self.auto_check.step(AutoCheckEvent::Tick {
+                            now: now(),
+                            ready_refresh,
+                        }) == AutoCheckEffect::CheckNow
+                        {
+                            self.start_scheduled_check();
+                        }
+                    }
+                }
+                Ok(Message::Event(event)) => self.dispatch(event),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        let progress = match self.staging_version_now() {
+            Some(_) => self.progress.lock().ok().and_then(|p| p.progress),
+            None => None,
+        };
+        if progress != self.snapshot.progress {
+            self.snapshot.progress = progress;
+            if self.observed.load(Ordering::Relaxed) {
+                self.progress_revision += 1;
+            }
+        }
+        if (self.auto_install_on_ready || self.platform.get().is_some_and(|p| p.auto_install()))
+            && matches!(self.snapshot.state, View::Ready(_))
+        {
+            let t = self.ticket();
+            self.own.insert(t);
+            self.dispatch(Event::InstallRequested(t));
+        }
+        self.revision != before || self.handoff_quit
+    }
+
+    /// Called when the host application is quitting. Only launches passive install-on-quit when
+    /// no relaunch handoff is active and a verified staged bundle sits idle in `Ready`.
+    pub fn quitting(&mut self) -> bool {
+        self.stopped.store(true, Ordering::Release);
+        let mut started_ioq = false;
+        if !self.install_on_quit_started
+            && self.installs_on_quit()
+            && self.hooks.holds_profile() != ProfileLease::NotHeld
+            && let Some(platform) = self.platform.get().cloned()
+        {
+            self.install_on_quit_started = true;
+            started_ioq = true;
+            self.hooks.on_before_handoff(HandoffKind::InstallOnQuit);
+            platform.install_on_quit();
+        }
+        self.dispatch(Event::Disposed);
+        started_ioq
+    }
+
+    fn observe(&mut self) {
+        let observed = self.is_manual_check_active();
+        if self.observed.swap(observed, Ordering::Relaxed) != observed {
+            self.progress_revision += 1;
+        }
+    }
+
+    fn ticket(&mut self) -> Ticket {
+        self.next += 1;
+        self.next
+    }
+
+    fn staging_version(&self, attempt: Attempt) -> Option<&str> {
+        match &self.state {
+            State::Downloading {
+                attempt: a,
+                version,
+                ..
+            } if *a == attempt => Some(version.as_str()),
+            State::Ready {
+                refresh:
+                    Some(machine::Refresh::Staging {
+                        attempt: a, next, ..
+                    }),
+                ..
+            } if *a == attempt => Some(next.as_str()),
+            State::Installing {
+                plan: Plan::Staging {
+                    attempt: a, next, ..
+                },
+                ..
+            } if *a == attempt => Some(next.as_str()),
+            _ => None,
+        }
+    }
+
+    fn scheduled_check_only(&self, attempt: Attempt) -> bool {
+        let waiters = match &self.state {
+            State::Checking {
+                attempt: a,
+                waiters,
+                ..
+            } if *a == attempt => waiters,
+            State::Ready {
+                refresh:
+                    Some(machine::Refresh::Checking {
+                        attempt: a,
+                        waiters,
+                    }),
+                ..
+            } if *a == attempt => waiters,
+            _ => return false,
+        };
+        !waiters.is_empty() && waiters.iter().all(|w| self.own.contains(w))
+    }
+
+    fn dispatch(&mut self, mut event: Event) {
+        let was_ready = is_ready_view(&self.snapshot.state);
+        let stage_succeeded = matches!(&event, Event::StageSucceeded(_));
+        let check_settled = matches!(
+            &event,
+            Event::CheckSucceeded(_, _) | Event::CheckFailed(_, _)
+        );
+        match &event {
+            Event::ApplyFailed(why) => self.apply_error = Some(why.clone()),
+            Event::StageSucceeded(_) => self.stage_backoff.reset(),
+            Event::StageFailed(attempt, err) | Event::StageFallback(attempt, _, err) => {
+                if let Some(version) = self.staging_version(*attempt).map(str::to_owned) {
+                    self.stage_backoff
+                        .record_failure(version, err.clone(), now());
+                }
+            }
+            Event::CheckSucceeded(attempt, Some(machine::Target::Restart(version)))
+                if self.scheduled_check_only(*attempt) =>
+            {
+                if let Some(reason) = self.stage_backoff.blocks(version, now()).map(str::to_owned) {
+                    event = Event::CheckFailed(*attempt, reason);
+                }
+            }
+            _ => {}
+        }
+
+        let (next, effects) = machine::transition(&self.state, event);
+        self.state = next;
+        let view = machine::view(&self.state);
+        let is_ready = is_ready_view(&view);
+        if !matches!(self.state, State::Disposed(_)) {
+            if (stage_succeeded && is_ready)
+                || (!was_ready && is_ready)
+                || (is_ready
+                    && check_settled
+                    && !matches!(self.auto_check, AutoCheckState::ReadyCooldown { .. }))
+            {
+                self.auto_check
+                    .step(AutoCheckEvent::EnteredReady { now: now() });
+            } else if was_ready && !is_ready {
+                self.auto_check.step(AutoCheckEvent::LeftReady);
+            }
+        }
+        if view != self.snapshot.state && !matches!(self.state, State::Disposed(_)) {
+            self.snapshot.state = view;
+            self.revision += 1;
+        }
+        let staging = self.staging_version_now();
+        if staging != self.snapshot.staging.as_deref() {
+            self.snapshot.staging = staging.map(str::to_owned);
+            self.revision += 1;
+        }
+        for effect in effects {
+            self.run(effect);
+        }
+        self.observe();
+    }
+
+    fn run(&mut self, effect: Effect) {
+        match effect {
+            Effect::Check(a) => self.send(Job::Check(a)),
+            Effect::Stage(a) => {
+                if let Ok(mut p) = self.progress.lock() {
+                    *p = Published::default();
+                }
+                self.send(Job::Stage(a));
+            }
+            Effect::AskQuit(a) => {
+                self.pending_quit_attempt = Some(a);
+                if let Some(requester) = self.quit_requester.clone() {
+                    let tx = self.msg_tx.clone();
+                    let wakers = self.wakers.clone();
+                    requester(
+                        a,
+                        Box::new(move |decision| {
+                            let ev = match decision {
+                                QuitDecision::Approved => Event::QuitApproved(a),
+                                QuitDecision::Cancelled => Event::QuitCancelled(a),
+                                QuitDecision::Deferred => Event::QuitDeferred(a),
+                            };
+                            if tx.send(Message::Event(ev)).is_ok() {
+                                wake_all(&wakers);
+                            }
+                        }),
+                    );
+                }
+            }
+            Effect::Restart(a) => {
+                self.pending_quit_attempt = None;
+                self.hooks.on_before_handoff(HandoffKind::Relaunch);
+                self.send(Job::Install(a));
+            }
+            Effect::External(a, url) => self.send(Job::External(a, url)),
+            Effect::Cancel(_) | Effect::Log(_, _) => {}
+            Effect::PersistSet(version) => {
+                self.store.write_ready(&version).ok();
+            }
+            Effect::PersistClear => {
+                self.store.clear_ready().ok();
+            }
+            Effect::ResolveChecks(tickets, view) => {
+                self.answer(tickets, |_| Answer::Checked(view.clone()));
+            }
+            Effect::ResolveInstalls(tickets) => {
+                self.answer(tickets, |_| Answer::Installed(Ok(())));
+                if matches!(
+                    self.state,
+                    State::Installing {
+                        plan: Plan::Quitting,
+                        ..
+                    }
+                ) {
+                    self.handoff_quit = true;
+                }
+            }
+            Effect::RejectInstalls(tickets, why) => {
+                self.answer(tickets, |_| Answer::Installed(Err(why.clone())));
+            }
+        }
+    }
+
+    fn answer(&mut self, tickets: Vec<Ticket>, f: impl Fn(Ticket) -> Answer) {
+        for t in tickets {
+            if !self.own.remove(&t) {
+                self.answers.insert(t, f(t));
+                self.revision += 1;
+            }
+        }
+    }
+
+    fn send(&mut self, job: Job) {
+        if let Err(err) = self.jobs.send(job) {
+            let reason = "Updater background queue is unavailable".to_owned();
+            let event = match err.0 {
+                Job::Init(_) => Event::Unavailable,
+                Job::Check(a) => Event::CheckFailed(a, reason),
+                Job::Stage(a) => Event::StageFailed(a, reason),
+                Job::Install(a) => Event::RestartFailed(a, reason),
+                Job::External(a, _) => Event::ExternalFailed(a, reason),
+            };
+            self.dispatch(event);
+        }
+    }
+}
