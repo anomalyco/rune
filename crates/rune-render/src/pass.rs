@@ -654,27 +654,18 @@ pub fn apply_subrect_viewport(
     verified_mip0
 }
 
-/// Prewarms [`blit::BackdropBlit`] pipelines into `DevicePipelineCache` for `format` (and
-/// `layer_format` when distinct) and drops the temporary WGSL shader module so the first Metal
-/// backdrop-blur frame compiles zero pipelines synchronously.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn prewarm_backdrop_blit(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    layer_format: wgpu::TextureFormat,
-    cancelled: &dyn Fn() -> bool,
-) {
-    if !cancelled() && blit::supports_render_pass_blit(format) {
-        drop(blit::BackdropBlit::new(device, format));
-    }
-    if layer_format != format && !cancelled() && blit::supports_render_pass_blit(layer_format) {
-        drop(blit::BackdropBlit::new(device, layer_format));
-    }
-    if let Some(cache) = pipelines::cache::for_device(device)
-        && let Some(mut base) = cache.get_backdrop_blit_base()
-        && base.module.take().is_some()
-    {
-        cache.put_backdrop_blit_base(base);
+impl Renderer {
+    /// Whether this frame contains at least one active, non-occluded `Kind::BackdropBlur`.
+    pub(crate) fn has_active_backdrop_blur(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
+        vw > 0
+            && vh > 0
+            && self.effects.iter().any(|(at, i)| {
+                i.kind() == Some(Kind::BackdropBlur)
+                    && self.effect_target(*at).is_some_and(|(target, _)| {
+                        !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
+                    })
+                    && backdrop_blur::plan_region(i, (vw, vh)).is_some()
+            })
     }
 }
 

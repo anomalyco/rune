@@ -270,7 +270,7 @@ fn build_backdrop_blur(
 ) -> Option<backdrop_blur::WarmedBackdropBlur> {
     // A cancelled worker stops between the build's steps, so that a renderer that drops waits
     // for one of them at most; what it built so far is dropped with it.
-    checked_build(device, || {
+    let (blur, blit) = checked_build(device, || {
         let mut blur = backdrop_blur::WarmedBackdropBlur::new(device, bind_layout, uber_key, layer_format);
         if cancelled() { return None; }
         blur.ensure_composite(device, format);
@@ -278,13 +278,15 @@ fn build_backdrop_blur(
             blur.ensure_composite(device, layer_format);
         }
         blur.drop_shader_module();
-        if prefer_backdrop_blit && !cancelled() {
-            crate::pass::prewarm_backdrop_blit(device, format, layer_format, cancelled);
-        }
-        Some(blur)
+        let blit = (prefer_backdrop_blit && !cancelled()).then(|| {
+            crate::pass::blit::WarmedBackdropBlit::build_uncached(device, format, layer_format, cancelled)
+        });
+        Some((blur, blit))
     })
     .ok()
-    .flatten()
+    .flatten()?;
+    if !cancelled() && let Some(blit) = blit { blit.publish(device); }
+    Some(blur)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

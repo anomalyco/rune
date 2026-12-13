@@ -449,6 +449,14 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
         plain_rect([4.0, 4.0, 8.0, 8.0], [1.0, 1.0, 1.0, 1.0]),
     ];
 
+    // Frame 1: initial whole frame introducing the surface so subsequent frames see it stationary.
+    renderer.prepare_surfaces(&device, &queue, &draws, size);
+    let _ = renderer.plan_surface_damage(&instances, size);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+    let mut enc0 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc0, &target.view, clear);
+    renderer.submit(&queue, enc0);
+
     // Prime direct, allocate & catch up whole, then draw partial while the surface is stationary.
     for green in [0.4f32, 0.6f32, 0.8f32] {
         instances[2].fill = [0.0, green, 0.0, 1.0];
@@ -473,7 +481,7 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
 
     // Now advance the NativeSurface underneath/adjacent to the BackdropBlur (`before_instance = 1 <= blur.at = 1`)
     // without changing any `Instance`: `check_armed_in_place` MUST clamp `first_changed` to `1` and
-    // reject partial redraw (`KeptDraw::Whole`) so the BackdropBlur re-samples the new surface pixels!
+    // decline partial redraw (`Err("backdrop blur")`) so the BackdropBlur re-samples the new surface pixels!
     surface
         .push_bytes(solid_byte_frame(24, 24, [0, 255, 0, 255]), 2)
         .unwrap();
@@ -498,8 +506,8 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     renderer.draw(&mut enc, &target.view, clear);
     assert_eq!(
         renderer.damage_drawn(),
-        Ok(KeptDraw::Whole),
-        "changed surface painted before BackdropBlur and intersecting its halo must force Whole redraw"
+        Err("backdrop blur"),
+        "changed surface painted before BackdropBlur and intersecting its halo must decline partial redraw"
     );
     renderer.submit(&queue, enc);
 }

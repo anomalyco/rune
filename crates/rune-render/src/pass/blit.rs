@@ -290,30 +290,34 @@ pub struct BackdropBlit {
 }
 
 impl BackdropBlit {
+    fn make_base(device: &wgpu::Device) -> super::super::pipelines::cache::BackdropBlitBase {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop blit source"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop blit"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None }
+    }
+
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let cache = super::super::pipelines::cache::for_device(device);
         let mut base_missing = false;
         let mut base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base()).unwrap_or_else(|| {
             base_missing = true;
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("backdrop blit source"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
-            });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("backdrop blit"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None }
+            Self::make_base(device)
         });
         let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
             let module = base.module.get_or_insert_with(|| {
@@ -417,6 +421,86 @@ impl BackdropBlit {
                 pass.set_scissor_rect(c.dst_x, c.dst_y, c.w, c.h);
                 pass.draw(0..3, packed..packed + 1);
             });
+        }
+    }
+}
+
+/// Uncached [`BackdropBlit`] pipelines built inside an effect-warm error scope, published into
+/// `DevicePipelineCache` only after GPU error scopes confirm zero errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct WarmedBackdropBlit {
+    base: Option<super::super::pipelines::cache::BackdropBlitBase>,
+    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WarmedBackdropBlit {
+    /// Builds missing `BackdropBlit` pipelines for `format` (and `layer_format` when distinct)
+    /// without mutating `DevicePipelineCache`, dropping the temporary WGSL shader module.
+    pub(crate) fn build_uncached(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        layer_format: wgpu::TextureFormat,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Self {
+        let cache = super::super::pipelines::cache::for_device(device);
+        let mut formats = Vec::with_capacity(2);
+        if !cancelled()
+            && supports_render_pass_blit(format)
+            && cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).is_none()
+        {
+            formats.push(format);
+        }
+        if layer_format != format
+            && !cancelled()
+            && supports_render_pass_blit(layer_format)
+            && cache.as_ref().and_then(|c| c.get_backdrop_blit(layer_format)).is_none()
+        {
+            formats.push(layer_format);
+        }
+        if formats.is_empty() {
+            return Self { base: None, pipelines: Vec::new() };
+        }
+        let cached_base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base());
+        let base_missing = cached_base.is_none();
+        let mut base = cached_base.unwrap_or_else(|| BackdropBlit::make_base(device));
+        let module = base.module.take().unwrap_or_else(|| {
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL)
+        });
+        let mut pipelines = Vec::with_capacity(formats.len());
+        for fmt in formats {
+            if cancelled() {
+                return Self { base: None, pipelines: Vec::new() };
+            }
+            let p = super::super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::super::pipelines::fullscreen::FullscreenPipeline::tracked(
+                    "backdrop blit",
+                    &base.pipeline_layout,
+                    &module,
+                    fmt,
+                ),
+            );
+            pipelines.push((fmt, p));
+        }
+        Self { base: base_missing.then_some(base), pipelines }
+    }
+
+    /// Publishes validated `BackdropBlit` layouts (`module: None`) and pipelines into
+    /// `DevicePipelineCache`.
+    pub(crate) fn publish(self, device: &wgpu::Device) {
+        let Some(cache) = super::super::pipelines::cache::for_device(device) else {
+            return;
+        };
+        if let Some(base) = self.base
+            && cache.get_backdrop_blit_base().is_none()
+        {
+            cache.put_backdrop_blit_base(base);
+        }
+        for (fmt, pipe) in self.pipelines {
+            if cache.get_backdrop_blit(fmt).is_none() {
+                cache.put_backdrop_blit(fmt, pipe);
+            }
         }
     }
 }
