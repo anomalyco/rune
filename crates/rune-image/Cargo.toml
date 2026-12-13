@@ -15,7 +15,7 @@ pdf-preview = []
 # PNG, APNG, and ICNS PNG decoding (`image/png`, `png`). On native targets, disabling `png`
 # omits the Rust PNG decoder and returns an `ImageError` naming `png`. On browser `wasm32`,
 # disabling `png` hands PNG and ICNS bytes to the browser's `createImageBitmap` decoder instead.
-png = ["dep:image", "image?/png", "dep:wasm-image", "dep:png"]
+png = ["dep:image", "image?/png", "dep:png"]
 # Native JPEG decoding (`image/jpeg`, `jpeg-decoder`). Off on native targets, JPEG bytes resolve
 # to an `ImageError` naming `jpeg`. No effect on browser `wasm32`, where the browser decodes JPEG.
 jpeg = ["dep:image", "image?/jpeg", "dep:jpeg-decoder"]
@@ -34,7 +34,10 @@ bmp = ["dep:image", "image?/bmp"]
 ico = ["dep:image", "image?/ico"]
 # Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms`. Pure-Rust
 # PNG3 `cICP` and HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc`
-# skips embedded ICC transforms (tagging pixels `ColorGamut::Srgb`) and omits `moxcms`/`pxfm`.
+# skips `rune-image`'s own ICC transforms (tagging pixels `ColorGamut::Srgb`) and drops `rune-image`'s
+# direct `moxcms` dependency. Note: `moxcms`/`pxfm` are removed from the dependency graph completely
+# when no `image`-backed raster codecs (or `jxl`) are enabled; `image 0.25` itself depends on
+# `moxcms` unconditionally when an `image`-backed codec is active.
 icc = ["dep:moxcms"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes),
 # and scalable Linux app icons, rasterized by resvg. Off, native targets resolve SVG images to
@@ -70,21 +73,21 @@ test-hooks = []
 
 [dependencies]
 blake3 = { workspace = true }
+# Optional raster decoders and embedded ICC conversion; opt-out via default-features = false.
+image = { workspace = true, optional = true }
+moxcms = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 procwatch = { workspace = true }
 resvg = { workspace = true, optional = true }
 rune-core = { workspace = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 avif-parse = { version = "2.1", optional = true }
+jpeg-decoder = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
 yuv = { version = "0.8", optional = true }
 jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"], optional = true }
-# Native raster decoders and embedded ICC conversion; opt-out via default-features = false.
-image = { workspace = true, optional = true }
-jpeg-decoder = { workspace = true, optional = true }
-moxcms = { workspace = true, optional = true }
-png = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
@@ -98,11 +101,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphic
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
-# Optional on wasm32 (enabled by the default-on `png` and `icc` features); aliased as
-# `wasm-image` so native-only `image?/{jpeg,gif,webp,bmp,ico,exr}` features never bloat wasm32.
-wasm-image = { package = "image", version = "0.25", default-features = false, features = ["png"], optional = true }
-moxcms = { workspace = true, optional = true }
-png = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 

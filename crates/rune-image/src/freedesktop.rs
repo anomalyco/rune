@@ -104,6 +104,7 @@ impl ImageCache {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(crate) fn themed_icon_in(
         &self, names: &[&str], theme: Option<&str>, size_pt: f32, scale: f32, data_dirs: Vec<std::path::PathBuf>,
     ) -> Image {

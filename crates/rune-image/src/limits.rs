@@ -423,6 +423,6 @@ impl Default for ImageLimits {
     fn default() -> Self { Self::new() }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "gif"))]
 #[path = "limits_tests.rs"]
 mod tests;

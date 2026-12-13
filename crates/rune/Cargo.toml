@@ -125,7 +125,9 @@ bmp = ["rune-image/bmp"]
 ico = ["rune-image/ico"]
 # Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms`. Pure-Rust
 # PNG3 `cICP` and HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc`
-# skips embedded ICC transforms and omits `moxcms`/`pxfm`.
+# skips `rune-image`'s own ICC transforms and drops its direct `moxcms` dependency (`moxcms`/`pxfm`
+# leave the dependency graph completely when `image`-backed raster codecs and `jxl` are also off;
+# `image 0.25` itself depends on `moxcms` unconditionally when enabled).
 icc = ["rune-image/icc"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns

@@ -230,11 +230,20 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
             "feature `{feat}` must be declared in crates/rune-image/Cargo.toml"
         );
     }
-    for dep in ["image = {", "jpeg-decoder = {", "moxcms = {"] {
-        let line = manifest
+    for dep in ["image = {", "jpeg-decoder = {", "moxcms = {", "png = {"] {
+        let first = manifest
             .lines()
             .find(|l| l.trim_start().starts_with(dep))
             .unwrap_or_else(|| panic!("missing dependency `{dep}`"));
-        assert!(line.contains("optional = true"), "`{dep}` must be optional: {line}");
+        assert!(first.contains("optional = true"), "`{dep}` must be optional: {first}");
     }
+    assert_eq!(
+        manifest.lines().filter(|l| l.trim_start().starts_with("image = {")).count(),
+        1,
+        "image must be declared exactly once in crates/rune-image/Cargo.toml"
+    );
+    assert!(
+        !manifest.contains("wasm-image"),
+        "crates/rune-image/Cargo.toml must not declare duplicate renamed image dependency"
+    );
 }

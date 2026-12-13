@@ -555,7 +555,9 @@ pub(crate) fn srgb_encode_linear(v: f32) -> u8 {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn srgb_encode_u16(v: u16, a: u8) -> u8 { SRGB.encode_u16(v, a) }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn srgb_decode_u16(b: u8) -> u16 { SRGB.decode_u16[b as usize] }

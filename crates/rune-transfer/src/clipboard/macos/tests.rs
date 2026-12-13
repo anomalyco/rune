@@ -364,17 +364,20 @@ fn exif_orientation_rotates_jpeg_and_tiff_upright() {
         (8, 16),
         "EXIF orientation 6 swaps width and height"
     );
-    let decoded_jpeg = rune_image::png_rgba8(upright_jpeg.png()).expect("decode upright JPEG PNG");
-    let top = decoded_jpeg.get_pixel(4, 4).0;
-    let bottom = decoded_jpeg.get_pixel(4, 12).0;
-    assert!(
-        top[0] > 200 && top[2] < 50,
-        "top half should be red after 90° CW rotation, got {top:?}"
-    );
-    assert!(
-        bottom[2] > 200 && bottom[0] < 50,
-        "bottom half should be blue after 90° CW rotation, got {bottom:?}"
-    );
+    #[cfg(feature = "png")]
+    {
+        let decoded_jpeg = rune_image::png_rgba8(upright_jpeg.png()).expect("decode upright JPEG PNG");
+        let top = decoded_jpeg.get_pixel(4, 4).0;
+        let bottom = decoded_jpeg.get_pixel(4, 12).0;
+        assert!(
+            top[0] > 200 && top[2] < 50,
+            "top half should be red after 90° CW rotation, got {top:?}"
+        );
+        assert!(
+            bottom[2] > 200 && bottom[0] < 50,
+            "bottom half should be blue after 90° CW rotation, got {bottom:?}"
+        );
+    }
 
     let tiff_rot6 = encode_with_imageio(&src, "public.tiff", Some(6)).expect("encode EXIF-6 TIFF");
     assert_eq!(
@@ -392,9 +395,12 @@ fn exif_orientation_rotates_jpeg_and_tiff_upright() {
         (8, 16),
         "TIFF orientation 6 swaps width and height"
     );
-    let decoded_tiff = rune_image::png_rgba8(upright_tiff.png()).expect("decode upright TIFF PNG");
-    assert_eq!(decoded_tiff.get_pixel(4, 4).0, [255, 0, 0, 255]);
-    assert_eq!(decoded_tiff.get_pixel(4, 12).0, [0, 0, 255, 255]);
+    #[cfg(feature = "png")]
+    {
+        let decoded_tiff = rune_image::png_rgba8(upright_tiff.png()).expect("decode upright TIFF PNG");
+        assert_eq!(decoded_tiff.get_pixel(4, 4).0, [255, 0, 0, 255]);
+        assert_eq!(decoded_tiff.get_pixel(4, 12).0, [0, 0, 255, 255]);
+    }
     assert_eq!(tiff_to_png(&tiff_rot6).map(|i| i.size()), Some((8, 16)));
 }
 

@@ -137,8 +137,10 @@ impl SlotState {
     pub(crate) fn generation(&self) -> u64 { self.generation }
     pub(crate) fn valid_frames(&self) -> usize { self.valid_frames }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn phase(&self) -> Phase { self.phase }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn held_indices(&self) -> (Option<usize>, Option<usize>) {
         (self.shown.as_ref().map(|f| f.index), self.next.as_ref().map(|f| f.index))
     }
@@ -698,6 +700,7 @@ impl StreamMotion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_slot(&self) -> (u64, usize, Phase, Option<usize>, Option<usize>) {
         let s = &self.slot.lock().unwrap_or_else(|e| e.into_inner()).state;
         let (shown, next) = s.held_indices();
@@ -705,6 +708,7 @@ impl StreamMotion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_step(&self, event: SlotEvent) -> Effects<SlotEffect> {
         let mut locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let fx = locked.state.step(event);

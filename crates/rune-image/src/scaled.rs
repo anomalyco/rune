@@ -35,7 +35,14 @@ use crate::ColorGamut;
 use crate::{ImageError, ImageLimits};
 
 /// The pixel-budget refusal every scaled decode path shares, outlined off the row loops.
-#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
+#[cfg(any(
+    test,
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
 #[cold]
 #[inline(never)]
 fn over_budget() -> ImageError {

@@ -104,6 +104,7 @@ pub(super) fn checked_rgba_bytes_raw(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize), ImageError> {
     checked_rgba_bytes_with(w, h, ImageLimits::new())
 }
@@ -124,10 +125,10 @@ pub(super) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
     Some(orientation.upright_dimensions(w, h))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "icc"))]
 #[path = "tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png"))]
 #[path = "orientation_tests.rs"]
 pub(crate) mod orientation_tests;

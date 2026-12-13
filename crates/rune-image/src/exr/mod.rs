@@ -394,5 +394,5 @@ pub(crate) fn downsample_linear_rgba32f_to_srgb_rgba(
     ds.finish()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png"))]
 mod tests;

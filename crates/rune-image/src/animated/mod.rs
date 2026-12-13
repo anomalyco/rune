@@ -15,19 +15,19 @@ use std::sync::Weak;
 
 pub(crate) mod clock;
 pub(crate) mod control;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
 mod control_tests;
 #[cfg(any(
     feature = "png",
     all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
 ))]
 mod decode;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod pause_tests;
 pub(crate) mod scan;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod stream;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
 mod tests;
 pub(crate) mod web;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -317,6 +317,7 @@ impl Motion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn is_stream(&self) -> bool {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         { matches!(self, Motion::Stream(_)) }
@@ -325,6 +326,7 @@ impl Motion {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn eager_frames(&self) -> Option<&[MipChain]> {
         match self {
             Motion::Eager(m) => Some(&m.frames),

@@ -382,6 +382,7 @@ fn clipboard_write_pixels_copies_raw_and_mip_backed_pixels_and_reports_empty_as_
     assert!(matches!(rx1.try_recv().unwrap(), Reply::CopyImage { id: 2, result: Ok(()) }));
     let copied = m.content().unwrap().image().cloned().unwrap();
     assert_eq!(copied.size(), (2, 1));
+    #[cfg(feature = "png")]
     assert_eq!(rune_image::png_rgba8(copied.png()).unwrap().into_raw(), raw);
 
     let cache = rune_image::ImageCache::new(Arc::new(|| {}));
@@ -394,6 +395,8 @@ fn clipboard_write_pixels_copies_raw_and_mip_backed_pixels_and_reports_empty_as_
     m.handle(Request::Write(mip_w, None));
     assert!(matches!(rx2.try_recv().unwrap(), Reply::CopyImage { id: 3, result: Ok(()) }));
     let copied2 = m.content().unwrap().image().cloned().unwrap();
+    assert_eq!(copied2.size(), (2, 1));
+    #[cfg(feature = "png")]
     assert_eq!(rune_image::png_rgba8(copied2.png()).unwrap().into_raw(), mip_rgba);
 }
 
@@ -417,6 +420,7 @@ fn clipboard_image_from_rgba_enforces_contract_without_panicking() {
     let rgba = [255, 0, 0, 255, 10, 200, 30, 77, 1, 2, 3, 0];
     let img = ClipboardImage::from_rgba(3, 1, &rgba).expect("valid 3x1 RGBA");
     assert_eq!(img.size(), (3, 1));
+    #[cfg(feature = "png")]
     assert_eq!(rune_image::png_rgba8(img.png()).unwrap().into_raw(), rgba);
 }
 

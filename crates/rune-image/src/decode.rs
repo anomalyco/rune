@@ -431,11 +431,13 @@ pub(crate) fn hash_limits(hash: &mut blake3::Hasher, limits: ImageLimits) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), &|| true).expect("always alive")
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn decode_scaled(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
     decode_scaled_with_limits_alive(Arc::from(bytes), max_px, ImageLimits::new(), &|| true).expect("always alive")
 }

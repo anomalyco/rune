@@ -714,6 +714,6 @@ fn upsample_rgba_bilinear(
     Ok(out)
 }
 
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "icc"))]
 #[path = "cover_tests.rs"]
 mod tests;

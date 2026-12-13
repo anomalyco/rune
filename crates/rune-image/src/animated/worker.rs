@@ -150,12 +150,14 @@ impl<S: FrameSource> WorkerEngine<S> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn has_decoder(&self, id: u64) -> bool {
         self.decoders.contains_key(&id)
     }
 
     /// Open decoders and the decoded bytes they hold, checked against the per-decoder sum.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn decoder_load(&self) -> (usize, usize) {
         assert_eq!(self.bytes, self.decoders.values().map(|d| d.bytes).sum::<usize>());
         (self.decoders.len(), self.bytes)
@@ -190,6 +192,7 @@ impl<S: FrameSource> WorkerEngine<S> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn decoder_next_index(&self, id: u64) -> Option<usize> {
         self.decoders.get(&id).map(|d| d.next_index)
     }
