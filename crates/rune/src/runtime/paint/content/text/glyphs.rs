@@ -32,10 +32,11 @@ impl RuntimeCore {
                 let mut parent = Some(p);
                 while let Some(j) = parent {
                     let a = &self.tree.nodes[j];
-                    if let Some([inset, _]) = a.vis.growth_card
-                        && clips_at(edge - inset * self.paint.drawn_scale_at(j) * s)
-                    {
-                        return true;
+                    if a.vis.growth_card.is_some() {
+                        // The outer stream may already be growing past this card.
+                        // Its own presented bottom includes the scale and inset.
+                        let [_, y, _, h] = self.paint.drawn[j];
+                        if clips_at((y + h) * s) { return true; }
                     }
                     parent = a.parent();
                 }
