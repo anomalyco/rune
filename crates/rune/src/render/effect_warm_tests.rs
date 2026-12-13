@@ -332,6 +332,12 @@ fn worker_builds_only_the_named_effects() {
     assert_eq!(warmed.reported, PrewarmEffects::BACKDROP_BLUR, "the worker answers for the named effect alone");
     assert!(warmed.backdrop_blur.is_some());
     assert!(warmed.isolation.is_none() && warmed.plus_lighter.is_none() && warmed.layer_blur.is_none(), "unnamed effects are never compiled ahead");
+    if renderer.prefer_backdrop_blit
+        && let Some(cache) = crate::render::pipelines::cache::for_device(&gpu.device)
+    {
+        assert!(cache.get_backdrop_blit(OFFSCREEN_FORMAT).is_some(), "BackdropBlit must be prewarmed");
+        assert!(cache.get_backdrop_blit_base().is_some_and(|b| b.module.is_none()), "BackdropBlit shader must drop");
+    }
 
     // The first backdrop blur frame takes the warmed pipelines and compiles none.
     #[cfg(feature = "test-gpu-counters")]

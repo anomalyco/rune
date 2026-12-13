@@ -503,6 +503,7 @@ fn fading_isolated_layer_reuses_target_and_invalidates_on_content_or_atlas_chang
     use crate::pixels::{ImageAtlas, Pixels};
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 32, 16, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [4.0, 4.0, 24.0, 8.0];

@@ -654,6 +654,21 @@ pub fn apply_subrect_viewport(
     verified_mip0
 }
 
+impl Renderer {
+    /// Whether this frame contains at least one active, non-occluded `Kind::BackdropBlur`.
+    pub(crate) fn has_active_backdrop_blur(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
+        vw > 0
+            && vh > 0
+            && self.effects.iter().any(|(at, i)| {
+                i.kind() == Some(Kind::BackdropBlur)
+                    && self.effect_target(*at).is_some_and(|(target, _)| {
+                        !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
+                    })
+                    && backdrop_blur::plan_region(i, (vw, vh)).is_some()
+            })
+    }
+}
+
 #[cfg(test)]
 #[path = "pass_tests.rs"]
 mod pass_tests;

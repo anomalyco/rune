@@ -4,6 +4,17 @@ use rune_media::native_surface::{
     ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit,
 };
 
+struct LiveHostHooks;
+
+impl crate::HostDeviceHooks for LiveHostHooks {
+    fn is_lost(&self) -> bool { false }
+    fn error_gen(&self) -> u64 { 0 }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_lost_or_terminal_failed(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_live_device_for_trim(&self, _f: &mut dyn FnMut(&wgpu::Device)) {}
+}
+
 fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
@@ -107,6 +118,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
     let size = (128u32, 64u32);
     let mut atlas = Atlas::new();
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
 
     // Layer 0 (indices 0..=2): half-opacity isolated layer WITH custom fade_stops, NO surface.
     // Layer 1 (indices 3..=5): half-opacity isolated layer enclosing a NativeSurface at before_instance = 5.
@@ -201,6 +213,7 @@ fn native_surface_allows_partial_damage_when_stationary_and_localizes_dirty_subr
     let clear = [0.0, 0.0, 0.0, 1.0];
     let mut atlas = Atlas::new();
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_retained_damage_policy(damaged::RetainedDamagePolicy::Standard);
 
     let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("surface-partial-dst"),
@@ -246,9 +259,9 @@ fn native_surface_allows_partial_damage_when_stationary_and_localizes_dirty_subr
     assert!(renderer.damage_drawn().is_err());
     renderer.submit(&queue, enc1);
 
-    // Frames 2 & 3: surface is unchanged -> 0 surface damage rects, non_spatial_in_place is Ok(()),
-    // and partial UI edits prime then draw KeptDraw::Partial!
-    for (step, green) in [(2, 0.5f32), (3, 0.9f32)] {
+    // Frames 2..=4: surface is unchanged -> 0 surface damage rects, non_spatial_in_place is Ok(()),
+    // and partial UI edits prime direct (2), allocate & catch up whole (3), then draw Partial (4)!
+    for (step, green) in [(2, 0.4f32), (3, 0.7f32), (4, 0.9f32)] {
         instances[1].fill = [0.0, green, 0.0, 1.0];
         renderer.prepare_surfaces(&device, &queue, &draws, size);
         assert_eq!(
@@ -272,7 +285,7 @@ fn native_surface_allows_partial_damage_when_stationary_and_localizes_dirty_subr
         renderer.draw(&mut enc, &target.view, clear);
         let drawn = renderer.damage_drawn();
         renderer.submit(&queue, enc);
-        if step == 2 {
+        if step < 4 {
             assert_eq!(drawn, Ok(KeptDraw::Whole));
         } else {
             assert_eq!(drawn, Ok(KeptDraw::Partial));
@@ -389,6 +402,7 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     let clear = [0.0, 0.0, 0.0, 1.0];
     let mut atlas = Atlas::new();
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_retained_damage_policy(damaged::RetainedDamagePolicy::Standard);
 
     let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("surface-blur-halo-dst"),
@@ -435,8 +449,16 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
         plain_rect([4.0, 4.0, 8.0, 8.0], [1.0, 1.0, 1.0, 1.0]),
     ];
 
-    // Prime retained damage texture across two frames while the surface is stationary.
-    for green in [0.4f32, 0.8f32] {
+    // Frame 1: initial whole frame introducing the surface so subsequent frames see it stationary.
+    renderer.prepare_surfaces(&device, &queue, &draws, size);
+    let _ = renderer.plan_surface_damage(&instances, size);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+    let mut enc0 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc0, &target.view, clear);
+    renderer.submit(&queue, enc0);
+
+    // Prime direct, allocate & catch up whole, then draw partial while the surface is stationary.
+    for green in [0.4f32, 0.6f32, 0.8f32] {
         instances[2].fill = [0.0, green, 0.0, 1.0];
         renderer.prepare_surfaces(&device, &queue, &draws, size);
         let _ = renderer.plan_surface_damage(&instances, size);
@@ -459,7 +481,7 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
 
     // Now advance the NativeSurface underneath/adjacent to the BackdropBlur (`before_instance = 1 <= blur.at = 1`)
     // without changing any `Instance`: `check_armed_in_place` MUST clamp `first_changed` to `1` and
-    // reject partial redraw (`KeptDraw::Whole`) so the BackdropBlur re-samples the new surface pixels!
+    // decline partial redraw (`Err("backdrop blur")`) so the BackdropBlur re-samples the new surface pixels!
     surface
         .push_bytes(solid_byte_frame(24, 24, [0, 255, 0, 255]), 2)
         .unwrap();
@@ -484,8 +506,8 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     renderer.draw(&mut enc, &target.view, clear);
     assert_eq!(
         renderer.damage_drawn(),
-        Ok(KeptDraw::Whole),
-        "changed surface painted before BackdropBlur and intersecting its halo must force Whole redraw"
+        Err("backdrop blur"),
+        "changed surface painted before BackdropBlur and intersecting its halo must decline partial redraw"
     );
     renderer.submit(&queue, enc);
 }

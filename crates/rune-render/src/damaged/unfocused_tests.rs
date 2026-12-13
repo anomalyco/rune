@@ -117,7 +117,9 @@ fn unfocused_arm_scroll_reuses_allocated_retained_across_sustained_scroll_and_re
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -223,6 +225,7 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
     assert_eq!(renderer.damage_drawn(), Err("unfocused"));
 
     // Size-cap policy rejection takes precedence over unfocused suppression.
+    renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), None);
     super::super::lock(&renderer.damage).policy = RetainedDamagePolicy::AppleTbdr;
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), Some("apple tbdr size"));

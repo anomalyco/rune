@@ -764,6 +764,16 @@ impl Renderer {
             self.sync_resident_caches(&mut atlas.resident_caches);
             self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
             let cull_root_blurs = is_ui && !self.layer_has_shader(None) && self.layer_blend(None) != Blend::PlusLighter;
+            // Harvest any in-flight `BACKDROP_BLUR` worker (including its `BackdropBlit` publish)
+            // before `prepare_backdrops` constructs `BackdropBlit` synchronously.
+            if self.backdrop_blur.is_none() && self.has_active_backdrop_blur(viewport, cull_root_blurs) {
+                let layer_fmt = self.layer_format();
+                if let Some(warmed) = self.harvest_warmed_backdrop_blur()
+                    && warmed.format == layer_fmt
+                {
+                    self.backdrop_blur = Some(backdrop_blur::BackdropBlur::from_warmed(device, warmed));
+                }
+            }
             self.prepare_backdrops(device, viewport, cull_root_blurs);
             // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
             self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);

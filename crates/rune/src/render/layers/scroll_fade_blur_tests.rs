@@ -423,6 +423,7 @@ fn scroll_fade_blur_gpu_progressive_isolation_zero_alpha_zone_sticky_and_lifecyc
         Env::new(true, 1.0),
     );
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::new(&gpu.device, W, H);
 
     // 1. At scroll 0: ZERO targets, ZERO bytes, ZERO extra passes.
