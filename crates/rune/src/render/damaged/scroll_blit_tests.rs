@@ -725,3 +725,213 @@ fn gpu_scroll_blit_photo_grid_with_dirty_tile_matches_whole_render_byte_for_byte
     }
     assert!(verified_dirty_scroll_blit);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn step_scroll_view(
+    gpu: &Gpu, ren: &mut Renderer, dmg: &mut Damage, atlas: &mut Atlas,
+    tex: &wgpu::Texture, view: &wgpu::TextureView, rb: &rune_staging::Readback,
+    insts: &[Instance], step: u64, size: (u32, u32), clear: [f32; 4],
+    tex_fmt: wgpu::TextureFormat, copy_dst: bool, arm: bool,
+) -> (Vec<u8>, Drawn, Option<ScrollBlit>, Option<ScrollBlit>, Option<ScrollBlitPath>, Option<restore::RestorePath>) {
+    let ga = GlyphAtlas::of(atlas);
+    ren.next_instances(step, None, insts);
+    ren.set_fade_stops([0.0; 2]);
+    let mut armed_scroll = None;
+    let plan = dmg.plan_with(ren.last_instances(), insts, size, clear, 1, ga, [0.0; 2], arm, false);
+    if arm {
+        match plan {
+            Plan::ScrollBlit { blit, draw, .. } => {
+                assert!(ren.arm_damage_scroll_culled(
+                    &gpu.device, &gpu.queue, insts, blit, &draw, clear, size, tex_fmt, copy_dst,
+                ));
+                armed_scroll = Some(blit);
+            }
+            Plan::Part { draw, .. } => {
+                ren.arm_damage_culled(&gpu.device, &gpu.queue, insts, &draw, clear, size, tex_fmt, copy_dst);
+            }
+            Plan::All(_) => {}
+        }
+    }
+    ren.prepare_ui(&gpu.device, &gpu.queue, atlas, insts, size);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    ren.draw(&mut enc, view, clear);
+    let (blit, path, restore) = {
+        let d = lock(&ren.damage);
+        (d.last_scroll_blit.get(), d.last_scroll_blit.path(), d.last_restore.get())
+    };
+    let drawn = ren.damage_drawn();
+    rb.copy_from(&mut enc, tex);
+    ren.submit(&gpu.queue, enc);
+    (rb.read(&gpu.device), drawn, armed_scroll, blit, path, restore)
+}
+
+fn make_no_copy_dst_target(
+    gpu: &Gpu, size: (u32, u32), tex_fmt: wgpu::TextureFormat, view_fmt: wgpu::TextureFormat, label: &str,
+) -> (wgpu::Texture, wgpu::TextureView, rune_staging::Readback) {
+    let view_formats = if view_fmt != tex_fmt { &[view_fmt][..] } else { &[] };
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: tex_fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats,
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        format: (view_fmt != tex_fmt).then_some(view_fmt), ..Default::default()
+    });
+    let rb = rune_staging::Readback::new(&gpu.device, "scroll-rp-rb", size.0, size.1, 4);
+    (tex, view, rb)
+}
+
+#[test]
+fn gpu_scroll_blit_render_pass_matches_copy_and_whole_across_scroll_overlays_and_catchup() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    if !gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX) {
+        return;
+    }
+    let (size, clear) = ((320u32, 240u32), [0.07, 0.08, 0.10, 1.0]);
+    let (mut rp_ren, mut cp_ren, mut fresh) = (
+        Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+        Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+        Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+    );
+    rp_ren.attach_gpu(&gpu);
+    cp_ren.attach_gpu(&gpu);
+    assert!(rp_ren.supports_first_instance());
+
+    let (mut rp_a, mut cp_a, mut fr_a) = (Atlas::new(), Atlas::new(), Atlas::new());
+    let (rp_tex, rp_view, rp_rb) = make_no_copy_dst_target(&gpu, size, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, "rp-tgt");
+    let cp_tgt = offscreen_copy_dst(&gpu, size, "cp-tgt");
+    let fr_tgt = offscreen_copy_dst(&gpu, size, "fr-tgt");
+    let cp_rb = rune_staging::Readback::new(&gpu.device, "cp-rb", size.0, size.1, 4);
+    let (mut rp_dmg, mut cp_dmg) = (Damage::default(), Damage::default());
+
+    // Sticky top/bottom chrome, scrolling rows, and a stationary floating overlay pill inside
+    // the scroll viewport so exposed strips and stationary overlays are both verified.
+    let build = |sy: f32| -> Vec<Instance> {
+        let mut out = build_vertical_gpu_scene(sy, size);
+        out.push(bordered_rect(
+            184.0, 96.0, 112.0, 32.0, [8.0; 4],
+            [0.18, 0.24, 0.34, 0.92], [0.55, 0.72, 0.95, 1.0], NO_CLIP,
+        ));
+        out
+    };
+    // Up 5 steps, reverse 2 steps, unarmed whole draw (Behind), armed catch-up Whole, live resume.
+    let steps: &[(f32, bool)] = &[
+        (0.0, true), (16.0, true), (32.0, true), (48.0, true), (64.0, true),
+        (80.0, true), (64.0, true), (48.0, true), (48.0, false), (32.0, true), (16.0, true),
+    ];
+    let mut live_rp_blits = 0usize;
+
+    for (idx, &(sy, arm)) in steps.iter().enumerate() {
+        let insts = build(sy);
+        let (rp_px, rp_d, rp_arm, rp_b, rp_p, rp_r) = step_scroll_view(
+            &gpu, &mut rp_ren, &mut rp_dmg, &mut rp_a, &rp_tex, &rp_view, &rp_rb,
+            &insts, idx as u64 + 1, size, clear, OFFSCREEN_FORMAT, false, arm,
+        );
+        let (cp_px, cp_d, _, cp_b, cp_p, cp_r) = step_scroll_view(
+            &gpu, &mut cp_ren, &mut cp_dmg, &mut cp_a, cp_tgt.view.texture(), &cp_tgt.view, &cp_rb,
+            &insts, idx as u64 + 1, size, clear, OFFSCREEN_FORMAT, true, arm,
+        );
+        let want = render_whole(&gpu, &mut fresh, &mut fr_a, &fr_tgt, &insts, clear);
+        assert_eq!(rp_px, want, "step {idx} (sy={sy}): render-pass != whole");
+        assert_eq!(rp_px, cp_px, "step {idx} (sy={sy}): render-pass != copy-path");
+        match idx {
+            3..=7 | 10 => {
+                assert_eq!((rp_d, cp_d), (Ok(KeptDraw::Partial), Ok(KeptDraw::Partial)));
+                assert_eq!((rp_b, cp_b), (rp_arm, rp_arm));
+                assert_eq!((rp_p, rp_r), (Some(ScrollBlitPath::RenderPass), Some(restore::RestorePath::Blit)));
+                assert_eq!((cp_p, cp_r), (Some(ScrollBlitPath::Copy), Some(restore::RestorePath::Copy)));
+                live_rp_blits += 1;
+            }
+            8 => assert_eq!(rp_d, Err("not armed")),
+            9 => {
+                assert_eq!((rp_d, rp_r), (Ok(KeptDraw::Whole), Some(restore::RestorePath::Blit)));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(live_rp_blits, 6);
+}
+
+#[test]
+fn gpu_scroll_blit_render_pass_horizontal_slide_and_mixed_srgb_unorm_view_formats() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    if !gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX) {
+        return;
+    }
+
+    // 1. Horizontal pane slide (dx != 0, both directions) on copy_dst = false.
+    let (size, clear) = ((400u32, 240u32), [0.05, 0.06, 0.08, 1.0]);
+    let build_h = |sw: f32| -> Vec<Instance> {
+        let mut out = vec![
+            rect(0.0, 0.0, 400.0, 240.0, [0.0; 4], clear, NO_CLIP),
+            rect(0.0, 16.0, sw, 208.0, [0.0; 4], [0.09, 0.10, 0.13, 1.0], NO_CLIP),
+            rect(sw, 16.0, 392.0 - sw, 208.0, [8.0; 4], [0.12, 0.14, 0.18, 1.0], NO_CLIP),
+        ];
+        let pane_clip = [sw + 8.0, 24.0, 384.0, 216.0];
+        for row in 0..8usize {
+            for col in 0..5usize {
+                out.push(rect(
+                    sw + 12.0 + col as f32 * 44.0, 28.0 + row as f32 * 22.0, 36.0, 16.0, [3.0; 4],
+                    [0.2 + row as f32 * 0.08, 0.25 + col as f32 * 0.12, 0.55, 1.0], pane_clip,
+                ));
+            }
+        }
+        out
+    };
+    let (mut ren, mut fresh) = (Renderer::new(&gpu.device, OFFSCREEN_FORMAT), Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
+    ren.attach_gpu(&gpu);
+    let (mut atlas, mut fr_a, mut dmg) = (Atlas::new(), Atlas::new(), Damage::default());
+    let (h_tex, h_view, h_rb) = make_no_copy_dst_target(&gpu, size, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, "h-rp");
+    let fr_tgt = offscreen_copy_dst(&gpu, size, "h-fresh");
+    let mut h_blits = 0usize;
+    for (step, &sw) in [80.0f32, 96.0, 112.0, 128.0, 112.0, 96.0].iter().enumerate() {
+        let insts = build_h(sw);
+        let (got, drawn, _, _, path, restore) = step_scroll_view(
+            &gpu, &mut ren, &mut dmg, &mut atlas, &h_tex, &h_view, &h_rb,
+            &insts, step as u64 + 1, size, clear, OFFSCREEN_FORMAT, false, true,
+        );
+        let want = render_whole(&gpu, &mut fresh, &mut fr_a, &fr_tgt, &insts, clear);
+        assert_eq!(got, want, "horizontal slide step {step} mismatch");
+        if step >= 3 {
+            assert_eq!((drawn, path, restore), (Ok(KeptDraw::Partial), Some(ScrollBlitPath::RenderPass), Some(restore::RestorePath::Blit)));
+            h_blits += 1;
+        }
+    }
+    assert_eq!(h_blits, 3);
+
+    // 2. Mixed *Srgb texture / *Unorm view and *Unorm texture / *Srgb view byte-for-byte parity.
+    let msize = (256u32, 192u32);
+    for (tex_fmt, view_fmt) in [
+        (OFFSCREEN_FORMAT_LINEAR, OFFSCREEN_FORMAT),
+        (OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR),
+    ] {
+        let (inc_tex, inc_view, inc_rb) = make_no_copy_dst_target(&gpu, msize, tex_fmt, view_fmt, "mix-inc");
+        let (ref_tex, ref_view, ref_rb) = make_no_copy_dst_target(&gpu, msize, tex_fmt, view_fmt, "mix-ref");
+        let (mut inc_ren, mut ref_ren) = (Renderer::new(&gpu.device, view_fmt), Renderer::new(&gpu.device, view_fmt));
+        inc_ren.attach_gpu(&gpu);
+        let (mut a1, mut a2, mut mdmg) = (Atlas::new(), Atlas::new(), Damage::default());
+        let mut mixed_blits = 0usize;
+        for (step, &sy) in [0.0f32, 16.0, 32.0, 48.0, 32.0].iter().enumerate() {
+            let insts = build_vertical_gpu_scene(sy, msize);
+            let (got, drawn, _, _, path, restore) = step_scroll_view(
+                &gpu, &mut inc_ren, &mut mdmg, &mut a1, &inc_tex, &inc_view, &inc_rb,
+                &insts, step as u64 + 1, msize, clear, tex_fmt, false, true,
+            );
+            ref_ren.set_fade_stops([0.0; 2]);
+            ref_ren.prepare_ui(&gpu.device, &gpu.queue, &mut a2, &insts, msize);
+            let mut renc = gpu.device.create_command_encoder(&Default::default());
+            ref_ren.draw(&mut renc, &ref_view, clear);
+            ref_rb.copy_from(&mut renc, &ref_tex);
+            ref_ren.submit(&gpu.queue, renc);
+            assert_eq!(got, ref_rb.read(&gpu.device), "mixed ({tex_fmt:?}/{view_fmt:?}) step {step} mismatch");
+            if step >= 3 {
+                assert_eq!((drawn, path, restore), (Ok(KeptDraw::Partial), Some(ScrollBlitPath::RenderPass), Some(restore::RestorePath::Blit)));
+                mixed_blits += 1;
+            }
+        }
+        assert_eq!(mixed_blits, 2);
+    }
+}

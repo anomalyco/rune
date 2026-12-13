@@ -103,6 +103,8 @@ pub use damaged::MAX_RECTS;
 pub use damaged::{CopyPlan, CopyRing, CopyRingTarget, ScrollBlit, scroll_blit_fits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use damaged::restore_via_copy as damage_restore_via_copy;
+#[cfg(not(target_arch = "wasm32"))]
+pub use damaged::supports_scroll_blit as damage_supports_scroll_blit;
 pub use damaged::supports_clear;
 pub use draw::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
@@ -373,6 +375,7 @@ macro_rules! def_renderer {
             $vis device_key: DeviceKey,
             $vis is_software_adapter: bool,
             $vis prefer_backdrop_blit: bool,
+            $vis supports_first_instance: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
             $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
@@ -420,6 +423,18 @@ impl Renderer {
     #[inline]
     pub fn set_prefer_backdrop_blit(&mut self, prefer: bool) {
         self.prefer_backdrop_blit = prefer;
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn supports_first_instance(&self) -> bool {
+        self.supports_first_instance
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_supports_first_instance(&mut self, supported: bool) {
+        self.supports_first_instance = supported;
     }
 
     #[doc(hidden)]

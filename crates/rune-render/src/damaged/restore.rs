@@ -13,6 +13,23 @@ pub const fn restore_via_copy(usage: wgpu::TextureUsages, backend: wgpu::Backend
     usage.contains(wgpu::TextureUsages::COPY_DST) && !matches!(backend, wgpu::Backend::Metal)
 }
 
+/// Whether GPU `ScrollBlit` is supported for a target with `usage` and `view_format` on
+/// `backend`: either via direct `copy_texture_to_texture` ([`restore_via_copy`]) or via the
+/// single-pass `textureLoad` render-pass shift (`BACKDROP_BLIT_WGSL`), which requires non-zero
+/// `first_instance` drawing (`supports_first_instance`, i.e. `DownlevelFlags::BASE_VERTEX`)
+/// and a float-sampleable `view_format`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub fn supports_scroll_blit(
+    usage: wgpu::TextureUsages,
+    backend: wgpu::Backend,
+    supports_first_instance: bool,
+    view_format: wgpu::TextureFormat,
+) -> bool {
+    restore_via_copy(usage, backend)
+        || (supports_first_instance && crate::pass::blit::supports_render_pass_blit(view_format))
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestorePath {

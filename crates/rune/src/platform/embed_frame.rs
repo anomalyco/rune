@@ -649,7 +649,12 @@ impl EmbedDamage {
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
         let skip_prefix = renderer.damage_skip_prefix(prefix_proof, &rt.instances);
-        let allow_scroll = copy_dst && crate::render::scroll_blit_fits(target.size, target.format);
+        let allow_scroll = crate::render::damage_supports_scroll_blit(
+            target.usage,
+            gpu.backend(),
+            renderer.supports_first_instance(),
+            renderer.format(),
+        ) && crate::render::scroll_blit_fits(target.size, target.format);
         let planned = self.damage.plan_with_images_inline(
             renderer.last_instances(),
             &rt.instances,

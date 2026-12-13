@@ -15,7 +15,7 @@ use std::time::Duration;
 
 mod blit;
 mod policy;
-pub use self::blit::{Blit, Clear};
+pub use self::blit::{Blit, Clear, OffsetBlit};
 pub use self::policy::{
     LOW_FILL_RATE_UMA_GATE_MIN_BYTES, RetainedDamagePolicy, is_intel_pre_xe_integrated_device_id,
     is_low_fill_rate_uma,

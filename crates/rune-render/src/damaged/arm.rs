@@ -353,10 +353,9 @@ impl Renderer {
 
     /// Arms a validated GPU [`ScrollBlit`] shift paired with culled dirty strip rectangles `rects`.
     ///
-    /// Lazily allocates [`ScrollBack`] only once the retained texture is already `Current`, and
-    /// fails closed (returning `false` without arming partial strips) when `copy_dst` is false,
-    /// `blit` is out of bounds, a custom compositor is active, or the viewport exceeds
-    /// [`SCROLL_BACK_MAX_BYTES`].
+    /// Lazily allocates [`ScrollBack`] (and `OffsetBlit` when `!copy_dst`) only once `Retained`
+    /// is `Current`; fails closed when `!copy_dst` lacks `BASE_VERTEX`, float-sampleable
+    /// `self.format`, or a packable offset, or when `blit` / compositor / size cap disallow it.
     #[allow(clippy::too_many_arguments)]
     pub fn arm_damage_scroll_culled(
         &mut self,
@@ -370,16 +369,18 @@ impl Renderer {
         format: wgpu::TextureFormat,
         copy_dst: bool,
     ) -> bool {
-        if !copy_dst
-            || !supports_clear(clear)
+        let needs_blit = !copy_dst;
+        if !supports_clear(clear)
             || size.0 == 0
             || size.1 == 0
             || !blit.is_valid_for(size)
             || RetainedSpec::logical_bytes_for(size, format) > SCROLL_BACK_MAX_BYTES
+            || (needs_blit
+                && (!self.supports_first_instance
+                    || !crate::pass::blit::supports_render_pass_blit(self.format)
+                    || blit.pack_render_pass_offset().is_none()))
+            || lock(&self.damage).slots != Slots::Off
         {
-            return false;
-        }
-        if lock(&self.damage).slots != Slots::Off {
             return false;
         }
         self.arm_damage_culled_inner(
@@ -393,20 +394,9 @@ impl Renderer {
                 d.scroll_blit = None;
                 false
             } else {
-                if let Some((r, true)) = d.retained.as_allocated_mut() {
-                    let needs_alloc = r
-                        .scroll_back
-                        .as_ref()
-                        .is_none_or(|b| !b.matches(size, format));
-                    if needs_alloc {
-                        retired_scroll = r.scroll_back.replace(ScrollBack::allocate(
-                            device,
-                            size,
-                            format,
-                            self.format,
-                        ));
-                    }
-                }
+                retired_scroll = scroll_blit::ensure_scroll_back(
+                    &mut d, device, size, format, self.format, needs_blit,
+                );
                 d.scroll_blit = Some(blit);
                 true
             }
