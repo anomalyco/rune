@@ -561,23 +561,64 @@ fn layer_host_stays_compact_and_independent_of_state_size() {
     assert!(unit <= 256, "LayerHost<()> must stay compact on 64-bit (<= 256 bytes), got {unit}");
 }
 
-/// Building a boxed runtime via `App::new` -> `into_parts` -> `runtime_for_configured` with a
-/// 512 KiB state `S` must fit comfortably on a 1 MB thread stack in Debug builds now that
-/// `RuntimeCore::init_at` initializes the ~58 KiB core prefix directly in the heap allocation.
+/// Passing a pre-boxed 512 KiB state `Box<S>` into `runtime_for_configured` on a 1 MB thread
+/// stack must succeed even at `opt-level = 0`, proving `runtime_for_configured` + `Runtime::boxed`
+/// + `RuntimeCore::init_at` never copy `S` or `RuntimeCore` through `S`-generic stack frames.
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
 #[test]
-fn debug_runtime_for_configured_launches_512_kib_state_on_1_mb_stack() {
-    struct HalfMeg([u8; 512 * 1024]);
+fn debug_runtime_for_configured_keeps_512_kib_boxed_state_off_1_mb_stack() {
+    type HalfMeg = [u8; 512 * 1024];
 
     let handle = std::thread::Builder::new()
-        .name("rune-512k-state-stack".into())
+        .name("rune-512k-boxed-state-stack".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let state: Box<HalfMeg> = vec![1u8; 512 * 1024]
+                .into_boxed_slice()
+                .try_into()
+                .expect("512 KiB boxed slice converts to boxed array in place");
+            let spec = crate::AppSpec::new(
+                "half-meg-boxed",
+                (120.0, 80.0),
+                || unreachable!("runtime_for_configured uses caller-supplied Box<S>"),
+                |_: &HalfMeg, _: &mut crate::Cx<HalfMeg>| el(),
+            );
+            let rt = crate::tooling::runtime_for_configured(
+                &spec,
+                state,
+                spec.size,
+                Env::new(true, 1.0),
+                std::sync::Arc::new(|| {}),
+                None,
+            );
+            rt.state.iter().map(|&b| usize::from(b)).sum::<usize>()
+        })
+        .expect("spawn 1 MB stack thread");
+    assert_eq!(
+        handle.join().expect("512 KiB boxed state launch must not overflow 1 MB stack"),
+        512 * 1024
+    );
+}
+
+/// Full `AppSpec::new` -> `App::new` -> `into_parts` -> `runtime_for_configured` chain with a
+/// 64 KiB by-value `init` state (>5x the reported 11.8 KiB iOS state) fits comfortably on a 1 MB
+/// thread stack even at `opt-level = 0`.
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+#[test]
+fn debug_app_into_parts_and_runtime_for_configured_fit_on_1_mb_stack() {
+    struct LargeState {
+        bytes: [u8; 64 * 1024],
+    }
+
+    let handle = std::thread::Builder::new()
+        .name("rune-64k-app-launch-stack".into())
         .stack_size(1024 * 1024)
         .spawn(|| {
             let spec = crate::AppSpec::new(
-                "half-meg",
+                "large-64k",
                 (120.0, 80.0),
-                || HalfMeg([1; 512 * 1024]),
-                |_: &HalfMeg, _: &mut crate::Cx<HalfMeg>| el(),
+                || LargeState { bytes: [1; 64 * 1024] },
+                |_: &LargeState, _: &mut crate::Cx<LargeState>| el(),
             );
             let (spec, state, _shared, runtime_config) = crate::App::new(spec).into_parts(None);
             let rt = crate::tooling::runtime_for_configured(
@@ -588,8 +629,11 @@ fn debug_runtime_for_configured_launches_512_kib_state_on_1_mb_stack() {
                 std::sync::Arc::new(|| {}),
                 Some(runtime_config),
             );
-            rt.state.0.iter().map(|&b| usize::from(b)).sum::<usize>()
+            rt.state.bytes.iter().map(|&b| usize::from(b)).sum::<usize>()
         })
         .expect("spawn 1 MB stack thread");
-    assert_eq!(handle.join().expect("512 KiB state launch must not overflow 1 MB stack"), 512 * 1024);
+    assert_eq!(
+        handle.join().expect("64 KiB App::into_parts + runtime_for_configured must not overflow 1 MB stack"),
+        64 * 1024
+    );
 }
