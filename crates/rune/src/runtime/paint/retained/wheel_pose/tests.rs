@@ -824,3 +824,102 @@ fn continuous_pose_blocker_gates_all_lazy_pose_arm_sites_and_arm_and_draw_predic
     assert!(!rt.core().wants_pending_pose_arm());
     rt.present_shutdown();
 }
+
+#[test]
+fn paced_loop_transient_tracks_and_disjoint_chrome_allow_pose_only_and_preserve_yield() {
+    use crate::render::{DropShadowEntry, LayerDropShadowDraw, LayerMaskDraw};
+    use crate::runtime::AnimSource;
+
+    let (mut rt, _, _, _) = make_hud_scroll_runtime();
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("initial retained scrollport must arm PoseOnly");
+
+    // 1. Paced 30 Hz `AnimSource::LOOP` between `loop_wake` ticks does NOT block lazy arming or
+    //    `PoseOnly` (including during active `WheelEase` glides).
+    let next_tick = rt.core().clock + 1.0 / 30.0;
+    rt.core_mut().ambient = Some(1.0 / 30.0);
+    rt.core_mut().motion.arm_loop_wake(next_tick, next_tick);
+    rt.core_mut().motion.add_anim_sources(AnimSource::LOOP);
+    rt.core_mut().animating = true;
+    assert!(
+        !rt.core().has_continuous_pose_blocker(),
+        "paced 30 Hz AnimSource::LOOP must not act as a continuous pose blocker"
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, -72.0)
+            .at(100.0, 100.0)
+            .precise(false)
+            .notch(true),
+    );
+    assert_eq!(
+        rt.core().can_pose_only_frame(),
+        Ok(()),
+        "paced 30 Hz AnimSource::LOOP between loop_wake ticks must admit PoseOnly"
+    );
+
+    // 2. Transient `AnimSource::TRACKS` does NOT permanently kill lazy arming, while still gating
+    //    that individual frame back to `Full`.
+    rt.core_mut().motion.add_anim_sources(AnimSource::TRACKS);
+    assert!(
+        !rt.core().has_continuous_pose_blocker(),
+        "transient AnimSource::TRACKS must not block lazy pose arming"
+    );
+    assert_eq!(
+        rt.core().can_pose_only_frame(),
+        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
+        "transient AnimSource::TRACKS must still fail closed on that frame"
+    );
+    let cleared = rt.core().motion.anim_sources() & !AnimSource::TRACKS;
+    rt.core_mut().motion.set_anim_sources(cleared);
+
+    // 3. Stationary chrome `LayerMaskDraw` & `LayerDropShadowDraw` strictly disjoint from the
+    //    scrollport scissor (`[10, 22, 210, 182]`) coexist with `PoseOnly`; overlapping masks fail closed.
+    let disjoint_mask = LayerMaskDraw::new(0, [0.0, 0.0, 240.0, 18.0], 0.0, &[(0.0, 0.0), (1.0, 1.0)]);
+    let disjoint_shadow = LayerDropShadowDraw::new(
+        0,
+        [0.0, 0.0, 240.0, 12.0],
+        &[DropShadowEntry {
+            offset_px: [0.0, 0.0],
+            sigma_px: 1.0,
+            color: [0.0, 0.0, 0.0, 0.5],
+        }],
+    )
+    .expect("drop shadow");
+    rt.core_mut().paint.layer_masks.push(disjoint_mask);
+    rt.core_mut().paint.layer_drop_shadows.push(disjoint_shadow);
+    assert!(!rt.core().has_continuous_pose_blocker());
+    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+
+    let overlap_mask = LayerMaskDraw::new(0, [0.0, 30.0, 80.0, 40.0], 0.0, &[(0.0, 0.0), (1.0, 1.0)]);
+    rt.core_mut().paint.layer_masks.push(overlap_mask);
+    assert!(rt.core().has_continuous_pose_blocker());
+    assert_eq!(
+        rt.core().can_pose_only_frame(),
+        Err(PoseRejectReason::CompositorOrEffectPass)
+    );
+    rt.core_mut().paint.layer_masks.clear();
+    rt.core_mut().paint.layer_drop_shadows.clear();
+
+    // 4. When a non-mutating 30 Hz `loop_wake` tick legitimately comes due on 1 out of 5 frames,
+    //    disarming uses `DisarmAndRearm` WITHOUT burning `consecutive_zero_pose_arms` or clearing
+    //    `lazy_pose_arm`.
+    rt.core_mut().clock = next_tick + 0.001;
+    let due_preflight = rt.core().can_pose_only_frame();
+    assert_eq!(due_preflight, Err(PoseRejectReason::UnrelatedDirtyOrCommit));
+    rt.core_mut()
+        .record_pose_gate_rejection(false, false, due_preflight, false, false);
+    {
+        let bridge = rt.core().paint.present.as_deref().unwrap();
+        assert_eq!(
+            bridge.consecutive_zero_pose_arms(),
+            0,
+            "transient non-mutating 30 Hz loop_wake tick must not increment consecutive_zero_pose_arms"
+        );
+        assert!(
+            bridge.wants_lazy_pose_arm(),
+            "transient non-mutating 30 Hz loop_wake tick must keep lazy_pose_arm intact"
+        );
+    }
+    rt.present_shutdown();
+}

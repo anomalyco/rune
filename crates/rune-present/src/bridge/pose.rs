@@ -112,6 +112,22 @@ impl PresentBridge {
         }
     }
 
+    #[inline]
+    fn note_transient_wake_arm_disarmed(&mut self) {
+        if let PoseArmYield::ArmedUnproven {
+            prior_zero_yield_arms,
+        } = self.pose_arm_yield
+        {
+            self.pose_arm_yield = if prior_zero_yield_arms == 0 {
+                PoseArmYield::Healthy
+            } else {
+                PoseArmYield::ZeroYieldStreak {
+                    consecutive_zero_pose_arms: prior_zero_yield_arms,
+                }
+            };
+        }
+    }
+
     /// Requests lazy GPU pose arming on the next commit because an actual wheel/trackpad scroll
     /// gesture targeted an eligible unarmed retained viewport.
     #[inline]
@@ -429,6 +445,28 @@ impl PresentBridge {
         authoritative_offset: Option<Vec2>,
         residual_delta: Vec2,
     ) -> PoseFastPathEffect {
+        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, true)
+    }
+
+    /// Like [`Self::invalidate_pose`], without incrementing [`Self::consecutive_zero_pose_arms`]
+    /// or clearing `lazy_pose_arm` when a transient paced wake (such as a non-mutating 30 Hz
+    /// `loop_wake` tick) legitimately preempted an armed frame.
+    pub fn invalidate_pose_transient_wake(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        residual_delta: Vec2,
+    ) -> PoseFastPathEffect {
+        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, false)
+    }
+
+    fn invalidate_pose_inner(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        residual_delta: Vec2,
+        count_zero_yield: bool,
+    ) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
         let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(
@@ -441,7 +479,11 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         );
         if was_armed_or_pending {
-            self.note_zero_yield_arm_disarmed();
+            if count_zero_yield {
+                self.note_zero_yield_arm_disarmed();
+            } else {
+                self.note_transient_wake_arm_disarmed();
+            }
         }
         if let PoseFastPathEffect::RetireEncodedPose {
             encoded_frame_id, ..

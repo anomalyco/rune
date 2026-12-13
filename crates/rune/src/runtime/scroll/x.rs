@@ -566,6 +566,8 @@ impl RuntimeCore {
                 rune_motion::Vec2::new(delta as f32, 0.0),
                 moved,
             );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 

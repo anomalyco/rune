@@ -80,7 +80,7 @@ impl RuntimeCore {
             {
                 return Err(PoseRejectReason::NoArmedLayer);
             }
-            let can_lazy_arm = !self.has_continuous_pose_blocker()
+            let can_lazy_arm = !self.has_continuous_pose_blocker_for(Some(viewport_id))
                 && bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && self.viewport_allows_lazy_pose_arm(viewport_id, new_offset, &bridge.contents[0]);
@@ -311,7 +311,7 @@ impl RuntimeCore {
     /// without swallowing commits, input, live updates, effects, native surfaces, or overlays.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> {
-        self.can_pose_only_frame_inner(false)
+        self.can_pose_only_frame_with_options(false, false)
     }
 
     /// Like [`Self::can_pose_only_frame`], also admitting a single armed touch-coasting fling
@@ -319,10 +319,14 @@ impl RuntimeCore {
     /// [`Self::step_retained_pose_only_with_coast`].
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn can_pose_only_frame_with_touch_coast(&self) -> Result<(), PoseRejectReason> {
-        self.can_pose_only_frame_inner(true)
+        self.can_pose_only_frame_with_options(true, false)
     }
 
-    fn can_pose_only_frame_inner(&self, allow_touch_coast: bool) -> Result<(), PoseRejectReason> {
+    pub(super) fn can_pose_only_frame_with_options(
+        &self,
+        allow_touch_coast: bool,
+        ignore_frame_poll_due: bool,
+    ) -> Result<(), PoseRejectReason> {
         let Some(bridge) = self.paint.present.as_deref() else {
             return Err(PoseRejectReason::NoArmedLayer);
         };
@@ -383,19 +387,19 @@ impl RuntimeCore {
                 .caret_blink
                 .due()
                 .is_some_and(|(_, due)| due <= now_clock);
+        let frame_poll_due = !ignore_frame_poll_due
+            && self
+                .frame
+                .next_wake_deadline(self.clock)
+                .is_some_and(|due| due <= now_clock);
+        let other_poll_due = self
+            .non_frame_poll_wake_deadline()
+            .is_some_and(|due| due <= now_clock);
         let timer_or_loop_due = caret_blink_due
             || self.motion.loop_wake().is_some_and(|w| w.0 <= now_clock)
-            || self
-                .poll_wake_deadline()
-                .is_some_and(|due| due <= now_clock);
-        let retained_range = if self.tree.has_versioned_shapes() {
-            bridge
-                .armed_pose_layer()
-                .and_then(|armed| self.tree.node_index.get(&armed.root_node).copied())
-                .map(|root| root..self.tree.subtree_end(root) + 1)
-        } else {
-            None
-        };
+            || frame_poll_due
+            || other_poll_due;
+        let retained_range = self.armed_retained_node_range();
         if self.needs_commit()
             || self.has_pending_input()
             || self.live_pending()
@@ -412,8 +416,7 @@ impl RuntimeCore {
         }
         if !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
-            || !self.paint.layer_masks.is_empty()
-            || !self.paint.layer_drop_shadows.is_empty()
+            || !self.pose_chrome_effect_rects_clear(None)
             || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
             || !self.images.dirty_images().is_none()
@@ -421,7 +424,13 @@ impl RuntimeCore {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
         if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose {
-            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+            let sources = self.motion.anim_sources();
+            let only_exempt_paced = sources != 0
+                && self.paced_loops_exempt_for_pose_frame(now_clock)
+                && (sources & !super::wheel_pose::PACED_LOOP_ANIM_SOURCES) == 0;
+            if !only_exempt_paced {
+                return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+            }
         }
         Ok(())
     }
