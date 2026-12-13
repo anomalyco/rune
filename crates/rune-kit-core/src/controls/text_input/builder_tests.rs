@@ -790,3 +790,71 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
     assert!(rt.state.ti.focused);
     assert_eq!(rt.state.ti.anchor, rt.state.ti.focus, "declined press moves caret");
 }
+
+#[test]
+fn text_input_and_text_area_forward_multi_caret_click_and_default_off() {
+    struct Doc {
+        ti: TextEdit,
+        ta: TextEdit,
+        enabled: bool,
+    }
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
+        let k = Kit::neutral(true);
+        let mut ti = TextInput::new(&s.ti).on_edit(|s: &mut Doc| &mut s.ti);
+        let mut ta = TextArea::new(&s.ta).rows(3).on_edit(|s: &mut Doc| &mut s.ta);
+        if s.enabled {
+            ti = ti.multi_caret_click(true);
+            ta = ta.multi_caret_click(rune::MultiCaretClick::Primary);
+        }
+        col()
+            .size(340.0, 200.0)
+            .gap(8.0)
+            .child(ti.build(&k).key("ti"))
+            .child(ta.build(&k).key("ta"))
+    }
+
+    let mut rt = Runtime::new(
+        Doc {
+            ti: TextEdit::new("alpha beta gamma"),
+            ta: TextEdit::new("line one\nline two\nline three"),
+            enabled: false,
+        },
+        view,
+        (340.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_key_platform(rune::KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    let ctrl = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let click_at = |rt: &mut Runtime<Doc>, suffix: &str, dx: f32, dy: f32, mods: Mods| {
+        let r = find_path(rt, suffix).rect;
+        let (x, y) = (r[0] + dx, r[1] + dy);
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0);
+    };
+
+    // Default Off on both TextInput and TextArea.
+    click_at(&mut rt, "/ti/value/input", 2.0, 10.0, Mods::default());
+    click_at(&mut rt, "/ti/value/input", 70.0, 10.0, ctrl);
+    assert_eq!(rt.state.ti.carets().len(), 1);
+    click_at(&mut rt, "/ta/input", 4.0, 6.0, Mods::default());
+    click_at(&mut rt, "/ta/input", 48.0, 42.0, ctrl);
+    assert_eq!(rt.state.ta.carets().len(), 1);
+
+    // Enabled via `.multi_caret_click(...)` on both.
+    rt.update(|s, _| {
+        s.enabled = true;
+        s.ti.set_caret(0);
+        s.ta.set_caret(0);
+    });
+    rt.frame(1.0);
+    click_at(&mut rt, "/ti/value/input", 70.0, 10.0, ctrl);
+    assert_eq!(rt.state.ti.carets().len(), 2);
+    click_at(&mut rt, "/ta/input", 48.0, 42.0, ctrl);
+    assert_eq!(rt.state.ta.carets().len(), 2);
+}

@@ -110,6 +110,12 @@ impl EditActs {
         self.visual.push(Box::new(f));
     }
 
+    /// Queues [`El::multi_caret_click`] as a visual/configuration modifier.
+    pub fn multi_caret_click(&mut self, mode: impl Into<rune::MultiCaretClick>) {
+        let mode = mode.into();
+        self.visual(move |e| e.multi_caret_click(mode));
+    }
+
     edit_act_methods! {
         [fn S] edit => on_edit (f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static);
         [fn S] edit_opt => on_edit_opt (f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static);
@@ -351,6 +357,13 @@ impl TextField {
         let p = placeholder.into();
         self.input = self.input.placeholder(p.clone(), color);
         self.placeholder = p;
+        self
+    }
+
+    /// Configures modifier+click additive multi-caret placement and dragging
+    /// ([`El::multi_caret_click`]). Defaults to [`rune::MultiCaretClick::Off`].
+    pub fn multi_caret_click(mut self, mode: impl Into<rune::MultiCaretClick>) -> Self {
+        self.edits.multi_caret_click(mode);
         self
     }
 

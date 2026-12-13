@@ -44,7 +44,7 @@ use std::panic::Location;
 use rune::{
     BoolHandler, CaretStyle, ClipboardContent, Color, EditLens, FieldMenuBuildHandler, FieldMenuContext,
     FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPress, InputPressHandler, KeyEvent, KeyHandler,
-    PointerHandler, PointerPress, PopupMenu, TextEdit, Tx, TxHandler,
+    MultiCaretClick, PointerHandler, PointerPress, PopupMenu, TextEdit, Tx, TxHandler,
 };
 
 use self::highlight::HighlightSource;
@@ -84,7 +84,7 @@ pub(super) const PAD_X: f32 = 10.0;
 ///   auto-closing is opt-in ([`Self::auto_close_pairs`]).
 /// - Unwrapped lines with horizontal scrolling ([`Self::wrap`] defaults to `false`).
 /// - 4-space indentation with `Tab`/`Shift+Tab` indent/outdent and auto-indent on `Enter`.
-/// - Line-based `Home`/`End` on ([`Self::line_home_end`]), spellcheck off, and double-click trailing whitespace off on Windows ([`Self::trailing_space_on_double_click`]).
+/// - Line-based `Home`/`End` on ([`Self::line_home_end`]), spellcheck off, double-click trailing whitespace off on Windows ([`Self::trailing_space_on_double_click`]), and additive multi-caret click on ([`Self::multi_caret_click`], defaulting to [`MultiCaretClick::Primary`]).
 pub struct CodeEditor {
     pub(super) edit: TextEdit,
     pub(super) surface: CodeSurfaceOpts,
@@ -105,6 +105,7 @@ pub struct CodeEditor {
     pub(super) reveal_caret_on_focus: bool,
     pub(super) spellcheck: bool,
     pub(super) trailing_space_on_double_click: bool,
+    pub(super) multi_caret_click: MultiCaretClick,
     pub(super) invalid: bool,
     pub(super) read_only: bool,
     pub(super) state: State,
@@ -151,6 +152,7 @@ impl CodeEditor {
             reveal_caret_on_focus: false,
             spellcheck: false,
             trailing_space_on_double_click: false,
+            multi_caret_click: MultiCaretClick::Primary,
             invalid: false,
             read_only: false,
             state: State::Rest,
@@ -255,6 +257,14 @@ impl CodeEditor {
     /// Defaults to `false` for code.
     pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
         self.trailing_space_on_double_click = on;
+        self
+    }
+
+    /// Configures modifier+click additive multi-caret placement and dragging
+    /// ([`El::multi_caret_click`](rune::El::multi_caret_click)). Defaults to
+    /// [`MultiCaretClick::Primary`] (`⌘+click` on macOS, `Ctrl+click` elsewhere).
+    pub fn multi_caret_click(mut self, mode: impl Into<MultiCaretClick>) -> Self {
+        self.multi_caret_click = mode.into();
         self
     }
 

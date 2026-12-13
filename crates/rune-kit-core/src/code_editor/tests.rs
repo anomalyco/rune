@@ -857,3 +857,69 @@ fn code_editor_span_cache_shares_rc_str_with_syntax_cache_and_caches_over_max_so
     .join()
     .unwrap();
 }
+
+#[test]
+fn code_editor_defaults_multi_caret_click_primary_and_allows_override() {
+    struct S {
+        code: TextEdit,
+        override_mode: Option<rune::MultiCaretClick>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut ed = CodeEditor::new(&s.code)
+            .label("Code")
+            .width(Some(320.0))
+            .rows(4)
+            .on_edit(|s: &mut S| &mut s.code);
+        if let Some(mode) = s.override_mode {
+            ed = ed.multi_caret_click(mode);
+        }
+        col().padding(8.0).child(ed.build(&k))
+    }
+
+    let mut rt = Runtime::new(
+        S { code: TextEdit::new("let a = 1;\nlet b = 2;\nlet c = 3;"), override_mode: None },
+        view,
+        (360.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_key_platform(rune::KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    let click_at = |rt: &mut Runtime<S>, dx: f32, dy: f32, mods: Mods| {
+        let r = find(rt, "input").expect("input element").rect;
+        let (x, y) = (r[0] + dx, r[1] + dy);
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0);
+    };
+    let ctrl = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    // Default CodeEditor::new uses MultiCaretClick::Primary.
+    click_at(&mut rt, 4.0, 6.0, Mods::default());
+    assert_eq!(rt.state.code.carets().len(), 1);
+    click_at(&mut rt, 56.0, 42.0, ctrl);
+    assert_eq!(rt.state.code.carets().len(), 2, "CodeEditor defaults to MultiCaretClick::Primary");
+
+    // Explicit Off disables additive click.
+    rt.update(|s, _| {
+        s.override_mode = Some(rune::MultiCaretClick::Off);
+        s.code.set_caret(0);
+    });
+    rt.frame(1.0);
+    click_at(&mut rt, 56.0, 42.0, ctrl);
+    assert_eq!(rt.state.code.carets().len(), 1, "CodeEditor::multi_caret_click(Off) disables additive click");
+
+    // Explicit Alt switches to Alt+click.
+    rt.update(|s, _| {
+        s.override_mode = Some(rune::MultiCaretClick::Alt);
+        s.code.set_caret(0);
+    });
+    rt.frame(1.0);
+    click_at(&mut rt, 56.0, 42.0, alt);
+    assert_eq!(rt.state.code.carets().len(), 2, "CodeEditor::multi_caret_click(Alt) enables Alt+click");
+}

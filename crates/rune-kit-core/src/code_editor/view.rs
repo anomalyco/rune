@@ -189,6 +189,7 @@ impl CodeEditor {
             .spellcheck(self.spellcheck)
             .text_substitutions(rune::TextSubstitutions::NONE)
             .trailing_space_on_double_click(self.trailing_space_on_double_click)
+            .multi_caret_click(self.multi_caret_click)
             .invalid(self.invalid)
             .read_only(self.read_only);
         field = name_field(

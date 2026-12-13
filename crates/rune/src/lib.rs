@@ -122,6 +122,7 @@ pub use edit::{
     Mods, ParagraphInfo, QuoteStyle, RichStyle, SecretInput, SecretString, SecretVisibility,
     TextEdit, TextReplacement, TextSubstitutions,
 };
+pub use el::MultiCaretClick;
 #[doc(hidden)]
 pub use el::PathBind;
 pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
