@@ -488,19 +488,25 @@ impl Gpu {
         }
     }
 
-    /// Builds a `wgpu::InstanceDescriptor` for `backends`. When `allow_noncompliant` is true,
-    /// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan drivers reporting conformance
-    /// version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple silicon Linux) are enumerated.
+    /// Builds a `wgpu::InstanceDescriptor` for `backends`. Strips `VALIDATION_INDIRECT_CALL`
+    /// everywhere and `DEBUG` on Android by default (before honoring `WGPU_*` environment
+    /// overrides via [`wgpu::InstanceFlags::with_env`]) so Android debug APKs do not enable
+    /// `VK_EXT_debug_utils` and crash in drivers' `vkSetDebugUtilsObjectNameEXT` (#6788). When
+    /// `allow_noncompliant` is true, `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan
+    /// drivers reporting conformance version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple
+    /// silicon Linux) are enumerated.
     fn instance_descriptor(
         backends: wgpu::Backends,
         allow_noncompliant: bool,
     ) -> wgpu::InstanceDescriptor {
         let mut descriptor = policy::base_instance_descriptor(backends);
         descriptor.backends = backends;
-        descriptor.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
-        if allow_noncompliant {
-            descriptor.flags.insert(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
-        }
+        descriptor.flags = policy::resolve_instance_flags(
+            descriptor.flags,
+            cfg!(target_os = "android"),
+            allow_noncompliant,
+            wgpu::InstanceFlags::with_env,
+        );
         // An HWND's DXGI swapchain is opaque only; DirectComposition composites alpha on every GPU.
         // Honour `WGPU_DX12_PRESENTATION_SYSTEM` (`hwnd` enables RenderDoc and Wine/Proton).
         descriptor.backend_options.dx12.presentation_system = Self::dx12_swapchain_kind();
