@@ -473,7 +473,12 @@ impl RuntimeCore {
                 .chain(self.selection_ranges().into_iter().map(|r| r.0))
                 .chain(self.mark_ranges().into_iter().map(|r| r.0))
             {
-                self.motion.wrap_glides.remove(&self.tree.nodes[i].id);
+                let id = self.tree.nodes[i].id;
+                if self.motion.wrap_glides.remove(&id).is_some() {
+                    self.tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    self.paint.record_moved([id]);
+                    wrapped = true;
+                }
             }
         }
         let Self { motion, tree, scene, text, commit, paint, .. } = self;

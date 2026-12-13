@@ -19,10 +19,15 @@ impl Node {
     /// Keep one eligibility check for saving, starting and retaining a glide.
     /// Decorated and interactive runs need their real line boxes at every width.
     pub(in crate::runtime) fn glide_layout(&self) -> Option<&Rc<Layout<Ink>>> {
-        if !self.has_text() || !self.vis.glide_wrap || self.input.is_some() || self.run_layout.is_some() { return None; }
+        if !self.vis.glide_wrap || !self.vis.reflow_motion || !self.has_text()
+            || self.input.is_some() || self.run_layout.is_some() || self.elided.is_some()
+        {
+            return None;
+        }
         let t = self.text_spec()?;
         let c = &t.cold;
         if !t.wrap || t.content_str().is_empty() || t.align != Align::Start || t.justify || t.redacted || t.truncate || t.max_lines != 0
+            || c.align_y != Align::Start || !c.helps.is_empty() || !c.blocks.is_empty()
             || !t.spans.is_empty() || !c.links.is_empty() || !c.pills.is_empty() || !c.highlights.is_empty()
             || !c.span_boxes.is_empty() || !c.span_styles.is_empty() || !c.text_decorations.is_empty()
             || !c.double_strikes.is_empty() || !c.double_underlines.is_empty() || !c.overlines.is_empty()

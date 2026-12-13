@@ -25,12 +25,17 @@ impl RuntimeCore {
         let growing = clip[3] < leaf.y1 && n.glide_layout().is_some()
             && n.parent().is_some_and(|p| {
                 let Some(edge) = self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom else { return false };
-                if (edge - clip[3]).abs() <= 1.0 { return true; }
+                // The card mask allows one extra pixel for its border. Include
+                // the half-pixel tolerance used to clamp the presented edge.
+                let clips_at = |bottom: f32| (bottom - clip[3]).abs() <= 1.5;
+                if clips_at(edge) { return true; }
                 let mut parent = Some(p);
                 while let Some(j) = parent {
                     let a = &self.tree.nodes[j];
-                    if let Some([inset, _]) = a.vis.growth_card {
-                        return (edge - inset * tk * s - clip[3]).abs() <= 1.0;
+                    if let Some([inset, _]) = a.vis.growth_card
+                        && clips_at(edge - inset * self.paint.drawn_scale_at(j) * s)
+                    {
+                        return true;
                     }
                     parent = a.parent();
                 }
