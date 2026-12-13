@@ -391,7 +391,7 @@ impl El {
     }
 
     /// Like [`Self::shape_between`], with a keyed pose that springs to `goal`. `mix` interpolates
-    /// two poses at the supplied progress; `build` draws that pose against the current frames.
+    /// two poses. `build` receives `Some(&pose)` in flight and `None` at rest to draw the exact goal.
     /// Reversals preserve velocity. A new destination starts from the in-flight pose.
     pub fn shape_between_morph<const N: usize, T: 'static + PartialEq>(
         mut self,
@@ -399,7 +399,7 @@ impl El {
         goal: T,
         spring: crate::Spring,
         mix: fn(&T, &T, f32) -> T,
-        build: impl Fn(Option<[[f32; 4]; N]>, &T, Shape) -> Shape + 'static,
+        build: impl Fn(Option<[[f32; 4]; N]>, Option<&T>, Shape) -> Shape + 'static,
     ) -> Self {
         let cold = self.vis.cold_mut();
         cold.shape = None;

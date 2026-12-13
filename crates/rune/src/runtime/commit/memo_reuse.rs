@@ -301,6 +301,11 @@ fn reuse_flattened_slice(
         if old.is_moved_stub() || old.path.is_empty() || !taffy.can_reuse(old.id.0, old.taffy) {
             return None;
         }
+        // Rebasing clones the old nodes. Mount fresh links rather than sharing their poses
+        // with the old path (which may still be painting an exit).
+        if !same_path && old.vis.shape_builder.as_ref().is_some_and(|b| b.link().is_some()) {
+            return None;
+        }
         // `sync_focus` (`input/focus/set.rs`) can promote an already-mounted input to secure in
         // place without updating `FlattenedMemo::flags`; re-check inline whenever the slice holds
         // any input so dynamically promoted secure inputs never pass reuse.

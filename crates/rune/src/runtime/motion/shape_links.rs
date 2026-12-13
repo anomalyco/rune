@@ -2,21 +2,30 @@ use super::*;
 
 impl RuntimeCore {
     pub(in crate::runtime) fn retarget_shape(&mut self, n: &Node, old: Option<usize>, quiet: bool) {
-        let Some(link) = n.vis.shape_builder.as_ref().and_then(|b| b.link.as_ref()) else { return };
-        let Some(morph) = link.morph() else { return };
+        let Some(link) = n.vis.shape_builder.as_ref().and_then(|b| b.link()) else { return };
         let id = n.id;
-        let prev = old.and_then(|i| self.tree.nodes[i].vis.shape_builder.as_ref())
-            .and_then(|b| b.link.as_ref()).and_then(|l| l.morph());
-        let Some(prev) = prev.filter(|_| !quiet && !self.reduced_motion) else {
-            if self.scene.store().has(id, P_SHAPE_MIX) { self.scene.snap(id, P_SHAPE_MIX, 1.0); }
-            return;
-        };
-        let t = self.scene.get(id, P_SHAPE_MIX).unwrap_or(1.0);
-        if let Some((start, sign)) = morph.retarget(prev, t) {
-            let v = self.scene.store().velocity(id, P_SHAPE_MIX).unwrap_or(0.0);
-            self.scene.snap(id, P_SHAPE_MIX, start);
-            self.scene.animate_with_velocity(id, P_SHAPE_MIX, 1.0, v * sign, morph.spring());
+        let animate = !quiet && !self.reduced_motion;
+        let prev = old.and_then(|i| self.tree.nodes[i].vis.shape_builder.as_ref()?.link());
+        if let Some(prev) = prev {
+            let t = animate.then(|| self.scene.get(id, P_SHAPE_MIX).unwrap_or(1.0));
+            if let Some((start, sign, spring)) = link.retarget(prev, t) {
+                let v = self.scene.store().velocity(id, P_SHAPE_MIX).unwrap_or(0.0);
+                self.scene.snap(id, P_SHAPE_MIX, start);
+                self.scene.animate_with_velocity(id, P_SHAPE_MIX, 1.0, v * sign, spring);
+            }
         }
+        // A moved memo already owns its source even when the previous slot is a stub.
+        // Peek can resolve this node before the next frame projects the anchors.
+        if animate && link.active() {
+            link.sync(self.shape_progress(id));
+        } else {
+            if self.scene.store().is_animating(id, P_SHAPE_MIX) { self.scene.snap(id, P_SHAPE_MIX, 1.0); }
+            link.sync(None);
+        }
+    }
+
+    fn shape_progress(&self, id: NodeId) -> Option<f32> {
+        if self.scene.store().is_animating(id, P_SHAPE_MIX) { self.scene.get(id, P_SHAPE_MIX) } else { None }
     }
 
     /// Use the scene's just-sampled local geometry, independent of paint order.
@@ -25,7 +34,10 @@ impl RuntimeCore {
         let mut path = String::new();
         for &i in &self.tree.versioned_shape_nodes {
             let Some(n) = self.tree.nodes.get(i) else { continue };
-            let Some(link) = n.vis.shape_builder.as_ref().and_then(|b| b.link.as_ref()) else { continue };
+            let Some(link) = n.vis.shape_builder.as_ref().and_then(|b| b.link()) else { continue };
+            if link.active() {
+                link.sync(self.shape_progress(n.id));
+            }
             let Some(parent) = n.parent() else { continue };
             let Some(canvas) = self.scene.presented(n.id) else { continue };
             let mut frame = |key: &str| {
@@ -44,10 +56,7 @@ impl RuntimeCore {
                     p.rect.h * k,
                 ])
             };
-            let t = link.morph()
-                .filter(|m| m.active() && self.scene.store().is_animating(n.id, P_SHAPE_MIX))
-                .and_then(|_| self.scene.get(n.id, P_SHAPE_MIX));
-            link.update(t, &mut frame);
+            link.update(&mut frame);
         }
     }
 }

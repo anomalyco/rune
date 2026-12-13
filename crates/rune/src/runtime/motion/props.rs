@@ -123,13 +123,14 @@ pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(92, PropClass::Shape),
     Prop::custom(93, PropClass::Shape),
 ];
-/// Whether a shadow colour or geometry spring, icon turn/progress, conic angle, or dash phase is moving node `id`.
+/// Whether a shadow colour or geometry spring, icon turn/progress, linked pose, conic angle, or dash phase is moving node `id`.
 pub(in crate::runtime) fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)
         || store.is_animating(id, P_ICON_PROGRESS)
         || store.is_animating(id, P_BRIGHTNESS)
         || store.is_animating(id, P_CONIC_ANGLE)
         || store.is_animating(id, P_DASH_PHASE)
+        || store.is_animating(id, P_SHAPE_MIX)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }

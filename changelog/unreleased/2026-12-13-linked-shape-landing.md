@@ -1,0 +1,1 @@
+- Linked shapes now repaint through landing on quiet frames, and cloned canvases keep independent anchors and poses. `El::shape_between_morph` passes `Some(&pose)` during motion and `None` at rest so the builder can draw the exact destination.
