@@ -142,15 +142,12 @@ fn v1_strict_apply_argv_parser_and_desktop_thin_link_staged_on_v2_emitted_argv()
             )
         );
 
-        let helper_dll = sandbox
+        let h_dll = sandbox
             .join("updates")
             .join(format!("opencode-update-helper-{relaunch}.dll"));
-        std::fs::write(&helper_dll, b"MZ-stale-v1-library").unwrap();
-        assert_eq!(
-            desktop_thin_link_staged(&argv, &helper_dll, dll_name),
-            Some(())
-        );
-        assert_eq!(std::fs::read(&helper_dll).unwrap(), b"MZ-v2-library");
+        std::fs::write(&h_dll, b"MZ-stale-v1-library").unwrap();
+        assert_eq!(desktop_thin_link_staged(&argv, &h_dll, dll_name), Some(()));
+        assert_eq!(std::fs::read(&h_dll).unwrap(), b"MZ-v2-library");
     }
 
     std::fs::remove_dir_all(&sandbox).ok();
@@ -375,6 +372,24 @@ fn patch_utf16_slot(image: &mut [u8], needle: &str, replacement: &str, slot_unit
 }
 
 #[cfg(feature = "test-hooks")]
+fn iso_sup_cfg(
+    _tag: &str,
+    store: Option<std::sync::Arc<dyn UpdateStore>>,
+    ready_timeout: Option<std::time::Duration>,
+) -> rune_update::windows::supervisor::SupervisorConfig {
+    rune_update::windows::supervisor::SupervisorConfig {
+        #[cfg(feature = "win-install")]
+        registry_base: Some(format!(
+            r"Software\RuneUpdateTest\{_tag}-{}",
+            std::process::id()
+        )),
+        store,
+        ready_timeout,
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "test-hooks")]
 fn stamp_probe(dst: &Path, app: &str, ver: &str, ch: &str, mode: &str) {
     let spec = support::probe_builder::ProbeSpec {
         app,
@@ -468,9 +483,9 @@ fn windows_platform_relaunches_false_external_setup_url_no_target_and_streaming_
 
     let sb = support::unique_sandbox("bridge-win-plat");
     let (root, updates, v2_src) = (sb.join("DemoApp"), sb.join("updates"), sb.join("v2-src"));
-    for d in [&root, &updates, &v2_src] {
-        std::fs::create_dir_all(d).unwrap();
-    }
+    [&root, &updates, &v2_src]
+        .iter()
+        .for_each(|d| std::fs::create_dir_all(d).unwrap());
     let exe = "demo-app.exe";
     stamp_probe(&root.join(exe), "demo-app", "1.0.0", "dev", "happy");
     stamp_probe(&v2_src.join(exe), "demo-app", "2.0.0", "beta", "happy");
@@ -490,12 +505,8 @@ fn windows_platform_relaunches_false_external_setup_url_no_target_and_streaming_
     assert!(chk(false).is_err());
 
     let archive = sb.join("v2.tar.zst");
-    rune_update::tar_zst::pack_dir(
-        &v2_src,
-        &archive,
-        &rune_update::tar_zst::PackOptions::default(),
-    )
-    .unwrap();
+    let pack_opts = rune_update::tar_zst::PackOptions::default();
+    rune_update::tar_zst::pack_dir(&v2_src, &archive, &pack_opts).unwrap();
     let bytes = std::fs::read(&archive).unwrap();
     let (arch_key, setup_slug) = if cfg!(target_arch = "aarch64") {
         ("windows-arm64-zst", "windows-arm64-setup")
@@ -630,7 +641,7 @@ fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_
     use rune_update::fault::{FaultAction, FaultPlan, FaultSite, with_fault_plan};
     use rune_update::windows::{beside, supervisor, sweep};
     use std::sync::Arc;
-    use supervisor::{FAULT_WIN_PUBLISH_SHARING_VIOLATION, SupervisorConfig};
+    use supervisor::{FAULT_WIN_PUBLISH_SHARING_VIOLATION, TEST_UNINSTALL_KEY_ENV};
 
     let sb = support::unique_sandbox("bridge-win-stage-retain");
     let (root, updates, exe) = (sb.join("StageApp"), sb.join("updates"), "stage-app.exe");
@@ -647,11 +658,9 @@ fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_
         FaultSite::Custom(FAULT_WIN_PUBLISH_SHARING_VIOLATION.to_owned()),
         FaultAction::Fail("ERROR_SHARING_VIOLATION".to_owned()),
     );
+    let iso_plain = iso_sup_cfg("bridge-share", None, None);
     assert_eq!(
-        with_fault_plan(plan, || supervisor::run_apply_args(
-            &a1,
-            &SupervisorConfig::default()
-        )),
+        with_fault_plan(plan, || supervisor::run_apply_args(&a1, &iso_plain)),
         1
     );
     assert!(healthy.join(exe).is_file());
@@ -688,10 +697,7 @@ fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_
         "crash_before_m",
     );
     let a2 = mk_apply(&root, &crash_st, exe, "2.1.0", &updates, true, vec![]);
-    let cfg = SupervisorConfig {
-        store: Some(store.clone()),
-        ..SupervisorConfig::default()
-    };
+    let cfg = iso_sup_cfg("bridge-crash", Some(store.clone()), None);
     assert_eq!(supervisor::run_apply_args(&a2, &cfg), 1);
     assert!(!crash_st.exists() && store.load().unwrap().staged_bundle.is_some());
     #[cfg(feature = "win-install")]
@@ -722,9 +728,11 @@ fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_
         vec![],
     ));
     let null = std::process::Stdio::null;
+    let iso_hl = format!(r"Software\RuneUpdateTest\bridge-hl-{}", std::process::id());
     let st = std::process::Command::new(&helper)
         .args(&argv)
         .current_dir(&updates)
+        .env(TEST_UNINSTALL_KEY_ENV, &iso_hl)
         .stdin(null())
         .stdout(null())
         .stderr(null())
@@ -792,7 +800,7 @@ fn v1_to_v2_thin_launcher_auto_infers_companion_dll_and_sweeps_superseded_and_re
 
     let args = mk_apply(&root, &staged_v2, exe, "2.0.0", &updates, false, vec![]);
     assert_eq!(
-        supervisor::run_apply_args(&args, &supervisor::SupervisorConfig::default()),
+        supervisor::run_apply_args(&args, &iso_sup_cfg("bridge-thin", None, None)),
         0
     );
     #[cfg(feature = "win-install")]
@@ -913,10 +921,7 @@ fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
     std::fs::create_dir_all(&updates).unwrap();
     let self_bin = std::env::current_exe().unwrap();
     std::fs::copy(&self_bin, root.join(exe)).unwrap();
-    let cfg = supervisor::SupervisorConfig {
-        ready_timeout: Some(std::time::Duration::from_secs(5)),
-        ..supervisor::SupervisorConfig::default()
-    };
+    let cfg = iso_sup_cfg("bridge-hwnd", None, Some(std::time::Duration::from_secs(5)));
     let rest_for = |name: &str| {
         ["--exact", name, "--ignored", "--nocapture"]
             .into_iter()
@@ -946,10 +951,16 @@ fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
         true,
     );
 
-    // Case 2: Exact-exe `single_instance` exit-0 forward succeeds; unrelated sidecar under `root`
-    // MUST NOT falsely satisfy readiness and triggers rollback!
     #[cfg(feature = "win-install")]
     {
+        let close = || {
+            rune_update::win_install::close_for_install(
+                &root,
+                None,
+                std::time::Duration::from_secs(1),
+                false,
+            )
+        };
         let st2 = beside(&root, "ready-v1-si");
         std::fs::create_dir_all(&st2).unwrap();
         std::fs::copy(&self_bin, st2.join(exe)).unwrap();
@@ -963,15 +974,8 @@ fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
             rest_for("v1_sim_single_instance_forward_child"),
         );
         assert_eq!(supervisor::run_apply_args(&a2, &cfg), 0);
-        assert!(!rune_update::win_install::running_exe(&root.join(exe)).is_empty());
-        assert!(rune_update::win_install::close_for_install(
-            &root,
-            None,
-            std::time::Duration::from_secs(1),
-            false
-        ));
+        assert!(!rune_update::win_install::running_exe(&root.join(exe)).is_empty() && close());
 
-        // Negative case: unrelated resident sidecar under `root` must NOT satisfy exit-0 readiness!
         let st3 = beside(&root, "ready-v1-sidecar");
         std::fs::create_dir_all(&st3).unwrap();
         std::fs::copy(&self_bin, st3.join(exe)).unwrap();
@@ -985,17 +989,8 @@ fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
             true,
             rest_for("v1_sim_unrelated_sidecar_forward_child"),
         );
-        assert_eq!(
-            supervisor::run_apply_args(&a3, &cfg),
-            1,
-            "unrelated sidecar under root must not satisfy readiness"
-        );
-        rune_update::win_install::close_for_install(
-            &root,
-            None,
-            std::time::Duration::from_secs(1),
-            false,
-        );
+        assert_eq!(supervisor::run_apply_args(&a3, &cfg), 1);
+        close();
     }
     std::fs::remove_dir_all(&sb).ok();
 }

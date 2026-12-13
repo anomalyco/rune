@@ -85,12 +85,15 @@ pub fn installed(store: &dyn UpdateStore) -> Option<Release> {
 }
 
 /// Clears the staged bundle receipt in `store` and its matching on-disk `.<folder>.stage-receipt.json`
-/// only when the recorded stage directory matches `only_if_dir` (ASCII case-insensitive).
+/// from a single `store.load()` snapshot, only when the recorded stage directory matches
+/// `only_if_dir` (ASCII case-insensitive).
 pub fn clear_stage_if_dir(root: &Path, store: &dyn UpdateStore, only_if_dir: &str) {
-    if staged(store)
-        .and_then(|r| r.staged_dir_name(root))
-        .is_some_and(|dir| dir.eq_ignore_ascii_case(only_if_dir))
-        && let Ok(mut data) = store.load()
+    if let Ok(mut data) = store.load()
+        && let Some(val) = data.staged_bundle.as_ref()
+        && let Ok(rel) = Release::deserialize(val)
+        && rel
+            .staged_dir_name(root)
+            .is_some_and(|dir| dir.eq_ignore_ascii_case(only_if_dir))
     {
         data.staged_bundle = None;
         store.save(&data).ok();
