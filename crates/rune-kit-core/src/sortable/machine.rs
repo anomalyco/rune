@@ -12,8 +12,8 @@ use super::layout::{SortableLayout, find_item_rect};
 pub(crate) use super::types::PointerCommit;
 use super::types::{DropOntoTarget, ReleaseGuard};
 pub use super::types::{
-    SortableCancelXPolicy, SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove,
-    SortableMultiMove, SortablePhase, SortableReveal, SortableTarget,
+    SortableCancelXPolicy, SortableDropOnto, SortableEffect, SortableEvent, SortableHitPolicy, SortableKeyboardMode,
+    SortableMove, SortableMultiMove, SortablePhase, SortableReveal, SortableTarget,
 };
 
 mod drag_source;
@@ -37,6 +37,7 @@ pub struct SortableState {
     pub(super) guard: ReleaseGuard,
     pub(super) auto_scroll: AutoScrollConfig,
     pub(super) cancel_x: Option<SortableCancelXPolicy>,
+    pub(super) hit_policy: SortableHitPolicy,
     pub(super) last_announcement: Option<String>,
     pub(super) start_scroll_offset: f32,
     pub(super) current_scroll_offset: f32,
@@ -54,6 +55,7 @@ impl Clone for SortableState {
             guard: self.guard,
             auto_scroll: self.auto_scroll,
             cancel_x: self.cancel_x,
+            hit_policy: self.hit_policy,
             last_announcement: self.last_announcement.clone(),
             start_scroll_offset: self.start_scroll_offset,
             current_scroll_offset: self.current_scroll_offset,
@@ -70,6 +72,7 @@ impl Clone for SortableState {
         self.guard = source.guard;
         self.auto_scroll = source.auto_scroll;
         self.cancel_x = source.cancel_x;
+        self.hit_policy = source.hit_policy;
         match (&mut self.last_announcement, &source.last_announcement) {
             (Some(dst), Some(src)) => {
                 dst.clone_from(src);
@@ -111,6 +114,7 @@ impl SortableState {
             guard: ReleaseGuard::default(),
             auto_scroll: AutoScrollConfig::default(),
             cancel_x: None,
+            hit_policy: SortableHitPolicy::Midpoint,
             last_announcement: None,
             start_scroll_offset: 0.0,
             current_scroll_offset: 0.0,
@@ -155,6 +159,24 @@ impl SortableState {
             SortableCancelXPolicy::ContainerBounds(v) => SortableCancelXPolicy::ContainerBounds(sanitize_non_neg(v)),
         });
         self
+    }
+
+    /// Configures the vertical pointer hit-testing policy for resolving insertion gaps across
+    /// items (default: [`SortableHitPolicy::Midpoint`]).
+    ///
+    /// Under [`SortableHitPolicy::EdgeBand`], negative or non-finite band widths sanitize to
+    /// `0.0`. Does not alter `allow_drop_onto` (`25% / 50% / 25%`) bands.
+    pub fn hit_policy(mut self, policy: SortableHitPolicy) -> Self {
+        self.hit_policy = policy.sanitize();
+        self
+    }
+
+    /// Updates the vertical pointer hit-testing policy in place.
+    ///
+    /// Under [`SortableHitPolicy::EdgeBand`], negative or non-finite band widths sanitize to
+    /// `0.0`.
+    pub fn set_hit_policy(&mut self, policy: SortableHitPolicy) {
+        self.hit_policy = policy.sanitize();
     }
 
     /// Makes `id` the only dragged id, keeping `dragged_ids`' allocation across drags.

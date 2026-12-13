@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use super::machine::{SortableReveal, SortableTarget};
+use super::types::SortableHitPolicy;
 
 /// A keyboard reorder step direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -196,7 +197,88 @@ fn group_vertical_span(g: &SortableGroupLayout) -> Option<(f32, f32)> {
     if top.is_finite() && bottom.is_finite() && bottom >= top { Some((top, bottom)) } else { None }
 }
 
-fn gap_from_midpoints(items: &[SortableItemLayout], pointer_y: f32) -> usize {
+/// Direction from which a dragged item approaches a target item along the vertical axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitApproach {
+    /// Dragged item started above this target: the approached edge is the target's top edge.
+    FromAbove,
+    /// Dragged item started below this target: the approached edge is the target's bottom edge.
+    FromBelow,
+    /// Dragged item itself or unknown source group: uses the midpoint rule.
+    Midpoint,
+}
+
+/// Returns whether `pointer_y` places the insertion gap *after* an item with vertical bounds
+/// `[top, top + height]` under `policy` and `approach`.
+#[inline]
+pub(crate) fn pointer_past_item_threshold(
+    top: f32,
+    height: f32,
+    pointer_y: f32,
+    policy: SortableHitPolicy,
+    approach: HitApproach,
+) -> bool {
+    let half = height * 0.5;
+    match (policy.sanitize(), approach) {
+        (SortableHitPolicy::Midpoint, _) | (_, HitApproach::Midpoint) => pointer_y >= top + half,
+        (SortableHitPolicy::EdgeBand(band), HitApproach::FromAbove) => {
+            let clamped = band.min(half);
+            pointer_y >= top + clamped
+        }
+        (SortableHitPolicy::EdgeBand(band), HitApproach::FromBelow) => {
+            let clamped = band.min(half);
+            pointer_y > (top + height) - clamped
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupApproach {
+    SameGroup { from_index: usize },
+    FromAbove,
+    FromBelow,
+    Unknown,
+}
+
+impl GroupApproach {
+    #[inline]
+    fn for_item(self, idx: usize) -> HitApproach {
+        match self {
+            Self::SameGroup { from_index } => match idx.cmp(&from_index) {
+                std::cmp::Ordering::Greater => HitApproach::FromAbove,
+                std::cmp::Ordering::Less => HitApproach::FromBelow,
+                std::cmp::Ordering::Equal => HitApproach::Midpoint,
+            },
+            Self::FromAbove => HitApproach::FromAbove,
+            Self::FromBelow => HitApproach::FromBelow,
+            Self::Unknown => HitApproach::Midpoint,
+        }
+    }
+}
+
+fn group_approach(
+    layout: &SortableLayout,
+    group_idx: usize,
+    from_group: Option<&str>,
+    from_index: usize,
+) -> GroupApproach {
+    let g = &layout.groups[group_idx];
+    if g.id.as_deref() == from_group {
+        return GroupApproach::SameGroup { from_index };
+    }
+    match layout.groups.iter().position(|grp| grp.id.as_deref() == from_group) {
+        Some(src_idx) if group_idx > src_idx => GroupApproach::FromAbove,
+        Some(src_idx) if group_idx < src_idx => GroupApproach::FromBelow,
+        _ => GroupApproach::Unknown,
+    }
+}
+
+fn gap_from_policy(
+    items: &[SortableItemLayout],
+    pointer_y: f32,
+    policy: SortableHitPolicy,
+    approach: GroupApproach,
+) -> usize {
     let mut first_measured = false;
     let mut gap = 0;
     for (idx, it) in items.iter().enumerate() {
@@ -205,8 +287,7 @@ fn gap_from_midpoints(items: &[SortableItemLayout], pointer_y: f32) -> usize {
                 first_measured = true;
                 gap = idx;
             }
-            let mid = it.rect[1] + it.rect[3] * 0.5;
-            if pointer_y >= mid {
+            if pointer_past_item_threshold(it.rect[1], it.rect[3], pointer_y, policy, approach.for_item(idx)) {
                 gap = idx + 1;
             }
         }
@@ -215,11 +296,14 @@ fn gap_from_midpoints(items: &[SortableItemLayout], pointer_y: f32) -> usize {
 }
 
 fn target_in_group(
-    g: &SortableGroupLayout,
+    layout: &SortableLayout,
+    group_idx: usize,
     from_group: Option<&str>,
     from_index: usize,
     pointer_y: f32,
+    policy: SortableHitPolicy,
 ) -> SortableTarget {
+    let g = &layout.groups[group_idx];
     if g.collapsed {
         if g.id.as_deref() == from_group {
             return SortableTarget {
@@ -241,17 +325,31 @@ fn target_in_group(
         return SortableTarget { group: g.id.clone(), index: 0, gap: 0, on_header: false };
     }
 
-    let gap = gap_from_midpoints(&g.items, pointer_y);
+    let approach = group_approach(layout, group_idx, from_group, from_index);
+    let gap = gap_from_policy(&g.items, pointer_y, policy, approach);
     let index = gap_to_destination_index(from_group, from_index, g.id.as_deref(), gap, g.items.len());
     SortableTarget { group: g.id.clone(), index, gap, on_header: false }
 }
 
-/// Resolves the active drop target from measured mixed-height item/header/body rects at `pointer_y`.
+/// Resolves the active drop target from measured mixed-height item/header/body rects at `pointer_y`
+/// using [`SortableHitPolicy::Midpoint`].
 pub fn resolve_pointer_target(
     layout: &SortableLayout,
     from_group: Option<&str>,
     from_index: usize,
     pointer_y: f32,
+) -> Option<SortableTarget> {
+    resolve_pointer_target_with_policy(layout, from_group, from_index, pointer_y, SortableHitPolicy::Midpoint)
+}
+
+/// Resolves the active drop target from measured mixed-height item/header/body rects at `pointer_y`
+/// under `policy`.
+pub fn resolve_pointer_target_with_policy(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    pointer_y: f32,
+    policy: SortableHitPolicy,
 ) -> Option<SortableTarget> {
     if layout.groups.is_empty() || !pointer_y.is_finite() {
         return None;
@@ -275,14 +373,14 @@ pub fn resolve_pointer_target(
     }
 
     // 2. Direct hit inside a non-collapsed group's body or item bounds.
-    for g in &layout.groups {
+    for (group_idx, g) in layout.groups.iter().enumerate() {
         if g.collapsed {
             continue;
         }
         let in_body = g.body_rect.is_some_and(|r| rect_contains_y(r, pointer_y));
         let in_items = g.items.iter().any(|it| rect_contains_y(it.rect, pointer_y));
         if in_body || in_items {
-            return Some(target_in_group(g, from_group, from_index, pointer_y));
+            return Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy));
         }
     }
 
@@ -304,7 +402,7 @@ pub fn resolve_pointer_target(
     }
 
     let group_idx = best.map(|(_, i)| i).unwrap_or(0);
-    Some(target_in_group(&layout.groups[group_idx], from_group, from_index, pointer_y))
+    Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy))
 }
 
 /// Builds the ordered sequence of every valid keyboard destination slot across all groups
@@ -544,7 +642,7 @@ fn resolve_drop_onto_item(
 }
 
 /// Resolves whether a pointer drag targets the middle band of an enabled item or falls back to
-/// gap / group-header reordering.
+/// gap / group-header reordering under `policy`.
 pub(crate) fn resolve_drag_target_with_drop_onto(
     layout: &SortableLayout,
     from_group: Option<&str>,
@@ -553,34 +651,36 @@ pub(crate) fn resolve_drag_target_with_drop_onto(
     dragged_ids: &[String],
     drop_onto: &[Vec<bool>],
     pointer_y: f32,
+    policy: SortableHitPolicy,
 ) -> ResolvedDragTarget {
     if let Some((target_id, target_group)) =
         resolve_drop_onto_item(layout, drop_onto, dragged_ids, primary_id, pointer_y)
     {
         return ResolvedDragTarget::OntoItem { target_id, target_group };
     }
-    let (target, noop) =
-        resolve_drag_target(layout, from_group, from_index, dragged_ids, pointer_y);
+    let (target, noop) = resolve_drag_target(layout, from_group, from_index, dragged_ids, pointer_y, policy);
     ResolvedDragTarget::Gap { target, noop }
 }
 
 /// Resolves the pointer target and whether dropping there is a no-op for single- or multi-item
-/// pointer drags.
+/// pointer drags under `policy`.
 pub(crate) fn resolve_drag_target(
     layout: &SortableLayout,
     from_group: Option<&str>,
     from_index: usize,
     dragged_ids: &[String],
     pointer_y: f32,
+    policy: SortableHitPolicy,
 ) -> (Option<SortableTarget>, bool) {
     if dragged_ids.len() <= 1 {
-        let target = resolve_pointer_target(layout, from_group, from_index, pointer_y);
+        let target = resolve_pointer_target_with_policy(layout, from_group, from_index, pointer_y, policy);
         let noop = target
             .as_ref()
             .is_none_or(|t| t.group.as_deref() == from_group && t.index == from_index);
         return (target, noop);
     }
-    let Some(mut target) = resolve_pointer_target(layout, from_group, from_index, pointer_y) else {
+    let Some(mut target) = resolve_pointer_target_with_policy(layout, from_group, from_index, pointer_y, policy)
+    else {
         return (None, true);
     };
     target.index =

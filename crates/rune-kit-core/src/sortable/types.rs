@@ -19,6 +19,36 @@ pub enum SortableKeyboardMode {
     Disabled,
 }
 
+/// Pointer vertical hit-testing policy controlling when an active pointer drag crosses from one
+/// insertion gap to the next across a target item.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum SortableHitPolicy {
+    /// Triggers once the pointer crosses each target item's vertical midpoint
+    /// (`top + height * 0.5`).
+    #[default]
+    Midpoint,
+    /// Triggers once the pointer crosses `band` points (clamped to `0.0..=(height * 0.5)`) past
+    /// the target item's approached edge: `top + clamped` when approaching from above, and
+    /// `bottom - clamped` when approaching from below.
+    ///
+    /// Negative or non-finite values sanitize to `0.0`, triggering immediately upon crossing the
+    /// target item's approached edge. Useful for mixed-height lists where dragging a short item
+    /// past a tall item should not require travelling halfway through the tall item.
+    EdgeBand(f32),
+}
+
+impl SortableHitPolicy {
+    /// Sanitizes non-finite or negative edge-band distances to `0.0`.
+    #[inline]
+    pub(crate) fn sanitize(self) -> Self {
+        match self {
+            Self::Midpoint => Self::Midpoint,
+            Self::EdgeBand(band) => Self::EdgeBand(if !band.is_finite() || band <= 0.0 { 0.0 } else { band }),
+        }
+    }
+}
+
 /// Horizontal cancel policy controlling how far the pointer may drift horizontally before an
 /// active pointer drag clears its drop target and cancels on release.
 #[derive(Clone, Copy, Debug, PartialEq)]

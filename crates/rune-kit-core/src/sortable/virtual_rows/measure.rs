@@ -9,10 +9,11 @@ use std::ops::Range;
 use rune::{El, Live};
 
 use super::super::layout::{
-    DROP_ONTO_EDGE_FRACTION, DragIdSet, ResolvedDragTarget, gap_to_destination_index,
-    rect_contains_y, rect_has_height,
+    DROP_ONTO_EDGE_FRACTION, DragIdSet, HitApproach, ResolvedDragTarget, gap_to_destination_index,
+    pointer_past_item_threshold, rect_contains_y, rect_has_height,
 };
 use super::super::machine::SortableTarget;
+use super::super::types::SortableHitPolicy;
 
 const DEFAULT_ESTIMATED_ROW_HEIGHT: f32 = 32.0;
 const PRUNE_MIN_ROWS: usize = 256;
@@ -349,6 +350,7 @@ impl VirtualMeasure {
         viewport_rect: Option<[f32; 4]>,
         pointer_y: f32,
         check_drop_onto: bool,
+        hit_policy: SortableHitPolicy,
     ) -> ResolvedDragTarget {
         let count = self.count.get();
         if count == 0 || !pointer_y.is_finite() {
@@ -408,8 +410,12 @@ impl VirtualMeasure {
                 first_measured = true;
                 gap = idx;
             }
-            let mid = r[1] + r[3] * 0.5;
-            if pointer_y >= mid {
+            let approach = match idx.cmp(&from_index) {
+                std::cmp::Ordering::Greater => HitApproach::FromAbove,
+                std::cmp::Ordering::Less => HitApproach::FromBelow,
+                std::cmp::Ordering::Equal => HitApproach::Midpoint,
+            };
+            if pointer_past_item_threshold(r[1], r[3], pointer_y, hit_policy, approach) {
                 gap = idx + 1;
             }
         }

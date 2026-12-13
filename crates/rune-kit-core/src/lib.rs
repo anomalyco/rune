@@ -347,7 +347,7 @@ pub use shell::WindowTitlebar;
 #[cfg(feature = "sortable")]
 pub use sortable::{
     AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableCancelXPolicy, SortableDragPresentation, SortableDropOnto,
-    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableItem,
+    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableHitPolicy, SortableItem,
     SortableItemLayout, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove,
     SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget, watch_ghost_host,
     watch_scroll_viewport,
