@@ -1,0 +1,1 @@
+- Streaming Mermaid flowcharts keep arrows and labels together when the layout turns. Moving nodes now pass in front of the connectors.
