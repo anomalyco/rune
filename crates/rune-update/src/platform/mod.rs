@@ -33,6 +33,15 @@ impl StageStep {
     }
 }
 
+/// Structured metadata from the most recent failed apply attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastApplyFailure {
+    pub version: String,
+    pub digest: Option<String>,
+    pub kind: crate::store::ApplyFailureKind,
+    pub message: String,
+}
+
 /// Callback hearing staging step progress `(step, bytes_done, bytes_total)`.
 pub type Report<'a> = &'a dyn Fn(StageStep, u64, u64);
 
@@ -87,6 +96,63 @@ pub trait Platform: Send + Sync + 'static {
     fn take_last_error(&self) -> Option<String> {
         None
     }
+
+    /// Reads structured failure metadata from the most recent failed apply attempt WITHOUT
+    /// deleting any on-disk receipt. Call [`Self::clear_last_apply_failure`] strictly after
+    /// durable persistence succeeds.
+    fn peek_last_apply_failure(&self) -> Option<LastApplyFailure> {
+        self.take_last_apply_failure()
+    }
+
+    /// Removes any pending apply-failure receipt previously read via
+    /// [`Self::peek_last_apply_failure`].
+    fn clear_last_apply_failure(&self) {}
+
+    /// Consumes structured failure metadata from the most recent failed apply attempt, defaulting
+    /// to [`Self::take_last_error`] classified as [`crate::store::ApplyFailureKind::MechanismBlocked`].
+    fn take_last_apply_failure(&self) -> Option<LastApplyFailure> {
+        self.take_last_error().map(|message| LastApplyFailure {
+            version: String::new(),
+            digest: None,
+            kind: crate::store::ApplyFailureKind::MechanismBlocked,
+            message,
+        })
+    }
+
+    /// Version and optional SHA-256 digest of the most recently checked release candidate.
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        None
+    }
+
+    /// Actual SHA-256 digest of the payload currently staged on disk/in memory (whether primary
+    /// archive or fallback payload).
+    fn staged_digest(&self) -> Option<String> {
+        None
+    }
+
+    /// Returns `true` when the previous installation is still intact at its install path.
+    fn is_install_intact(&self) -> bool {
+        true
+    }
+
+    /// Returns whether the most recent [`Self::stage`] failure may degrade to a manual external
+    /// download link (`Event::StageFallback`). Returns `false` for verification, signature,
+    /// rollback, downgrade, equivocation, or crash-quarantine rejections.
+    fn stage_allows_external_fallback(&self) -> bool {
+        true
+    }
+}
+
+/// Returns `false` for verification, signature, rollback, downgrade, equivocation, or
+/// crash-quarantine rejections that must never degrade to a manual external download link.
+pub fn stage_error_allows_fallback(err: &crate::model::UpdateError) -> bool {
+    !matches!(
+        err.kind(),
+        crate::model::UpdateErrorKind::Verification(_)
+            | crate::model::UpdateErrorKind::DowngradeRejected { .. }
+            | crate::model::UpdateErrorKind::EquivocationRejected { .. }
+            | crate::model::UpdateErrorKind::RollbackFailed(_)
+    )
 }
 
 /// Validates `url` through [`crate::hooks::UpdateHooks::preflight_external_url`] strictly once,

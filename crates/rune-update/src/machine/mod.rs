@@ -199,6 +199,9 @@ pub enum Event {
     WaiterCancelled(Waiter),
     /// The feed's current release when it differs from the running one, `None` when up to date.
     CheckSucceeded(Attempt, Option<Target>),
+    /// Like [`Self::CheckSucceeded`] for a same-version rebuilt payload whose digest differs from
+    /// the currently staged bundle: forces re-staging instead of keeping the old stage.
+    CheckSucceededRebuild(Attempt, String),
     CheckFailed(Attempt, String),
     StageSucceeded(Attempt),
     StageFailed(Attempt, String),

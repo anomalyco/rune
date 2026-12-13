@@ -169,7 +169,11 @@ use mips::byte;
 #[cfg(test)]
 #[allow(unused_imports)]
 use mips::mip_chain;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    test,
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png")
+))]
 #[allow(unused_imports)]
 use mips::mip_chain_eager;
 

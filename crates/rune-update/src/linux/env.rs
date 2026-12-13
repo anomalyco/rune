@@ -472,3 +472,56 @@ fn split_colon(raw: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+
+pub(super) struct UnconfiguredFeed;
+
+impl crate::feed::Feed for UnconfiguredFeed {
+    fn id(&self) -> &str {
+        "unconfigured"
+    }
+    fn check(
+        &self,
+        _ctx: &crate::feed::CheckCtx<'_>,
+    ) -> Result<crate::feed::FeedOutcome, crate::model::UpdateError> {
+        Err(crate::model::UpdateError::unsupported(
+            "no feed/transport configured; construct Linux via Linux::new(...)",
+        ))
+    }
+}
+
+pub(super) struct UnconfiguredTransport;
+
+impl crate::transport::Transport for UnconfiguredTransport {
+    fn get(
+        &self,
+        _req: &crate::transport::HttpRequest,
+    ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
+        Err(crate::transport::TransportError::Policy(
+            "no HTTP transport configured for default Linux platform".into(),
+        ))
+    }
+}
+
+pub(super) fn prepare_stage_root(
+    updates: &std::path::Path,
+    cfg: &super::LinuxUpdateConfig,
+    dest: &std::path::Path,
+    expected_parent: (u64, u64),
+    is_unpacked: bool,
+    uid: u32,
+) -> Result<std::path::PathBuf, String> {
+    let check = if is_unpacked {
+        super::unpacked::check_writable(dest, cfg)
+    } else {
+        super::appimage::check_writable(dest)
+    };
+    match check {
+        Ok(id) if id == expected_parent => {}
+        Ok(_) => return Err("target parent directory changed since launch".into()),
+        Err(e) => return Err(e),
+    }
+    let dest_parent = dest
+        .parent()
+        .ok_or_else(|| "install target has no parent directory".to_owned())?;
+    super::receipt::choose_stage_root(updates, dest_parent, expected_parent, uid, cfg)
+}

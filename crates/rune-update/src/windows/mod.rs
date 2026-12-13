@@ -20,7 +20,7 @@ pub mod warm;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_core::handoff::without_relaunch_drops;
@@ -87,6 +87,8 @@ pub struct WindowsPlatform {
     external_installer_url: Option<String>,
     found: Mutex<Option<FeedCandidate>>,
     pub(super) staged: Mutex<Option<Staged>>,
+    last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
+    last_stage_allows_fallback: AtomicBool,
 }
 
 /// Constructs the default [`Platform`] backend for [`crate::platform::make_platform`].
@@ -211,6 +213,8 @@ impl WindowsPlatform {
             external_installer_url,
             found: Mutex::new(None),
             staged: Mutex::new(None),
+            last_install_failure: Mutex::new(None),
+            last_stage_allows_fallback: AtomicBool::new(true),
         }))
     }
 
@@ -257,7 +261,17 @@ impl WindowsPlatform {
         }) {
             return Ok(None);
         }
-        self.verify_quick(&staged.dir)?;
+        if let Err(e) = self.verify_quick(&staged.dir) {
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind: crate::store::ApplyFailureKind::VerificationFailed,
+                    message: e.clone(),
+                });
+            }
+            return Err(e);
+        }
         hand_off_staged(
             &self.root,
             &staged.dir,
@@ -273,19 +287,26 @@ impl WindowsPlatform {
         .map(Some)
     }
 
-    fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
+    /// Resolves **strictly** the canonical Windows installer URL (`<arch>-setup` or explicit
+    /// non-blank host `external_installer_url`), never substituting a `.tar.zst` archive payload.
+    fn canonical_installer_url(&self) -> Option<String> {
         let setup_slug = format!("{}-setup", windows_target_prefix());
-        if let Some(url) = self
-            .engine
-            .external_download_url(&setup_slug)
-            .map(|u| u.trim().to_owned())
-            .filter(|u| !u.is_empty())
-        {
+        self.engine
+            .external_installer_url_strict(&setup_slug)
+            .or_else(|| {
+                self.external_installer_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
+        if let Some(url) = self.canonical_installer_url() {
             return Some(url);
         }
-        if let Some(ref url) = self.external_installer_url {
-            return Some(url.clone());
-        }
+        let setup_slug = format!("{}-setup", windows_target_prefix());
         self.engine
             .external_download_url_for(cand, &setup_slug, true)
             .map(|u| u.trim().to_owned())
@@ -423,8 +444,18 @@ impl Platform for WindowsPlatform {
                         }))
                     }
                     DeliveryMode::InAppRestart => {
-                        if !self.owned || check_replaceable(&self.root).is_err() {
+                        if !self.owned || plain::check_replaceable(&self.root).is_err() {
                             let url = external_url.ok_or_else(missing_url)?;
+                            return Ok(Some(Target::External { version, url }));
+                        }
+                        if self
+                            .store
+                            .load()
+                            .ok()
+                            .is_some_and(|d| d.is_mechanism_blocked(&version))
+                            && self.root.join(&self.exe_name).is_file()
+                            && let Some(url) = self.canonical_installer_url()
+                        {
                             return Ok(Some(Target::External { version, url }));
                         }
                         Ok(Some(Target::Restart(version)))
@@ -435,6 +466,8 @@ impl Platform for WindowsPlatform {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        self.last_stage_allows_fallback
+            .store(true, Ordering::Release);
         let cand = self
             .found
             .lock()
@@ -459,6 +492,13 @@ impl Platform for WindowsPlatform {
                 .map(|()| fb.checksum.to_hex())
         };
 
+        let is_quarantined_sha = |sha: &str| {
+            self.store
+                .load()
+                .ok()
+                .is_some_and(|d| d.is_quarantined(&cand.offer.version, Some(sha)))
+        };
+
         // Fast path 1: already staged in memory for this exact release & verified on disk.
         if let Some(st) = self.staged.lock().ok().and_then(|s| s.clone())
             && st.version == cand.offer.version
@@ -467,6 +507,7 @@ impl Platform for WindowsPlatform {
         {
             let primary_hit = st.sha256.eq_ignore_ascii_case(&primary_sha);
             let fallback_hit = !primary_hit
+                && !is_quarantined_sha(&st.sha256)
                 && verified_fallback_sha().is_some_and(|fb| st.sha256.eq_ignore_ascii_case(&fb));
             if primary_hit || fallback_hit {
                 if self.config.prewarm {
@@ -489,6 +530,9 @@ impl Platform for WindowsPlatform {
         .map(|d| (d, primary_sha.clone()))
         .or_else(|| {
             let fb_sha = verified_fallback_sha()?;
+            if is_quarantined_sha(&fb_sha) {
+                return None;
+            }
             receipt::staged_dir_if_matches(
                 &self.root,
                 &self.exe_name,
@@ -500,7 +544,11 @@ impl Platform for WindowsPlatform {
             .map(|d| (d, fb_sha))
         });
         if let Some((staged_dir, matched_sha)) = matched_persisted {
-            self.verify_quick(&staged_dir)?;
+            if let Err(e) = self.verify_quick(&staged_dir) {
+                self.last_stage_allows_fallback
+                    .store(false, Ordering::Release);
+                return Err(e);
+            }
             if self.config.prewarm {
                 first_start(&staged_dir.join(&self.exe_name));
             }
@@ -521,7 +569,7 @@ impl Platform for WindowsPlatform {
             return Ok(());
         }
 
-        check_replaceable(&self.root)?;
+        plain::check_replaceable(&self.root)?;
         let staged_base = self.current_delta_base();
         let delta_base = staged_base.as_ref().map(|(sha, ver, dir)| DeltaBase {
             sha256: sha.as_str(),
@@ -533,7 +581,13 @@ impl Platform for WindowsPlatform {
             .stage_candidate(&cand, Some(&self.root), delta_base, |p, delta| {
                 self.stage_one(&cand, p, delta, report)
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.last_stage_allows_fallback.store(
+                    crate::platform::stage_error_allows_fallback(&e),
+                    Ordering::Release,
+                );
+                e.to_string()
+            })?;
         let (keep, keep_ver) = (staged.dir.clone(), staged.version.clone());
         let prev = self.staged.lock().ok().and_then(|mut s| s.replace(staged));
         if let Some(prev) = prev
@@ -571,11 +625,23 @@ impl Platform for WindowsPlatform {
     }
 
     fn fallback_download_url(&self) -> Option<String> {
-        let found = self.found.lock().ok().and_then(|s| s.clone());
-        self.resolve_external_url(found.as_ref())
+        self.canonical_installer_url()
     }
-
+    fn is_install_intact(&self) -> bool {
+        self.root.join(&self.exe_name).is_file()
+    }
     fn take_last_error(&self) -> Option<String> {
+        self.take_last_apply_failure().map(|f| f.message)
+    }
+    fn peek_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        if let Some(local) = self
+            .last_install_failure
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+        {
+            return Some(local);
+        }
         let installed = receipt::at(
             &self.root,
             &self.exe_name,
@@ -583,12 +649,40 @@ impl Platform for WindowsPlatform {
             self.store.as_ref(),
         )
         .map(|r| r.version);
-        receipt::take_apply_failure_with(
+        receipt::peek_apply_failure_info(
             &self.updates_dir,
             &self.config.current_version,
             installed.as_deref(),
-            self.hooks.as_ref(),
+            Some(self.hooks.as_ref()),
         )
+    }
+    fn clear_last_apply_failure(&self) {
+        if let Ok(mut s) = self.last_install_failure.lock() {
+            *s = None;
+        }
+        receipt::clear_apply_failure(&self.updates_dir);
+    }
+    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        let f = self.peek_last_apply_failure();
+        self.clear_last_apply_failure();
+        f
+    }
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        if let Ok(g) = self.found.lock()
+            && let Some(ref c) = *g
+        {
+            let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
+            return Some((c.offer.version.clone(), sha));
+        }
+        let g = self.staged.lock().ok()?;
+        let s = g.as_ref()?;
+        Some((s.version.clone(), Some(s.sha256.clone())))
+    }
+    fn staged_digest(&self) -> Option<String> {
+        self.staged.lock().ok()?.as_ref().map(|s| s.sha256.clone())
+    }
+    fn stage_allows_external_fallback(&self) -> bool {
+        self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
 
     fn external(&self) -> bool {
@@ -596,32 +690,15 @@ impl Platform for WindowsPlatform {
     }
 
     fn external_install(&self, url: &str) -> Result<(), String> {
-        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), open_external_system)
+        crate::platform::open_external_with_hooks(
+            url,
+            self.hooks.as_ref(),
+            plain::open_external_system,
+        )
     }
 
     fn external_install_system(&self, url: &str) -> Result<(), String> {
-        open_external_system(url)
-    }
-}
-
-fn open_external_system(clean: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let rundll32 = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32")
-        .join("rundll32.exe");
-    match std::process::Command::new(rundll32)
-        .arg("url.dll,FileProtocolHandler")
-        .arg(clean)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-    {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("Could not open the download ({s})")),
-        Err(e) => Err(format!("Could not open the download: {e}")),
+        plain::open_external_system(url)
     }
 }
 
@@ -669,33 +746,7 @@ pub fn beside(root: &Path, what: &str) -> PathBuf {
         .join(format!(".{}.{what}", dir_name(root)))
 }
 
-pub(crate) fn dir_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-pub(crate) fn parse_pid_prefix(rest: &str) -> Option<u32> {
-    rest.split_once('-')?.0.parse().ok()
-}
-
-pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let len = prefix.len();
-    s.is_char_boundary(len)
-        .then(|| s[..len].eq_ignore_ascii_case(prefix).then_some(&s[len..]))
-        .flatten()
-}
-
-pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    let start = s.len().checked_sub(suffix.len())?;
-    s.is_char_boundary(start)
-        .then(|| {
-            s[start..]
-                .eq_ignore_ascii_case(suffix)
-                .then_some(&s[..start])
-        })
-        .flatten()
-}
+pub(crate) use plain::{dir_name, parse_pid_prefix, strip_prefix_ci, strip_suffix_ci};
 
 fn resolve_owned(root: &Path, config: &UpdaterConfig, opts: &WindowsOptions) -> bool {
     if opts.force_owned
@@ -733,24 +784,6 @@ fn default_windows_targets() -> Vec<String> {
         _ => &["windows-x64-zst", "windows-x86_64", "windows-x64"],
     };
     keys.iter().map(|s| (*s).to_owned()).collect()
-}
-
-fn check_replaceable(root: &Path) -> Result<(), String> {
-    let parent = root
-        .parent()
-        .ok_or_else(|| "The install folder has no parent folder.".to_owned())?;
-    let probe = parent.join(format!(
-        ".rune-update-write-probe-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .map_err(|_| format!("{} is not writable.", parent.display()))?;
-    std::fs::remove_file(&probe).ok();
-    Ok(())
 }
 
 pub(crate) fn log(message: &str) {

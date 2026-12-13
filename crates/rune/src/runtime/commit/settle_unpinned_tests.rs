@@ -75,7 +75,7 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
         let v = &rt.core().commit.virtuals[path0];
         rt.core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v)
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v)
     };
     assert!(
         !pinned0,
@@ -110,7 +110,7 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v);
         (
             pin,
             v.range.clone(),
@@ -194,7 +194,7 @@ fn unpinned_settle_keep_scroll_and_scroll_key_to_defer_overscan_without_frame0_r
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path0, v);
         let y = rt
             .elements()
             .into_iter()
@@ -400,7 +400,7 @@ fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path, v);
         (
             v.range.clone(),
             v.viewport_uncovered(off, pin),
@@ -454,7 +454,7 @@ fn fresh_unpinned_instant_open_and_retry_stay_bounded_on_frame1_and_hydrate_via_
         let (off, pin) = rt_retry
             .core()
             .tree
-            .virtual_window_offset(&rt_retry.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt_retry.core().scroll.scrolls, &rt_retry.core().motion, path, v);
         (
             v.range.clone(),
             v.viewport_uncovered(off, pin),
@@ -554,7 +554,7 @@ fn fresh_virtual_rows_extreme_overestimate_converges_without_forcing_all_rows() 
         let (off, pin) = rt
             .core()
             .tree
-            .virtual_window_offset(&rt.core().scroll.scrolls, v);
+            .virtual_window_offset(&rt.core().scroll.scrolls, &rt.core().motion, path, v);
         (v.range.clone(), v.viewport_uncovered(off, pin))
     };
     assert!(!uncovered, "viewport must be 100% covered on Frame 1");

@@ -243,6 +243,9 @@ pub struct LinuxUpdateConfig {
     pub appimage_inner_bin: Option<String>,
     pub legacy_stage_warm_env: Option<String>,
     pub allow_local_channel: bool,
+    pub build_channel_name: Option<String>,
+    pub legacy_channel_aliases: Vec<(String, String)>,
+    pub legacy_xdg_data_app_dir: Option<String>,
 }
 
 pub(super) fn derive_legacy_stage_warm_env(legacy_env_prefix: Option<&str>) -> Option<String> {
@@ -286,6 +289,9 @@ impl LinuxUpdateConfig {
             appimage_inner_bin: Some(config.app_slug.clone()),
             legacy_stage_warm_env: None,
             allow_local_channel: false,
+            build_channel_name: None,
+            legacy_channel_aliases: Vec::new(),
+            legacy_xdg_data_app_dir: None,
         }
     }
 
@@ -397,12 +403,77 @@ impl LinuxUpdateConfig {
         self.appimage_inner_bin = inner;
         self
     }
+
+    pub fn with_build_channel_name(mut self, name: impl Into<String>) -> Self {
+        let s = name.into();
+        let trimmed = s.trim();
+        self.build_channel_name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    pub fn with_legacy_channel_alias(
+        mut self,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Self {
+        let (f, t) = (from.into(), to.into());
+        if !f.is_empty() && !t.is_empty() {
+            self.legacy_channel_aliases.push((f, t));
+        }
+        self
+    }
+
+    pub fn with_legacy_channel_aliases(mut self, aliases: Vec<(String, String)>) -> Self {
+        self.legacy_channel_aliases = aliases;
+        self
+    }
+
+    pub fn with_legacy_xdg_data_app_dir(mut self, dir: impl Into<String>) -> Self {
+        let s = dir.into();
+        let trimmed = s.trim();
+        self.legacy_xdg_data_app_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Effective build channel name for `install.json` ownership checks (defaults to
+    /// `self.updater.build_channel.as_str()`).
+    pub fn effective_build_channel(&self) -> &str {
+        self.build_channel_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.updater.build_channel.as_str())
+    }
+
+    /// Normalizes a receipt or build channel name via `legacy_channel_aliases`.
+    pub fn normalize_channel<'a>(&'a self, raw: &'a str) -> &'a str {
+        let trimmed = raw.trim();
+        for (from, to) in &self.legacy_channel_aliases {
+            if !from.is_empty() && !to.is_empty() && from.eq_ignore_ascii_case(trimmed) {
+                return to.as_str();
+            }
+        }
+        trimmed
+    }
+
+    /// Returns `true` when a receipt's normalized `channel` matches this build's channel.
+    pub fn receipt_matches_channel(&self, receipt_channel: &str) -> bool {
+        let rec = self.normalize_channel(receipt_channel);
+        if rec.eq_ignore_ascii_case(self.normalize_channel(self.effective_build_channel())) {
+            return true;
+        }
+        self.allow_local_channel
+            && self.build_channel_name.is_none()
+            && self.updater.build_channel == crate::model::BuildChannel::Local
+            && rec.eq_ignore_ascii_case(self.normalize_channel(&self.updater.feed_channel))
+    }
 }
 
 /// Positive GUI executable identity matcher parameterized by `LinuxUpdateConfig`:
-/// strictly rejects any binary listed in `excluded_sibling_binaries`, matches `canonical_dest`,
-/// `gui_exe_names`, `package_name`, or `appimage_inner_bin` inside `/.mount_` /
-/// `/appimage_extracted_`.
+/// strictly rejects any binary listed in `excluded_sibling_binaries`, matches `canonical_dest`
+/// (exact unpacked `old_exe` or AppImage path) or explicit `gui_exe_names`, and matches
+/// `package_name` / `appimage_inner_bin` **strictly inside** `/.mount_` or
+/// `/appimage_extracted_` so standalone CLI binaries sharing `package_name` are never targeted.
 pub fn is_positive_gui_exe(
     exe: &Path,
     canonical_dest: Option<&Path>,
@@ -425,15 +496,20 @@ pub fn is_positive_gui_exe(
     if canonical_dest.is_some_and(|d| d == path) {
         return true;
     }
-    if cfg.updater.gui_exe_names.iter().any(|g| g == base) || base == cfg.package_name {
+    if cfg.updater.gui_exe_names.iter().any(|g| g == base) {
         return true;
     }
-    if let Some(ref inner) = cfg.appimage_inner_bin
-        && base == inner
-        && (clean.contains("/.mount_") || clean.contains("/appimage_extracted_"))
-        && clean.ends_with(&format!("/usr/bin/{inner}"))
-    {
-        return true;
+    let in_appimage_mount = clean.contains("/.mount_") || clean.contains("/appimage_extracted_");
+    if in_appimage_mount {
+        if base == cfg.package_name && clean.ends_with(&format!("/usr/bin/{}", cfg.package_name)) {
+            return true;
+        }
+        if let Some(ref inner) = cfg.appimage_inner_bin
+            && base == inner
+            && clean.ends_with(&format!("/usr/bin/{inner}"))
+        {
+            return true;
+        }
     }
     false
 }
@@ -523,8 +599,14 @@ pub fn sweep_stale_siblings(
         if let Some(old_exe) = unpacked_old_exe {
             let raw = exe.to_string_lossy();
             let clean = Path::new(raw.strip_suffix(" (deleted)").unwrap_or(raw.as_ref()));
-            let matches_old = clean == old_exe || canonical_old.as_deref() == Some(clean);
-            if !matches_old || !is_positive_gui_exe(&exe, Some(old_exe), cfg) {
+            let matched_dest = if clean == old_exe {
+                Some(old_exe)
+            } else if canonical_old.as_deref() == Some(clean) {
+                canonical_old.as_deref()
+            } else {
+                None
+            };
+            if matched_dest.is_none() || !is_positive_gui_exe(&exe, matched_dest, cfg) {
                 continue;
             }
         } else {
@@ -624,34 +706,6 @@ pub(super) fn current_target_platform(kind: &InstallKind) -> crate::model::Targe
     }
 }
 
-pub(super) struct UnconfiguredFeed;
-
-impl crate::feed::Feed for UnconfiguredFeed {
-    fn id(&self) -> &str {
-        "unconfigured"
-    }
-    fn check(
-        &self,
-        _ctx: &crate::feed::CheckCtx<'_>,
-    ) -> Result<crate::feed::FeedOutcome, crate::model::UpdateError> {
-        Err(crate::model::UpdateError::unsupported(
-            "no feed/transport configured; construct Linux via Linux::new(...)",
-        ))
-    }
-}
-
-pub(super) struct UnconfiguredTransport;
-
-impl crate::transport::Transport for UnconfiguredTransport {
-    fn get(
-        &self,
-        _req: &crate::transport::HttpRequest,
-    ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
-        Err(crate::transport::TransportError::Policy(
-            "no HTTP transport configured for default Linux platform".into(),
-        ))
-    }
-}
 pub(super) fn startup_housekeeping(
     kind: &InstallKind,
     updates: &Path,
@@ -713,8 +767,8 @@ pub fn platform(
     let backend = super::Linux::new(
         exe,
         linux_cfg,
-        Arc::new(UnconfiguredFeed),
-        Arc::new(UnconfiguredTransport),
+        Arc::new(super::env::UnconfiguredFeed),
+        Arc::new(super::env::UnconfiguredTransport),
         store,
         Arc::new(crate::hooks::DefaultHooks),
     )?;

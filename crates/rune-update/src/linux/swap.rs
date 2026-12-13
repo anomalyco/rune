@@ -97,13 +97,28 @@ pub(super) enum RollbackKind {
     },
 }
 
-/// Failure returned from [`prewarm_and_swap`] / [`prewarm_and_swap_unpacked`].
+/// Typed failure returned from [`prewarm_and_swap`] / [`prewarm_and_swap_unpacked`].
 pub(super) enum SwapError {
-    /// Pre-swap guard failure (e.g. install-lock contention or `dest_parent` pinning mismatch)
-    /// where the verified stage on disk must be preserved.
+    /// Pre-swap guard failure (lock contention or `dest_parent` pinning mismatch) preserving stage.
     PreserveStage(String),
-    /// Swap or staged-payload failure where retiring the failed stage is appropriate.
+    /// Swap or I/O mechanism block where retiring the failed stage is appropriate.
     RetireStage(String),
+    /// Staged payload metadata or SHA-256 verification failure.
+    Verification(String),
+    /// Multi-step swap moved the previous install aside and failed to restore it.
+    RollbackFailed(String),
+}
+
+impl SwapError {
+    pub(super) fn kind(&self) -> crate::store::ApplyFailureKind {
+        match self {
+            Self::PreserveStage(_) | Self::RetireStage(_) => {
+                crate::store::ApplyFailureKind::MechanismBlocked
+            }
+            Self::Verification(_) => crate::store::ApplyFailureKind::VerificationFailed,
+            Self::RollbackFailed(_) => crate::store::ApplyFailureKind::RollbackFailed,
+        }
+    }
 }
 
 fn acquire_pinned_install_lock(
@@ -335,7 +350,7 @@ pub(super) fn prewarm_and_swap_unpacked(
         ctime_nsec: bin_stat.ctime_nsec,
     };
     if actual_meta != expected_meta {
-        return Err(SwapError::RetireStage(
+        return Err(SwapError::Verification(
             "staged binary metadata changed before swap".into(),
         ));
     }
@@ -435,7 +450,7 @@ pub(super) fn prewarm_and_swap_unpacked(
                     "could not move staged directory into place: {e}"
                 )))
             }
-            Err(rb_err) => Err(SwapError::RetireStage(format!(
+            Err(rb_err) => Err(SwapError::RollbackFailed(format!(
                 "could not move staged directory into place ({e}); rollback also failed ({rb_err})"
             ))),
         };
@@ -524,7 +539,7 @@ pub(super) fn prewarm_and_swap(
         ctime_nsec: staged_stat.ctime_nsec,
     };
     if actual_meta != expected_meta {
-        return Err(SwapError::RetireStage(
+        return Err(SwapError::Verification(
             "staged AppImage metadata changed before swap".into(),
         ));
     }
@@ -580,8 +595,7 @@ pub(super) fn prewarm_and_swap(
                 target_mode,
                 expected_sha256,
                 install_lock,
-            )
-            .map_err(SwapError::RetireStage);
+            );
         }
         Err(e)
             if matches!(
@@ -670,39 +684,43 @@ fn swap_cross_device(
     target_mode: u32,
     expected_sha256: &str,
     install_lock: crate::tx::InstallLock,
-) -> Result<SwapRecord, String> {
+) -> Result<SwapRecord, SwapError> {
     let tmp_str = format!(
         ".{}.update-{}-xdev.tmp",
         dest_file_name.to_string_lossy(),
         std::process::id()
     );
-    let tmp_name = dirfd::entry_name_cstring(OsStr::new(&tmp_str), "xdev sibling temp")?;
+    let tmp_name = dirfd::entry_name_cstring(OsStr::new(&tmp_str), "xdev sibling temp")
+        .map_err(SwapError::RetireStage)?;
     dest_dir.unlink_entry(&tmp_name).ok();
-    let mut dst = dest_dir
-        .create_new_file(&tmp_name, 0o600)
-        .map_err(|e| format!("could not create cross-device sibling temp: {e}"))?;
+    let mut dst = dest_dir.create_new_file(&tmp_name, 0o600).map_err(|e| {
+        SwapError::RetireStage(format!("could not create cross-device sibling temp: {e}"))
+    })?;
 
-    let copy_res = (|| -> Result<(), String> {
+    let copy_res = (|| -> Result<(), SwapError> {
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = staged_file
-                .read(&mut buf)
-                .map_err(|e| format!("could not read staged AppImage: {e}"))?;
+            let n = staged_file.read(&mut buf).map_err(|e| {
+                SwapError::RetireStage(format!("could not read staged AppImage: {e}"))
+            })?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
-            dst.write_all(&buf[..n])
-                .map_err(|e| format!("could not write sibling temp: {e}"))?;
+            dst.write_all(&buf[..n]).map_err(|e| {
+                SwapError::RetireStage(format!("could not write sibling temp: {e}"))
+            })?;
         }
         if !encode_hex(&hasher.finalize()).eq_ignore_ascii_case(expected_sha256) {
-            return Err("staged AppImage SHA-256 mismatch during cross-device swap".into());
+            return Err(SwapError::Verification(
+                "staged AppImage SHA-256 mismatch during cross-device swap".into(),
+            ));
         }
         dst.set_permissions(fs::Permissions::from_mode(target_mode))
-            .map_err(|e| format!("could not chmod sibling temp: {e}"))?;
+            .map_err(|e| SwapError::RetireStage(format!("could not chmod sibling temp: {e}")))?;
         dst.sync_data()
-            .map_err(|e| format!("could not sync sibling temp: {e}"))?;
+            .map_err(|e| SwapError::RetireStage(format!("could not sync sibling temp: {e}")))?;
         Ok(())
     })();
     drop(dst);
@@ -734,7 +752,8 @@ fn swap_cross_device(
         dest_file_name.to_string_lossy(),
         std::process::id()
     );
-    let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "xdev rollback name")?;
+    let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "xdev rollback name")
+        .map_err(SwapError::RetireStage)?;
     dest_dir.unlink_entry(&bak_name).ok();
     let backup_via_link = fault_custom(FAULT_SWAP_HARDLINK_BACKUP).is_none()
         && dest_dir.link_to(&dest_name, &dest_dir, &bak_name).is_ok();
@@ -742,12 +761,14 @@ fn swap_cross_device(
         && let Err(e) = copy_dest_backup(&dest_dir, &dest_name, &bak_name, target_mode)
     {
         dest_dir.unlink_entry(&tmp_name).ok();
-        return Err(e);
+        return Err(SwapError::RetireStage(e));
     }
     if let Err(e) = dest_dir.rename_entry(&tmp_name, &dest_name) {
         dest_dir.unlink_entry(&bak_name).ok();
         dest_dir.unlink_entry(&tmp_name).ok();
-        return Err(format!("could not move sibling temp into place: {e}"));
+        return Err(SwapError::RetireStage(format!(
+            "could not move sibling temp into place: {e}"
+        )));
     }
     dest_dir.sync().ok();
     Ok(SwapRecord {

@@ -221,6 +221,8 @@ pub struct App<S: 'static> {
     pub(crate) wide_color_depth: crate::WideColorDepth,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
@@ -367,6 +369,7 @@ impl<S: 'static> App<S> {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            present_mode: None,
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),

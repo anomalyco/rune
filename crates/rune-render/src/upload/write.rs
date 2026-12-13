@@ -686,7 +686,7 @@ impl Renderer {
         );
         self.uploads.batched &= !diff.rebatch;
         if diff.invalidate_occlusion {
-            if let Some(fc) = shadow_prev_len.filter(|_| occ_valid).and_then(|_| diff.first_changed).filter(|&fc| fc > 0) {
+            if let Some(fc) = shadow_prev_len.filter(|_| occ_valid).and(diff.first_changed).filter(|&fc| fc > 0) {
                 self.uploads.occlusion.invalidate_from(fc);
             } else {
                 self.uploads.occlusion.invalidate();

@@ -141,6 +141,8 @@ pub struct MacPlatform {
     install_on_quit_flag: AtomicBool,
     found: Mutex<Option<FeedCandidate>>,
     pub(super) staged: Mutex<Option<Staged>>,
+    last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
+    pub(super) last_stage_allows_fallback: AtomicBool,
 }
 
 impl MacPlatform {
@@ -204,6 +206,8 @@ impl MacPlatform {
             install_on_quit_flag: AtomicBool::new(install_on_quit),
             found: Mutex::new(None),
             staged: Mutex::new(None),
+            last_install_failure: Mutex::new(None),
+            last_stage_allows_fallback: AtomicBool::new(true),
         })
     }
 
@@ -267,24 +271,29 @@ impl MacPlatform {
         app: &Path,
         expected_version: &str,
         check_gatekeeper: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::model::UpdateError> {
         verify_bundle(
             app,
             &self.bundle.id,
             &self.config.trust.mac_team,
             check_gatekeeper,
-        )?;
-        let info = bundle_info(app)?;
+        )
+        .map_err(crate::model::UpdateError::verification)?;
+        let info = bundle_info(app).map_err(crate::model::UpdateError::verification)?;
         if info.version != expected_version {
-            return Err(format!(
+            return Err(crate::model::UpdateError::verification(format!(
                 "staged bundle version {} did not match expected {expected_version}",
                 info.version
-            ));
+            )));
         }
         Ok(())
     }
 
-    fn verify_staged(&self, staged: &Staged, check_gatekeeper: bool) -> Result<(), String> {
+    fn verify_staged(
+        &self,
+        staged: &Staged,
+        check_gatekeeper: bool,
+    ) -> Result<(), crate::model::UpdateError> {
         match self.verify_quick(staged) {
             Ok(()) => Ok(()),
             Err(why) => {
@@ -308,7 +317,7 @@ impl MacPlatform {
             }
             receipt::clear_staged_receipt(&self.updates_dir);
             std::fs::remove_dir_all(&staged.dir).ok();
-            return Err(e);
+            return Err(e.to_string());
         }
         let _install_lock =
             DestDirLock::acquire(&self.bundle.path, false).map_err(|e| e.to_string())?;
@@ -372,12 +381,21 @@ impl MacPlatform {
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
         if let Err(e) = self.verify_staged(&staged, relaunch && self.check_gatekeeper()) {
+            let msg = e.to_string();
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind: crate::store::ApplyFailureKind::VerificationFailed,
+                    message: msg.clone(),
+                });
+            }
             receipt::clear_staged_receipt(&self.updates_dir);
             std::fs::remove_dir_all(&staged.dir).ok();
             if let Ok(mut slot) = self.staged.lock() {
                 *slot = None;
             }
-            return Err(e);
+            return Err(msg);
         }
         rune_core::marks::mark("update.handoff.verified");
 
@@ -448,6 +466,18 @@ impl Platform for MacPlatform {
                 .unwrap_or_default();
             return Ok(Some(Target::External { version, url }));
         }
+        if self
+            .store
+            .load()
+            .ok()
+            .is_some_and(|d| d.is_mechanism_blocked(&version))
+            && self.bundle.path.join(&self.exe_rel).is_file()
+        {
+            let dmg_target = self.external_target_slug(plat);
+            if let Some(url) = engine.external_installer_url_strict(&dmg_target) {
+                return Ok(Some(Target::External { version, url }));
+            }
+        }
         if let Ok(mut slot) = self.found.lock() {
             *slot = Some(*cand);
         }
@@ -455,6 +485,8 @@ impl Platform for MacPlatform {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        self.last_stage_allows_fallback
+            .store(true, Ordering::Release);
         let engine = self
             .engine
             .as_ref()
@@ -505,14 +537,63 @@ impl Platform for MacPlatform {
     fn fallback_download_url(&self) -> Option<String> {
         let engine = self.engine.as_ref()?;
         let dmg_target = self.external_target_slug(current_mac_platform());
-        let found = self.found.lock().ok().and_then(|g| g.clone());
-        engine.external_download_url_for(found.as_ref(), &dmg_target, true)
+        engine.external_installer_url_strict(&dmg_target)
     }
     fn has_staged(&self) -> bool {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
     }
+    fn is_install_intact(&self) -> bool {
+        self.bundle.path.join(&self.exe_rel).is_file()
+    }
     fn take_last_error(&self) -> Option<String> {
-        receipt::take_apply_failure(&self.updates_dir).map(|raw| self.hooks.format_error(&raw))
+        self.take_last_apply_failure().map(|f| f.message)
+    }
+
+    fn peek_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        if let Some(local) = self
+            .last_install_failure
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+        {
+            return Some(local);
+        }
+        receipt::peek_apply_failure_info(&self.updates_dir).map(|mut f| {
+            f.message = self.hooks.format_error(&f.message);
+            f
+        })
+    }
+
+    fn clear_last_apply_failure(&self) {
+        if let Ok(mut s) = self.last_install_failure.lock() {
+            *s = None;
+        }
+        receipt::clear_apply_failure(&self.updates_dir);
+    }
+
+    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        let f = self.peek_last_apply_failure();
+        self.clear_last_apply_failure();
+        f
+    }
+
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        if let Ok(g) = self.found.lock()
+            && let Some(ref c) = *g
+        {
+            let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
+            return Some((c.offer.version.clone(), sha));
+        }
+        let g = self.staged.lock().ok()?;
+        let s = g.as_ref()?;
+        Some((s.version.clone(), Some(s.sha256.clone())))
+    }
+
+    fn staged_digest(&self) -> Option<String> {
+        self.staged.lock().ok()?.as_ref().map(|s| s.sha256.clone())
+    }
+    fn stage_allows_external_fallback(&self) -> bool {
+        self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
 }
 

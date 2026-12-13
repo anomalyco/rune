@@ -622,6 +622,9 @@ impl<S: 'static> WindowSpec<S> {
         /// .vsync(false);
         /// ```
         vsync(enabled: bool);
+        /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`), like
+        /// [`App::present_mode`].
+        present_mode(mode: wgpu::PresentMode);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].

@@ -184,6 +184,7 @@ pub(in crate::window::host) fn prepare_window_render(
                 renderer.set_damage_copy_target(damage::copy_ring_target(
                     l.surface.as_ref(),
                     swap,
+                    l.config.present_mode,
                     false,
                 ));
                 l.damage.note_whole(size, clear, swap, atlas, fade_stops);
@@ -200,6 +201,7 @@ pub(in crate::window::host) fn prepare_window_render(
                 renderer.set_damage_copy_target(damage::copy_ring_target(
                     l.surface.as_ref(),
                     swap,
+                    l.config.present_mode,
                     whole.is_none() && corners == 0.0 && !compositor_active,
                 ));
                 let loop_ok = !suppressed_unfocused
@@ -256,7 +258,8 @@ pub(in crate::window::host) fn prepare_window_render(
                         rt.upload_prefix_proof(looped.is_some()),
                         &rt.instances,
                     );
-                    let planned = l.damage.plan_with_images_surfaces_and_scroll_hint_inline(
+                    let most_pct = l.damage.most_pct_for_gpu(gpu);
+                    let planned = l.damage.plan_with_images_surfaces_scroll_hint_and_most_inline(
                         renderer.last_instances(),
                         &rt.instances,
                         size,
@@ -270,6 +273,7 @@ pub(in crate::window::host) fn prepare_window_render(
                         skip_prefix,
                         allow_scroll,
                         scrolling,
+                        most_pct,
                     );
                     match planned.plan {
                         damage::InlinePlan::All(why) => {

@@ -74,9 +74,9 @@ impl Drop for SharedRgbaLease {
 
 enum GpuOnlyRgbaStorage {
     /// Owned `Vec<u8>` charged by full heap `capacity()`.
-    Owned(Vec<u8>, procwatch::Lease),
+    Owned { data: Vec<u8>, _lease: procwatch::Lease },
     /// Shared `Arc<[u8]>`: lease field is listed first so it drops before the `Arc` frees memory.
-    Shared(SharedRgbaLease, Arc<[u8]>),
+    Shared { _lease: SharedRgbaLease, data: Arc<[u8]> },
 }
 
 /// Resident CPU straight-alpha RGBA8 buffer for a GPU-only [`super::Pixels`] frame. Tracks its
@@ -92,7 +92,7 @@ impl GpuOnlyRgbaBytes {
     pub(crate) fn from_vec(rgba: Vec<u8>, owner: Weak<FrameInner>) -> Arc<Self> {
         let lease = crate::IMAGE_CACHES_GAUGE.track(rgba.capacity());
         Arc::new(Self {
-            buf: GpuOnlyRgbaStorage::Owned(rgba, lease),
+            buf: GpuOnlyRgbaStorage::Owned { data: rgba, _lease: lease },
             owner,
         })
     }
@@ -100,7 +100,7 @@ impl GpuOnlyRgbaBytes {
     pub(crate) fn from_shared(rgba: Arc<[u8]>, owner: Weak<FrameInner>) -> Arc<Self> {
         let lease = SharedRgbaLease::acquire(&rgba);
         Arc::new(Self {
-            buf: GpuOnlyRgbaStorage::Shared(lease, rgba),
+            buf: GpuOnlyRgbaStorage::Shared { _lease: lease, data: rgba },
             owner,
         })
     }
@@ -108,8 +108,8 @@ impl GpuOnlyRgbaBytes {
     #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
         match &self.buf {
-            GpuOnlyRgbaStorage::Owned(v, _) => v.as_slice(),
-            GpuOnlyRgbaStorage::Shared(_, s) => s.as_ref(),
+            GpuOnlyRgbaStorage::Owned { data, .. } => data.as_slice(),
+            GpuOnlyRgbaStorage::Shared { data, .. } => data.as_ref(),
         }
     }
 
@@ -124,8 +124,8 @@ impl GpuOnlyRgbaBytes {
     #[cfg(test)]
     pub(super) fn leased_bytes(&self) -> usize {
         match &self.buf {
-            GpuOnlyRgbaStorage::Owned(_, lease) => lease.bytes(),
-            GpuOnlyRgbaStorage::Shared(lease, _) => lease.leased_bytes(),
+            GpuOnlyRgbaStorage::Owned { _lease, .. } => _lease.bytes(),
+            GpuOnlyRgbaStorage::Shared { _lease, .. } => _lease.leased_bytes(),
         }
     }
 }

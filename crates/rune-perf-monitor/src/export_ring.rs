@@ -421,15 +421,17 @@ impl ExportRing {
         (None, false)
     }
 
-    /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`)
-    /// and updated total main-thread work/breach flag onto the retained frame matching `seq` (or
-    /// the newest frame when `seq` is `None`).
+    /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`),
+    /// post-encoded UI-thread allocations, and updated total main-thread work/breach flag onto the
+    /// retained frame matching `seq` (or the newest frame when `seq` is `None`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn backfill_stage(
         &mut self,
         seq: Option<u64>,
         stage: rune::FrameStage,
         dur: std::time::Duration,
         new_work: Option<std::time::Duration>,
+        extra_alloc: Option<ThreadTraffic>,
         breached: bool,
         trigger_hit: bool,
     ) -> Option<HeldExportFrame> {
@@ -445,6 +447,9 @@ impl ExportRing {
                 self.items[idx].add_stage_us(stage_idx, add_us);
                 if let Some(work) = new_work {
                     self.items[idx].set_work_and_breach(work, breached, trigger_hit);
+                }
+                if let Some(alloc) = extra_alloc {
+                    self.items[idx].add_ui_alloc(alloc);
                 }
                 let frame = self.items[idx];
                 let top_system = frame.top_system_from(&self.top_systems);

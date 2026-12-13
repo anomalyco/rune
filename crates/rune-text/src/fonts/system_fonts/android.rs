@@ -166,8 +166,7 @@ impl FontConfig {
         let mut cur = to_lowercase_owned(&first.to);
         let mut seen = [0usize; 16];
         seen[0] = first_idx;
-        let mut seen_len = 1usize;
-        for _ in 1..16 {
+        for seen_len in 1..16 {
             let Some(&idx) = self.alias_index.get(&cur) else {
                 break;
             };
@@ -175,7 +174,6 @@ impl FontConfig {
                 return None;
             }
             seen[seen_len] = idx;
-            seen_len += 1;
             let alias = &self.aliases[idx];
             if weight.is_none() {
                 weight = alias.weight;

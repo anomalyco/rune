@@ -6,8 +6,8 @@ use crate::pixels::DirtyAtlasRect;
 use crate::render::{Instance, Kind};
 
 use super::{
-    Area, MOST, RECTS, add, area_u64, bounds, bounds_from_quad, clip_bounds, cluster_many,
-    intersect_rect, join,
+    Area, RECTS, add, area_u64, bounds, bounds_from_quad, clip_bounds, cluster_many,
+    exceeds_most_pct, intersect_rect, join,
 };
 
 /// Result of mapping pending [`DirtyAtlasRect`] writes against the current frame's instances.
@@ -171,12 +171,13 @@ pub(super) fn collect_image_damage(
 }
 
 /// Folds `extra` dirty rectangles into `existing` (`Area::Rects`), respecting `RECTS` clustering
-/// and the `MOST` full-frame area threshold, and updates `seen` (union for `frame-profile`).
+/// and the `most_pct` full-frame area threshold, and updates `seen` (union for `frame-profile`).
 pub(super) fn merge_image_rects(
     existing: Vec<[u32; 4]>,
     extra: Vec<[u32; 4]>,
     size: (u32, u32),
     seen: &mut Option<[u32; 4]>,
+    most_pct: u32,
 ) -> (Area, &'static str) {
     if extra.is_empty() {
         return (Area::Rects(existing), "image rects");
@@ -187,7 +188,7 @@ pub(super) fn merge_image_rects(
         *seen = Some(seen.map_or(r, |s| join(s, r)));
     }
     let rects = if combined.len() > 256 {
-        cluster_many(&combined, size)
+        cluster_many(&combined, size, most_pct)
     } else {
         combined.sort_unstable_by_key(|r| (r[1], r[0]));
         // `add` keeps at most `RECTS` rects (and never more than it was given), so one
@@ -199,7 +200,7 @@ pub(super) fn merge_image_rects(
         out
     };
     let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-    if total as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 {
+    if exceeds_most_pct(total, size, most_pct) {
         (Area::All, "most of it changed")
     } else {
         (Area::Rects(rects), "image rects")

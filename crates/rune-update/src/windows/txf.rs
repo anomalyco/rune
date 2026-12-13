@@ -32,7 +32,7 @@ pub fn publish_transacted(
     };
     if let Err(e) = tx.rename(root, previous) {
         drop(tx);
-        if tx_not_supported(&e) {
+        if tx_not_supported(&e) && root.exists() && stage.exists() {
             return Err(TransactedError::Unsupported(e));
         }
         return Err(TransactedError::Failed(e));
@@ -55,7 +55,7 @@ pub fn retire_transacted(old: &Path, guard_exe: Option<&str>) -> Result<Mode, Tr
     };
     if let Err(e) = unlink_node(Some(&tx), old, guard_exe) {
         drop(tx);
-        if tx_not_supported(&e) {
+        if tx_not_supported(&e) && old.exists() {
             return Err(TransactedError::Unsupported(e));
         }
         return Err(TransactedError::Failed(e));

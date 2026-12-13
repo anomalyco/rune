@@ -168,7 +168,7 @@ impl Renderer {
         target: &Target,
         layer_index: usize,
     ) {
-        self.draw_drop_shadow_pass(&mut **pass, format, blend, target, layer_index);
+        self.draw_drop_shadow_pass(pass, format, blend, target, layer_index);
     }
 
     pub(crate) fn draw_drop_shadow_pass(

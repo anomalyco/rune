@@ -167,7 +167,7 @@ fn push_transformed_instances(
     }
     if clip_run_open {
         out.push(Instance::end_layer());
-        if let Some(m) = out_marks.as_deref_mut() {
+        if let Some(m) = out_marks {
             m.push(clip_run_mark);
         }
     }

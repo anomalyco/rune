@@ -394,6 +394,14 @@ impl RuntimeCore {
         {
             return Err(());
         }
+        if crate::runtime::virtual_list::enclosing_growth::has_unsettled_enclosing_growth_for_cert(
+            &self.tree.nodes,
+            list_idx,
+            viewport_idx,
+            &self.motion,
+        ) {
+            return Err(());
+        }
         if list_node
             .handlers
             .get()

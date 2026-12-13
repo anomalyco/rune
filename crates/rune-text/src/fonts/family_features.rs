@@ -627,7 +627,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(resolved.clone());
                 } else {
-                    drop(vac);
                     self.family_feature_blobs.clear();
                     self.family_feature_blobs.insert(cache_key, resolved.clone());
                 }
@@ -663,7 +662,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(feats.clone());
                 } else {
-                    drop(vac);
                     self.primary_family_features.clear();
                     self.primary_family_features.insert(key, feats.clone());
                 }

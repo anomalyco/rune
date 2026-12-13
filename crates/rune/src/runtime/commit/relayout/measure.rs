@@ -124,12 +124,31 @@ impl Measurement<'_> {
             if !include(path) {
                 continue;
             }
-            let scroll = self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id));
-            let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
+            let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
+                .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
+            let list_idx = self.path_ids.get(path.as_str())
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == *path && n.virtual_list()))
+                .or_else(|| self.nodes.iter().position(|n| n.path == *path && n.virtual_list()));
+            let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
+            let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
             let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
             let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
-            let (offset, pinned) = v.locate(raw, held);
-            v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
+            let (offset, pinned) = match (list_idx, scroll_idx) {
+                (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
+                    self.nodes, li, si, self.motion, v, raw, held,
+                    virtual_list::enclosing_growth::TreeGrowthMode::Applied,
+                ),
+                _ => v.locate(raw, held),
+            };
+            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
+            if held {
+                v.anchor_offset = None;
+            }
         }
     }
 
@@ -158,29 +177,42 @@ impl Measurement<'_> {
         nodes: &[Node],
         exclude: impl Fn(&str) -> bool,
     ) -> bool {
-        let is_hidden_at = |path: &str, keep: fn(&Node) -> bool| {
+        let node_idx_at = |path: &str, keep: fn(&Node) -> bool| {
             self.path_ids
                 .get(path)
                 .and_then(|id| self.node_index.get(id))
                 .copied()
                 .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
                 .or_else(|| nodes.iter().position(|n| n.path == path && keep(n)))
-                .is_some_and(|i| nodes[i].hidden())
         };
         self.virtuals.iter().any(|(path, v)| {
-            if exclude(path)
-                || is_hidden_at(path, Node::virtual_list)
-                || is_hidden_at(&v.scroll_path, |_| true)
-            {
+            if exclude(path) {
+                return false;
+            }
+            let list_idx = node_idx_at(path, Node::virtual_list);
+            let scroll_idx = node_idx_at(&v.scroll_path, |_| true);
+            if list_idx.is_some_and(|i| nodes[i].hidden()) || scroll_idx.is_some_and(|i| nodes[i].hidden()) {
                 return false;
             }
             self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
-                let (offset, pinned) = if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) };
+                let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
+                let (offset, pinned) = match (list_idx, scroll_idx) {
+                    (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
+                        nodes, li, si, self.motion, v, raw, held,
+                        virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
+                            tx: None,
+                            first: self.commits == 0,
+                            reduced_motion: self.reduced_motion,
+                            viewport: self.viewport,
+                        },
+                    ),
+                    _ => v.at(raw, held),
+                };
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| {
             !exclude(path)
-                && !is_hidden_at(path, Node::virtual_items)
+                && !node_idx_at(path, Node::virtual_items).is_some_and(|i| nodes[i].hidden())
                 && c.wants_window(path, self.focused)
         })
     }

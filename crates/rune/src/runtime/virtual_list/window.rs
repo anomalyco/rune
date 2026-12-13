@@ -35,17 +35,37 @@ impl types::TreeState {
         }
     }
 
-    /// A list's scroll offset within its window, and whether that viewport is pinned to its end.
+    /// A list's scroll offset within its window, and whether that viewport is pinned to its end,
+    /// projected through any unsettled enclosing `.growth(...)` stacks.
     #[inline]
     pub(in crate::runtime) fn virtual_window_offset(
         &self,
         scrolls: &HashMap<NodeId, ScrollState>,
+        motion: &tracks::MotionState,
+        list_path: &str,
         v: &crate::el::virtual_list::VirtualList,
     ) -> (f64, bool) {
-        self.id_of_path(&v.scroll_path).and_then(|id| scrolls.get(&id))
-            .map_or((0.0, false), |s| {
-                if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) }
-            })
+        let Some(si) = self.index_of_path(&v.scroll_path) else {
+            return (0.0, false);
+        };
+        let Some(s) = scrolls.get(&self.nodes[si].id) else {
+            return (0.0, false);
+        };
+        let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
+        if let Some(li) = self.index_of_path(list_path) {
+            enclosing_growth::at_in_tree(
+                &self.nodes,
+                li,
+                si,
+                Some(motion),
+                v,
+                raw,
+                held,
+                enclosing_growth::TreeGrowthMode::Applied,
+            )
+        } else {
+            v.at(raw, held)
+        }
     }
 }
 
@@ -75,7 +95,7 @@ impl RuntimeCore {
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
+        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.viewport_uncovered(offset, pinned)
     }
 
@@ -101,20 +121,33 @@ impl RuntimeCore {
             if !want_ov && !want_full && !want_detail { continue; }
             let path = self.tree.nodes[i].path.clone();
             let Some(v_ref) = self.commit.virtuals.get(path.as_str()) else { continue };
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v_ref);
+            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path.as_str(), v_ref);
             let uncovered = v_ref.viewport_uncovered(offset, pinned);
             let horizontal = v_ref.horizontal;
             let custom_inset = v_ref.visible_inset;
             let scroll_idx = self.tree.index_of_path(&v_ref.scroll_path);
             let (raw_scroll, raw_pinned) = scroll_idx
-                .and_then(|si| self.scroll.scrolls.get(&self.tree.nodes[si].id))
-                .map_or((0.0, false), |s| {
+                .and_then(|si| self.scroll.scrolls.get(&self.tree.nodes[si].id).map(|s| (si, s)))
+                .map_or((0.0, false), |(si, s)| {
                     if horizontal {
                         (s.x.offset, false)
-                    } else if s.pinned() {
-                        (s.max, true)
                     } else {
-                        (s.offset, false)
+                        let proj = enclosing_growth::project_in_tree(
+                            &self.tree.nodes,
+                            i,
+                            si,
+                            &self.motion,
+                            enclosing_growth::TreeGrowthMode::Applied,
+                        );
+                        if proj.unsettled {
+                            let top = f64::from(v_ref.top);
+                            let eff_top = (top + proj.dy).max(0.0);
+                            (s.offset - (eff_top - top), false)
+                        } else if s.pinned() {
+                            (s.max, true)
+                        } else {
+                            (s.offset, false)
+                        }
                     }
                 });
             let (sticky_lead, sticky_trail) = if !uncovered && (want_full || want_detail) {
@@ -258,7 +291,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
+        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
     }
 
@@ -280,7 +313,7 @@ impl RuntimeCore {
         let mut unfilled = 0;
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_window(path, v) { continue; }
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
+            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
             unfilled += v.unfilled(offset, pinned);
         }
         unfilled

@@ -99,7 +99,7 @@ pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> V
 
 /// Non-generic body of [`unique_sanitized_names`], compiled once for every caller's iterator.
 #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-fn unique_sanitized_names_inner<'a>(iter: &mut dyn Iterator<Item = &'a str>) -> Vec<String> {
+fn unique_sanitized_names_inner(iter: &mut dyn Iterator<Item = &str>) -> Vec<String> {
     use std::fmt::Write as _;
     #[inline]
     fn lowercase_key(s: &str) -> String {
