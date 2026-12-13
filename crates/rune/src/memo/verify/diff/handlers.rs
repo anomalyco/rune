@@ -176,6 +176,7 @@ pub(super) fn diff_input(
         || ia.reveal_caret_on_focus != ib.reveal_caret_on_focus
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
+        || ia.accepts_text_drop != ib.accepts_text_drop
         || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only
         || ia.selection_style != ib.selection_style
@@ -300,7 +301,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.loop_times == *loop_times
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
-        && opt_f32_eq(a.ride_bottom, *ride_bottom)
+        && a.ride_bottom == *ride_bottom
         && a.above == *above
         && a.above_boundary == *above_boundary
         && a.span_y_of == *span_y_of

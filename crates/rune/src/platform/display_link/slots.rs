@@ -97,8 +97,8 @@ impl DisplayLink {
         if rebuild_link {
             let rebuild_ok = pacing.rebuild_inner(window, false);
             if !rebuild_ok {
-                *slot = None;
                 let _ = pacing.core.take_urgent();
+                *slot = None;
             }
             return resolve_watchdog_rebuild_opportunity(opp, rebuild_ok);
         }
@@ -281,8 +281,15 @@ impl DisplayLink {
     ) -> (Opportunity, bool) {
         self.last_claim = None;
         let was_coasting = !self.core.paced();
+        let had_slot_retry = slot_retry.is_some();
         if !self.start() {
             let _ = self.core.take_urgent();
+            self.stats.record_claim(
+                Opportunity::Now,
+                None,
+                had_slot_retry,
+                crate::frame::stage::obs_active(),
+            );
             return (Opportunity::Now, false);
         }
         let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
@@ -315,6 +322,12 @@ impl DisplayLink {
             }
             None => self.core.claim_with_skip(tick, stale_tick, now),
         };
+        self.stats.record_claim(
+            opportunity,
+            skip,
+            had_slot_retry,
+            crate::frame::stage::obs_active(),
+        );
         if opportunity.target().is_some() {
             self.last_claim = Some((rollback, consumed));
         }
@@ -322,8 +335,6 @@ impl DisplayLink {
         if let Some(reason) = skip {
             crate::frame::live_log::pacing_skip(reason);
         }
-        #[cfg(not(feature = "frame-profile"))]
-        let _ = skip;
         let desired = self.sync_promotion(now);
         let mut rebuild_link =
             self.observe_promotion_watchdog(now, raw_target, raw_fired, consumed);
@@ -351,6 +362,7 @@ impl DisplayLink {
             if let Some((seq, prev)) = consumed {
                 self.callback.unconsume(seq, prev);
             }
+            self.stats.record_unclaim();
         }
     }
 

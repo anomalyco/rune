@@ -20,7 +20,15 @@ impl El {
     /// keeps its screen Y steady through lane growth/shrink without a second spring. It also
     /// sets `frame_motion(Anim::INSTANT)`, so its own layout spring doesn't fight the ride.
     pub fn ride_bottom(mut self, min_top: f32) -> Self {
-        self.cold_mut().ride_bottom = Some(min_top);
+        self.cold_mut().ride_bottom = Some(super::RowBottom::Move { min_top_bits: min_top.to_bits() });
+        self.frame_motion(rune_motion::Anim::INSTANT)
+    }
+
+    /// Resize this surface with its enclosing growth row, keeping its top and bottom
+    /// inset fixed. The children keep their final layout. Unlike a rectangular reveal,
+    /// a rounded card paints its bottom corners even partway through a reversal.
+    pub fn stretch_bottom(mut self) -> Self {
+        self.cold_mut().ride_bottom = Some(super::RowBottom::Stretch);
         self.frame_motion(rune_motion::Anim::INSTANT)
     }
 }

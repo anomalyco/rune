@@ -2,9 +2,10 @@
 //! source on winit's display connection.
 //!
 //! One shared controller per `wl_display` binds a single `wl_data_device` per `wl_seat` across all
-//! windows (KWin only delivers drags to a client's first data device per seat), spawns `WaylandWatch`
-//! only while drop targets are registered, and drives owned clipboard `wl_data_source`s through
-//! `window::wayland_wake` with zero background threads. Destroys every live proxy before exit.
+//! windows (KWin only delivers drags to a client's first data device per seat) and drives drop
+//! targets, outgoing drags, private `app_drag` sessions, and owned clipboard `wl_data_source`s
+//! through `window::wayland_wake` with zero persistent reader threads. Destroys every live proxy
+//! before exit.
 
 use std::cell::RefCell;
 use std::os::fd::AsFd;
@@ -35,7 +36,7 @@ use super::machine::{
 };
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
-use super::watch::{WakePool, WaylandWatch, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
+use super::watch::{WakePool, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
 use crate::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
@@ -48,17 +49,19 @@ use crate::window::FileStep;
 
 mod app_drag;
 mod clipboard;
+#[cfg(test)]
+mod wake_tests;
 use app_drag::AppDragWire;
 pub(crate) use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
 use clipboard::{ClipboardWorker, OwnedClipboard};
 pub(crate) use clipboard::{
     ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_event_loop,
-    ensure_clipboard_for_window, has_clipboard, has_pending_clipboard_events, hold_clipboard,
-    mark_display_dead, needs_clipboard_wake, owns_clipboard, pump_clipboard, send_clipboard,
+    ensure_clipboard_for_window, has_clipboard, has_pending_wayland_events, hold_clipboard,
+    mark_display_dead, needs_wayland_wake, owns_clipboard, pump_clipboard, send_clipboard,
     try_write_focused,
 };
 #[cfg(test)]
-pub(crate) use clipboard::{ensure_clipboard_for_display, has_controller, has_watch};
+pub(crate) use clipboard::{ensure_clipboard_for_display, has_controller};
 
 thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
@@ -504,7 +507,6 @@ struct Controller {
     queue: EventQueue<QueueState>,
     state: QueueState,
     reply_rx: mpsc::Receiver<WorkerReply>,
-    watch: Option<WaylandWatch>,
     /// Windows holding the device for the clipboard, by their wake tokens.
     clipboard_holds: Vec<WindowToken>,
     /// The last hold's token, above `WindowMap`'s, which count up from 1.
@@ -552,7 +554,7 @@ impl Controller {
         queue.flush().ok();
         Some(Self {
             display_ptr: display_ptr as usize, conn, globals: Some(globals), queue, state,
-            reply_rx, watch: None, clipboard_holds: Vec::new(), clipboard_token: 1 << 63,
+            reply_rx, clipboard_holds: Vec::new(), clipboard_token: 1 << 63,
             clipboard_rx: None, display_clipboard: false, clipboard_serial: None, dead: false,
         })
     }
@@ -561,9 +563,6 @@ impl Controller {
         let token = self.state.windows.register(surface);
         self.state.app_drag.register(surface, token);
         self.state.wakers.add(token, wake);
-        if self.watch.is_none() && !self.is_dead() {
-            self.watch = WaylandWatch::spawn(self.conn.clone(), self.state.wakers.clone());
-        }
         token
     }
 
@@ -582,7 +581,6 @@ impl Controller {
         for &seat_name in super::types::SeatKeys::from_map(&self.state.seats).as_slice() {
             self.state.step_seat(seat_name, Event::UnregisterWindow { surface, token });
         }
-        if self.state.windows.is_empty() && !self.state.drag_source.is_active() && !self.state.app_drag.is_active() { self.watch = None; }
         self.flush_if_needed();
     }
 
@@ -655,8 +653,6 @@ impl Controller {
             self.mark_dead_and_abandon_clipboard(true);
             self.state.drag_source.on_display_lost(&self.state.wakers, &mut self.state.needs_flush);
             self.state.on_app_drag_display_lost();
-        } else if let Some(watch) = &self.watch {
-            watch.turned();
         }
         lost
     }
@@ -666,8 +662,6 @@ impl Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        // Stop and join the reader thread before draining or destroying proxies.
-        self.watch = None;
         self.state.tearing_down = true;
         let dead = self.is_dead();
         self.unlink_clipboard();

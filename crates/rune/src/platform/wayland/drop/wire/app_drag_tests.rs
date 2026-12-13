@@ -691,13 +691,16 @@ fn cross_window_v3_app_drag_delivers_typed_payload_with_zero_pipe_reads() {
     }));
 
     // Compositor delivers offer to Window A, then moves to Window B with two motions (coalesced).
+    assert!(super::super::needs_wayland_wake());
     let offer_a = mock.announce_offer(&[&mime], Some(APP_DRAG_ACTIONS), Some(DND_ACTION_MOVE));
     mock.send_enter(100, mock.surface_a_id, 30.0, 10.0, offer_a);
     assert!(!mock.sync_and_pump());
+    assert!(super::super::has_pending_wayland_events(), "queued AppDragStep must request wake");
     assert_eq!(
         take_app_drag_for_display(mock.display_ptr, mock.surface_a_id),
         vec![AppDragStep::Hover { drag_id, at: (30.0, 10.0) }]
     );
+    assert!(!super::super::has_pending_wayland_events());
     assert!(take_file_steps_for_display(mock.display_ptr, mock.surface_a_id).is_empty());
 
     mock.send_leave();

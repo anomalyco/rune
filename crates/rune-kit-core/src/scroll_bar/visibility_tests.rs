@@ -258,6 +258,7 @@ fn a_pulse_is_due_at_its_hold_and_fade_summed_before_now() {
                 revealed: false,
                 now,
                 hold,
+                fade_tail: FADE_TAIL,
             }),
         )
     };
@@ -274,7 +275,10 @@ fn a_pulse_is_due_at_its_hold_and_fade_summed_before_now() {
     );
     // Letting go after a hold at 0.3 s gives the same deadline.
     let mut held = BarState::Overlay { phase: Phase::Held, glide: Glide::Idle };
-    step(&mut held, Event::LetGo { pressed: false, revealed: false, area_reveals: false, now: 0.3, hold });
+    step(
+        &mut held,
+        Event::LetGo { pressed: false, revealed: false, area_reveals: false, now: 0.3, hold, fade_tail: FADE_TAIL },
+    );
     assert_eq!(held.pulse_until(), 1.4000000000000001);
 }
 
@@ -689,4 +693,178 @@ fn track_and_track_hover_paint_trough_at_rest_and_on_hover_without_view_runs() {
     frames(&mut reduced, 30);
     assert_eq!(info(&reduced, "scroll-bar").fill, TROUGH_HOVER, "track hover colour settles");
     assert_eq!((reduced.frame(1.0 / 60.0), reduced.live_pending()), (false, false), "idle once settled");
+}
+
+#[test]
+fn custom_fade_tail_preserves_exact_hold_until_without_drift() {
+    use std::time::Duration;
+
+    use super::visibility::{BarState, Effect, Event, Follow, Glide, Opacity, Phase, step};
+
+    let hold = Duration::from_millis(500);
+    for fade_tail in [0.0, 0.2, 1.25] {
+        let mut state = BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle };
+        step(
+            &mut state,
+            Event::Follow(Follow {
+                shows: true,
+                overlay: true,
+                scrolled: true,
+                instant: false,
+                resized: false,
+                lengthened: false,
+                extent_changed: false,
+                pressed: false,
+                revealed: false,
+                now: 2.0,
+                hold,
+                fade_tail,
+            }),
+        );
+        assert_eq!(
+            state,
+            BarState::Overlay {
+                phase: Phase::Pulsing { hold_until: 2.5, until: 2.0 + (0.5 + fade_tail) },
+                glide: Glide::Idle,
+            },
+            "fade_tail={fade_tail}: exact hold_until and until"
+        );
+
+        // Holding mid-pulse preserves exact hold_until (never subtracting hardcoded FADE_TAIL).
+        let mut held = state;
+        step(&mut held, Event::Hold);
+        assert_eq!(held, BarState::Overlay { phase: Phase::HeldScrolled { hold_until: 2.5 }, glide: Glide::Idle });
+
+        // Area-reveals LetGo before hold_until resumes with remaining hold and exact fade_tail.
+        let effects = step(
+            &mut held,
+            Event::LetGo { pressed: false, revealed: false, area_reveals: true, now: 2.2, hold, fade_tail },
+        );
+        assert_eq!(
+            held,
+            BarState::Overlay { phase: Phase::Pulsing { hold_until: 2.5, until: 2.5 + fade_tail }, glide: Glide::Idle }
+        );
+        assert!(effects.into_iter().any(|e| match e {
+            Effect::Opacity(Opacity::Pulse { hold: rem }) => (rem.as_secs_f64() - 0.3).abs() < 1e-6,
+            _ => false,
+        }));
+
+        // Revealed Follow past hold_until (even while still inside a long fade_tail) transitions to
+        // plain Held instead of carrying an expired hold_until.
+        let mut after_hold = state;
+        step(
+            &mut after_hold,
+            Event::Follow(Follow {
+                shows: true,
+                overlay: true,
+                scrolled: false,
+                instant: false,
+                resized: false,
+                lengthened: false,
+                extent_changed: false,
+                pressed: false,
+                revealed: true,
+                now: 2.6,
+                hold,
+                fade_tail,
+            }),
+        );
+        assert_eq!(after_hold, BarState::Overlay { phase: Phase::Held, glide: Glide::Idle });
+    }
+}
+
+#[test]
+fn custom_hold_and_fade_drive_overlay_runtime_lifecycle() {
+    use std::time::Duration;
+
+    use rune::{Anim, Curve, Easing, GesturePhase, WheelEvent};
+
+    fn styled_pane(style: &ScrollBarStyle, _: &mut rune::Cx<ScrollBarStyle>) -> El {
+        col().size(200.0, 100.0).child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(100.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(col().children((0..24).map(|i| el().key(format!("r{i}")).w_full().h(20.0))))
+                .scroll_bar_styled(*style),
+        )
+    }
+
+    let k = Kit::neutral(true);
+
+    // 1. Short 200 ms hold with instant enter & leave: visible immediately on scroll, holds 200 ms,
+    //    then snaps to 0.0 well before the default 750 ms hold.
+    let instant_short =
+        ScrollBarStyle::from_kit(&k).hold(Duration::from_millis(200)).fade(Anim::INSTANT, Anim::INSTANT);
+    let mut rt_short = rune::Runtime::new(instant_short, styled_pane, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt_short.frame(0.0);
+    assert_eq!(opacity(&rt_short, "scroll-bar"), 0.0);
+    rt_short.wheel_event(
+        WheelEvent::new(0.0, -40.0).at(100.0, 50.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    rt_short.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt_short, "scroll-bar"), 1.0, "instant enter shows on first scroll frame");
+    frames(&mut rt_short, 6); // +100 ms: inside 200 ms hold
+    assert_eq!(opacity(&rt_short, "scroll-bar"), 1.0, "stays visible during 200 ms hold");
+    frames(&mut rt_short, 10); // +167 ms -> ~267 ms total: past 200 ms hold with instant leave
+    assert_eq!(opacity(&rt_short, "scroll-bar"), 0.0, "instant leave drops immediately after 200 ms hold");
+
+    // 2. Long 1200 ms hold with 50 ms linear enter and 250 ms linear leave: stays up past default
+    //    750 ms HOLD, then fades linearly between 1200 ms and 1450 ms.
+    let long_tween = ScrollBarStyle::from_kit(&k)
+        .hold(Duration::from_millis(1200))
+        .fade(Curve::tween(0.05, Easing::Linear), Curve::tween(0.25, Easing::Linear));
+    let mut rt_long = rune::Runtime::new(long_tween, styled_pane, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt_long.frame(0.0);
+    rt_long.wheel_event(
+        WheelEvent::new(0.0, -40.0).at(100.0, 50.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    rt_long.frame(1.0 / 60.0);
+    frames(&mut rt_long, 6); // +100 ms: past 50 ms enter
+    assert!(opacity(&rt_long, "scroll-bar") > 0.99);
+    frames(&mut rt_long, 54); // +900 ms -> 1000 ms total: past default 750 ms, inside 1200 ms hold
+    assert!(opacity(&rt_long, "scroll-bar") > 0.99, "custom 1200 ms hold outlasts default 750 ms HOLD");
+    frames(&mut rt_long, 18); // +300 ms -> 1300 ms total: 100 ms into 250 ms linear leave
+    let mid = opacity(&rt_long, "scroll-bar");
+    assert!(mid > 0.05 && mid < 0.95, "mid-250 ms linear fade-out: {mid}");
+    frames(&mut rt_long, 24); // +400 ms -> 1700 ms total: fade complete
+    assert_eq!(opacity(&rt_long, "scroll-bar"), 0.0, "fade-out completes at 0.0");
+
+    // 3. `Curve::Decay` on enter and leave normalizes to instant instead of leaving the bar stuck
+    //    at 0.0 or permanently visible at 1.0.
+    let decay_style = ScrollBarStyle::from_kit(&k)
+        .hold(Duration::from_millis(200))
+        .fade(Curve::Decay(rune::Decay::IOS_NORMAL), Curve::Decay(rune::Decay::IOS_FAST));
+    let mut rt_decay = rune::Runtime::new(decay_style, styled_pane, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt_decay.frame(0.0);
+    rt_decay.wheel_event(
+        WheelEvent::new(0.0, -40.0).at(100.0, 50.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    rt_decay.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt_decay, "scroll-bar"), 1.0, "normalized decay enter reveals immediately");
+    frames(&mut rt_decay, 16); // +267 ms: past 200 ms hold
+    assert_eq!(opacity(&rt_decay, "scroll-bar"), 0.0, "normalized decay leave never leaves bar stuck visible");
+
+    // 4. Delayed enter is stripped (so pulse reveal is never cancelled) and positive leave delay
+    //    extends the effective hold window to match Live::pulse 1:1.
+    use rune::AnimExt as _;
+    let delayed = ScrollBarStyle::from_kit(&k)
+        .hold(Duration::from_millis(200))
+        .fade(Curve::tween(0.05, Easing::Linear).delay(0.25), Curve::tween(0.15, Easing::Linear).delay(0.20));
+    let mut rt_delayed = rune::Runtime::new(delayed, styled_pane, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt_delayed.frame(0.0);
+    rt_delayed.wheel_event(
+        WheelEvent::new(0.0, -40.0).at(100.0, 50.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    rt_delayed.frame(1.0 / 60.0);
+    frames(&mut rt_delayed, 6); // +100 ms: enter (50 ms) succeeded, not cancelled by pulse
+    assert!(opacity(&rt_delayed, "scroll-bar") > 0.99, "stripped enter delay still reveals on pulse");
+    frames(&mut rt_delayed, 12); // +200 ms -> 300 ms total: inside 200 ms hold + 200 ms leave delay
+    assert!(opacity(&rt_delayed, "scroll-bar") > 0.99, "leave delay extends effective hold window to 400 ms");
+    frames(&mut rt_delayed, 11); // +183 ms -> ~483 ms total: ~83 ms into 150 ms linear leave fade
+    let mid_d = opacity(&rt_delayed, "scroll-bar");
+    assert!(mid_d > 0.05 && mid_d < 0.95, "mid-150 ms fade after 400 ms effective hold: {mid_d}");
+    frames(&mut rt_delayed, 12); // +200 ms -> ~683 ms total: fade complete
+    assert_eq!(opacity(&rt_delayed, "scroll-bar"), 0.0, "delayed leave finishes cleanly at 0.0");
 }

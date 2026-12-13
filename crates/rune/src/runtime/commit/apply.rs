@@ -22,7 +22,7 @@ impl RuntimeCore {
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     pub(in crate::runtime) fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
         let _apply_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, retained_rebuilt, retained_window_reads, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, retained_rebuilt, retained_region_reads, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);
         let unfroze_ids = std::mem::take(&mut self.edit.selectable.unfroze_ids);
         self.commit.defaults = defaults;
@@ -35,7 +35,8 @@ impl RuntimeCore {
         if let Some(read) = edr_headroom_read { self.host.edr_headroom_read = read; }
         if let Some(reads) = shader_status_reads { self.host.shader_status_reads = reads; }
         if let Some(read) = network_status_read { self.host.network_status_read = read; }
-        if let Some(wake) = view_wall_wake { self.frame.set_view_wall_wake(wake); }
+        if let Some(read) = clock_generation_read { self.host.clock_generation_read = read; }
+        if let Some(wake) = view_wall_wake { self.host.base_view_wall_wake = wake; }
         if let Some(read) = app_drag_read { self.pointer.app_drag.preview.note_view_commit(read.mask, read.drag); }
         let reduced_motion_unchanged = reduced_motion == self.reduced_motion && self.scene.store().reduced_motion() == reduced_motion;
         if !reduced_motion_unchanged {
@@ -766,7 +767,7 @@ impl RuntimeCore {
                 above_fit_styles,
                 root_authored_height,
                 retained_rebuilt,
-                retained_window_reads,
+                retained_region_reads,
                 #[cfg(debug_assertions)]
                 retained_snapshots,
                 rebound_press,

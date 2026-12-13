@@ -468,42 +468,53 @@ pub fn write_installed_receipt(updates: &Path, placed: &Path, version: &str, sha
 }
 
 /// Promotes a matching `installed-linux.json` (or legacy `installed-appimage.json`) receipt into
-/// `store` when `placed`'s `(dev, ino)` still matches, or clears stale receipts and matching
-/// `store.installed_release` if the binary was externally replaced.
+/// `store` when `placed`'s `(dev, ino)` still matches, and clears stale receipts or mismatched
+/// `store.installed_release` entries (`r.version != running_version`) after external upgrades or
+/// downgrades.
 pub fn sync_installed_receipt(
     updates: &Path,
     placed: &Path,
     running_version: &str,
     store: &dyn UpdateStore,
 ) {
-    let Some(r) = read_installed_receipt(updates) else {
-        return;
-    };
-    if file_id(placed) == Some((r.dev, r.ino)) {
-        if r.version == running_version
-            && let Ok(mut data) = store.load()
-        {
-            data.installed_release = Some(InstalledRelease {
-                version: r.version,
-                sha256: r.sha256,
-                sequence: data
-                    .installed_release
-                    .as_ref()
-                    .and_then(|prev| prev.sequence),
-            });
-            store.save(&data).ok();
+    let mut cleared_receipt: Option<InstalledLinux> = None;
+    if let Some(r) = read_installed_receipt(updates) {
+        if file_id(placed) == Some((r.dev, r.ino)) {
+            if r.version == running_version {
+                if let Ok(mut data) = store.load() {
+                    let already_matches = data.installed_release.as_ref().is_some_and(|cur| {
+                        cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
+                    });
+                    if !already_matches {
+                        data.installed_release = Some(InstalledRelease {
+                            version: r.version,
+                            sha256: r.sha256,
+                            sequence: data
+                                .installed_release
+                                .as_ref()
+                                .and_then(|prev| prev.sequence),
+                        });
+                        store.save(&data).ok();
+                    }
+                }
+                return;
+            }
+        } else {
+            fs::remove_file(updates.join(INSTALLED_RECEIPT)).ok();
+            fs::remove_file(updates.join(LEGACY_INSTALLED_RECEIPT)).ok();
+            cleared_receipt = Some(r);
         }
-    } else {
-        fs::remove_file(updates.join(INSTALLED_RECEIPT)).ok();
-        fs::remove_file(updates.join(LEGACY_INSTALLED_RECEIPT)).ok();
-        if let Ok(mut data) = store.load()
-            && data.installed_release.as_ref().is_some_and(|cur| {
-                cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
-            })
-        {
-            data.installed_release = None;
-            store.save(&data).ok();
-        }
+    }
+    if let Ok(mut data) = store.load()
+        && data.installed_release.as_ref().is_some_and(|cur| {
+            cur.version != running_version
+                || cleared_receipt.as_ref().is_some_and(|r| {
+                    cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
+                })
+        })
+    {
+        data.installed_release = None;
+        store.save(&data).ok();
     }
 }
 
@@ -626,6 +637,7 @@ pub(super) enum PersistedLookup {
     ExactMatch(super::Staged),
     DeltaBase {
         sha256: String,
+        version: String,
         path: PathBuf,
         ready_dir: PathBuf,
     },
@@ -677,10 +689,15 @@ pub(super) fn inspect_persisted_stage(
         }
         Ok(()) => PersistedLookup::DeltaBase {
             sha256: r.sha256,
+            version: r.version,
             path: ready_dir.join(&r.payload),
             ready_dir,
         },
-        Err(_) => {
+        Err(err) => {
+            eprintln!(
+                "updater: discarding invalid staged update {}: {err}",
+                ready_dir.display()
+            );
             clear_staged_receipt(updates);
             fs::remove_dir_all(&ready_dir).ok();
             PersistedLookup::None

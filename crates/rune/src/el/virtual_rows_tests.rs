@@ -399,8 +399,9 @@ fn a_first_showing_builds_its_viewport_not_the_window_times_overscan() {
         rt.frame(1.0 / 120.0);
         assert_covered(&rt, &format!("frame {frame}"));
     }
-    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..14, "then rows until its edge is 1.75 viewports away");
-    assert_eq!(built(), (6..14).collect::<Vec<_>>(), "building only rows new to it");
+    assert_eq!(rt.commit.virtuals()["#0/scroll/rows"].range, 0..15, "then full 2.0 vp overscan completes within 6 frames");
+    assert!(!rt.commit.virtuals()["#0/scroll/rows"].has_deferred_overscan_fill());
+    assert_eq!(built(), (6..15).collect::<Vec<_>>(), "building only rows new to it");
 }
 
 /// A header that takes less than its height (a negative margin) makes the first showing's

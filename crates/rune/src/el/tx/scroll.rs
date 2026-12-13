@@ -370,6 +370,26 @@ impl Tx {
     pub fn stop_scroll(&mut self, key: impl Into<String>) {
         self.cold_mut().scroll_stops.push(key.into());
     }
+    /// Release the scroll viewport keyed `key` (or the nearest one containing it) into the
+    /// runtime's decaying momentum with `velocity` in logical pointer/content points per second
+    /// (`+x` moves content right, `+y` moves content down), matching [`crate::Drag::velocity`].
+    ///
+    /// Axes the viewport does not scroll are ignored; non-finite components normalize to `0.0`
+    /// and finite components clamp to `±8000.0` pt/s. Horizontal velocity respects [`El::dir`]
+    /// flow (LTR/RTL). Respects [`El::overscroll_behavior`] (elastic overscroll and spring
+    /// rebound unless [`crate::OverscrollBehavior::None`]) and CSS Scroll Snap targets; a new
+    /// mouse press or [`Tx::stop_scroll`] halts the coast. Under [`Tx::instant`], [`Tx::settle`],
+    /// reduced motion, or a settled frame, momentum is skipped and any active CSS Scroll Snap
+    /// target lands at rest.
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// // Release a mouse-dragged viewport into decaying momentum on drag end:
+    /// tx.fling("list", [0.0, -900.0]);
+    /// ```
+    pub fn fling(&mut self, key: impl Into<String>, velocity: [f32; 2]) {
+        self.cold_mut().scroll_flings.push((key.into(), velocity));
+    }
     /// Release `stick_bottom` bottom-following on the vertical scroll viewport keyed `key` (or
     /// the nearest one containing it) without changing its current scroll offset. Also halts any
     /// in-flight glide to the bottom ([`Tx::scroll_to_bottom`]) where it stands and prevents

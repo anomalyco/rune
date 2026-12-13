@@ -235,12 +235,12 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
 fn second_renderer_does_not_copy_blank_rows_for_first_renderers_promoted_gpu_masks() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let mut renderer_a = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut renderer_a = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");
     if renderer_a.core.is_software_adapter() {
         // Software adapters fill Windfoil masks on CPU and never create GPU-only GpuMasks.
         return;
     }
-    let mut renderer_b = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut renderer_b = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");
     let mut text = TextSystem::default();
     text.set_font_smoothing(crate::text::FontSmoothing::WindfoilChromium);
     text.atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; (WIDTH * 5) as usize]);

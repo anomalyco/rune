@@ -324,6 +324,7 @@ impl RuntimeCore {
             let mut next_stamp = cur;
             next_stamp.active_shape_hash = self.active_shape_hash(true);
             self.paint.fast.idle_stamp = Some(next_stamp);
+            self.paint.keep.record_shape_splice();
             #[cfg(test)]
             {
                 self.paint.fast.active_shape_splices += u64::from(active_only);
@@ -354,6 +355,7 @@ impl RuntimeCore {
                 &self.tree.nodes,
                 &self.paint,
             );
+            self.paint.keep.record_idle_skip();
             #[cfg(test)]
             {
                 self.paint.fast.pixels_build_skips += 1;
@@ -372,6 +374,7 @@ impl RuntimeCore {
             &self.tree.nodes,
             &self.paint,
         );
+        self.paint.keep.record_idle_skip();
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -433,6 +436,7 @@ impl RuntimeCore {
             && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible());
         self.paint.fast.idle_stamp =
             next_eligible.then(|| self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix)));
+        self.paint.keep.record_idle_skip();
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -495,6 +499,7 @@ impl RuntimeCore {
         next_stamp.caret_blink_stamp = self.compute_caret_blink_stamp();
         next_stamp.active_shape_hash = self.active_shape_hash(true);
         self.paint.fast.idle_stamp = Some(next_stamp);
+        self.paint.keep.record_idle_skip();
         #[cfg(test)]
         {
             self.paint.fast.quiet_loop_patches += 1;

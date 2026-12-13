@@ -1,7 +1,8 @@
 //! Native HEIF/HEIC still decoding driven by runtime-loaded `libheif`.
 //!
 //! Enforces [`ImageLimits`] before pixel decoding:
-//! 1. Rejects empty inputs and zero-pixel budgets before touching `libheif`.
+//! 1. Rejects empty inputs, zero-pixel budgets, malformed containers, and oversized `ispe`
+//!    headers in pure Rust before `dlopen`/`LoadLibraryW` loads `libheif`.
 //! 2. Configures single-thread caller execution (`heif_context_set_max_decoding_threads(ctx, 0)`)
 //!    and `libheif`'s maximum image size limit (`heif_context_set_maximum_image_size_limit`).
 //! 3. Validates both coded `ispe` dimensions (when available) and transformed primary image
@@ -21,6 +22,7 @@ use super::abi::{
     HEIF_COLORSPACE_RGB, HEIF_ERROR_OK, HeifColorProfileNclx, HeifImage, HeifImageHandle, LibHeif,
 };
 use super::guard::ScopedHandle;
+use super::header;
 use super::{
     HeifError, checked_handle_dims, checked_plane_len, copy_strided_rgb_to_rgba, copy_strided_rgba,
 };
@@ -37,6 +39,10 @@ pub(super) fn decode_heif(
     if limits.effective_max_pixels() == 0 {
         return Err(HeifError::OverBudget { width: 0, height: 0 });
     }
+
+    // Pure-Rust bounded header preflight BEFORE `dlopen`/`LoadLibraryW` so malformed containers
+    // and over-budget `ispe` headers fail without loading `libheif`.
+    header::parse_with_limits(bytes, limits)?;
 
     let lib = abi::load()?;
 
@@ -120,7 +126,7 @@ pub(super) fn decode_heif(
             // SAFETY: `*handle.get()` is a live `heif_image_handle`.
             unsafe { is_premul(*handle.get()) != 0 }
         });
-    let (icc_profile, cicp_gamut) = read_color_metadata(lib, *handle.get());
+    let (icc_profile, cicp_gamut) = read_color_metadata(&lib, *handle.get());
 
     let chroma = if has_alpha {
         HEIF_CHROMA_INTERLEAVED_RGBA
@@ -188,7 +194,7 @@ pub(super) fn decode_heif(
 /// Missing, unsupported, oversized (> `MAX_PROFILE_BYTES`), or unreadable profiles degrade safely
 /// to `(None, None)`, matching `rune-image`'s ICC contract.
 fn read_color_metadata(
-    lib: &'static LibHeif,
+    lib: &LibHeif,
     handle: *const HeifImageHandle,
 ) -> (Option<Vec<u8>>, Option<ColorGamut>) {
     let Some(get_type) = lib.image_handle_get_color_profile_type else {

@@ -122,6 +122,7 @@ impl Windows {
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
             self.network_watch.sync(&self.hosts, &self.proxy);
+            self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }
         if should_exit && !(ok && crate::quit::programmatic_quit()) {
             event_loop.exit();

@@ -22,6 +22,7 @@ pub(super) use measure::auto_layout;
 #[cfg(test)]
 pub(super) use measure::widest_first_widths;
 pub use plan::TablePlan;
+pub(super) use window::{WINDOW_TABLE_MIN_ROWS, estimate_table_row_height};
 use rows::Rows;
 
 /// A GFM table. Rows may have fewer cells than there are columns.

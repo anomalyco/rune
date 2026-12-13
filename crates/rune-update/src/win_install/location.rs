@@ -238,3 +238,55 @@ pub fn checked_path_for(spec: &ProductSpec, raw: &Path) -> Result<PathBuf, Strin
     }
     Ok(resolved)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{InstallLocation, checked_path, checked_path_for};
+    use crate::win_install::{ProductSpec, RECEIPT, has_receipt};
+
+    #[test]
+    fn win_install_checked_path_protected_dirs_and_product_spec_policies() {
+        assert!(checked_path(Path::new(r"C:\Users")).is_err());
+        for key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+            if let Some(val) = std::env::var_os(key) {
+                assert!(checked_path(Path::new(&val)).is_err(), "{key} must fail");
+            }
+        }
+        let sb = std::env::temp_dir().join(format!("rune-update-win-loc-{}", std::process::id()));
+        std::fs::remove_dir_all(&sb).ok();
+        let data = sb.join("UserData").join("my-app-data");
+        std::fs::create_dir_all(&data).unwrap();
+        let spec = ProductSpec::new("MyApp", "com.example.myapp", "my-app.exe", "2.0.0")
+            .with_app_artifact("myapp", "desktop-rune")
+            .with_accepted_artifacts(vec!["desktop".into()])
+            .with_allowed_existing_exes(vec!["legacy-myapp.exe".into()])
+            .with_protected_data_dirs(vec![data.clone()]);
+        assert!(
+            checked_path_for(&spec, &data).is_err()
+                && checked_path_for(&spec, data.parent().unwrap()).is_err()
+                && checked_path_for(&spec, &data.join("sub")).is_err()
+        );
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            assert!(checked_path_for(&spec, &PathBuf::from(appdata).join(&spec.app_id)).is_err());
+        }
+        let dir = sb.join("InstallDir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("legacy-myapp.exe"), b"MZ").unwrap();
+        assert_eq!(
+            InstallLocation::resolve(&spec, Some(&dir)).unwrap().root(),
+            dir.as_path()
+        );
+        let json = serde_json::json!({
+            "app": "myapp",
+            "artifact": "desktop",
+            "channel": "stable",
+            "method": "direct",
+            "root": dir.to_string_lossy(),
+        });
+        std::fs::write(dir.join(RECEIPT), json.to_string()).unwrap();
+        assert!(has_receipt(&spec, &dir));
+        std::fs::remove_dir_all(&sb).ok();
+    }
+}
