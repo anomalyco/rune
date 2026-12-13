@@ -1,0 +1,1 @@
+- Fix `rune-edit` `Home`/`End`, macOS `Cmd+Left`/`Cmd+Right`, `Ctrl+A`/`Ctrl+E`, and `EditCmd::MoveToBeginningOfLine`/`MoveToEndOfLine` discarding soft-wrap `Upstream`/`Downstream` caret affinity so line-edge navigation and `Shift` selection stay on the active visual line.
