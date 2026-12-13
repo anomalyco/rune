@@ -37,6 +37,7 @@ pub(in crate::runtime::commit) fn is_plain_resting_mount(n: &Node) -> bool {
                     && vr.blur == 0.0
                     && vr.border_bottom.is_none()
                     && vr.icon_turn == 0.0
+                    && vr.enter_delay == 0.0
             })
     });
     vis_ok && n.text().is_none_or(|t| t.reveal < 0.0)
@@ -100,11 +101,14 @@ pub(in crate::runtime::commit) fn mount_resting_child(
     let id = n.id;
     scene.clear_transition_motion(id);
     scene.clear_transition_opacity_motion(id);
-    let pslot = resolve_parent_slot(parent_slots, nodes, scene, n.parent());
+    let parent_idx = n.parent();
+    let parent_id = parent_idx.map(|p| nodes[p].id);
+    let pslot = resolve_parent_slot(parent_slots, nodes, scene, parent_idx);
     let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
     let tr = n.cold.get().and_then(|c| c.transition.as_deref().copied());
     let slot = scene.insert_resting_child(
         id,
+        parent_id,
         pslot,
         scene_rect,
         n.vis.opacity,
@@ -255,6 +259,12 @@ impl CommitState {
     #[inline]
     pub(crate) fn set_has_revealed(&mut self, revealed: bool) {
         self.apply_scratch.has_revealed = revealed;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn unseen_sweep_runs(&self) -> u64 {
+        self.apply_scratch.unseen.sweep_runs
     }
 }
 

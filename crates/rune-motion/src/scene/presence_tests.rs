@@ -494,6 +494,7 @@ fn insert_resting_child_matches_insert_delayed_bit_for_bit() {
         let pslot = parent.and_then(|p| slots.get(&p).copied());
         let slot = fast.insert_resting_child(
             id,
+            parent,
             pslot,
             frame,
             opacity,
@@ -525,9 +526,12 @@ fn insert_resting_child_matches_insert_delayed_bit_for_bit() {
     fast.unmount(NodeId(3));
     slow.unmount(NodeId(3));
     live.retain(|&id| id != NodeId(3));
+    // Pass a stale/mismatched slot hint (NodeId(2)'s slot) for parent NodeId(1): identity
+    // validation must reject the mismatched slot and resolve NodeId(1)'s real slot.
     let recycled_slot = fast.insert_resting_child(
         NodeId(6),
-        slots.get(&NodeId(1)).copied(),
+        Some(NodeId(1)),
+        slots.get(&NodeId(2)).copied(),
         Rect::new(8.0, 90.0, 100.0, 24.0),
         1.0,
         Corners::ZERO,
@@ -549,6 +553,7 @@ fn insert_resting_child_matches_insert_delayed_bit_for_bit() {
     // Existing-node fallback parity: re-inserting NodeId(2) clears ride flags identically.
     let updated_slot = fast.insert_resting_child(
         NodeId(2),
+        Some(NodeId(1)),
         slots.get(&NodeId(1)).copied(),
         Rect::new(8.0, 12.0, 120.0, 32.0),
         0.75,

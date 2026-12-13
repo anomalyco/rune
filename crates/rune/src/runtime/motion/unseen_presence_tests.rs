@@ -632,14 +632,14 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
     rt.frame(1.0 / 60.0);
 
     // 1. Instant tab swap skips the unseen clip sweep in O(1) while mounting every row Present.
-    let sweeps_before_swap = rt.commit.apply_scratch.unseen.sweep_runs;
+    let sweeps_before_swap = rt.commit.unseen_sweep_runs();
     rt.update(|s, tx| {
         s.tab = 1;
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.commit.apply_scratch.unseen.sweep_runs,
+        rt.commit.unseen_sweep_runs(),
         sweeps_before_swap,
         "instant tab swap with no instant-animated nodes must short-circuit unseen_before_and_after",
     );
@@ -655,7 +655,7 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.commit.apply_scratch.unseen.sweep_runs,
+        rt.commit.unseen_sweep_runs(),
         sweeps_before_swap,
         "settle tab swap must also short-circuit unseen_before_and_after",
     );
@@ -667,7 +667,7 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
     });
     rt.frame(1.0 / 120.0);
     assert!(
-        rt.commit.apply_scratch.unseen.sweep_runs > sweeps_before_swap,
+        rt.commit.unseen_sweep_runs() > sweeps_before_swap,
         "animated commit with newly mounting nodes must run unseen_before_and_after",
     );
     let on_anim = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-animated")).unwrap().id;
@@ -677,14 +677,14 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
 
     // 3. Instant commit containing an enter_in_instant node still runs the sweep so off-screen
     //    enter_in_instant lands Present while on-screen enter_in_instant plays Entering.
-    let sweeps_before_inst_enter = rt.commit.apply_scratch.unseen.sweep_runs;
+    let sweeps_before_inst_enter = rt.commit.unseen_sweep_runs();
     rt.update(|s, tx| {
         s.show_instant_enter = true;
         tx.instant();
     });
     rt.frame(1.0 / 120.0);
     assert!(
-        rt.commit.apply_scratch.unseen.sweep_runs > sweeps_before_inst_enter,
+        rt.commit.unseen_sweep_runs() > sweeps_before_inst_enter,
         "instant commit with enter_in_instant must run unseen_before_and_after",
     );
     let on_ie = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-instant-enter")).unwrap().id;

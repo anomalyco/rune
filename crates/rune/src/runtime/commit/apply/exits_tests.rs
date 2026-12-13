@@ -364,7 +364,14 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
         .find(|n| n.key.as_deref() == Some("tab-0"))
         .expect("tab-0 mounted")
         .id;
-    // Attach a retreating shadow to the cut root to confirm immediate cut cleans it up.
+
+    let (hx, hy) = rt.find("hover-btn").expect("hover-btn laid out");
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovers, vec![true], "hover-btn entered");
+
+    // Seed a retreating shadow on the cut root right before the cut commit so the hover frame
+    // cannot retire it early, and assert the precondition before committing the cut.
     rt.motion.retreating_shadows.insert(
         tab0_id,
         vec![crate::runtime::motion::tracks::RetreatingShadow {
@@ -380,11 +387,10 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
             },
         }],
     );
-
-    let (hx, hy) = rt.find("hover-btn").expect("hover-btn laid out");
-    rt.pointer_move(hx, hy);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.hovers, vec![true], "hover-btn entered");
+    assert!(
+        !rt.motion.retreating_shadows.is_empty(),
+        "retreating shadow precondition must hold right before cut commit",
+    );
 
     // Instant tab swap unmounts the entire tab-0 subtree immediately.
     rt.state.tab = 1;

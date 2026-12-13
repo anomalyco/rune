@@ -25,17 +25,20 @@ impl Scene {
     }
 
     /// Fast-path mount for a brand-new resting node (`Mount::Initial`, `delay = 0.0`) whose parent
-    /// slot in [`Scene`] is already known from [`Self::slot_of`] or an earlier call, returning the
-    /// newly allocated slot `u32` for descendants.
+    /// slot hint in [`Scene`] is already known from [`Self::slot_of`] or an earlier call, returning
+    /// the newly allocated slot `u32` for descendants.
     ///
-    /// Produces bit-for-bit identical [`Scene`] state to [`Self::insert_delayed`] with
-    /// `Mount::Initial` and `delay = 0.0`, followed by [`Self::set_ride_trailing`] and
-    /// [`Self::set_ride_vertical`]. If `id` is already mounted or a custom transition mounts while
-    /// another presence transition is active, falls back to [`Self::insert_delayed`].
+    /// `parent_slot` is validated against `parent`'s [`NodeId`] (falling back to an index lookup on
+    /// mismatch) so free-list reuse or compaction can never alias another parent. Produces
+    /// bit-for-bit identical [`Scene`] state to [`Self::insert_delayed`] with `Mount::Initial` and
+    /// `delay = 0.0`, followed by [`Self::set_ride_trailing`] and [`Self::set_ride_vertical`]. If
+    /// `id` is already mounted or a custom transition mounts while another presence transition is
+    /// active, falls back to [`Self::insert_delayed`].
     #[allow(clippy::too_many_arguments)]
     pub fn insert_resting_child(
         &mut self,
         id: NodeId,
+        parent: Option<NodeId>,
         parent_slot: Option<u32>,
         frame: Rect,
         opacity: f32,
@@ -45,9 +48,16 @@ impl Scene {
         ride_trailing: bool,
         ride_vertical: f32,
     ) -> u32 {
-        let parent = match parent_slot {
-            Some(p) if (p as usize) < self.nodes.len() && self.nodes[p as usize].is_alive() => p,
-            _ => NONE,
+        let parent = match (parent, parent_slot) {
+            (Some(pid), Some(p))
+                if (p as usize) < self.nodes.len()
+                    && self.nodes[p as usize].is_alive()
+                    && self.nodes[p as usize].id == pid =>
+            {
+                p
+            }
+            (Some(pid), _) => self.index.get(&pid.0).copied().unwrap_or(NONE),
+            (None, _) => NONE,
         };
         if transition.is_some() && self.presences.live_len() > 0 {
             return self.insert_resting_fallback(
@@ -167,7 +177,7 @@ impl Scene {
         }
         self.order_dirty = true;
         self.mark_dirty(i as usize);
-        if self.store.track_len() > 0 && self.store.has(id, prop::PRESENCE) {
+        if self.store.has(id, prop::PRESENCE) {
             self.track_set(i as usize, prop::PRESENCE, 1.0);
         }
         i
