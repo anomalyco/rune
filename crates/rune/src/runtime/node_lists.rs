@@ -35,6 +35,9 @@ pub(in crate::runtime) struct NodeLists {
     /// All nodes with any live wake source (`live`, `Pixels`, shader textures, live shapes, or
     /// image pills): what `subscribe_live` visits instead of scanning `0..nodes.len()`.
     pub(in crate::runtime) live_sources: Vec<usize>,
+    /// Keyed or trace-named nodes (`n.key.is_some() || n.trace_name.is_some()`): what
+    /// `record_rewind` visits instead of scanning `0..nodes.len()`.
+    pub(in crate::runtime) rewind_targets: Vec<usize>,
 }
 
 impl NodeLists {
@@ -44,7 +47,7 @@ impl NodeLists {
         lists
     }
 
-    fn lists(&self) -> [&Vec<usize>; 14] {
+    fn lists(&self) -> [&Vec<usize>; 15] {
         let Self {
             scrolls,
             on_layout,
@@ -60,6 +63,7 @@ impl NodeLists {
             scroll_snaps,
             hover_group_members,
             live_sources,
+            rewind_targets,
         } = self;
         [
             scrolls,
@@ -76,10 +80,11 @@ impl NodeLists {
             reveal_caret,
             hover_group_members,
             live_sources,
+            rewind_targets,
         ]
     }
 
-    fn lists_mut(&mut self) -> [&mut Vec<usize>; 14] {
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 15] {
         let Self {
             scrolls,
             on_layout,
@@ -95,6 +100,7 @@ impl NodeLists {
             scroll_snaps,
             hover_group_members,
             live_sources,
+            rewind_targets,
         } = self;
         [
             scrolls,
@@ -111,6 +117,7 @@ impl NodeLists {
             reveal_caret,
             hover_group_members,
             live_sources,
+            rewind_targets,
         ]
     }
 
@@ -119,6 +126,7 @@ impl NodeLists {
     fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
         let mut has_live = false;
         let mut has_scroll_chrome = false;
+        let mut has_trace_name = false;
         if let Some(c) = n.cold.get() {
             if c.scroll.is_some() {
                 put(0, i);
@@ -134,7 +142,11 @@ impl NodeLists {
             if let Some(r) = c.rare.get() {
                 has_live = !r.live.is_empty();
                 has_scroll_chrome = r.scroll_chrome.is_some();
+                has_trace_name = r.trace_name.is_some();
             }
+        }
+        if n.key.is_some() || has_trace_name {
+            put(14, i);
         }
         let mut put_scroll_offset = false;
         if let Some(h) = n.handlers.get() {
@@ -284,7 +296,7 @@ impl NodeLists {
     #[cfg(test)]
     fn describe(&self, nodes: &[Node]) -> bool {
         let lists = self.lists();
-        let mut next = [0usize; 14];
+        let mut next = [0usize; 15];
         let mut same = true;
         Self::sort(nodes, |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);
@@ -303,6 +315,75 @@ struct MadeFrom {
     at: *const Node,
 }
 
+struct FreshEntry {
+    at: *const Node,
+    len: usize,
+    nodes_gen: u64,
+    lists: std::rc::Weak<NodeLists>,
+}
+
+thread_local! {
+    static FRESH_NODE_LISTS: std::cell::RefCell<Vec<FreshEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn unregister_fresh(old: Option<MadeFrom>) {
+    let Some(old) = old else { return };
+    let _ = FRESH_NODE_LISTS.try_with(|cell| {
+        let mut entries = cell.borrow_mut();
+        entries.retain(|e| {
+            !(e.at == old.at && e.len == old.len && e.nodes_gen == old.nodes_gen)
+                && e.lists.strong_count() > 0
+        });
+    });
+}
+
+fn register_fresh(made: MadeFrom, lists: &Rc<NodeLists>) {
+    if made.len == 0 {
+        return;
+    }
+    let _ = FRESH_NODE_LISTS.try_with(|cell| {
+        let mut entries = cell.borrow_mut();
+        entries.retain(|e| !(e.at == made.at && e.len == made.len) && e.lists.strong_count() > 0);
+        if entries.len() >= 16 {
+            entries.remove(0);
+        }
+        entries.push(FreshEntry {
+            at: made.at,
+            len: made.len,
+            nodes_gen: made.nodes_gen,
+            lists: Rc::downgrade(lists),
+        });
+    });
+}
+
+/// Looks up the active thread's fresh `NodeLists` and `nodes_gen` for `nodes` in O(1) when
+/// `TreeState::node_lists` or `TreeState::install_node_lists` already populated them for this
+/// exact buffer and length.
+#[inline]
+pub(in crate::runtime) fn lookup_fresh_node_lists(nodes: &[Node]) -> Option<(Rc<NodeLists>, u64)> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let at = nodes.as_ptr();
+    let len = nodes.len();
+    FRESH_NODE_LISTS
+        .try_with(|cell| {
+            let entries = cell.borrow();
+            for e in entries.iter().rev() {
+                if e.at == at
+                    && e.len == len
+                    && let Some(rc) = e.lists.upgrade()
+                {
+                    return Some((rc, e.nodes_gen));
+                }
+            }
+            None
+        })
+        .ok()
+        .flatten()
+}
+
 /// The lists of the current nodes, while they hold.
 #[derive(Default)]
 pub(in crate::runtime) struct KeptLists {
@@ -312,16 +393,22 @@ pub(in crate::runtime) struct KeptLists {
     made: Option<MadeFrom>,
 }
 
+impl Drop for KeptLists {
+    fn drop(&mut self) {
+        unregister_fresh(self.made.take());
+    }
+}
+
 impl KeptLists {
     /// The nodes changed under the same commit.
     pub(in crate::runtime) fn forget(&mut self) {
-        self.made = None;
+        unregister_fresh(self.made.take());
     }
 
     /// Lets the lists go. Allocates nothing, however often it runs.
     pub(in crate::runtime) fn rest(&mut self) {
+        unregister_fresh(self.made.take());
         self.lists = None;
-        self.made = None;
     }
 }
 
@@ -350,14 +437,18 @@ impl types::TreeState {
         };
         let kept = &mut self.lists;
         let fresh = kept.made == Some(made);
-        let lists = kept.lists.get_or_insert_with(Rc::default);
         if !fresh {
+            // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
+            unregister_fresh(kept.made.take());
+            let lists = kept.lists.get_or_insert_with(Rc::default);
             match Rc::get_mut(lists) {
                 Some(lists) => lists.fill(&self.nodes),
                 None => *lists = Rc::new(NodeLists::of(&self.nodes)),
             }
             kept.made = Some(made);
+            register_fresh(made, lists);
         }
+        let lists = kept.lists.get_or_insert_with(Rc::default);
         #[cfg(test)]
         assert!(
             lists.describe(&self.nodes),
@@ -381,6 +472,8 @@ impl types::TreeState {
             len: self.nodes.len(),
             at: self.nodes.as_ptr(),
         };
+        // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
+        unregister_fresh(self.lists.made.take());
         let lists = self.lists.lists.get_or_insert_with(Rc::default);
         let tail = &self.nodes[present_len..];
         let populate = |out: &mut NodeLists| {
@@ -398,6 +491,7 @@ impl types::TreeState {
             }
         }
         self.lists.made = Some(made);
+        register_fresh(made, lists);
         #[cfg(test)]
         assert!(
             lists.describe(&self.nodes),

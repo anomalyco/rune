@@ -101,13 +101,33 @@ fn the_lists_follow_the_nodes_through_commits_memo_reuse_remounts_and_exits() {
 
 #[test]
 fn a_tree_with_no_observers_lists_none_and_reports_nothing() {
-    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| col().w_full().h_full().child(el().key("a").h(10.0)), (300.0, 200.0), Env::default());
-    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| col().w_full().h_full().child(el().key("a").h(10.0)),
+        (300.0, 200.0),
+        Env::default(),
+    );
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
     let lists = rt.core_mut().node_lists();
-    assert_eq!(*lists, NodeLists::default());
+    assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+    assert_eq!(lists.rewind_targets, keyed(&rt, "a"));
+    assert!(lists.scrolls.is_empty() && lists.on_layout.is_empty() && lists.on_screen_layout.is_empty());
+    assert!(lists.on_drawn_layout.is_empty() && lists.on_visible.is_empty() && lists.live.is_empty());
     assert!(!rt.core_mut().report_drawn());
     assert!(!rt.core_mut().report_visible());
     assert!(rt.frame.queue.is_empty());
+
+    // An unkeyed, unnamed tree leaves every list (including rewind_targets) empty.
+    let mut plain = Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| col().w_full().h_full().child(el().h(10.0)),
+        (300.0, 200.0),
+        Env::default(),
+    );
+    plain.frame(0.0);
+    assert_eq!(*plain.core_mut().node_lists(), NodeLists::default());
 }
 
 #[test]

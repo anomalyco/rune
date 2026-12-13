@@ -4,10 +4,12 @@ use std::hash::{Hash, Hasher};
 
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 struct LayoutGate {
+    active: bool,
     commit_gen: u64,
     nodes_gen: u64,
+    meta_nodes_gen: u64,
     retained_splices: u64,
     no_exiting: bool,
     live_layout_gen: u64,
@@ -19,6 +21,22 @@ struct LayoutGate {
     quiet: bool,
     observer_count: usize,
     observer_sig: u64,
+    has_any_above: bool,
+    /// Distinct scrollports enclosing at least one observer, paired with their last-seen
+    /// `(offset.to_bits(), x.shift().to_bits())`.
+    scrollports: Vec<(NodeId, (u64, u64))>,
+    /// Reusable per-scrollport moved flags aligned with `scrollports`.
+    scroll_moved: Vec<bool>,
+    /// Flat indices into `scrollports` for each observer.
+    obs_scrolls: Vec<u32>,
+    /// Per-observer `(start, len, has_above)` into `obs_scrolls`, parallel to `observers`.
+    obs_spans: Vec<(u32, u16, bool)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawnEntry {
+    rect: Option<[u32; 4]>,
+    springing: bool,
 }
 
 #[derive(Default)]
@@ -31,9 +49,12 @@ struct DrawnGate {
     live_layout_gen: u64,
     scale_bits: u32,
     quiet: bool,
-    any_springing: bool,
     observer_sig: u64,
-    rects: Vec<Option<[u32; 4]>>,
+    entries: Vec<DrawnEntry>,
+    /// Reusable per-pass memo for `node_self_springing` (0 = unseen, 1 = false, 2 = true).
+    spring_memo: Vec<u8>,
+    /// Node indices written into `spring_memo` during the current pass, cleared in O(touched).
+    spring_touched: Vec<u32>,
 }
 
 /// Compact identity + epoch (+ optional target-rect) signature across an observer list so
@@ -57,124 +78,14 @@ pub(in crate::runtime) fn observer_nodes_sig(
     h.finish()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) struct VisibleInput {
-    drawn: [u32; 4],
-    clip: [u32; 4],
-    root_drawn: [u32; 4],
-    inter_clip: [u32; 4],
-    flags: u8,
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<VisibleInput>() <= 68);
-
-impl VisibleInput {
-    const FLAG_OPAQUE: u8 = 1 << 0;
-    const FLAG_HAS_DRAWN: u8 = 1 << 1;
-    const FLAG_HAS_ROOT_DRAWN: u8 = 1 << 2;
-    const FLAG_HAS_INTER_CLIP: u8 = 1 << 3;
-
-    #[inline]
-    pub(in crate::runtime) const fn new(
-        drawn: Option<[u32; 4]>,
-        clip: [u32; 4],
-        opaque: bool,
-        root_drawn: Option<[u32; 4]>,
-        inter_clip: Option<[u32; 4]>,
-    ) -> Self {
-        let mut flags = if opaque { Self::FLAG_OPAQUE } else { 0 };
-        let drawn = match drawn {
-            Some(v) => {
-                flags |= Self::FLAG_HAS_DRAWN;
-                v
-            }
-            None => [0; 4],
-        };
-        let root_drawn = match root_drawn {
-            Some(v) => {
-                flags |= Self::FLAG_HAS_ROOT_DRAWN;
-                v
-            }
-            None => [0; 4],
-        };
-        let inter_clip = match inter_clip {
-            Some(v) => {
-                flags |= Self::FLAG_HAS_INTER_CLIP;
-                v
-            }
-            None => [0; 4],
-        };
-        Self {
-            drawn,
-            clip,
-            root_drawn,
-            inter_clip,
-            flags,
-        }
-    }
-
-    #[inline]
-    pub(in crate::runtime) const fn drawn(&self) -> Option<[u32; 4]> {
-        if self.flags & Self::FLAG_HAS_DRAWN != 0 {
-            Some(self.drawn)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub(in crate::runtime) const fn clip(&self) -> [u32; 4] {
-        self.clip
-    }
-
-    #[inline]
-    pub(in crate::runtime) const fn opaque(&self) -> bool {
-        self.flags & Self::FLAG_OPAQUE != 0
-    }
-
-    #[inline]
-    pub(in crate::runtime) const fn root_drawn(&self) -> Option<[u32; 4]> {
-        if self.flags & Self::FLAG_HAS_ROOT_DRAWN != 0 {
-            Some(self.root_drawn)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub(in crate::runtime) const fn inter_clip(&self) -> Option<[u32; 4]> {
-        if self.flags & Self::FLAG_HAS_INTER_CLIP != 0 {
-            Some(self.inter_clip)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Default)]
-pub(in crate::runtime) struct VisibleGate {
-    pub(in crate::runtime) active: bool,
-    pub(in crate::runtime) commit_gen: u64,
-    pub(in crate::runtime) nodes_gen: u64,
-    pub(in crate::runtime) retained_splices: u64,
-    pub(in crate::runtime) no_exiting: bool,
-    pub(in crate::runtime) observer_sig: u64,
-    pub(in crate::runtime) page_top_bits: u32,
-    pub(in crate::runtime) page_view_bits: u32,
-    pub(in crate::runtime) vp_w_bits: u32,
-    pub(in crate::runtime) scale_bits: u32,
-    pub(in crate::runtime) entries: Vec<VisibleInput>,
-}
-
 /// Cached per-frame observer stamps used to skip `report_layout`, `report_drawn`, and
 /// `report_visible` `HashMap` rebuilds on frames whose observer inputs did not change.
 #[derive(Default)]
 pub(in crate::runtime) struct ReportGates {
-    layout: Option<LayoutGate>,
-    screen: Option<LayoutGate>,
+    layout: LayoutGate,
+    screen: LayoutGate,
     drawn: DrawnGate,
-    pub(in crate::runtime) visible: VisibleGate,
+    pub(in crate::runtime) visible: crate::runtime::visible::VisibleGate,
     #[cfg(test)]
     pub(in crate::runtime) layout_passes: usize,
     #[cfg(test)]
@@ -186,10 +97,30 @@ pub(in crate::runtime) struct ReportGates {
 }
 
 impl ReportGates {
+    #[inline]
+    fn layout_gate(&self, screen: bool) -> &LayoutGate {
+        if screen { &self.screen } else { &self.layout }
+    }
+
+    #[inline]
+    fn layout_gate_mut(&mut self, screen: bool) -> &mut LayoutGate {
+        if screen { &mut self.screen } else { &mut self.layout }
+    }
+
     /// Trims oversized observer-input scratch buffers at rest without discarding active entries.
     pub(in crate::runtime) fn rest(&mut self) {
-        crate::runtime::rest::shrink_vec(&mut self.drawn.rects, 32);
+        for g in [&mut self.layout, &mut self.screen] {
+            crate::runtime::rest::shrink_vec(&mut g.scrollports, 16);
+            crate::runtime::rest::shrink_vec(&mut g.scroll_moved, 16);
+            crate::runtime::rest::shrink_vec(&mut g.obs_scrolls, 32);
+            crate::runtime::rest::shrink_vec(&mut g.obs_spans, 32);
+        }
+        crate::runtime::rest::shrink_vec(&mut self.drawn.entries, 32);
+        crate::runtime::rest::shrink_vec(&mut self.drawn.spring_memo, 32);
+        crate::runtime::rest::shrink_vec(&mut self.drawn.spring_touched, 32);
         crate::runtime::rest::shrink_vec(&mut self.visible.entries, 32);
+        crate::runtime::rest::shrink_vec(&mut self.visible.meta, 32);
+        crate::runtime::rest::shrink_vec(&mut self.visible.changed, 32);
     }
 }
 
@@ -210,6 +141,13 @@ fn scroll_offsets_hash(scrolls: &HashMap<NodeId, ScrollState>) -> u64 {
         xor ^= v.rotate_left(17);
     }
     (scrolls.len() as u64).rotate_left(32) ^ sum ^ xor
+}
+
+#[inline]
+fn scroll_offset_bits(scrolls: &HashMap<NodeId, ScrollState>, id: NodeId) -> (u64, u64) {
+    scrolls
+        .get(&id)
+        .map_or((0, 0), |st| (st.offset.to_bits(), st.x.shift().to_bits()))
 }
 
 impl RuntimeCore {
@@ -235,6 +173,48 @@ impl RuntimeCore {
         self.report_rects(false, true, &mut scroll_hash)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval_drawn_observer(
+        &mut self,
+        i: usize,
+        scale: u32,
+        quiet: bool,
+        old: Option<([f32; 4], [f32; 4], u32)>,
+        spring_memo: &mut Vec<u8>,
+        spring_touched: &mut Vec<u32>,
+        queued: &mut bool,
+    ) -> (Option<([f32; 4], [f32; 4], u32)>, bool) {
+        if self.subtree_exiting(i) {
+            return (None, false);
+        }
+        let Some(&drawn) = self.paint.drawn.get(i) else {
+            return (None, false);
+        };
+        if self.rect_springing_memo(i, spring_memo, spring_touched) {
+            return (old, true);
+        }
+        let laid = self.tree.static_layout(i);
+        let rect_moved = moved(old.map(|o| o.0), Some(drawn));
+        let scale_changed = old.is_some_and(|o| o.2 != scale);
+        if !rect_moved && !scale_changed {
+            return (Some(old.unwrap_or((drawn, laid, scale))), false);
+        }
+        let external = rect_moved && old.is_some_and(|(_, l, _)| !moved(Some(l), Some(laid)));
+        if quiet && !external {
+            return (Some((drawn, laid, scale)), false);
+        }
+        let path = self.tree.nodes[i].path.clone();
+        self.frame
+            .queue
+            .retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
+        self.frame
+            .queue
+            .push(Action::DrawnLayout(path.to_string(), drawn, external));
+        *queued = true;
+        (Some((drawn, laid, scale)), false)
+    }
+
     /// Queues `on_drawn_layout` for elements whose drawn rect moved or whose display scale
     /// changed since it last reported, once their own and their ancestors' springs rest. A move
     /// its laid-out rect explains is layout feedback and falls quiet with the rest of it; one it
@@ -257,88 +237,128 @@ impl RuntimeCore {
         let quiet = !self.layout_feedback_open();
         let scale = self.env.scale.to_bits();
         let mut cached_sig: Option<u64> = None;
-        {
+        let (exact_tree, base_ok) = {
             let gate = &self.tree.report_gates.drawn;
-            let exact_tree = gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen;
-            let base_ok = gate.active
-                && !gate.any_springing
+            let exact = gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen;
+            let base = gate.active
                 && gate.live_layout_gen == live_layout_gen
                 && gate.scale_bits == scale
                 && gate.quiet == quiet
-                && gate.rects.len() == observers.on_drawn_layout.len();
-            let retained_hit = base_ok
-                && !exact_tree
-                && no_exiting
-                && gate.no_exiting
-                && commit_gen != gate.commit_gen
-                && commit_gen.wrapping_sub(gate.commit_gen)
-                    == retained_splices.wrapping_sub(gate.retained_splices)
-                && *cached_sig.get_or_insert_with(|| {
-                    observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, true)
-                }) == gate.observer_sig;
-            if base_ok
-                && (exact_tree || retained_hit)
-                && observers
-                    .on_drawn_layout
-                    .iter()
-                    .zip(&gate.rects)
-                    .all(|(&i, &prev)| self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) == prev)
-            {
+                && gate.entries.len() == observers.on_drawn_layout.len();
+            if base && !exact {
+                let retained_hit = no_exiting
+                    && gate.no_exiting
+                    && commit_gen != gate.commit_gen
+                    && commit_gen.wrapping_sub(gate.commit_gen)
+                        == retained_splices.wrapping_sub(gate.retained_splices)
+                    && gate.entries.iter().all(|e| !e.springing)
+                    && *cached_sig.get_or_insert_with(|| {
+                        observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, true)
+                    }) == gate.observer_sig
+                    && observers
+                        .on_drawn_layout
+                        .iter()
+                        .zip(&gate.entries)
+                        .all(|(&i, e)| self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) == e.rect);
                 if retained_hit {
                     let gate = &mut self.tree.report_gates.drawn;
                     gate.commit_gen = commit_gen;
                     gate.nodes_gen = nodes_gen;
                     gate.retained_splices = retained_splices;
+                    return false;
                 }
+            }
+            (exact, base)
+        };
+        if base_ok && exact_tree {
+            let any_dirty = observers
+                .on_drawn_layout
+                .iter()
+                .zip(&self.tree.report_gates.drawn.entries)
+                .any(|(&i, e)| {
+                    e.springing
+                        || self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) != e.rect
+                });
+            if !any_dirty {
                 return false;
             }
+            #[cfg(test)]
+            {
+                self.tree.report_gates.drawn_passes += 1;
+            }
+            let mut entries = std::mem::take(&mut self.tree.report_gates.drawn.entries);
+            let mut spring_memo = std::mem::take(&mut self.tree.report_gates.drawn.spring_memo);
+            let mut spring_touched =
+                std::mem::take(&mut self.tree.report_gates.drawn.spring_touched);
+            let mut queued = false;
+            for (k, &i) in observers.on_drawn_layout.iter().enumerate() {
+                let cur_rect = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
+                if !entries[k].springing && cur_rect == entries[k].rect {
+                    continue;
+                }
+                entries[k].rect = cur_rect;
+                let id = self.tree.nodes[i].id;
+                let old = self.commit.drawn_fired_get(id);
+                let (next, springing) = self.eval_drawn_observer(
+                    i,
+                    scale,
+                    quiet,
+                    old,
+                    &mut spring_memo,
+                    &mut spring_touched,
+                    &mut queued,
+                );
+                entries[k].springing = springing;
+                match next {
+                    Some(val) => self.commit.drawn_fired_insert(id, val),
+                    None => self.commit.drawn_fired_remove(id),
+                }
+            }
+            for &idx in &spring_touched {
+                spring_memo[idx as usize] = 0;
+            }
+            spring_touched.clear();
+            let gate = &mut self.tree.report_gates.drawn;
+            gate.entries = entries;
+            gate.spring_memo = spring_memo;
+            gate.spring_touched = spring_touched;
+            return queued;
         }
         #[cfg(test)]
         {
             self.tree.report_gates.drawn_passes += 1;
         }
+        let mut entries = std::mem::take(&mut self.tree.report_gates.drawn.entries);
+        let mut spring_memo = std::mem::take(&mut self.tree.report_gates.drawn.spring_memo);
+        let mut spring_touched = std::mem::take(&mut self.tree.report_gates.drawn.spring_touched);
+        entries.clear();
         let mut queued = false;
-        let mut any_springing = false;
         let (last, mut fired) = self.commit.take_drawn_fired();
         for &i in &observers.on_drawn_layout {
-            let n = &self.tree.nodes[i];
-            if self.subtree_exiting(i) {
-                continue;
-            }
-            let Some(&drawn) = self.paint.drawn.get(i) else {
-                continue;
-            };
-            let id = n.id;
-            if self.rect_springing(i) {
-                any_springing = true;
-                if let Some(old) = last.get(&id) {
-                    fired.insert(id, *old);
-                }
-                continue;
-            }
-            let laid = self.tree.static_layout(i);
+            let cur_rect = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
+            let id = self.tree.nodes[i].id;
             let old = last.get(&id).copied();
-            let rect_moved = moved(old.map(|o| o.0), Some(drawn));
-            let scale_changed = old.is_some_and(|o| o.2 != scale);
-            if !rect_moved && !scale_changed {
-                fired.insert(id, old.unwrap_or((drawn, laid, scale)));
-                continue;
+            let (next, springing) = self.eval_drawn_observer(
+                i,
+                scale,
+                quiet,
+                old,
+                &mut spring_memo,
+                &mut spring_touched,
+                &mut queued,
+            );
+            if let Some(val) = next {
+                fired.insert(id, val);
             }
-            let external = rect_moved && old.is_some_and(|(_, l, _)| !moved(Some(l), Some(laid)));
-            if quiet && !external {
-                fired.insert(id, (drawn, laid, scale));
-                continue;
-            }
-            let path = n.path.clone();
-            self.frame
-                .queue
-                .retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
-            self.frame
-                .queue
-                .push(Action::DrawnLayout(path.to_string(), drawn, external));
-            fired.insert(id, (drawn, laid, scale));
-            queued = true;
+            entries.push(DrawnEntry {
+                rect: cur_rect,
+                springing,
+            });
         }
+        for &idx in &spring_touched {
+            spring_memo[idx as usize] = 0;
+        }
+        spring_touched.clear();
         self.commit.set_drawn_fired(fired, last);
         let observer_sig = cached_sig.unwrap_or_else(|| {
             observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, true)
@@ -352,15 +372,10 @@ impl RuntimeCore {
         gate.live_layout_gen = live_layout_gen;
         gate.scale_bits = scale;
         gate.quiet = quiet;
-        gate.any_springing = any_springing;
         gate.observer_sig = observer_sig;
-        gate.rects.clear();
-        gate.rects.extend(
-            observers
-                .on_drawn_layout
-                .iter()
-                .map(|&i| self.paint.drawn.get(i).map(|r| r.map(f32::to_bits))),
-        );
+        gate.entries = entries;
+        gate.spring_memo = spring_memo;
+        gate.spring_touched = spring_touched;
         queued
     }
 
@@ -406,52 +421,186 @@ impl RuntimeCore {
         wrote && self.live_pending()
     }
 
+    #[inline]
+    fn node_self_springing(&self, p: usize) -> bool {
+        let store = self.scene.store();
+        let id = self.tree.nodes[p].id;
+        store.is_animating(id, prop::FRAME)
+            || store.is_animating(id, prop::TRAVEL)
+            || store.is_animating(id, prop::PRESENCE)
+            || store.is_animating(id, prop::OFFSET)
+            || store.is_animating(id, prop::SCALE)
+            || store.is_animating(id, P_PRESS_SCALE)
+            || store.is_animating(id, P_HOVER_SCALE)
+            || store.is_animating(id, P_GROUP_SCALE)
+            || store.is_animating(id, P_PRESS_OX)
+            || store.is_animating(id, P_PRESS_OY)
+            || store.is_animating(id, P_SCALE)
+            || store.is_animating(id, P_W_FRAC)
+            || store.is_animating(id, P_H_FRAC)
+            || store.is_animating(id, P_LIVE_W)
+            || store.is_animating(id, P_LIVE_H)
+            || store.is_animating(id, prop::ROTATION)
+            || store.is_animating(id, P_ROTATE_Y)
+            || store.is_animating(id, P_ROTATE_X)
+            || self.motion.grows.get(&id).is_some_and(|g| g.moving())
+            || self.motion.stacks.get(&id).is_some_and(|s| s.moving)
+            || self
+                .scroll
+                .scrolls
+                .get(&id)
+                .is_some_and(|s| s.slack.height() != 0.0 || s.glide().is_some())
+    }
+
+    fn rect_springing_memo(
+        &self,
+        i: usize,
+        memo: &mut Vec<u8>,
+        touched: &mut Vec<u32>,
+    ) -> bool {
+        let n = &self.tree.nodes[i];
+        if !self.motion.flights().is_empty()
+            && self
+                .motion
+                .flights()
+                .iter()
+                .any(|f| f.lands(&n.path, n.key.as_deref()))
+        {
+            return true;
+        }
+        if memo.len() < self.tree.nodes.len() {
+            memo.resize(self.tree.nodes.len(), 0);
+        }
+        for p in anchor_ancestors(&self.tree.nodes, i) {
+            let cached = memo[p];
+            if cached != 0 {
+                if cached == 2 {
+                    return true;
+                }
+                continue;
+            }
+            let s = self.node_self_springing(p);
+            memo[p] = if s { 2 } else { 1 };
+            touched.push(p as u32);
+            if s {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether a spring is moving node `i`'s drawn rect: its own, its anchor's, or an ancestor's.
     pub(in crate::runtime) fn rect_springing(&self, i: usize) -> bool {
-        let store = self.scene.store();
         let n = &self.tree.nodes[i];
         self.motion
             .flights()
             .iter()
             .any(|f| f.lands(&n.path, n.key.as_deref()))
-            || anchor_ancestors(&self.tree.nodes, i).any(|p| {
-                let id = self.tree.nodes[p].id;
-                store.is_animating(id, prop::FRAME)
-                    || store.is_animating(id, prop::TRAVEL)
-                    || store.is_animating(id, prop::PRESENCE)
-                    || store.is_animating(id, prop::OFFSET)
-                    || store.is_animating(id, prop::SCALE)
-                    || store.is_animating(id, P_PRESS_SCALE)
-                    || store.is_animating(id, P_HOVER_SCALE)
-                    || store.is_animating(id, P_GROUP_SCALE)
-                    || store.is_animating(id, P_PRESS_OX)
-                    || store.is_animating(id, P_PRESS_OY)
-                    || store.is_animating(id, P_SCALE)
-                    || store.is_animating(id, P_W_FRAC)
-                    || store.is_animating(id, P_H_FRAC)
-                    || store.is_animating(id, P_LIVE_W)
-                    || store.is_animating(id, P_LIVE_H)
-                    || store.is_animating(id, prop::ROTATION)
-                    || store.is_animating(id, P_ROTATE_Y)
-                    || store.is_animating(id, P_ROTATE_X)
-                    || self.motion.grows.get(&id).is_some_and(|g| g.moving())
-                    || self.motion.stacks.get(&id).is_some_and(|s| s.moving)
-                    || self
-                        .scroll
-                        .scrolls
-                        .get(&id)
-                        .is_some_and(|s| s.slack.height() != 0.0 || s.glide().is_some())
+            || anchor_ancestors(&self.tree.nodes, i).any(|p| self.node_self_springing(p))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval_layout_observer(
+        &mut self,
+        i: usize,
+        screen: bool,
+        quiet: bool,
+        ox: f32,
+        oy: f32,
+        k: f32,
+        scale: u32,
+        old: Option<([f32; 4], u32)>,
+        queued: &mut bool,
+    ) -> Option<([f32; 4], u32)> {
+        if self.subtree_exiting(i) {
+            return None;
+        }
+        let [x, y, w, h] = self.laid_out(&self.tree.nodes, i);
+        let r = [x * k + ox, y * k + oy, w * k, h * k];
+        let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
+        let rect_changed = if !screen && self.tree.nodes[i].handlers.on_layout_exact {
+            old.is_none_or(|(prev, _)| {
+                prev.into_iter().zip(r).any(|(a, b)| (a - b).abs() > 0.0)
             })
+        } else {
+            moved(old.map(|(r, _)| r), Some(r))
+        };
+        if !quiet && (rect_changed || scale_changed) {
+            let path = self.tree.nodes[i].path.clone();
+            *queued = true;
+            if screen {
+                // Several moves between frames (a window drag) deliver only the latest.
+                self.frame
+                    .queue
+                    .retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
+                self.frame
+                    .queue
+                    .push(Action::ScreenLayout(path.to_string(), r));
+            } else {
+                self.frame
+                    .queue
+                    .retain(|a| !matches!(a, Action::Layout(p, _) if *p == path));
+                self.frame.queue.push(Action::Layout(path.to_string(), r));
+            }
+        } else if let Some(old) = old.filter(|_| !quiet) {
+            // Unchanged: keep the rect last reported, so drift below the threshold adds up.
+            return Some(old);
+        }
+        Some((r, scale))
+    }
+
+    fn rebuild_layout_scrollports(
+        nodes: &[Node],
+        scrolls: &HashMap<NodeId, ScrollState>,
+        observers: &[usize],
+        gate: &mut LayoutGate,
+    ) {
+        gate.scrollports.clear();
+        gate.obs_scrolls.clear();
+        gate.obs_spans.clear();
+        gate.has_any_above = false;
+        for &i in observers {
+            let start = gate.obs_scrolls.len() as u32;
+            let mut has_above = false;
+            let mut cur = Some(i);
+            while let Some(p) = cur {
+                let pn = &nodes[p];
+                if pn.above.is_some() {
+                    has_above = true;
+                }
+                if p != i && (pn.scroll.is_some() || scrolls.contains_key(&pn.id)) {
+                    let sp_idx = match gate.scrollports.iter().position(|&(id, _)| id == pn.id) {
+                        Some(pos) => pos as u32,
+                        None => {
+                            let pos = gate.scrollports.len() as u32;
+                            gate.scrollports
+                                .push((pn.id, scroll_offset_bits(scrolls, pn.id)));
+                            pos
+                        }
+                    };
+                    if gate.obs_scrolls.len() as u32 - start < u16::MAX as u32 {
+                        gate.obs_scrolls.push(sp_idx);
+                    } else {
+                        has_above = true;
+                    }
+                }
+                cur = pn.parent();
+            }
+            gate.has_any_above |= has_above;
+            let len = (gate.obs_scrolls.len() as u32 - start) as u16;
+            gate.obs_spans.push((start, len, has_above));
+        }
     }
 
     /// Queues `on_layout`, or `on_screen_layout` when `screen`, for rects that moved (or, for
     /// `on_layout`, whose display scale changed); true when it queued any.
     fn report_rects(&mut self, quiet: bool, screen: bool, scroll_hash: &mut Option<u64>) -> bool {
-        let observers = self.node_lists();
+        let lists = self.node_lists();
         let observers = if screen {
-            &observers.on_screen_layout
+            &lists.on_screen_layout
         } else {
-            &observers.on_layout
+            &lists.on_layout
         };
         if observers.is_empty() && self.commit.layout_fired_empty(screen) {
             return false;
@@ -473,67 +622,109 @@ impl RuntimeCore {
         let origin_bits = (ox.to_bits(), oy.to_bits());
         let zoom_bits = k.to_bits();
         let viewport_bits = (self.viewport.0.to_bits(), self.viewport.1.to_bits());
-        let prev_gate = if screen {
-            self.tree.report_gates.screen
-        } else {
-            self.tree.report_gates.layout
-        };
         let mut cached_sig: Option<u64> = None;
-        if let Some(mut prev) = prev_gate
-            && prev.live_layout_gen == live_layout_gen
-            && prev.scroll_hash == scroll_hash
-            && prev.scale_bits == scale
-            && prev.origin_bits == origin_bits
-            && prev.zoom_bits == zoom_bits
-            && prev.viewport_bits == viewport_bits
-            && prev.quiet == quiet
-        {
-            if prev.commit_gen == commit_gen && prev.nodes_gen == nodes_gen {
+
+        let (static_same, exact_tree, scroll_same, meta_ready) = {
+            let gate = self.tree.report_gates.layout_gate(screen);
+            let s_same = gate.active
+                && gate.live_layout_gen == live_layout_gen
+                && gate.scale_bits == scale
+                && gate.origin_bits == origin_bits
+                && gate.zoom_bits == zoom_bits
+                && gate.viewport_bits == viewport_bits
+                && gate.quiet == quiet;
+            (
+                s_same,
+                gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen,
+                gate.scroll_hash == scroll_hash,
+                gate.meta_nodes_gen == nodes_gen && gate.obs_spans.len() == observers.len(),
+            )
+        };
+
+        if static_same && exact_tree {
+            if scroll_same {
                 return false;
             }
-            let retained_hit = no_exiting
-                && prev.no_exiting
-                && commit_gen != prev.commit_gen
-                && commit_gen.wrapping_sub(prev.commit_gen)
-                    == retained_splices.wrapping_sub(prev.retained_splices)
-                && prev.observer_count == observers.len()
-                && (!self.tree.has_above
-                    || observers.iter().all(|&i| {
-                        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-                            .all(|p| self.tree.nodes[p].above.is_none())
-                    }))
-                && *cached_sig
-                    .get_or_insert_with(|| observer_nodes_sig(observers, &self.tree.nodes, true))
-                    == prev.observer_sig;
-            if retained_hit {
-                prev.commit_gen = commit_gen;
-                prev.nodes_gen = nodes_gen;
-                prev.retained_splices = retained_splices;
-                if screen {
-                    self.tree.report_gates.screen = Some(prev);
-                } else {
-                    self.tree.report_gates.layout = Some(prev);
+            if meta_ready {
+                let (any_moved, has_any_above) = {
+                    let gate = self.tree.report_gates.layout_gate_mut(screen);
+                    gate.scroll_moved.clear();
+                    let mut any = false;
+                    for (sp_id, prev_off) in &mut gate.scrollports {
+                        let cur_off = scroll_offset_bits(&self.scroll.scrolls, *sp_id);
+                        let m = cur_off != *prev_off;
+                        *prev_off = cur_off;
+                        gate.scroll_moved.push(m);
+                        any |= m;
+                    }
+                    gate.scroll_hash = scroll_hash;
+                    (any, gate.has_any_above)
+                };
+                if !any_moved && !has_any_above {
+                    return false;
                 }
+                #[cfg(test)]
+                if screen {
+                    self.tree.report_gates.screen_layout_passes += 1;
+                } else {
+                    self.tree.report_gates.layout_passes += 1;
+                }
+                let gate = self.tree.report_gates.layout_gate_mut(screen);
+                let obs_spans = std::mem::take(&mut gate.obs_spans);
+                let obs_scrolls = std::mem::take(&mut gate.obs_scrolls);
+                let scroll_moved = std::mem::take(&mut gate.scroll_moved);
+                let mut queued = false;
+                for (idx, &i) in observers.iter().enumerate() {
+                    let (start, len, has_above) = obs_spans[idx];
+                    let affected = has_above
+                        || obs_scrolls[start as usize..start as usize + len as usize]
+                            .iter()
+                            .any(|&sp| scroll_moved[sp as usize]);
+                    if !affected {
+                        continue;
+                    }
+                    let id = self.tree.nodes[i].id;
+                    let old = self.commit.layout_fired_get(screen, id);
+                    match self.eval_layout_observer(i, screen, quiet, ox, oy, k, scale, old, &mut queued) {
+                        Some(val) => self.commit.layout_fired_insert(screen, id, val),
+                        None => self.commit.layout_fired_remove(screen, id),
+                    }
+                }
+                let gate = self.tree.report_gates.layout_gate_mut(screen);
+                gate.obs_spans = obs_spans;
+                gate.obs_scrolls = obs_scrolls;
+                gate.scroll_moved = scroll_moved;
+                return queued;
+            }
+        } else if static_same && scroll_same {
+            let retained_hit = {
+                let gate = self.tree.report_gates.layout_gate(screen);
+                no_exiting
+                    && gate.no_exiting
+                    && commit_gen != gate.commit_gen
+                    && commit_gen.wrapping_sub(gate.commit_gen)
+                        == retained_splices.wrapping_sub(gate.retained_splices)
+                    && gate.observer_count == observers.len()
+                    && (!self.tree.has_above
+                        || observers.iter().all(|&i| {
+                            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+                                .all(|p| self.tree.nodes[p].above.is_none())
+                        }))
+                    && *cached_sig
+                        .get_or_insert_with(|| observer_nodes_sig(observers, &self.tree.nodes, true))
+                        == gate.observer_sig
+            };
+            if retained_hit {
+                let gate = self.tree.report_gates.layout_gate_mut(screen);
+                gate.commit_gen = commit_gen;
+                gate.nodes_gen = nodes_gen;
+                gate.retained_splices = retained_splices;
                 return false;
             }
         }
+
         let observer_sig = cached_sig
             .unwrap_or_else(|| observer_nodes_sig(observers, &self.tree.nodes, true));
-        let stamp = LayoutGate {
-            commit_gen,
-            nodes_gen,
-            retained_splices,
-            no_exiting,
-            live_layout_gen,
-            scroll_hash,
-            scale_bits: scale,
-            origin_bits,
-            zoom_bits,
-            viewport_bits,
-            quiet,
-            observer_count: observers.len(),
-            observer_sig,
-        };
         #[cfg(test)]
         if screen {
             self.tree.report_gates.screen_layout_passes += 1;
@@ -543,52 +734,40 @@ impl RuntimeCore {
         let (last, mut fired) = self.commit.take_layout_fired(screen);
         let mut queued = false;
         for &i in observers {
-            let n = &self.tree.nodes[i];
-            if self.subtree_exiting(i) {
-                continue;
-            }
-            let id = n.id;
-            let [x, y, w, h] = self.laid_out(&self.tree.nodes, i);
-            let r = [x * k + ox, y * k + oy, w * k, h * k];
+            let id = self.tree.nodes[i].id;
             let old = last.get(&id).copied();
-            let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
-            let rect_changed = if !screen && n.handlers.on_layout_exact {
-                old.is_none_or(|(prev, _)| {
-                    prev.into_iter().zip(r).any(|(a, b)| (a - b).abs() > 0.0)
-                })
-            } else {
-                moved(old.map(|(r, _)| r), Some(r))
-            };
-            if !quiet && (rect_changed || scale_changed) {
-                let path = self.tree.nodes[i].path.clone();
-                queued = true;
-                if screen {
-                    // Several moves between frames (a window drag) deliver only the latest.
-                    self.frame
-                        .queue
-                        .retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
-                    self.frame
-                        .queue
-                        .push(Action::ScreenLayout(path.to_string(), r));
-                } else {
-                    self.frame
-                        .queue
-                        .retain(|a| !matches!(a, Action::Layout(p, _) if *p == path));
-                    self.frame.queue.push(Action::Layout(path.to_string(), r));
-                }
-            } else if let Some(old) = old.filter(|_| !quiet) {
-                // Unchanged: keep the rect last reported, so drift below the threshold adds up.
-                fired.insert(id, old);
-                continue;
+            if let Some(val) = self.eval_layout_observer(
+                i,
+                screen,
+                quiet,
+                ox,
+                oy,
+                k,
+                scale,
+                old,
+                &mut queued,
+            ) {
+                fired.insert(id, val);
             }
-            fired.insert(id, (r, scale));
         }
         self.commit.set_layout_fired(screen, fired, last);
-        if screen {
-            self.tree.report_gates.screen = Some(stamp);
-        } else {
-            self.tree.report_gates.layout = Some(stamp);
-        }
+        let gate = self.tree.report_gates.layout_gate_mut(screen);
+        gate.active = true;
+        gate.commit_gen = commit_gen;
+        gate.nodes_gen = nodes_gen;
+        gate.meta_nodes_gen = nodes_gen;
+        gate.retained_splices = retained_splices;
+        gate.no_exiting = no_exiting;
+        gate.live_layout_gen = live_layout_gen;
+        gate.scroll_hash = scroll_hash;
+        gate.scale_bits = scale;
+        gate.origin_bits = origin_bits;
+        gate.zoom_bits = zoom_bits;
+        gate.viewport_bits = viewport_bits;
+        gate.quiet = quiet;
+        gate.observer_count = observers.len();
+        gate.observer_sig = observer_sig;
+        Self::rebuild_layout_scrollports(&self.tree.nodes, &self.scroll.scrolls, observers, gate);
         queued
     }
 }
