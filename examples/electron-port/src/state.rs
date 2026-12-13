@@ -144,6 +144,7 @@ pub(crate) struct Workspace {
     pub(crate) drafts_dir: PathBuf,
     pub(crate) next_save_op_id: u64,
     pub(crate) pending_save: Option<crate::persistence::PendingSave>,
+    pub(crate) save_gate: Arc<crate::persistence::SaveCommitGate>,
     pub(crate) updater: crate::update_demo::UpdateDemo,
     pub(crate) app_handle: Option<AppHandle<Workspace>>,
     pub(crate) main_window: Option<WindowHandle>,
@@ -213,6 +214,7 @@ impl Workspace {
             drafts_dir,
             next_save_op_id: 0,
             pending_save: None,
+            save_gate: Arc::new(crate::persistence::SaveCommitGate::default()),
             updater: crate::update_demo::UpdateDemo::new(),
             app_handle: None,
             main_window: None,
@@ -285,10 +287,31 @@ impl Workspace {
         }
     }
 
+    fn id_taken(&self, candidate: &str) -> bool {
+        self.docs.iter().any(|d| d.id == candidate)
+            || self.drafts_dir.join(format!("{candidate}.md")).exists()
+    }
+
+    fn allocate_numbered_id(&mut self, prefix: &str) -> (String, usize) {
+        loop {
+            let n = self.next_doc_num;
+            self.next_doc_num = self.next_doc_num.saturating_add(1);
+            let candidate = format!("{prefix}-{n}");
+            if !self.id_taken(&candidate) {
+                return (candidate, n);
+            }
+        }
+    }
+
+    fn allocate_unique_slug_id(&mut self, base: &str) -> String {
+        if !self.id_taken(base) {
+            return base.to_owned();
+        }
+        self.allocate_numbered_id(base).0
+    }
+
     pub(crate) fn new_doc(&mut self, slot: WindowSlot, tx: &mut Tx) {
-        let n = self.next_doc_num;
-        self.next_doc_num += 1;
-        let id = format!("draft-{n}");
+        let (id, n) = self.allocate_numbered_id("draft");
         let title = format!("Draft {n}");
         let mut doc = Document::new(id, title, "");
         doc.dirty = true;
@@ -300,16 +323,15 @@ impl Workspace {
     }
 
     pub(crate) fn duplicate_doc(&mut self, idx: usize, slot: WindowSlot, tx: &mut Tx) {
-        let Some(src) = self.docs.get(idx) else {
+        let Some((src_id, src_title, src_body)) = self
+            .docs
+            .get(idx)
+            .map(|src| (src.id.clone(), src.title.clone(), src.body.text.clone()))
+        else {
             return;
         };
-        let n = self.next_doc_num;
-        self.next_doc_num += 1;
-        let mut copy = Document::new(
-            format!("{}-copy-{n}", src.id),
-            format!("{} (Copy)", src.title),
-            &src.body.text,
-        );
+        let (id, _) = self.allocate_numbered_id(&format!("{src_id}-copy"));
+        let mut copy = Document::new(id, format!("{src_title} (Copy)"), &src_body);
         copy.dirty = true;
         self.docs.push(copy);
         let new_idx = self.docs.len() - 1;
@@ -400,8 +422,8 @@ impl Workspace {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Untitled")
                 .to_owned();
-            let id = slug_from_name(&name, self.next_doc_num);
-            self.next_doc_num += 1;
+            let base_slug = slug_from_name(&name, self.next_doc_num);
+            let id = self.allocate_unique_slug_id(&base_slug);
             let mut doc =
                 Document::new(id.clone(), name.clone(), "Loading file off the UI thread…");
             doc.path = Some(path.clone());

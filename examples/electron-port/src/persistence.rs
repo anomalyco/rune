@@ -1,8 +1,13 @@
-//! Durable draft storage and revision-fenced asynchronous save helpers for `electron-port`.
+//! Durable draft storage and serialized, revision-fenced asynchronous save helpers for
+//! `electron-port`.
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rune::Tx;
 
@@ -17,6 +22,7 @@ pub(crate) struct DocWriteJob {
     pub(crate) path: PathBuf,
     pub(crate) contents: String,
     pub(crate) create_parent: bool,
+    pub(crate) is_new_draft: bool,
 }
 
 /// Result recorded for each document written by [`persist_doc_writes`].
@@ -41,6 +47,19 @@ pub(crate) struct PendingSave {
     pub(crate) op_id: u64,
     pub(crate) intent: SaveIntent,
     pub(crate) target_doc_ids: Vec<String>,
+}
+
+/// Serializes all disk writes across background save tasks and tracks the highest committed
+/// revision per `doc_id` so an older in-flight save can never overwrite newer edits on disk.
+#[derive(Default)]
+pub(crate) struct SaveCommitGate {
+    state: Mutex<SaveCommitState>,
+}
+
+#[derive(Default)]
+struct SaveCommitState {
+    committed_rev: HashMap<String, u64>,
+    tmp_seq: u64,
 }
 
 /// Platform-standard persistent directory for saved untitled drafts across relaunches.
@@ -80,8 +99,13 @@ pub(crate) fn persistent_drafts_dir() -> PathBuf {
     std::env::temp_dir().join("rune-electron-port-drafts")
 }
 
+fn trailing_numeric_suffix(id: &str) -> Option<usize> {
+    id.rsplit_once('-')?.1.parse::<usize>().ok()
+}
+
 /// Loads previously persisted drafts from `drafts_dir`, updating matching built-in documents in
-/// place and appending any saved untitled drafts in deterministic filename order.
+/// place, appending saved untitled drafts in deterministic order, and advancing `next_doc_num`
+/// strictly past any numeric ID suffix present on disk.
 pub(crate) fn load_saved_drafts(
     drafts_dir: &Path,
     docs: &mut Vec<Document>,
@@ -106,15 +130,12 @@ pub(crate) fn load_saved_drafts(
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (id, path) in files {
+        if let Some(num) = trailing_numeric_suffix(&id) {
+            *next_doc_num = (*next_doc_num).max(num.saturating_add(1));
+        }
         let Ok(contents) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(num) = id
-            .strip_prefix("draft-")
-            .and_then(|s| s.parse::<usize>().ok())
-        {
-            *next_doc_num = (*next_doc_num).max(num + 1);
-        }
         if let Some(existing) = docs.iter_mut().find(|d| d.id == id) {
             existing.body.replace_text(contents);
             existing.path = Some(path);
@@ -128,33 +149,115 @@ pub(crate) fn load_saved_drafts(
     }
 }
 
-/// Writes every queued document snapshot to disk, returning the exact `(doc_id, revision, path)`
-/// tuple for each completed write or the first `(title, error)` encountered.
+fn allocate_new_draft_file(desired: &Path, contents: &str) -> Result<PathBuf, std::io::Error> {
+    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
+    let stem = desired
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("draft");
+    let ext = desired.extension().and_then(|s| s.to_str()).unwrap_or("md");
+
+    for suffix in 0usize..10_000 {
+        let candidate = if suffix == 0 {
+            desired.to_path_buf()
+        } else {
+            parent.join(format!("{stem}-{suffix}.{ext}"))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file
+                    .write_all(contents.as_bytes())
+                    .and_then(|()| file.flush())
+                {
+                    drop(file);
+                    std::fs::remove_file(&candidate).ok();
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique draft filename",
+    ))
+}
+
+fn write_atomic_replace(
+    target: &Path,
+    contents: &str,
+    tmp_seq: &mut u64,
+) -> Result<(), std::io::Error> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
+    *tmp_seq = tmp_seq.wrapping_add(1);
+    let tmp_path = parent.join(format!(".{name}.tmp-{}-{}", std::process::id(), *tmp_seq));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.flush())
+    {
+        drop(file);
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Writes every queued document snapshot to disk under `gate`, skipping any job whose `revision`
+/// is older than the highest revision already committed for that `doc_id` and atomically replacing
+/// existing files (or allocating a fresh non-colliding file for new untitled drafts).
 pub(crate) fn persist_doc_writes(
+    gate: &SaveCommitGate,
     jobs: Vec<DocWriteJob>,
 ) -> Result<Vec<SavedDoc>, (String, String)> {
+    let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut saved = Vec::with_capacity(jobs.len());
     for job in jobs {
+        if let Some(&latest) = guard.committed_rev.get(&job.doc_id)
+            && job.revision < latest
+        {
+            continue;
+        }
         if job.create_parent
             && let Some(parent) = job.path.parent()
         {
             std::fs::create_dir_all(parent).map_err(|e| (job.title.clone(), e.to_string()))?;
         }
-        std::fs::write(&job.path, job.contents).map_err(|e| (job.title.clone(), e.to_string()))?;
+        let final_path = if job.is_new_draft {
+            allocate_new_draft_file(&job.path, &job.contents)
+                .map_err(|e| (job.title.clone(), e.to_string()))?
+        } else {
+            write_atomic_replace(&job.path, &job.contents, &mut guard.tmp_seq)
+                .map_err(|e| (job.title.clone(), e.to_string()))?;
+            job.path
+        };
+        guard.committed_rev.insert(job.doc_id.clone(), job.revision);
         saved.push(SavedDoc {
             doc_id: job.doc_id,
             revision: job.revision,
-            path: job.path,
+            path: final_path,
         });
     }
     Ok(saved)
 }
 
 impl Workspace {
-    pub(crate) fn dirty_write_jobs(
-        &self,
-        indices: &[usize],
-    ) -> Vec<crate::persistence::DocWriteJob> {
+    pub(crate) fn dirty_write_jobs(&self, indices: &[usize]) -> Vec<DocWriteJob> {
         indices
             .iter()
             .filter_map(|&idx| {
@@ -162,34 +265,28 @@ impl Workspace {
                 if !doc.dirty {
                     return None;
                 }
-                let (path, create_parent) = match &doc.path {
-                    Some(existing) => (existing.clone(), false),
-                    None => (self.drafts_dir.join(format!("{}.md", doc.id)), true),
+                let (path, create_parent, is_new_draft) = match &doc.path {
+                    Some(existing) => (existing.clone(), false, false),
+                    None => (self.drafts_dir.join(format!("{}.md", doc.id)), true, true),
                 };
-                Some(crate::persistence::DocWriteJob {
+                Some(DocWriteJob {
                     doc_id: doc.id.clone(),
                     title: doc.title.clone(),
                     revision: doc.revision,
                     path,
                     contents: doc.body.text.clone(),
                     create_parent,
+                    is_new_draft,
                 })
             })
             .collect()
     }
 
-    pub(crate) fn begin_pending_save(
-        &mut self,
-        intent: crate::persistence::SaveIntent,
-        jobs: &[crate::persistence::DocWriteJob],
-    ) -> u64 {
+    pub(crate) fn begin_pending_save(&mut self, intent: SaveIntent, jobs: &[DocWriteJob]) -> u64 {
         self.next_save_op_id = self.next_save_op_id.wrapping_add(1);
         let op_id = self.next_save_op_id;
-        if matches!(
-            intent,
-            crate::persistence::SaveIntent::CloseWindow(_) | crate::persistence::SaveIntent::Quit
-        ) {
-            self.pending_save = Some(crate::persistence::PendingSave {
+        if matches!(intent, SaveIntent::CloseWindow(_) | SaveIntent::Quit) {
+            self.pending_save = Some(PendingSave {
                 op_id,
                 intent,
                 target_doc_ids: jobs.iter().map(|j| j.doc_id.clone()).collect(),
@@ -201,14 +298,13 @@ impl Workspace {
     pub(crate) fn apply_save_completion(
         &mut self,
         op_id: u64,
-        intent: crate::persistence::SaveIntent,
-        result: Result<Vec<crate::persistence::SavedDoc>, (String, String)>,
+        intent: SaveIntent,
+        result: Result<Vec<SavedDoc>, (String, String)>,
         tx: &mut Tx,
     ) -> bool {
         let slot = match intent {
-            crate::persistence::SaveIntent::SaveOnly(s)
-            | crate::persistence::SaveIntent::CloseWindow(s) => s,
-            crate::persistence::SaveIntent::Quit => WindowSlot::from_key(tx.window_key()),
+            SaveIntent::SaveOnly(s) | SaveIntent::CloseWindow(s) => s,
+            SaveIntent::Quit => WindowSlot::from_key(tx.window_key()),
         };
         match result {
             Ok(saved) => {
@@ -223,7 +319,7 @@ impl Workspace {
                     }
                 }
                 match intent {
-                    crate::persistence::SaveIntent::SaveOnly(_) => {
+                    SaveIntent::SaveOnly(_) => {
                         let title = self.active_doc(slot).title.clone();
                         self.status = if self.active_doc(slot).dirty {
                             format!("Saved earlier revision of \"{title}\" (newer edits remain)")
@@ -233,7 +329,7 @@ impl Workspace {
                         self.sync_window_chrome(slot, tx);
                         !self.active_doc(slot).dirty
                     }
-                    crate::persistence::SaveIntent::CloseWindow(_) => {
+                    SaveIntent::CloseWindow(_) => {
                         let Some(pending) = self.pending_save.take() else {
                             self.sync_window_chrome(slot, tx);
                             return false;
@@ -260,7 +356,7 @@ impl Workspace {
                             true
                         }
                     }
-                    crate::persistence::SaveIntent::Quit => {
+                    SaveIntent::Quit => {
                         let Some(pending) = self.pending_save.take() else {
                             self.sync_window_chrome(slot, tx);
                             return false;
@@ -291,7 +387,7 @@ impl Workspace {
                 if self.pending_save.as_ref().map(|p| p.op_id) == Some(op_id) {
                     self.pending_save = None;
                 }
-                if intent == crate::persistence::SaveIntent::Quit {
+                if intent == SaveIntent::Quit {
                     self.prompt = UnsavedPrompt::None;
                     tx.cancel_quit();
                     self.updater.on_quit_cancelled();
@@ -314,12 +410,13 @@ impl Workspace {
             self.sync_window_chrome(slot, tx);
             return true;
         }
-        let intent = crate::persistence::SaveIntent::SaveOnly(slot);
+        let intent = SaveIntent::SaveOnly(slot);
         let op_id = self.begin_pending_save(intent, &jobs);
+        let gate = Arc::clone(&self.save_gate);
         if let Some(handle) = self.app_handle.clone() {
             self.status = format!("Saving \"{}\"…", self.docs[idx].title);
             if let Err(err) = rune::task::spawn("electron-port save doc", move || {
-                let res = crate::persistence::persist_doc_writes(jobs);
+                let res = persist_doc_writes(&gate, jobs);
                 handle.update(move |s: &mut Workspace, tx: &mut Tx| {
                     let _ = s.apply_save_completion(op_id, intent, res, tx);
                 });
@@ -329,7 +426,7 @@ impl Workspace {
             }
             return true;
         }
-        let res = crate::persistence::persist_doc_writes(jobs);
+        let res = persist_doc_writes(&gate, jobs);
         self.apply_save_completion(op_id, intent, res, tx)
     }
 
@@ -341,12 +438,13 @@ impl Workspace {
             tx.close_window();
             return;
         }
-        let intent = crate::persistence::SaveIntent::CloseWindow(slot);
+        let intent = SaveIntent::CloseWindow(slot);
         let op_id = self.begin_pending_save(intent, &jobs);
+        let gate = Arc::clone(&self.save_gate);
         if let Some(handle) = self.app_handle.clone() {
             self.status = format!("Saving \"{}\" before closing…", self.docs[idx].title);
             if let Err(err) = rune::task::spawn("electron-port save-close", move || {
-                let res = crate::persistence::persist_doc_writes(jobs);
+                let res = persist_doc_writes(&gate, jobs);
                 handle.update(move |s: &mut Workspace, tx: &mut Tx| {
                     let _ = s.apply_save_completion(op_id, intent, res, tx);
                 });
@@ -356,7 +454,7 @@ impl Workspace {
             }
             return;
         }
-        let res = crate::persistence::persist_doc_writes(jobs);
+        let res = persist_doc_writes(&gate, jobs);
         let _ = self.apply_save_completion(op_id, intent, res, tx);
     }
 
@@ -364,7 +462,8 @@ impl Workspace {
     pub(crate) fn save_all(&mut self, tx: &mut Tx) -> Result<(), String> {
         let all: Vec<usize> = (0..self.docs.len()).collect();
         let jobs = self.dirty_write_jobs(&all);
-        let saved = crate::persistence::persist_doc_writes(jobs).map_err(|(title, err)| {
+        let gate = Arc::clone(&self.save_gate);
+        let saved = persist_doc_writes(&gate, jobs).map_err(|(title, err)| {
             let msg = format!("Save failed for \"{title}\": {err}");
             self.status = msg.clone();
             msg
@@ -393,12 +492,13 @@ impl Workspace {
             tx.quit();
             return;
         }
-        let intent = crate::persistence::SaveIntent::Quit;
+        let intent = SaveIntent::Quit;
         let op_id = self.begin_pending_save(intent, &jobs);
+        let gate = Arc::clone(&self.save_gate);
         if let Some(handle) = self.app_handle.clone() {
             self.status = "Saving documents before quitting…".into();
             if let Err(err) = rune::task::spawn("electron-port save-all-quit", move || {
-                let res = crate::persistence::persist_doc_writes(jobs);
+                let res = persist_doc_writes(&gate, jobs);
                 handle.update(move |s: &mut Workspace, tx: &mut Tx| {
                     let _ = s.apply_save_completion(op_id, intent, res, tx);
                 });
@@ -411,7 +511,7 @@ impl Workspace {
             }
             return;
         }
-        let res = crate::persistence::persist_doc_writes(jobs);
+        let res = persist_doc_writes(&gate, jobs);
         let _ = self.apply_save_completion(op_id, intent, res, tx);
     }
 }

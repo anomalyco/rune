@@ -224,29 +224,45 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
         match result {
             Ok(Some(path)) => {
                 let doc = s.active_doc(slot);
-                let doc_id = doc.id.clone();
-                let title = doc.title.clone();
-                let revision = doc.revision;
-                let contents = doc.body.text.clone();
+                let job = crate::persistence::DocWriteJob {
+                    doc_id: doc.id.clone(),
+                    title: doc.title.clone(),
+                    revision: doc.revision,
+                    path: path.clone(),
+                    contents: doc.body.text.clone(),
+                    create_parent: false,
+                    is_new_draft: false,
+                };
+                let doc_id = job.doc_id.clone();
+                let title = job.title.clone();
+                let revision = job.revision;
+                let gate = Arc::clone(&s.save_gate);
                 let Some(handle) = s.app_handle.clone() else {
-                    if let Err(write_err) = std::fs::write(&path, contents) {
-                        s.status = format!("Save failed: {write_err}");
-                    } else if let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id) {
-                        target.path = Some(path.clone());
-                        if target.revision == revision {
-                            target.dirty = false;
+                    match crate::persistence::persist_doc_writes(&gate, vec![job]) {
+                        Ok(saved) => {
+                            if !saved.is_empty()
+                                && let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id)
+                            {
+                                target.path = Some(path.clone());
+                                if target.revision == revision {
+                                    target.dirty = false;
+                                }
+                                s.status = format!("Saved \"{title}\" to {}", path.display());
+                                s.sync_window_chrome(slot, tx);
+                            }
                         }
-                        s.status = format!("Saved \"{title}\" to {}", path.display());
-                        s.sync_window_chrome(slot, tx);
+                        Err((_, write_err)) => s.status = format!("Save failed: {write_err}"),
                     }
                     return;
                 };
                 s.status = format!("Saving \"{title}\"…");
                 if let Err(err) = rune::task::spawn("electron-port save file", move || {
-                    let outcome = std::fs::write(&path, contents);
+                    let outcome = crate::persistence::persist_doc_writes(&gate, vec![job]);
                     handle.update(move |s: &mut Workspace, tx: &mut Tx| match outcome {
-                        Ok(()) => {
-                            if let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id) {
+                        Ok(saved) => {
+                            if !saved.is_empty()
+                                && let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id)
+                            {
                                 target.path = Some(path.clone());
                                 if target.revision == revision {
                                     target.dirty = false;
@@ -255,7 +271,7 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
                             s.status = format!("Saved \"{title}\" to {}", path.display());
                             s.sync_window_chrome(slot, tx);
                         }
-                        Err(write_err) => s.status = format!("Save failed: {write_err}"),
+                        Err((_, write_err)) => s.status = format!("Save failed: {write_err}"),
                     });
                 }) {
                     eprintln!("electron-port: spawn save failed: {err}");

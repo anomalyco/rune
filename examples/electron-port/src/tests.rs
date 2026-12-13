@@ -228,7 +228,7 @@ fn async_save_preserves_newer_edits_and_cancels_quit() {
     let op_id = rt
         .state
         .begin_pending_save(crate::persistence::SaveIntent::Quit, &jobs);
-    let saved = crate::persistence::persist_doc_writes(jobs);
+    let saved = crate::persistence::persist_doc_writes(&rt.state.save_gate, jobs);
 
     // User types newer edits while the background save is in flight.
     rt.update(|s: &mut Workspace, tx: &mut Tx| {
@@ -338,4 +338,123 @@ fn failed_install_answer_surfaces_error_and_allows_retry() {
         rt.find("btn-update-check").is_some(),
         "Error banner must expose Retry Check button for fresh retry"
     );
+}
+
+#[test]
+fn older_save_revision_never_overwrites_newer_disk_commit() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-stale-disk-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("ordered.md");
+
+    let ws = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        dir.join("drafts"),
+    );
+    let rev1 = crate::persistence::DocWriteJob {
+        doc_id: "welcome".to_owned(),
+        title: "Migration checklist".to_owned(),
+        revision: 1,
+        path: doc_path.clone(),
+        contents: "Stale revision 1 bytes".to_owned(),
+        create_parent: false,
+        is_new_draft: false,
+    };
+    let rev2 = crate::persistence::DocWriteJob {
+        revision: 2,
+        contents: "Newer revision 2 bytes".to_owned(),
+        ..rev1.clone()
+    };
+
+    // Newer revision 2 commits to disk first; late-arriving revision 1 must be skipped cleanly.
+    let saved2 = crate::persistence::persist_doc_writes(&ws.save_gate, vec![rev2]).unwrap();
+    assert_eq!(saved2.len(), 1);
+    let saved1 = crate::persistence::persist_doc_writes(&ws.save_gate, vec![rev1]).unwrap();
+    assert!(saved1.is_empty(), "stale revision must not overwrite disk");
+    assert_eq!(
+        std::fs::read_to_string(&doc_path).unwrap(),
+        "Newer revision 2 bytes"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn unique_doc_ids_across_relaunch_and_duplicate_basenames() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-unique-ids-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    let drafts = dir.join("drafts");
+    std::fs::create_dir_all(&drafts).unwrap();
+    std::fs::write(drafts.join("draft-1.md"), "Restored draft 1").unwrap();
+    std::fs::write(drafts.join("doc-7.md"), "Restored doc 7").unwrap();
+
+    let ws = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        drafts.clone(),
+    );
+    assert!(
+        ws.next_doc_num > 7,
+        "next_doc_num must advance past loaded draft-1/doc-7"
+    );
+
+    let mut rt = Runtime::new(ws, view, (760.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Creating and saving a new untitled draft must allocate a distinct ID & file path.
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.new_doc(WindowSlot::Main, tx);
+        s.active_doc_mut(WindowSlot::Main)
+            .body
+            .replace_text("Fresh untitled draft".to_owned());
+        s.mark_current_edited(WindowSlot::Main, tx);
+        s.save_all_and_quit(tx);
+    });
+    let new_doc = rt.state.active_doc(WindowSlot::Main);
+    assert_ne!(new_doc.id, "draft-1");
+    assert_ne!(new_doc.id, "doc-7");
+    assert_eq!(
+        std::fs::read_to_string(drafts.join("draft-1.md")).unwrap(),
+        "Restored draft 1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(drafts.join("doc-7.md")).unwrap(),
+        "Restored doc 7"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_doc.path.as_ref().unwrap()).unwrap(),
+        "Fresh untitled draft"
+    );
+
+    // Opening two files with identical basenames must produce two strictly distinct doc.ids.
+    let dir_a = dir.join("a");
+    let dir_b = dir.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let file_a = dir_a.join("notes.md");
+    let file_b = dir_b.join("notes.md");
+    std::fs::write(&file_a, "from a").unwrap();
+    std::fs::write(&file_b, "from b").unwrap();
+
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.open_from_paths(WindowSlot::Main, vec![file_a.clone(), file_b.clone()], tx);
+    });
+    let len = rt.state.docs.len();
+    let id_a = &rt.state.docs[len - 2].id;
+    let id_b = &rt.state.docs[len - 1].id;
+    assert_ne!(
+        id_a, id_b,
+        "duplicate basenames must receive unique doc IDs"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
 }
