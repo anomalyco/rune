@@ -190,6 +190,11 @@ impl AnyHost for Host {
             self.flush_wayland_external_links(None);
             self.frame_reports.clear_input();
             self.notify_window_released();
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            {
+                self.menus.detach_window();
+                self.app.rt_mut().set_has_native_menubar(false);
+            }
             self.win = None;
         }
     }

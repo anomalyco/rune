@@ -1,4 +1,6 @@
 pub(crate) mod activation;
+#[cfg(any(test, x11))]
+pub(crate) mod appmenu;
 pub(crate) mod aspect_ratio;
 pub(crate) mod drag_source;
 #[cfg(x11)]

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "ios")]
 use super::ios;
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+use super::linux;
 #[cfg(target_os = "macos")]
 use super::{bar_wait, default_macos, macos, standard_macos};
 #[cfg(target_os = "windows")]
@@ -120,6 +122,9 @@ pub(crate) struct MenuGuard {
     /// Attached per-window Win32 menu bar on standard OS-decorated Windows windows.
     #[cfg(target_os = "windows")]
     win32: Option<win32::Native>,
+    /// Attached per-window Linux `com.canonical.dbusmenu` global menu controller.
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    linux: Option<linux::Native>,
 }
 
 /// Where this guard's items stand: not in the bar yet, or the set it last put there.
@@ -160,6 +165,8 @@ impl MenuGuard {
             id: NEXT_IOS_GUARD.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "windows")]
             win32: None,
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            linux: None,
         };
         guard.drain();
         guard
@@ -193,22 +200,56 @@ impl MenuGuard {
         }
     }
 
-    /// Detaches any active Win32 menu bar (for window release/teardown or custom-titlebar windows).
-    #[cfg(target_os = "windows")]
+    /// Attaches a Linux `com.canonical.dbusmenu` global menu controller to `window` and syncs
+    /// any queued items immediately. `wake` wakes the window's event loop when
+    /// `com.canonical.AppMenu.Registrar` appears or disappears on the session bus.
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    pub(crate) fn attach_window(
+        &mut self,
+        window: &winit::window::Window,
+        wake: crate::runtime::Waker,
+    ) {
+        self.linux = None;
+        self.linux = Some(linux::Native::new(window, wake));
+        self.placed = Placed::Fresh;
+        self.drain();
+    }
+
+    /// Detaches any active per-window native menu bar (for window release/teardown or Windows
+    /// custom-titlebar windows).
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
     pub(crate) fn detach_window(&mut self) {
-        self.win32 = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.win32 = None;
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.linux = None;
+        }
         self.placed = Placed::Fresh;
     }
 
-    /// Whether an OS native menu bar is currently attached and visible for this window.
+    /// Whether an OS native menu bar is currently attached or exported and visible for this window.
     ///
     /// - **macOS**: `true` for live (non-headless) windows, where AppKit owns the screen-top menu
     ///   bar.
     /// - **Windows**: `true` only when a non-empty Win32 `HMENU` bar is actually attached to the
     ///   live window (not merely when the subclass controller exists, and `false` for
     ///   custom-titlebar, borderless, empty-bar, or detached windows).
+    /// - **Linux (with `dbus`)**: `true` only while a non-empty menu bar is served on D-Bus,
+    ///   announced to the window's compositor/WM, and `com.canonical.AppMenu.Registrar` is owned
+    ///   on the session bus.
     /// - **Other platforms**: `false`.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", feature = "dbus"),
+            test,
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn has_native_menubar(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -223,22 +264,41 @@ impl MenuGuard {
         {
             self.win32.as_ref().is_some_and(win32::Native::has_attached_menubar)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.linux.as_ref().is_some_and(linux::Native::has_exported_menubar)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", feature = "dbus"),
+        )))]
         {
             false
         }
     }
 
-    /// Matches a key press against the attached Win32 menu bar's enabled `key_equivalent` items.
+    /// Matches a key press against the active native menu bar's enabled `key_equivalent` items.
     /// Returns `(run, keys_first)` when an item matches.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
     pub(crate) fn match_accelerator(
         &self,
         physical: Option<crate::PhysicalKeyCode>,
         logical: Option<&crate::KeyEvent>,
         mods: crate::Mods,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
-        self.win32.as_ref()?.match_accelerator(physical, logical, mods)
+        #[cfg(target_os = "windows")]
+        {
+            self.win32.as_ref()?.match_accelerator(physical, logical, mods)
+        }
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            let native = self.linux.as_ref()?;
+            if !native.has_exported_menubar() {
+                return None;
+            }
+            native.match_accelerator(physical, logical, mods)
+        }
     }
 
     pub(crate) fn fire(&self, selector: &str) -> Result<(), MenuError> {
@@ -291,7 +351,12 @@ impl MenuGuard {
         drop(state);
         let result = validate(&descriptions).and_then(|()| {
             if headless { return Ok(()); }
-            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "ios",
+                all(target_os = "linux", feature = "dbus"),
+            ))]
             let make_sink = || -> Arc<dyn Fn(&str) + Send + Sync> {
                 let weak = self.core.clone();
                 let dispatch = self.dispatch.clone();
@@ -337,7 +402,17 @@ impl MenuGuard {
                 let Some(native) = &mut self.win32 else { return Ok(()); };
                 native.set(&descriptions, make_sink())
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            {
+                let Some(native) = &mut self.linux else { return Ok(()); };
+                native.set(&descriptions, make_sink())
+            }
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "ios",
+                all(target_os = "linux", feature = "dbus"),
+            )))]
             { if descriptions.is_empty() { Ok(()) } else { Err(MenuError::Unsupported) } }
         });
         // The app's labels may have changed with its language since the menus were made.

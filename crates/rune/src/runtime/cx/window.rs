@@ -445,7 +445,13 @@ impl<S> Cx<S> {
     /// - **macOS**: `true` for desktop windows (the process-wide screen-top `NSMenu` bar).
     /// - **Windows**: `true` for standard OS-decorated windows where the Win32 menu bar is
     ///   attached; `false` for custom-titlebar (`App::titlebar`) and borderless windows.
-    /// - **Linux, web, Android, iOS, overlays, and staged playground subviews**: `false`.
+    /// - **Linux (with the `dbus` feature)**: `true` only while a non-empty menu bar is exported
+    ///   over `com.canonical.dbusmenu` to the window's compositor/WM and
+    ///   `com.canonical.AppMenu.Registrar` is owned on the session bus (for example KDE Plasma
+    ///   with a Global Menu panel applet); flips dynamically when the panel applet is added or
+    ///   removed, and stays `false` on desktops without a global menu host (such as GNOME or
+    ///   Sway).
+    /// - **Web, Android, iOS, Linux without `dbus`, overlays, and staged playground subviews**: `false`.
     /// - **Headless runs**: `false` unless set with
     ///   [`Runtime::set_has_native_menubar`](crate::Runtime::set_has_native_menubar).
     ///

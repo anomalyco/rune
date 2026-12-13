@@ -42,8 +42,8 @@ mod state;
 
 pub(super) use state::{OutsidePixelSource, OutputGlobal, ReleasedOutputs};
 use state::{
-    GlobalsInner, GlobalsState, destroy_shell, drain_queue, release_output,
-    release_pointer_gestures, release_shm,
+    GlobalsInner, GlobalsState, destroy_shell, drain_queue, release_kde_appmenu_manager,
+    release_output, release_pointer_gestures, release_shm,
 };
 
 static POOL: OnceLock<DisplayPool<SharedGlobals>> = OnceLock::new();
@@ -502,6 +502,7 @@ fn is_connection_dead(fatal: &AtomicBool, conn: &Connection) -> bool {
 fn forget_dead_proxies(conn: &Connection, inner: &mut GlobalsInner) {
     std::mem::forget(inner.state.ext_blur.take());
     std::mem::forget(inner.state.kde_blur.take());
+    std::mem::forget(inner.state.kde_appmenu.take());
     std::mem::forget(inner.state.text_input_manager.take());
     std::mem::forget(inner.state.cursor_shapes.take());
     std::mem::forget(inner.state.pointer_gestures.take());
@@ -546,6 +547,9 @@ impl Drop for SharedGlobals {
         }
         if let Some((_, kde)) = inner.state.kde_blur.take() {
             backend.destroy_object(&kde.id()).ok();
+        }
+        if let Some((_, mgr)) = inner.state.kde_appmenu.take() {
+            release_kde_appmenu_manager(&self.conn, mgr);
         }
         if let Some((_, tim)) = inner.state.text_input_manager.take() {
             tim.destroy();

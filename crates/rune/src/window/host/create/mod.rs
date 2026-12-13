@@ -144,6 +144,13 @@ impl Host {
             }
             self.app.rt_mut().set_has_native_menubar(self.menus.has_native_menubar());
         }
+        // Linux global menu lives in the desktop panel rather than inside the window frame, so
+        // every toplevel window (including custom-titlebar, borderless, and CPU-first) exports.
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        {
+            self.menus.attach_window(&window, self.wake.clone());
+            self.app.rt_mut().set_has_native_menubar(self.menus.has_native_menubar());
+        }
         // While still hidden and after CustomFrame/menu bar adjusted the non-client height, so both GPU
         // and CPU-first windows appear centred on their first frame with no jump.
         #[cfg(target_os = "windows")]
@@ -379,7 +386,17 @@ impl Host {
         } else { (window, a11y, wayland_transient) };
         let srgb_blend = self.app.rt().srgb_blend();
         #[cfg(target_os = "linux")]
-        let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher, own_frame }, srgb_blend)?;
+        let gpu_parts = match self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher, own_frame }, srgb_blend) {
+            Ok(parts) => parts,
+            Err(err) => {
+                #[cfg(feature = "dbus")]
+                {
+                    self.menus.detach_window();
+                    self.app.rt_mut().set_has_native_menubar(false);
+                }
+                return Err(err);
+            }
+        };
         #[cfg(not(target_os = "linux"))]
         let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
         let Some(parts) = gpu_parts else {

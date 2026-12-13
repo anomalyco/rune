@@ -101,6 +101,10 @@ pub(super) struct X11Connection {
     /// Cached EWMH/GTK atoms interned once per X11 connection for `wm_state` queries.
     /// Dropped automatically when the connection resets after a transport error.
     pub(super) wm_state_atoms: std::sync::OnceLock<super::wm_state::WmStateAtoms>,
+    /// Cached KDE/Canonical AppMenu atoms interned once per X11 connection.
+    /// Dropped automatically when the connection resets after a transport error.
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+    pub(super) appmenu_atoms: std::sync::OnceLock<super::appmenu::AppMenuAtoms>,
 }
 
 #[cfg(x11)]
@@ -109,7 +113,13 @@ impl X11Connection {
         use x11rb::connection::Connection as _;
         let (connection, screen) = x11rb::connect(None).ok()?;
         let root = connection.setup().roots.get(screen)?.root;
-        Some(Self { connection, screen, root, wm_state_atoms: std::sync::OnceLock::new() })
+        Some(Self {
+            connection,
+            screen,
+            root,
+            wm_state_atoms: std::sync::OnceLock::new(),
+            appmenu_atoms: std::sync::OnceLock::new(),
+        })
     }
 
     pub(super) fn screen_info(&self, screen: Option<usize>) -> Option<&x11rb::protocol::xproto::Screen> {
