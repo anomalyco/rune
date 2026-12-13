@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use super::{SharedIslandDefaults, SharedIslandRuntime};
 use crate::frame::encoded::FrameReports;
 use crate::frame::stage::{HostObservability, StageGuard, new_host_observability};
-use crate::time::Instant;
 use crate::{
     App, AppSpec, Cx, El, Env, FrameGate, FrameObservation, FrameOutcome, FrameStage,
     FrameStageEvent, SharedWindowSpec, StageBoundary, WebIsland, WindowSpec, col, el, text,
@@ -88,7 +87,7 @@ fn drive_shared_frame<S: 'static>(
     reports: &mut FrameReports,
     dt: f64,
 ) -> Option<u64> {
-    let started = Instant::now();
+    let started = crate::time::now();
     let mut frame_scope = obs.enter_frame(reports);
     let saved = frame_scope.saved_attempt();
     {
