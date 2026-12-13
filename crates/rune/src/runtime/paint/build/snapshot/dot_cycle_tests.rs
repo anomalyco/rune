@@ -6,7 +6,7 @@ use crate::color_matrix::ColorMatrix;
 use crate::text::{FontConfig, TextSystem};
 use crate::{
     Color, Cx, Cycle, Direction, DotCycle, DotCycleDot, El, Env, FrameSnapshot, PaintCommand,
-    RoundedBox, Runtime, TextEdit, TextStyle, col, el, row, text_input,
+    RoundedBox, Runtime, Spring, TextEdit, TextStyle, Transition, col, el, row, text_input,
 };
 
 const RAMP_STOPS: &[(f32, f32)] = &[
@@ -109,6 +109,15 @@ const SQUARE_STEADY_DOT: &[DotCycleDot] = &[DotCycleDot {
     cycle: None,
 }];
 
+const OVERFLOW_DOT: &[DotCycleDot] = &[DotCycleDot {
+    x: -2.0,
+    y: 4.0,
+    size: 4.0,
+    radius: 0.5,
+    still: 1.0,
+    cycle: None,
+}];
+
 fn assert_balanced(snap: &FrameSnapshot) {
     let mut depth: i32 = 0;
     for (idx, cmd) in snap.commands.iter().enumerate() {
@@ -155,8 +164,9 @@ fn dot_cycle_geometry_quantization_scale_nonsquare_painter_order_culling_and_ele
         col()
             .key("root")
             .size(120.0, 80.0)
-            // Hidden sibling precedes `spin` in `tree.nodes` so `element_index` must remap.
-            .child(el().key("gone").size(10.0, 10.0).hidden(true))
+            // Zero-sized sibling precedes `spin` in `tree.nodes`; later unmounted from `scene`
+            // to exercise genuine `element_index` remapping past an unpresented node.
+            .child(el().key("gone").size(0.0, 0.0))
             .child(
                 el().key("spin")
                     .size(32.0, 16.0)
@@ -204,12 +214,6 @@ fn dot_cycle_geometry_quantization_scale_nonsquare_painter_order_culling_and_ele
         assert!(approx(dots0[1].2.radii[0], 0.5, 1e-4));
         assert!(approx(dots0[1].3.a, 0.8, 1e-3));
 
-        // `element_index` remapped to `rt.elements()` past the unpresented `.hidden(true)` sibling.
-        let els = rt.elements();
-        let idx = dots0[0].0.expect("dot_cycle must carry element_index");
-        assert_eq!(els[idx].key.as_deref(), Some("spin"));
-        assert_eq!(dots0[1].0, Some(idx));
-
         // 30 Hz clock quantization: `0.01s < 1/30s` stays at t=0.0; `0.05s >= 1/30s` steps.
         let f1 = rt.frame_snapshot(0.01);
         let dots1 = dot_fills(&f1.snapshot);
@@ -223,6 +227,39 @@ fn dot_cycle_geometry_quantization_scale_nonsquare_painter_order_culling_and_ele
             dots2[0].3.a,
             dots0[0].3.a
         );
+
+        // Unmount the preceding sibling from `scene` so `tree.nodes` retains a truly unpresented
+        // node (`scene.presented(gone_id).is_none()`) and `element_index` must remap.
+        let gone_id = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("gone"))
+            .expect("gone tree node")
+            .id;
+        rt.core_mut().scene.unmount(gone_id);
+        assert!(rt.core().scene.presented(gone_id).is_none());
+
+        let f_remap = rt.frame_snapshot(0.05);
+        let dots_remap = dot_fills(&f_remap.snapshot);
+        let spin_tree_idx = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("spin"))
+            .expect("spin tree node");
+        let els = rt.elements();
+        assert_eq!(
+            els.len() + 1,
+            rt.core().tree.nodes.len(),
+            "scale={scale}: unmounted preceding sibling must be omitted from elements()"
+        );
+        let idx = dots_remap[0].0.expect("dot_cycle must carry element_index");
+        assert_ne!(idx, spin_tree_idx, "scale={scale}: element_index must remap past unpresented sibling");
+        assert_eq!(els[idx].key.as_deref(), Some("spin"));
+        assert_eq!(dots_remap[1].0, Some(idx));
     }
 }
 
@@ -269,20 +306,27 @@ fn dot_cycle_wake_and_animating_parity() {
     assert_eq!(rt_zero.wake_deadline(), rt_zero_gpu.wake_deadline());
     assert_eq!(rt_zero.core().ambient, rt_zero_gpu.core().ambient);
 
-    // 3. `time_scale(0.0)` suppresses display-rate animating.
-    fn paused_view(_: &(), _: &mut Cx<()>) -> El {
+    // 3. `time_scale(0.0)` suppresses both display-rate animating and paced 30 Hz timer wakes.
+    fn paused_view(paced: &bool, _: &mut Cx<bool>) -> El {
         el().size(16.0, 16.0).time_scale(0.0).dot_cycle(DotCycle {
             view: 16.0,
             color: Color::WHITE,
-            fps: Cycle::DISPLAY_RATE,
-            dots: DISPLAY_RATE_DOT,
+            fps: if *paced { 30.0 } else { Cycle::DISPLAY_RATE },
+            dots: if *paced { SINGLE_ANIM_DOT } else { DISPLAY_RATE_DOT },
             essential: false,
         })
     }
-    let mut rt_paused = Runtime::new((), paused_view, (80.0, 80.0), Env::new(true, 1.0));
-    let paused = rt_paused.frame_snapshot(0.0);
-    assert!(!paused.animating);
-    assert_eq!(rt_paused.wake_deadline(), None);
+    for paced in [false, true] {
+        let mut rt_paused = Runtime::new(paced, paused_view, (80.0, 80.0), Env::new(true, 1.0));
+        let mut rt_paused_gpu = Runtime::new(paced, paused_view, (80.0, 80.0), Env::new(true, 1.0));
+        let paused = rt_paused.frame_snapshot(0.0);
+        let gpu_paused = rt_paused_gpu.frame(0.0);
+        assert!(!paused.animating, "paced={paced}: paused node must not animate");
+        assert_eq!(paused.animating, gpu_paused);
+        assert_eq!(rt_paused.wake_deadline(), None, "paced={paced}: paused node must arm 0 timer wakes");
+        assert_eq!(rt_paused_gpu.wake_deadline(), None, "paced={paced}: GPU paused node must arm 0 timer wakes");
+        assert_eq!(rt_paused.core().ambient, None);
+    }
 
     // 4. Offscreen, hidden, and sub-1/255 base opacity suppress wakes cleanly.
     #[derive(Clone, Copy)]
@@ -361,7 +405,8 @@ fn dot_cycle_rtl_opacity_filters_continuous_corners_and_native_recovery() {
         })
     }
     let mut rt_rtl = Runtime::new((), rtl_view, (80.0, 80.0), Env::new(true, 1.0));
-    let rtl_dots = dot_fills(&rt_rtl.frame_snapshot(0.0).snapshot);
+    let rtl_snap = rt_rtl.frame_snapshot(0.0).snapshot;
+    let rtl_dots = dot_fills(&rtl_snap);
     assert_eq!(rtl_dots.len(), 1);
     assert!(approx_rect(rtl_dots[0].2.rect, [10.0, 4.0, 4.0, 4.0], 1e-4), "rtl={:?}", rtl_dots[0].2.rect);
 
@@ -547,4 +592,74 @@ fn dot_cycle_sibling_revealed_secure_masked_snapshot_isolation() {
     assert!(rt_short.wake_deadline().is_some(), "Pass 1 wake must survive masked rebuild");
     assert_eq!(rt_short.wake_deadline(), rt_long.wake_deadline());
     assert_eq!(rt_short.core().paint.dot_cycle_ambient, None);
+}
+
+#[test]
+fn dot_cycle_collapsing_container_overflow_pushes_balanced_clip() {
+    struct State {
+        rows: Vec<&'static str>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w(200.0).children(s.rows.iter().map(|k| {
+            let mut item = el()
+                .key(*k)
+                .w(200.0)
+                .h(44.0)
+                .motion(Spring::new(0.4, 0.0))
+                .transition(Transition::opacity().hold_layout());
+            if *k == "b" {
+                item = item.dot_cycle(DotCycle {
+                    view: 16.0,
+                    color: Color::WHITE,
+                    fps: 30.0,
+                    dots: OVERFLOW_DOT,
+                    essential: false,
+                });
+            }
+            item
+        }))
+    }
+
+    let mut rt = Runtime::new(
+        State { rows: vec!["a", "b", "c"] },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| s.rows.retain(|k| *k != "b"));
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let out = rt.frame_snapshot(1.0 / 60.0);
+    let snap = &out.snapshot;
+    assert_balanced(snap);
+
+    let (b_rect, _) = rt.presented("b").expect("collapsing row b still exiting");
+    assert!(b_rect[3] > 0.0 && b_rect[3] < 35.0, "b should be actively collapsing, got h={}", b_rect[3]);
+
+    let dot_pos = snap
+        .commands
+        .iter()
+        .position(|c| matches!(c, PaintCommand::Fill { key: Some(k), role: "dot_cycle", .. } if k.as_ref() == "b"))
+        .expect("collapsing b must emit overflowing dot_cycle Fill");
+    assert!(dot_pos >= 1, "overflowing dot_cycle must be preceded by PushClip");
+    match &snap.commands[dot_pos - 1] {
+        PaintCommand::PushClip(clip_box) => {
+            assert_eq!(clip_box.radii, [0.0; 4]);
+            assert!(
+                approx_rect(clip_box.rect, b_rect, 1.0),
+                "PushClip rect {:?} must match collapsing rect {:?}",
+                clip_box.rect,
+                b_rect
+            );
+        }
+        other => panic!("expected PushClip before overflowing collapsing dot_cycle, got {other:?}"),
+    }
+    assert_eq!(
+        snap.commands.get(dot_pos + 1),
+        Some(&PaintCommand::Pop),
+        "PushClip around overflowing dot_cycle must close with Pop"
+    );
 }
