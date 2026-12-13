@@ -2,7 +2,7 @@
 
 mod marks;
 
-use super::{HtmlPill, IMAGE_FALLBACK_LABEL, ListKind, decode_entities, extract_attr};
+use super::{HtmlPill, ListKind, decode_entities, extract_attr};
 use crate::{Block, MAX_LIST_LEVEL, TextEdit};
 use marks::{InlineMarks, TagMarks};
 
@@ -29,6 +29,7 @@ fn find_tag_end(rest: &str) -> Option<usize> {
             if b == q {
                 quote = None;
                 expect_val = false;
+                fallback_gt = None;
             } else if b == b'>' && fallback_gt.is_none() {
                 fallback_gt = Some(idx);
             }
@@ -44,23 +45,6 @@ fn find_tag_end(rest: &str) -> Option<usize> {
         }
     }
     fallback_gt
-}
-
-/// Normalizes a pill label with [`TextEdit::replace_with_pill`]'s control/line-separator rule
-/// and substitutes [`IMAGE_FALLBACK_LABEL`] whenever the label is empty.
-fn normalize_pill_label(label: &str) -> String {
-    if label.is_empty() {
-        return IMAGE_FALLBACK_LABEL.to_owned();
-    }
-    let mut clean = String::with_capacity(label.len());
-    for c in label.chars() {
-        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-            clean.push(' ');
-        } else {
-            clean.push(c);
-        }
-    }
-    clean
 }
 
 pub(crate) fn parse_html_with(
@@ -265,16 +249,13 @@ pub(crate) fn parse_html_with(
                     if !src.is_empty() {
                         let alt = extract_attr(attrs, "alt");
                         if let Some(pill) = cb(src, alt.as_deref()) {
-                            let (id, raw_label) = pill.into_parts();
-                            let label = normalize_pill_label(&raw_label);
-                            if !line_open && (!line_has_block || line_has_content) {
+                            let (id, label) = pill.into_parts();
+                            if !line_open {
                                 let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
                                 if !line_has_block {
                                     if let Some(last) = blocks.last_mut() {
                                         *last = blk;
                                     }
-                                    line_has_block = true;
-                                    line_open = true;
                                 } else {
                                     start_new_paragraph(
                                         &mut text,

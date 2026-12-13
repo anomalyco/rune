@@ -66,6 +66,14 @@ impl TextEdit {
         self.paste_rich(html_str, plain, keep_data_pills, import)
     }
 
+    fn paste_plain_fallback(&mut self, html_str: &str, plain: &str) -> EditOutcome {
+        if !plain.is_empty() {
+            return self.paste(plain);
+        }
+        let parsed = html::parse_html_with(html_str, false, None);
+        self.paste(&parsed.text)
+    }
+
     fn paste_rich(
         &mut self,
         html_str: &str,
@@ -79,24 +87,15 @@ impl TextEdit {
         }
         // Reject plain fields and code-block targets BEFORE calling `parse_html_with` so stateful
         // `import_image` callbacks only run when pills will actually be spliced into `self`.
-        let fallback_plain = |html_str: &str, plain: &str| -> std::borrow::Cow<'_, str> {
-            if !plain.is_empty() {
-                std::borrow::Cow::Borrowed(plain)
-            } else {
-                std::borrow::Cow::Owned(html::parse_html_with(html_str, false, None).text)
-            }
-        };
         if !self.rich {
-            let fb = fallback_plain(html_str, plain);
-            return self.paste(&fb);
+            return self.paste_plain_fallback(html_str, plain);
         }
         self.sync_invariants();
         // A code block takes the plain text, whose whitespace HTML would have collapsed.
         if !self.is_single_line() {
             let (a, _) = self.range();
             if !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(a)) == Block::Code {
-                let fb = fallback_plain(html_str, plain);
-                return self.paste(&fb);
+                return self.paste_plain_fallback(html_str, plain);
             }
         }
         let frag = html::parse_html_with(html_str, keep_data_pills, import_image).rich();

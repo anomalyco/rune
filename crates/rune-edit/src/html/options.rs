@@ -15,21 +15,40 @@ pub struct HtmlPill {
     label: String,
 }
 
+/// Normalizes a pill label with [`TextEdit::replace_with_pill`](crate::TextEdit::replace_with_pill)'s
+/// control/line-separator rule and substitutes [`IMAGE_FALLBACK_LABEL`] whenever empty.
+fn normalize_pill_label(label: &str) -> String {
+    if label.is_empty() {
+        return IMAGE_FALLBACK_LABEL.to_owned();
+    }
+    let mut clean = String::with_capacity(label.len());
+    for c in label.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            clean.push(' ');
+        } else {
+            clean.push(c);
+        }
+    }
+    clean
+}
+
 impl HtmlPill {
     /// Creates an [`HtmlPill`] with the given app `id` and display `label`.
     ///
-    /// During HTML import, control characters and line separators in `label` are replaced with
-    /// ASCII spaces (matching [`TextEdit::replace_with_pill`](crate::TextEdit::replace_with_pill))
-    /// and an empty `label` falls back to [`IMAGE_FALLBACK_LABEL`].
+    /// Control characters and Unicode line/paragraph separators (`\u{2028}`, `\u{2029}`) in
+    /// `label` are normalized to ASCII spaces (matching
+    /// [`TextEdit::replace_with_pill`](crate::TextEdit::replace_with_pill)), and an empty `label`
+    /// falls back to [`IMAGE_FALLBACK_LABEL`].
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        let raw = label.into();
         Self {
             id: id.into(),
-            label: label.into(),
+            label: normalize_pill_label(&raw),
         }
     }
 
-    /// Creates an [`HtmlPill`] with `id`, using `alt` as the label when present and non-empty,
-    /// or [`IMAGE_FALLBACK_LABEL`] otherwise.
+    /// Creates an [`HtmlPill`] with `id`, using `alt` as the normalized label when present and
+    /// non-empty, or [`IMAGE_FALLBACK_LABEL`] otherwise.
     ///
     /// ```
     /// use rune_edit::{HtmlPill, IMAGE_FALLBACK_LABEL};
@@ -37,20 +56,19 @@ impl HtmlPill {
     /// let named = HtmlPill::from_alt("img:1", Some("diagram"));
     /// assert_eq!((named.id(), named.label()), ("img:1", "diagram"));
     ///
-    /// let unnamed = HtmlPill::from_alt("img:2", None);
+    /// let multiline = HtmlPill::from_alt("img:2", Some("line1\nline2"));
+    /// assert_eq!(multiline.label(), "line1 line2");
+    ///
+    /// let unnamed = HtmlPill::from_alt("img:3", None);
     /// assert_eq!(unnamed.label(), IMAGE_FALLBACK_LABEL);
     ///
-    /// let empty = HtmlPill::from_alt("img:3", Some(""));
+    /// let empty = HtmlPill::from_alt("img:4", Some(""));
     /// assert_eq!(empty.label(), IMAGE_FALLBACK_LABEL);
     /// ```
     pub fn from_alt(id: impl Into<String>, alt: Option<&str>) -> Self {
-        let label = match alt {
-            Some(text) if !text.is_empty() => text.to_owned(),
-            _ => IMAGE_FALLBACK_LABEL.to_owned(),
-        };
         Self {
             id: id.into(),
-            label,
+            label: normalize_pill_label(alt.unwrap_or("")),
         }
     }
 

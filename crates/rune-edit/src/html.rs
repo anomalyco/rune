@@ -228,7 +228,11 @@ fn extract_attr(attrs: &str, name: &str) -> Option<String> {
             v
         } else {
             let val_start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'>'
+                && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'>'))
+            {
                 i += 1;
             }
             &attrs[val_start..i]

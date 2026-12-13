@@ -10,11 +10,12 @@ fn pills_of(e: &TextEdit) -> Vec<(Range<usize>, String)> {
 fn round_trip_images_and_default_apis_unchanged() {
     let html = r#"<p>Look <img src="https://cdn.example/a.png" alt="chart"> and <span data-pill="user:1">@ada</span>!</p>"#;
 
-    // Default `from_html` still drops `<img>` while keeping `<span data-pill>`.
+    // Default `from_html` still drops `<img>` while keeping `<span data-pill>` (and collapses
+    // adjacent HTML whitespace around the dropped tag to a single space).
     let def = TextEdit::from_html(html);
-    assert_eq!(def.text, "Look  and @ada!");
-    assert_eq!(pills_of(&def), [(10..14, "user:1".to_owned())]);
-    assert_eq!(def.to_html(), r#"<p>Look  and <span data-pill="user:1">@ada</span>!</p>"#);
+    assert_eq!(def.text, "Look and @ada!");
+    assert_eq!(pills_of(&def), [(9..13, "user:1".to_owned())]);
+    assert_eq!(def.to_html(), r#"<p>Look and <span data-pill="user:1">@ada</span>!</p>"#);
 
     // Opt-in image import + export round-trips `<img>` while non-image pills stay `<span data-pill>`.
     let mut store: HashMap<String, String> = HashMap::new();
@@ -134,6 +135,11 @@ fn options_allow_color_with_images_and_const_debug() {
 
 #[test]
 fn missing_empty_multiline_alt_and_fallback_label_handling() {
+    // `HtmlPill::new` and `HtmlPill::from_alt` normalize labels on construction.
+    assert_eq!(HtmlPill::new("img:e", "").label(), IMAGE_FALLBACK_LABEL);
+    assert_eq!(HtmlPill::new("img:c", "a\nb\rc\td\u{2028}e\u{2029}f").label(), "a b c d e f");
+    assert_eq!(HtmlPill::from_alt("img:m", Some("x\ny")).label(), "x y");
+
     let mut seen = Vec::new();
     let html = concat!(
         r#"<p><img src="  no-alt.png  ">"#,
@@ -239,6 +245,24 @@ fn quote_aware_tag_scan_and_attribute_escaping_round_trip() {
         Some(HtmlPill::from_alt("img:x", alt))
     });
     assert_eq!(decoded_alt.as_deref(), Some("A & <B> > \"C\" 'D'\t\r\n"));
+
+    // Unquoted `src` with `/` path segments (and self-closing `/>`) must not truncate at `/`.
+    let mut unquoted = Vec::new();
+    let _ = TextEdit::from_html_with_images(
+        "<p><img src=images/photo.png alt=photo> <img src=https://example.com/a.png/> <img src=images/photo.png/ alt=dir></p>",
+        |src, alt| {
+            unquoted.push((src.to_owned(), alt.map(str::to_owned)));
+            Some(HtmlPill::from_alt("img:u", alt))
+        },
+    );
+    assert_eq!(
+        unquoted,
+        [
+            ("images/photo.png".to_owned(), Some("photo".to_owned())),
+            ("https://example.com/a.png".to_owned(), None),
+            ("images/photo.png/".to_owned(), Some("dir".to_owned())),
+        ]
+    );
 }
 
 #[test]
@@ -258,6 +282,15 @@ fn block_br_pre_link_and_nested_pill_interactions() {
     assert_eq!(after_hr.text, "\npic");
     assert_eq!(after_hr.blocks(), &[Block::Rule, Block::Paragraph]);
     assert_eq!(pills_of(&after_hr), [(1..4, "img:1".to_owned())]);
+
+    // Empty closed `<pre></pre>` before `<img>` opens a fresh paragraph so the pill is kept.
+    let after_empty_pre = TextEdit::from_html_with_images(
+        r#"<pre></pre><img src="a.png" alt="x">"#,
+        |_, alt| Some(HtmlPill::from_alt("img:1", alt)),
+    );
+    assert_eq!(after_empty_pre.text, "\nx");
+    assert_eq!(after_empty_pre.blocks(), &[Block::Code, Block::Paragraph]);
+    assert_eq!(pills_of(&after_empty_pre), [(1..2, "img:1".to_owned())]);
 
     let with_br = TextEdit::from_html_with_images(
         r#"<p>A<br><img src="a.png" alt="pic"></p>"#,
@@ -416,7 +449,9 @@ fn quote_aware_tag_scan_is_linear_on_hostile_unclosed_quotes() {
     let cases = [
         r#"<img alt=""#.repeat(n),
         r#"<img alt=">"#.repeat(n),
+        r#"<img alt=">" title=""#.repeat(n),
         r#"<img alt=">"#.to_owned() + &"<p>x</p>".repeat(n),
+        r#"<img alt=">" title=""#.to_owned() + &"<p>x</p>".repeat(n),
         "<img src='a.png' alt='>".to_owned() + &"<p>x</p>".repeat(n),
     ];
     for html in &cases {
