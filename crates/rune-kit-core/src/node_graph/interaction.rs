@@ -87,7 +87,8 @@ impl NodeGraphState {
             .iter()
             .zip(rects)
             .filter(|(n, _)| n.selectable)
-            .filter_map(|(n, rect)| rects_intersect(rect, world_rect).then(|| n.id.clone()))
+            .filter(|(_, rect)| rects_intersect(*rect, world_rect))
+            .map(|(n, _)| n.id.clone())
             .collect();
         for id in hits {
             self.selected_nodes.insert(id);

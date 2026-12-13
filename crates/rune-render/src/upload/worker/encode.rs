@@ -9,12 +9,6 @@ use super::{ImageUploadWorker, UploadedImageTexture};
 use crate::Renderer;
 use crate::upload::compressed::{all_mip_block_grids_match, block_wgpu_format};
 
-/// Maximum staging bytes packed into a single batched `CommandEncoder` submission on non-Shared
-/// backends (DX12, Vulkan, wgpu Metal, Intel/paravirtual Metal).
-const MAX_BATCH_STAGING_BYTES: usize = 8 * 1024 * 1024;
-/// Sub-allocation offset alignment inside a shared staging buffer (multiple of 256, 16, 8, and 4).
-const STAGING_SLICE_ALIGN: usize = 512;
-
 /// Uploads a batch of queued `GpuUploadPayload`s off the UI thread.
 ///
 /// - On physical Apple Silicon native Metal (`uses_shared_textures == true`), every head and tail
@@ -157,7 +151,7 @@ pub(super) fn upload_payload(
     let logical_bytes = crate::residency::texture_logical_bytes(&texture);
     let budget_head = budgeted.then(|| {
         let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-        let control = crate::upload::head_control::ManagedHeadTexture::new(
+        let control = crate::upload::head_control::ManagedHeadTexture::new_control(
             texture.clone(),
             Some(payload.slot_weak()),
             device_key,
@@ -301,7 +295,7 @@ fn upload_block_payload(
         let logical_bytes = crate::residency::texture_logical_bytes(&texture);
         let budget_head = budgeted.then(|| {
             let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-            let control = crate::upload::head_control::ManagedHeadTexture::new(
+            let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                 texture.clone(),
                 Some(payload.slot_weak()),
                 device_key,
@@ -368,7 +362,7 @@ fn upload_block_payload(
     let logical_bytes = crate::residency::texture_logical_bytes(&texture);
     let budget_head = budgeted.then(|| {
         let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-        let control = crate::upload::head_control::ManagedHeadTexture::new(
+        let control = crate::upload::head_control::ManagedHeadTexture::new_control(
             texture.clone(),
             Some(payload.slot_weak()),
             device_key,

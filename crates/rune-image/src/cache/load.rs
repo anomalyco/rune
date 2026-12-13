@@ -384,7 +384,7 @@ impl ImageCache {
     ) -> Image {
         let path = path.to_path_buf();
         let max_px = scaled_pixels(size_pt, scale);
-        let eff_limits = custom_limits.unwrap_or_else(ImageLimits::new);
+        let eff_limits = custom_limits.unwrap_or_default();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             let mut hash = blake3::Hasher::new();

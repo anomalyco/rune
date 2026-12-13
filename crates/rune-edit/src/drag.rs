@@ -258,13 +258,17 @@ impl TextEdit {
         }
 
         let allowed_marks = self.effective_allowed_marks();
-        self.marks.extend_from_iter(slice.marks.iter().filter_map(|m| {
-            (allowed_marks & (1 << m.mark.kind_order()) != 0).then(|| MarkRange {
-                start: at + m.start,
-                end: at + m.end,
-                mark: m.mark.clone(),
-            })
-        }));
+        self.marks.extend_from_iter(
+            slice
+                .marks
+                .iter()
+                .filter(|m| allowed_marks & (1 << m.mark.kind_order()) != 0)
+                .map(|m| MarkRange {
+                    start: at + m.start,
+                    end: at + m.end,
+                    mark: m.mark.clone(),
+                }),
+        );
         self.typing = Typing::Inherited;
         self.sync_invariants();
         let end = at + slice.plain.len();

@@ -161,7 +161,7 @@ impl Renderer {
             if rune_image::gpu_budget_active() {
                 let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                 let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                     texture.clone(),
                     None,
                     self.device_key.as_u64(),

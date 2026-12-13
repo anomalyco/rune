@@ -97,6 +97,7 @@ pub(crate) struct EagerMotion {
 pub(crate) enum Motion {
     Eager(EagerMotion),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg_attr(not(any(feature = "gif", feature = "webp", feature = "png")), allow(dead_code))]
     Stream(Arc<StreamMotion>),
 }
 
