@@ -558,6 +558,9 @@ fn shift_keeps_pixel_delta_vertical_in_on_wheel_and_turns_line_delta() {
         2.0,
         shift,
     );
+    // Advance past WheelLock RUN_IDLE (0.5 s) so the prior touchpad PixelDelta sequence does not
+    // latch DeltaKind::Precise onto the subsequent discrete mouse-wheel LineDelta.
+    rt.frame(1.0);
     // Mouse-wheel LineDelta with Shift still turns horizontal where SHIFT_TURNS_WHEEL is true.
     wheel_from_delta(
         rt.core_mut(),
@@ -623,11 +626,12 @@ fn windows_wheel_metadata_preserves_ticks_unrouted_dy_and_page_across_shift_and_
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, shift, 3);
     // 3. Shift + native horizontal wheel keeps unrouted_dy == None and ticks == Some(0.0).
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(-1.0, 0.0), GesturePhase::Moved, 2.0, shift, 1);
-    rt.frame(0.5); // Fresh wheel run so fractional detent classifies as notch == false.
+    rt.frame(1.0); // Past WheelLock RUN_IDLE (0.5 s) so fractional detent classifies as notch == false.
     // 4. Fractional high-resolution detent under Shift keeps exact ticks and notch == false.
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -0.25), GesturePhase::Moved, 2.0, shift, 3);
     // 5. PixelDelta (trackpad) has ticks == None, unrouted_dy == None, page == false even with Shift.
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)), GesturePhase::Moved, 2.0, shift, 3);
+    rt.frame(1.0); // Past WheelLock RUN_IDLE (0.5 s) so subsequent notched detents keep notch/ticks.
     // 6. Ctrl + Shift stays vertical (no Shift swap).
     windows_wheel_from_delta_with_count(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, ctrl_shift, 3);
     // 7. WHEEL_PAGESCROLL (u32::MAX) without Shift uses vertical scroller height (120 * 0.875 = 105 view pt).

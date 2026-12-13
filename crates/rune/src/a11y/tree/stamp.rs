@@ -23,6 +23,7 @@ pub(super) struct Stamp {
     pub(super) caret_sel: u64,
     pub(super) input_edit: u64,
     pub(super) urgent_props: u64,
+    pub(super) semantic_content: u64,
     pub(super) animating: bool,
     pub(super) viewport: (u32, u32, u32),
     pub(super) name: u64,
@@ -95,6 +96,8 @@ pub(super) struct StampKey {
     urgent_key: UrgentPropsKey,
     /// Cached [`urgent_a11y_props_hash`] for `urgent_key`, refreshed only on commit/live-text/slice changes.
     urgent_props: u64,
+    /// Cached [`semantic_content_hash`] for `urgent_key`, refreshed alongside `urgent_props`.
+    semantic_content: u64,
 }
 
 #[cfg(test)]
@@ -141,6 +144,28 @@ pub(super) fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
         fold_urgent_a11y_prop(nodes, idx, n, &mut h);
     }
     h
+}
+
+/// Compact signature of node topology, roles, visibility, and accessible labels/text (deliberately
+/// excluding layout bounds and non-zero visual styles) so discrete `CommitWhy::INPUT` semantic
+/// changes flush at 0 ms while geometry-only drag/hover commits stay deferred during active motion.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn semantic_content_hash(view: SemanticView<'_>) -> u64 {
+    let mut h = 0u64;
+    for n in view.nodes() {
+        fold_semantic_content(n, &mut h);
+    }
+    h
+}
+
+#[inline]
+fn fold_semantic_content(n: &Node, h: &mut u64) {
+    let vis_flags = u64::from(n.hidden())
+        | (u64::from(n.a11y.hidden) << 1)
+        | (u64::from(n.vis.opacity <= 0.01) << 2);
+    let role_h = hash_str(n.role());
+    let own = super::own_content_print(n);
+    *h = mix(mix(mix(*h, n.id.0), role_h ^ (vis_flags << 61)), own);
 }
 
 #[inline]
@@ -437,10 +462,10 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
     };
     #[cfg(test)]
     let mut stats = StampStats::default();
-    let (text_fills, text_settled, has_clip, urgent_props) = host
+    let (text_fills, text_settled, has_clip, urgent_props, semantic_content) = host
         .with_stamp_slices(|nodes, drawn, drawn_scale, tree: &mut A11yTree| {
             let (mut fills, mut settled) = (0u64, 0u64);
-            let urgent_props = if let Some(k) = tree.stamp_key.as_ref().filter(|k| k.id == key_id) {
+            let (urgent_props, semantic_content) = if let Some(k) = tree.stamp_key.as_ref().filter(|k| k.id == key_id) {
                 #[cfg(test)]
                 {
                     stats.cache_hit = true;
@@ -449,7 +474,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
                 for &idx in &tree.stamp_nodes {
                     fold_stamp_node(nodes, drawn, drawn_scale, idx, &mut fills, &mut settled);
                 }
-                k.urgent_props
+                (k.urgent_props, k.semantic_content)
             } else {
                 #[cfg(test)]
                 {
@@ -474,6 +499,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
                             clip_ranges: Vec::new(),
                             urgent_key,
                             urgent_props: 0,
+                            semantic_content: 0,
                         },
                         true,
                     ),
@@ -482,6 +508,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
                 cached.clip_ranges.clear();
                 let mut clip_root: Option<usize> = None;
                 let mut urgent_h = 0u64;
+                let mut semantic_h = 0u64;
                 for (idx, n) in nodes.iter().enumerate() {
                     // In preorder, the first parent before the viewport ends its subtree.
                     if let Some(root) = clip_root
@@ -501,6 +528,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
                     }
                     if recompute_urgent {
                         fold_urgent_a11y_prop(nodes, idx, n, &mut urgent_h);
+                        fold_semantic_content(n, &mut semantic_h);
                     }
                 }
                 if let Some(root) = clip_root {
@@ -510,24 +538,25 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
                 if cached.clip_ranges.capacity() > cap {
                     cached.clip_ranges.shrink_to(cap);
                 }
-                let urgent_props = if recompute_urgent {
+                let (urgent_props, semantic_content) = if recompute_urgent {
                     #[cfg(test)]
                     {
                         stats.urgent_recomputed = true;
                     }
                     cached.urgent_key = urgent_key;
                     cached.urgent_props = urgent_h;
-                    urgent_h
+                    cached.semantic_content = semantic_h;
+                    (urgent_h, semantic_h)
                 } else {
-                    cached.urgent_props
+                    (cached.urgent_props, cached.semantic_content)
                 };
                 tree.has_a11y_clip = !cached.clip_ranges.is_empty();
                 tree.stamp_key = Some(cached);
-                urgent_props
+                (urgent_props, semantic_content)
             };
-            (fills, settled, tree.has_a11y_clip, urgent_props)
+            (fills, settled, tree.has_a11y_clip, urgent_props, semantic_content)
         })
-        .unwrap_or((0, 0, false, 0));
+        .unwrap_or((0, 0, false, 0, 0));
     let view = host.view();
     let focus = focus_hash(view);
     let caret_sel = caret_sel_hash(view);
@@ -583,6 +612,11 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
             urgent_a11y_props_hash(view),
             "cached urgent_props diverged from full urgent_a11y_props_hash scan",
         );
+        assert_eq!(
+            semantic_content,
+            semantic_content_hash(view),
+            "cached semantic_content diverged from full semantic_content_hash scan",
+        );
     }
     let vp = view.viewport();
     Stamp {
@@ -598,6 +632,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
         caret_sel,
         input_edit,
         urgent_props,
+        semantic_content,
         animating: view.animating(),
         viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
         name: view.window_title().map_or(0, hash_str),

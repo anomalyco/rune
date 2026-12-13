@@ -651,3 +651,180 @@ fn full_sync_duration_measures_tree_update_plus_dispatch_for_adaptive_interval()
     );
     assert_eq!(throttle.deadline(), Some(base + Duration::from_millis(180)));
 }
+
+#[test]
+fn pane_resize_drag_and_geometry_only_hover_input_commits_stay_deferred_while_semantic_clicks_flush() {
+    use crate::a11y::tree::dirty_state;
+    use crate::{Drag, row};
+
+    struct PaneApp {
+        sidebar_w: f32,
+        hovered: bool,
+        slider_val: f64,
+        clicks: u32,
+    }
+
+    fn view(s: &PaneApp, _: &mut Cx<PaneApp>) -> El {
+        col()
+            .key("root")
+            .size(360.0, 220.0)
+            .child(
+                row()
+                    .h(80.0)
+                    .child(el().key("sidebar").role("region").label("Sidebar").w(s.sidebar_w).h(80.0))
+                    .child(
+                        el().key("divider")
+                            .role("separator")
+                            .label("Resize")
+                            .size(16.0, 80.0)
+                            .on_drag(|s: &mut PaneApp, d: &mut Drag, _| {
+                                s.sidebar_w = (120.0 + d.dx).clamp(60.0, 240.0);
+                            }),
+                    ),
+            )
+            .child(
+                el().key("hover-pad")
+                    .role("region")
+                    .label("Hover")
+                    .size(120.0, 30.0)
+                    .opacity(if s.hovered { 0.85 } else { 1.0 })
+                    .on_hover(|s: &mut PaneApp| s.hovered = true),
+            )
+            .child(
+                el().key("slider")
+                    .role("slider")
+                    .label("Gain")
+                    .range_value(s.slider_val, 0.0, 100.0)
+                    .size(160.0, 30.0)
+                    .on_drag(|s: &mut PaneApp, d: &mut Drag, _| {
+                        s.slider_val = (20.0 + f64::from(d.dx)).clamp(0.0, 100.0);
+                    }),
+            )
+            .child(
+                el().key("action-btn")
+                    .role("button")
+                    .label(format!("Action {}", s.clicks))
+                    .size(120.0, 30.0)
+                    .focusable(true)
+                    .on_press(|s: &mut PaneApp| s.clicks += 1),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        PaneApp { sidebar_w: 120.0, hovered: false, slider_val: 20.0, clicks: 0 },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "PaneResize");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
+
+    // 1. Geometry-only pane-resize drag commits with CommitWhy::INPUT on every move while
+    //    pointer_captured() == true: must stay strictly deferred in State::Defer (0 mid-drag flushes).
+    let (dx, dy) = rt.find("divider").expect("divider");
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.pointer_captured());
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+
+    for step in 1..=4u32 {
+        rt.pointer_move(dx + step as f32 * 12.0, dy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.pointer_captured());
+        assert_ne!(
+            rt.core().semantic_view().a11y_commit_why() & crate::runtime::CommitWhy::INPUT,
+            0,
+            "pane-resize drag commit must carry CommitWhy::INPUT"
+        );
+        assert!(!dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+        assert!(
+            link.update_paced(
+                rt.core_mut(),
+                &mut throttle,
+                t0 + Duration::from_millis(u64::from(step) * 16),
+            )
+            .is_none(),
+            "geometry-only pane-resize drag step {step} must remain deferred"
+        );
+        assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    }
+
+    // Releasing the divider settles motion and flushes the final pane bounds once.
+    rt.pointer_up(dx + 48.0, dy);
+    rt.frame(1.0 / 60.0);
+    for _ in 0..180 {
+        if !rt.core().a11y_non_streaming_motion_active() {
+            break;
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.core().a11y_non_streaming_motion_active());
+    let settled = link
+        .update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(80))
+        .expect("pane-resize release must flush final bounds");
+    assert!(settled
+        .nodes
+        .iter()
+        .any(|(_, n)| n.author_id() == Some("sidebar")
+            && n.bounds().is_some_and(|b| (b.width() - 168.0).abs() < 1.0)));
+    assert_eq!(throttle, State::Rest);
+
+    // 2. Slider drag updating range_value still flushes immediately (0 ms) via urgent_non_commit.
+    let t_slider = t0 + Duration::from_millis(120);
+    let (sx, sy) = rt.find("slider").expect("slider");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx + 20.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.pointer_captured());
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_slider).is_some(),
+        "slider range_value drag must flush immediately even while pointer is captured"
+    );
+    rt.pointer_up(sx + 20.0, sy);
+    rt.frame(1.0 / 60.0);
+    let _ = link.update_paced(rt.core_mut(), &mut throttle, t_slider + Duration::from_millis(16));
+
+    // 3. Geometry/visual-only hover commit (CommitWhy::INPUT, !dragging) during a layout spring
+    //    stays deferred, while a discrete semantic button click flushes at 0 ms.
+    let t_spring = t_slider + Duration::from_millis(40);
+    rt.update(|s, tx| {
+        s.sidebar_w = 220.0;
+        tx.motion(Spring::new(0.35, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t_spring).is_none());
+
+    let (hx, hy) = rt.find("hover-pad").expect("hover-pad");
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hovered);
+    assert!(!rt.pointer_captured());
+    assert!(rt.core().a11y_non_streaming_motion_active());
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_spring + Duration::from_millis(16))
+            .is_none(),
+        "visual-only hover CommitWhy::INPUT during active spring must stay deferred"
+    );
+
+    let (bx, by) = rt.find("action-btn").expect("action-btn");
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
+    assert!(rt.core().a11y_non_streaming_motion_active());
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_spring + Duration::from_millis(24))
+            .is_some(),
+        "discrete button press updating accessible label must flush at 0 ms during active spring"
+    );
+}
