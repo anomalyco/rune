@@ -420,11 +420,13 @@ impl RuntimeCore {
         let forced_off = self.paint.keep_off_once();
         let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
+        let mut chrome_projected = false;
         for _ in 0..3 {
             if !self.follow_keeps() {
                 break;
             }
             if self.project_kept_chrome(instant_scroll) {
+                chrome_projected = true;
                 self.sync_scroll_updates(
                     app,
                     completions_queued,
@@ -452,6 +454,7 @@ impl RuntimeCore {
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
             if self.tell_scroll_offsets(instant_scroll) {
+                chrome_projected = true;
                 self.sync_scroll_updates(
                     app,
                     completions_queued,
@@ -566,7 +569,11 @@ impl RuntimeCore {
         }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
+        let chrome_hold_wake = if !told_scroll && !chrome_projected {
+            chrome_hold_wake
+        } else {
+            self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock))
+        };
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();

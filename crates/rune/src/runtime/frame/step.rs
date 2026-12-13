@@ -219,7 +219,7 @@ impl RuntimeCore {
         }
         let mut ran_layout = false;
         if !self.commit.virtuals.is_empty() {
-            let _commit = StageGuard::enter(FrameStage::Commit);
+            let _commit = stage_if(self.commit.commits != commits0, FrameStage::Commit);
             self.report_visible_rows();
         }
         // Hosts take a drag-out inside the move that asked for it; by now nothing will.
@@ -534,7 +534,6 @@ impl RuntimeCore {
                 || self.edit.caret_follow
                 || self.edit.selectable.pending_move.is_seeking()
                 || defer_shift
-                || !self.commit.virtuals.is_empty()
                 || tx.cold().is_some_and(|c| c.scrolls() || c.select.is_some())
                 || self.needs_frame_interaction(),
             FrameStage::Commit,
