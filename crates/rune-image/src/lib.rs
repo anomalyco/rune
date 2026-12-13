@@ -105,6 +105,8 @@ pub use gpu_upload::{
     unregister_gpu_uploader,
 };
 pub use heif::HeifError;
+pub use heif::heif_available;
+pub use heif::heif_release;
 pub use image::Image;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
