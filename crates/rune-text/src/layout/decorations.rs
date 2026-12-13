@@ -19,6 +19,9 @@ pub struct Deco {
 mod highlight;
 mod styled;
 
+#[doc(hidden)]
+pub use highlight::wrapped_edge_pads;
+
 /// Analytic pattern encoded onto `KIND_DASHED` (`uv.w > 0.5`) for 1-quad styled text decorations.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +44,16 @@ impl DecoPattern {
     pub const WAVY: f32 = 3.0;
 }
 
+/// Semantic kind of a [`PaintedDeco`] entry, keeping span backgrounds, highlights, and
+/// line-stroke decorations distinct regardless of corner radius.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintedDecoKind {
+    SpanBackground,
+    Highlight,
+    Line,
+}
+
 /// Internal paint metadata: keep the public `Deco` literal unchanged.
 #[doc(hidden)]
 pub struct PaintedDeco {
@@ -57,17 +70,19 @@ pub struct PaintedDeco {
     /// 0-based visual line index within the owning layout/piece (adjusted by paragraph offset for
     /// multi-paragraph flows).
     pub line_index: u32,
+    /// Semantic kind distinguishing span backgrounds, highlights, and line strokes.
+    pub kind: PaintedDecoKind,
 }
 
 impl PaintedDeco {
     #[doc(hidden)]
     pub fn with_corners(deco: Deco, ring: Option<(Color, f32)>, corners: [f32; 4], byte: u32) -> Self {
-        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, line_index: 0 }
+        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, line_index: 0, kind: PaintedDecoKind::SpanBackground }
     }
 
     #[doc(hidden)]
     pub fn with_pattern(deco: Deco, pattern: DecoPattern, byte: u32) -> Self {
-        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, line_index: 0 }
+        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, line_index: 0, kind: PaintedDecoKind::Line }
     }
 
     #[doc(hidden)]
@@ -82,6 +97,32 @@ impl PaintedDeco {
     pub fn with_line(mut self, line_index: u32) -> Self {
         self.line_index = line_index;
         self
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn as_line(mut self) -> Self {
+        self.kind = PaintedDecoKind::Line;
+        self
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn as_highlight(mut self) -> Self {
+        self.kind = PaintedDecoKind::Highlight;
+        self
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_line(&self) -> bool {
+        self.kind == PaintedDecoKind::Line
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_span_bg(&self) -> bool {
+        self.kind == PaintedDecoKind::SpanBackground
     }
 }
 
@@ -100,7 +141,13 @@ pub(crate) trait Decoration {
         this.set_line(line_index);
         this
     }
+    fn new_line_on_line(deco: Deco, byte: u32, line_index: u32) -> Self where Self: Sized {
+        let mut this = Self::new_on_line(deco, None, byte, line_index);
+        this.set_line_kind();
+        this
+    }
     fn set_line(&mut self, _line_index: u32) {}
+    fn set_line_kind(&mut self) {}
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>);
     fn extend_to(&mut self, _byte: u32) {}
 }
@@ -109,8 +156,9 @@ impl Decoration for Deco {
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (self, None) }
 }
 impl Decoration for PaintedDeco {
-    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, line_index: 0 } }
+    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, line_index: 0, kind: PaintedDecoKind::SpanBackground } }
     fn set_line(&mut self, line_index: u32) { self.line_index = line_index; }
+    fn set_line_kind(&mut self) { self.kind = PaintedDecoKind::Line; }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (&mut self.deco, self.ring) }
     fn extend_to(&mut self, byte: u32) { self.byte = self.byte.max(byte); }
 }
@@ -246,7 +294,7 @@ impl TextSystem {
                     let end = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
                     let (l, r) = super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
                     let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                    out.push(D::new_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte, li as u32));
+                    out.push(D::new_line_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, byte, li as u32));
                 }
             }
         }
@@ -352,9 +400,9 @@ impl TextSystem {
                 let x0 = origin[0] + bb.x0 as f32;
                 let y = (origin[1] + base - off).round();
                 let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32));
+                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32).as_line());
                 if gap > 0.0 {
-                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32));
+                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32).as_line());
                 }
             }
         }

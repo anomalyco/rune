@@ -219,7 +219,11 @@ pub use layout::decorations::Deco;
 pub use layout::decorations::DecoPattern;
 #[doc(hidden)]
 pub use layout::decorations::PaintedDeco;
+#[doc(hidden)]
+pub use layout::decorations::PaintedDecoKind;
 pub use layout::decorations::SPAN_RADIUS;
+#[doc(hidden)]
+pub use layout::decorations::wrapped_edge_pads;
 #[doc(hidden)]
 pub use layout::hash::byte_ordered;
 #[doc(hidden)]
