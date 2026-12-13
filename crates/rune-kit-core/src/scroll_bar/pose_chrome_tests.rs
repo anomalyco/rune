@@ -645,7 +645,6 @@ fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_a
 fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
     use std::time::Duration;
 
-    use rune::present::ScrollChromeDriver;
     use rune::{Anim, AnimExt, Curve, Easing, Spring};
 
     let k = Kit::neutral(true);
