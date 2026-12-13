@@ -377,7 +377,7 @@ fn double_click_interval_exposes_to_cx_and_tx_and_invalidates_memos() {
         let builds = s.memo_builds.clone();
         col().size(160.0, 80.0).child(crate::memo("dci-memo", 0u32, move || {
             builds.set(builds.get() + 1);
-            el().key("btn").size(120.0, 40.0).on_press(|s: &mut State, tx: &mut crate::Tx| {
+            el().size(120.0, 40.0).on_press(|s: &mut State, tx: &mut crate::Tx| {
                 s.tx_intervals.push(tx.double_click_interval());
             })
         }))
@@ -402,7 +402,7 @@ fn double_click_interval_exposes_to_cx_and_tx_and_invalidates_memos() {
     assert_eq!(rt.state.memo_builds.get(), 2);
     rt.update(|s, tx| s.tx_intervals.push(tx.double_click_interval()));
     assert_eq!(rt.state.tx_intervals.pop(), Some(0.3));
-    let (bx, by) = rt.find("btn").unwrap();
+    let (bx, by) = rt.find("dci-memo").unwrap();
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
     rt.frame(0.0);
