@@ -14,7 +14,10 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use rune::{Align, Color, Direction, El, MotionIntent, Span, Spring, TextStyle, Tx, col, el, text};
+use rune::{
+    Align, Color, Cursor, Direction, Drag, DragHandler, EditLens, El, MotionIntent, Phase, Span, Spring, StateAccess,
+    TextEdit, TextStyle, Tx, TxHandler, col, el, text,
+};
 
 pub(super) use self::plan::{GutterOptions, GutterPlan};
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
@@ -25,6 +28,111 @@ use super::fold::{
 use crate::Kit;
 use crate::budget::Budget;
 
+/// Phase of a primary pointer gesture on a code gutter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GutterPhase {
+    /// Primary pointer went down on a gutter line.
+    Down,
+    /// Held pointer moved onto a different gutter line.
+    Move,
+    /// Primary pointer released without cancellation.
+    Up,
+    /// Gesture was cancelled (Escape, focus loss, touch scroll-pan, or `cancel_pointer`).
+    Cancel,
+}
+
+/// Pointer gesture event emitted by [`CodeEditor::on_gutter_drag`](super::CodeEditor::on_gutter_drag),
+/// [`CodeView::on_gutter_drag`](super::CodeView::on_gutter_drag), and
+/// [`LineNumberGutter::on_gutter_drag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GutterEvent {
+    /// Current phase of the gutter pointer gesture.
+    pub phase: GutterPhase,
+    /// 0-based source line where the gesture began.
+    pub anchor_line: usize,
+    /// 0-based source line currently under the pointer (or last hit line on `Up` / `Cancel`).
+    pub line: usize,
+    /// 1-based line number configured for the first logical line (`>= 1`).
+    pub first_line: usize,
+    /// Click count of the originating press (`1` for single click, `2` for double, etc.).
+    pub clicks: u32,
+    /// Whether Shift was held when the gesture started.
+    pub shift: bool,
+}
+
+impl GutterEvent {
+    /// 1-based displayed line number of [`Self::line`].
+    pub const fn line_number(&self) -> usize {
+        self.first_line.saturating_add(self.line)
+    }
+
+    /// 1-based displayed line number of [`Self::anchor_line`].
+    pub const fn anchor_line_number(&self) -> usize {
+        self.first_line.saturating_add(self.anchor_line)
+    }
+
+    /// Converts this gutter gesture event into a [`LineEvent<u32>`](crate::line_selection::LineEvent)
+    /// addressed by 1-based [`Self::line_number`] on [`Column::Numbers`](crate::line_selection::Column::Numbers).
+    pub fn to_line_event(&self) -> crate::line_selection::LineEvent<u32> {
+        let at = u32::try_from(self.line_number()).unwrap_or(u32::MAX);
+        match self.phase {
+            GutterPhase::Down => crate::line_selection::LineEvent::Press {
+                at,
+                column: crate::line_selection::Column::Numbers,
+                shift: self.shift,
+            },
+            GutterPhase::Move => crate::line_selection::LineEvent::Move { at },
+            GutterPhase::Up => crate::line_selection::LineEvent::Release,
+            GutterPhase::Cancel => crate::line_selection::LineEvent::Cancel,
+        }
+    }
+}
+
+/// Type-erased callback invoked with the 0-based source line on a non-cancelled gutter press.
+pub(in crate::code_editor) type GutterPressFn = Rc<dyn Fn(StateAccess<'_>, usize, &mut Tx)>;
+
+/// Type-erased callback invoked across a gutter pointer gesture (`Down`, `Move`, `Up`, `Cancel`).
+pub(in crate::code_editor) type GutterDragFn = Rc<dyn Fn(StateAccess<'_>, GutterEvent, &mut Tx)>;
+
+/// Wraps a typed gutter press handler into a type-erased [`GutterPressFn`].
+pub(in crate::code_editor) fn erase_gutter_press<S: 'static>(
+    f: impl Fn(&mut S, usize, &mut Tx) + 'static,
+) -> GutterPressFn {
+    Rc::new(move |s: StateAccess<'_>, line, tx| {
+        if let Some(state) = s.cast::<S>() {
+            f(state, line, tx);
+        }
+    })
+}
+
+/// Wraps a typed gutter drag handler into a type-erased [`GutterDragFn`].
+pub(in crate::code_editor) fn erase_gutter_drag<S: 'static>(
+    f: impl Fn(&mut S, GutterEvent, &mut Tx) + 'static,
+) -> GutterDragFn {
+    Rc::new(move |s: StateAccess<'_>, ev, tx| {
+        if let Some(state) = s.cast::<S>() {
+            f(state, ev, tx);
+        }
+    })
+}
+
+/// Optional built-in `CodeEditor` line-selection wiring attached to an interactive gutter.
+pub(super) struct EditorGutterSelect {
+    pub(super) lens: EditLens,
+    pub(super) on_selection: Option<TxHandler>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveGutterDrag {
+    down_line: usize,
+    last_line: usize,
+    select_anchor_line: usize,
+    before_selection: Option<(usize, usize)>,
+    shift: bool,
+    clicks: u32,
+    dragged_lines: bool,
+}
+
 /// Horizontal padding inside the line-number gutter (left and right of the digits).
 pub(super) const GUTTER_PAD_X: f32 = crate::GUTTER_PAD_X;
 
@@ -34,11 +142,12 @@ const MAX_WRAP_WIDTHS: usize = 64;
 pub(crate) struct GutterCaches {
     wrap_widths: HashMap<u64, f32, BuildHasherDefault<rune_motion::Fx>>,
     wrap_rows: Budget<u64, WrapRowsBucket>,
+    active_drag: Option<ActiveGutterDrag>,
 }
 
 impl GutterCaches {
     fn new() -> Self {
-        Self { wrap_widths: HashMap::default(), wrap_rows: Budget::per_runtime(WRAP_ROWS_BUDGET) }
+        Self { wrap_widths: HashMap::default(), wrap_rows: Budget::per_runtime(WRAP_ROWS_BUDGET), active_drag: None }
     }
 
     fn rest(&mut self, commit_gen: u64) {
@@ -148,6 +257,208 @@ fn digit_count(n: usize) -> usize {
     if n < 10 { 1 } else { (n.ilog10() as usize) + 1 }
 }
 
+fn selection_anchor_source_line(edit: &TextEdit) -> usize {
+    let bytes = edit.text.as_bytes();
+    let anchor = edit.anchor.min(bytes.len());
+    let focus = edit.focus.min(bytes.len());
+    let probe = if anchor > focus && anchor > 0 && bytes[anchor - 1] == b'\n' { anchor - 1 } else { anchor };
+    edit.line_of_byte(probe)
+}
+
+fn line_full_end(edit: &TextEdit, line: usize) -> usize {
+    let r = edit.line_range(line);
+    if r.end < edit.text.len() && edit.text.as_bytes()[r.end] == b'\n' { r.end + 1 } else { r.end }
+}
+
+fn apply_gutter_line_selection(edit: &mut TextEdit, plan: &GutterPlan, anchor_line: usize, line: usize) {
+    let (anchor_byte, focus_byte) = if line >= anchor_line {
+        (edit.line_range(anchor_line).start, line_full_end(edit, plan.fold_end_for(line)))
+    } else {
+        (line_full_end(edit, plan.fold_end_for(anchor_line)), edit.line_range(line).start)
+    };
+    edit.set_selection(anchor_byte, focus_byte);
+}
+
+fn build_gutter_drag_handler(
+    plan: GutterPlan,
+    pad_y: f32,
+    slot: Rc<RefCell<GutterCaches>>,
+    on_gutter_press: Option<GutterPressFn>,
+    on_gutter_drag: Option<GutterDragFn>,
+    editor_select: Option<EditorGutterSelect>,
+) -> DragHandler {
+    DragHandler::from_erased(move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
+        let notify_selection = |s: StateAccess<'_>, tx: &mut Tx, sel: &Option<EditorGutterSelect>| {
+            if let Some(cb) = sel.as_ref().and_then(|e| e.on_selection.as_ref()) {
+                cb.call(s, tx);
+            }
+        };
+
+        match d.phase {
+            Phase::Down => {
+                let Some(line) = plan.hit_source_line(d.y, pad_y) else {
+                    slot.borrow_mut().active_drag = None;
+                    return;
+                };
+                let shift = d.press_mods().shift;
+                let clicks = d.clicks;
+                let mut select_anchor_line = line;
+                let mut before_selection = None;
+                let mut sel_changed = false;
+                if let Some(sel) = &editor_select
+                    && let Some(edit) = sel.lens.try_call(s.reborrow())
+                {
+                    let before = (edit.anchor, edit.focus);
+                    before_selection = Some(before);
+                    select_anchor_line = if shift { selection_anchor_source_line(edit) } else { line };
+                    edit.focused = true;
+                    apply_gutter_line_selection(edit, &plan, select_anchor_line, line);
+                    sel_changed = (edit.anchor, edit.focus) != before;
+                }
+                slot.borrow_mut().active_drag = Some(ActiveGutterDrag {
+                    down_line: line,
+                    last_line: line,
+                    select_anchor_line,
+                    before_selection,
+                    shift,
+                    clicks,
+                    dragged_lines: false,
+                });
+                if sel_changed {
+                    notify_selection(s.reborrow(), tx, &editor_select);
+                }
+                if let Some(cb) = &on_gutter_drag {
+                    cb(
+                        s.reborrow(),
+                        GutterEvent {
+                            phase: GutterPhase::Down,
+                            anchor_line: line,
+                            line,
+                            first_line: plan.first_line,
+                            clicks,
+                            shift,
+                        },
+                        tx,
+                    );
+                }
+            }
+            Phase::Move => {
+                let cur = slot.borrow().active_drag;
+                let Some(mut drag) = cur else {
+                    return;
+                };
+                let Some(line) = plan.hit_source_line(d.y, pad_y) else {
+                    return;
+                };
+                if line == drag.last_line {
+                    return;
+                }
+                drag.last_line = line;
+                if line != drag.down_line {
+                    drag.dragged_lines = true;
+                }
+                slot.borrow_mut().active_drag = Some(drag);
+                let mut sel_changed = false;
+                if let Some(sel) = &editor_select
+                    && let Some(edit) = sel.lens.try_call(s.reborrow())
+                {
+                    let before = (edit.anchor, edit.focus);
+                    apply_gutter_line_selection(edit, &plan, drag.select_anchor_line, line);
+                    sel_changed = (edit.anchor, edit.focus) != before;
+                }
+                if sel_changed {
+                    notify_selection(s.reborrow(), tx, &editor_select);
+                }
+                if let Some(cb) = &on_gutter_drag {
+                    cb(
+                        s.reborrow(),
+                        GutterEvent {
+                            phase: GutterPhase::Move,
+                            anchor_line: drag.down_line,
+                            line,
+                            first_line: plan.first_line,
+                            clicks: drag.clicks,
+                            shift: drag.shift,
+                        },
+                        tx,
+                    );
+                }
+            }
+            Phase::Up if d.cancelled() => {
+                let taken = slot.borrow_mut().active_drag.take();
+                let Some(drag) = taken else {
+                    return;
+                };
+                let mut sel_changed = false;
+                if let Some(sel) = &editor_select
+                    && let Some((before_anchor, before_focus)) = drag.before_selection
+                    && let Some(edit) = sel.lens.try_call(s.reborrow())
+                {
+                    let cur = (edit.anchor, edit.focus);
+                    edit.set_selection(before_anchor, before_focus);
+                    sel_changed = (edit.anchor, edit.focus) != cur;
+                }
+                if sel_changed {
+                    notify_selection(s.reborrow(), tx, &editor_select);
+                }
+                if let Some(cb) = &on_gutter_drag {
+                    cb(
+                        s.reborrow(),
+                        GutterEvent {
+                            phase: GutterPhase::Cancel,
+                            anchor_line: drag.down_line,
+                            line: drag.last_line,
+                            first_line: plan.first_line,
+                            clicks: drag.clicks,
+                            shift: drag.shift,
+                        },
+                        tx,
+                    );
+                }
+            }
+            Phase::Up => {
+                let taken = slot.borrow_mut().active_drag.take();
+                let Some(drag) = taken else {
+                    return;
+                };
+                let line = plan.hit_source_line(d.y, pad_y).unwrap_or(drag.last_line);
+                let mut sel_changed = false;
+                if line != drag.last_line
+                    && let Some(sel) = &editor_select
+                    && let Some(edit) = sel.lens.try_call(s.reborrow())
+                {
+                    let before = (edit.anchor, edit.focus);
+                    apply_gutter_line_selection(edit, &plan, drag.select_anchor_line, line);
+                    sel_changed = (edit.anchor, edit.focus) != before;
+                }
+                if sel_changed {
+                    notify_selection(s.reborrow(), tx, &editor_select);
+                }
+                if let Some(cb) = &on_gutter_drag {
+                    cb(
+                        s.reborrow(),
+                        GutterEvent {
+                            phase: GutterPhase::Up,
+                            anchor_line: drag.down_line,
+                            line,
+                            first_line: plan.first_line,
+                            clicks: drag.clicks,
+                            shift: drag.shift,
+                        },
+                        tx,
+                    );
+                }
+                if line == drag.down_line
+                    && !drag.dragged_lines
+                    && let Some(cb) = &on_gutter_press
+                {
+                    cb(s.reborrow(), line, tx);
+                }
+            }
+        }
+    })
+}
+
 /// Builds the line-number gutter column aligned row-for-row with the code pane.
 ///
 /// When no folds are present the entire gutter remains `a11y_hidden` (unchanged default). When
@@ -156,16 +467,20 @@ fn digit_count(n: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_gutter(
     k: &Kit,
-    plan: &GutterPlan,
+    mut plan: GutterPlan,
     style: TextStyle,
     pad_y: f32,
     min_inner_h: f32,
     active_bg: Option<Color>,
     on_fold_toggle: Option<&FoldToggleFn>,
     fold_labels: Option<&FoldLabelsFn>,
+    on_gutter_press: Option<&GutterPressFn>,
+    on_gutter_drag: Option<&GutterDragFn>,
+    editor_select: Option<EditorGutterSelect>,
     disabled: bool,
 ) -> El {
-    let mut numbers = text(plan.gutter_text.clone())
+    let gutter_text = std::mem::take(&mut plan.gutter_text);
+    let mut numbers = text(gutter_text)
         .key("gutter-numbers")
         .dir(Direction::Ltr)
         .font(style)
@@ -219,10 +534,27 @@ pub(super) fn build_gutter(
     }
 
     gutter = gutter.child(numbers);
-    if !plan.fold_markers.is_empty() {
-        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, fold_labels, disabled) {
+    let fold_markers = std::mem::take(&mut plan.fold_markers);
+    if !fold_markers.is_empty() {
+        for btn in build_fold_controls(k, &fold_markers, style, pad_y, on_fold_toggle, fold_labels, disabled) {
             gutter = gutter.child(btn);
         }
+    }
+    let interactive = !disabled
+        && (on_gutter_press.is_some() || on_gutter_drag.is_some() || editor_select.is_some());
+    if interactive {
+        let slot = gutter_caches_slot();
+        gutter = gutter
+            .preserve_focus_on_press(true)
+            .cursor(Cursor::Pointer)
+            .on_drag_handler(build_gutter_drag_handler(
+                plan,
+                pad_y,
+                slot,
+                on_gutter_press.cloned(),
+                on_gutter_drag.cloned(),
+                editor_select,
+            ));
     }
     gutter
 }
@@ -258,6 +590,8 @@ pub struct LineNumberGutter<'a> {
     folds: Vec<FoldRange>,
     on_fold_toggle: Option<FoldToggleFn>,
     fold_labels: Option<FoldLabelsFn>,
+    on_gutter_press: Option<GutterPressFn>,
+    on_gutter_drag: Option<GutterDragFn>,
 }
 
 impl<'a> LineNumberGutter<'a> {
@@ -278,6 +612,8 @@ impl<'a> LineNumberGutter<'a> {
             folds: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
+            on_gutter_press: None,
+            on_gutter_drag: None,
         }
     }
 
@@ -374,6 +710,20 @@ impl<'a> LineNumberGutter<'a> {
         self
     }
 
+    /// Invoked with the 0-based source line index on a non-cancelled primary gutter click when
+    /// the pointer does not drag onto another line.
+    pub fn on_gutter_press<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+        self.on_gutter_press = Some(erase_gutter_press(f));
+        self
+    }
+
+    /// Invoked across primary pointer gestures on the gutter (`Down`, deduplicated `Move`, `Up`,
+    /// and `Cancel`).
+    pub fn on_gutter_drag<S: 'static>(mut self, f: impl Fn(&mut S, GutterEvent, &mut Tx) + 'static) -> Self {
+        self.on_gutter_drag = Some(erase_gutter_drag(f));
+        self
+    }
+
     /// Builds the gutter element using tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
         let style = self.style.unwrap_or(k.ty.mono);
@@ -408,13 +758,16 @@ impl<'a> LineNumberGutter<'a> {
         let active_bg = self.active_line.map(|_| active_line_bg(k));
         build_gutter(
             k,
-            &plan,
+            plan,
             style,
             self.pad_y,
             self.min_inner_height,
             active_bg,
             self.on_fold_toggle.as_ref(),
             self.fold_labels.as_ref(),
+            self.on_gutter_press.as_ref(),
+            self.on_gutter_drag.as_ref(),
+            None,
             false,
         )
     }
