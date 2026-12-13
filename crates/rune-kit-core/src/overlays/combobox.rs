@@ -445,8 +445,8 @@ impl ComboboxCore {
         bind: &dyn ComboboxBind,
     ) -> Popover {
         let close_on_choose = self.should_close_on_choose();
-        let name = self.label.unwrap_or(self.placeholder);
         let fallback_width = self.resolved_width();
+        let name = self.label.unwrap_or(self.placeholder);
         let menu_width = if !has_custom_trigger && self.width.is_none() && k.fill_fields() {
             self.menu_width.match_trigger()
         } else {
