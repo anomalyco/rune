@@ -21,6 +21,15 @@ unsafe extern "C" {
     );
 }
 
+/// Schedules `work(ctx)` asynchronously on libdispatch's main queue.
+pub(super) unsafe fn dispatch_to_main(ctx: *mut c_void, work: extern "C" fn(*mut c_void)) {
+    // SAFETY: `_dispatch_main_q` is libdispatch's static main queue; caller guarantees `ctx` and
+    // `work` obey `dispatch_async_f`'s ownership and lifetime contract.
+    unsafe {
+        dispatch_async_f(&raw const _dispatch_main_q, ctx, work);
+    }
+}
+
 pub(crate) fn set_badge(count: u32) -> bool {
     if !bundled() {
         return false;

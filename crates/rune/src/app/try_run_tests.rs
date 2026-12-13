@@ -196,9 +196,11 @@ fn try_run_windows_with_args_returns_err_for_outer_and_per_window_arg_errors() {
 fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
     std::thread::spawn(|| {
         let dir = TempDir::new("scoped");
+        rune_core::headless::set_headless_for_thread(Some(false));
         #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(Some(false));
         assert!(!crate::credentials::headless_runtime_noted());
+        assert!(!rune_core::headless::is_headless());
         #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio());
         assert!(crate::tooling::headless_run().is_none());
@@ -259,6 +261,7 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
                 .init(|| -> u8 {
                     assert_eq!(crate::extra_args(), ["--delta", "4"].as_slice());
                     assert!(crate::credentials::headless_runtime_noted());
+                    assert!(rune_core::headless::is_headless());
                     #[cfg(feature = "media")]
                     assert!(crate::audio::is_headless_audio());
                     panic!("deliberate unwind inside try_run");
@@ -268,6 +271,7 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
         }));
         assert!(caught.is_err(), "panic must propagate out of try_run");
         assert!(!crate::credentials::headless_runtime_noted(), "headless runtime must restore after unwind");
+        assert!(!rune_core::headless::is_headless(), "rune_core headless must restore after unwind");
         #[cfg(feature = "media")]
         assert!(!crate::audio::is_headless_audio(), "headless audio must restore after unwind");
         assert!(crate::tooling::headless_run().is_none(), "headless_run must restore after unwind");
@@ -278,6 +282,7 @@ fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
 
         #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(None);
+        rune_core::headless::set_headless_for_thread(None);
     })
     .join()
     .expect("scoped isolation thread panicked");

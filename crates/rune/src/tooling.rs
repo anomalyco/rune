@@ -567,6 +567,10 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
             let headless = match scope {
                 RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
                 RunScope::Process => {
+                    #[cfg(not(test))]
+                    rune_core::headless::set_headless(true);
+                    #[cfg(test)]
+                    rune_core::headless::set_headless_for_thread(Some(true));
                     #[cfg(all(not(test), feature = "media"))]
                     crate::audio::set_headless_audio(true);
                     #[cfg(all(test, feature = "media"))]

@@ -168,8 +168,9 @@ impl Args {
 pub fn is_headless() -> bool {
     static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let headless = *HEADLESS.get_or_init(|| Args::parse_process().headless());
-    #[cfg(feature = "media")]
     if headless {
+        rune_core::headless::set_headless(true);
+        #[cfg(feature = "media")]
         crate::audio::set_headless_audio(true);
     }
     headless
