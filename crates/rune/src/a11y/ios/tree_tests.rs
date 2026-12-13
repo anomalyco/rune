@@ -339,11 +339,16 @@ fn paragraph_with_text_run_or_value_prose_and_inline_link_preserves_paragraph_an
 
     let ids: Vec<NodeId> = state.elements().iter().map(|e| e.node_id).collect();
     assert_eq!(ids, vec![para_runs_id, link1_id, para_val_id, link2_id]);
+    assert_eq!(state.elements()[0].label.as_deref(), Some("Alpha beta"));
+    assert_eq!(state.elements()[0].value, None);
     assert_eq!(state.elements()[0].custom_actions.len(), 1);
     assert_eq!(state.elements()[0].custom_actions[0].name, "Next page");
     assert!(state.elements()[0].traits.contains(IosTraits::STATIC_TEXT));
+    assert_eq!(state.elements()[1].label.as_deref(), Some("beta"));
     assert!(state.elements()[1].traits.contains(IosTraits::LINK));
-    assert_eq!(state.elements()[2].value.as_deref(), Some("See more"));
+    assert_eq!(state.elements()[2].label.as_deref(), Some("See more"));
+    assert_eq!(state.elements()[2].value, None);
+    assert_eq!(state.elements()[3].label.as_deref(), Some("more"));
 }
 
 #[test]
@@ -498,6 +503,261 @@ fn structural_containers_with_child_labels_and_links_do_not_double_read() {
             (Role::Link, Some("More")),
             (Role::Label, Some("Saved")),
             (Role::Button, Some("Undo")),
+        ]
+    );
+}
+
+#[test]
+fn actionable_or_focused_child_labels_and_list_items_do_not_double_read() {
+    // Direct tree: content-named Status -> clickable Label, Paragraph -> focused Label,
+    // ListItem -> clickable ListItem, Paragraph -> focusable GenericContainer -> Label.
+    let root = NodeId(400);
+    let status_id = NodeId(401);
+    let status_lbl_id = NodeId(402);
+    let para_id = NodeId(403);
+    let focused_lbl_id = NodeId(404);
+    let outer_li_id = NodeId(405);
+    let inner_li_id = NodeId(406);
+    let wrap_para_id = NodeId(407);
+    let gen_id = NodeId(408);
+    let gen_lbl_id = NodeId(409);
+
+    let mut focused_lbl = rect_node(Role::Label, None, vec![], false);
+    focused_lbl.set_value("Focused body");
+
+    let mut gen = rect_node(Role::GenericContainer, None, vec![gen_lbl_id], false);
+    gen.add_action(Action::Focus);
+
+    let mut state = IosTreeState::default();
+    let _ = state.apply_update(&TreeUpdate {
+        nodes: vec![
+            (
+                root,
+                rect_node(
+                    Role::Window,
+                    None,
+                    vec![status_id, para_id, outer_li_id, wrap_para_id],
+                    false,
+                ),
+            ),
+            (status_id, rect_node(Role::Status, Some("Copied"), vec![status_lbl_id], false)),
+            (status_lbl_id, rect_node(Role::Label, Some("Copied"), vec![], true)),
+            (para_id, rect_node(Role::Paragraph, Some("Intro"), vec![focused_lbl_id], false)),
+            (focused_lbl_id, focused_lbl),
+            (outer_li_id, rect_node(Role::ListItem, Some("Outer"), vec![inner_li_id], false)),
+            (inner_li_id, rect_node(Role::ListItem, Some("Inner"), vec![], true)),
+            (wrap_para_id, rect_node(Role::Paragraph, Some("Wrap"), vec![gen_id], false)),
+            (gen_id, gen),
+            (gen_lbl_id, rect_node(Role::Label, Some("Inside group"), vec![], false)),
+        ],
+        tree: Some(TreeInfo::new(root)),
+        tree_id: TreeId::ROOT,
+        focus: focused_lbl_id,
+    });
+
+    let summary: Vec<(NodeId, Role, Option<&str>)> = state
+        .elements()
+        .iter()
+        .map(|e| (e.node_id, e.role, e.label.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (status_lbl_id, Role::Label, Some("Copied")),
+            (focused_lbl_id, Role::Label, Some("Focused body")),
+            (inner_li_id, Role::ListItem, Some("Inner")),
+            (gen_lbl_id, Role::Label, Some("Inside group")),
+        ]
+    );
+
+    // End-to-end Runtime check: content-named `col().role("status")` wrapping focusable `text`.
+    fn view(_: &(), _cx: &mut Cx<()>) -> El {
+        col().size(300.0, 100.0).child(
+            col().role("status")
+                .child(text("Copied").focusable(true)),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 100.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let mut adapter = IosAdapter::new(noop_waker());
+    let _ = adapter.sync_immediate(rt.core_mut(), "ActionableChild");
+    let rt_summary: Vec<(Role, Option<&str>)> = adapter
+        .elements()
+        .iter()
+        .map(|e| (e.role, e.label.as_deref()))
+        .collect();
+    assert_eq!(rt_summary, vec![(Role::Label, Some("Copied"))]);
+}
+
+#[test]
+fn named_images_preserve_nested_interactive_links_both_top_level_and_inline() {
+    let root = NodeId(500);
+    let svg_id = NodeId(501);
+    let svg_link_id = NodeId(502);
+    let para_id = NodeId(503);
+    let inline_img_id = NodeId(504);
+    let nested_link_id = NodeId(505);
+    let unnamed_canvas_id = NodeId(506);
+    let canvas_link_id = NodeId(507);
+
+    let mut state = IosTreeState::default();
+    let _ = state.apply_update(&TreeUpdate {
+        nodes: vec![
+            (
+                root,
+                rect_node(
+                    Role::Window,
+                    None,
+                    vec![svg_id, para_id, unnamed_canvas_id],
+                    false,
+                ),
+            ),
+            (
+                svg_id,
+                rect_node(Role::SvgRoot, Some("Architecture diagram"), vec![svg_link_id], false),
+            ),
+            (svg_link_id, rect_node(Role::Link, Some("Open spec"), vec![], true)),
+            (
+                para_id,
+                rect_node(
+                    Role::Paragraph,
+                    Some("Check warning before continuing."),
+                    vec![inline_img_id],
+                    false,
+                ),
+            ),
+            (
+                inline_img_id,
+                rect_node(Role::Image, Some("Warning badge"), vec![nested_link_id], false),
+            ),
+            (nested_link_id, rect_node(Role::Link, Some("Details"), vec![], true)),
+            (
+                unnamed_canvas_id,
+                rect_node(Role::Canvas, None, vec![canvas_link_id], false),
+            ),
+            (canvas_link_id, rect_node(Role::Link, Some("Canvas link"), vec![], true)),
+        ],
+        tree: Some(TreeInfo::new(root)),
+        tree_id: TreeId::ROOT,
+        focus: root,
+    });
+
+    let summary: Vec<(NodeId, Role, Option<&str>)> = state
+        .elements()
+        .iter()
+        .map(|e| (e.node_id, e.role, e.label.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (svg_id, Role::SvgRoot, Some("Architecture diagram")),
+            (svg_link_id, Role::Link, Some("Open spec")),
+            (para_id, Role::Paragraph, Some("Check warning before continuing.")),
+            (inline_img_id, Role::Image, Some("Warning badge")),
+            (nested_link_id, Role::Link, Some("Details")),
+            (canvas_link_id, Role::Link, Some("Canvas link")),
+        ]
+    );
+}
+
+#[test]
+fn mixed_inline_icons_and_links_emit_in_visual_reading_order() {
+    // 1. Real Runtime: `a11y/text.rs` appends Link children before Image children, even when the
+    //    inline icon precedes the link on the line. iOS VoiceOver must emit the icon first.
+    fn view(_: &(), _cx: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(400.0, 100.0).child(
+            text("Info then read Docs")
+                .key("mixed")
+                .role("paragraph")
+                .font(style)
+                .inline_icon(0, InlineIcon::glyph(&INLINE_GLOBE).label("Info"))
+                .link(Link::new(15..19, "docs"))
+                .on_link(|_: &mut (), _, _| {}),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 100.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let mut adapter = IosAdapter::new(noop_waker());
+    let _ = adapter.sync_immediate(rt.core_mut(), "MixedOrder");
+
+    let summary: Vec<(Role, Option<&str>)> = adapter
+        .elements()
+        .iter()
+        .map(|e| (e.role, e.label.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Role::Paragraph, Some("Info then read Docs")),
+            (Role::Image, Some("Info")),
+            (Role::Link, Some("Docs")),
+        ]
+    );
+
+    // 2. Multi-line direct tree with vertically centered icons on both lines + absent-bounds case.
+    let root = NodeId(600);
+    let multi_id = NodeId(601);
+    let l0_link = NodeId(602);
+    let l1_link = NodeId(603);
+    let l0_icon = NodeId(604);
+    let l1_icon = NodeId(605);
+    let no_bounds_para = NodeId(606);
+    let nb_link = NodeId(607);
+    let nb_icon = NodeId(608);
+
+    let bounded = |role: Role, label: &str, r: Rect, click: bool| {
+        let mut n = Node::new(role);
+        n.set_label(label);
+        n.set_bounds(r);
+        if click {
+            n.add_action(Action::Click);
+        }
+        n
+    };
+
+    let mut multi = bounded(Role::Paragraph, "Multi-line prose", Rect::new(0.0, 10.0, 200.0, 40.0), false);
+    multi.set_children(vec![l0_link, l1_link, l0_icon, l1_icon]);
+
+    let mut nb_l = Node::new(Role::Link);
+    nb_l.set_label("First");
+    nb_l.add_action(Action::Click);
+    let mut nb_i = Node::new(Role::Image);
+    nb_i.set_label("Second");
+    let mut nb_p = bounded(Role::Paragraph, "No child bounds", Rect::new(0.0, 60.0, 200.0, 20.0), false);
+    nb_p.set_children(vec![nb_link, nb_icon]);
+
+    let mut state = IosTreeState::default();
+    let _ = state.apply_update(&TreeUpdate {
+        nodes: vec![
+            (root, rect_node(Role::Window, None, vec![multi_id, no_bounds_para], false)),
+            (multi_id, multi),
+            (l0_link, bounded(Role::Link, "line0-link", Rect::new(60.0, 10.0, 50.0, 20.0), true)),
+            (l1_link, bounded(Role::Link, "line1-link", Rect::new(0.0, 30.0, 50.0, 20.0), true)),
+            (l0_icon, bounded(Role::Image, "line0-icon", Rect::new(0.0, 13.0, 14.0, 14.0), false)),
+            (l1_icon, bounded(Role::Image, "line1-icon", Rect::new(60.0, 33.0, 14.0, 14.0), false)),
+            (no_bounds_para, nb_p),
+            (nb_link, nb_l),
+            (nb_icon, nb_i),
+        ],
+        tree: Some(TreeInfo::new(root)),
+        tree_id: TreeId::ROOT,
+        focus: root,
+    });
+
+    let labels: Vec<Option<&str>> = state.elements().iter().map(|e| e.label.as_deref()).collect();
+    assert_eq!(
+        labels,
+        vec![
+            Some("Multi-line prose"),
+            Some("line0-icon"),
+            Some("line0-link"),
+            Some("line1-link"),
+            Some("line1-icon"),
+            Some("No child bounds"),
+            Some("First"),
+            Some("Second"),
         ]
     );
 }

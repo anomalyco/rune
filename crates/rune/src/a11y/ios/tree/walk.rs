@@ -117,13 +117,15 @@ impl IosTreeState {
         }
 
         if matches!(role, Role::Image | Role::Canvas | Role::SvgRoot) {
+            let has_interactive_desc =
+                self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc);
             if self.resolve_label(node).is_some()
                 || node.description().is_some_and(non_blank)
                 || is_node_actionable(node, is_focused)
             {
                 self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
             }
-            self.mark_subtree_reachable(node, &mut acc.reachable);
+            self.finish_leaf_or_interactive_children(node, child_ctx, has_interactive_desc, acc);
             return;
         }
 
@@ -208,7 +210,6 @@ impl IosTreeState {
                 return true;
             }
             is_atomic_control(child.role())
-                || is_node_actionable(child, child_focused)
                 || matches!(child.role(), Role::Image | Role::Canvas | Role::SvgRoot)
         })
     }
@@ -219,9 +220,71 @@ impl IosTreeState {
     }
 
     fn walk_inline_children(&self, node: &Node, child_ctx: WalkCtx, acc: &mut WalkAcc) {
+        let base = acc.elements.len();
+        let mut groups: Vec<(usize, std::ops::Range<usize>, IosFrame)> = Vec::new();
+        let mut has_image = false;
+        let mut has_other = false;
+
         for &child in node.children() {
+            let start = acc.elements.len();
             self.walk_interactive_only(child, child_ctx, true, acc);
+            let end = acc.elements.len();
+            if end > start {
+                let first = &acc.elements[start];
+                if matches!(first.role, Role::Image | Role::Canvas | Role::SvgRoot) {
+                    has_image = true;
+                } else {
+                    has_other = true;
+                }
+                groups.push((groups.len(), start..end, first.frame));
+            }
         }
+
+        // `a11y/text.rs` emits inline links before inline icons regardless of byte offset.
+        // When both appear inside the same prose node with geometry, reorder child groups into
+        // visual reading order (top-to-bottom line bands, left-to-right within each band).
+        if !has_image
+            || !has_other
+            || groups.len() < 2
+            || groups.iter().any(|(_, _, f)| f.is_empty())
+        {
+            return;
+        }
+
+        groups.sort_by(|a, b| {
+            let ay = a.2.y + 0.5 * a.2.height;
+            let by = b.2.y + 0.5 * b.2.height;
+            ay.total_cmp(&by)
+                .then_with(|| a.2.x.total_cmp(&b.2.x))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut band_start = 0usize;
+        while band_start < groups.len() {
+            let anchor = groups[band_start].2;
+            let mut band_end = band_start + 1;
+            while band_end < groups.len() && same_line_band(anchor, groups[band_end].2) {
+                band_end += 1;
+            }
+            groups[band_start..band_end]
+                .sort_by(|a, b| a.2.x.total_cmp(&b.2.x).then_with(|| a.0.cmp(&b.0)));
+            band_start = band_end;
+        }
+
+        if groups.iter().enumerate().all(|(i, (orig, _, _))| *orig == i) {
+            return;
+        }
+
+        let mut reordered = Vec::with_capacity(acc.elements.len() - base);
+        let mut slots: Vec<Option<IosElement>> = acc.elements.drain(base..).map(Some).collect();
+        for (_, range, _) in groups {
+            for slot in &mut slots[(range.start - base)..(range.end - base)] {
+                if let Some(el) = slot.take() {
+                    reordered.push(el);
+                }
+            }
+        }
+        acc.elements.extend(reordered);
     }
 
     fn finish_leaf_or_interactive_children(
@@ -421,4 +484,11 @@ impl IosTreeState {
             focused: is_focused,
         });
     }
+}
+
+#[inline]
+fn same_line_band(a: IosFrame, b: IosFrame) -> bool {
+    let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    let min_h = a.height.min(b.height);
+    overlap >= 0.5 * min_h
 }
