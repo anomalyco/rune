@@ -164,6 +164,8 @@ pub(super) struct Track {
     pub(super) top: f32,
     pub(super) end: f32,
     pub(super) hold: Duration,
+    /// Extra hold folded from any positive delay on `leave`.
+    pub(super) leave_delay: Duration,
     /// How the overlay fades in, and out at a pulse's end or when let go.
     pub(super) enter: Anim,
     pub(super) leave: Anim,
@@ -195,6 +197,7 @@ pub(super) const KIT_TRACK: Track = Track {
     top: 0.0,
     end: 0.0,
     hold: HOLD,
+    leave_delay: Duration::ZERO,
     enter: ENTER,
     leave: LEAVE,
     tint: WIDEN,
@@ -287,6 +290,15 @@ pub(super) fn is_instant_anim(anim: Anim) -> bool {
     (anim.delay <= 0.0 || anim.delay.is_nan()) && is_instant_curve(anim.curve)
 }
 
+fn sanitize_fade_anim(mut anim: Anim) -> (Anim, Duration) {
+    let delay = (anim.delay.is_finite() && anim.delay > 0.0)
+        .then(|| Duration::from_secs_f64(f64::from(anim.delay)))
+        .unwrap_or(Duration::ZERO);
+    anim.delay = 0.0;
+    if matches!(anim.curve, Curve::Decay(_)) { anim.curve = Curve::Instant; }
+    (anim, delay)
+}
+
 impl Track {
     /// The index of the axis the thumb runs along in a point or size: 0 sideways, 1 down.
     pub(super) fn along(&self) -> usize {
@@ -298,31 +310,27 @@ impl Track {
         (top + self.border, (len - 2.0 * self.border).max(0.0))
     }
 
-    /// Effective minimum thumb length along a track `track_len` points long: the greater of
-    /// [`ScrollBarStyle::min_thumb`] and `track_len * min_thumb_ratio`.
+    /// Effective minimum thumb length along a track `track_len` points long.
     pub(super) fn min_thumb_for(&self, track_len: f32) -> f32 {
         self.min_thumb.max(track_len.max(0.0) * self.min_thumb_ratio)
     }
 
-    /// Seconds after `hold` until `self.leave` finishes fading the overlay out.
+    /// Total hold before fade-out begins: [`ScrollBarStyle::hold`] plus any positive `leave` delay.
+    pub(super) fn effective_hold(&self) -> Duration {
+        self.hold.saturating_add(self.leave_delay)
+    }
+
+    /// Seconds after [`Self::effective_hold`] until `self.leave` finishes fading the overlay out.
     pub(super) fn fade_tail(&self) -> f64 {
-        if is_instant_anim(self.leave) {
-            return 0.0;
-        }
-        let delay = if self.leave.delay.is_finite() { f64::from(self.leave.delay.max(0.0)) } else { 0.0 };
-        let tail = match self.leave.curve {
-            Curve::Instant => 0.0,
+        if is_instant_anim(self.leave) { return 0.0; }
+        match self.leave.curve {
+            Curve::Instant | Curve::Decay(_) => 0.0,
             Curve::Spring(s) if s == Spring::NONE => 0.0,
             Curve::Spring(s) => f64::from(s.duration * 1.25).max(FADE_TAIL),
             Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => {
                 if duration.is_finite() { f64::from(duration.max(0.0)) } else { 0.0 }
             }
-            Curve::Decay(d) => {
-                let rate = if d.rate.is_finite() { d.rate.max(1e-3) } else { 1e-3 };
-                4.0 / f64::from(rate)
-            }
-        };
-        delay + tail
+        }
     }
 }
 
@@ -688,33 +696,34 @@ impl ScrollBarStyle {
         self
     }
 
-    /// Sets how long an overlay scroll bar stays visible after the last scroll, thumb release, or
-    /// pointer leaving its edge before fading out. `Duration::ZERO` starts the fade-out
-    /// immediately; has no effect on [`Self::always_visible`] bars.
+    /// Sets how long an overlay scroll bar stays up after scrolling, thumb release, or pointer
+    /// leave before fading (`Duration::ZERO` fades immediately; no-op when always visible).
     pub fn hold(mut self, hold: Duration) -> Self {
         self.track.hold = hold;
         self
     }
 
-    /// Sets the fade-in (`enter`) and fade-out (`leave`) animations for an overlay scroll bar's
-    /// opacity. Accepts any [`Anim`], [`Curve`], [`Spring`], or [`rune::SpringPair`].
+    /// Sets the fade-in (`enter`) and fade-out (`leave`) opacity animations (`Anim`, `Curve`,
+    /// `Spring`, or `SpringPair`). Non-converging [`Curve::Decay`] normalizes to [`Curve::Instant`],
+    /// `enter` delay is stripped so scroll pulses reveal immediately, and positive finite `leave`
+    /// delay extends [`Self::hold`] so pulse, hit-gate, and `PoseOnly` deadlines stay aligned.
     pub fn fade(mut self, enter: impl Into<Anim>, leave: impl Into<Anim>) -> Self {
-        self.track.enter = enter.into();
-        self.track.leave = leave.into();
+        let (enter, _) = sanitize_fade_anim(enter.into());
+        let (leave, leave_delay) = sanitize_fade_anim(leave.into());
+        self.track.enter = enter;
+        self.track.leave = leave;
+        self.track.leave_delay = leave_delay;
         self
     }
 
-    /// The thumb is never shorter than `len` points, its clear border included (a browser's
-    /// least thumb length for the look).
+    /// The thumb is never shorter than `len` points, its clear border included.
     pub fn min_thumb(mut self, len: f32) -> Self {
         self.track.min_thumb = len.max(0.0);
         self
     }
 
-    /// The thumb is never shorter than `ratio` of the track length (`0.0..=1.0`, clear border
-    /// included). The effective minimum is the greater of [`Self::min_thumb`] and
-    /// `track_len * ratio`; finite values clamp to `0.0..=1.0`, and non-finite values reset to
-    /// `0.0`.
+    /// The thumb is never shorter than `ratio` (`0.0..=1.0`) of the track length, clear border
+    /// included, composed with [`Self::min_thumb`] via `max` (non-finite values reset to `0.0`).
     pub fn min_thumb_ratio(mut self, ratio: f32) -> Self {
         self.track.min_thumb_ratio = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.0 };
         self
@@ -775,12 +784,9 @@ impl ScrollBarStyle {
 
     /// Delay before a hover-revealed overlay strip accepts pointer hits (0 for instant bars).
     pub(super) fn reveal_hit_delay(&self) -> f32 {
-        if is_instant_anim(self.track.enter) {
-            return 0.0;
-        }
+        if is_instant_anim(self.track.enter) { return 0.0; }
         let delay = if self.track.enter.delay.is_nan() { 0.0 } else { self.track.enter.delay.max(0.0) };
         let dur = self.track.enter.curve.logical_duration();
-        let dur = if dur.is_nan() { 0.0 } else { dur.max(0.0) };
-        (delay + dur).min(REVEAL_HIT_DELAY)
+        (delay + if dur.is_nan() { 0.0 } else { dur.max(0.0) }).min(REVEAL_HIT_DELAY)
     }
 }

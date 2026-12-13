@@ -21,14 +21,14 @@ impl ScrollBarStyle {
     /// eligible for `PoseOnly` GPU scroll-chrome patching once its opacity/width/tint animations
     /// have settled.
     pub(super) fn is_certified_vertical_native(&self) -> bool {
-        let instant_native = self.track.hold.is_zero()
+        let instant_native = self.track.effective_hold().is_zero()
             && is_instant_anim(self.track.enter)
             && is_instant_anim(self.track.leave)
             && self.track.tint == rune::Spring::NONE;
         let scroll_view_pill = matches!(self.track.show, ShowMode::Overlay | ShowMode::Always)
             && self.track.thumb_only
             && (self.width - self.hover_width).abs() <= 1e-4
-            && (self.track.area_reveals || self.track.hold.is_zero());
+            && (self.track.area_reveals || self.track.effective_hold().is_zero());
         !self.track.x
             && self.arrows.is_none()
             && self.track.arrow == 0.0
@@ -196,7 +196,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                 self.bar.state.get(),
                 BarState::Overlay { phase: Phase::Pulsing { .. }, .. }
             );
-            let hold_until = now + self.bar.style().track.hold.as_secs_f64();
+            let hold_until = now + self.bar.style().track.effective_hold().as_secs_f64();
             self.bar.state.set(BarState::Overlay {
                 phase: Phase::HeldScrolled { hold_until },
                 glide: Glide::Idle,
@@ -220,7 +220,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             return None;
         }
         let style = self.bar.style.get()?;
-        if style.track.hold.is_zero() {
+        if style.track.effective_hold().is_zero() {
             return None;
         }
         match self.bar.state.get() {

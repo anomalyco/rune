@@ -35,6 +35,7 @@ fn long_html_paragraph() -> String {
 #[derive(Clone)]
 struct NativeHtmlState {
     views: Rc<Cell<u64>>,
+    bar: Rc<RefCell<Option<Rc<Bar>>>>,
     clicks: Vec<usize>,
     paragraph: String,
     style: ScrollBarStyle,
@@ -46,6 +47,7 @@ impl NativeHtmlState {
     fn new(style: ScrollBarStyle, dir: Direction, retained: bool) -> Self {
         Self {
             views: Rc::new(Cell::new(0)),
+            bar: Rc::new(RefCell::new(None)),
             clicks: Vec::new(),
             paragraph: long_html_paragraph(),
             style,
@@ -57,6 +59,7 @@ impl NativeHtmlState {
 
 fn native_html_view(s: &NativeHtmlState, _: &mut Cx<NativeHtmlState>) -> El {
     s.views.set(s.views.get() + 1);
+    *s.bar.borrow_mut() = Some(kept("#0/html-scroller-scroll-area"));
     let rows = (0..28usize).map(|i| {
         let bg = if i % 2 == 0 { ROW_EVEN } else { ROW_ODD };
         row()
@@ -648,11 +651,12 @@ fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
     let k = Kit::neutral(true);
     let native = ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside();
 
-    // Zero-delay instant curves stay certified for instant native PoseOnly; delayed or timed curves
-    // reject fail-closed unless on a scroll_view pill.
+    // Zero-delay instant curves stay certified for instant native PoseOnly; delayed leave or timed
+    // curves reject fail-closed unless on a scroll_view pill.
     assert!(native.fade(Spring::NONE, Curve::tween(0.0, Easing::Linear)).is_certified_vertical_native());
     assert!(native.fade(Curve::tween(-0.1, Easing::EASE), Anim::INSTANT).is_certified_vertical_native());
-    assert!(!native.fade(Anim::INSTANT.delay(0.1), Anim::INSTANT).is_certified_vertical_native());
+    assert!(native.fade(Anim::INSTANT.delay(0.1), Anim::INSTANT).is_certified_vertical_native());
+    assert!(!native.fade(Anim::INSTANT, Anim::INSTANT.delay(0.1)).is_certified_vertical_native());
     assert!(!native.fade(Curve::tween(0.2, Easing::EASE), Anim::INSTANT).is_certified_vertical_native());
     assert!(!native.hold(Duration::from_millis(300)).is_certified_vertical_native());
     assert!(
@@ -663,7 +667,7 @@ fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
     );
 
     // 1. Native vertical PoseOnly + min_thumb_ratio(0.35): effective min_thumb matches full-frame
-    //    bar geometry and vertical_thumb_metrics.
+    //    bar geometry and vertical_thumb_metrics (captured inside the runtime's companion scope).
     let (vp_w, vp_h) = (280.0f32, 200.0f32);
     let target_px = [280u32, 200u32];
     let ratio_style = native.always_visible().min_thumb_ratio(0.35);
@@ -683,10 +687,12 @@ fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
         (find_rect(&rt, "thumb")[3] - expected_drawn_h).abs() < 1e-3,
         "ratio thumb height matches expected {expected_drawn_h}"
     );
-    let metrics = super::pose_chrome::driver(kept("#0/html-scroller-scroll-area"), false)
-        .vertical_thumb_metrics(0.0)
-        .expect("vertical_thumb_metrics");
+    let bar = rt.state.bar.borrow().clone().expect("bar captured inside runtime companion scope");
+    let driver = super::pose_chrome::driver(bar, false);
+    let metrics = driver.vertical_thumb_metrics(0.0).expect("vertical_thumb_metrics");
     assert!((metrics.0 - expected_min_thumb).abs() < 1e-3, "vertical_thumb_metrics uses min_thumb_for(track_len)");
+    let snap = driver.snapshot_vertical_native(0.0).expect("snapshot_vertical_native");
+    assert!((snap.spec.min_thumb - expected_min_thumb).abs() < 1e-3, "snapshot uses min_thumb_for(track_len)");
 
     let mut ref_rt = Runtime::new(
         NativeHtmlState::new(ratio_style, Direction::Ltr, false),

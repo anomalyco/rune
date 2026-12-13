@@ -526,31 +526,46 @@ fn hold_fade_and_min_thumb_ratio_builders_sanitize_and_resolve_timings() {
     }
 
     assert!((base.fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE)).track.fade_tail() - 0.20).abs() < 1e-6);
-    assert!(
-        (base.fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE).delay(0.10)).track.fade_tail() - 0.30).abs() < 1e-6
-    );
-    assert!((base.fade(Anim::INSTANT, Anim::INSTANT.delay(0.15)).track.fade_tail() - 0.15).abs() < 1e-6);
-    assert!(
-        (base.fade(Anim::INSTANT, Anim::new(Curve::Spring(Spring::NONE)).delay(0.15)).track.fade_tail() - 0.15).abs()
-            < 1e-6
-    );
+    // Positive leave delay folds into effective_hold() (order-independent with `.hold()`) and
+    // clears leave.delay so Live::pulse and fade_tail() stay 100% aligned.
+    let delayed_leave = base
+        .hold(Duration::from_millis(200))
+        .fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE).delay(0.10));
+    assert_eq!(delayed_leave.track.leave.delay, 0.0);
+    assert!((delayed_leave.track.effective_hold().as_secs_f64() - 0.30).abs() < 1e-5);
+    assert!((delayed_leave.track.fade_tail() - 0.20).abs() < 1e-6);
+    let reversed_order = base
+        .fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE).delay(0.10))
+        .hold(Duration::from_millis(200));
+    assert_eq!(reversed_order.track.effective_hold(), delayed_leave.track.effective_hold());
+
+    let delayed_instant = base.hold(Duration::ZERO).fade(Anim::INSTANT, Anim::INSTANT.delay(0.15));
+    assert!((delayed_instant.track.effective_hold().as_secs_f64() - 0.15).abs() < 1e-5);
+    assert_eq!(delayed_instant.track.fade_tail(), 0.0);
+    let delayed_spring_none =
+        base.hold(Duration::ZERO).fade(Anim::INSTANT, Anim::new(Curve::Spring(Spring::NONE)).delay(0.15));
+    assert!((delayed_spring_none.track.effective_hold().as_secs_f64() - 0.15).abs() < 1e-5);
+    assert_eq!(delayed_spring_none.track.fade_tail(), 0.0);
+
     assert_eq!(base.fade(Anim::INSTANT, Spring::new(0.14, 0.0)).track.fade_tail(), FADE_TAIL);
     assert_eq!(base.fade(Anim::INSTANT, Spring::new(0.28, 0.0)).track.fade_tail(), FADE_TAIL);
     assert!((base.fade(Anim::INSTANT, Spring::new(0.50, 0.0)).track.fade_tail() - 0.625).abs() < 1e-6);
-    assert!((base.fade(Anim::INSTANT, Curve::Decay(Decay { rate: 4.0 })).track.fade_tail() - 1.0).abs() < 1e-6);
-    assert!(
-        (base.fade(Anim::INSTANT, Curve::Decay(Decay { rate: 0.0 })).track.fade_tail() - 4.0 / f64::from(1e-3_f32))
-            .abs()
-            < 1e-3
-    );
 
-    // `reveal_hit_delay()` caps at REVEAL_HIT_DELAY and tracks shorter enter curves + delays.
+    // Non-converging `Curve::Decay` normalizes to `Curve::Instant` for both enter and leave.
+    let decayed = base.fade(Curve::Decay(Decay::IOS_NORMAL), Curve::Decay(Decay { rate: 4.0 }));
+    assert_eq!(decayed.track.enter.curve, Curve::Instant);
+    assert_eq!(decayed.track.leave.curve, Curve::Instant);
+    assert_eq!(decayed.track.fade_tail(), 0.0);
+    assert_eq!(decayed.reveal_hit_delay(), 0.0);
+
+    // `reveal_hit_delay()` caps at REVEAL_HIT_DELAY, tracks shorter enter curves, and strips enter delay.
     assert!((base.fade(Curve::tween(0.06, Easing::Linear), Anim::INSTANT).reveal_hit_delay() - 0.06).abs() < 1e-6);
     assert_eq!(base.fade(Curve::tween(0.25, Easing::EASE), Anim::INSTANT).reveal_hit_delay(), REVEAL_HIT_DELAY);
-    assert!((base.fade(Anim::INSTANT.delay(0.05), Anim::INSTANT).reveal_hit_delay() - 0.05).abs() < 1e-6);
-    assert_eq!(base.fade(Anim::INSTANT.delay(0.30), Anim::INSTANT).reveal_hit_delay(), REVEAL_HIT_DELAY);
+    let delayed_enter = base.fade(Anim::INSTANT.delay(0.05), Anim::INSTANT);
+    assert_eq!(delayed_enter.track.enter.delay, 0.0);
+    assert_eq!(delayed_enter.reveal_hit_delay(), 0.0);
     assert!(
-        (base.fade(Curve::tween(0.04, Easing::Linear).delay(0.05), Anim::INSTANT).reveal_hit_delay() - 0.09).abs()
+        (base.fade(Curve::tween(0.04, Easing::Linear).delay(0.05), Anim::INSTANT).reveal_hit_delay() - 0.04).abs()
             < 1e-6
     );
     assert!((base.fade(Spring::new(0.08, 0.0), Anim::INSTANT).reveal_hit_delay() - 0.08).abs() < 1e-6);

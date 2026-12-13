@@ -830,4 +830,41 @@ fn custom_hold_and_fade_drive_overlay_runtime_lifecycle() {
     assert!(mid > 0.05 && mid < 0.95, "mid-250 ms linear fade-out: {mid}");
     frames(&mut rt_long, 24); // +400 ms -> 1700 ms total: fade complete
     assert_eq!(opacity(&rt_long, "scroll-bar"), 0.0, "fade-out completes at 0.0");
+
+    // 3. `Curve::Decay` on enter and leave normalizes to instant instead of leaving the bar stuck
+    //    at 0.0 or permanently visible at 1.0.
+    let decay_style = ScrollBarStyle::from_kit(&k)
+        .hold(Duration::from_millis(200))
+        .fade(Curve::Decay(rune::Decay::IOS_NORMAL), Curve::Decay(rune::Decay::IOS_FAST));
+    let mut rt_decay = rune::Runtime::new(decay_style, styled_pane, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt_decay.frame(0.0);
+    rt_decay.wheel_event(
+        WheelEvent::new(0.0, -40.0).at(100.0, 50.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    rt_decay.frame(1.0 / 60.0);
+    assert_eq!(opacity(&rt_decay, "scroll-bar"), 1.0, "normalized decay enter reveals immediately");
+    frames(&mut rt_decay, 16); // +267 ms: past 200 ms hold
+    assert_eq!(opacity(&rt_decay, "scroll-bar"), 0.0, "normalized decay leave never leaves bar stuck visible");
+
+    // 4. Delayed enter is stripped (so pulse reveal is never cancelled) and positive leave delay
+    //    extends the effective hold window to match Live::pulse 1:1.
+    use rune::AnimExt as _;
+    let delayed = ScrollBarStyle::from_kit(&k)
+        .hold(Duration::from_millis(200))
+        .fade(Curve::tween(0.05, Easing::Linear).delay(0.25), Curve::tween(0.15, Easing::Linear).delay(0.20));
+    let mut rt_delayed = rune::Runtime::new(delayed, styled_pane, (200.0, 100.0), rune::Env::new(true, 1.0));
+    rt_delayed.frame(0.0);
+    rt_delayed.wheel_event(
+        WheelEvent::new(0.0, -40.0).at(100.0, 50.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    rt_delayed.frame(1.0 / 60.0);
+    frames(&mut rt_delayed, 6); // +100 ms: enter (50 ms) succeeded, not cancelled by pulse
+    assert!(opacity(&rt_delayed, "scroll-bar") > 0.99, "stripped enter delay still reveals on pulse");
+    frames(&mut rt_delayed, 12); // +200 ms -> 300 ms total: inside 200 ms hold + 200 ms leave delay
+    assert!(opacity(&rt_delayed, "scroll-bar") > 0.99, "leave delay extends effective hold window to 400 ms");
+    frames(&mut rt_delayed, 11); // +183 ms -> ~483 ms total: ~83 ms into 150 ms linear leave fade
+    let mid_d = opacity(&rt_delayed, "scroll-bar");
+    assert!(mid_d > 0.05 && mid_d < 0.95, "mid-150 ms fade after 400 ms effective hold: {mid_d}");
+    frames(&mut rt_delayed, 12); // +200 ms -> ~683 ms total: fade complete
+    assert_eq!(opacity(&rt_delayed, "scroll-bar"), 0.0, "delayed leave finishes cleanly at 0.0");
 }

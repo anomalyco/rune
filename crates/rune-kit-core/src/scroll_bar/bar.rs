@@ -446,7 +446,7 @@ impl Bar {
             revealed: self.revealed(),
             area_reveals: t.area_reveals,
             now: self.last_now.get(),
-            hold: t.hold,
+            hold: t.effective_hold(),
             fade_tail: t.fade_tail(),
         });
     }
@@ -751,7 +751,7 @@ impl Bar {
             pressed: self.pressed(),
             revealed: self.revealed(),
             now,
-            hold: t.hold,
+            hold: t.effective_hold(),
             fade_tail: t.fade_tail(),
         }));
         self.place_slot(top, h, glides, cut);
