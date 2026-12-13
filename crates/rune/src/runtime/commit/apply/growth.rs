@@ -216,8 +216,17 @@ impl RuntimeCore {
                 if existed && (!cut || live) && !nodes[j].virtual_mount() { GrowTrack::settled(0.0).with_duration(duration) } else { GrowTrack::settled(h) }
             });
             g.set_kind(streaming, whole, glide);
-            let snap_change = ((instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
-            if tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || row_reading {
+            // Keep an active fold gliding across unprompted background updates and detached-scroll
+            // virtual remounts (`row_reading`), while explicit `Commit::Instant`, `Commit::Settle`,
+            // window resizes, concealing, and `reduced_motion` still snap immediately.
+            let active_fold = g.glide().is_some() && g.moving();
+            let row_instant = if active_fold {
+                (tx.commit.snaps() && tx.commit != Commit::Unprompted) || first || concealing || nodes[c].instant_changes()
+            } else {
+                instant
+            };
+            let snap_change = ((row_instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
+            if tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || (row_reading && !active_fold) {
                 *g = g.restarted(h);
                 g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
                 stack.pending_heights.remove(&id);
