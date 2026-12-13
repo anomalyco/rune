@@ -645,8 +645,9 @@ impl Tx {
 
     /// The key of the window this handler or hook is running in: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`Cx::window_key`](crate::Cx::window_key) and
     /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///

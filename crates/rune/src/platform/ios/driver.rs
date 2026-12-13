@@ -125,6 +125,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_close = app.on_close;
         let on_quit = app.on_quit;
         let on_edr_headroom = app.on_edr_headroom;
+        let window_key = app.primary_window_key().to_owned();
         let inspect_socket = app.inspect_socket.take();
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         let inspect_deny_input = app.window_options.is_inspect_input_denied();
@@ -152,7 +153,7 @@ impl<S: 'static> BoxedApp<S> {
             on_close,
             on_quit,
             on_edr_headroom,
-            handle: { let h = WindowHandle::new("main"); h.seed_system_chrome(system_chrome); h },
+            handle: { let h = WindowHandle::new(&window_key); h.seed_system_chrome(system_chrome); h },
             handle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             system_chrome,
             pending_system_chrome: None,

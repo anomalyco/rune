@@ -32,6 +32,7 @@ pub(super) type StartFn = Box<dyn FnOnce(Vec<Vec<u8>>, (f32, f32), Env, Waker, W
 pub(super) struct PendingApp {
     pub(super) title: &'static str,
     pub(super) size: (f32, f32),
+    pub(super) window_key: String,
     pub(super) canvas_id: Option<String>,
     pub(super) embedded: bool,
     pub(super) document: bool,
@@ -508,6 +509,7 @@ impl<S: 'static> TypedWebApp<S> {
         let embedded = app.web_inline() && !document;
         let title = app.spec.title;
         let size = app.spec.size;
+        let window_key = app.primary_window_key().to_owned();
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
         let transparent = app.window_options.transparent;
@@ -539,7 +541,7 @@ impl<S: 'static> TypedWebApp<S> {
         let restore_key = dev_state_key.clone();
         let start = Self::build_start(
             app,
-            Some("main".into()),
+            Some(window_key.clone()),
             automation,
             keep_awake,
             #[cfg(debug_assertions)]
@@ -548,6 +550,7 @@ impl<S: 'static> TypedWebApp<S> {
         Ok(PendingApp {
             title,
             size,
+            window_key,
             canvas_id,
             embedded,
             document,

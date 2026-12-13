@@ -210,6 +210,7 @@ pub(super) async fn load_eager_fonts(
     share: bool,
     generation: u64,
     quitting: &AtomicBool,
+    window_key: Option<&str>,
 ) -> Option<Vec<Vec<u8>>> {
     let total = fonts.len();
     let mut loaded = Vec::with_capacity(total);
@@ -232,7 +233,7 @@ pub(super) async fn load_eager_fonts(
         match fetched {
             Ok(bytes) => {
                 let raw = js_sys::Uint8Array::new(&bytes).to_vec();
-                if let Some(decoded) = decode_fetched_font_keep_wire(&url, raw, None) {
+                if let Some(decoded) = decode_fetched_font_keep_wire(&url, raw, window_key) {
                     if quitting.load(Ordering::Acquire) {
                         clear_eager_batch(generation);
                         return None;
@@ -258,7 +259,7 @@ pub(super) async fn load_eager_fonts(
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
                     rune_core::diagnostic::DiagnosticSeverity::Degraded,
                     rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
-                    None,
+                    window_key,
                     format!("font {url} did not load: {e:?}"),
                 );
             }

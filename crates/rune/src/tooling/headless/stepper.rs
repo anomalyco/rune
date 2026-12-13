@@ -51,6 +51,7 @@ pub struct HeadlessStepper<S: 'static> {
     comp: Option<Box<dyn Compositor<S>>>,
     #[allow(clippy::type_complexity)]
     settle_ready: Option<(Duration, Box<dyn FnMut(&S) -> bool>)>,
+    window_key: String,
     on_ready: Option<crate::app::OnWindow>,
     reports: FrameReports,
     observability: HostObservability,
@@ -192,6 +193,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let frame_sink = app.frame_sink.take();
         let comp = app.compositor.take();
         let settle_ready = app.settle_ready.take();
+        let window_key = app.primary_window_key().to_owned();
         let on_ready = if config.run_on_ready { app.on_ready.take() } else { None };
         let on_frame_encoded = app.on_frame_encoded.take();
         let mut user_obs = app.observability.take();
@@ -209,12 +211,12 @@ impl<S: 'static> HeadlessStepper<S> {
                 }
             }),
         });
-        let observability = new_host_observability(user_obs, Some("main"));
+        let observability = new_host_observability(user_obs, Some(&window_key));
         let mut reports = FrameReports::with_observability(
             on_frame_encoded,
             observability.wants_stages(),
             observability.observation_slot(),
-            Some("main"),
+            Some(&window_key),
         );
         reports.set_refresh(Some(config.fps));
 
@@ -235,7 +237,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let target_format = plan.render_format;
         let srgb_blend = plan.srgb_blend;
         let hdr_encode = plan.needs_hdr_pass;
-        rt.core_mut().set_window_key(Some("main"));
+        rt.core_mut().set_window_key(Some(&window_key));
         rt.core_mut().headless_chrome(chrome, titlebar, borderless);
         rt.core_mut().transparent = transparent;
         rt.core_mut().host.set_fit_height(fit_height);
@@ -269,7 +271,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let prev_layer_allocations = renderer.layer_stats().allocations;
 
         Ok(Self {
-            rt, shared, wake, comp, settle_ready, on_ready, reports, observability, stage_acc,
+            rt, shared, wake, comp, settle_ready, window_key, on_ready, reports, observability, stage_acc,
             gpu, renderer, target, alpha,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_timer,

@@ -270,6 +270,25 @@ impl<S: 'static> SharedIslandRuntime<S> {
         }
     }
 
+    /// Builds a sibling island runtime and its [`crate::frame::stage::HostObservability`], scoping
+    /// startup text setup under `island`'s stage hooks (`seq == None`, `window == Some(canvas_id)`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn start_sibling(
+        state: Rc<SharedStateCell<S>>, defaults: SharedIslandDefaults, island: &mut WebIsland<S>,
+        viewport: (f32, f32), env: Env, live_wake: Waker, redraw_key: Option<RedrawKey<S>>,
+    ) -> (Self, crate::frame::stage::HostObservability) {
+        let observability = crate::frame::stage::new_host_observability(
+            island.take_window_observability(),
+            Some(&island.canvas_id),
+        );
+        let sibling = {
+            let _startup = observability.scope_stages(None);
+            Self::new_sibling(state, defaults, island, viewport, env, live_wake)
+                .with_redraw_key(redraw_key)
+        };
+        (sibling, observability)
+    }
+
     /// Builds a sibling island runtime sharing this island's `Rc<SharedStateCell<S>>` with its
     /// own independent retained tree, layout, focus, scroll, and animation clock.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -777,6 +796,9 @@ impl<S: 'static> SharedIslandRuntime<S> {
 #[cfg(test)]
 #[path = "islands_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "islands/observability_tests.rs"]
+mod observability_tests;
 #[cfg(test)]
 #[path = "islands/redraw_tests.rs"]
 mod redraw_tests;

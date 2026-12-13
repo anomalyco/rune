@@ -725,7 +725,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         nv
     };
     let initial_chrome = app.current_system_chrome().to_packed_u16();
-    let inspect = inspect::IosInspectController::from_launch(app.take_inspect_socket(), &waker);
+    let inspect = inspect::IosInspectController::from_launch(app.as_mut(), &waker);
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
