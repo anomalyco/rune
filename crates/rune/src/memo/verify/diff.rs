@@ -304,6 +304,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         instant_motion,
         flight_fit,
         flight_in_place,
+        launch_fill,
         hold_landing,
         row_face,
         press_color,
@@ -454,6 +455,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && a.instant_motion == *instant_motion
         && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
+        && a.launch_fill == *launch_fill
         && a.hold_landing == *hold_landing
         && a.row_face == *row_face
         && a.press_color == *press_color

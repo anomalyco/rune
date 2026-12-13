@@ -1,0 +1,1 @@
+- Set `El::launch_fill(color)` on a keyed source to start the launched element at that colour as it flies over other content. Its fill eases to the destination's own colour and opacity.
