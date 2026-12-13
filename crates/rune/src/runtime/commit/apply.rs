@@ -328,7 +328,9 @@ impl RuntimeCore {
                 let enters_unseen = if !already_initial || (tracing && !first) { self.mounts_unseen(&nodes, &unseen, i) } else { false };
                 let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
-                if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
+                // An instant entrance can still need a frame spring to follow a moving sibling.
+                let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && nodes[i].in_flow();
+                if !join_edge && !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
                 {
                     apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
@@ -343,7 +345,7 @@ impl RuntimeCore {
                 if let Some(pid) = parent_id { spec = spec.parent(pid); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
-                if reflow && !was_present && !tx.relayout && !has_parent_virtual && nodes[i].in_flow() {
+                if join_edge {
                     scan::join_reflow_edge(&nodes, i, &mut self.scene);
                 }
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }

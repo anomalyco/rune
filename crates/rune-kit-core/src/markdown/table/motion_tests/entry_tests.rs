@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn a_new_card_row_clears_wrapped_text_on_an_animated_append() {
+    let k = Kit::neutral(true);
+    let mut rt = new_rt(
+        StreamDoc {
+            src: "| Item | Qty |\n|---|---:|\n| Box | 3 |\n| Red oak box | 2 |".into(),
+            style: MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false).text_width(600.0),
+            width: 600.0,
+            streaming: true,
+            streaming_motion: true,
+            scroll_wide: true,
+        },
+        2.0,
+    );
+    let old = by_suffix(&rt, "/r1/c0/#0").rect;
+    // The table suppresses entrances even when the surrounding update animates.
+    rt.update(|d, _| d.src.push_str("\n| Blue"));
+    for tick in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let prev = by_suffix(&rt, "/r1/c0/#0");
+        let next = by_suffix(&rt, "/r2/c0/#0");
+        if tick == 0 {
+            assert!(old[3] > 2.5 * prev.target[3], "fixture needs three lines");
+            assert!(old[2] < prev.rect[2] && prev.rect[2] < prev.target[2], "column snapped");
+        }
+        let bottom = prev.rect[1] + prev.text_size.unwrap()[1];
+        assert!(next.rect[1] >= bottom, "tick {tick}: next text at {} above {bottom}", next.rect[1]);
+    }
+}
+
+#[test]
 fn aligned_cell_keeps_wrapping_when_the_stream_ends_mid_spring() {
     let dt = 1.0 / 120.0;
     let mut rt = new_rt(

@@ -1,0 +1,1 @@
+- Streaming Markdown tables keep new rows below wrapped text while the column widens, even when the row appears without an entrance animation.
