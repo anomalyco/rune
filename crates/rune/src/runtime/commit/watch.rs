@@ -26,9 +26,9 @@ impl CommitState {
         self.commit_why = 0;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "frame-profile"))]
     #[inline]
-    pub(in crate::runtime) fn commit_why(&self) -> u16 {
+    pub(crate) fn commit_why(&self) -> u16 {
         self.commit_why
     }
 

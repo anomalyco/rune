@@ -76,6 +76,57 @@ fn skip_gpu_upfront_only_for_tree_runs_without_pixel_or_gpu_outputs() {
     assert!(!skip_gpu_upfront(&tree_only, false, false, false, true));
 }
 
+/// Profile and gate observe the same commit. Run in a child so the capture flags
+/// cannot leak into a concurrent test. A tap inside the quiet window must fail it.
+#[test]
+fn headless_gate_replays_timed_commits_inside_the_drain() {
+    const CHILD: &str = "RUNE_TEST_GATE_DRAIN_DIR";
+    if let Some(dir) = rune_core::env::var_os(CHILD) {
+        let dir = std::path::PathBuf::from(dir);
+        let script = dir.join("tap.json");
+        let tree = dir.join("tree.json");
+        std::fs::write(&script, r#"[{"t":0.05,"type":"tap","key":"switch"}]"#).unwrap();
+        let spec = AppSpec::new("gate-drain", (64.0, 64.0), || false, |on: &bool, _: &mut Cx<bool>| {
+            el().key("switch").size(48.0, 48.0)
+                .fill(if *on { Color::WHITE } else { Color::BLACK })
+                .on_press(|on: &mut bool| *on = true)
+        });
+        App::new(spec).args([
+            "--script", script.to_str().unwrap(), "--tree", tree.to_str().unwrap(),
+            "--fps", "60", "--frames", "6", "--scale", "1",
+        ].map(String::from)).try_run().unwrap();
+        return;
+    }
+
+    let dir = tmp_dir("timed-drain");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+        .env(CHILD, &dir)
+        .env("RUNE_MOTION_GATE", dir.join("gate"))
+        .env("RUNE_FRAME_LOG", dir.join("profile"))
+        .env("MOTION_GATE_REC", "1")
+        .env("MOTION_GATE_BUDGET_MS", "8.333")
+        .env("MOTION_GATE_DRAIN", "2:4")
+        .status().unwrap();
+    assert!(status.success());
+    let rec = crate::motion_gate::Recording::read_json(&mut std::fs::File::open(dir.join("gate.rec.json")).unwrap()).unwrap();
+    assert_eq!(rec.frame_cpu_ms.len(), 6);
+    assert!(rec.frame_cpu_ms.iter().all(|ms| ms.is_finite() && *ms >= 0.0));
+    assert_eq!(rec.frame_budget_ms, Some(8.333));
+    assert_eq!((rec.semantic_end, rec.drain_ticks), (Some(2), 4));
+    assert_ne!(rec.frame_meta[3].commit_why, 0, "tap commit missing from the gate");
+    #[cfg(feature = "frame-profile")]
+    {
+        let log = std::fs::read_to_string(dir.join("profile")).unwrap();
+        let row: Value = serde_json::from_str(log.lines().nth(3).unwrap()).unwrap();
+        assert_eq!(row["why"], serde_json::json!(crate::runtime::CommitWhy::names(rec.frame_meta[3].commit_why)));
+    }
+    let report = std::fs::read_to_string(dir.join("gate")).unwrap();
+    assert!(report.contains("wake-after-drain"), "{report}");
+    assert!(crate::motion_gate::check(&rec).iter().any(|f| f.kind == "wake-after-drain"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn tree_only_headless_run_skips_gpu_initialization_and_drives_script() {
     let _turn = headless_run::test_turn();

@@ -512,7 +512,8 @@ pub(super) fn run_headless_pool(
         write_strip(p, &sink.strip, sink.strip_size.unwrap_or(pixel_size), &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }
     clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at()).map_err(StartError::Headless)?;
-    if let (Some(g), Some(p)) = (state.gate.take(), &gate_out) {
+    if let (Some(mut g), Some(p)) = (state.gate.take(), &gate_out) {
+        record_gate_timing(&mut g.rec, &state.cpu_ms)?;
         crate::motion_gate::evidence("", &g.rec, Some(p.display().to_string()));
         // One growing buffer: each finding is written in place, not formatted into its own `String`.
         let mut text = String::new();
@@ -523,6 +524,31 @@ pub(super) fn run_headless_pool(
     }
 
     report_run_summary(&mut state, &mut pool, fps, frames, last_rendered, wall).map_err(StartError::CheckFailed)
+}
+
+/// Use the same elapsed UI samples as the headless report, before trace and
+/// motion analysis. Profile and shuttered captures both contribute one per tick.
+fn record_gate_timing(rec: &mut crate::motion_gate::Recording, elapsed: &[f64]) -> Result<(), StartError> {
+    if elapsed.len() != rec.frames {
+        return Err(StartError::Headless(format!(
+            "motion gate: {} timings for {} frames", elapsed.len(), rec.frames,
+        )));
+    }
+    rec.frame_cpu_ms = elapsed.iter().map(|&ms| ms as f32).collect();
+    if let Some(s) = rune_core::env::var("MOTION_GATE_BUDGET_MS") {
+        let ms = s.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| StartError::Headless("MOTION_GATE_BUDGET_MS expects positive milliseconds".into()))?;
+        rec.require_frame_budget(ms);
+    }
+    if let Some(s) = rune_core::env::var("MOTION_GATE_DRAIN") {
+        let (start, ticks) = s.split_once(':')
+            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+            .filter(|&(_, ticks)| ticks > 0)
+            .ok_or_else(|| StartError::Headless("MOTION_GATE_DRAIN expects start_frame:positive_ticks".into()))?;
+        rec.semantic_end = Some(start);
+        rec.drain_ticks = ticks;
+    }
+    Ok(())
 }
 
 #[cold]

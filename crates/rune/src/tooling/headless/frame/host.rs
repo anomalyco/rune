@@ -385,7 +385,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 events: self.fp_events,
                 allocations: procwatch::alloc::thread_allocations() - self.fp_alloc0,
                 commits: rt.stats.commits - self.fp_commits0,
-                why: rt.take_commit_why(),
+                // The gate reads and clears the same reasons after the profile.
+                why: if s.gate.is_some() { rt.commit.commit_why() } else { rt.take_commit_why() },
                 shaped: rt.stats.shaped,
                 animating: info.animating,
                 cpu_ms,
