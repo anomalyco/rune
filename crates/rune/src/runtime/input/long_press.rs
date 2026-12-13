@@ -1,5 +1,6 @@
 //! First-class long-press gesture lifecycle (`El::on_long_press`, `El::on_long_press_drag`,
-//! `El::long_press_delay`), decoupled from `on_secondary_press` and in-app payload drags.
+//! `El::long_press_delay`, `El::long_press_pointer_kinds`), decoupled from `on_secondary_press`
+//! and in-app payload drags.
 //!
 //! All timing runs on Rune's runtime clock (`now_clock()` / `self.clock` exposed through
 //! `poll_wake_deadline` -> `Runtime::next_wake()`) with zero `Instant::now` calls. Touch holds
@@ -21,7 +22,7 @@ struct ArmedMouse {
     slop: Option<f32>,
     press_mods: crate::Mods,
     activation: Option<crate::PressActivation>,
-    telemetry: Option<crate::el::PointerTelemetry>,
+    telemetry: crate::el::PointerTelemetry,
 }
 
 struct ArmedTouch {
@@ -176,9 +177,16 @@ fn is_strict_descendant(child: &str, ancestor: &str) -> bool {
 
 impl RuntimeCore {
     #[inline]
-    fn live_long_press_index(&self, path: &str) -> Option<usize> {
+    fn live_long_press_index(&self, path: &str, kind: crate::PointerKind) -> Option<usize> {
         let i = self.live_index(path)?;
-        (self.allowed(i) && !self.node_disabled(i) && self.tree.nodes[i].handlers.has_long_press()).then_some(i)
+        (self.allowed(i)
+            && !self.node_disabled(i)
+            && self.tree.nodes[i]
+                .handlers
+                .long_press
+                .as_deref()
+                .is_some_and(|s| s.has_handler() && s.allows_pointer_kind(kind)))
+        .then_some(i)
     }
 
     #[inline]
@@ -192,7 +200,16 @@ impl RuntimeCore {
 
     /// Innermost live, allowed, enabled node on the hit chain at `(x, y)` that declares
     /// `El::on_long_press` or `El::on_long_press_drag`, plus its optional per-element delay override.
-    pub(super) fn long_press_target(&self, x: f32, y: f32) -> Option<(String, Option<f64>)> {
+    ///
+    /// Stops at the innermost live, enabled long-press handler even when `kind` is excluded by its
+    /// `El::long_press_pointer_kinds` mask, returning `None` without bubbling to ancestor
+    /// long-press handlers so a disallowed pointer kind stays an ordinary click or drag.
+    pub(super) fn long_press_target(
+        &self,
+        x: f32,
+        y: f32,
+        kind: crate::PointerKind,
+    ) -> Option<(String, Option<f64>)> {
         if self.modal_blocking_point(x, y).is_some() {
             return None;
         }
@@ -207,7 +224,7 @@ impl RuntimeCore {
                 && spec.has_handler()
                 && !self.node_disabled(i)
             {
-                return Some((n.path.to_string(), spec.delay));
+                return spec.allows_pointer_kind(kind).then(|| (n.path.to_string(), spec.delay));
             }
             at = n.parent();
         }
@@ -217,7 +234,8 @@ impl RuntimeCore {
     /// Whether a `Mode::Pending` touch at `(x, y)` should arm the hold timer: an explicit
     /// long-press target always arms even on `on_drag` elements without `on_secondary_press`.
     pub(super) fn touch_should_arm_hold(&self, x: f32, y: f32) -> bool {
-        self.long_press_target(x, y).is_some() || !self.press_suppresses_hold()
+        self.long_press_target(x, y, crate::PointerKind::Touch).is_some()
+            || !self.press_suppresses_hold()
     }
 
     /// Updates touch long-press state on `touch_down` and builds the [`HoldEvent`] for `step_hold`.
@@ -238,7 +256,10 @@ impl RuntimeCore {
         }
         let mut effective_policy = policy;
         let mut delay = self.touch_long_press();
-        if allow_long_press && let Some((path, custom_delay)) = self.long_press_target(origin.0, origin.1) {
+        if allow_long_press
+            && let Some((path, custom_delay)) =
+                self.long_press_target(origin.0, origin.1, crate::PointerKind::Touch)
+        {
             let inner_payload = self
                 .pointer
                 .app_drag
@@ -278,6 +299,7 @@ impl RuntimeCore {
                 &armed.path,
                 pos,
                 true,
+                crate::PointerKind::Touch,
                 self.pointer.touch.down_mods,
                 None,
                 Some((armed.down_time, armed.down_clock)),
@@ -304,7 +326,12 @@ impl RuntimeCore {
         if self.pointer_position_locked() {
             return;
         }
-        let Some((path, custom_delay)) = self.long_press_target(origin.0, origin.1) else { return };
+        let telemetry = self.pointer.current_telemetry_with_touch(false);
+        let Some((path, custom_delay)) =
+            self.long_press_target(origin.0, origin.1, telemetry.kind)
+        else {
+            return;
+        };
         let delay = custom_delay.unwrap_or_else(|| self.touch_long_press());
         let slop = self.live(&path).and_then(|i| self.tree.nodes[i].handlers.click_slop);
         self.pointer.long_press.mouse_armed = Some(ArmedMouse {
@@ -315,20 +342,27 @@ impl RuntimeCore {
             slop,
             press_mods: self.kbd.held_mods,
             activation,
-            telemetry: self.scoped_pointer_telemetry(),
+            telemetry,
         });
     }
 
     /// Tracks pointer drift for an armed mouse/pen hold, cancelling permanently past the element's
     /// `El::click_slop` (or `CLICK_SLOP` when unset).
+    ///
+    /// Preserves the originating pointer kind and `pointer_id` via `drag_telemetry` so a stray
+    /// mouse move or second pointer within slop never overwrites an armed pen hold's telemetry.
     pub(super) fn step_mouse_long_press_move(&mut self, x: f32, y: f32) {
-        let telemetry = self.scoped_pointer_telemetry();
+        let Some(prev) = self.pointer.long_press.mouse_armed.as_ref().map(|a| a.telemetry) else {
+            return;
+        };
+        let mut telemetry = self.pointer.drag_telemetry(prev);
+        if telemetry.id == 0 {
+            telemetry.id = prev.id;
+        }
         let Some(armed) = self.pointer.long_press.mouse_armed.as_mut() else { return };
         if press_run::within_drag_slop_of(armed.origin, (x, y), false, armed.slop) {
             armed.pos = (x, y);
-            if let Some(telemetry) = telemetry {
-                armed.telemetry = Some(telemetry);
-            }
+            armed.telemetry = telemetry;
         } else {
             self.pointer.long_press.mouse_armed = None;
         }
@@ -340,21 +374,17 @@ impl RuntimeCore {
             return;
         }
         let Some(armed) = self.pointer.long_press.mouse_armed.take() else { return };
-        let fire = |rt: &mut Self| {
+        self.with_pointer_telemetry(armed.telemetry, |rt| {
             let _ = rt.fire_long_press_target(
                 &armed.path,
                 armed.pos,
                 false,
+                armed.telemetry.kind,
                 armed.press_mods,
                 armed.activation,
                 None,
             );
-        };
-        if let Some(telemetry) = armed.telemetry {
-            self.with_pointer_telemetry(telemetry, fire);
-        } else {
-            fire(self);
-        }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -407,16 +437,18 @@ impl RuntimeCore {
     /// Fires `on_long_press` and/or begins `on_long_press_drag` on `path`. Returns `Some(true)` if
     /// an `on_long_press_drag` stream started, `Some(false)` if only `on_long_press` fired, or
     /// `None` if `path` is no longer a live, enabled long-press target.
+    #[allow(clippy::too_many_arguments)]
     fn fire_long_press_target(
         &mut self,
         path: &str,
         pos: (f32, f32),
         touch: bool,
+        kind: crate::PointerKind,
         press_mods: crate::Mods,
         activation: Option<crate::PressActivation>,
         touch_anchor: Option<(f64, f64)>,
     ) -> Option<bool> {
-        let i = self.live_long_press_index(path)?;
+        let i = self.live_long_press_index(path, kind)?;
         let spec = self.tree.nodes[i].handlers.long_press.as_deref()?;
         let has_press = spec.on_press.is_some();
         let drag_handler = spec.on_drag.clone();
@@ -654,17 +686,23 @@ impl RuntimeCore {
     }
 
     /// After a commit: disarms any armed hold whose element left, started exiting, turned
-    /// inert/disabled, or dropped its long-press handlers; cancels an active `on_long_press_drag`
-    /// under the same conditions or refreshes its fallback handler when still live.
+    /// inert/disabled, dropped its long-press handlers, or narrowed `long_press_pointer_kinds` to
+    /// exclude the held pointer; cancels an active `on_long_press_drag` under the same liveness
+    /// conditions or refreshes its fallback handler when still live.
     pub(in crate::runtime) fn sync_long_press(&mut self) {
-        if let Some(path) = self.pointer.long_press.mouse_armed.as_ref().map(|a| a.path.clone())
-            && self.live_long_press_index(&path).is_none()
+        if let Some((path, kind)) = self
+            .pointer
+            .long_press
+            .mouse_armed
+            .as_ref()
+            .map(|a| (a.path.clone(), a.telemetry.kind))
+            && self.live_long_press_index(&path, kind).is_none()
         {
             self.pointer.long_press.disarm_mouse();
         }
         if let Some((path, owns_timer)) =
             self.pointer.long_press.touch_armed.as_ref().map(|a| (a.path.clone(), a.owns_timer))
-            && self.live_long_press_index(&path).is_none()
+            && self.live_long_press_index(&path, crate::PointerKind::Touch).is_none()
         {
             self.pointer.long_press.disarm_touch();
             if owns_timer {
@@ -686,7 +724,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn run_long_press(&mut self, app: &mut dyn AppDriver, path: String, point: PointerEvent, one: &mut Tx) -> bool {
-        let Some(i) = self.live_long_press_index(&path) else { return false };
+        let Some(i) = self.live_long_press_index(&path, point.pointer_kind()) else { return false };
         let Some(f) = self.tree.nodes[i].handlers.long_press.as_deref().and_then(|s| s.on_press.clone()) else {
             return false;
         };
@@ -726,3 +764,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "long_press_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "long_press_pointer_kinds_tests.rs"]
+mod pointer_kinds_tests;
