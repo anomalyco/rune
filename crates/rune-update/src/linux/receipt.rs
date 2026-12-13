@@ -91,10 +91,15 @@ pub struct InstalledLinux {
     pub ino: u64,
 }
 
-#[derive(Deserialize, Serialize)]
-struct ApplyError {
-    version: String,
-    message: String,
+/// Persisted `apply-error.json` receipt (`v1 <-> v2` backward-compatible).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ApplyFailure {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub kind: crate::store::ApplyFailureKind,
+    pub message: String,
 }
 
 pub fn file_id(path: &Path) -> Option<(u64, u64)> {
@@ -481,22 +486,30 @@ pub fn sync_installed_receipt(
     if let Some(r) = read_installed_receipt(updates) {
         if file_id(placed) == Some((r.dev, r.ino)) {
             if r.version == running_version {
-                if let Ok(mut data) = store.load() {
-                    let already_matches = data.installed_release.as_ref().is_some_and(|cur| {
-                        cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
-                    });
-                    if !already_matches {
-                        data.installed_release = Some(InstalledRelease {
-                            version: r.version,
-                            sha256: r.sha256,
-                            sequence: data
-                                .installed_release
-                                .as_ref()
-                                .and_then(|prev| prev.sequence),
+                let ver = r.version.clone();
+                let sha = r.sha256.clone();
+                store
+                    .modify(&mut |data| {
+                        let already_matches = data.installed_release.as_ref().is_some_and(|cur| {
+                            cur.version == ver && cur.sha256.eq_ignore_ascii_case(&sha)
                         });
-                        store.save(&data).ok();
-                    }
-                }
+                        let cleared = if !already_matches {
+                            data.installed_release = Some(InstalledRelease {
+                                version: ver.clone(),
+                                sha256: sha.clone(),
+                                sequence: data
+                                    .installed_release
+                                    .as_ref()
+                                    .and_then(|prev| prev.sequence),
+                            });
+                            data.clear_failed_apply_on_install();
+                            true
+                        } else {
+                            data.clear_failed_apply_if_succeeded(running_version)
+                        };
+                        !already_matches || cleared
+                    })
+                    .ok();
                 return;
             }
         } else {
@@ -505,22 +518,46 @@ pub fn sync_installed_receipt(
             cleared_receipt = Some(r);
         }
     }
-    if let Ok(mut data) = store.load()
-        && data.installed_release.as_ref().is_some_and(|cur| {
-            cur.version != running_version
-                || cleared_receipt.as_ref().is_some_and(|r| {
-                    cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
-                })
+    store
+        .modify(&mut |data| {
+            let stale = data.installed_release.as_ref().is_some_and(|cur| {
+                cur.version != running_version
+                    || cleared_receipt.as_ref().is_some_and(|r| {
+                        cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
+                    })
+            });
+            if stale {
+                data.installed_release = None;
+            }
+            stale
         })
-    {
-        data.installed_release = None;
-        store.save(&data).ok();
-    }
+        .ok();
 }
 
 pub fn record_apply_failure(updates: &Path, version: &str, message: &str) {
-    let Ok(json) = serde_json::to_vec(&ApplyError {
+    record_apply_failure_classified(
+        updates,
+        version,
+        None,
+        crate::store::ApplyFailureKind::MechanismBlocked,
+        message,
+    );
+}
+
+pub fn record_apply_failure_classified(
+    updates: &Path,
+    version: &str,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    message: &str,
+) {
+    let Ok(json) = serde_json::to_vec(&ApplyFailure {
         version: version.to_owned(),
+        digest: digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        kind,
         message: message.to_owned(),
     }) else {
         return;
@@ -532,12 +569,32 @@ pub fn clear_apply_failure(updates: &Path) {
     fs::remove_file(updates.join(APPLY_ERROR_RECEIPT)).ok();
 }
 
-pub fn take_apply_failure(updates: &Path) -> Option<String> {
+pub fn peek_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
+    let text = fs::read_to_string(updates.join(APPLY_ERROR_RECEIPT)).ok()?;
+    let r: ApplyFailure = serde_json::from_str(&text).ok()?;
+    Some(crate::platform::LastApplyFailure {
+        message: format!("Could not install {}: {}", r.version, r.message),
+        version: r.version,
+        digest: r.digest.filter(|d| !d.is_empty()),
+        kind: r.kind,
+    })
+}
+
+pub fn take_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
     let path = updates.join(APPLY_ERROR_RECEIPT);
     let text = fs::read_to_string(&path).ok()?;
     fs::remove_file(&path).ok();
-    let r: ApplyError = serde_json::from_str(&text).ok()?;
-    Some(format!("Could not install {}: {}", r.version, r.message))
+    let r: ApplyFailure = serde_json::from_str(&text).ok()?;
+    Some(crate::platform::LastApplyFailure {
+        message: format!("Could not install {}: {}", r.version, r.message),
+        version: r.version,
+        digest: r.digest.filter(|d| !d.is_empty()),
+        kind: r.kind,
+    })
+}
+
+pub fn take_apply_failure(updates: &Path) -> Option<String> {
+    take_apply_failure_info(updates).map(|f| f.message)
 }
 
 /// Removes dead-PID `stage-*` and orphaned `ready-*` directories inside `stage_root` while

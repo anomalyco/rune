@@ -57,6 +57,10 @@ pub const RENAME_TRIES: u32 = 128;
 /// Number of initial fast 10 ms retries before switching to 250 ms backoff.
 pub const QUICK_TRIES: u32 = 50;
 
+/// Host hook invoked after a Windows update swap succeeds to refresh install metadata
+/// (Apps & features `DisplayVersion`, shortcuts, toast CLSIDs).
+pub type PostPublishRefreshFn = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
+
 /// Optional host configuration passed into [`run_apply_args`] or [`run_if_asked_with`].
 #[derive(Clone, Default)]
 pub struct SupervisorConfig {
@@ -68,6 +72,8 @@ pub struct SupervisorConfig {
     /// Optional isolated `HKCU` registry base key overriding `UNINSTALL_KEY` (used in tests).
     #[cfg(feature = "win-install")]
     pub registry_base: Option<String>,
+    /// Optional host callback overriding `win_install::refresh` after publish succeeds.
+    pub on_post_publish_refresh: Option<PostPublishRefreshFn>,
     /// Optional persistent store for receipt/sweep coordination.
     pub store: Option<Arc<dyn UpdateStore>>,
     /// Override exit-wait budget in milliseconds (`None` uses [`EXIT_WAIT_MS`] or `FaultPlan`).
@@ -162,6 +168,13 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
     };
 
     let old_dir = beside(&args.root, &format!("old-{}", std::process::id()));
+    use crate::store::ApplyFailureKind;
+    let digest = (!args.sha256.is_empty()).then_some(args.sha256.as_str());
+    let mut failure_kind = ApplyFailureKind::MechanismBlocked;
+    let record_fail = |kind: ApplyFailureKind, msg: &str| {
+        receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, msg);
+    };
+
     let mut state: HandoffState<SwapToken, Child, ReadyDirGuard> = HandoffState::Init;
     let mut event = HandoffEvent::Start {
         relaunch: args.relaunch,
@@ -179,6 +192,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                         "process {} did not exit; nothing changed",
                         args.wait
                     ));
+                    failure_kind = ApplyFailureKind::MechanismBlocked;
                     event = HandoffEvent::OldPidTimeout;
                 }
             }
@@ -195,6 +209,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     Err(e) => {
                         let reason = format!("staged bundle is unavailable: {e}");
                         log.line(&reason);
+                        failure_kind = ApplyFailureKind::MechanismBlocked;
                         event = HandoffEvent::PublishFailed {
                             reason,
                             status: PublishFailure::Unchanged,
@@ -214,6 +229,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                             let reason =
                                 "staged bundle could not be confirmed at install path".to_owned();
                             log.line(&reason);
+                            failure_kind = ApplyFailureKind::RollbackFailed;
                             event = HandoffEvent::PublishFailed {
                                 reason,
                                 status: PublishFailure::Unrestored,
@@ -230,6 +246,11 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     Err((e, status)) => {
                         let reason = format!("couldn't publish {}: {e}", args.version);
                         log.line(&reason);
+                        failure_kind = if status == PublishFailure::Unrestored {
+                            ApplyFailureKind::RollbackFailed
+                        } else {
+                            ApplyFailureKind::MechanismBlocked
+                        };
                         event = HandoffEvent::PublishFailed { reason, status };
                     }
                 }
@@ -245,11 +266,13 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     Err(reason) => {
                         drop(ready_guard);
                         log.line(&reason);
+                        failure_kind = ApplyFailureKind::MechanismBlocked;
                         event = HandoffEvent::SpawnFailed(reason);
                     }
                 },
                 Err(reason) => {
                     log.line(&reason);
+                    failure_kind = ApplyFailureKind::MechanismBlocked;
                     event = HandoffEvent::SpawnFailed(reason);
                 }
             },
@@ -271,6 +294,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                         log.line(&format!(
                             "replacement process failed before ready: {reason}"
                         ));
+                        failure_kind = ApplyFailureKind::ReplacementCrashed;
                         event = HandoffEvent::NewFailedBeforeReady(reason);
                     }
                 }
@@ -306,7 +330,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             }
             HandoffEffect::ReopenRestoredAndFail { swap, reason } => {
                 let _ = swap.mode;
-                receipt::record_apply_failure(&args.updates, &args.version, &reason);
+                record_fail(failure_kind, &reason);
                 if args.relaunch {
                     spawn_app(args, None, &log).ok();
                 }
@@ -319,7 +343,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             } => {
                 let _ = swap.mode;
                 let msg = format!("{reason}; rollback failed: {rollback_error}");
-                receipt::record_apply_failure(&args.updates, &args.version, &msg);
+                record_fail(ApplyFailureKind::RollbackFailed, &msg);
                 return 1;
             }
             HandoffEffect::FailBeforeSwap {
@@ -330,7 +354,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 if let Some(guard) = warm_guard.take() {
                     guard.finish();
                 }
-                receipt::record_apply_failure(&args.updates, &args.version, &reason);
+                record_fail(failure_kind, &reason);
                 if retire_stage {
                     retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
                 }
@@ -354,7 +378,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 return 0;
             }
             HandoffEffect::Unexpected { reason, .. } => {
-                receipt::record_apply_failure(&args.updates, &args.version, reason);
+                record_fail(ApplyFailureKind::MechanismBlocked, reason);
                 return 1;
             }
         }
@@ -388,6 +412,14 @@ fn finalize_cleanup(
 }
 
 fn refresh_uninstall_entry(args: &WindowsApplyArgs, cfg: &SupervisorConfig, log: &ApplyLog) {
+    if let Some(ref cb) = cfg.on_post_publish_refresh {
+        match cb(&args.root) {
+            Ok(true) => log.line("refreshed install metadata via host hook"),
+            Ok(false) => log.line("host refresh hook reported no-op"),
+            Err(e) => log.line(&format!("host refresh hook failed: {e}")),
+        }
+        return;
+    }
     #[cfg(feature = "win-install")]
     {
         #[cfg(any(test, feature = "test-hooks"))]

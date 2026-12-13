@@ -85,25 +85,40 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-/// Returns `true` only for explicit "KTM / TxF unsupported or disabled on this volume" errors.
+/// `ERROR_TRANSACTION_ALREADY_COMMITTED` (6705): indicates the transaction may already have
+/// committed; must NEVER trigger a `Mode::Plain` fallback.
+const ERROR_TRANSACTION_ALREADY_COMMITTED: u32 = 6705;
+
+/// Returns `true` for Win32 error codes indicating KTM / TxF is unsupported, disabled, or
+/// corrupt on the target volume (covering `6700..=6899` except `6705`
+/// `ERROR_TRANSACTION_ALREADY_COMMITTED`).
+pub fn tx_not_supported_code(code: u32) -> bool {
+    if code == ERROR_TRANSACTION_ALREADY_COMMITTED {
+        return false;
+    }
+    (6700..=6899).contains(&code)
+        || matches!(
+            code,
+            ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SUPPORTED
+                | ERROR_CALL_NOT_IMPLEMENTED
+                | ERROR_NOT_SUPPORTED_ON_DAX
+                | ERROR_TRANSACTIONMANAGER_NOT_FOUND
+                | ERROR_TRANSACTIONMANAGER_NOT_ONLINE
+                | ERROR_RM_NOT_ACTIVE
+                | ERROR_RM_DISCONNECTED
+                | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE
+                | ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED
+                | ERROR_TRANSACTED_MAPPING_UNSUPPORTED_REMOTE
+        )
+}
+
+/// Returns `true` only for explicit "KTM / TxF unsupported, disabled, or corrupt" errors.
 pub fn tx_not_supported(err: &io::Error) -> bool {
     let Some(code) = err.raw_os_error().and_then(|c| u32::try_from(c).ok()) else {
         return false;
     };
-    matches!(
-        code,
-        ERROR_INVALID_FUNCTION
-            | ERROR_NOT_SUPPORTED
-            | ERROR_CALL_NOT_IMPLEMENTED
-            | ERROR_NOT_SUPPORTED_ON_DAX
-            | ERROR_TRANSACTIONMANAGER_NOT_FOUND
-            | ERROR_TRANSACTIONMANAGER_NOT_ONLINE
-            | ERROR_RM_NOT_ACTIVE
-            | ERROR_RM_DISCONNECTED
-            | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE
-            | ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED
-            | ERROR_TRANSACTED_MAPPING_UNSUPPORTED_REMOTE
-    )
+    tx_not_supported_code(code)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -549,7 +564,7 @@ pub fn publish_dir(
     };
     if let Err(e) = tx.rename(root, previous) {
         drop(tx);
-        if tx_not_supported(&e) {
+        if tx_not_supported(&e) && root.exists() && stage.exists() {
             return publish_plain_with_status(root, stage, previous).map(|()| SwapMode::Plain);
         }
         return Err((e, PublishFailure::Unchanged));
@@ -564,7 +579,7 @@ pub fn publish_dir(
 }
 
 /// Retires `old` inside a KTM transaction, falling back to plain handle-bound deletion on
-/// volumes without TxF support.
+/// volumes without TxF support (never falling back after an ambiguous `CommitTransaction`).
 pub fn retire_dir(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
     let tx = match Transaction::begin() {
         Ok(tx) => tx,
@@ -575,7 +590,7 @@ pub fn retire_dir(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
     };
     if let Err(e) = unlink_node(Some(&tx), old, guard_exe) {
         drop(tx);
-        if tx_not_supported(&e) {
+        if tx_not_supported(&e) && old.exists() {
             return unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain);
         }
         return Err(e);
@@ -641,24 +656,33 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
             .label()
     } else {
         match Transaction::begin() {
-            Ok(tx) => match tx.rename(staged_path, live_path).and_then(|()| tx.commit()) {
-                Ok(()) => SwapMode::Transacted.label(),
-                Err(e) if tx_not_supported(&e) => {
-                    fs::rename(staged_path, live_path).map_err(|err| {
+            Ok(tx) => {
+                if let Err(e) = tx.rename(staged_path, live_path) {
+                    drop(tx);
+                    if tx_not_supported(&e) && staged_path.exists() && !live_path.exists() {
+                        fs::rename(staged_path, live_path).map_err(|err| {
+                            UpdateError::handoff(format!(
+                                "Windows fresh bundle placement into {} failed: {err}",
+                                live_path.display()
+                            ))
+                        })?;
+                        SwapMode::Plain.label()
+                    } else {
+                        return Err(UpdateError::handoff(format!(
+                            "Windows transacted bundle placement into {} failed: {e}",
+                            live_path.display()
+                        )));
+                    }
+                } else {
+                    tx.commit().map_err(|e| {
                         UpdateError::handoff(format!(
-                            "Windows fresh bundle placement into {} failed: {err}",
+                            "Windows transacted bundle commit into {} failed: {e}",
                             live_path.display()
                         ))
                     })?;
-                    SwapMode::Plain.label()
+                    SwapMode::Transacted.label()
                 }
-                Err(e) => {
-                    return Err(UpdateError::handoff(format!(
-                        "Windows transacted bundle placement into {} failed: {e}",
-                        live_path.display()
-                    )));
-                }
-            },
+            }
             Err(e) if tx_not_supported(&e) => {
                 fs::rename(staged_path, live_path).map_err(|err| {
                     UpdateError::handoff(format!(

@@ -294,6 +294,7 @@ fn frozen_v1_staged_installed_and_apply_error_receipt_roundtrips() {
     let err_json = serde_json::to_string(&ApplyError {
         version: "1.2.6".to_owned(),
         message: "Gatekeeper rejected update".to_owned(),
+        ..Default::default()
     })
     .unwrap();
     std::fs::write(updates.join(APPLY_ERROR_RECEIPT), err_json).unwrap();

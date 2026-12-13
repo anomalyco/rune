@@ -12,6 +12,9 @@ pub(super) fn settle(state: &State, event: Event) -> Transition {
     match state {
         State::Checking { meta, waiters, .. } => match event {
             Event::CheckSucceeded(_, target) => discovered(state, target, waiters.clone()),
+            Event::CheckSucceededRebuild(_, next) => {
+                discovered(state, Some(Target::Restart(next)), waiters.clone())
+            }
             Event::CheckFailed(_, message) => with_checks(
                 State::Error {
                     meta: meta.clone(),
@@ -59,6 +62,9 @@ pub(super) fn settle(state: &State, event: Event) -> Transition {
             };
             match event {
                 Event::CheckSucceeded(_, target) => discovered(state, target, r.waiters.clone()),
+                Event::CheckSucceededRebuild(_, next) => {
+                    discovered(state, Some(Target::Restart(next)), r.waiters.clone())
+                }
                 Event::CheckFailed(_, message) => {
                     let offered = download_required_state(
                         d.meta.clone(),
@@ -128,6 +134,21 @@ fn refresh_settled(
                 vec![Effect::Stage(attempt)],
             )
         }
+        (Refresh::Checking { waiters, .. }, Event::CheckSucceededRebuild(_, next)) => {
+            let (meta, attempt) = issue(state);
+            (
+                ready_state(
+                    meta,
+                    version.to_owned(),
+                    Some(Refresh::Staging {
+                        attempt,
+                        next,
+                        waiters: waiters.clone().into_boxed_slice(),
+                    }),
+                ),
+                vec![Effect::Stage(attempt)],
+            )
+        }
         (Refresh::Staging { next, waiters, .. }, Event::StageSucceeded(_)) => with_checks(
             ready_state(meta.clone(), next.clone(), None),
             waiters.to_vec(),
@@ -176,6 +197,18 @@ fn restart_settled(
                     return (next, effects);
                 }
             };
+            let (meta, attempt) = issue(state);
+            let plan = Plan::Staging {
+                attempt,
+                next,
+                waiters: waiters.clone().into_boxed_slice(),
+            };
+            (
+                installing_state(meta, version.to_owned(), plan, installs.to_vec()),
+                vec![Effect::Stage(attempt)],
+            )
+        }
+        (Plan::Checking { waiters, .. }, Event::CheckSucceededRebuild(_, next)) => {
             let (meta, attempt) = issue(state);
             let plan = Plan::Staging {
                 attempt,
@@ -285,6 +318,12 @@ fn external_settled(
         ) => open(state, &version, &url, p.waiters.clone(), Vec::new()),
         (Plan::ExternalChecking(p), Event::CheckSucceeded(_, target)) => {
             let (next, mut effects) = discovered(state, target, p.waiters.clone());
+            push_reject_installs(&mut effects, installs, EXTERNAL_UNAVAILABLE.into());
+            (next, effects)
+        }
+        (Plan::ExternalChecking(p), Event::CheckSucceededRebuild(_, next)) => {
+            let (next, mut effects) =
+                discovered(state, Some(Target::Restart(next)), p.waiters.clone());
             push_reject_installs(&mut effects, installs, EXTERNAL_UNAVAILABLE.into());
             (next, effects)
         }

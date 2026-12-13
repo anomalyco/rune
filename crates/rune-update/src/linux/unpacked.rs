@@ -76,13 +76,28 @@ pub fn carry_install_receipt(
     staged_unpacked: &Path,
     cfg: &LinuxUpdateConfig,
 ) -> Result<(), String> {
-    let receipt = read_install_receipt(installed_root).unwrap_or_else(|| InstallReceipt {
-        schema: INSTALL_SCHEMA,
-        channel: cfg.updater.feed_channel.clone(),
-        installed_at: now_unix_secs(),
-        xdg_registered: false,
-        installed_icons: Vec::new(),
-    });
+    let receipt = match read_install_receipt(installed_root) {
+        Some(mut prev) => {
+            if !cfg.receipt_matches_channel(&prev.channel) {
+                return Err(format!(
+                    "refusing to carry install receipt for channel '{}' with '{}' build",
+                    prev.channel,
+                    cfg.effective_build_channel()
+                ));
+            }
+            prev.channel = cfg.normalize_channel(&prev.channel).to_owned();
+            prev
+        }
+        None => InstallReceipt {
+            schema: INSTALL_SCHEMA,
+            channel: cfg
+                .normalize_channel(cfg.effective_build_channel())
+                .to_owned(),
+            installed_at: now_unix_secs(),
+            xdg_registered: false,
+            installed_icons: Vec::new(),
+        },
+    };
     write_install_receipt(staged_unpacked, &receipt)
 }
 
@@ -90,7 +105,9 @@ pub fn carry_install_receipt(
 /// `0775` UPG, zero world-write, non-symlink) inside a verified writable parent directory, and
 /// that `<root>/bin/<package>` is a regular user-owned file. Returns the parent's `(dev, ino)`.
 pub fn check_writable(root: &Path, cfg: &LinuxUpdateConfig) -> Result<(u64, u64), String> {
-    if is_forbidden_prefix(root, cfg) {
+    if is_forbidden_prefix(root, cfg)
+        && !super::install_cli::is_allowed_existing_legacy_xdg_install(root, cfg, None)
+    {
         return Err(format!(
             "refusing system or reserved install root {}",
             root.display()
@@ -166,10 +183,15 @@ pub fn detect_unpacked(exe: &Path, cfg: &LinuxUpdateConfig) -> Option<(PathBuf, 
         return None;
     }
     let root = bin_dir.parent()?.to_path_buf();
-    if is_forbidden_prefix(&root, cfg) {
+    if is_forbidden_prefix(&root, cfg)
+        && !super::install_cli::is_allowed_existing_legacy_xdg_install(&root, cfg, None)
+    {
         return None;
     }
-    read_install_receipt(&root)?;
+    let receipt = read_install_receipt(&root)?;
+    if !cfg.receipt_matches_channel(&receipt.channel) {
+        return None;
+    }
     match check_writable(&root, cfg) {
         Ok(parent_id) => Some((root, parent_id)),
         Err(err) => {
@@ -279,4 +301,86 @@ fn sync_regular_file(path: &Path, label: &str) -> Result<(), String> {
     appimage::sync_file_range_write(&f, 0, len);
     f.sync_data()
         .map_err(|e| format!("fdatasync failed for {label}: {e}"))
+}
+
+pub(super) fn discover_source_share(exe: &Path) -> Option<(PathBuf, bool)> {
+    if let Some(appdir) = rune_core::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        let cand = PathBuf::from(appdir).join("usr/share");
+        if cand.is_dir() {
+            return Some((cand, true));
+        }
+    }
+    let bin_dir = exe.parent()?;
+    if bin_dir.file_name() == Some(OsStr::new("bin")) {
+        let cand = bin_dir.parent()?.join("share");
+        if cand.is_dir() {
+            return Some((cand, false));
+        }
+    }
+    None
+}
+
+/// Copies a packaged `.desktop` into `<install_root>/share/applications/`, restoring
+/// `Exec=<pkg> ` -> `Exec=/usr/bin/<pkg> ` when bootstrapped from an AppImage so the file stays
+/// byte-identical to `.tar.zst` for first-update binary delta verification.
+pub(super) fn copy_packaged_desktop(
+    cloner: &super::clone::LinuxCloner,
+    src: &Path,
+    dst: &Path,
+    pkg: &str,
+    from_appdir: bool,
+) -> Result<(), String> {
+    if !from_appdir {
+        let _ = copy_optional_file(cloner, src, dst, 0o644)?;
+        return Ok(());
+    }
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(src)
+        .map_err(|e| format!("could not read packaged desktop {}: {e}", src.display()))?;
+    let from_prefix = format!("Exec={pkg} ");
+    let to_prefix = format!("Exec=/usr/bin/{pkg} ");
+    let mut normalized = String::with_capacity(raw.len() + 16);
+    for seg in raw.split_inclusive('\n') {
+        if let Some(rest) = seg.strip_prefix(&from_prefix) {
+            normalized.push_str(&to_prefix);
+            normalized.push_str(rest);
+        } else {
+            normalized.push_str(seg);
+        }
+    }
+    let dst_parent = dst
+        .parent()
+        .ok_or_else(|| "desktop file has no parent".to_owned())?;
+    let dst_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "desktop file has invalid name".to_owned())?;
+    xdg::write_file_atomic(dst_parent, dst_name, normalized.as_bytes(), 0o644)
+}
+
+pub(super) fn copy_optional_file(
+    cloner: &super::clone::LinuxCloner,
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+) -> Result<bool, String> {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    cloner
+        .copy_path_or_reflink(src, dst, Some(super::clone::sanitize_file_mode(mode)))
+        .map_err(|e| format!("could not copy {} -> {}: {e}", src.display(), dst.display()))?;
+    Ok(true)
 }

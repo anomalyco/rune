@@ -478,6 +478,7 @@ pub enum UpdateErrorKind {
     Unsupported(Box<str>),
     Cancelled(Box<str>),
     Handoff(Box<str>),
+    RollbackFailed(Box<str>),
     Io(Box<str>),
 }
 
@@ -529,6 +530,12 @@ impl UpdateError {
 
     #[cold]
     #[inline(never)]
+    pub fn rollback_failed(msg: impl Into<Box<str>>) -> Self {
+        Self(Box::new(UpdateErrorKind::RollbackFailed(msg.into())))
+    }
+
+    #[cold]
+    #[inline(never)]
     pub fn io(msg: impl Into<Box<str>>) -> Self {
         Self(Box::new(UpdateErrorKind::Io(msg.into())))
     }
@@ -547,6 +554,7 @@ impl fmt::Display for UpdateError {
             | UpdateErrorKind::Unsupported(m)
             | UpdateErrorKind::Cancelled(m)
             | UpdateErrorKind::Handoff(m)
+            | UpdateErrorKind::RollbackFailed(m)
             | UpdateErrorKind::Io(m) => f.write_str(m),
             UpdateErrorKind::DowngradeRejected { current, offered } => {
                 write!(

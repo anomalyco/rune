@@ -92,6 +92,18 @@ impl UpdateEngine {
                         .fallback_target_key
                         .as_deref()
                         .unwrap_or(&cand.target_key);
+                    let fb_sha = fallback.checksum.to_hex();
+                    if self
+                        .store
+                        .load()
+                        .ok()
+                        .is_some_and(|d| d.is_quarantined(&cand.offer.version, Some(&fb_sha)))
+                    {
+                        return Err(UpdateError::verification(format!(
+                            "refusing quarantined fallback payload {} ({fallback_key}) after primary staging failure: {primary_err}",
+                            cand.offer.version
+                        )));
+                    }
                     self.verify_fallback_payload(cand, fallback_key, fallback)?;
                     eprintln!(
                         "updater: primary .tar.zst staging failed ({primary_err}); retrying verified fallback target {fallback_key}"

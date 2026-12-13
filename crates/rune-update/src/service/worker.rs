@@ -12,24 +12,83 @@ use rune_core::Waker;
 use rune_core::time::{Instant, now};
 
 use crate::hooks::UpdateHooks;
-use crate::machine::{Attempt, Event};
+use crate::machine::{Attempt, Event, Target, View};
 use crate::platform::{Platform, StageStep};
-use crate::store::UpdateStore;
+use crate::store::{ApplyFailureKind, FailedApply, StoreData, UpdateStore};
 
-use super::{MakePlatform, Progress};
+/// Caller ticket returned by [`super::UpdaterService::check`] and [`super::UpdaterService::install`].
+pub type Ticket = u64;
+
+/// Factory creating the platform updater on the background worker thread (`None` when unsupported).
+pub type MakePlatform = Box<dyn FnOnce() -> Option<Arc<dyn Platform>> + Send>;
+
+/// Result reported by the host application's quit-consent flow (`App::on_quit_request`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitDecision {
+    /// All windows consented (or user clicked "Save & Quit"): proceed to `Effect::Restart`.
+    Approved,
+    /// User cancelled or OS session-end intervened: return cleanly to `Ready`.
+    Cancelled,
+    /// Host synchronously deferred without approving: return cleanly to `Ready`.
+    Deferred,
+}
+
+/// Host callback wired to `AppHandle::request_quit_then(QuitReason::Update, ...)` when the
+/// updater machine emits [`crate::machine::Effect::AskQuit`].
+pub type QuitRequester = Arc<dyn Fn(Attempt, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
+
+/// Staging progress published from the background worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub step: StageStep,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+impl Progress {
+    pub fn fraction(&self) -> Option<f64> {
+        (self.total > 0)
+            .then(|| (self.downloaded.min(self.total) as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
+}
+
+/// UI-facing snapshot of updater state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub state: View,
+    pub progress: Option<Progress>,
+    pub staging: Option<String>,
+    pub version: String,
+    pub channel: String,
+}
+
+/// Settled answer for a caller [`Ticket`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Checked(View),
+    Installed(Result<(), String>),
+}
 
 pub(super) enum Job {
     Init(MakePlatform),
     Check(Attempt),
     Stage(Attempt),
-    Install(Attempt),
+    Install(Attempt, Option<String>),
     External(Attempt, String),
     PersistReady(String),
     PersistClear,
 }
 
 pub(super) enum Message {
-    Started(Arc<dyn Platform>, Event),
+    Started(
+        Arc<dyn Platform>,
+        Event,
+        Option<FailedApply>,
+        Option<String>,
+    ),
+    CandidateDigest(String, Option<String>),
+    StagedDigest(Option<String>),
+    FailedApply(Option<FailedApply>),
     Tick,
     Event(Event),
 }
@@ -59,6 +118,20 @@ impl TickTarget {
         wake_all(&self.wakers);
         true
     }
+}
+
+fn schedule_first_tick(target: TickTarget, initial_delay: Duration) {
+    if target.is_stopped() {
+        return;
+    }
+    if initial_delay.is_zero() {
+        let next_interval = target.interval;
+        if target.send_tick() {
+            schedule_tick(target, next_interval);
+        }
+        return;
+    }
+    schedule_tick(target, initial_delay);
 }
 
 fn schedule_tick(target: TickTarget, delay: Duration) {
@@ -92,6 +165,63 @@ impl Worker {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// Atomically persists an apply failure into `self.store` while retaining any on-disk receipt
+    /// if persistence fails, and always returning an effective in-memory [`FailedApply`] so the
+    /// running service enforces quarantine immediately.
+    fn record_failure_durably(
+        &self,
+        platform: &dyn Platform,
+        clear_running_success: bool,
+        failure: Option<(&str, Option<&str>, ApplyFailureKind)>,
+        clear_receipt_on_ok: bool,
+    ) -> (Option<StoreData>, Option<FailedApply>, bool) {
+        let mut loaded_snapshot: Option<StoreData> = None;
+        let persist_res = self.store.modify(&mut |data| {
+            let mut dirty =
+                clear_running_success && data.clear_failed_apply_if_succeeded(platform.version());
+            if let Some((ver, digest, kind)) = failure
+                && !ver.is_empty()
+                && ver != platform.version()
+            {
+                data.record_apply_failure(ver, digest, kind);
+                if kind == ApplyFailureKind::ReplacementCrashed
+                    && data.ready_version.as_deref() == Some(ver)
+                {
+                    data.ready_version = None;
+                }
+                dirty = true;
+            }
+            loaded_snapshot = Some(data.clone());
+            dirty
+        });
+        match persist_res {
+            Ok(_) => {
+                if clear_receipt_on_ok {
+                    platform.clear_last_apply_failure();
+                }
+                let fa = loaded_snapshot
+                    .as_ref()
+                    .and_then(|d| d.failed_apply.clone());
+                (loaded_snapshot, fa, true)
+            }
+            Err(err) => {
+                eprintln!("updater: failed to load/update persisted state: {err}");
+                let in_mem = failure
+                    .filter(|(v, _, _)| !v.is_empty() && *v != platform.version())
+                    .map(|(v, d, kind)| FailedApply {
+                        version: v.to_owned(),
+                        digest: d
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        count: 1,
+                        kind,
+                    });
+                (None, in_mem, false)
+            }
+        }
+    }
+
     pub(super) fn handle(&self, job: Job, slot: &mut Option<Arc<dyn Platform>>) -> ControlFlow<()> {
         // Always drain already-queued persistence jobs even during shutdown so pending store
         // writes are never dropped; skip network/staging/check work once stopped.
@@ -117,14 +247,22 @@ impl Worker {
                     self.send(Message::Event(Event::Unavailable));
                     return ControlFlow::Break(());
                 };
-                let persisted = match self.store.load() {
-                    Ok(data) => data.ready_version.filter(|v| !v.is_empty()),
-                    Err(err) => {
-                        eprintln!("updater: failed to load persisted state: {err}");
-                        None
-                    }
-                };
-                let last_error = platform.take_last_error();
+                // Peek without deleting the receipt so a failed store load/save preserves it on
+                // disk for the next launch while still enforcing quarantine immediately in memory.
+                let last_failure = platform.peek_last_apply_failure();
+                let (loaded_snapshot, failed_apply, _) = self.record_failure_durably(
+                    platform.as_ref(),
+                    true,
+                    last_failure
+                        .as_ref()
+                        .map(|f| (f.version.as_str(), f.digest.as_deref(), f.kind)),
+                    last_failure.is_some(),
+                );
+                let persisted = loaded_snapshot
+                    .and_then(|d| d.ready_version)
+                    .filter(|v| !v.is_empty());
+                let initial_staged_digest =
+                    persisted.as_ref().and_then(|_| platform.staged_digest());
                 if !self.send(Message::Started(
                     platform.clone(),
                     Event::Started {
@@ -132,16 +270,18 @@ impl Worker {
                         persisted,
                         external: platform.external(),
                     },
+                    failed_apply,
+                    initial_staged_digest,
                 )) {
                     return ControlFlow::Break(());
                 }
-                if let Some(err) = last_error
-                    && !self.send(Message::Event(Event::ApplyFailed(err)))
+                if let Some(failure) = last_failure
+                    && !self.send(Message::Event(Event::ApplyFailed(failure.message)))
                 {
                     return ControlFlow::Break(());
                 }
                 *slot = Some(platform);
-                schedule_tick(
+                schedule_first_tick(
                     TickTarget {
                         messages: self.messages.clone(),
                         wakers: self.wakers.clone(),
@@ -157,7 +297,15 @@ impl Worker {
                     return ControlFlow::Break(());
                 };
                 let event = match platform.check() {
-                    Ok(target) => Event::CheckSucceeded(a, target),
+                    Ok(target) => {
+                        if let Some(Target::Restart(ref ver)) = target
+                            && let Some((pv, digest)) = platform.pending_version_digest()
+                            && pv == *ver
+                        {
+                            let _ = self.send(Message::CandidateDigest(pv, digest));
+                        }
+                        Event::CheckSucceeded(a, target)
+                    }
                     Err(e) => Event::CheckFailed(a, e),
                 };
                 let ok = self.send(Message::Event(event));
@@ -174,10 +322,19 @@ impl Worker {
                 };
                 let event =
                     match platform.stage(&|step, done, total| self.staged(step, done, total)) {
-                        Ok(()) => Event::StageSucceeded(a),
-                        Err(e) => match platform.fallback_download_url() {
-                            Some(url) => Event::StageFallback(a, url, e),
-                            None => Event::StageFailed(a, e),
+                        Ok(()) => {
+                            let _ = self.send(Message::StagedDigest(platform.staged_digest()));
+                            Event::StageSucceeded(a)
+                        }
+                        Err(e) => match platform
+                            .fallback_download_url()
+                            .map(|u| u.trim().to_owned())
+                            .filter(|u| !u.is_empty())
+                        {
+                            Some(url) if platform.stage_allows_external_fallback() => {
+                                Event::StageFallback(a, url, e)
+                            }
+                            _ => Event::StageFailed(a, e),
                         },
                     };
                 let ok = self.send(Message::Event(event));
@@ -188,17 +345,63 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::Install(a) => {
+            Job::Install(a, target_version) => {
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
+                let staged_dig = platform.staged_digest();
+                let pending = platform.pending_version_digest();
                 let event = match platform.install() {
                     Ok(()) => Event::RestartSucceeded(a),
-                    Err(e) => match platform.fallback_download_url() {
-                        Some(url) => Event::RestartFallback(a, url, e),
-                        None if !platform.has_staged() => Event::RestartInvalidated(a, e),
-                        None => Event::RestartFailed(a, e),
-                    },
+                    Err(e) => {
+                        let classified = platform.peek_last_apply_failure();
+                        let kind = classified
+                            .as_ref()
+                            .map_or(ApplyFailureKind::MechanismBlocked, |f| f.kind);
+                        let (ver, digest) = if let Some(ref f) = classified
+                            && !f.version.is_empty()
+                        {
+                            (Some(f.version.clone()), f.digest.clone().or(staged_dig))
+                        } else if let Some(tv) = target_version {
+                            let d = staged_dig.or_else(|| {
+                                pending
+                                    .as_ref()
+                                    .filter(|(pv, _)| *pv == tv)
+                                    .and_then(|(_, pd)| pd.clone())
+                            });
+                            (Some(tv), d)
+                        } else if let Some((pv, pd)) = pending {
+                            (Some(pv), staged_dig.or(pd))
+                        } else {
+                            (None, staged_dig)
+                        };
+                        let (_, effective_failure, persisted_ok) = self.record_failure_durably(
+                            platform.as_ref(),
+                            false,
+                            ver.as_deref().map(|v| (v, digest.as_deref(), kind)),
+                            classified.is_some(),
+                        );
+                        if effective_failure.is_some() {
+                            let _ = self.send(Message::FailedApply(effective_failure.clone()));
+                        }
+                        let fallback_eligible = persisted_ok
+                            && kind == ApplyFailureKind::MechanismBlocked
+                            && ver.as_deref().is_some_and(|v| {
+                                effective_failure
+                                    .as_ref()
+                                    .is_some_and(|f| f.is_mechanism_blocked(v))
+                            })
+                            && platform.is_install_intact();
+                        match platform
+                            .fallback_download_url()
+                            .map(|u| u.trim().to_owned())
+                            .filter(|u| !u.is_empty())
+                        {
+                            Some(url) if fallback_eligible => Event::RestartFallback(a, url, e),
+                            _ if !platform.has_staged() => Event::RestartInvalidated(a, e),
+                            _ => Event::RestartFailed(a, e),
+                        }
+                    }
                 };
                 if self.send(Message::Event(event)) {
                     ControlFlow::Continue(())
