@@ -589,12 +589,12 @@ fn headless_cpu_only_renders_snap_and_answers_capture_frame_without_gpu() {
     let captured_px = Arc::new(std::sync::Mutex::new(None::<[u8; 4]>));
     let cap_out = Arc::clone(&captured_px);
 
-    let fill = Color { r: 0.2, g: 0.6, b: 0.8, a: 1.0 };
+    const FILL: Color = Color { r: 0.2, g: 0.6, b: 0.8, a: 1.0 };
     let spec = AppSpec::new(
         "cpu-snap",
         (32.0, 24.0),
         || false,
-        move |_: &bool, _: &mut Cx<bool>| el().key("bg").w_full().h_full().fill(fill),
+        |_: &bool, _: &mut Cx<bool>| el().key("bg").w_full().h_full().fill(FILL),
     );
     let app = App::new(spec).cpu_first(crate::CpuFirst::Only);
     app.handle().update(move |_, tx| {
@@ -634,9 +634,9 @@ fn headless_cpu_only_renders_snap_and_answers_capture_frame_without_gpu() {
     assert_eq!(img.dimensions(), (32, 24));
     let px = img.get_pixel(16, 12).0;
     let expected = [
-        (crate::color::srgb_encode(fill.r) * 255.0).round() as u8,
-        (crate::color::srgb_encode(fill.g) * 255.0).round() as u8,
-        (crate::color::srgb_encode(fill.b) * 255.0).round() as u8,
+        (crate::color::srgb_encode(FILL.r) * 255.0).round() as u8,
+        (crate::color::srgb_encode(FILL.g) * 255.0).round() as u8,
+        (crate::color::srgb_encode(FILL.b) * 255.0).round() as u8,
         255,
     ];
     for c in 0..4 {
@@ -715,18 +715,18 @@ fn headless_script_snap_skips_intermediate_rasterization_and_until_idle_renders_
     let script = dir.join("script.json");
     std::fs::write(&script, r#"[{"t": 0.25, "type": "tap", "key": "flip"}]"#).unwrap();
 
-    let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
-    let green = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
-    let make_app = move || {
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    let make_app = || {
         App::new(AppSpec::new(
             "skip-snap",
             (32.0, 24.0),
             || false,
-            move |flipped: &bool, _: &mut Cx<bool>| {
+            |flipped: &bool, _: &mut Cx<bool>| {
                 el().key("flip")
                     .w_full()
                     .h_full()
-                    .fill(if *flipped { green } else { red })
+                    .fill(if *flipped { GREEN } else { RED })
                     .on_press(|flipped: &mut bool| *flipped = true)
             },
         ))
