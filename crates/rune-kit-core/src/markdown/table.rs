@@ -397,6 +397,8 @@ impl Renderer<'_> {
             // The header's overflow stops at the frame's rounded top corners (handled by the
             // stationary viewport when `fixed` is set).
             let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
+            // Keep the header row mounted at the top of the table frame above `vrows` (outside
+            // the virtualized body) so it scrolls with the enclosing document.
             let head = data.head(self, &geom);
             frame = frame.child(if windowed_body { head.row_index(1) } else { head });
             let bot_r = if t.rows.is_empty() { r } else { body.radius };
@@ -404,7 +406,7 @@ impl Renderer<'_> {
             if !t.rows.is_empty() {
                 let mut rows = col().key("tbc").w_full().clip_rounded(body.radius);
                 if windowed_body {
-                    rows = rows.child(self.windowed_table_rows(t, head_maps, row_maps, &geom, top_level));
+                    rows = rows.child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
                 } else {
                     for i in 0..t.rows.len() {
                         rows = rows.child(data.body(self, &geom, i));
@@ -439,10 +441,12 @@ impl Renderer<'_> {
                 (None, true) => {}
                 (None, false) => frame = frame.clip_soft(0.0),
             }
+            // Keep the header row mounted at the top of the table frame above `vrows` (outside
+            // the virtualized body) so it scrolls with the enclosing document.
             let head = data.head(self, &geom);
             frame = frame.child(if windowed_body { head.row_index(1) } else { head });
             if windowed_body {
-                frame = frame.child(self.windowed_table_rows(t, head_maps, row_maps, &geom, top_level));
+                frame = frame.child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
             } else {
                 for i in 0..t.rows.len() {
                     frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i));
@@ -527,7 +531,7 @@ impl Renderer<'_> {
         &self,
         cells: &[Inline],
         maps: &[SpanMap],
-        t: &Table,
+        align: &[Align],
         geom: &Geometry,
         font: TextStyle,
         color: Color,
@@ -551,7 +555,7 @@ impl Renderer<'_> {
         for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
             let (resolved, code_ranges) = self.resolve_links_with_code(inl);
-            let col_align = if self.s.table_align { t.align.get(j).copied().unwrap_or_default() } else { Align::Start };
+            let col_align = if self.s.table_align { align.get(j).copied().unwrap_or_default() } else { Align::Start };
             // A cell's words read their own way, and its column keeps the table's alignment: a
             // path in an Arabic table still starts at the column's right.
             let dir = super::bidi::inline_dir(inl);

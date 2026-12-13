@@ -412,9 +412,6 @@ impl Markdown {
             fence_doc,
             settled_greedy_tail,
             tail_para_closed,
-            doc_blocks: Some(Rc::clone(&blocks)),
-            doc_maps: Some(Rc::clone(&maps)),
-            doc_meta: Some(Rc::clone(&meta)),
             ..self.renderer(style, sources, tasks)
         };
         let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();

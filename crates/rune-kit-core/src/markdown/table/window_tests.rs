@@ -322,7 +322,9 @@ fn card_mode_and_non_card_mode_preserve_chrome_rules_and_stationary_card_bg() {
         tbc.rect
     );
     let r0 = els.iter().find(|e| e.key.as_deref() == Some("r0")).expect("r0 mounted");
-    assert!(r0.border_color.is_some(), "interior card row has bottom hairline rule");
+    let r1 = els.iter().find(|e| e.key.as_deref() == Some("r1")).expect("r1 mounted");
+    assert!(r0.border_color.is_none(), "first windowed card row omits top hairline rule");
+    assert!(r1.border_color.is_some(), "subsequent windowed card rows carry top hairline rule");
     assert!(!els.iter().any(|e| matches!(e.key.as_deref(), Some("s0" | "s-end"))));
 
     card_rt.update(|_, tx| tx.scroll_to_bottom_instant("vp"));
@@ -332,7 +334,7 @@ fn card_mode_and_non_card_mode_preserve_chrome_rules_and_stationary_card_bg() {
         .into_iter()
         .find(|e| e.key.as_deref() == Some("r59"))
         .expect("last card row mounted at bottom");
-    assert!(r59.border_color.is_none(), "last card row omits bottom hairline rule");
+    assert!(r59.border_color.is_some(), "last windowed card row carries its top hairline rule");
 
     // 2. Non-card mode without outline (`ring.is_none()`): per-row rules bundled + closing `s-end` below `vrows`.
     let plain_no_ring = MarkdownStyle::neutral(false).table_outline(None).table_full_width(true).text_width(360.0);
@@ -581,4 +583,191 @@ fn windowed_works_across_all_markdown_constructors_and_shares_row_height_estimat
     let plan = Markdown::new(wrap_src).table_plan(0, &style).unwrap();
     assert!(plan.estimate_row_height(0, 180.0) > plan.estimate_row_height(0, 1200.0));
     assert!(plan.estimate_row_height(0, f32::NAN).is_finite());
+}
+
+#[test]
+fn streaming_800_to_801_append_avoids_doc_clone_and_measures_o1() {
+    struct BigStreamState {
+        src: AppendableSource,
+        style: MarkdownStyle,
+    }
+
+    fn view(s: &BigStreamState, _: &mut Cx<BigStreamState>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .size(360.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    Markdown::for_stream(s.src.stream_key())
+                        .key("big-stream")
+                        .windowed(true)
+                        .render_str(&s.style, s.src.as_str()),
+                ),
+        )
+    }
+
+    let style = MarkdownStyle::neutral(true).table_full_width(true).text_width(360.0);
+    let mut rt = Runtime::new(
+        BigStreamState { src: AppendableSource::with_text(77, make_table(800, "", false)), style },
+        view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // 1. Open row token arrival (`800` settled + 1 open): 0 Parsed clones, 0 settled rows re-measured.
+    cache::reset_table_tail_clones();
+    rt.update(|s, _| s.src.append("| row-800 | val-800"));
+    settle(&mut rt);
+    assert_eq!(cache::table_tail_clones(), 0, "windowed closures must not bump Parsed strong count");
+    assert_eq!(measure::last_sampled_body_rows(), 0, "open tail tokens must measure 0 settled rows");
+
+    // 2. Finish row 800 (`800 -> 801` settled rows): 0 Parsed clones, O(1) incremental measurement (<= 1 row).
+    cache::reset_table_tail_clones();
+    rt.update(|s, _| s.src.append(" | 800 |\n"));
+    settle(&mut rt);
+    assert_eq!(cache::table_tail_clones(), 0, "800 -> 801 append must mutate Parsed in place without cloning");
+    assert!(
+        measure::last_sampled_body_rows() <= 1,
+        "800 -> 801 append must measure only the newly settled row, measured {}",
+        measure::last_sampled_body_rows()
+    );
+
+    // 3. Append another complete row (`801 -> 802`): still 0 Parsed clones and <= 1 measured row.
+    cache::reset_table_tail_clones();
+    rt.update(|s, _| s.src.append("| row-801 | val-801 | 801 |\n"));
+    settle(&mut rt);
+    assert_eq!(cache::table_tail_clones(), 0, "801 -> 802 append must mutate Parsed in place");
+    assert!(
+        measure::last_sampled_body_rows() <= 1,
+        "801 -> 802 append must stay O(1), measured {}",
+        measure::last_sampled_body_rows()
+    );
+}
+
+#[test]
+fn same_width_content_edit_invalidates_unmounted_row_estimates() {
+    struct EditState {
+        src: String,
+        style: MarkdownStyle,
+    }
+
+    fn view(s: &EditState, _: &mut Cx<EditState>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .size(320.0, 160.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(Markdown::new(s.src.as_str()).key("edit-doc").windowed(true).render(&s.style)),
+        )
+    }
+
+    let style = MarkdownStyle::neutral(true).table_full_width(true).text_width(320.0);
+    // Seed row 0 with a cell wider than the edited row 50 (including a wider longest word) so
+    // editing row 50 leaves every solved column width bit-for-bit identical.
+    let mut initial = String::from(
+        "| Key | Value | Score |\n| :--- | :---: | ---: |\n\
+         | row-0 | supercalifragilistic anchoring sentence that already sets the maximum column natural width well past every later body row in this table | 0 |\n",
+    );
+    for i in 1..60 {
+        writeln!(initial, "| row-{i} | val-{i} | {i} |").unwrap();
+    }
+    let mut rt = Runtime::new(
+        EditState { src: initial.clone(), style },
+        view,
+        (320.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    let els0 = rt.elements();
+    assert!(!els0.iter().any(|e| e.key.as_deref() == Some("r50")), "row 50 must start unmounted");
+    let c1_w_before = els0.iter().find(|e| e.path.ends_with("/r1/c1")).expect("r1/c1").rect[2];
+    let h_before = els0.iter().find(|e| e.key.as_deref() == Some("vrows")).expect("vrows").rect[3];
+
+    // Edit unmounted row 50 to wrap across several lines while keeping every column width identical.
+    let edited = initial.replacen(
+        "| row-50 | val-50 | 50 |",
+        "| row-50 | one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty | 50 |",
+        1,
+    );
+    assert_ne!(edited, initial);
+    rt.update(|s, _| s.src = edited);
+    settle(&mut rt);
+
+    let els1 = rt.elements();
+    assert!(!els1.iter().any(|e| e.key.as_deref() == Some("r50")), "row 50 stays unmounted");
+    let c1_w_after = els1.iter().find(|e| e.path.ends_with("/r1/c1")).expect("r1/c1").rect[2];
+    assert!((c1_w_after - c1_w_before).abs() < 0.01, "column widths must remain identical");
+    let h_after = els1.iter().find(|e| e.key.as_deref() == Some("vrows")).expect("vrows").rect[3];
+    assert!(
+        h_after > h_before + 20.0,
+        "same-width content edit must invalidate unmounted row estimates: before={h_before}, after={h_after}"
+    );
+}
+
+#[test]
+fn card_mode_append_keeps_prev_last_row_height_and_updates_vrows_estimate_cleanly() {
+    struct CardStream {
+        src: AppendableSource,
+        style: MarkdownStyle,
+    }
+
+    fn view(s: &CardStream, _: &mut Cx<CardStream>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .size(360.0, 180.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    Markdown::for_stream(s.src.stream_key())
+                        .key("card-stream")
+                        .windowed(true)
+                        .render_str(&s.style, s.src.as_str()),
+                ),
+        )
+    }
+
+    let kit = Kit::neutral(false);
+    let style = MarkdownStyle::from_kit(&kit).table_card(&kit).text_width(360.0);
+    let font = style.table_font.unwrap_or(style.body);
+    let expected_row_h = font.line_px() + 2.0 * style.table_pad[1] + 1.0;
+
+    let mut rt = Runtime::new(
+        CardStream { src: AppendableSource::with_text(88, make_table(80, "", false)), style },
+        view,
+        (360.0, 180.0),
+        Env::new(false, 1.0),
+    );
+    settle(&mut rt);
+
+    let els0 = rt.elements();
+    assert!(!els0.iter().any(|e| e.key.as_deref() == Some("r79")), "row 79 starts unmounted");
+    let h_before = els0.iter().find(|e| e.key.as_deref() == Some("vrows")).expect("vrows").rect[3];
+
+    // Append row 80 (`80 -> 81`): `vrows` grows by exactly one card row including its top divider.
+    rt.update(|s, _| s.src.append("| row-80 | val-80 | 80 |\n"));
+    settle(&mut rt);
+    let h_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("vrows")).expect("vrows").rect[3];
+    assert!(
+        ((h_after - h_before) - expected_row_h).abs() <= 1.5,
+        "card append must add one full row + divider height cleanly: delta={}, expected={expected_row_h}",
+        h_after - h_before
+    );
+
+    // Scroll to the bottom: row 79 and row 80 both carry their top hairline and match height.
+    rt.update(|_, tx| tx.scroll_to_bottom_instant("vp"));
+    settle(&mut rt);
+    let els_bot = rt.elements();
+    let r79 = els_bot.iter().find(|e| e.key.as_deref() == Some("r79")).expect("r79 mounted");
+    let r80 = els_bot.iter().find(|e| e.key.as_deref() == Some("r80")).expect("r80 mounted");
+    assert!(r79.border_color.is_some());
+    assert!(r80.border_color.is_some());
+    assert!(
+        (r79.rect[3] - r80.rect[3]).abs() < 0.5,
+        "previous last row and appended row must match heights: r79={:?}, r80={:?}",
+        r79.rect,
+        r80.rect
+    );
 }

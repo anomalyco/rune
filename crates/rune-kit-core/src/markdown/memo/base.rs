@@ -45,7 +45,7 @@ pub(in crate::markdown) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -
 /// to compile here until it is either hashed in the base or guarded per block/link below.
 fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
-        cfg, tail_para_closed: _, doc_blocks: _, doc_maps: _, doc_meta: _, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
+        cfg, tail_para_closed: _, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
         current_block_key: _, current_top_block: _, doc_id, fence_doc: _, code_frame: _, trailing_last_line: _, flow: _,
         settled_greedy_tail: _,
     } = r;

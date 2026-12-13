@@ -190,9 +190,10 @@ impl Markdown {
         [set] streaming(on: bool) => streaming;
         /// Windows large GFM tables (`> 32` body rows) inside an enclosing vertical scroll
         /// viewport via [`El::virtual_rows_erased`] so only visible rows plus overscan are built
-        /// and laid out (`false` by default). Keeps the header stationary at the top of the table,
-        /// preserves independent horizontal table scrolling and cross-row selection/copy, and
-        /// appends streaming rows in `O(1)` without clearing measured row heights.
+        /// and laid out (`false` by default). Keeps the header row mounted at the top of the table
+        /// frame above the virtualized body (scrolling with the enclosing document), preserves
+        /// independent horizontal table scrolling and cross-row selection/copy, and appends
+        /// streaming rows in `O(1)` without clearing measured row heights.
         [set] windowed(on: bool) => windowed;
         /// Keeps GFM task list checkboxes read-only (unfocusable and unpressable), even when an
         /// [`Self::on_task`] or [`Self::on_task_tx`] handler was set.

@@ -363,7 +363,7 @@ impl TablePlan {
             &g.cols.natural,
             s,
             p.cfg.wrap_anywhere,
-            last,
+            !last,
             outer_bottom,
         )
     }

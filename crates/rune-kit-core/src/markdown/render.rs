@@ -25,12 +25,6 @@ pub(super) struct Renderer<'a> {
     /// blank line in the source, evaluated once while `src` is borrowed so `'static` virtual
     /// closures never need to retain or copy the document string.
     pub(super) tail_para_closed: bool,
-    /// Shared top-level parsed blocks for zero-copy virtual table/block windowing.
-    pub(super) doc_blocks: Option<Rc<Vec<Block>>>,
-    /// Shared top-level source maps parallel to `doc_blocks`.
-    pub(super) doc_maps: Option<Rc<Vec<BlockMap>>>,
-    /// Shared top-level precomputed block digests parallel to `doc_blocks`.
-    pub(super) doc_meta: Option<cache::Meta>,
     /// The resolved style, borrowed for this draw instead of cloned into every renderer.
     pub(super) s: &'a MarkdownStyle,
     pub(super) sources: Rc<Vec<Source>>,
@@ -305,9 +299,6 @@ pub(super) fn test_renderer<'a>(
     Renderer {
         cfg,
         tail_para_closed: false,
-        doc_blocks: None,
-        doc_maps: None,
-        doc_meta: None,
         s: style,
         sources,
         next_source: Cell::new(0),

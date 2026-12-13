@@ -5,6 +5,7 @@ use super::*;
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
 const ROW_WIDTHS_BYTES: usize = 256 << 10;
+const PREFIX_WIDTHS_BYTES: usize = 64 << 10;
 /// Settled/non-streaming tables taller than this sample column widths on initial mount instead of
 /// shaping every body row upfront.
 pub(super) const SAMPLE_ROW_THRESHOLD: usize = 32;
@@ -166,9 +167,20 @@ pub(in crate::markdown) fn auto_layout(
     }
 }
 
+/// Cached unpadded running column max widths over a streaming table's settled prefix `0..settled`,
+/// so appending rows (`800 -> 801`) measures only the newly settled tail in `O(delta)`.
+#[derive(Clone)]
+struct PrefixWidths {
+    settled: usize,
+    prefix_hash: u64,
+    natural: Box<[f32]>,
+    fit: Box<[f32]>,
+}
+
 struct TableMetricCaches {
     widths: Budget<(u64, u64), Rc<Columns>>,
     row_widths: Budget<(u64, u64), Rc<RowWidths>>,
+    prefix_widths: Budget<(u64, u64), PrefixWidths>,
 }
 
 impl TableMetricCaches {
@@ -176,17 +188,20 @@ impl TableMetricCaches {
         Self {
             widths: Budget::per_runtime_with_gauge(WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
             row_widths: Budget::per_runtime_with_gauge(ROW_WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
+            prefix_widths: Budget::per_runtime_with_gauge(PREFIX_WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
         }
     }
 
     fn rest(&mut self, commit_gen: u64) {
         self.widths.rest_at(commit_gen);
         self.row_widths.rest_at(commit_gen);
+        self.prefix_widths.rest_at(commit_gen);
     }
 
     fn trim_unused(&mut self, commit_gen: u64) {
         self.widths.trim_unused_at(commit_gen);
         self.row_widths.trim_unused_at(commit_gen);
+        self.prefix_widths.trim_unused_at(commit_gen);
     }
 }
 
@@ -271,69 +286,6 @@ impl Renderer<'_> {
         } else {
             (0, (0, 0, 0, 0, false, self.s.body.family, ""), None)
         };
-        #[cfg(test)]
-        LAST_TAIL_SCANNED.with(|c| c.set(sampled));
-        let sample_indices: Option<Vec<usize>> = sampled.then(|| sampled_body_indices(rows, n));
-        let measured_body_len = sample_indices.as_ref().map_or(rows.len(), Vec::len);
-        let (key, head_rkey, body_rkeys) = if can_cache {
-            let head_rkey = self.table_row_width_key(
-                &t.head,
-                pre.map(|p| &p.head),
-                (n, true, self.s.table_head_text),
-                head,
-                inline_code_key,
-                epoch,
-            );
-            let row_key = |i: usize| {
-                self.table_row_width_key(
-                    &rows[i],
-                    pre.and_then(|p| p.rows.get(i)),
-                    (n, false, self.s.text),
-                    body,
-                    inline_code_key,
-                    epoch,
-                )
-            };
-            let body_rkeys: Vec<(u64, u64)> = match &sample_indices {
-                Some(indices) => indices.iter().map(|&i| row_key(i)).collect(),
-                None => (0..rows.len()).map(row_key).collect(),
-            };
-            let key = if let Some(fk) = fast_key {
-                fk
-            } else {
-                let mut kh = super::memo::PairHasher::new();
-                (
-                    0u8,
-                    n,
-                    sampled,
-                    rows.len(),
-                    sample_indices.as_deref(),
-                    head_rkey,
-                    &body_rkeys,
-                    cap.to_bits(),
-                    self.s.table_pad.map(f32::to_bits),
-                    head_pad.map(f32::to_bits),
-                    self.s.table_flush_left,
-                )
-                    .hash(&mut kh);
-                let key = kh.finish128();
-                let hit = caches
-                    .borrow_mut()
-                    .widths
-                    .get(&key)
-                    .cloned()
-                    .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
-                if let Some(hit) = hit {
-                    #[cfg(test)]
-                    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(0));
-                    return hit;
-                }
-                key
-            };
-            (key, head_rkey, body_rkeys)
-        } else {
-            ((0, 0), (0, 0), vec![(0, 0); measured_body_len])
-        };
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
         let measure_row = |cells: &[Inline],
@@ -417,6 +369,177 @@ impl Renderer<'_> {
                 caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
             }
             rw
+        };
+        #[cfg(test)]
+        LAST_TAIL_SCANNED.with(|c| c.set(sampled));
+        // Streaming incremental prefix fast path: when rows append (`800 -> 801`), start from the
+        // cached settled-prefix max widths and measure ONLY the newly settled tail rows (`O(delta)`).
+        if self.streaming
+            && can_cache
+            && !sampled
+            && !rows.is_empty()
+            && let (Some(pb), Some(pt)) = (pre_block, pre.filter(|pt| pt.rows.len() >= rows.len()))
+            && self.can_use_pre(pb.flags, pb.links())
+            && (pb.links().is_empty()
+                || (self.link_look.is_none()
+                    && (self.link_pill.is_none() || self.link_keys.link_pill.is_some())))
+        {
+            let head_rkey = self.table_row_width_key(
+                &t.head,
+                Some(&pt.head),
+                (n, true, self.s.table_head_text),
+                head,
+                inline_code_key,
+                epoch,
+            );
+            let mut kh = super::memo::PairHasher::new();
+            (
+                2u8,
+                self.doc_id.or(self.fence_doc),
+                self.current_top_block.get(),
+                n,
+                head_rkey,
+                body,
+                self.s.text,
+                inline_code_key,
+                epoch,
+                self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+                cap.to_bits(),
+                self.s.table_pad.map(f32::to_bits),
+                head_pad.map(f32::to_bits),
+                self.s.table_flush_left,
+            )
+                .hash(&mut kh);
+            if self.inline_text.is_some() {
+                let flow = self.flow.get();
+                (self.base_hash(), flow.lists, flow.quoted).hash(&mut kh);
+            }
+            let prefix_key = kh.finish128();
+            let cached = caches.borrow_mut().prefix_widths.get(&prefix_key).cloned().filter(|c| {
+                c.settled <= rows.len()
+                    && c.natural.len() == n
+                    && c.fit.len() == n
+                    && pt.prefix_hash(c.settled) == Some(c.prefix_hash)
+            });
+            let (start_idx, mut body_natural, mut body_fit) = match cached {
+                Some(c) => (c.settled, c.natural.into_vec(), c.fit.into_vec()),
+                None => (0, vec![0.0f32; n], vec![0.0f32; n]),
+            };
+            #[cfg(test)]
+            LAST_SAMPLED_BODY_ROWS.with(|c| c.set(rows.len() - start_idx));
+            for i in start_idx..rows.len() {
+                let rkey = self.table_row_width_key(
+                    &rows[i],
+                    pt.rows.get(i),
+                    (n, false, self.s.text),
+                    body,
+                    inline_code_key,
+                    epoch,
+                );
+                let rw = measure_row(
+                    &rows[i],
+                    row_maps.get(i).map_or(&[][..], Vec::as_slice),
+                    rkey,
+                    body,
+                    InlineBlockKind::TableCell,
+                    self.s.text,
+                );
+                if rw.natural.len() == n && rw.fit.len() == n {
+                    for j in 0..n {
+                        body_natural[j] = body_natural[j].max(rw.natural[j]);
+                        body_fit[j] = body_fit[j].max(rw.fit[j]);
+                    }
+                }
+            }
+            if let Some(prefix_hash) = pt.prefix_hash(rows.len()) {
+                let entry = PrefixWidths {
+                    settled: rows.len(),
+                    prefix_hash,
+                    natural: body_natural.clone().into_boxed_slice(),
+                    fit: body_fit.clone().into_boxed_slice(),
+                };
+                caches.borrow_mut().prefix_widths.insert(prefix_key, entry, 8 * n + 64);
+            }
+            let head_rw =
+                measure_row(&t.head, head_maps, head_rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text);
+            let head_min: Vec<f32> = head_rw.fit.iter().map(|w| w.min(cap)).collect();
+            let body_min: Vec<f32> = body_fit.iter().map(|w| w.min(cap)).collect();
+            let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
+            let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {
+                (0..n)
+                    .map(|j| (h[j] + self.pad_left(j, head_x) + head_x).max(b[j] + self.pad_left(j, body_x) + body_x))
+                    .collect()
+            };
+            let cols = Rc::new(Columns {
+                natural: padded(&head_rw.natural, &body_natural),
+                min: padded(&head_min, &body_min),
+                fit: padded(&head_rw.fit, &body_fit),
+            });
+            if let Some(fk) = fast_key {
+                caches.borrow_mut().widths.insert(fk, cols.clone(), 12 * n + 64);
+            }
+            return cols;
+        }
+        let sample_indices: Option<Vec<usize>> = sampled.then(|| sampled_body_indices(rows, n));
+        let measured_body_len = sample_indices.as_ref().map_or(rows.len(), Vec::len);
+        let (key, head_rkey, body_rkeys) = if can_cache {
+            let head_rkey = self.table_row_width_key(
+                &t.head,
+                pre.map(|p| &p.head),
+                (n, true, self.s.table_head_text),
+                head,
+                inline_code_key,
+                epoch,
+            );
+            let row_key = |i: usize| {
+                self.table_row_width_key(
+                    &rows[i],
+                    pre.and_then(|p| p.rows.get(i)),
+                    (n, false, self.s.text),
+                    body,
+                    inline_code_key,
+                    epoch,
+                )
+            };
+            let body_rkeys: Vec<(u64, u64)> = match &sample_indices {
+                Some(indices) => indices.iter().map(|&i| row_key(i)).collect(),
+                None => (0..rows.len()).map(row_key).collect(),
+            };
+            let key = if let Some(fk) = fast_key {
+                fk
+            } else {
+                let mut kh = super::memo::PairHasher::new();
+                (
+                    0u8,
+                    n,
+                    sampled,
+                    rows.len(),
+                    sample_indices.as_deref(),
+                    head_rkey,
+                    &body_rkeys,
+                    cap.to_bits(),
+                    self.s.table_pad.map(f32::to_bits),
+                    head_pad.map(f32::to_bits),
+                    self.s.table_flush_left,
+                )
+                    .hash(&mut kh);
+                let key = kh.finish128();
+                let hit = caches
+                    .borrow_mut()
+                    .widths
+                    .get(&key)
+                    .cloned()
+                    .filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n);
+                if let Some(hit) = hit {
+                    #[cfg(test)]
+                    LAST_SAMPLED_BODY_ROWS.with(|c| c.set(0));
+                    return hit;
+                }
+                key
+            };
+            (key, head_rkey, body_rkeys)
+        } else {
+            ((0, 0), (0, 0), vec![(0, 0); measured_body_len])
         };
         fn fold_rows<'a, 'b>(
             n: usize,
