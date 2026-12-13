@@ -730,3 +730,257 @@ fn extended_modifiers_do_not_trigger_selectable_text_select_all_or_copy() {
     rt.frame(0.0);
     assert_eq!(rt.take_copy_request().as_deref(), Some("select me"));
 }
+
+#[test]
+fn extended_modifiers_do_not_trigger_tab_focus_traversal_or_list_code_indent() {
+    #[derive(Default)]
+    struct FocusS {
+        app_seen: Vec<(Key, KeyModifierState)>,
+    }
+
+    fn focus_view(_: &FocusS, _: &mut Cx<FocusS>) -> El {
+        col()
+            .size(240.0, 120.0)
+            .child(el().key("first").size(100.0, 32.0).focusable(true).autofocus())
+            .child(el().key("second").size(100.0, 32.0).focusable(true))
+    }
+
+    let focused_key = |rt: &Runtime<FocusS>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    };
+
+    let mut rt = Runtime::new(FocusS::default(), focus_view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, tx| {
+        s.app_seen.push((ev.key.clone(), tx.key_modifier_state()));
+        true
+    });
+    rt.set_key_platform(KeyPlatform::Linux);
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("first"));
+
+    let hyper = KeyModifierState::default().with_hyper(true);
+    let xkb_meta = KeyModifierState::default().with_xkb_meta(true);
+
+    // Hyper+Tab / Shift+Hyper+Tab and XKB Meta+Tab / Shift+XKB Meta+Tab must not move focus.
+    rt.set_key_modifier_state(hyper);
+    rt.key(key_ev(Key::Tab, Mods::default()));
+    rt.key(key_ev(Key::Tab, shift_mods()));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("first"));
+
+    rt.set_key_modifier_state(xkb_meta);
+    rt.key(key_ev(Key::Tab, Mods::default()));
+    rt.key(key_ev(Key::Tab, shift_mods()));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("first"));
+    assert_eq!(
+        rt.state.app_seen,
+        [
+            (Key::Tab, hyper),
+            (Key::Tab, hyper),
+            (Key::Tab, xkb_meta),
+            (Key::Tab, xkb_meta),
+        ]
+    );
+
+    // Plain Tab still traverses focus normally.
+    rt.set_key_modifier_state(KeyModifierState::default());
+    rt.key(key_ev(Key::Tab, Mods::default()));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("second"));
+
+    // Hyper+Tab and XKB Meta+Tab inside list and code blocks must neither indent nor move focus.
+    #[derive(Default)]
+    struct RichS {
+        list: TextEdit,
+        code: TextEdit,
+        input_seen: Vec<(Key, KeyModifierState)>,
+        app_seen: Vec<(Key, KeyModifierState)>,
+    }
+
+    fn rich_view(s: &RichS, _: &mut Cx<RichS>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(300.0, 160.0)
+            .child(
+                text_input(&s.list, style)
+                    .key("list")
+                    .size(260.0, 60.0)
+                    .on_edit(|s: &mut RichS| &mut s.list)
+                    .on_input_key(|s: &mut RichS, ev, tx| {
+                        s.input_seen.push((ev.key.clone(), tx.key_modifier_state()));
+                        false
+                    }),
+            )
+            .child(
+                text_input(&s.code, style)
+                    .key("code")
+                    .size(260.0, 60.0)
+                    .on_edit(|s: &mut RichS| &mut s.code)
+                    .on_input_key(|s: &mut RichS, ev, tx| {
+                        s.input_seen.push((ev.key.clone(), tx.key_modifier_state()));
+                        false
+                    }),
+            )
+    }
+
+    let mut list = TextEdit::new("item").rich();
+    list.set_block(crate::edit::Block::Bullet(0));
+    let mut code = TextEdit::new("let x = 1;").rich();
+    code.set_block(crate::edit::Block::Code);
+
+    let mut rich = Runtime::new(
+        RichS { list, code, ..RichS::default() },
+        rich_view,
+        (300.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rich.on_key = Some(|s, ev, tx| {
+        s.app_seen.push((ev.key.clone(), tx.key_modifier_state()));
+        true
+    });
+    rich.set_system_caret_blink(None);
+    rich.set_key_platform(KeyPlatform::Linux);
+    rich.frame(0.0);
+    click(&mut rich, "list");
+
+    rich.set_key_modifier_state(hyper);
+    rich.key(key_ev(Key::Tab, Mods::default()));
+    rich.set_key_modifier_state(xkb_meta);
+    rich.key(key_ev(Key::Tab, Mods::default()));
+    rich.frame(0.0);
+    assert_eq!(rich.state.list.blocks()[0], crate::edit::Block::Bullet(0));
+    assert_eq!(rich.state.list.text, "item");
+    assert!(rich.state.list.focused);
+    assert!(!rich.state.code.focused);
+    assert_eq!(rich.state.input_seen, [(Key::Tab, hyper), (Key::Tab, xkb_meta)]);
+    assert_eq!(rich.state.app_seen, [(Key::Tab, hyper), (Key::Tab, xkb_meta)]);
+
+    // Plain Tab indents the list item.
+    rich.set_key_modifier_state(KeyModifierState::default());
+    rich.key(key_ev(Key::Tab, Mods::default()));
+    rich.frame(0.0);
+    assert_eq!(rich.state.list.blocks()[0], crate::edit::Block::Bullet(1));
+
+    // Focus code block: Hyper+Tab must not insert indentation or move focus.
+    click(&mut rich, "code");
+    rich.state.code.set_caret(0);
+    rich.frame(0.0);
+    rich.state.input_seen.clear();
+    rich.state.app_seen.clear();
+
+    rich.set_key_modifier_state(hyper);
+    rich.key(key_ev(Key::Tab, Mods::default()));
+    rich.frame(0.0);
+    assert_eq!(rich.state.code.text, "let x = 1;");
+    assert!(rich.state.code.focused);
+    assert!(!rich.state.list.focused);
+    assert_eq!(rich.state.input_seen, [(Key::Tab, hyper)]);
+    assert_eq!(rich.state.app_seen, [(Key::Tab, hyper)]);
+
+    // Plain Tab indents the code block.
+    rich.set_key_modifier_state(KeyModifierState::default());
+    rich.key(key_ev(Key::Tab, Mods::default()));
+    rich.frame(0.0);
+    assert_ne!(rich.state.code.text, "let x = 1;");
+}
+
+#[test]
+fn extended_modifiers_windows_edit_chords_and_bare_command_xkb_meta_do_not_mutate() {
+    #[derive(Default)]
+    struct S {
+        edit: TextEdit,
+        input_seen: Vec<(Key, KeyModifierState)>,
+        app_seen: Vec<(Key, KeyModifierState)>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(300.0, 120.0).child(
+            text_input(&s.edit, style)
+                .single_line()
+                .key("field")
+                .size(260.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.edit)
+                .on_input_key(|s: &mut S, ev, tx| {
+                    s.input_seen.push((ev.key.clone(), tx.key_modifier_state()));
+                    false
+                }),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        S { edit: TextEdit::new("hello world"), ..S::default() },
+        view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(|s, ev, tx| {
+        s.app_seen.push((ev.key.clone(), tx.key_modifier_state()));
+        true
+    });
+    rt.set_system_caret_blink(None);
+    rt.set_key_platform(KeyPlatform::Windows);
+    rt.frame(0.0);
+    click(&mut rt, "field");
+
+    // Seed undo + redo history so Ctrl+Z / Ctrl+Y would visibly mutate text if triggered.
+    rt.state.edit.set_caret(11);
+    rt.frame(0.0);
+    rt.key(key_ev(Key::Text("!".into()), Mods::default()));
+    rt.frame(0.0);
+    rt.state.edit.break_history_group();
+    rt.state.edit.set_caret(0);
+    rt.frame(0.0);
+    rt.key(key_ev(Key::Text("A".into()), Mods::default()));
+    rt.frame(0.0);
+    rt.key(key_ev(Key::Text("z".into()), ctrl_mods()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "hello world!");
+
+    rt.state.edit.set_selection(0, 5);
+    rt.frame(0.0);
+    rt.state.input_seen.clear();
+    rt.state.app_seen.clear();
+    let _ = rt.take_copy_request();
+
+    // 1. Windows: Ctrl+Hyper+{x,c,v,a,z,y}, Shift+Hyper+Insert, and Ctrl+Hyper+Insert do not mutate.
+    let hyper = KeyModifierState::default().with_hyper(true);
+    rt.set_key_modifier_state(hyper);
+    for ch in ["x", "c", "v", "a", "z", "y"] {
+        rt.key(key_ev(Key::Text(ch.into()), ctrl_mods()));
+    }
+    rt.key(key_ev(Key::Insert, shift_mods()));
+    rt.key(key_ev(Key::Insert, ctrl_mods()));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.edit.text, "hello world!");
+    assert_eq!(rt.state.edit.range(), (0, 5));
+    assert!(rt.take_copy_request().is_none());
+    assert!(rt.edit.paste_queue.is_outbound_empty());
+    assert_eq!(rt.state.input_seen.len(), 8);
+    assert_eq!(rt.state.app_seen.len(), 8);
+    assert!(rt.state.input_seen.iter().all(|(_, ext)| *ext == hyper));
+    assert!(rt.state.app_seen.iter().all(|(_, ext)| *ext == hyper));
+
+    // 2. Exact repro: XKB Meta + Key::Command('x') with empty Mods::default() must not cut text.
+    rt.state.input_seen.clear();
+    rt.state.app_seen.clear();
+    let xkb_meta = KeyModifierState::default().with_xkb_meta(true);
+    rt.set_key_modifier_state(xkb_meta);
+    rt.key(key_ev(Key::Command('x'), Mods::default()));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.edit.text, "hello world!");
+    assert_eq!(rt.state.edit.range(), (0, 5));
+    assert!(rt.take_copy_request().is_none());
+    assert_eq!(rt.state.input_seen, [(Key::Command('x'), xkb_meta)]);
+    assert_eq!(rt.state.app_seen, [(Key::Command('x'), xkb_meta)]);
+
+    // Sanity: bare Key::Command('x') without XKB Meta cuts the selected text.
+    rt.set_key_modifier_state(KeyModifierState::default());
+    rt.key(key_ev(Key::Command('x'), Mods::default()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, " world!");
+    assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
+}

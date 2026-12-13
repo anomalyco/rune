@@ -117,7 +117,9 @@ impl RuntimeCore {
         self.kbd.disarm_direction_chord();
         one.key_repeat = repeat;
         let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
-        if focus::navigates(ev) { self.kbd.focus.step(focus_machine::FocusEvent::Navigated); }
+        if !(one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()) && focus::navigates(ev) {
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
+        }
         // With no focused element, app-owned navigation (e.g. a toolbar)
         // gets first refusal before Rune starts a new Tab traversal.
         let app_first = self.kbd.focus.path().is_none();
@@ -269,10 +271,12 @@ impl RuntimeCore {
                 return Handled;
             }
         }
-        match self.focus_key(app, ev, shown, layer_scope, one) {
-            focus::FocusKeyOutcome::Handled => return Handled,
-            focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
-            focus::FocusKeyOutcome::Ignored => {}
+        if !ext_mod {
+            match self.focus_key(app, ev, shown, layer_scope, one) {
+                focus::FocusKeyOutcome::Handled => return Handled,
+                focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
+                focus::FocusKeyOutcome::Ignored => {}
+            }
         }
         if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
