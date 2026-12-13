@@ -132,6 +132,28 @@ pub const fn repair_plan(
     RepairAction::Unrecoverable
 }
 
+/// Outcome of the install directory swap when publishing fails on Windows.
+///
+/// Reopening the previous build is only safe when the install root is confirmed intact
+/// (`Unchanged` or `Restored`). If a non-transacted `PlainSwap` failed to restore the previous
+/// bundle (`Unrestored`), the supervisor must record the failure without attempting to reopen an
+/// absent or broken install root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishFailure {
+    /// Publish failed before modifying the install root (or a TxF transaction rolled back cleanly).
+    Unchanged,
+    /// Non-transacted `PlainSwap` failed to place the new bundle and restored the previous bundle.
+    Restored,
+    /// Non-transacted `PlainSwap` failed to restore the previous bundle; install root is not intact.
+    Unrestored,
+}
+
+impl PublishFailure {
+    pub const fn root_intact(self) -> bool {
+        matches!(self, Self::Unchanged | Self::Restored)
+    }
+}
+
 /// Pure Windows `--apply-update` supervisor state machine.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HandoffState<Swap, Child, Pipe> {
@@ -160,12 +182,20 @@ pub enum HandoffState<Swap, Child, Pipe> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HandoffEvent<Swap, Child, Pipe> {
-    Start { relaunch: bool },
+    Start {
+        relaunch: bool,
+    },
     OldPidExited,
     OldPidTimeout,
     Published(Swap),
-    PublishFailed(String),
-    Spawned { child: Child, ready_pipe: Pipe },
+    PublishFailed {
+        reason: String,
+        status: PublishFailure,
+    },
+    Spawned {
+        child: Child,
+        ready_pipe: Pipe,
+    },
     SpawnFailed(String),
     NewReady,
     NewFailedBeforeReady(String),
@@ -291,12 +321,12 @@ pub fn step<Swap, Child, Pipe>(
             *state = HandoffState::LaunchingNew { swap };
             HandoffEffect::SpawnNew
         }
-        (HandoffState::Publishing { relaunch }, HandoffEvent::PublishFailed(reason)) => {
+        (HandoffState::Publishing { relaunch }, HandoffEvent::PublishFailed { reason, status }) => {
             *state = HandoffState::Failed;
             HandoffEffect::FailBeforeSwap {
                 reason,
                 retire_stage: true,
-                reopen_old: relaunch,
+                reopen_old: relaunch && status.root_intact(),
             }
         }
         (HandoffState::LaunchingNew { swap }, HandoffEvent::Spawned { child, ready_pipe }) => {

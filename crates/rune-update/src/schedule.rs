@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use crate::model::BuildChannel;
-use crate::time::Instant;
+use rune_core::time::Instant;
 
 /// How long the app may stay unfocused before due background ticks defer until focus returns.
 pub const ACTIVE_GRACE: Duration = Duration::from_secs(30 * 60);

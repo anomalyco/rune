@@ -258,7 +258,7 @@ pub fn unpack_with<R: BufRead>(
                 let mut options = OpenOptions::new();
                 options.write(true).create_new(true);
                 #[cfg(unix)]
-                options.mode(0o644 | (raw.mode & 0o111));
+                options.mode(if raw.mode & 0o111 != 0 { 0o755 } else { 0o644 });
                 let mut out = options
                     .open(&path)
                     .map_err(|e| create_error(&rel, "file", e))?;

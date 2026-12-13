@@ -325,23 +325,20 @@ fn tar_zst_strips_setuid_setgid_sticky_and_world_write_bits() {
 
     let zst = TarBuilder::new()
         .file("exec.bin", 0o4777, b"exe")
+        .file("owner_exec.bin", 0o700, b"own")
         .file("data.txt", 0o6666, b"dat")
         .finish_zst();
     let out = TempDir::new("tz-mode");
     tar_zst::unpack_slice(&zst, out.path(), Policy::default()).unwrap();
 
-    let exec_mode = fs::metadata(out.join("exec.bin"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o7777;
-    let data_mode = fs::metadata(out.join("data.txt"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o7777;
-    assert_eq!(exec_mode, 0o755, "0o4777 must strip to 0o755");
-    assert_eq!(data_mode, 0o644, "0o6666 must strip to 0o644");
+    let mode_of = |name: &str| fs::metadata(out.join(name)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode_of("exec.bin"), 0o755, "0o4777 must normalize to 0o755");
+    assert_eq!(
+        mode_of("owner_exec.bin"),
+        0o755,
+        "0o700 must normalize to 0o755"
+    );
+    assert_eq!(mode_of("data.txt"), 0o644, "0o6666 must normalize to 0o644");
 }
 
 #[test]

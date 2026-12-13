@@ -1,7 +1,7 @@
 //! Deterministic `.tar.zst` directory packer (`feature = "packaging"`).
 //!
 //! Walks the source directory in lexicographical order, normalizes timestamps (`mtime = 0`),
-//! ownership (`uid = gid = 0`), and permissions (`0o755` dirs, `0o644 | (mode & 0o111)` files),
+//! ownership (`uid = gid = 0`), and permissions (`0o755` dirs and executables, `0o644` non-executable files),
 //! emits PAX `x` headers only when paths/links/sizes exceed POSIX `ustar` limits, and compresses
 //! into a single Zstandard frame with `window_log <= MAX_WINDOW_LOG` (8 MiB).
 
@@ -209,7 +209,11 @@ fn walk_and_pack<W: Write>(
 #[cfg(unix)]
 fn normalized_file_mode(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
-    0o644 | (meta.permissions().mode() & 0o111)
+    if meta.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    }
 }
 
 #[cfg(not(unix))]

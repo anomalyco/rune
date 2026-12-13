@@ -12,20 +12,9 @@ use crate::schedule::{
 };
 use crate::tests::rng::{SplitMix64, fuzz_iters, fuzz_seed};
 
-#[cfg(feature = "in-app")]
-fn test_clock_base() -> crate::time::Instant {
-    rune_core::time::now()
-}
-
-#[cfg(not(feature = "in-app"))]
-#[allow(clippy::disallowed_methods)]
-fn test_clock_base() -> crate::time::Instant {
-    std::time::Instant::now()
-}
-
 #[test]
 fn schedule_exact_boundary_invariants_is1_to_is4() {
-    let base = test_clock_base();
+    let base = rune_core::time::now();
     let t = |secs: u64| base + Duration::from_secs(secs);
 
     // I-S1: Channel cooldown durations.
@@ -169,7 +158,7 @@ fn schedule_1000_seeded_30_day_virtual_clock_storms() {
     let seed = fuzz_seed(0x5255_4e45_0002_b102);
     let iters = fuzz_iters(1_000);
     let mut rng = SplitMix64::new(seed);
-    let base = test_clock_base();
+    let base = rune_core::time::now();
     const THIRTY_DAYS_SECS: u64 = 30 * 24 * 60 * 60;
 
     for storm in 0..iters {

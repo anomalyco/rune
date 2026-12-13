@@ -6,6 +6,7 @@ pub(crate) mod rng;
 
 mod handoff_machine_torture;
 mod machine_torture;
+#[cfg(feature = "in-app")]
 mod schedule_torture;
 
 #[cfg(all(

@@ -15,6 +15,7 @@ pub mod handoff;
 pub mod machine;
 pub mod model;
 pub mod policy;
+#[cfg(feature = "in-app")]
 pub mod schedule;
 
 #[cfg(all(
@@ -28,15 +29,6 @@ pub mod tar_zst;
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub mod delta;
-
-/// Monotonic instant type used by [`schedule`]: `rune_core::time::Instant` when `in-app` is
-/// enabled, or `std::time::Instant` when compiled standalone without `rune-core`.
-pub mod time {
-    #[cfg(feature = "in-app")]
-    pub use rune_core::time::Instant;
-    #[cfg(not(feature = "in-app"))]
-    pub use std::time::Instant;
-}
 
 /// Returns `true` on desktop targets where native in-app staging and binary patching are supported.
 pub const fn is_desktop_target() -> bool {

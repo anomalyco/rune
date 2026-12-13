@@ -107,6 +107,10 @@ fn simulated_cow_clone(src: &File, dst: &Path, mode: u32) -> io::Result<Option<F
 
 #[test]
 fn delta_dual_magic_roundtrip_mismatch_rejection_and_reheader() {
+    assert_eq!(delta::format::safe_file_mode(0o700), 0o755);
+    assert_eq!(delta::format::safe_file_mode(0o4777), 0o755);
+    assert_eq!(delta::format::safe_file_mode(0o0666), 0o644);
+    assert_eq!(delta::format::safe_file_mode(0o0600), 0o644);
     let ws = TempDir::new("delta-magic");
     let old_dir = ws.join("old");
     let new_dir = ws.join("new");

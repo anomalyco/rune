@@ -477,6 +477,10 @@ fn all_mac_events() -> Vec<macos::HandoffEvent<LinearToken, LinearToken, LinearT
             force_nsworkspace: false,
         },
         macos::HandoffEvent::Start {
+            relaunch: false,
+            force_nsworkspace: true,
+        },
+        macos::HandoffEvent::Start {
             relaunch: true,
             force_nsworkspace: false,
         },
@@ -551,8 +555,8 @@ fn macos_handoff_exhaustive_walk_zero_leaks_and_rollback_before_reopen() {
     assert!(visited.contains(&MacTag::VerifyingNsWorkspaceSurvival));
     assert_eq!(
         visited.len(),
-        16,
-        "all 16 macOS handoff states reachable: {visited:?}"
+        18,
+        "all 18 macOS handoff states reachable: {visited:?}"
     );
 }
 
@@ -670,7 +674,18 @@ fn all_win_events() -> Vec<windows::HandoffEvent<LinearToken, LinearToken, Linea
         windows::HandoffEvent::OldPidExited,
         windows::HandoffEvent::OldPidTimeout,
         windows::HandoffEvent::Published(LinearToken::new("swap")),
-        windows::HandoffEvent::PublishFailed("sharing violation".into()),
+        windows::HandoffEvent::PublishFailed {
+            reason: "txf rolled back".into(),
+            status: windows::PublishFailure::Unchanged,
+        },
+        windows::HandoffEvent::PublishFailed {
+            reason: "plain restored old".into(),
+            status: windows::PublishFailure::Restored,
+        },
+        windows::HandoffEvent::PublishFailed {
+            reason: "plain restore failed".into(),
+            status: windows::PublishFailure::Unrestored,
+        },
         windows::HandoffEvent::Spawned {
             child: LinearToken::new("child"),
             ready_pipe: LinearToken::new("pipe"),
@@ -694,8 +709,26 @@ fn windows_handoff_and_plain_swap_exhaustive_walks() {
     while let Some(tag) = q.pop_front() {
         for ev in all_win_events() {
             let mut st = build_win_state(tag);
+            let pub_fail_status = match &ev {
+                windows::HandoffEvent::PublishFailed { status, .. } => Some(*status),
+                _ => None,
+            };
             let eff = windows::step(&mut st, ev);
             let next_tag = win_tag(&st);
+            if let (WinTag::Publishing { relaunch }, Some(status)) = (tag, pub_fail_status) {
+                let want_reopen = relaunch && status.root_intact();
+                assert!(
+                    matches!(
+                        eff,
+                        windows::HandoffEffect::FailBeforeSwap {
+                            retire_stage: true,
+                            reopen_old,
+                            ..
+                        } if reopen_old == want_reopen
+                    ),
+                    "PublishFailed({status:?}, relaunch={relaunch}) expected reopen_old={want_reopen}, got {eff:?}"
+                );
+            }
 
             if matches!(eff, windows::HandoffEffect::ReopenRestoredAndFail { .. }) {
                 assert_eq!(
@@ -719,61 +752,110 @@ fn windows_handoff_and_plain_swap_exhaustive_walks() {
         "all 10 Windows handoff states reachable: {visited:?}"
     );
 
-    // 2. PlainSwapState exhaustive walk.
+    // 2. PlainSwapState exhaustive walk asserting exact effects on every transition.
+    use windows::{PlainSwapEffect, PlainSwapEvent, PlainSwapState};
     let mut plain_seen: HashSet<u8> = HashSet::new();
-    let disc = |s: &windows::PlainSwapState| -> u8 {
+    let disc = |s: &PlainSwapState| -> u8 {
         match s {
-            windows::PlainSwapState::Staged => 0,
-            windows::PlainSwapState::MovingOldAside => 1,
-            windows::PlainSwapState::PlacingNew => 2,
-            windows::PlainSwapState::RollingBack { .. } => 3,
-            windows::PlainSwapState::Committed => 4,
-            windows::PlainSwapState::RolledBack => 5,
-            windows::PlainSwapState::Failed => 6,
+            PlainSwapState::Staged => 0,
+            PlainSwapState::MovingOldAside => 1,
+            PlainSwapState::PlacingNew => 2,
+            PlainSwapState::RollingBack { .. } => 3,
+            PlainSwapState::Committed => 4,
+            PlainSwapState::RolledBack => 5,
+            PlainSwapState::Failed => 6,
         }
     };
-    let mut pq = VecDeque::from([windows::PlainSwapState::Staged]);
+    let mut pq = VecDeque::from([PlainSwapState::Staged]);
     plain_seen.insert(0);
     while let Some(st) = pq.pop_front() {
         let events = [
-            windows::PlainSwapEvent::Begin,
-            windows::PlainSwapEvent::OldMovedAside,
-            windows::PlainSwapEvent::MoveOldFailed("locked".into()),
-            windows::PlainSwapEvent::NewPlaced,
-            windows::PlainSwapEvent::PlaceNewFailed("enospc".into()),
-            windows::PlainSwapEvent::OldRestored,
-            windows::PlainSwapEvent::RestoreFailed("io".into()),
+            PlainSwapEvent::Begin,
+            PlainSwapEvent::OldMovedAside,
+            PlainSwapEvent::MoveOldFailed("locked".into()),
+            PlainSwapEvent::NewPlaced,
+            PlainSwapEvent::PlaceNewFailed("enospc".into()),
+            PlainSwapEvent::OldRestored,
+            PlainSwapEvent::RestoreFailed("io".into()),
         ];
         for ev in events {
             let mut cur = st.clone();
-            let eff = windows::step_plain_swap(&mut cur, ev);
-            if !matches!(eff, windows::PlainSwapEffect::Unexpected { .. })
-                && plain_seen.insert(disc(&cur))
-            {
+            let eff = windows::step_plain_swap(&mut cur, ev.clone());
+            match (&st, &ev) {
+                (PlainSwapState::Staged, PlainSwapEvent::Begin) => {
+                    assert_eq!(eff, PlainSwapEffect::MoveOldAside);
+                    assert_eq!(cur, PlainSwapState::MovingOldAside);
+                }
+                (PlainSwapState::MovingOldAside, PlainSwapEvent::OldMovedAside) => {
+                    assert_eq!(eff, PlainSwapEffect::PlaceNew);
+                    assert_eq!(cur, PlainSwapState::PlacingNew);
+                }
+                (PlainSwapState::MovingOldAside, PlainSwapEvent::MoveOldFailed(r)) => {
+                    assert_eq!(
+                        eff,
+                        PlainSwapEffect::DoneFailed {
+                            reason: r.clone(),
+                            rollback_error: None,
+                        }
+                    );
+                    assert_eq!(cur, PlainSwapState::Failed);
+                }
+                (PlainSwapState::PlacingNew, PlainSwapEvent::NewPlaced) => {
+                    assert_eq!(eff, PlainSwapEffect::DoneCommitted);
+                    assert_eq!(cur, PlainSwapState::Committed);
+                }
+                (PlainSwapState::PlacingNew, PlainSwapEvent::PlaceNewFailed(r)) => {
+                    assert_eq!(eff, PlainSwapEffect::RestoreOld);
+                    assert_eq!(cur, PlainSwapState::RollingBack { reason: r.clone() });
+                }
+                (PlainSwapState::RollingBack { reason }, PlainSwapEvent::OldRestored) => {
+                    assert_eq!(
+                        eff,
+                        PlainSwapEffect::DoneRolledBack {
+                            reason: reason.clone()
+                        }
+                    );
+                    assert_eq!(cur, PlainSwapState::RolledBack);
+                }
+                (PlainSwapState::RollingBack { reason }, PlainSwapEvent::RestoreFailed(rb)) => {
+                    assert_eq!(
+                        eff,
+                        PlainSwapEffect::DoneFailed {
+                            reason: reason.clone(),
+                            rollback_error: Some(rb.clone()),
+                        }
+                    );
+                    assert_eq!(cur, PlainSwapState::Failed);
+                }
+                _ => {
+                    assert!(matches!(eff, PlainSwapEffect::Unexpected { .. }));
+                    assert_eq!(cur, PlainSwapState::Failed);
+                }
+            }
+            if !matches!(eff, PlainSwapEffect::Unexpected { .. }) && plain_seen.insert(disc(&cur)) {
                 pq.push_back(cur);
             }
         }
     }
     assert_eq!(plain_seen.len(), 7, "all 7 PlainSwapState modes reachable");
 
-    // 3. All 8 repair_plan combinations.
+    // 3. All 8 / 8 repair_plan truth-table combinations (2^3).
     use windows::{RepairAction, repair_plan};
-    assert_eq!(repair_plan(true, false, false), RepairAction::NothingNeeded);
-    assert_eq!(repair_plan(true, true, true), RepairAction::NothingNeeded);
-    assert_eq!(
-        repair_plan(false, true, false),
-        RepairAction::PromoteVerifiedStage
-    );
-    assert_eq!(
-        repair_plan(false, true, true),
-        RepairAction::PromoteVerifiedStage
-    );
-    assert_eq!(
-        repair_plan(false, false, true),
-        RepairAction::RestorePrevious
-    );
-    assert_eq!(
-        repair_plan(false, false, false),
-        RepairAction::Unrecoverable
-    );
+    let cases = [
+        (true, true, true, RepairAction::NothingNeeded),
+        (true, true, false, RepairAction::NothingNeeded),
+        (true, false, true, RepairAction::NothingNeeded),
+        (true, false, false, RepairAction::NothingNeeded),
+        (false, true, true, RepairAction::PromoteVerifiedStage),
+        (false, true, false, RepairAction::PromoteVerifiedStage),
+        (false, false, true, RepairAction::RestorePrevious),
+        (false, false, false, RepairAction::Unrecoverable),
+    ];
+    for (root_exists, stage_valid, previous_exists, expected) in cases {
+        assert_eq!(
+            repair_plan(root_exists, stage_valid, previous_exists),
+            expected,
+            "repair_plan({root_exists}, {stage_valid}, {previous_exists})"
+        );
+    }
 }

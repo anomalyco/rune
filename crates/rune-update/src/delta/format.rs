@@ -48,9 +48,9 @@ fn default_mode() -> u32 {
 }
 
 /// Masks a file mode from a patch manifest to portable non-world-writable permissions:
-/// always `rw-r--r--` plus execute bits only when requested (`0o644 | (mode & 0o111)`).
+/// strictly `0o755` when any execute bit is set (`mode & 0o111 != 0`), else `0o644`.
 pub fn safe_file_mode(mode: u32) -> u32 {
-    0o644 | (mode & 0o111)
+    if mode & 0o111 != 0 { 0o755 } else { 0o644 }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
