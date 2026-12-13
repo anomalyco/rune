@@ -269,6 +269,10 @@ impl RuntimeCore {
             self.paint.keep.cycles.check_t = Some(t);
             return Err("checked against an ordinary frame");
         }
+        let stamp_snap = self.idle_stamp_loop_snapshot();
+        let non_quiet_slots = !scroll_steps.is_empty()
+            || !opacity_plan.track_updates.is_empty()
+            || !opacity_plan.live_updates.is_empty();
         self.clock = wall;
         self.t = t;
         self.scene.set_time(t);
@@ -282,14 +286,19 @@ impl RuntimeCore {
         if !scroll_steps.is_empty() {
             self.apply_scroll_steps(&scroll_steps, &mut patched);
         }
+        let applied_caret_pulse = caret_plan.is_some();
         if let Some(cp) = caret_plan {
             self.apply_caret_pulse(cp, wall, &mut patched);
         }
+        let spliced_shape = shape_plan.is_some();
         if let Some(sp) = shape_plan {
             self.apply_loop_shape_splices(sp);
         }
         for range in &self.paint.keep.cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);
+        }
+        if has_icons {
+            self.paint.icon_anim_wake = icon_wake;
         }
         self.rearm_loop_wake(icon_wake);
         if rewind_active {
@@ -301,6 +310,11 @@ impl RuntimeCore {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
         self.sync_loop_step_upload_prefix(&patched, None);
+        if non_quiet_slots {
+            self.paint.fast.clear_idle_stamp();
+        } else {
+            self.sync_idle_stamp_after_loop_step(stamp_snap, applied_caret_pulse, spliced_shape);
+        }
         Ok(patched)
     }
 

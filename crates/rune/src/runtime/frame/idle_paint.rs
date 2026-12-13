@@ -6,7 +6,10 @@
 //! and repainting unkeepable containers (`scroll`, `input`, `links`, ancestor chains) only for
 //! `Presented::unchanged_core` to discard the identical instances.
 
-use std::hash::{Hash, Hasher};
+#[path = "idle_paint/stamp.rs"]
+mod stamp;
+
+pub(in crate::runtime) use stamp::IdlePaintStamp;
 
 use super::*;
 
@@ -17,45 +20,6 @@ pub(super) enum IdleBuildSkip {
     Rebuild,
     /// Skipped `build()` (zero-patch idle/pixels/shape splice or quiet in-place loop/icon patch).
     Skipped { animating: bool },
-}
-
-/// Compact snapshot of every external paint input read by [`RuntimeCore::build`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) struct IdlePaintStamp {
-    commits: u64,
-    nodes_gen: u64,
-    node_count: usize,
-    build_gen: u64,
-    live_text_gen: u64,
-    live_layout_gen: u64,
-    composition_gen: u64,
-    touch_selection_rev: u64,
-    scale_bits: u32,
-    viewport_bits: [u32; 2],
-    window_scale_bits: u32,
-    text_emit_key: u64,
-    atlas_rasterized: u64,
-    atlas_resets: u64,
-    outlines_gen: u64,
-    icon_swap_id: u64,
-    image_max_side: u32,
-    image_layout_gen: u64,
-    active_shape_hash: u64,
-    caret_blink_stamp: u64,
-    state_hash: u64,
-}
-
-impl IdlePaintStamp {
-    #[inline]
-    fn matches_ignoring_active_shapes(self, other: Self) -> bool {
-        Self {
-            active_shape_hash: 0,
-            ..self
-        } == Self {
-            active_shape_hash: 0,
-            ..other
-        }
-    }
 }
 
 impl RuntimeCore {
@@ -260,206 +224,6 @@ impl RuntimeCore {
             && self.slack_hold_wake_at().is_none()
     }
 
-    fn compute_idle_paint_stamp(&self) -> IdlePaintStamp {
-        let mut h = rune_motion::Fx::default();
-        (
-            self.paint.srgb_blend,
-            self.transparent,
-            self.track_marks,
-            self.reduced_motion,
-            self.host.system_reduced_transparency,
-            self.env.system_dark,
-            self.host.window_focused,
-            self.host.nonactivating_overlay,
-            self.host.window_resting,
-            self.paint.material_flags_bits(),
-            self.paint.max_native_materials(),
-            self.text.smoothing,
-        )
-            .hash(&mut h);
-        (
-            self.time_scale.to_bits(),
-            self.text.font_smoothing(),
-            self.host.page.is_some(),
-            self.images.animated_images_paused(),
-            self.host.system_invert_colors,
-        )
-            .hash(&mut h);
-        let (page_win_top, page_win_h) = self.page_window();
-        for v in [
-            self.root_y_offset(),
-            self.page_scroll_y(),
-            page_win_top,
-            page_win_h,
-        ] {
-            h.write_u32(v.to_bits());
-        }
-        for c in self.clear_color() {
-            h.write_u32(c.to_bits());
-        }
-        self.kbd.focus.path().hash(&mut h);
-        (
-            self.kbd.focus.keyboard(),
-            self.kbd.focus.shown(),
-            self.kbd.focus.entered_by_keys(),
-            self.kbd.focus.hovered(),
-            self.default_ring_owner(),
-            self.active_modal(),
-            self.commit.defaults.force_focus_rings,
-        )
-            .hash(&mut h);
-        if let Some(ring) = self.commit.defaults.focus_ring {
-            let c = ring.color;
-            [ring.width, ring.offset, c.r, c.g, c.b, c.a]
-                .map(f32::to_bits)
-                .hash(&mut h);
-        }
-        self.commit.defaults.marks.hash(&mut h);
-        self.pointer.left().hash(&mut h);
-        self.pointer.hover_held().hash(&mut h);
-        self.pointer.hover_hold_released().hash(&mut h);
-        if let Some((id, link)) = self.hovered_link() {
-            h.write_u8(1);
-            h.write_u64(id.0);
-            link.hash(&mut h);
-        } else {
-            h.write_u8(0);
-        }
-        self.pointer.hash_help_paint_state(&mut h);
-        self.edit.link_focus().hash(&mut h);
-        if let Some(dc) = self.edit.text_drag.drop_caret() {
-            h.write_u8(1);
-            dc.path.hash(&mut h);
-            dc.byte.hash(&mut h);
-            matches!(dc.side, parley::Affinity::Upstream).hash(&mut h);
-        } else {
-            h.write_u8(0);
-        }
-        matches!(self.edit.selectable.affinity, parley::Affinity::Upstream).hash(&mut h);
-        if let Some(sel) = self.edit.selectable.phase.selection() {
-            h.write_u8(1);
-            sel.path.hash(&mut h);
-            sel.content.len().hash(&mut h);
-            sel.anchor.hash(&mut h);
-            sel.focus.hash(&mut h);
-            sel.between.hash(&mut h);
-            if let Some(far) = sel.far.as_ref() {
-                h.write_u8(1);
-                far.path.hash(&mut h);
-                far.content.len().hash(&mut h);
-            } else {
-                h.write_u8(0);
-            }
-        } else {
-            h.write_u8(0);
-        }
-        let mut scroll_mix = 0u64;
-        for (&id, st) in &self.scroll.scrolls {
-            let mut sh = rune_motion::Fx::default();
-            sh.write_u64(id.0);
-            sh.write_u64(st.offset.to_bits());
-            sh.write_u64(st.x.offset.to_bits());
-            sh.write_u32(st.held as u32);
-            sh.write_u32(st.slack.height().to_bits());
-            scroll_mix = scroll_mix.wrapping_add(sh.finish());
-        }
-        for (path, &off) in &self.edit.input_scroll {
-            let mut sh = rune_motion::Fx::default();
-            path.hash(&mut sh);
-            sh.write_u32(off.to_bits());
-            scroll_mix = scroll_mix.wrapping_add(sh.finish());
-        }
-        h.write_u64(scroll_mix);
-        for keep in self.scroll.requests.keeps() {
-            h.write_u8(1);
-            keep.path.hash(&mut h);
-            keep.viewport.hash(&mut h);
-            h.write_u32(keep.was.to_bits());
-            keep.explicit.hash(&mut h);
-            if let Some(hold) = &keep.hold {
-                h.write_u8(1);
-                hold.path.hash(&mut h);
-                h.write_u32(hold.inset.to_bits());
-                hold.just_finished_give.hash(&mut h);
-                hold.just_finished_shut.hash(&mut h);
-            } else {
-                h.write_u8(0);
-            }
-        }
-        h.write_u8(0);
-
-        let caret_blink_stamp = self.compute_caret_blink_stamp();
-        let active_shape_hash = self.active_shape_hash(false);
-
-        IdlePaintStamp {
-            commits: self.commit.commits,
-            nodes_gen: self.tree.nodes_gen(),
-            node_count: self.tree.nodes.len(),
-            build_gen: self.tree.build_gen,
-            live_text_gen: self.frame.live_text_gen,
-            live_layout_gen: self.frame.live_layout_gen,
-            composition_gen: self.edit.composition_gen,
-            touch_selection_rev: self.edit.touch_selection_rev,
-            scale_bits: self.env.scale.to_bits(),
-            viewport_bits: [self.viewport.0.to_bits(), self.viewport.1.to_bits()],
-            window_scale_bits: self.window_scale().to_bits(),
-            text_emit_key: self.text.emit_key(),
-            atlas_rasterized: self.text.atlas.rasterized(),
-            atlas_resets: self.text.atlas.resets(),
-            outlines_gen: self.text.atlas.outlines.generation(),
-            icon_swap_id: crate::text::icon::swap_id() as u64,
-            image_max_side: crate::pixels::max_side(),
-            image_layout_gen: self.images.layout_gen(),
-            active_shape_hash,
-            caret_blink_stamp,
-            state_hash: h.finish(),
-        }
-    }
-
-    fn compute_caret_blink_stamp(&self) -> u64 {
-        let mut bh = rune_motion::Fx::default();
-        bh.write_u64(self.edit.caret_blink.paint_stamp());
-        self.caret_blink_eligible().hash(&mut bh);
-        self.caret_window_focused().hash(&mut bh);
-        if let Some(timing) = self.host.system_caret_blink {
-            let (on, off) = timing.as_secs_pair();
-            bh.write_u8(1);
-            bh.write_u64(on.to_bits());
-            bh.write_u64(off.to_bits());
-        } else {
-            bh.write_u8(0);
-        }
-        bh.finish()
-    }
-
-    fn active_shape_hash(&self, painted: bool) -> u64 {
-        if !self.tree.has_versioned_shapes() {
-            return 0;
-        }
-        let mut sh = rune_motion::Fx::default();
-        for &i in &self.tree.versioned_shape_nodes {
-            if let Some(n) = self.tree.nodes.get(i)
-                && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
-                && sb.is_active()
-            {
-                sh.write_u64(n.id.0);
-                if painted {
-                    match self.shape_painted_rev(n.id, n.epoch) {
-                        Some(rev) => {
-                            sh.write_u8(1);
-                            sh.write_u64(rev);
-                        }
-                        None => sh.write_u8(0),
-                    }
-                } else {
-                    sh.write_u8(1);
-                    sh.write_u64(sb.current_rev());
-                }
-            }
-        }
-        sh.finish()
-    }
-
     /// Attempts to skip [`RuntimeCore::build`] during a quiet resting frame (zero-patch idle
     /// skip, content-only same-size `Pixels` refresh, active/passive versioned-shape splice, or
     /// in-place patching of `loop_step`-compatible loops and animated SVG icons).
@@ -507,7 +271,8 @@ impl RuntimeCore {
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
             && self.frame.live_text_reflows.is_empty();
-        if !idle_quiet && !pixels_in_place && !shape_only {
+        if (!idle_quiet && !pixels_in_place && !shape_only) || !self.idle_stamp_scalars_match(prev)
+        {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
@@ -601,6 +366,9 @@ impl RuntimeCore {
         {
             return IdleBuildSkip::Rebuild;
         }
+        if !self.idle_stamp_scalars_match(prev) {
+            return IdleBuildSkip::Rebuild;
+        }
         let cur = self.compute_idle_paint_stamp();
         if cur != prev {
             return IdleBuildSkip::Rebuild;
@@ -637,7 +405,8 @@ impl RuntimeCore {
         );
         let next_eligible = !self.text.atlas.missed_this_frame()
             && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible());
-        self.paint.fast.idle_stamp = next_eligible.then(|| self.compute_idle_paint_stamp());
+        self.paint.fast.idle_stamp =
+            next_eligible.then(|| self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix)));
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -665,9 +434,11 @@ impl RuntimeCore {
                 || self.text.async_fallbacks_ready()
                 || self.frame.live_size_springs
                 || !self.frame.live_size_patches.is_empty()
-                || !self.frame.live_text_reflows.is_empty()
-                || self.motion.rewind().is_some())
+                || !self.frame.live_text_reflows.is_empty())
         {
+            return IdleBuildSkip::Rebuild;
+        }
+        if !self.idle_stamp_scalars_match(prev) {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
@@ -679,10 +450,22 @@ impl RuntimeCore {
         if !stamp_ok {
             return IdleBuildSkip::Rebuild;
         }
+        let (atlas_before, outlines_before) = (
+            self.text.atlas.rasterized(),
+            self.text.atlas.outlines.generation(),
+        );
         let Some(animating) = self.try_patch_quiet_loops(has_dirty_shapes) else {
             return IdleBuildSkip::Rebuild;
         };
         let mut next_stamp = cur;
+        let atlas_after = self.text.atlas.rasterized();
+        if atlas_after != atlas_before {
+            next_stamp.atlas_rasterized = atlas_after;
+        }
+        let outlines_after = self.text.atlas.outlines.generation();
+        if outlines_after != outlines_before {
+            next_stamp.outlines_gen = outlines_after;
+        }
         next_stamp.caret_blink_stamp = self.compute_caret_blink_stamp();
         next_stamp.active_shape_hash = self.active_shape_hash(true);
         self.paint.fast.idle_stamp = Some(next_stamp);
@@ -714,7 +497,8 @@ impl RuntimeCore {
         let eligible = base_ok
             && ((!animating && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible()))
                 || (only_quiet_anim
-                    && self.idle_paint_base_eligible(false, true, false)
+                    && self.idle_paint_base_eligible(true, true, false)
+                    && self.quiet_scene_and_moved_clean()
                     && self.quiet_loop_slots_eligible()));
         self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }
@@ -746,6 +530,9 @@ mod pixels_fast_tests;
 #[cfg(test)]
 #[path = "idle_paint_loop_tests.rs"]
 mod loop_tests;
+#[cfg(test)]
+#[path = "idle_paint_stamp_tests.rs"]
+mod stamp_tests;
 #[cfg(test)]
 #[path = "idle_paint_tests.rs"]
 mod tests;

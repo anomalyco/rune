@@ -512,7 +512,7 @@ impl state::PaintState {
     pub(in crate::runtime) fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
         !self.keep.off_once
             && self.paint_rank.is_none()
-            && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty() && self.layer_drop_shadows.is_empty() && self.backdrop_filters.is_empty()
+            && self.layer_motion_blurs.is_empty()
             && self.scale_frame.is_none()
             && !self.pixel_snap.easing()
     }
