@@ -1,0 +1,1 @@
+- Document `El::fold_glide` and `FoldGlide::spring` pinned-end duration flooring (`GROWTH.duration * sqrt(span / WHOLE_REACH)`) and `1/16 pt` (`SETTLE`) settling behavior (#6767).

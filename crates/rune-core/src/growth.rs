@@ -190,6 +190,10 @@ const FOLD_FEATHER_GROW: f32 = 600.0;
 /// edge's feather (the stack's `StreamEdge::mask_max` when `None`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldGlide {
+    /// The fold's own spring, used in place of the stack's spring. Opening from rest at a pinned
+    /// stack end floors its duration at `GROWTH.duration * sqrt(span / WHOLE_REACH)` (see
+    /// [`GROWTH`] and [`WHOLE_REACH`]) to bound opening acceleration, and the visible fold
+    /// settles smoothly down to within `1/16 pt` (`SETTLE`) before coming to rest.
     pub spring: Spring,
     pub feather: Option<f32>,
 }
