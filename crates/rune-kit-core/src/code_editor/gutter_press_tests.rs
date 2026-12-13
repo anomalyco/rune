@@ -694,3 +694,64 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_press() {
     assert_eq!(huge.line_number(), usize::MAX);
     assert_eq!(huge.to_line_event(), LineEvent::Press { at: u32::MAX, column: Column::Numbers, shift: true });
 }
+
+#[test]
+fn code_editor_gutter_press_clears_and_restores_multi_caret_selections() {
+    struct S {
+        code: TextEdit,
+        sel_events: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        CodeEditor::new(&s.code)
+            .width(Some(320.0))
+            .rows(5)
+            .on_edit(|st: &mut S| &mut st.code)
+            .on_input_selection(|st: &mut S, _| st.sel_events += 1)
+            .build(&k)
+            .key("ed")
+    }
+
+    let src = "alpha\nbeta\ngamma\ndelta";
+    let mut code = TextEdit::new(src);
+    code.set_selection(0, 6);
+    assert!(code.add_caret(11));
+    assert!(code.add_selection(17, 22));
+    let before_carets = code.carets();
+    assert_eq!(before_carets.len(), 3);
+
+    let mut rt = Runtime::new(S { code, sel_events: 0 }, view, (360.0, 260.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let line_px = Kit::neutral(true).ty.mono.line_px();
+    let g_rect = find_el(&rt, "gutter").expect("gutter").rect;
+    let p0 = gutter_row_point(g_rect, PAD_Y, line_px, 0);
+    let p1 = gutter_row_point(g_rect, PAD_Y, line_px, 1);
+
+    // 1. Pressing gutter line 0 keeps primary (0, 6) identical but clears secondary carets,
+    //    so on_input_selection must still fire; cancelling restores all 3 carets and fires again.
+    rt.pointer_down(p0.0, p0.1);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.code.has_extra_carets(), "gutter press clears secondary carets");
+    assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 6));
+    assert_eq!(rt.state.sel_events, 1, "removing secondary carets must fire on_input_selection");
+
+    rt.cancel_pointer();
+    settle(&mut rt);
+    assert_eq!(rt.state.code.carets(), before_carets, "cancel must restore all secondary carets");
+    assert_eq!(rt.state.sel_events, 2, "restoring secondary carets on cancel must fire on_input_selection");
+
+    // 2. Dragging across lines and cancelling also restores the full multi-caret snapshot.
+    rt.pointer_down(p0.0, p0.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p1.0, p1.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.code.selected(), "alpha\nbeta\n");
+    assert!(!rt.state.code.has_extra_carets());
+
+    rt.cancel_pointer();
+    settle(&mut rt);
+    assert_eq!(rt.state.code.carets(), before_carets, "cancel after drag must restore full multi-caret state");
+    assert_eq!(rt.state.sel_events, 5);
+}

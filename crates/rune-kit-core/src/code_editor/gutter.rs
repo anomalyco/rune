@@ -107,12 +107,11 @@ pub(super) struct EditorGutterSelect {
     pub(super) on_selection: Option<TxHandler>,
 }
 
-#[derive(Clone, Copy)]
 struct ActiveGutterDrag {
     down_line: usize,
     last_line: usize,
     select_anchor_line: usize,
-    before_selection: Option<(usize, usize)>,
+    before_selection: Option<Box<dyn FnOnce(&mut TextEdit)>>,
     mods: Mods,
     clicks: u32,
     claimed: bool,
@@ -264,6 +263,17 @@ fn apply_gutter_line_selection(edit: &mut TextEdit, plan: &GutterPlan, anchor_li
     edit.set_selection(anchor_byte, focus_byte);
 }
 
+fn snapshot_edit_selection(edit: &TextEdit) -> Box<dyn FnOnce(&mut TextEdit)> {
+    let anchor = edit.anchor;
+    let focus = edit.focus;
+    let affinity = edit.affinity;
+    let mut saved = edit.snapshot_carets();
+    let secondary = if saved.len() > 1 { saved.split_off(1) } else { Vec::new() };
+    Box::new(move |e: &mut TextEdit| {
+        e.set_primary_with_saved_carets(anchor, focus, affinity, &secondary);
+    })
+}
+
 fn build_gutter_drag_handler(
     plan: GutterPlan,
     pad_y: f32,
@@ -302,13 +312,13 @@ fn build_gutter_drag_handler(
                     && let Some(sel) = &editor_select
                     && let Some(edit) = sel.lens.try_call(s.reborrow())
                 {
-                    let before = (edit.anchor, edit.focus);
-                    before_selection = Some(before);
+                    let before = (edit.carets(), edit.affinity);
+                    before_selection = Some(snapshot_edit_selection(edit));
                     select_anchor_line =
                         if mods.shift { plan.collapsed_header_for(selection_anchor_source_line(edit)) } else { line };
                     edit.focused = true;
                     apply_gutter_line_selection(edit, &plan, select_anchor_line, line);
-                    sel_changed = (edit.anchor, edit.focus) != before;
+                    sel_changed = (edit.carets(), edit.affinity) != before;
                 }
                 slot.borrow_mut().active_drag = Some(ActiveGutterDrag {
                     down_line: line,
@@ -324,26 +334,28 @@ fn build_gutter_drag_handler(
                 }
             }
             Phase::Move => {
-                let cur = slot.borrow().active_drag;
-                let Some(mut drag) = cur else {
+                let next = {
+                    let mut caches = slot.borrow_mut();
+                    caches.active_drag.as_mut().and_then(|drag| {
+                        let line = plan.hit_source_line(d.y, pad_y)?;
+                        if line == drag.last_line {
+                            return None;
+                        }
+                        drag.last_line = line;
+                        Some((drag.down_line, drag.select_anchor_line, drag.mods, drag.clicks, drag.claimed, line))
+                    })
+                };
+                let Some((down_line, select_anchor_line, mods, clicks, claimed, line)) = next else {
                     return;
                 };
-                let Some(line) = plan.hit_source_line(d.y, pad_y) else {
-                    return;
-                };
-                if line == drag.last_line {
-                    return;
-                }
-                drag.last_line = line;
-                slot.borrow_mut().active_drag = Some(drag);
                 let mut sel_changed = false;
-                if !drag.claimed
+                if !claimed
                     && let Some(sel) = &editor_select
                     && let Some(edit) = sel.lens.try_call(s.reborrow())
                 {
-                    let before = (edit.anchor, edit.focus);
-                    apply_gutter_line_selection(edit, &plan, drag.select_anchor_line, line);
-                    sel_changed = (edit.anchor, edit.focus) != before;
+                    let before = (edit.carets(), edit.affinity);
+                    apply_gutter_line_selection(edit, &plan, select_anchor_line, line);
+                    sel_changed = (edit.carets(), edit.affinity) != before;
                 }
                 if sel_changed {
                     notify_selection(s.reborrow(), tx, &editor_select);
@@ -353,11 +365,11 @@ fn build_gutter_drag_handler(
                         s.reborrow(),
                         GutterEvent {
                             phase: GutterPhase::Move,
-                            anchor_line: drag.down_line,
+                            anchor_line: down_line,
                             line,
                             first_line: plan.first_line,
-                            clicks: drag.clicks,
-                            mods: drag.mods,
+                            clicks,
+                            mods,
                         },
                         tx,
                     );
@@ -371,12 +383,12 @@ fn build_gutter_drag_handler(
                 let mut sel_changed = false;
                 if !drag.claimed
                     && let Some(sel) = &editor_select
-                    && let Some((before_anchor, before_focus)) = drag.before_selection
+                    && let Some(restore) = drag.before_selection
                     && let Some(edit) = sel.lens.try_call(s.reborrow())
                 {
-                    let cur = (edit.anchor, edit.focus);
-                    edit.set_selection(before_anchor, before_focus);
-                    sel_changed = (edit.anchor, edit.focus) != cur;
+                    let cur = (edit.carets(), edit.affinity);
+                    restore(edit);
+                    sel_changed = (edit.carets(), edit.affinity) != cur;
                 }
                 if sel_changed {
                     notify_selection(s.reborrow(), tx, &editor_select);
@@ -408,9 +420,9 @@ fn build_gutter_drag_handler(
                     && let Some(sel) = &editor_select
                     && let Some(edit) = sel.lens.try_call(s.reborrow())
                 {
-                    let before = (edit.anchor, edit.focus);
+                    let before = (edit.carets(), edit.affinity);
                     apply_gutter_line_selection(edit, &plan, drag.select_anchor_line, line);
-                    sel_changed = (edit.anchor, edit.focus) != before;
+                    sel_changed = (edit.carets(), edit.affinity) != before;
                 }
                 if sel_changed {
                     notify_selection(s.reborrow(), tx, &editor_select);
