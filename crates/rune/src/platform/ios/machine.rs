@@ -127,6 +127,7 @@ impl SystemPrefs {
 pub(crate) struct State {
     pub(crate) surface: Surface,
     pub(crate) window_attached: bool,
+    pub(crate) zero_bounds: bool,
     pub(crate) foreground: bool,
     pub(crate) active: bool,
     pub(crate) visible: bool,
@@ -154,6 +155,7 @@ impl Default for State {
         Self {
             surface: Surface::Detached,
             window_attached: false,
+            zero_bounds: false,
             foreground: true,
             active: true,
             visible: false,
@@ -184,6 +186,7 @@ impl State {
         !self.destroyed
             && self.foreground
             && self.window_attached
+            && !self.zero_bounds
             && matches!(self.surface, Surface::Attached { .. })
     }
 
@@ -228,6 +231,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             state.prefs.safe_area = safe_area.map(insets::sanitize_inset);
             let scale = insets::sanitize_scale(scale);
             if let Some(vp) = insets::sanitize_viewport(viewport.0, viewport.1) {
+                state.zero_bounds = false;
                 match state.surface {
                     Surface::Detached => attach_surface(state, vp, scale, &mut effects),
                     Surface::Attached {
@@ -251,11 +255,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     }
                 }
             } else {
+                state.zero_bounds = true;
+                state.wake_timer = None;
                 state.pending_wake = true;
+                ensure_link_stopped(state, &mut effects);
             }
         }
         Event::WindowDetached => {
             state.window_attached = false;
+            state.zero_bounds = false;
             detach_everything(state, &mut effects, Detach::Window);
         }
         Event::ResignActive => {
@@ -320,12 +328,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::LayoutChanged { viewport, scale } => {
             let scale = insets::sanitize_scale(scale);
             let Some(vp) = insets::sanitize_viewport(viewport.0, viewport.1) else {
-                if state.link == LinkState::Running {
+                state.zero_bounds = true;
+                let had_wake_timer = state.wake_timer.take().is_some();
+                if state.link == LinkState::Running || had_wake_timer {
                     state.pending_wake = true;
                 }
                 ensure_link_stopped(state, &mut effects);
                 return effects;
             };
+            state.zero_bounds = false;
             match state.surface {
                 Surface::Detached => {
                     if state.window_attached {
@@ -468,7 +479,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::WakeTimer(attempt) => {
             if state.wake_timer == Some(attempt) {
                 state.wake_timer = None;
-                ensure_link_running(state, &mut effects);
+                if state.can_draw() {
+                    state.pending_wake = false;
+                    effects.push(Effect::DrawFrame { target_timestamp: None });
+                } else if !state.destroyed {
+                    state.pending_wake = true;
+                }
             }
         }
         Event::Touch { id, raw_phase, x, y, time_secs, telemetry } => {

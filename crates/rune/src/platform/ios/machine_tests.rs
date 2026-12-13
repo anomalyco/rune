@@ -351,7 +351,7 @@ fn timed_wake_uses_attempt_token_and_ignores_stale_timers() {
     };
     assert_ne!(attempt1, attempt2);
     assert!(collect(&mut s, Event::WakeTimer(Attempt(9999))).is_empty());
-    assert_eq!(collect(&mut s, Event::WakeTimer(attempt2)), vec![Effect::StartDisplayLink]);
+    assert_eq!(collect(&mut s, Event::WakeTimer(attempt2)), vec![Effect::DrawFrame { target_timestamp: None }]);
 }
 
 #[test]
@@ -670,11 +670,11 @@ fn wake_timer_attempts_use_seq_and_ignore_superseded_timers() {
             },
         ]
     );
-    // Superseded `Attempt(1)` is ignored; current `Attempt(2)` restarts the display link.
+    // Superseded `Attempt(1)` is ignored; current `Attempt(2)` draws immediately.
     assert!(collect(&mut s, Event::WakeTimer(Attempt(1))).is_empty());
     assert_eq!(
         collect(&mut s, Event::WakeTimer(Attempt(2))),
-        vec![Effect::StartDisplayLink]
+        vec![Effect::DrawFrame { target_timestamp: None }]
     );
 }
 
