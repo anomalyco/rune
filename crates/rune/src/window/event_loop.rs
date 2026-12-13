@@ -168,6 +168,8 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
+    rune_core::handoff::enter_if_not_yet(false);
+    crate::handoff::drain_prev_pid_asn();
     super::displays::reset();
     super::display_queue::reset_closed();
     crate::tooling::perf_warn::launch::run_starts();

@@ -52,6 +52,8 @@ pub(super) fn run_headless_pool(
     fallback_size: (f32, f32),
     build_initial: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<Vec<HostedWindow>, StartError>,
 ) -> Result<(), StartError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    super::enter_process_headless_handoff();
     if args.headless_inspect_socket() {
         #[cfg(not(target_arch = "wasm32"))]
         return inspect::run(args, scale, build_initial);
@@ -484,6 +486,10 @@ pub(super) fn run_headless_pool(
         // Explicit snapshots/tree checkpoints are obligations even if motion already stopped.
         let checkpoints_done = (args.at.is_none() && args.at_mark.is_none() || k >= snap_frame)
             && tree_frames.iter().all(|&(f, _)| k >= f);
+        #[cfg(not(target_arch = "wasm32"))]
+        if k == 0 {
+            super::signal_process_headless_ready();
+        }
         if can_stop && k >= start_frame && checkpoints_done { break; }
     }
 
