@@ -285,7 +285,11 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
                     && (i.rect[2] - code_el.rect[2]).abs() < 1.0
             })
             .expect("card KIND_RECT instance");
-        (inst.rect[3], code_el.rect[3])
+        // The inspector's rect is the painted card, already clamped to the row.
+        // Compare the submitted height with the full layout destination.
+        let height = inst.rect[3] - inst.rect[1];
+        assert!((height - code_el.rect[3]).abs() < 1.0, "inspected and painted card heights disagree");
+        (height, code_el.target[3])
     };
 
     let mut code_lines = String::new();
