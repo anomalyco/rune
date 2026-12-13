@@ -270,9 +270,19 @@ impl Running {
         reason: PoseRejectReason,
     ) {
         self.disarm_gpu_pose();
+        let transient_rearm = pose_only
+            && matches!(
+                reason,
+                PoseRejectReason::SubmitFailed | PoseRejectReason::AtlasOrBindingChanged
+            );
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
             if pose_only {
                 bridge.note_pose_submit_failed(encoded_frame_id, reason);
+                if transient_rearm {
+                    bridge.request_same_gesture_rearm();
+                } else {
+                    bridge.clear_lazy_pose_arm();
+                }
             } else {
                 let _ = bridge.mark_discarded(encoded_frame_id);
                 bridge.retire_gpu_frame(encoded_frame_id);

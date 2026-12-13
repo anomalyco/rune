@@ -28,6 +28,7 @@ pub(super) struct WheelEasePoseRollback {
 pub(super) struct WheelEasePoseStep {
     pub(super) rollback: WheelEasePoseRollback,
     pub(super) deferred_hand: Option<(NodeId, f64)>,
+    pub(super) landed: bool,
 }
 
 struct PreviewedWheelEase {
@@ -559,6 +560,7 @@ impl RuntimeCore {
                 Ok(Some(WheelEasePoseStep {
                     rollback,
                     deferred_hand,
+                    landed: preview.lands,
                 }))
             }
             Err(reason) => {
@@ -596,6 +598,10 @@ impl RuntimeCore {
                         now_s,
                     );
                 }
+                if invalidate_bridge {
+                    let _ =
+                        bridge.invalidate_pose(reason, Some(rb.prev_presenter_offset), Vec2::ZERO);
+                }
                 if matches!(
                     reason,
                     PoseRejectReason::OutsidePaintedCoverage
@@ -605,10 +611,6 @@ impl RuntimeCore {
                     bridge.request_same_gesture_rearm();
                 } else {
                     bridge.clear_lazy_pose_arm();
-                }
-                if invalidate_bridge {
-                    let _ =
-                        bridge.invalidate_pose(reason, Some(rb.prev_presenter_offset), Vec2::ZERO);
                 }
             }
         }
@@ -696,13 +698,12 @@ impl RuntimeCore {
         match classify_pose_gate_rejection(PoseGateRejectInput {
             reason,
             was_armed,
-            active_runtime_glide,
             active_wheel_gesture,
             continuous_blocker,
         }) {
             PoseGateRejectAction::DisarmAndRearm => {
-                bridge.request_same_gesture_rearm();
                 let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+                bridge.request_same_gesture_rearm();
             }
             PoseGateRejectAction::Disarm => {
                 bridge.clear_lazy_pose_arm();
@@ -737,7 +738,6 @@ enum PoseGateRejectAction {
 struct PoseGateRejectInput {
     reason: PoseRejectReason,
     was_armed: bool,
-    active_runtime_glide: bool,
     active_wheel_gesture: bool,
     continuous_blocker: bool,
 }
@@ -763,7 +763,7 @@ fn classify_pose_gate_rejection(input: PoseGateRejectInput) -> PoseGateRejectAct
     );
     if input.active_wheel_gesture && transient && !input.continuous_blocker {
         PoseGateRejectAction::DisarmAndRearm
-    } else if input.active_runtime_glide {
+    } else if input.active_wheel_gesture {
         PoseGateRejectAction::Disarm
     } else {
         PoseGateRejectAction::RecordOnly { rearm: false }
@@ -771,5 +771,4 @@ fn classify_pose_gate_rejection(input: PoseGateRejectInput) -> PoseGateRejectAct
 }
 
 #[cfg(test)]
-#[path = "pose_rearm_tests.rs"]
-mod pose_rearm_tests;
+mod tests;

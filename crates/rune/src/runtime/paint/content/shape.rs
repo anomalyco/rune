@@ -59,8 +59,7 @@ impl RuntimeCore {
 
     /// Whether any mounted **active** live shape (`El::live_shape` / `El::shape_with_live`) has a
     /// revision newer than this window's last painted pass. Passive `El::shape_with_rev` nodes are
-    /// excluded so quiet/speculative idle skips and `PoseOnly` retained scroll frames hold passive
-    /// HUD bumps unchanged until the next full commit.
+    /// excluded so quiet/speculative idle skips hold passive bumps unchanged.
     #[inline]
     pub(crate) fn has_dirty_active_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
@@ -71,6 +70,32 @@ impl RuntimeCore {
                     .and_then(|vc| vc.shape_builder.as_ref())
                     .is_some_and(|sb| {
                         sb.is_active() && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
+                    })
+            })
+        })
+    }
+
+    /// Whether any mounted active live shape (`El::live_shape` / `El::shape_with_live`), or any
+    /// passive `El::shape_with_rev` inside `retained_range`, has a revision newer than this
+    /// window's last painted pass. Stationary passive HUD shapes outside `retained_range` remain
+    /// exempt during `PoseOnly` retained scrolling and flush on settle or the next full commit.
+    #[inline]
+    pub(crate) fn has_dirty_active_or_retained_shape(
+        &self,
+        retained_range: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree.nodes.get(i).is_some_and(|n| {
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .is_some_and(|sb| {
+                        let blocks_pose = sb.is_active()
+                            || (sb.is_versioned()
+                                && retained_range.as_ref().is_some_and(|r| r.contains(&i)));
+                        blocks_pose
+                            && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
                     })
             })
         })
