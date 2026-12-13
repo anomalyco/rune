@@ -33,12 +33,12 @@ fn contrast_ratio(fg: Color, bg: Color) -> f32 {
     la.max(lb) / la.min(lb)
 }
 
-fn settle<S: 'static>(rt: &mut Runtime<S>, t: &mut f64) {
-    *t += 0.016;
-    rt.frame(*t);
-    rt.settle_all();
-    *t += 0.016;
-    rt.frame(*t);
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
+    for _ in 0..60 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
 }
 
 #[test]
@@ -247,10 +247,9 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
 
     let k = distinct_ghost_kit();
     let mut rt = Runtime::new(App::default(), view, (360.0, 260.0), Env::new(true, 1.0));
-    let mut t = 0.0;
-    rt.frame(t);
+    rt.frame(0.0);
     rt.settle_all();
-    rt.frame(t);
+    rt.frame(0.0);
 
     let find_key = |rt: &Runtime<App>, key: &str| {
         rt.elements()
@@ -299,12 +298,13 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     assert_eq!(icon_color(&rt, "gm-forced-pressed"), Some(ICON_BASE));
     assert_eq!(icon_color(&rt, "gm-forced-pressed-no-fill"), Some(ICON_BASE));
 
-    let (runs_before, gen_before) = (rt.state.view_runs.get(), rune::commit_generation());
+    rt.check_live_only(false);
+    let (runs_before, commits_before) = (rt.state.view_runs.get(), rt.stats.commits);
 
     // Hovering the enclosing row reveals `gm-revealed` without prematurely lighting any button icon.
     let (rx, ry) = rt.find("row-label").unwrap();
     rt.pointer_move(rx, ry);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-live"), Some(ICON_MUTED), "row hover must not light GhostMuted icon");
     assert_eq!(find_key(&rt, "gm-revealed").opacity, 1.0, "row hover still reveals group_opacity button");
     assert_eq!(icon_color(&rt, "gm-revealed"), Some(ICON_MUTED), "revealed icon stays muted until directly hovered");
@@ -314,20 +314,20 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     // Direct hover and press-hold on `gm-live` brighten to `icon_base`; drag-off release restores `icon_muted`.
     let (bx, by) = rt.find("gm-live").unwrap();
     rt.pointer_move(bx, by);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-live"), Some(ICON_BASE), "hovering GhostMuted lights icon to icon_base");
     rt.pointer_down(bx, by);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-live"), Some(ICON_BASE), "pressing GhostMuted keeps icon at icon_base");
     rt.pointer_move(rx, ry);
     rt.pointer_up(rx, ry);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-live"), Some(ICON_MUTED), "leaving GhostMuted restores icon_muted");
 
     // Hovering a row-revealed button keeps it visible and brightens its icon.
     let (vx, vy) = rt.find("gm-revealed").unwrap();
     rt.pointer_move(vx, vy);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(find_key(&rt, "gm-revealed").opacity, 1.0);
     assert_eq!(icon_color(&rt, "gm-revealed"), Some(ICON_BASE));
 
@@ -335,7 +335,7 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     for off_key in ["gm-off-pressed", "gm-off-expanded"] {
         let (ox, oy) = rt.find(off_key).unwrap();
         rt.pointer_move(ox, oy);
-        settle(&mut rt, &mut t);
+        settle(&mut rt);
         assert_eq!(icon_color(&rt, off_key), Some(ICON_BASE), "{off_key} hovers in icon_base");
         assert_ne!(icon_color(&rt, off_key), Some(ICON_ACCENT));
     }
@@ -343,66 +343,67 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     // `Ghost` keeps full-contrast `text_base` on hover instead of dimming to `icon_base`.
     let (gx, gy) = rt.find("gm-ghost").unwrap();
     rt.pointer_move(gx, gy);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-ghost"), Some(TEXT_BASE));
 
     // Transparent hover fill and forced `Focus` neither brighten nor leak row hover.
     let (nlx, nly) = rt.find("row-no-hover-label").unwrap();
     rt.pointer_move(nlx, nly);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-no-hover"), Some(ICON_MUTED));
     assert_eq!(icon_color(&rt, "gm-forced-focus"), Some(ICON_MUTED));
     let (nhx, nhy) = rt.find("gm-no-hover").unwrap();
     rt.pointer_move(nhx, nhy);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-no-hover"), Some(ICON_MUTED));
 
     // Same-ink theme stays at `icon_base`.
     let (six, siy) = rt.find("gm-same-ink").unwrap();
     rt.pointer_move(six, siy);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-same-ink"), Some(ICON_BASE));
 
     // Explicit colour overrides via `from_el` stay untouched on hover and press.
     for (btn_key, glyph_key) in [("gm-custom-icon", "custom-icon"), ("gm-custom-text", "custom-text")] {
         let (cx, cy) = rt.find(btn_key).unwrap();
         rt.pointer_move(cx, cy);
-        settle(&mut rt, &mut t);
+        settle(&mut rt);
         assert_eq!(find_key(&rt, glyph_key).text_color, Some(SWATCH), "hover keeps {glyph_key} override");
         rt.pointer_down(cx, cy);
-        settle(&mut rt, &mut t);
+        settle(&mut rt);
         assert_eq!(find_key(&rt, glyph_key).text_color, Some(SWATCH), "press keeps {glyph_key} override");
         rt.pointer_up(cx, cy);
-        settle(&mut rt, &mut t);
+        settle(&mut rt);
     }
 
     // Disabled and active buttons keep their resolved colours on hover.
     let (dx, dy) = rt.find("gm-disabled").unwrap();
     rt.pointer_move(dx, dy);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(icon_color(&rt, "gm-disabled"), Some(ICON_MUTED));
     for active_key in ["gm-active-pressed", "gm-active-expanded", "gm-active-mixed"] {
         let (ax, ay) = rt.find(active_key).unwrap();
         rt.pointer_move(ax, ay);
-        settle(&mut rt, &mut t);
+        settle(&mut rt);
         assert_eq!(icon_color(&rt, active_key), Some(ICON_BASE));
     }
 
     // Leaving the row hides `gm-revealed` again.
     rt.pointer_move(1.0, 1.0);
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert_eq!(find_key(&rt, "gm-revealed").opacity, 0.0);
     assert_eq!(icon_color(&rt, "gm-live"), Some(ICON_MUTED));
 
     assert_eq!(
-        (rt.state.view_runs.get(), rune::commit_generation()),
-        (runs_before, gen_before),
+        (rt.state.view_runs.get(), rt.stats.commits),
+        (runs_before, commits_before),
         "pointer hover and press tinting must commit zero views"
     );
+    rt.check_live_only(true);
 
     // Keyboard focus inside the enclosing `hover_group` row must not prematurely light the icon.
     rt.key(KeyEvent::from(Key::Tab));
-    settle(&mut rt, &mut t);
+    settle(&mut rt);
     assert!(find_key(&rt, "gm-live").focused, "Tab reaches gm-live");
     assert_eq!(icon_color(&rt, "gm-live"), Some(ICON_MUTED), "focus must not trigger hover icon colour");
 
@@ -415,8 +416,7 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
     rt.pointer_move(bx, by);
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
-    t += 0.016;
-    rt.frame(t);
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.presses, 1);
     assert_eq!(rt.state.disabled_presses, 0);
 }

@@ -261,17 +261,24 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     assert!(thumb.rect[3] >= 20.0 && bar.opacity > 0.5, "thumb={:?} opacity={}", thumb.rect, bar.opacity);
     assert!(bar.rect[0] > 200.0, "LTR bar sits on the right edge: {:?}", bar.rect);
 
+    // Drain Frame-1 budgeted virtual overscan fills before measuring zero-commit scrolling.
+    for _ in 0..20 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
     // Wheel scroll within the mounted virtual window commits zero views and zero virtual refills.
     rt.check_live_only(false);
     let runs_before = SCROLL_VIEW_RUNS.with(|c| c.get());
     // Step past y = 0 (an exact multiple of row_height = 24), then scroll within the same row span.
     rt.wheel(bar.rect[0] + bar.rect[2] * 0.5, 60.0, -2.0);
     rt.frame(2.0 / 60.0);
-    let gen_small = rune::commit_generation();
+    let commits_small = rt.stats.commits;
     rt.wheel(bar.rect[0] + bar.rect[2] * 0.5, 60.0, -2.0);
     rt.frame(3.0 / 60.0);
     assert_eq!(SCROLL_VIEW_RUNS.with(|c| c.get()), runs_before, "small wheel over bar must not run view");
-    assert_eq!(rune::commit_generation(), gen_small, "sub-row wheel within mounted window must not commit");
+    assert_eq!(rt.stats.commits, commits_small, "sub-row wheel within mounted window must not commit");
 
     // Dragging the thumb across many virtual rows scrolls without re-running the app's view
     // (press first so the focusable tree's pointer_down focus action settles before drag moves).
@@ -289,7 +296,6 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     rt.pointer_up(x, y0 + 60.0);
     rt.frame(7.0 / 60.0);
     assert_eq!(SCROLL_VIEW_RUNS.with(|c| c.get()), runs_before, "dragging the tree scroll bar must not re-run the app view");
-    assert!(rt.live_only_warnings().is_empty(), "{:#?}", rt.live_only_warnings());
     let moved_thumb = find_key(&rt, "thumb").unwrap().rect;
     assert!(moved_thumb[1] > thumb.rect[1] + 20.0, "thumb moved down: {:?} -> {:?}", thumb.rect, moved_thumb);
 
@@ -297,6 +303,7 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     rt.wheel(bar.rect[0] + bar.rect[2] * 0.5, 60.0, 200.0);
     rt.frame(8.0 / 60.0);
     assert_eq!(SCROLL_VIEW_RUNS.with(|c| c.get()), runs_before, "wheeling over the scroll bar must not re-run the app view");
+    rt.check_live_only(true);
     let after_wheel = find_key(&rt, "thumb").unwrap().rect;
     assert!(after_wheel[1] < moved_thumb[1], "wheel over bar scrolled back up: {:?} -> {:?}", moved_thumb, after_wheel);
 
@@ -315,6 +322,11 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     }
     let revealed = find_key(&rt, "row45").expect("row45 mounted after reveal");
     assert!(revealed.visible[3] > 20.0, "row45 visible: {:?}", revealed.visible);
+
+    // Exercise debug LIVE_ONLY_CHECK (> 0.25s after last commit) and assert zero stale-view warnings.
+    rt.wheel(bar.rect[0] + bar.rect[2] * 0.5, 60.0, -4.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:#?}", rt.live_only_warnings());
 }
 
 #[test]

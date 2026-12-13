@@ -5,6 +5,12 @@ use rune::{Cx, Env, Runtime, col};
 use super::render::{ParaJustify, capture_para_justifies, tail_para_closed};
 use super::*;
 
+pub(super) fn capture_frame<S: 'static>(rt: &mut Runtime<S>, dt: f64) -> (bool, Vec<(String, ParaJustify)>) {
+    let before = rt.stats.commits;
+    let (_, log) = capture_para_justifies(|| rt.frame(dt));
+    (rt.stats.commits > before, log)
+}
+
 const PARA: &str = "Locking lines while text streams in loses most of total-fit's advantage. Justification needs the whole paragraph, so finished text sets each paragraph with total-fit, and streaming text holds each paragraph until it ends, then reveals it line by line in its final positions.";
 
 const SETTLED_PARA: &str = "Earlier paragraphs already settled before the live tail began. Their line breaks come from the global total-fit solver and stay cached across subsequent streamed token appends.";
@@ -365,7 +371,7 @@ fn streaming_justify_keeps_settled_blocks_memoized_and_chunked_tail_greedy() {
         (360.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (drew_initial, initial) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew_initial, initial) = capture_frame(&mut rt, 0.0);
     assert!(drew_initial);
     assert_eq!(initial.len(), settled_count + 1);
     assert!(initial[..settled_count].iter().all(|(_, m)| *m == ParaJustify::TotalFit));
@@ -375,7 +381,7 @@ fn streaming_justify_keeps_settled_blocks_memoized_and_chunked_tail_greedy() {
         s.src.push_str(" three");
         tx.instant();
     });
-    let (drew_grown, grown) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew_grown, grown) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew_grown);
     assert_eq!(grown, vec![("Chunked justify live tail one two three".to_owned(), ParaJustify::Greedy)]);
 
@@ -383,7 +389,7 @@ fn streaming_justify_keeps_settled_blocks_memoized_and_chunked_tail_greedy() {
         s.src.push_str("\n\n");
         tx.instant();
     });
-    let (drew_closed, closed) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew_closed, closed) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew_closed);
     assert_eq!(closed, vec![("Chunked justify live tail one two three".to_owned(), ParaJustify::TotalFit)]);
 }
@@ -595,7 +601,7 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         (WIDTH + 40.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (drew_stream, log_stream) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew_stream, log_stream) = capture_frame(&mut rt, 0.0);
     assert!(drew_stream);
     assert_eq!(
         log_stream,
@@ -654,7 +660,7 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         s.streaming = false;
         tx.instant();
     });
-    let (drew_settled, log_settled) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew_settled, log_settled) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew_settled);
     assert_eq!(
         log_settled,
@@ -694,7 +700,7 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         (WIDTH + 40.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (_, static_log) = capture_para_justifies(|| static_rt.frame(0.0));
+    let (_, static_log) = capture_frame(&mut static_rt, 0.0);
     assert_eq!(
         static_log,
         vec![
@@ -749,7 +755,7 @@ fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
         (280.0, 2000.0),
         Env::new(true, 1.0),
     );
-    let (drew0, log0) = capture_para_justifies(|| rt.frame(0.0));
+    let (drew0, log0) = capture_frame(&mut rt, 0.0);
     assert!(drew0);
     assert_eq!(
         log0,
@@ -769,7 +775,7 @@ fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
         s.show_late_static = true;
         tx.instant();
     });
-    let (drew1, log1) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew1, log1) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew1);
     assert_eq!(
         log1,
@@ -786,7 +792,7 @@ fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
         s.stream_src = SETTLED_PARA.to_owned();
         tx.instant();
     });
-    let (drew2, log2) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    let (drew2, log2) = capture_frame(&mut rt, 1.0 / 60.0);
     assert!(drew2);
     assert_eq!(
         log2,

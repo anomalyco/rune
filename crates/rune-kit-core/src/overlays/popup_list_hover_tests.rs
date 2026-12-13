@@ -56,6 +56,7 @@ fn default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits() {
         Env::new(true, 1.0),
     );
     settle(&mut rt);
+    rt.check_live_only(false);
     let settled = builds.get();
 
     // Sweep pointer across enabled and disabled rows and leave the popup.
@@ -80,6 +81,7 @@ fn default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits() {
     let moved = find_el(&rt, "def-option-0").is_none_or(|e| e.rect[1] < before_y - 10.0);
     assert!(moved, "wheel scroll should advance the viewport");
     assert_eq!(builds.get(), settled, "default PopupList wheel scroll must not commit");
+    rt.check_live_only(true);
 
     // Keyboard/app active updates still reveal offscreen rows and update item_selected.
     rt.update(|s, _| s.active = Some(35));
@@ -87,6 +89,13 @@ fn default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits() {
     let active_row = find_el(&rt, "def-option-35").expect("row 35 revealed");
     assert!(active_row.item_selected);
     assert!(active_row.fill.a > 0.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (ax, ay) = rt.find("def-option-35").expect("row 35");
+    rt.pointer_move(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 
 #[test]
@@ -147,6 +156,7 @@ fn stationary_pointer_wheel_scroll_suppresses_hover_callbacks_and_commits() {
     assert_eq!(rt.state.hovers, vec![Some(0)], "scroll under stationary pointer must not fire on_hover_change");
     assert_eq!(builds.get(), before_builds, "suppressed scroll hover must not commit the view");
     assert!(rt.live_only_events() > before_skips, "suppressed scroll hover must call tx.live_only()");
+    rt.check_live_only(true);
 
     // After scrolling stops, a real pointer move onto a visible row fires callbacks again.
     let next_row = rt
@@ -169,6 +179,7 @@ fn stationary_pointer_wheel_scroll_suppresses_hover_callbacks_and_commits() {
     rt.pointer_move(360.0, 360.0);
     settle(&mut rt);
     assert_eq!(rt.state.hovers.last().copied(), Some(None));
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 
 #[test]
