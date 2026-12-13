@@ -274,12 +274,11 @@ pub(super) fn disjoint_hazards_clear(
     depth == 0 && disjoint_depth.is_none()
 }
 
-/// Translation axis mode for voter bucketing.
+/// Translation axis mode for 1D voter bucketing (diagonal shifts are rejected).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Axis {
     Vertical,
     Horizontal,
-    Both,
 }
 
 /// FNV-1a hash of an instance ignoring coordinates moved along `axis` and clip words.
@@ -291,7 +290,6 @@ pub(super) fn vote_key(i: &Instance, axis: Axis) -> u64 {
     let skip = match axis {
         Axis::Vertical => y,
         Axis::Horizontal => x,
-        Axis::Both => x | y,
     };
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for (k, &w) in words(i).iter().enumerate() {
@@ -320,14 +318,26 @@ pub(super) fn hash_noclip(i: &Instance) -> u64 {
     h
 }
 
+/// Whether a shifted `Kind::Rect` is strictly opaque (unit fill alpha, zero soft-edge feathering,
+/// and opaque border stroke when bordered) so translucent rectangles never blit stale blended
+/// pixels from the kept offscreen surface.
+#[inline]
+pub(super) fn is_opaque_shifted_rect(inst: &Instance) -> bool {
+    inst.fill[3] == 1.0
+        && inst.params[2] == 0.0
+        && inst.params[0] >= 0.0
+        && (inst.params[0] == 0.0 || inst.border[3] == 1.0)
+}
+
 /// Whether `new_inst` is `old_inst` with every geometric point translated by `(dx, dy)` (clip
-/// excluded), bit for bit.
+/// excluded), bit for bit. Rejects non-opaque shifted `Kind::Rect` instances.
 #[inline]
 pub(super) fn moved_by(new_inst: &Instance, old_inst: &Instance, dx: i32, dy: i32) -> bool {
     let kind = new_inst.kind();
     if kind != old_inst.kind()
         || matches!(kind, Some(Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) | None)
         || (kind == Some(Kind::Layer) && !is_scroll_safe_layer(new_inst))
+        || (kind == Some(Kind::Rect) && !is_opaque_shifted_rect(new_inst))
     {
         return false;
     }

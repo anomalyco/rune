@@ -26,7 +26,7 @@ mod occlude;
 
 use flat::{scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior};
 use geom::{
-    Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, disjoint_hazards_clear,
+    Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, disjoint_hazards_clear, is_opaque_shifted_rect,
     is_stationary_enclosing_scroll_layer, moved_by, safe_clip_rect, shift_rect_clamped,
     stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
 };
@@ -43,8 +43,6 @@ const MIN_SCROLL_VOTES: u32 = 8;
 /// Per-key bucket size cap for 1D vertical/horizontal voting so repeated identical-key instances
 /// are skipped in O(N) instead of scanning quadratically.
 const MAX_VOTE_BUCKET: usize = 64;
-/// Per-key candidate cap for the 2D fallback voting pass so repeated glyphs never go quadratic.
-const MAX_2D_BUCKET: usize = 32;
 /// Minimum width and height in pixels for a profitable scroll blit.
 const MIN_BLIT_DIM: u32 = 32;
 /// Maximum dirty strip share (`< 45%` of viewport area) to emit a scroll blit instead of whole.
@@ -176,7 +174,11 @@ fn vote_axis(
     s: &mut ScrollScratch,
     axis: Axis,
 ) -> Option<(i32, i32, [u32; 4])> {
-    let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect | Kind::Image));
+    let voter = |i: &Instance| match i.kind() {
+        Some(Kind::Rect) => is_opaque_shifted_rect(i),
+        Some(Kind::Glyph | Kind::Image) => true,
+        _ => false,
+    };
     s.by_key.clear();
     s.by_key.extend(
         old.iter()
@@ -186,8 +188,8 @@ fn vote_axis(
     );
     s.by_key.sort_unstable();
     // Pre-filter oversized buckets in one O(N) compaction pass so every key left in `by_key` has
-    // at most `max_bucket` entries, preventing O(N^2) scans across 1D and 2D voting passes.
-    let max_bucket = if axis == Axis::Both { MAX_2D_BUCKET } else { MAX_VOTE_BUCKET };
+    // at most `MAX_VOTE_BUCKET` entries, preventing O(N^2) scans.
+    let max_bucket = MAX_VOTE_BUCKET;
     let (mut write, mut read) = (0usize, 0usize);
     while read < s.by_key.len() {
         let k = s.by_key[read].0;
@@ -238,7 +240,7 @@ fn vote_axis(
             }
         }
         let Some((dx, dy, _, o)) = best else { continue };
-        if dx == 0 && dy == 0 {
+        if (dx == 0) == (dy == 0) {
             continue;
         }
         let Some(sc) = safe_clip_rect(o, i, dx, dy, size) else { continue };
@@ -285,7 +287,7 @@ pub(super) fn plan_scroll(
     if has_layers {
         map_all_layer_ends(old, new, s);
     }
-    for axis in [Axis::Vertical, Axis::Horizontal, Axis::Both] {
+    for axis in [Axis::Vertical, Axis::Horizontal] {
         let Some((dx, dy, vote_rect)) = vote_axis(old, new, size, s, axis) else {
             continue;
         };
@@ -324,6 +326,9 @@ fn plan_scroll_for_delta(
     has_hazards: bool,
     s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
+    if (dx == 0) == (dy == 0) {
+        return None;
+    }
     let init_dst = clamp_blit_dst(vote_rect, dx, dy, size)?;
     shift_rect_clamped(init_dst, -dx, -dy, size)?;
     let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));

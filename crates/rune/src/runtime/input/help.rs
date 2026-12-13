@@ -37,6 +37,12 @@ pub(in crate::runtime) struct HelpState {
     /// The host shows system tooltips from `help_regions`.
     native: bool,
     regions: Vec<([f32; 4], String)>,
+    /// Instance range `instances_start..instances_end` painted by the last `update_help` pass.
+    instances_start: usize,
+    instances_end: usize,
+    /// True while the open tooltip last painted with `alpha < 1.0` or `scale != 1.0`, so its
+    /// final landing frame still runs the overlay-only redraw to settle onto atlas masks.
+    fade_in_unsettled: bool,
 }
 
 /// A help hit's or target's `link` in `ICON_HELP..TEXT_HELP` names an inline icon of the text,
@@ -149,7 +155,7 @@ fn subtract(a: [f32; 4], b: [f32; 4]) -> Vec<[f32; 4]> {
 impl capture::PointerState {
     /// The host shows AppKit's tooltips: on macOS, while the view keeps the system look.
     #[inline]
-    pub(super) fn native_help(&self, custom_look: bool) -> bool { self.help.native && !custom_look }
+    pub(in crate::runtime) fn native_help(&self, custom_look: bool) -> bool { self.help.native && !custom_look }
 
     /// The host shows the system's own tooltips for [`Runtime::help_regions`], so Rune draws none.
     #[cfg(target_os = "macos")]
@@ -213,6 +219,19 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn help_leaving(&self) -> bool {
         self.help.leaving.is_some()
+    }
+
+    /// Whether the tooltip overlay needs another fade redraw (mid fade-in, landing onto `k == 1.0`,
+    /// or fading out a closed tooltip).
+    #[inline]
+    pub(in crate::runtime) fn tooltip_fade_overlay_active(&self, clock: f64, fade: [f64; 2]) -> bool {
+        self.tooltip_fading(clock, fade) || self.help.leaving.is_some() || self.help.fade_in_unsettled
+    }
+
+    /// Instance slice `[start, end)` painted by the last [`RuntimeCore::update_help`] pass.
+    #[inline]
+    pub(in crate::runtime) fn help_instance_range(&self) -> (usize, usize) {
+        (self.help.instances_start, self.help.instances_end)
     }
 
     /// Hashes paint-visible tooltip state into an `IdlePaintStamp` hasher.
@@ -560,6 +579,8 @@ impl RuntimeCore {
 
     /// After `build`'s hits: track the rest, show or hide the tooltip and draw it.
     pub(in crate::runtime) fn update_help(&mut self) {
+        self.pointer.help.instances_start = self.instances.len();
+        self.pointer.help.fade_in_unsettled = false;
         self.pointer.help.regions.clear();
         self.pointer.help.drawn_surfaces = [None, None];
         if self.pointer.native_help(self.commit.defaults.help.is_some()) {
@@ -577,6 +598,7 @@ impl RuntimeCore {
             self.pointer.help.state = Tip::Idle;
             self.pointer.help.drawn = None;
             self.pointer.help.leaving = None;
+            self.pointer.help.instances_end = self.instances.len();
             return;
         }
         let (over_ref, under) = self.help_over_ref();
@@ -633,6 +655,8 @@ impl RuntimeCore {
                     let icons = if link.is_none() { self.node_help_icons(i, text.len()) } else { Vec::new() };
                     let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
                     let [x, y, w, h] = self.draw_tooltip(&d);
+                    self.pointer.help.fade_in_unsettled =
+                        motion && (t < 1.0 || (d.scale - 1.0).abs() > 1e-4);
                     self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
                 }
@@ -641,8 +665,9 @@ impl RuntimeCore {
         if motion
             && let Some(remaining) = self.pointer.tooltip_fade_remaining(self.clock, look.fade)
         {
-            self.wake_for_clock(self.clock + remaining.min(crate::frame::clock::RESUME_STEP));
+            self.wake_for_tooltip_fade(self.clock + remaining.min(crate::frame::clock::RESUME_STEP));
         }
+        self.pointer.help.instances_end = self.instances.len();
     }
 }
 
