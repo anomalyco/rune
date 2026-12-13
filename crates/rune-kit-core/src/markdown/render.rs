@@ -13,7 +13,7 @@ pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
-pub(super) use inline::{clear_streamed_greedy_doc, greedy_doc_id, has_streamed_greedy_doc};
+pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
 pub(super) use source_copy::source_copy;
@@ -21,8 +21,10 @@ pub(super) use source_copy::source_copy;
 pub(super) struct Renderer<'a> {
     /// The document being drawn: every wire, flag, highlighter and cached map on [`Markdown`].
     pub(super) cfg: &'a Markdown,
-    /// Borrowed Markdown source for this draw (either `cfg.src` or the caller's `render_str` slice).
-    pub(super) src: &'a str,
+    /// Whether the document's single trailing `open_tail` paragraph has already been closed by a
+    /// blank line in the source, evaluated once while `src` is borrowed so `'static` virtual
+    /// closures never need to retain or copy the document string.
+    pub(super) tail_para_closed: bool,
     /// The resolved style, borrowed for this draw instead of cloned into every renderer.
     pub(super) s: &'a MarkdownStyle,
     pub(super) sources: Rc<Vec<Source>>,
@@ -296,7 +298,7 @@ pub(super) fn test_renderer<'a>(
 ) -> Renderer<'a> {
     Renderer {
         cfg,
-        src: cfg.src.as_str(),
+        tail_para_closed: false,
         s: style,
         sources,
         next_source: Cell::new(0),

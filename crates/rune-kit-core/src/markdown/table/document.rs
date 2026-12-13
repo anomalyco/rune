@@ -49,7 +49,6 @@ impl Markdown {
 
     pub(in crate::markdown) fn renderer<'a>(
         &'a self,
-        src_ref: &'a str,
         style: &'a MarkdownStyle,
         sources: Rc<Vec<Source>>,
         tasks: Rc<Vec<Option<(TaskState, usize)>>>,
@@ -64,7 +63,7 @@ impl Markdown {
         Renderer {
             trailing_last_line: RefCell::default(),
             cfg: self,
-            src: src_ref,
+            tail_para_closed: false,
             s: style,
             sources,
             next_source: Cell::new(0),
