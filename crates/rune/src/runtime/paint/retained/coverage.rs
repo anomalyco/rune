@@ -406,7 +406,7 @@ impl RuntimeCore {
                         }
                         clip_local
                     });
-                let mut note_spacer = |local: [f32; 4]| {
+                let note_spacer = |tracker: &mut OpenRetainedCapture, local: [f32; 4]| {
                     let eff = match nested_clip_local {
                         Some(clip_local) => intersect(local, clip_local),
                         None => local,
@@ -423,7 +423,7 @@ impl RuntimeCore {
                             .min(tracker.proven_interval.min_x);
                         let mounted_x =
                             lx + v.pad_left + (v.before_f64 - v.layout_origin).max(0.0) as f32;
-                        note_spacer([start_x, ly, mounted_x, ly + d[3].max(1.0)]);
+                        note_spacer(&mut tracker, [start_x, ly, mounted_x, ly + d[3].max(1.0)]);
                     }
                     if v.after_f64 > 0.0 {
                         let mounted_end_x = lx + d[2]
@@ -431,7 +431,10 @@ impl RuntimeCore {
                             - (v.after_f64 - v.tail_omitted).max(0.0) as f32;
                         let end_x = (lx + d[2] + v.tail_omitted.max(0.0) as f32)
                             .max(tracker.proven_interval.max_x);
-                        note_spacer([mounted_end_x, ly, end_x, ly + d[3].max(1.0)]);
+                        note_spacer(
+                            &mut tracker,
+                            [mounted_end_x, ly, end_x, ly + d[3].max(1.0)],
+                        );
                     }
                 } else {
                     let cur = v.mounted_row_range();
@@ -444,7 +447,7 @@ impl RuntimeCore {
                             .min(tracker.proven_interval.min_y);
                         let mounted_y =
                             ly + v.pad_top + (prev_end - v.layout_origin).max(0.0) as f32;
-                        note_spacer([span_x0, start_y, span_x1, mounted_y]);
+                        note_spacer(&mut tracker, [span_x0, start_y, span_x1, mounted_y]);
                     }
                     if cur.end < rows && v.after_f64 > 0.0 {
                         let missing_after = (v.after_f64 - f64::from(v.gap_pt())).max(0.0);
@@ -453,7 +456,7 @@ impl RuntimeCore {
                             - (missing_after - v.tail_omitted).max(0.0) as f32;
                         let end_y = (ly + d[3] + v.tail_omitted.max(0.0) as f32)
                             .max(tracker.proven_interval.max_y);
-                        note_spacer([span_x0, mounted_end_y, span_x1, end_y]);
+                        note_spacer(&mut tracker, [span_x0, mounted_end_y, span_x1, end_y]);
                     }
                 }
             }
