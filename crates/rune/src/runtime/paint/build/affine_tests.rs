@@ -680,3 +680,86 @@ fn ime_cursor_inside_translated_scaled_rotated_ancestor_chain_matches_drawn_box(
         assert!(area[0] > 80.0 && area[1] > 90.0 && area[2] > 10.0, "scale={scale}: {area:?}");
     }
 }
+
+#[test]
+fn ime_area_guards_zero_and_non_finite_display_scale() {
+    use crate::runtime::paint::build::{transform_ime_area, transform_ime_px};
+
+    let shift = [1.0, 0.0, 0.0, 1.0, 80.0, 30.0];
+    let turn = super::Turn::from_layer(LayerTransform::Affine(shift), [0.0, 0.0, 200.0, 60.0], NO_CLIP);
+    let non_finite_turn = super::Turn::from_layer(
+        LayerTransform::Affine([1.0, 0.0, 0.0, 1.0, f32::INFINITY, 0.0]),
+        [0.0, 0.0, 200.0, 60.0],
+        NO_CLIP,
+    );
+
+    // Direct helper checks: invalid scales and non-finite geometry always collapse to finite [0.0; 4].
+    for bad_scale in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(transform_ime_area([10.0, 20.0, 2.0, 16.0], None, bad_scale), [0.0; 4]);
+        assert_eq!(transform_ime_area([10.0, 20.0, 2.0, 16.0], Some(turn), bad_scale), [0.0; 4]);
+        assert_eq!(transform_ime_px([10.0, 20.0, 12.0, 36.0], None, bad_scale), [0.0; 4]);
+        assert_eq!(transform_ime_px([10.0, 20.0, 12.0, 36.0], Some(turn), bad_scale), [0.0; 4]);
+    }
+    assert_eq!(transform_ime_area([f32::NAN, 0.0, 2.0, 16.0], None, 1.0), [0.0; 4]);
+    assert_eq!(transform_ime_area([10.0, 20.0, 2.0, 16.0], Some(non_finite_turn), 1.0), [0.0; 4]);
+    assert_eq!(transform_ime_px([f32::INFINITY, 0.0, 12.0, 36.0], None, 1.0), [0.0; 4]);
+    assert_eq!(transform_ime_px([10.0, 20.0, 12.0, 36.0], Some(non_finite_turn), 1.0), [0.0; 4]);
+
+    // End-to-end `RuntimeCore::build()` checks for both `text_input` and `El::ime_cursor`.
+    struct State {
+        field: TextEdit,
+    }
+    fn input_view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(400.0, 300.0).child(
+            el().key("wrap")
+                .absolute(0.0, 0.0)
+                .size(200.0, 60.0)
+                .transform_matrix([1.0, 0.0, 0.0, 1.0, 80.0, 30.0])
+                .child(
+                    text_input(&s.field, TextStyle::new(14.0, 400.0))
+                        .key("field")
+                        .absolute(10.0, 10.0)
+                        .size(160.0, 32.0)
+                        .on_edit(|s: &mut State| &mut s.field),
+                ),
+        )
+    }
+
+    for bad_scale in [0.0_f32, f32::NAN] {
+        let mut field = TextEdit::new("Hello".to_string());
+        field.set_selection(2, 2);
+        let mut input_rt = Runtime::new(State { field }, input_view, (400.0, 300.0), Env::new(true, 1.0));
+        input_rt.update(|s, _| s.field.focused = true);
+        input_rt.frame(0.0);
+        input_rt.env.scale = bad_scale;
+        input_rt.build();
+        assert_eq!(
+            input_rt.ime_area,
+            Some([0.0; 4]),
+            "text_input with scale={bad_scale} must stay finite Some([0.0; 4])",
+        );
+
+        let mut cursor_rt = Runtime::new(
+            (),
+            |(), _: &mut Cx<()>| {
+                el().size(400.0, 300.0).child(
+                    el().key("wrap")
+                        .absolute(0.0, 0.0)
+                        .size(200.0, 60.0)
+                        .transform_matrix([1.0, 0.0, 0.0, 1.0, 80.0, 30.0])
+                        .child(el().key("caret").absolute(12.0, 8.0).size(2.0, 16.0).ime_cursor()),
+                )
+            },
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        cursor_rt.frame(0.0);
+        cursor_rt.env.scale = bad_scale;
+        cursor_rt.build();
+        assert_eq!(
+            cursor_rt.ime_area,
+            Some([0.0; 4]),
+            "ime_cursor with scale={bad_scale} must stay finite Some([0.0; 4])",
+        );
+    }
+}

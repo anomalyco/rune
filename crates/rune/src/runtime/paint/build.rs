@@ -672,16 +672,9 @@ impl RuntimeCore {
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
                 additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, gpu_presence_k, turned_layer_idx,
-                node_turn: node_turn.as_ref(),
-                next, scale_motion, vp, paint_state_hash, glyph_count,
-                clip: &mut clip,
-                fade: &mut fade,
-                fade_origin: &mut fade_origin,
-                rounded: &mut rounded,
-                isolate: &mut isolate,
-                mixed_mask_fade: mixed_mask_fade.as_ref(),
-                layers: &mut layers,
-                active_cache: &mut active_cache,
+                node_turn: node_turn.as_ref(), next, scale_motion, vp, paint_state_hash, glyph_count,
+                clip: &mut clip, fade: &mut fade, fade_origin: &mut fade_origin, rounded: &mut rounded,
+                isolate: &mut isolate, mixed_mask_fade: mixed_mask_fade.as_ref(), layers: &mut layers, active_cache: &mut active_cache,
             });
 
             let first_instance = self.instances.len();
@@ -699,9 +692,7 @@ impl RuntimeCore {
                     self.edit.ime_purpose = crate::ImePurpose::Normal;
                 }
             } else if n.ime_cursor() && self.ime_area.is_none() && self.allowed(i) && !self.subtree_exiting(i) {
-                let r_px = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
-                let r_px = node_turn.map_or(r_px, |t| t.bbox(r_px));
-                self.ime_area = Some(app_ime::area(r_px, s));
+                self.ime_area = Some(transform_ime_px(r, node_turn, s));
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
             }
@@ -755,11 +746,7 @@ impl RuntimeCore {
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.
                     caret: input_caret.map(|(caret, _)| caret).filter(|_| self.caret_window_focused()),
-                    video_clock,
-                    sel_ranges: &sel_ranges,
-                    mark_ranges: &mark_ranges,
-                    video_signature: &mut video_signature,
-                    glyph_count: &mut glyph_count,
+                    video_clock, sel_ranges: &sel_ranges, mark_ranges: &mark_ranges, video_signature: &mut video_signature, glyph_count: &mut glyph_count,
                 })
             } else {
                 (None, None)
@@ -791,8 +778,20 @@ impl RuntimeCore {
 }
 
 /// Maps a logical-point `[x, y, w, h]` IME area through `node_turn` (device-pixel edges) at `s`.
-fn transform_ime_area(area: [f32; 4], node_turn: Option<Turn>, s: f32) -> [f32; 4] {
-    let Some(t) = node_turn else { return area };
-    let b = t.bbox([area[0] * s, area[1] * s, (area[0] + area[2].max(0.0)) * s, (area[1] + area[3].max(0.0)) * s]);
-    [b[0] / s, b[1] / s, (b[2] - b[0]).max(0.0) / s, (b[3] - b[1]).max(0.0) / s]
+pub(in crate::runtime) fn transform_ime_area(area: [f32; 4], node_turn: Option<Turn>, s: f32) -> [f32; 4] {
+    if !(s.is_finite() && s > 0.0) { return [0.0; 4]; }
+    match node_turn {
+        Some(t) => transform_ime_px([area[0] * s, area[1] * s, (area[0] + area[2].max(0.0)) * s, (area[1] + area[3].max(0.0)) * s], Some(t), s),
+        None if area.iter().all(|v| v.is_finite()) => area,
+        None => [0.0; 4],
+    }
+}
+
+/// Maps device-pixel edges `r` through `node_turn` into a finite logical-point `[x, y, w, h]` IME area.
+pub(in crate::runtime) fn transform_ime_px(r: [f32; 4], node_turn: Option<Turn>, s: f32) -> [f32; 4] {
+    if !(s.is_finite() && s > 0.0) { return [0.0; 4]; }
+    let r_px = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
+    let b = node_turn.map_or(r_px, |t| t.bbox(r_px));
+    let out = app_ime::area([b[0], b[1], b[2].max(b[0]), b[3].max(b[1])], s);
+    if out.iter().all(|v| v.is_finite()) { out } else { [0.0; 4] }
 }
