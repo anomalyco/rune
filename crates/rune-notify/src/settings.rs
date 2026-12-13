@@ -1,0 +1,234 @@
+//! Opening the operating system's notification settings page for this app
+//! ([`open_settings`](crate::open_settings)).
+//!
+//! Pure-Rust URL formatting, error types, platform dispatch helpers, and headless/memory
+//! recording live here so every host target compiles and unit-tests the full logic without
+//! launching system settings.
+
+use std::cell::Cell;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Environment variable that, when set to `memory`, switches [`crate::open_settings`] to the
+/// process-wide headless/memory recorder instead of launching system settings.
+pub const MEMORY_ENV: &str = "RUNE_NOTIFY";
+
+/// Base macOS 13+ System Settings URL for the Notifications pane.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+
+/// Windows Settings URI for System › Notifications.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINDOWS_SETTINGS_URI: &str = "ms-settings:notifications";
+
+/// Why opening the system's notification settings failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpenSettingsError {
+    /// This platform or OS version does not provide a notification settings page that can be
+    /// opened directly (for example Linux desktop, web, or Android).
+    Unsupported(String),
+    /// The operating system refused or failed to open the notification settings page.
+    Failed(String),
+}
+
+impl OpenSettingsError {
+    /// Whether this error indicates the platform has no notification settings page to open.
+    pub const fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Unsupported(_))
+    }
+}
+
+impl fmt::Display for OpenSettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(why) => write!(f, "notification settings unsupported: {why}"),
+            Self::Failed(why) => write!(f, "failed to open notification settings: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenSettingsError {}
+
+static HEADLESS: AtomicBool = AtomicBool::new(false);
+static OPEN_SETTINGS_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static HEADLESS_LOCAL: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Configures whether [`crate::open_settings`] records calls in memory and returns `Ok(())`
+/// instead of launching the host OS settings application.
+///
+/// Setting `RUNE_NOTIFY=memory` (see [`MEMORY_ENV`]) also enables headless recording without
+/// calling this function.
+pub fn set_headless(headless: bool) {
+    HEADLESS.store(headless, Ordering::Relaxed);
+}
+
+/// Returns whether [`crate::open_settings`] is currently in headless recording mode (via
+/// [`set_headless`], `RUNE_NOTIFY=memory`, or `#[cfg(test)]`).
+pub fn is_headless() -> bool {
+    HEADLESS_LOCAL
+        .try_with(Cell::get)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            cfg!(test)
+                || HEADLESS.load(Ordering::Relaxed)
+                || std::env::var_os(MEMORY_ENV).is_some_and(|v| v == "memory")
+        })
+}
+
+/// Drains and returns the number of [`crate::open_settings`] calls recorded in headless mode
+/// since the previous call.
+pub fn take_open_settings_requests() -> usize {
+    OPEN_SETTINGS_REQUESTS.swap(0, Ordering::AcqRel)
+}
+
+pub(crate) fn record_open_settings_request() {
+    OPEN_SETTINGS_REQUESTS.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+pub(crate) fn swap_headless_for_thread(headless: Option<bool>) -> Option<bool> {
+    HEADLESS_LOCAL.with(|cell| cell.replace(headless))
+}
+
+/// Whether this platform provides a system notification settings page that
+/// [`crate::open_settings`] can open (`true` on macOS, Windows, and iOS; `false` on Linux, web,
+/// Android, and elsewhere).
+///
+/// Apps can check this before rendering an "Open Notification Settings" button when
+/// [`crate::permission`] reports [`crate::Permission::Denied`].
+pub const fn open_settings_supported() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios"))
+}
+
+/// Percent-encodes `value` for a URI query parameter value, keeping only RFC 3986 unreserved
+/// characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) unencoded.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn percent_encode_query_value(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Formats the macOS 13+ System Settings URL for Notifications.
+///
+/// When `bundle_id` is present, non-empty, and free of NUL or control characters, returns
+/// `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<encoded-bundle-id>`
+/// so System Settings opens directly to the app's entry. Otherwise falls back to the
+/// Notifications pane URL [`MACOS_SETTINGS_URL`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_settings_url(bundle_id: Option<&str>) -> String {
+    let Some(raw) = bundle_id else {
+        return MACOS_SETTINGS_URL.to_owned();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return MACOS_SETTINGS_URL.to_owned();
+    }
+    let encoded = percent_encode_query_value(trimmed);
+    let mut out = String::with_capacity(MACOS_SETTINGS_URL.len() + 4 + encoded.len());
+    out.push_str(MACOS_SETTINGS_URL);
+    out.push_str("?id=");
+    out.push_str(&encoded);
+    out
+}
+
+/// Candidate macOS System Settings URLs in preference order: the app-specific URL (when a valid
+/// bundle identifier is known) followed by the Notifications pane fallback [`MACOS_SETTINGS_URL`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_settings_candidates(bundle_id: Option<&str>) -> Vec<String> {
+    let specific = macos_settings_url(bundle_id);
+    if specific == MACOS_SETTINGS_URL {
+        vec![specific]
+    } else {
+        vec![specific, MACOS_SETTINGS_URL.to_owned()]
+    }
+}
+
+/// Dispatches macOS notification settings opening across [`macos_settings_candidates`], trying
+/// the app-specific URL first and falling back to the Notifications pane URL if the specific URL
+/// fails to open.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn dispatch_macos_open_settings(
+    bundle_id: Option<&str>,
+    mut open_url: impl FnMut(&str) -> Result<(), OpenSettingsError>,
+) -> Result<(), OpenSettingsError> {
+    let candidates = macos_settings_candidates(bundle_id);
+    let mut last_err = None;
+    for url in &candidates {
+        match open_url(url) {
+            Ok(()) => return Ok(()),
+            Err(err @ OpenSettingsError::Unsupported(_)) => return Err(err),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        OpenSettingsError::Failed("no notification settings URL candidate succeeded".into())
+    }))
+}
+
+/// Maps a Win32 `ShellExecuteW` return value (`HINSTANCE` cast to `usize`) to a result.
+///
+/// Per Win32 documentation, values strictly greater than `32` indicate success; `0..=32` are
+/// shell error codes.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_shell_execute_result(code: usize) -> Result<(), OpenSettingsError> {
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(OpenSettingsError::Failed(format!("ShellExecuteW returned {code}")))
+    }
+}
+
+/// Selects the best iOS settings URL string: `UIApplicationOpenNotificationSettingsURLString`
+/// (iOS 16+) when available and non-empty, falling back to `UIApplicationOpenSettingsURLString`.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn select_ios_settings_url<'a>(
+    notification_settings_url: Option<&'a str>,
+    app_settings_url: Option<&'a str>,
+) -> Option<&'a str> {
+    notification_settings_url
+        .filter(|s| !s.is_empty())
+        .or_else(|| app_settings_url.filter(|s| !s.is_empty()))
+}
+
+/// Returns the platform-appropriate [`OpenSettingsError::Unsupported`] for targets without a
+/// shared system notification settings page.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows", target_os = "ios")), test))]
+pub(crate) fn unsupported_for_platform() -> OpenSettingsError {
+    #[cfg(target_os = "linux")]
+    {
+        OpenSettingsError::Unsupported(
+            "Linux does not provide a shared notification settings page".into(),
+        )
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        OpenSettingsError::Unsupported(
+            "web browsers do not expose system notification settings".into(),
+        )
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_arch = "wasm32", target_os = "unknown")
+    )))]
+    {
+        OpenSettingsError::Unsupported(
+            "this platform does not support opening notification settings".into(),
+        )
+    }
+}
