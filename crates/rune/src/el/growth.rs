@@ -51,12 +51,15 @@ impl El {
         self
     }
     /// A growth-stack row that folds open and shut, like a disclosure: its height changes glide
-    /// on its own `spring`, in place of the stack's, for the spring's own time however far
-    /// they go, keeping their velocity when a change reverses one mid-glide. Only what shows
-    /// moves: the part of a change below the window's bottom edge (where the row last drew)
-    /// lands at once, before the glide when shutting and after it when opening. Hold the row's
-    /// header with [`crate::Tx::keep_on_screen`] so its top stays put. Implies
-    /// [`El::arrives_whole`].
+    /// on its own `spring`, in place of the stack's, keeping their velocity when a change
+    /// reverses one mid-glide. Opening from rest at a pinned stack end floors the spring
+    /// duration at `GROWTH.duration * sqrt(span / WHOLE_REACH)` to bound opening acceleration.
+    /// Fully visible folds settle smoothly down to within `1/16 pt` (`SETTLE`) before coming
+    /// to rest, while partially visible pinned glides land their off-screen remainder using a
+    /// `0.5 pt` base scaled by lift. Only what shows moves: the part of a change below the
+    /// window's bottom edge (where the row last drew) lands at once, before the glide when
+    /// shutting and after it when opening. Hold the row's header with
+    /// [`crate::Tx::keep_on_screen`] so its top stays put. Implies [`El::arrives_whole`].
     pub fn fold_glide(mut self, spring: rune_motion::Spring) -> Self {
         self.flags.set(ElFlags::WHOLE, true);
         self.cold_mut().glide = Some(crate::growth::FoldGlide { spring, feather: self.cold.glide.and_then(|g| g.feather) });
