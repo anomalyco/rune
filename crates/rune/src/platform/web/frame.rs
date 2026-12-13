@@ -691,6 +691,7 @@ pub(super) fn redraw_island(
     window: &Arc<Window>,
     proxy: &EventLoopProxy<Wake>,
 ) -> (Option<String>, bool) {
+    r.ensure_webgpu_surface_configured();
     if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
         r.last_presented = None;
     }
@@ -715,6 +716,7 @@ impl Browser {
         let (fatal_error, should_end, try_gpu_came, handover_completed, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document) = {
             let mut running = self.running.borrow_mut();
             let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
+            r.ensure_webgpu_surface_configured();
             if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
                 r.last_presented = None;
             }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, hasNavigatorGpu, isSoftwareDevice, restoreGpu, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, hasNavigatorGpu, isSoftwareDevice, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -102,6 +102,37 @@ test('canvasHiddenOrDetached detects removed and display:none canvases while pre
     assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [{ width: 0, height: 0 }] }), false);
     assert.equal(canvasHiddenOrDetached({ isConnected: false, getClientRects: () => [{ width: 320, height: 240 }] }), true);
     assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [] }), true);
+});
+
+test('unconfigureWebGpuCanvas calls GPUCanvasContext.unconfigure and tolerates missing or throwing contexts', () => {
+    assert.equal(unconfigureWebGpuCanvas(null), false);
+    assert.equal(unconfigureWebGpuCanvas({}), false);
+    assert.equal(unconfigureWebGpuCanvas({ getContext: () => null }), false);
+    assert.equal(unconfigureWebGpuCanvas({ getContext: () => ({}) }), false);
+
+    let unconfigured = 0;
+    let requestedType = null;
+    const canvas = {
+        getContext(type) {
+            requestedType = type;
+            return {
+                unconfigure() { unconfigured += 1; },
+            };
+        },
+    };
+    assert.equal(unconfigureWebGpuCanvas(canvas), true);
+    assert.equal(requestedType, 'webgpu');
+    assert.equal(unconfigured, 1);
+
+    const throwingGet = { getContext() { throw new Error('boom'); } };
+    assert.equal(unconfigureWebGpuCanvas(throwingGet), false);
+
+    const throwingUnconfigure = {
+        getContext: () => ({
+            unconfigure() { throw new Error('invalid state'); },
+        }),
+    };
+    assert.equal(unconfigureWebGpuCanvas(throwingUnconfigure), false);
 });
 
 test('dispatchPanic marks canvas with data-rune-panicked and emits bubbling cancelable runepanic CustomEvent', () => {

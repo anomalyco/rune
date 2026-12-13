@@ -340,6 +340,10 @@ impl Running {
             if evicted {
                 rt.invalidate();
             }
+            if crate::platform::web::gpu::unconfigure_surface(side) {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+            }
         }
         self.in_canvas.give_back_cpu();
         self.in_canvas.give_back_gpu();
@@ -552,6 +556,7 @@ impl Running {
                     self.last_presented = None;
                     self.frame_cap.reset_timing();
                     self.frame_cap.arm_urgent();
+                    self.ensure_webgpu_surface_configured();
                     return true;
                 }
             },

@@ -14,7 +14,10 @@ impl IntersectionObserverHandle {
         F: 'static + FnMut(bool),
     {
         let closure = Closure::new(move |entries: Array| {
-            let entry: IntersectionObserverEntry = entries.get(0).unchecked_into();
+            let Some(last) = entries.length().checked_sub(1) else {
+                return;
+            };
+            let entry: IntersectionObserverEntry = entries.get(last).unchecked_into();
             callback(entry.is_intersecting());
         });
         let observer = IntersectionObserver::new(closure.as_ref().unchecked_ref())

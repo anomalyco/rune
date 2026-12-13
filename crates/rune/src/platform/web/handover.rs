@@ -36,7 +36,23 @@ impl Browser {
                 let _ = startup.step(seq, web_math::GpuStartupEvent::WebGpuSucceeded);
             }
             let side = made.and_then(|ready| {
-                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
+                gpu::gpu_side(
+                    ready,
+                    gpu::GpuSideConfig {
+                        canvas: self.window.as_ref().and_then(|w| w.canvas()),
+                        size: r.size,
+                        start_covered: web_math::web_surface_covered(
+                            !r.shared.is_visible(),
+                            r.suspended,
+                            r.raf_wake.is_occluded(),
+                        ),
+                        transparent: self.transparent,
+                        policy: self.gpu_loss_policy,
+                    },
+                    r.app.rt_mut(),
+                    self.lost.clone(),
+                    self.proxy.clone(),
+                )
             });
             let mut reset_loss = false;
             let mut upgrade_redraw = false;

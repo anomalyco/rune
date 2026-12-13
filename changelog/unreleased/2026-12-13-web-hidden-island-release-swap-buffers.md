@@ -1,0 +1,1 @@
+- Release WebGPU canvas swap buffers (`GPUCanvasContext.unconfigure()`) when a web canvas or island is hidden (`display: none`, `0x0` layout size, `Occluded(true)`, or `document.hidden`) or unmounted, and reconfigure once with a full repaint on reveal while keeping WebGL2 contexts and shared-device siblings undisturbed. Fixes #6747.

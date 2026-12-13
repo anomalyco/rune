@@ -463,6 +463,9 @@ impl Running {
         if mark_invisible {
             self.shared.set_visible(false);
         }
+        if let Some(side) = self.draw.gpu_mut() {
+            let _ = gpu::unconfigure_surface(side);
+        }
         let device = self.owns_gpu_device.then(|| self.draw.gpu().map(|side| side.gpu.device.clone())).flatten();
         drop(self);
         if let Some(device) = device { device.destroy(); }

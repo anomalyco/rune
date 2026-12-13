@@ -88,6 +88,23 @@ export function canvasHiddenOrDetached(canvas) {
     return false;
 }
 
+// Unconfigures a WebGPU canvas's `GPUCanvasContext` so Chromium releases its
+// `WebGPUSwapBufferProvider` swap-buffer pool while hidden, occluded, zero-sized, or closed.
+// Callers must only pass a canvas already locked to `"webgpu"`.
+export function unconfigureWebGpuCanvas(canvas) {
+    if (!canvas || typeof canvas.getContext !== 'function') return false;
+    try {
+        const ctx = canvas.getContext('webgpu');
+        if (ctx && typeof ctx.unconfigure === 'function') {
+            ctx.unconfigure();
+            return true;
+        }
+    } catch {
+        // Ignore DOM/context errors if the canvas or WebGPU context is already torn down.
+    }
+    return false;
+}
+
 // Calls `onError(kind, message)` for each uncaptured error and keeps it out of the browser's own
 // log (`onError` logs what's worth logging), and `onLost(reason, message)` once if the device is
 // lost for any reason but being destroyed. Also notifies any dual-GPU loader hook
