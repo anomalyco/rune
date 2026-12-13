@@ -377,3 +377,206 @@ fn scaled_child_under_fading_ancestor_compacts_presence_slab_after_landing() {
     );
     assert_eq!(scene.presences.live_len(), 0, "no PresenceSlab entry may leak after landing");
 }
+
+#[test]
+fn insert_resting_child_matches_insert_delayed_bit_for_bit() {
+    fn assert_scene_parity(fast: &Scene, slow: &Scene, live_ids: &[NodeId], label: &str) {
+        assert_eq!(fast.mutation_gen(), slow.mutation_gen(), "{label}: mutation_gen");
+        assert_eq!(fast.len(), slow.len(), "{label}: len");
+        assert_eq!(fast.root_head, slow.root_head, "{label}: root_head");
+        assert_eq!(fast.root_tail, slow.root_tail, "{label}: root_tail");
+        assert_eq!(fast.transitions.len(), slow.transitions.len(), "{label}: transitions.len");
+        assert_eq!(fast.visuals.len(), slow.visuals.len(), "{label}: visuals.len");
+        for &id in live_ids {
+            let fi = fast.slot(id).unwrap_or_else(|| panic!("{label}: fast missing {id:?}"));
+            let si = slow.slot(id).unwrap_or_else(|| panic!("{label}: slow missing {id:?}"));
+            assert_eq!(fi, si, "{label}: slot mismatch for {id:?}");
+            let (fn_, sn) = (&fast.nodes[fi], &slow.nodes[si]);
+            assert_eq!(fn_.parent, sn.parent, "{label}: parent {id:?}");
+            assert_eq!(fn_.first_child, sn.first_child, "{label}: first_child {id:?}");
+            assert_eq!(fn_.last_child, sn.last_child, "{label}: last_child {id:?}");
+            assert_eq!(fn_.next_sibling, sn.next_sibling, "{label}: next_sibling {id:?}");
+            assert_eq!(fn_.prev_sibling, sn.prev_sibling, "{label}: prev_sibling {id:?}");
+            assert_eq!(
+                [fn_.frame.x.to_bits(), fn_.frame.y.to_bits(), fn_.frame.w.to_bits(), fn_.frame.h.to_bits()],
+                [sn.frame.x.to_bits(), sn.frame.y.to_bits(), sn.frame.w.to_bits(), sn.frame.h.to_bits()],
+                "{label}: frame bits {id:?}",
+            );
+            assert_eq!(fn_.opacity.to_bits(), sn.opacity.to_bits(), "{label}: opacity bits {id:?}");
+            assert_eq!(fn_.presence, sn.presence, "{label}: presence slot {id:?}");
+            assert_eq!(fn_.generation, sn.generation, "{label}: generation {id:?}");
+            assert_eq!(fn_.node_flags, sn.node_flags, "{label}: node_flags {id:?}");
+            assert_eq!(fn_.track_mask, sn.track_mask, "{label}: track_mask {id:?}");
+            assert_eq!(fn_.hot_slot, sn.hot_slot, "{label}: hot_slot {id:?}");
+            assert_eq!(fast.phase(id), slow.phase(id), "{label}: phase {id:?}");
+            assert_eq!(fast.node_transition(fi), slow.node_transition(si), "{label}: transition {id:?}");
+            let (fr, fc) = fast.node_visual(fi);
+            let (sr, sc) = slow.node_visual(si);
+            assert_eq!(fr.0.map(f32::to_bits), sr.0.map(f32::to_bits), "{label}: radius bits {id:?}");
+            assert_eq!(
+                [fc.r.to_bits(), fc.g.to_bits(), fc.b.to_bits(), fc.a.to_bits()],
+                [sc.r.to_bits(), sc.g.to_bits(), sc.b.to_bits(), sc.a.to_bits()],
+                "{label}: fill bits {id:?}",
+            );
+            assert_eq!(fast.node_anchor(fi), slow.node_anchor(si), "{label}: anchor {id:?}");
+            assert_eq!(fast.node_reveal(fi), slow.node_reveal(si), "{label}: reveal {id:?}");
+            assert_eq!(
+                fast.node_ride_vertical(fi).to_bits(),
+                slow.node_ride_vertical(si).to_bits(),
+                "{label}: ride_vertical {id:?}",
+            );
+        }
+    }
+
+    let mut fast = Scene::new();
+    let mut slow = Scene::new();
+
+    let items: &[(NodeId, Option<NodeId>, Rect, f32, Corners, Color, Option<Transition>, bool, f32)] = &[
+        (
+            NodeId(1),
+            None,
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            None,
+            false,
+            0.0,
+        ),
+        (
+            NodeId(2),
+            Some(NodeId(1)),
+            Rect::new(8.0, 12.0, 120.0, 32.0),
+            0.75,
+            Corners([2.0, 4.0, 6.0, 8.0]),
+            Color::rgba(0.2, 0.5, 0.8, 0.9),
+            None,
+            true,
+            0.5,
+        ),
+        (
+            NodeId(3),
+            Some(NodeId(1)),
+            Rect::new(8.0, 50.0, 120.0, 32.0),
+            1.0,
+            Corners([-0.0, 0.0, 0.0, 0.0]),
+            Color::TRANSPARENT,
+            Some(Transition::identity()),
+            false,
+            0.0,
+        ),
+        (
+            NodeId(4),
+            Some(NodeId(2)),
+            Rect::new(4.0, 4.0, 40.0, 16.0),
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            Some(Transition::scale_anchor(0.95, Vec2::new(0.25, 0.75))),
+            false,
+            1.0,
+        ),
+        (
+            NodeId(5),
+            Some(NodeId(2)),
+            Rect::new(48.0, 4.0, 60.0, 16.0),
+            0.5,
+            Corners::all(4.0),
+            Color::rgba(0.9, 0.1, 0.2, 1.0),
+            Some(Transition::reveal(Edge::Top)),
+            true,
+            0.0,
+        ),
+    ];
+
+    let mut slots = std::collections::HashMap::new();
+    for &(id, parent, frame, opacity, radius, fill, transition, ride_trailing, ride_vertical) in items {
+        let pslot = parent.and_then(|p| slots.get(&p).copied());
+        let slot = fast.insert_resting_child(
+            id,
+            pslot,
+            frame,
+            opacity,
+            radius,
+            fill,
+            transition,
+            ride_trailing,
+            ride_vertical,
+        );
+        slots.insert(id, slot);
+        assert_eq!(fast.slot_of(id), Some(slot));
+
+        let mut sp = NodeSpec::new(frame).opacity(opacity).radius(radius).fill(fill);
+        if let Some(p) = parent {
+            sp = sp.parent(p);
+        }
+        if let Some(t) = transition {
+            sp = sp.transition(t);
+        }
+        slow.insert_delayed(id, sp, Mount::Initial, 0.0);
+        slow.set_ride_trailing(id, ride_trailing);
+        slow.set_ride_vertical(id, ride_vertical);
+    }
+
+    let mut live: Vec<NodeId> = items.iter().map(|x| x.0).collect();
+    assert_scene_parity(&fast, &slow, &live, "initial-mount");
+
+    // Free-list reuse parity: unmount NodeId(3), mount NodeId(6) into recycled slot.
+    fast.unmount(NodeId(3));
+    slow.unmount(NodeId(3));
+    live.retain(|&id| id != NodeId(3));
+    let recycled_slot = fast.insert_resting_child(
+        NodeId(6),
+        slots.get(&NodeId(1)).copied(),
+        Rect::new(8.0, 90.0, 100.0, 24.0),
+        1.0,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    slow.insert_delayed(
+        NodeId(6),
+        NodeSpec::new(Rect::new(8.0, 90.0, 100.0, 24.0)).parent(NodeId(1)),
+        Mount::Initial,
+        0.0,
+    );
+    slots.insert(NodeId(6), recycled_slot);
+    live.push(NodeId(6));
+    assert_scene_parity(&fast, &slow, &live, "recycled-slot");
+
+    // Existing-node fallback parity: re-inserting NodeId(2) clears ride flags identically.
+    let updated_slot = fast.insert_resting_child(
+        NodeId(2),
+        slots.get(&NodeId(1)).copied(),
+        Rect::new(8.0, 12.0, 120.0, 32.0),
+        0.75,
+        Corners([2.0, 4.0, 6.0, 8.0]),
+        Color::rgba(0.2, 0.5, 0.8, 0.9),
+        None,
+        false,
+        0.0,
+    );
+    assert_eq!(updated_slot, slots[&NodeId(2)]);
+    slow.insert_delayed(
+        NodeId(2),
+        NodeSpec::new(Rect::new(8.0, 12.0, 120.0, 32.0))
+            .parent(NodeId(1))
+            .opacity(0.75)
+            .radius(Corners([2.0, 4.0, 6.0, 8.0]))
+            .fill(Color::rgba(0.2, 0.5, 0.8, 0.9)),
+        Mount::Initial,
+        0.0,
+    );
+    slow.set_ride_trailing(NodeId(2), false);
+    slow.set_ride_vertical(NodeId(2), 0.0);
+    assert_scene_parity(&fast, &slow, &live, "existing-node-fallback");
+
+    // Present both scenes and verify bit-identical Presented output.
+    fast.frame_at(0.0);
+    slow.frame_at(0.0);
+    for &id in &live {
+        assert_eq!(fast.presented(id), slow.presented(id), "presented parity for {id:?}");
+    }
+}

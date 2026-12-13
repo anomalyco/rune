@@ -144,10 +144,13 @@ impl RuntimeCore {
             |oi| !self.tree.node_index.contains_key(&self.tree.nodes[oi].id),
         );
         let any_replaced = self.commit.virtuals.values().any(crate::el::virtual_list::VirtualList::replaced_view);
-        let drew_nothing = if any_gone || any_replaced { self.drew_nothing() } else { Vec::new() };
-        let unseen_ids: HashSet<NodeId> = if self.commit.virtuals.is_empty() || drew_nothing.is_empty() { HashSet::default() } else {
-            self.tree.nodes.iter().zip(&drew_nothing).filter(|&(_, &u)| u).map(|(n, _)| n.id).collect()
-        };
+        let mut drew_nothing = apply_scratch::take_cleared(&mut scratch.drew_nothing);
+        if any_gone || any_replaced { self.drew_nothing_into(&mut drew_nothing); }
+        let mut unseen_ids = std::mem::take(&mut scratch.unseen_ids);
+        unseen_ids.clear();
+        if !self.commit.virtuals.is_empty() && !drew_nothing.is_empty() {
+            unseen_ids.extend(self.tree.nodes.iter().zip(&drew_nothing).filter(|&(_, &u)| u).map(|(n, _)| n.id));
+        }
 
         let (mut live_by_id, mut exit_parents) = (std::mem::take(&mut scratch.live_by_id), std::mem::take(&mut scratch.exit_parents));
         debug_assert!(live_by_id.is_empty() && exit_parents.is_empty());
@@ -184,7 +187,10 @@ impl RuntimeCore {
             &self.tree, &self.scene, &self.motion, &live_by_id, Some(&next_summary), &scratch.entering_ids, assume_old_present, old_present_len,
             &nodes, &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans,
         );
-        let unseen = self.unseen_before_and_after(&nodes, &skip_spans, &mut scratch.unseen, &mut scratch.old_finder);
+        let unseen_needed = tracing || !instant || !live_by_id.is_empty() || !next_summary.instant_animated.is_empty()
+            || (!next_summary.reveal_text.is_empty() && !first && !concealing && (matches!(tx.commit, Commit::Unprompted) || (keeps_flights && !self.motion.reveals_is_empty())))
+            || (matches!(tx.commit, Commit::Unprompted) && !first && !concealing && !next_summary.growth.is_empty() && !self.motion.grows.is_empty());
+        let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
             unkeyed::check_unkeyed_shifts_into(
@@ -210,6 +216,7 @@ impl RuntimeCore {
         let mut rides_y = apply_scratch::take_cleared(&mut scratch.rides_y);
         let mut parent_dh = apply_scratch::take_cleared(&mut scratch.parent_dh);
         scan::sync_fit_ride(&nodes, &self.commit.virtuals, &mut self.scene, fit_ride, fit_shift, anchor_unchanged, first, &mut rides_y);
+        let mut parent_slots = apply_scratch::take_cleared(&mut scratch.parent_slots);
         let last = &mut scratch.old_finder;
         last.rewind();
         let mut skip_cursor = 0usize;
@@ -293,8 +300,9 @@ impl RuntimeCore {
             let layout_instant = lands || row_like || tx.relayout || is_virtual
                 || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
 
-            let was_present = self.scene.contains(id);
-            let was_exiting = self.is_exiting(id);
+            let existing_slot = self.scene.slot_of(id);
+            let was_present = existing_slot.is_some();
+            let was_exiting = was_present && self.is_exiting(id);
             let keep_opacity = keeps_flights && was_present && !was_exiting && !hidden_snap && !self.reduced_motion;
             if was_present && !was_exiting && !enters_at_once && !unseen_ids.is_empty() {
                 self.reenter_unseen_row(&nodes, i, &unseen_ids);
@@ -304,22 +312,6 @@ impl RuntimeCore {
                 arrivals.push((key.clone(), i, !was_present || was_exiting));
             }
             if !was_present || was_exiting {
-                // Presence belongs to the transition. Layout tuning must not replace
-                // the caller's enter/exit springs when this node mounts or revives.
-                let tr = nodes[i].transition.as_deref().copied().unwrap_or_else(Transition::opacity);
-                // Revive presence first, then let this transaction own the layout retarget.
-                // Scene::insert otherwise starts its default .4 s reflow before our .25 s
-                // menu curve; the equal target makes the intended retarget a no-op.
-                let mount_rect = if was_exiting {
-                    self.scene.store().target(id, prop::FRAME).unwrap_or(scene_rect)
-                } else { scene_rect };
-                let mut spec = NodeSpec::new(mount_rect)
-                    .opacity(nodes[i].vis.opacity)
-                    .radius(Corners(nodes[i].vis.radii()))
-                    .transition(tr);
-                if let Some(pid) = parent_id {
-                    spec = spec.parent(pid);
-                }
                 // Growth carries a row's entrance; an explicit transition adds to it. Under
                 // `animate_layout`, contents new to a row already in place enter on their own.
                 if !was_present {
@@ -329,15 +321,33 @@ impl RuntimeCore {
                 let rides_row = row_like || (nodes[i].in_row() == RowLayout::Horizontal && nodes[i].parent().is_some_and(|p| mounted.get(p).copied().unwrap_or(false)));
                 let quiet_row = rides_row
                     && nodes[i].transition.as_ref().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
-                    && !was_exiting
-                    && !self.reduced_motion;
-                let enters_unseen = self.mounts_unseen(&nodes, &unseen, i);
-                let mount = if enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row || enters_unseen { Mount::Initial } else { Mount::Animated };
+                    && !was_exiting && !self.reduced_motion;
+                let already_initial = enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row;
+                let enters_unseen = if !already_initial || (tracing && !first) { self.mounts_unseen(&nodes, &unseen, i) } else { false };
+                let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
+                if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
+                    && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
+                {
+                    apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
+                    if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
+                    continue;
+                }
+                // Presence belongs to the transition. Layout tuning must not replace
+                // the caller's enter/exit springs when this node mounts or revives.
+                let tr = nodes[i].transition.as_deref().copied().unwrap_or_else(Transition::opacity);
+                let mount_rect = if was_exiting { self.scene.store().target(id, prop::FRAME).unwrap_or(scene_rect) } else { scene_rect };
+                let mut spec = NodeSpec::new(mount_rect).opacity(nodes[i].vis.opacity).radius(Corners(nodes[i].vis.radii())).transition(tr);
+                if let Some(pid) = parent_id { spec = spec.parent(pid); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
             } else if tx.commit.lands() { self.scene.enter_now(id); }
+            if nodes.get(i + 1).and_then(Node::parent) == Some(i)
+                && let Some(slot) = existing_slot.or_else(|| self.scene.slot_of(id))
+            {
+                apply_scratch::push_parent_slot_if_needed(&mut parent_slots, &nodes, i, slot);
+            }
             self.scene.set_ride_trailing(id, nodes[i].vis_flags.ride_trailing());
             let rides_i = rides_y.get(i).copied().unwrap_or(false);
             if fit_ride != 0.0 || !anchor_unchanged {
@@ -730,7 +740,9 @@ impl RuntimeCore {
         }
 
         live_by_id.clear();
-        (scratch.concealed, scratch.arrivals, scratch.mounted) = (concealed, arrivals, mounted);
+        unseen_ids.clear();
+        parent_slots.clear();
+        (scratch.concealed, scratch.arrivals, scratch.mounted, scratch.unseen_ids, scratch.parent_slots) = (concealed, arrivals, mounted, unseen_ids, parent_slots);
         (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh) = (slid, top_moved, rides_y, parent_dh);
         (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen, scratch.live_by_id) = (held, unkeyed_snap, next_has_revealed, unseen, live_by_id);
         #[cfg(not(feature = "baseline-taffy"))]

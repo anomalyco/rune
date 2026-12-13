@@ -9,6 +9,114 @@ pub(in crate::runtime) fn take_cleared<T>(v: &mut Vec<T>) -> Vec<T> {
     out
 }
 
+/// True when a brand-new `Mount::Initial` node carries no transform, blur, scale, rotation,
+/// group-opacity, live binding, loop, border-bottom, icon-turn, transition-motion override, or
+/// streaming text reveal, so `apply` can mount it directly via `Scene::insert_resting_child`
+/// without probing per-channel tracks.
+#[inline]
+pub(in crate::runtime::commit) fn is_plain_resting_mount(n: &Node) -> bool {
+    let cold_ok = n.cold.get().is_none_or(|c| {
+        c.static_scale == 1.0
+            && c.rare.get().is_none_or(|r| {
+                r.transition_motion.is_none()
+                    && r.transition_opacity_motion.is_none()
+                    && r.looping.is_none()
+                    && r.live.is_empty()
+            })
+    });
+    if !cold_ok {
+        return false;
+    }
+    let vis_ok = n.vis.cold.get().is_none_or(|vc| {
+        vc.group_opacity.is_none()
+            && vc.rare.get().is_none_or(|vr| {
+                vr.offset == [0.0; 2]
+                    && vr.rotate == 0.0
+                    && vr.rotate_y == 0.0
+                    && vr.rotate_x == 0.0
+                    && vr.blur == 0.0
+                    && vr.border_bottom.is_none()
+                    && vr.icon_turn == 0.0
+            })
+    });
+    vis_ok && n.text().is_none_or(|t| t.reveal < 0.0)
+}
+
+/// Resolves `parent_idx`'s `Scene` slot from the preorder `stack`, falling back to one
+/// `Scene::slot_of` lookup (and caching it on `stack`) when `parent_idx` was skipped.
+#[inline]
+pub(in crate::runtime::commit) fn resolve_parent_slot(
+    stack: &mut Vec<(usize, u32)>,
+    nodes: &[Node],
+    scene: &Scene,
+    parent_idx: Option<usize>,
+) -> Option<u32> {
+    let Some(p) = parent_idx else {
+        stack.clear();
+        return None;
+    };
+    while stack.last().is_some_and(|&(idx, _)| idx > p) {
+        stack.pop();
+    }
+    if let Some(&(_, slot)) = stack.last().filter(|&&(idx, _)| idx == p) {
+        return Some(slot);
+    }
+    let slot = scene.slot_of(nodes[p].id)?;
+    stack.push((p, slot));
+    Some(slot)
+}
+
+/// Pushes `(i, slot)` onto `stack` only when the next preorder node is a direct child of `i`.
+#[inline]
+pub(in crate::runtime::commit) fn push_parent_slot_if_needed(
+    stack: &mut Vec<(usize, u32)>,
+    nodes: &[Node],
+    i: usize,
+    slot: u32,
+) {
+    if nodes.get(i + 1).and_then(Node::parent) == Some(i) {
+        while stack.last().is_some_and(|&(idx, _)| idx >= i) {
+            stack.pop();
+        }
+        stack.push((i, slot));
+    }
+}
+
+/// Fast-path mount of a brand-new resting node in `apply`, clearing any stale transition-motion
+/// override, resolving its parent slot from `parent_slots`, inserting via
+/// `Scene::insert_resting_child`, and recording its slot if its next preorder sibling is a child.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::commit) fn mount_resting_child(
+    scene: &mut Scene,
+    parent_slots: &mut Vec<(usize, u32)>,
+    nodes: &[Node],
+    i: usize,
+    scene_rect: MRect,
+    fit_ride: f32,
+    rides_y: &[bool],
+) {
+    let n = &nodes[i];
+    let id = n.id;
+    scene.clear_transition_motion(id);
+    scene.clear_transition_opacity_motion(id);
+    let pslot = resolve_parent_slot(parent_slots, nodes, scene, n.parent());
+    let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
+    let tr = n.cold.get().and_then(|c| c.transition.as_deref().copied());
+    let slot = scene.insert_resting_child(
+        id,
+        pslot,
+        scene_rect,
+        n.vis.opacity,
+        Corners(n.vis.radii()),
+        rune_motion::Color::TRANSPARENT,
+        tr,
+        n.vis_flags.ride_trailing(),
+        rv,
+    );
+    push_parent_slot_if_needed(parent_slots, nodes, i, slot);
+}
+
 /// Identity of a text layout released by `release_kept_layouts` before measuring, so `apply`
 /// can preserve paint epochs for rebuilt text nodes that kept the exact same cached layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +171,12 @@ pub(crate) struct ApplyScratch {
     /// Reusable buffer for removed nodes needing `hover_pruned` notification; always cleared
     /// before `apply` returns so no old `Node`s or references are retained between commits.
     pub(in crate::runtime) pruned: Vec<Node>,
+    /// Reusable per-node `drew_nothing` flags for `apply` and `retire_removed_nodes`.
+    pub(in crate::runtime) drew_nothing: Vec<bool>,
+    /// Reusable set of previously unseen `NodeId`s for virtual-list re-entry.
+    pub(in crate::runtime) unseen_ids: HashSet<NodeId>,
+    /// Reusable preorder stack of `(node_idx, scene_slot)` for O(1) parent-slot resolution in `apply`.
+    pub(in crate::runtime) parent_slots: Vec<(usize, u32)>,
     /// What `unseen_before_and_after` works in.
     pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
     /// Sparse feature indices of the previously committed present tree, reused across memo spans.
@@ -182,6 +296,10 @@ impl ApplyScratch {
         shrink_clear(&mut self.released_layouts, 64);
         self.old_finder.rest();
         shrink_clear(&mut self.pruned, 16);
+        shrink_clear(&mut self.drew_nothing, 64);
+        self.unseen_ids.clear();
+        shrink_set(&mut self.unseen_ids, 64);
+        shrink_clear(&mut self.parent_slots, 64);
         self.unseen.rest();
         self.prev_summary.rest();
         self.next_summary.rest_clear();
@@ -220,6 +338,9 @@ impl ApplyScratch {
             + self.remap.capacity() * size_of::<Option<usize>>()
             + self.released_layouts.capacity() * size_of::<Option<(NodeId, ReleasedLayoutId)>>()
             + self.pruned.capacity() * size_of::<Node>()
+            + self.drew_nothing.capacity() * size_of::<bool>()
+            + self.unseen_ids.capacity() * (size_of::<NodeId>() + 1)
+            + self.parent_slots.capacity() * size_of::<(usize, u32)>()
             + self.entering_ids.capacity() * size_of::<NodeId>()
             + self.virtual_scroll_owners.capacity()
                 * (size_of::<(NodeId, VirtualScrollOwner)>() + 1)

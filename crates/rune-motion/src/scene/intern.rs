@@ -15,6 +15,16 @@ use crate::value::{Color, Corners};
 /// Linear-scan threshold before lazily populating the hash lookup index.
 const LINEAR_SCAN_LIMIT: usize = 32;
 
+const DEFAULT_EFFECT: Effect = Effect { opacity: 0.0, ..Effect::IDENTITY };
+
+/// Default `Transition::opacity()` value cached in [`TransitionTable`] for O(1) interning.
+pub(super) const DEFAULT_TRANSITION: Transition = Transition {
+    insertion: DEFAULT_EFFECT,
+    removal: DEFAULT_EFFECT,
+    pop_layout: true,
+    springs: crate::tokens::pair::SETTLE,
+};
+
 /// Compact 2-byte handle into [`TransitionTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TransitionId(u16);
@@ -40,7 +50,7 @@ struct EffectKey {
 
 impl EffectKey {
     #[inline]
-    fn from_effect(e: &Effect) -> Self {
+    const fn from_effect(e: &Effect) -> Self {
         let Effect {
             opacity,
             scale,
@@ -53,6 +63,10 @@ impl EffectKey {
             draw,
             opacity_window,
         } = *e;
+        let reveal_key = match reveal {
+            Some(Reveal { edge, feather }) => Some((edge as u8, feather.to_bits())),
+            None => None,
+        };
         Self {
             opacity: opacity.to_bits(),
             scale: scale.to_bits(),
@@ -60,7 +74,7 @@ impl EffectKey {
             offset: [offset.x.to_bits(), offset.y.to_bits()],
             offset_fraction: [offset_fraction.x.to_bits(), offset_fraction.y.to_bits()],
             blur: blur.to_bits(),
-            reveal: reveal.map(|Reveal { edge, feather }| (edge as u8, feather.to_bits())),
+            reveal: reveal_key,
             small_scale,
             draw: draw.to_bits(),
             opacity_window: [opacity_window.0.to_bits(), opacity_window.1.to_bits()],
@@ -77,8 +91,10 @@ struct TransitionKey {
 }
 
 impl TransitionKey {
+    const DEFAULT: Self = Self::from_transition(&DEFAULT_TRANSITION);
+
     #[inline]
-    fn from_transition(t: &Transition) -> Self {
+    const fn from_transition(t: &Transition) -> Self {
         let Transition {
             insertion,
             removal,
@@ -105,6 +121,9 @@ pub(super) struct TransitionTable {
     keys: Vec<TransitionKey>,
     lookup: FxMap<TransitionKey, u16>,
     overflow: FxMap<u64, Transition>,
+    /// Cached slot of `Transition::opacity()` (`TransitionKey::DEFAULT`) once interned, almost
+    /// always `Some(0)`, giving O(1) default interning without hashing or scanning.
+    default_slot: Option<u16>,
     removed_since_compact: bool,
 }
 
@@ -115,8 +134,18 @@ impl TransitionTable {
             keys: Vec::new(),
             lookup: FxMap::default(),
             overflow: FxMap::default(),
+            default_slot: None,
             removed_since_compact: false,
         }
+    }
+
+    /// O(1) fast path for interning `Transition::opacity()` on a brand-new node (not in `overflow`).
+    #[inline]
+    pub(super) fn intern_default_fresh(&mut self, node_id: NodeId) -> TransitionId {
+        if let Some(idx) = self.default_slot {
+            return TransitionId(idx);
+        }
+        self.intern_with_key(node_id, DEFAULT_TRANSITION, TransitionKey::DEFAULT)
     }
 
     #[inline]
@@ -141,6 +170,12 @@ impl TransitionTable {
         transition: Transition,
         key: TransitionKey,
     ) -> TransitionId {
+        if key == TransitionKey::DEFAULT && let Some(idx) = self.default_slot {
+            if !self.overflow.is_empty() {
+                self.overflow.remove(&node_id.0);
+            }
+            return TransitionId(idx);
+        }
         if !self.lookup.is_empty() {
             if let Some(&idx) = self.lookup.get(&key) {
                 if !self.overflow.is_empty() {
@@ -156,6 +191,9 @@ impl TransitionTable {
             let idx = self.entries.len() as u16;
             self.entries.push(transition);
             self.keys.push(key);
+            if key == TransitionKey::DEFAULT {
+                self.default_slot = Some(idx);
+            }
             if !self.lookup.is_empty() {
                 self.lookup.insert(key, idx);
             } else if self.entries.len() >= LINEAR_SCAN_LIMIT {
@@ -355,6 +393,17 @@ impl VisualTable {
         }
     }
 
+    /// O(1) fast path for interning a brand-new node's base visual (not in `overflow`).
+    #[inline]
+    pub(super) fn intern_fresh(&mut self, node_id: NodeId, radius: Corners, fill: Color) -> VisualId {
+        let key = VisualKey::from_visual(radius, fill);
+        if key == VisualKey::DEFAULT {
+            VisualId::DEFAULT
+        } else {
+            self.intern_non_default(node_id, radius, fill, key)
+        }
+    }
+
     pub(super) fn intern(&mut self, node_id: NodeId, radius: Corners, fill: Color) -> VisualId {
         let key = VisualKey::from_visual(radius, fill);
         if key == VisualKey::DEFAULT {
@@ -363,6 +412,16 @@ impl VisualTable {
             }
             return VisualId::DEFAULT;
         }
+        self.intern_non_default(node_id, radius, fill, key)
+    }
+
+    fn intern_non_default(
+        &mut self,
+        node_id: NodeId,
+        radius: Corners,
+        fill: Color,
+        key: VisualKey,
+    ) -> VisualId {
         if !self.lookup.is_empty() {
             if let Some(&idx) = self.lookup.get(&key) {
                 if !self.overflow.is_empty() {
