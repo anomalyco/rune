@@ -6,9 +6,19 @@ use parley::{Layout, PositionedLayoutItem};
 use rune_core::color::Color;
 
 use crate::{
-    DecorationLine, DecorationStyle, Ink, Span, TextDecoration, TextSystem, is_hidden_size,
-    range_boxes,
+    CustomTextLayout, DecorationLine, DecorationStyle, Ink, Span, TextDecoration, TextSystem,
+    is_hidden_size, range_boxes,
 };
+
+#[inline]
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn non_neg_finite(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
 
 #[derive(Clone, Copy)]
 struct RunMetrics {
@@ -130,9 +140,9 @@ fn emit_styled_box(
     if let Some(pat) = pattern {
         out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, byte).with_line(line_idx));
     } else {
-        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx));
+        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx).as_line());
         if style == DecorationStyle::Double {
-            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx));
+            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx).as_line());
         }
     }
 }
@@ -214,6 +224,79 @@ impl TextSystem {
                 });
                 let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
                 emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], byte, line_idx as u32, out);
+            }
+        }
+    }
+
+    /// Emits painted geometry for styled [`TextDecoration`] ranges on a provider-measured
+    /// [`CustomTextLayout`] in device px, clamping to `max_lines` (when non-zero) and visible
+    /// layout-local device `rows`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn styled_decorations_custom(
+        &self,
+        custom: &CustomTextLayout,
+        max_lines: usize,
+        decorations: &[TextDecoration],
+        default_color: Color,
+        scale: f32,
+        origin: [f32; 2],
+        rows: std::ops::Range<f32>,
+        out: &mut Vec<PaintedDeco>,
+    ) {
+        if decorations.is_empty() {
+            return;
+        }
+        let cs = custom.scale;
+        for deco in decorations {
+            let (a, b) = (deco.start as usize, deco.end as usize);
+            if a >= b {
+                continue;
+            }
+            let color = deco.decoration_color().unwrap_or(default_color);
+            if color.a <= 0.0 {
+                continue;
+            }
+            for (bb, base_px, line_idx) in custom.range_boxes_with_lines(a, b) {
+                if max_lines > 0 && line_idx >= max_lines {
+                    continue;
+                }
+                let w = (bb.x1 - bb.x0) as f32;
+                if w <= 0.0 {
+                    continue;
+                }
+                if (bb.y1 as f32) < rows.start || (bb.y0 as f32) > rows.end {
+                    continue;
+                }
+                let Some(line) = custom.measured.lines.get(line_idx) else { continue };
+                let line_top_px = finite_or_zero(line.top) * cs;
+                let line_h_px = non_neg_finite(line.height) * cs;
+                let ascent = if base_px > line_top_px {
+                    base_px - line_top_px
+                } else {
+                    line_h_px * 0.8
+                };
+                let rm = RunMetrics {
+                    baseline: base_px,
+                    ascent,
+                    underline_offset: -2.0 * scale,
+                    underline_size: 0.0,
+                    strike_offset: line_h_px * 0.25,
+                    strike_size: 0.0,
+                };
+                let byte = line.bytes.end.min(b).saturating_sub(1) as u32;
+                emit_styled_box(
+                    deco,
+                    rm,
+                    origin[0] + bb.x0 as f32,
+                    w,
+                    color,
+                    scale,
+                    origin[1],
+                    byte,
+                    line_idx as u32,
+                    out,
+                );
             }
         }
     }

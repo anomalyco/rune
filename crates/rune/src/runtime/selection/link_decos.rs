@@ -131,7 +131,7 @@ impl LinkFx {
                         None => out.iter().position(|d| {
                             #[cfg(test)]
                             count_link_ul_out_visit();
-                            d.radius == 0.0
+                            d.is_line
                                 && (d.rect[0] - x0).abs() < 1.5
                                 && (d.rect[2] - w).abs() < 1.5
                                 && (d.rect[1] - y).abs() < 1.5
@@ -141,7 +141,7 @@ impl LinkFx {
                         out[idx].color = c;
                     } else {
                         let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte, line_index: line as u32 });
+                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte, line_index: line as u32, is_line: true });
                         if let Some(index) = ul_index.as_mut() {
                             index.insert(idx, &out[idx]);
                         }
