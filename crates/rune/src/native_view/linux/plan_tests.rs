@@ -33,10 +33,12 @@ fn make_draw(
         radius,
         continuous: false,
         opacity: 1.0,
+        placement: crate::NativeViewPlacement::Above,
         inert,
         ignores_invert_colors: true,
         occluders,
         weak: slot.downgrade(),
+        punch_at: None,
     }
 }
 

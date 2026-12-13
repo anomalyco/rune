@@ -115,7 +115,7 @@ impl WindowFrame<'_> {
             return PostStepCheck::Reacquire(ReacquireReason::Reblend);
         }
         #[cfg(target_os = "macos")]
-        if self.needs_copy_src_upgrade() {
+        if self.needs_copy_src_upgrade() || self.needs_metal_alpha_upgrade() {
             return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
         }
         PostStepCheck::Keep
@@ -178,7 +178,7 @@ impl WindowFrame<'_> {
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
             #[cfg(target_os = "macos")]
-            ReacquireReason::SurfaceUsage => self.upgrade_copy_src(),
+            ReacquireReason::SurfaceUsage => self.upgrade_surface_usage(),
             #[cfg(all(
                 any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"),
                 not(target_os = "macos")
@@ -435,6 +435,7 @@ impl WindowFrame<'_> {
         {
             self.host.sync_macos_window_background();
             self.record_copy_src_usage();
+            self.record_metal_alpha_usage();
         }
     }
 
@@ -517,6 +518,151 @@ impl WindowFrame<'_> {
             self.state.transactional,
             info,
         )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn frame_needs_metal_alpha(&self) -> bool {
+        crate::window::frame_needs_under_alpha(
+            self.host.options.transparent,
+            self.host.app.rt().native_views(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_metal_alpha_pre_acquire(&mut self) -> bool {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return true;
+        };
+        if self.host.options.transparent {
+            l.native.metal_alpha.reset();
+            return true;
+        }
+        if !l.surface_ok {
+            return true;
+        }
+        let Some(surface) = l.surface.as_ref() else {
+            return true;
+        };
+        let rt = self.host.app.rt();
+        let transparent = self.host.options.transparent;
+        match crate::window::sync_metal_alpha_before_acquire(
+            surface,
+            gpu,
+            &mut l.config,
+            &mut l.native.metal_alpha,
+            || crate::window::frame_needs_under_alpha(transparent, rt.native_views()),
+            Some(&mut self.host.meter),
+        ) {
+            Ok(true) => {
+                l.bump_swap_generation();
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                let msg = format!("could not reconfigure a Metal surface alpha mode: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(self.host.native_handle.key()),
+                    &msg,
+                );
+                l.surface_ok = false;
+                self.host
+                    .meter
+                    .failed(crate::frame::surface_stats::failure_from_missed(
+                        Missed::Unconfigured,
+                    ));
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn needs_metal_alpha_upgrade(&self) -> bool {
+        self.host
+            .gpu
+            .as_ref()
+            .is_some_and(|(gpu, _)| gpu.backend() == wgpu::Backend::Metal)
+            && self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| l.native.metal_alpha.needs_post_step_check())
+            && self.frame_needs_metal_alpha()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upgrade_metal_alpha(&mut self) -> bool {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return false;
+        };
+        let Some(surface) = l.surface.as_ref() else {
+            return false;
+        };
+        match crate::window::upgrade_metal_alpha(
+            surface,
+            gpu,
+            &mut l.config,
+            &mut l.native.metal_alpha,
+            Some(&mut self.host.meter),
+        ) {
+            Ok(true) => {
+                l.bump_swap_generation();
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                let msg = format!("could not upgrade a Metal surface for native_view_under: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(self.host.native_handle.key()),
+                    &msg,
+                );
+                l.surface_ok = false;
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upgrade_surface_usage(&mut self) -> bool {
+        let mut ok = true;
+        if self.needs_copy_src_upgrade() {
+            ok &= self.upgrade_copy_src();
+        }
+        if ok && self.needs_metal_alpha_upgrade() {
+            ok &= self.upgrade_metal_alpha();
+        }
+        ok
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_copy_src_usage(&mut self) {
+        self.state.used_copy_src = self
+            .host
+            .win
+            .as_ref()
+            .is_some_and(|l| l.native.copy_src.tracks_presented())
+            && self.frame_needs_copy_src();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_metal_alpha_usage(&mut self) {
+        self.state.used_metal_alpha = self
+            .host
+            .win
+            .as_ref()
+            .is_some_and(|l| l.native.metal_alpha.tracks_presented())
+            && self.frame_needs_metal_alpha();
     }
 
     /// Flushes Win32 IME sync deferred out of `sync_after_step_inner` once presentation has

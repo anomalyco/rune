@@ -21,7 +21,7 @@ use objc2_foundation::NSObject;
 use winit::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 
 use crate::system_material::PresentFlag;
-use crate::{Env, NativeView, Runtime, ScrollSpec, col, el};
+use crate::{Color, Env, NativeView, NativeViewPlacement, Runtime, ScrollSpec, col, el};
 
 use super::macos::NativeViews;
 
@@ -764,6 +764,130 @@ fn keyboard_nstextfield_field_editor_entry_and_reclaim_on_main(mtm: MainThreadMa
     host.detach_all();
 }
 
+#[test]
+fn under_host_z_position_subview_order_modal_inert_and_reparent() {
+    crate::testing::on_main();
+}
+
+fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(mtm: MainThreadMarker) {
+    struct State {
+        above: NativeView,
+        under: NativeView,
+        modal_open: bool,
+        swap_under_to_above: bool,
+    }
+    let above = NativeView::new();
+    let under = NativeView::new();
+    let tf = NSTextField::initWithFrame(
+        mtm.alloc(),
+        CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 100.0, height: 28.0 } },
+    );
+    tf.setEditable(true);
+    tf.setSelectable(true);
+    ns_view(&under).addSubview(tf.as_super().as_super());
+    let above_child = make_offscreen_nsview(mtm, 40.0, 40.0);
+    ns_view(&above).addSubview(&above_child);
+
+    let win = OffscreenWindow::new(mtm, 260.0, 180.0);
+    let mut rt = Runtime::new(
+        State {
+            above: above.clone(),
+            under: under.clone(),
+            modal_open: false,
+            swap_under_to_above: false,
+        },
+        |s, _| {
+            let under_el = el().key("under").absolute(10.0, 10.0).size(120.0, 80.0);
+            let under_el = if s.swap_under_to_above {
+                under_el.native_view(&s.under)
+            } else {
+                under_el.native_view_under(&s.under)
+            };
+            let mut root = el()
+                .size(260.0, 180.0)
+                .child(el().key("above").absolute(140.0, 10.0).size(80.0, 80.0).native_view(&s.above))
+                .child(under_el);
+            if s.modal_open {
+                root = root.child(
+                    el().key("modal")
+                        .modal(true, |_: &mut State| {})
+                        .absolute(20.0, 20.0)
+                        .size(200.0, 120.0)
+                        .fill(Color { r: 0.15, g: 0.15, b: 0.18, a: 1.0 }),
+                );
+            }
+            root
+        },
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
+    host.sync_into_view(win.root_view(), rt.native_views(), 1.0);
+
+    // 1. 4-tier zPosition: under_host = 0.5 < CONTENT_LAYER_Z_POSITION (1.0) < host = 2.0.
+    let above_host = host.host_view().expect("above host view");
+    let under_host = host.under_host_view().expect("under host view");
+    // SAFETY: main-thread CALayer zPosition reads on our own host views.
+    let (under_z, above_z): (f64, f64) = unsafe {
+        let ul: *mut AnyObject = msg_send![&*under_host, layer];
+        let al: *mut AnyObject = msg_send![&*above_host, layer];
+        (msg_send![ul, zPosition], msg_send![al, zPosition])
+    };
+    assert_eq!(under_z, 0.5);
+    assert!(under_z > 0.0 && under_z < crate::system_material::CONTENT_LAYER_Z_POSITION);
+    assert_eq!(above_z, 2.0);
+    assert!(above_z > crate::system_material::CONTENT_LAYER_Z_POSITION);
+
+    // 2. `under_host` is ordered below `host` in `contentView.subviews` for hitTest: priority.
+    let subs = win.root_view().subviews();
+    let pos = |v: &NSView| -> usize {
+        (0..subs.count())
+            .find(|&k| ptr::eq(Retained::as_ptr(&subs.objectAtIndex(k)), ptr::from_ref(v)))
+            .expect("host present in contentView.subviews")
+    };
+    assert!(pos(&under_host) < pos(&above_host), "under_host must precede above host in subviews");
+
+    // 3. Focus under-host, then open modal: clip stays visible (!isHidden), inert hitTest -> contentView,
+    //    and first responder is reclaimed cleanly back to Rune's contentView.
+    rt.update(|_, tx| tx.focus("under", true));
+    rt.frame(0.016);
+    pump_focus(&mut rt, &host);
+    assert!(host.has_hosted_first_responder(), "under-host must hold first responder before modal");
+
+    rt.state.modal_open = true;
+    rt.invalidate();
+    rt.frame(0.032);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].placement, NativeViewPlacement::Under);
+    assert!(rt.native_views()[0].inert);
+    host.sync_into_view(win.root_view(), rt.native_views(), 1.0);
+    pump_focus(&mut rt, &host);
+
+    let under_clip = under.inner.backend.clip_view().expect("under clip view");
+    assert!(!under_clip.isHidden(), "modal must keep under-host visible beneath canvas");
+    assert!(under_clip.hitTest(CGPoint { x: 40.0, y: 24.0 }).is_none());
+    let root_hit = win.root_view().hitTest(CGPoint { x: 40.0, y: 24.0 });
+    assert_eq!(
+        root_hit.as_deref().map(ptr::from_ref),
+        Some(ptr::from_ref(win.root_view())),
+        "inert modal under-host must pass hitTest: through to contentView"
+    );
+    assert_eq!(win.first_responder(), win.root_ptr(), "modal opening must reclaim first responder");
+
+    // 4. Close modal and switch slot from Under -> Above: reparents cleanly from under_host to host.
+    rt.state.modal_open = false;
+    rt.state.swap_under_to_above = true;
+    rt.invalidate();
+    rt.frame(0.048);
+    host.sync_into_view(win.root_view(), rt.native_views(), 1.0);
+    // SAFETY: main-thread superview query on live clip view.
+    let sup = unsafe { under_clip.superview() }.expect("reparented superview");
+    assert!(ptr::eq(Retained::as_ptr(&sup), Retained::as_ptr(&above_host)));
+
+    host.detach_all();
+}
+
 crate::testing::register_main_thread_tests! {
     container_creation_clone_sharing_and_child_autosize => container_creation_clone_sharing_and_child_autosize_on_main,
     scroll_clip_keeps_full_child_size_and_shifts_inner_origin => scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main,
@@ -772,4 +896,5 @@ crate::testing::register_main_thread_tests! {
     keyboard_tab_forward_reverse_internal_and_exit_back_to_rune => keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main,
     keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal => keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main,
     keyboard_nstextfield_field_editor_entry_and_reclaim => keyboard_nstextfield_field_editor_entry_and_reclaim_on_main,
+    under_host_z_position_subview_order_modal_inert_and_reparent => under_host_z_position_subview_order_modal_inert_and_reparent_on_main,
 }

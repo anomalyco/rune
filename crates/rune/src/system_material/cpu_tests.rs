@@ -233,6 +233,7 @@ fn macos_cpu_frames_uploads_premultiplied_transparent_glass_punch_through() {
     impl LayerSink for CaptureSink {
         fn set_scale(&mut self, _: f64) {}
         fn set_anchor(&mut self, _: ResizeAnchor) {}
+        fn set_alpha(&mut self, _: bool) {}
         fn present(&mut self, upload: FrameUpload<'_>) -> bool {
             self.uploads.push((upload.bytes.to_vec(), upload.bitmap_info, upload.alpha));
             true

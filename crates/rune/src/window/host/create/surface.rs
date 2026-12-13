@@ -345,6 +345,7 @@ impl Host {
             w.reset_launch_display();
             w.reset_present_drain();
             w.native.copy_src.reset();
+            w.native.metal_alpha.reset();
             w.note_surface_configured();
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
