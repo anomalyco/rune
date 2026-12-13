@@ -88,19 +88,15 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
     for path in paths {
         let samples = &by_path[path];
         let mut oppose_streak = 0usize;
-        let mut prev_run: Option<(f32, f32, usize)> = None;
-        let mut cur_dir = 0.0f32;
-        let mut cur_travel = 0.0f32;
-        let mut cur_last_frame = 0usize;
+        let mut range = None;
+        let mut turn: Option<(bool, usize)> = None;
 
         for w in samples.windows(2) {
             let ((k0, prev), (k1, cur)) = (w[0], w[1]);
             if k1 != k0 + 1 || k1 <= rec.start || !prev.pinned || !cur.pinned || user_input_between(rec, k0, k1) {
                 oppose_streak = 0;
-                prev_run = None;
-                cur_dir = 0.0;
-                cur_travel = 0.0;
-                cur_last_frame = 0;
+                range = None;
+                turn = None;
                 continue;
             }
             let d_max = cur.max_y - prev.max_y;
@@ -122,38 +118,38 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 oppose_streak = 0;
             }
 
-            if d_off.abs() > 0.01 {
-                let sgn = d_off.signum();
-                if cur_dir == 0.0 || sgn == cur_dir {
-                    cur_dir = sgn;
-                    cur_travel += d_off.abs();
-                    cur_last_frame = k1;
-                } else {
-                    if cur_travel >= flip_pt {
-                        prev_run = Some((cur_dir, cur_travel, cur_last_frame));
+            // Measure from the last extremum. Counting runs of equal-sign deltas
+            // loses a slow reversal as soon as one frame rounds the other way.
+            let y = cur.offset_y;
+            let (low, high) = range.get_or_insert((prev.offset_y, prev.offset_y));
+            if let Some((rising, peak_frame)) = turn {
+                let (start, peak) = if rising { (*low, *high) } else { (*high, *low) };
+                let retreat = if rising { peak - y } else { y - peak };
+                if retreat > flip_pt {
+                    if k1 - peak_frame <= flip_win {
+                        out.push(Finding {
+                            kind: "scroll-fight",
+                            element: short(path),
+                            frame: k1,
+                            detail: format!(
+                                "pinned offset reversed ({:+.3} pt then {:+.3} pt within {:.2} s)",
+                                peak - start,
+                                y - peak,
+                                (k1 - peak_frame) as f64 / hz
+                            ),
+                        });
                     }
-                    cur_dir = sgn;
-                    cur_travel = d_off.abs();
-                    cur_last_frame = k1;
+                    // Count this return as the first leg of a possible next turn.
+                    *low = peak;
+                    *high = peak;
                 }
-                if cur_travel >= flip_pt
-                    && let Some((p_dir, p_travel, p_end)) = prev_run
-                    && p_dir != cur_dir
-                    && k1.saturating_sub(p_end) <= flip_win
-                    && !user_input_between(rec, p_end, k1)
-                {
-                    out.push(Finding {
-                        kind: "scroll-fight",
-                        element: short(path),
-                        frame: k1,
-                        detail: format!(
-                            "pinned offset reversed ({:+.1} pt then {:+.1} pt within {:.2} s)",
-                            p_dir * p_travel,
-                            cur_dir * cur_travel,
-                            (k1 - p_end) as f64 / hz
-                        ),
-                    });
-                    prev_run = None;
+            }
+            if y < *low || y > *high {
+                let rising = y > *high;
+                *low = low.min(y);
+                *high = high.max(y);
+                if *high - *low > flip_pt {
+                    turn = Some((rising, k1));
                 }
             }
         }
