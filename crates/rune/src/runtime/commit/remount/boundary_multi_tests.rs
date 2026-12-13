@@ -415,15 +415,15 @@ fn scrollport_scoped_nested_and_sibling_virtual_lists_and_items_admit_bounded_re
     rt_cand.stats.remount_blocked_multi_or_items = 0;
     rt_cand.stats.remount_blocked_boundary_style = 0;
 
-    // 1. Scroll `-150.0` so BOTH `outer-rows` and `inner-list` shift mounted ranges in the same
+    // 1. Scroll `-160.0` so BOTH `outer-rows` and `inner-list` shift mounted ranges in the same
     //    bounded remount commit while staying row 0's untouched `nested-items` moves intact.
     let mut saw_simultaneous_nested_shift = false;
     for step in 0..3 {
         let outer_before = list_range(&rt_cand, "/outer-rows");
         let inner_before = list_range(&rt_cand, "/inner-list");
         let bounded_before = rt_cand.stats.bounded_remounts;
-        rt_cand.wheel(240.0, 180.0, -150.0);
-        rt_ref.wheel(240.0, 180.0, -150.0);
+        rt_cand.wheel(240.0, 180.0, -160.0);
+        rt_ref.wheel(240.0, 180.0, -160.0);
         rt_cand.frame(DT);
         rt_ref.frame(DT);
         assert_bit_exact_parity(
@@ -699,10 +699,11 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
 
         for step in 0..4 {
             let next_w = 148.0 + step as f32 * 8.0;
+            let dy = if step == 0 { -90.0 } else { -28.0 };
             rt_cand.state.sidebar_w.set(next_w);
             rt_ref.state.sidebar_w.set(next_w);
-            rt_cand.wheel(260.0, 180.0, -300.0);
-            rt_ref.wheel(260.0, 180.0, -300.0);
+            rt_cand.wheel(260.0, 180.0, dy);
+            rt_ref.wheel(260.0, 180.0, dy);
             rt_cand.frame(DT);
             rt_ref.frame(DT);
             assert_bit_exact_parity(

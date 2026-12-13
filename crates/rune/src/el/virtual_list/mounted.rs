@@ -202,16 +202,22 @@ impl VirtualList {
                         let first_k = self.first_item_of_row(r);
                         first_k < self.keys.len() && !shown.contains(self.keys[first_k].as_str())
                     });
-                let buffer_floor = vp * f64::from((overscan_vp * 0.5).min(1.0));
+                let buffer_floor = vp * f64::from((self.edge_vp() * 0.5).min(1.0));
                 let low_buffer = buffer_floor > 0.0
                     && ((full_start < cur.start
                         && (offset - (pad + self.row_end(cur.start.min(rows)))) < buffer_floor)
                         || (cur.end < full_end
                             && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor));
-                scroll_fill = uncovered || low_buffer;
-                let cap = if scroll_fill || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
-                let budget_px = vp * f64::from(cap.min(overscan_vp));
-                self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                let burst = uncovered || low_buffer;
+                let cap = if burst || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
+                if cap >= overscan_vp {
+                    scroll_fill = false;
+                    (full_start, full_end)
+                } else {
+                    scroll_fill = burst;
+                    let budget_px = vp * f64::from(cap);
+                    self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                }
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
                 self.select_viewport_first(offset, true, full_start, full_end, pad, gap, vp, est, shown)
@@ -220,12 +226,16 @@ impl VirtualList {
                 self.select_viewport_first(offset, false, full_start, full_end, pad, gap, vp, est, shown)
             }
             SelectBudget::PinnedFill(shown) if pinned => {
-                let budget_px = if vp > 0.0 && overscan_vp > 0.0 {
-                    (vp * f64::from(fill_cap.min(overscan_vp))).max(PINNED_FILL_MIN_BUDGET_PX)
+                if self.pinned_rows() == 0 && fill_cap >= overscan_vp {
+                    (full_start, full_end)
                 } else {
-                    0.0
-                };
-                self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                    let budget_px = if vp > 0.0 && overscan_vp > 0.0 {
+                        (vp * f64::from(fill_cap.min(overscan_vp))).max(PINNED_FILL_MIN_BUDGET_PX)
+                    } else {
+                        0.0
+                    };
+                    self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                }
             }
             _ => {
                 if self.mounted.is_none() {

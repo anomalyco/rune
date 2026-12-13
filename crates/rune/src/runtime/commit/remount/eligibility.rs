@@ -194,7 +194,10 @@ impl CommitState {
         }
         let check_aspect = tree.has_pixel_aspect;
         tree.nodes.iter().all(|n| {
-            relayout::reusable(n)
+            // Fitted anchored overlays (`anchored_fit`) are validated per-scrollport by
+            // `remount/boundary.rs` and preserved/reindexed in `apply_plan.rs`; only `aspect_fit`
+            // blocks remounting window-wide here.
+            n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.aspect_fit.is_none())
                 && n.text().is_none_or(|t| !t.redacted)
                 && (!check_aspect
                     || n.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
