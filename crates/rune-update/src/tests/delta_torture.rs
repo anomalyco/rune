@@ -1,0 +1,607 @@
+//! Torture and fuzz suite for `rune_update::delta`:
+//! - Dual-magic (`rnpatch-v1`/`RNPATCH1` + `ocpatch-v1`/`OCPTCH01`) parity & mismatch rejection
+//! - `128` seeded bundle-tree mutations applied both non-CoW and CoW
+//! - `>= 2 MiB` shifted Gear-anchor binary diff/apply parity
+//! - Adversarial corrupted headers, offsets, trailers, and tampered base detection
+//! - `PageCache == 2 MiB` ceiling lock
+//! - `CloneFileFn` `EOPNOTSUPP` 1-shot latch + `ENOSPC`/`EIO` fault injection leaving `base_dir`
+//!   bit-identical and `0` leftover temp files.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::delta::{
+    self, ApplyHooks, DiffOptions, PAGE_CACHE_BYTES, apply_patch, apply_patch_reader_with,
+    create_patch, inspect_patch_with_format, reheader_patch,
+};
+use crate::model::PatchFormat;
+use crate::tests::rng::{SplitMix64, TempDir, fuzz_iters, fuzz_seed};
+
+#[derive(Debug, PartialEq, Eq)]
+enum TreeEntry {
+    Dir,
+    File { bytes: Vec<u8>, exec: bool },
+    Symlink(String),
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<String, TreeEntry> {
+    let mut out = BTreeMap::new();
+    collect_tree(root, "", &mut out);
+    out
+}
+
+fn collect_tree(dir: &Path, prefix: &str, out: &mut BTreeMap<String, TreeEntry>) {
+    let mut items: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let name = entry.file_name().to_str().unwrap().to_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).unwrap().to_str().unwrap().to_owned();
+            out.insert(rel, TreeEntry::Symlink(target));
+        } else if meta.is_dir() {
+            out.insert(rel.clone(), TreeEntry::Dir);
+            collect_tree(&path, &rel, out);
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            #[cfg(unix)]
+            let exec = {
+                use std::os::unix::fs::PermissionsExt as _;
+                (meta.permissions().mode() & 0o111) != 0
+            };
+            #[cfg(not(unix))]
+            let exec = false;
+            out.insert(rel, TreeEntry::File { bytes, exec });
+        }
+    }
+}
+
+fn write_file(root: &Path, rel: &str, bytes: &[u8], exec: bool) {
+    let path = root.join(rel);
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(&path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if exec { 0o755 } else { 0o644 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = exec;
+}
+
+/// Simulated CoW clone hook (copies `src` bytes into `dst` and returns an open RW `File`).
+fn simulated_cow_clone(src: &File, dst: &Path, mode: u32) -> io::Result<Option<File>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut src_dup = src.try_clone()?;
+    src_dup.seek(SeekFrom::Start(0))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut out = opts.open(dst)?;
+    let mut buf = Vec::new();
+    src_dup.read_to_end(&mut buf)?;
+    out.write_all(&buf)?;
+    out.flush()?;
+    Ok(Some(out))
+}
+
+#[test]
+fn delta_dual_magic_roundtrip_mismatch_rejection_and_reheader() {
+    let ws = TempDir::new("delta-magic");
+    let old_dir = ws.join("old");
+    let new_dir = ws.join("new");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&new_dir).unwrap();
+
+    let mut base_blob = vec![0x22u8; 16 * 1024];
+    for (i, b) in base_blob.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31) & 0xff) as u8;
+    }
+    let mut next_blob = base_blob.clone();
+    next_blob[4096..4128].fill(0xEE);
+
+    write_file(&old_dir, "bin/app", &base_blob, true);
+    write_file(&old_dir, "same.txt", b"unchanged content", false);
+    write_file(&new_dir, "bin/app", &next_blob, true);
+    write_file(&new_dir, "same.txt", b"unchanged content", false);
+    write_file(&new_dir, "added.txt", b"brand new", false);
+
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let sha_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let sha_d = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    for fmt in [PatchFormat::RunePatchV1, PatchFormat::OcPatchV1] {
+        let patch_path = ws.join(&format!("patch-{}.bin", fmt.as_str()));
+        let opts = DiffOptions {
+            format: fmt,
+            zstd_level: 1,
+            zstd_threads: Some(1),
+            from_sha256: Some(sha_a.into()),
+            to_sha256: Some(sha_b.into()),
+            ..DiffOptions::default()
+        };
+        let stats = create_patch(&old_dir, &new_dir, &patch_path, &opts).unwrap();
+        assert_eq!(stats.copied_files, 1);
+        assert_eq!(stats.patched_files, 1);
+        assert_eq!(stats.replaced_files, 1);
+
+        let (detected_fmt, manifest) = inspect_patch_with_format(&patch_path).unwrap();
+        assert_eq!(detected_fmt, fmt);
+        assert_eq!(manifest.format, fmt.as_str());
+
+        let out = ws.join(&format!("out-{}", fmt.as_str()));
+        apply_patch(&old_dir, &patch_path, &out, Some(sha_a), Some(sha_b), None).unwrap();
+        assert_eq!(snapshot_tree(&out), snapshot_tree(&new_dir));
+
+        // Cross-mismatched magic vs manifest.format MUST be rejected!
+        let mut raw = fs::read(&patch_path).unwrap();
+        let other_magic = match fmt {
+            PatchFormat::RunePatchV1 => PatchFormat::OcPatchV1.magic(),
+            PatchFormat::OcPatchV1 => PatchFormat::RunePatchV1.magic(),
+        };
+        raw[..8].copy_from_slice(other_magic);
+        let err = apply_patch_reader_with(
+            &old_dir,
+            raw.as_slice(),
+            &ws.join(&format!("bad-{}", fmt.as_str())),
+            None,
+            None,
+            ApplyHooks::default(),
+        )
+        .expect_err("mismatched magic/format must be rejected");
+        assert!(
+            err.contains("does not match header magic"),
+            "unexpected err: {err}"
+        );
+
+        // reheader_patch preserves wire format and updates from/to sha256 with 0 temp files left.
+        let rehdr = ws.join(&format!("rehdr-{}.bin", fmt.as_str()));
+        reheader_patch(&patch_path, &rehdr, sha_c.into(), sha_d.into()).unwrap();
+        let (rfmt, rm) = inspect_patch_with_format(&rehdr).unwrap();
+        assert_eq!(rfmt, fmt);
+        assert_eq!(rm.from_sha256.as_deref(), Some(sha_c));
+        assert_eq!(rm.to_sha256.as_deref(), Some(sha_d));
+        let out_rehdr = ws.join(&format!("out-rehdr-{}", fmt.as_str()));
+        apply_patch(&old_dir, &rehdr, &out_rehdr, Some(sha_c), Some(sha_d), None).unwrap();
+        assert_eq!(snapshot_tree(&out_rehdr), snapshot_tree(&new_dir));
+    }
+
+    // Confirm zero leftover `.tmp` files in workspace.
+    for entry in fs::read_dir(ws.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".tmp"), "leftover temp file: {name}");
+    }
+}
+
+#[test]
+fn delta_128_seeded_bundle_mutations_non_cow_and_cow_parity() {
+    let seed = fuzz_seed(0x5255_4e45_0005_b105);
+    let iters = fuzz_iters(128);
+    let mut rng = SplitMix64::new(seed);
+    let ws = TempDir::new("delta-128");
+
+    let paths = [
+        "bin/app",
+        "lib/core.dat",
+        "assets/日本語/ファイル.txt",
+        "assets/🚀/data.bin",
+        "config/settings.json",
+        "nested/deep/moved.bin",
+        "toggle/slot",
+    ];
+
+    for iter in 0..iters {
+        let old_dir = ws.join(&format!("old-{iter}"));
+        let new_dir = ws.join(&format!("new-{iter}"));
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        let mut moved_blob = vec![0u8; 6 * 1024];
+        rng.fill_bytes(&mut moved_blob);
+
+        // Populate old_dir.
+        for (idx, &p) in paths.iter().enumerate() {
+            if rng.next_usize(4) == 0 {
+                continue;
+            }
+            if idx == 5 {
+                write_file(&old_dir, p, &moved_blob, false);
+                continue;
+            }
+            #[cfg(unix)]
+            if idx == 6 && rng.next_bool() {
+                fs::create_dir_all(old_dir.join("toggle")).unwrap();
+                std::os::unix::fs::symlink("../bin/app", old_dir.join(p)).unwrap();
+                continue;
+            }
+            let len = if idx <= 1 {
+                8 * 1024 + rng.next_usize(12 * 1024)
+            } else {
+                rng.next_usize(2048)
+            };
+            let mut buf = vec![0u8; len];
+            rng.fill_bytes(&mut buf);
+            write_file(&old_dir, p, &buf, rng.next_bool());
+        }
+
+        // Mutate into new_dir: keep, edit, flip mode, delete, insert, rename, file<->symlink.
+        for (idx, &p) in paths.iter().enumerate() {
+            let old_path = old_dir.join(p);
+            let exists_file = fs::symlink_metadata(&old_path)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+
+            if idx == 5 && rng.next_bool() {
+                // Rename identical file to trigger Copy from different source path.
+                write_file(
+                    &new_dir,
+                    "renamed/moved_copy.bin",
+                    &moved_blob,
+                    rng.next_bool(),
+                );
+                continue;
+            }
+            #[cfg(unix)]
+            if idx == 6 && rng.next_bool() {
+                fs::create_dir_all(new_dir.join("toggle")).unwrap();
+                std::os::unix::fs::symlink("../bin/app", new_dir.join(p)).unwrap();
+                continue;
+            }
+
+            match rng.next_usize(5) {
+                0 => {} // delete / omit
+                1 if exists_file => {
+                    // Unchanged bytes, possibly flipped mode.
+                    let bytes = fs::read(&old_path).unwrap();
+                    write_file(&new_dir, p, &bytes, rng.next_bool());
+                }
+                2 if exists_file => {
+                    // Patchable small edit inside existing file.
+                    let mut bytes = fs::read(&old_path).unwrap();
+                    if bytes.len() > 64 {
+                        let off = rng.next_usize(bytes.len() - 32);
+                        for b in &mut bytes[off..off + 32] {
+                            *b ^= 0x5A;
+                        }
+                    } else {
+                        bytes.extend_from_slice(b"tail");
+                    }
+                    write_file(&new_dir, p, &bytes, rng.next_bool());
+                }
+                _ => {
+                    // Brand-new or replaced file.
+                    let len = if idx == 0 {
+                        9 * 1024
+                    } else {
+                        rng.next_usize(4096)
+                    };
+                    let mut buf = vec![0u8; len];
+                    rng.fill_bytes(&mut buf);
+                    write_file(&new_dir, p, &buf, rng.next_bool());
+                }
+            }
+        }
+
+        let fmt = if iter % 2 == 0 {
+            PatchFormat::RunePatchV1
+        } else {
+            PatchFormat::OcPatchV1
+        };
+        let patch_path = ws.join(&format!("p-{iter}.patch"));
+        let opts = DiffOptions {
+            format: fmt,
+            zstd_level: 1,
+            zstd_threads: Some(1),
+            ..DiffOptions::default()
+        };
+        create_patch(&old_dir, &new_dir, &patch_path, &opts).unwrap();
+        let expected_snap = snapshot_tree(&new_dir);
+
+        // Apply non-CoW.
+        let out_plain = ws.join(&format!("out-plain-{iter}"));
+        apply_patch(&old_dir, &patch_path, &out_plain, None, None, None).unwrap();
+        assert_eq!(
+            snapshot_tree(&out_plain),
+            expected_snap,
+            "plain mismatch at iter {iter}"
+        );
+
+        // Apply with CoW hook.
+        let out_cow = ws.join(&format!("out-cow-{iter}"));
+        let f = File::open(&patch_path).unwrap();
+        apply_patch_reader_with(
+            &old_dir,
+            f,
+            &out_cow,
+            None,
+            None,
+            ApplyHooks {
+                on_progress: None,
+                clone_file: Some(&simulated_cow_clone),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot_tree(&out_cow),
+            expected_snap,
+            "CoW mismatch at iter {iter}"
+        );
+
+        // Clean per-iteration dirs immediately so disk usage stays tiny.
+        fs::remove_dir_all(&old_dir).ok();
+        fs::remove_dir_all(&new_dir).ok();
+        fs::remove_dir_all(&out_plain).ok();
+        fs::remove_dir_all(&out_cow).ok();
+        fs::remove_file(&patch_path).ok();
+    }
+}
+
+#[test]
+fn delta_gear_anchor_2mib_shifted_blob_and_page_cache_ceiling() {
+    // Lock PageCache strictly at 2 MiB.
+    assert_eq!(PAGE_CACHE_BYTES, 2 * 1024 * 1024);
+    let cache = delta::cow::PageCache::new();
+    assert_eq!(cache.capacity_bytes(), 2 * 1024 * 1024);
+
+    let ws = TempDir::new("delta-gear");
+    let old_dir = ws.join("old");
+    let new_dir = ws.join("new");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&new_dir).unwrap();
+
+    // Build a 2.5 MiB incompressible body, then shift it by +137 bytes with fresh head & tail.
+    let mut rng = SplitMix64::new(0x6eae_a4c4_2222);
+    let mut shared_body = vec![0u8; 2_621_440]; // 2.5 MiB
+    rng.fill_bytes(&mut shared_body);
+
+    let mut old_blob = Vec::with_capacity(shared_body.len() + 2048);
+    old_blob.extend_from_slice(&[0x11u8; 1024]);
+    old_blob.extend_from_slice(&shared_body);
+    old_blob.extend_from_slice(&[0xAAu8; 1024]);
+
+    let mut new_blob = Vec::with_capacity(shared_body.len() + 2500);
+    new_blob.extend_from_slice(&[0x22u8; 1024 + 137]); // shifted +137 bytes!
+    new_blob.extend_from_slice(&shared_body);
+    new_blob.extend_from_slice(&[0xBBu8; 1024]); // fresh trailing signature
+
+    write_file(&old_dir, "app.bin", &old_blob, true);
+    write_file(&new_dir, "app.bin", &new_blob, true);
+
+    let patch_path = ws.join("gear.rnpatch");
+    let opts = DiffOptions {
+        format: PatchFormat::RunePatchV1,
+        zstd_level: 1,
+        zstd_threads: Some(1),
+        ..DiffOptions::default()
+    };
+    let diff_stats = create_patch(&old_dir, &new_dir, &patch_path, &opts).unwrap();
+    assert_eq!(diff_stats.patched_files, 1);
+    assert!(
+        diff_stats.patch_file_bytes < 64 * 1024,
+        "Gear-anchor skip should compress 2.5 MiB shifted binary to < 64 KiB, got {}",
+        diff_stats.patch_file_bytes
+    );
+
+    let out_dir = ws.join("out");
+    let mut progress_calls = 0usize;
+    let mut cb = |done: u64, total: u64| {
+        assert!(done <= total);
+        progress_calls += 1;
+    };
+    let apply_stats =
+        apply_patch(&old_dir, &patch_path, &out_dir, None, None, Some(&mut cb)).unwrap();
+    assert_eq!(apply_stats.patched_files, 1);
+    assert!(progress_calls > 0);
+    assert_eq!(fs::read(out_dir.join("app.bin")).unwrap(), new_blob);
+}
+
+#[test]
+fn delta_adversarial_corruption_tampered_base_and_cow_fault_injection() {
+    let ws = TempDir::new("delta-faults");
+    let old_dir = ws.join("old");
+    let new_dir = ws.join("new");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&new_dir).unwrap();
+
+    let mut base = vec![0u8; 64 * 1024];
+    for (i, b) in base.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(17) & 0xff) as u8;
+    }
+    let mut target = base.clone();
+    // Modify only the second 16 KiB block so CoW reuses the clean blocks!
+    target[16 * 1024..20 * 1024].fill(0xCD);
+
+    write_file(&old_dir, "a.bin", &base, false);
+    write_file(&old_dir, "b.txt", b"identical copy 1", false);
+    write_file(&old_dir, "c.txt", b"identical copy 2", false);
+    write_file(&new_dir, "a.bin", &target, false);
+    write_file(&new_dir, "b.txt", b"identical copy 1", false);
+    write_file(&new_dir, "c.txt", b"identical copy 2", false);
+
+    let patch_path = ws.join("valid.rnpatch");
+    let opts = DiffOptions {
+        zstd_level: 1,
+        zstd_threads: Some(1),
+        ..DiffOptions::default()
+    };
+    create_patch(&old_dir, &new_dir, &patch_path, &opts).unwrap();
+    let valid_bytes = fs::read(&patch_path).unwrap();
+    let base_snap = snapshot_tree(&old_dir);
+
+    // 1. Bad magic, zero/oversized manifest length, trailing bytes after zstd frame.
+    let mut bad_magic = valid_bytes.clone();
+    bad_magic[0] = b'X';
+    assert!(
+        apply_patch_reader_with(
+            &old_dir,
+            bad_magic.as_slice(),
+            &ws.join("e1"),
+            None,
+            None,
+            ApplyHooks::default()
+        )
+        .is_err()
+    );
+    let mut bad_len = valid_bytes.clone();
+    bad_len[8..12].copy_from_slice(&0u32.to_le_bytes());
+    assert!(
+        apply_patch_reader_with(
+            &old_dir,
+            bad_len.as_slice(),
+            &ws.join("e2"),
+            None,
+            None,
+            ApplyHooks::default()
+        )
+        .is_err()
+    );
+    let mut trailing = valid_bytes.clone();
+    trailing.push(0x99);
+    let err_trail = apply_patch_reader_with(
+        &old_dir,
+        trailing.as_slice(),
+        &ws.join("e3"),
+        None,
+        None,
+        ApplyHooks::default(),
+    )
+    .expect_err("trailing bytes after zstd frame must fail");
+    assert!(
+        err_trail.contains("trailing bytes"),
+        "unexpected err: {err_trail}"
+    );
+
+    // 2. Truncated patch payload.
+    assert!(
+        apply_patch_reader_with(
+            &old_dir,
+            &valid_bytes[..valid_bytes.len() - 4],
+            &ws.join("e4"),
+            None,
+            None,
+            ApplyHooks::default(),
+        )
+        .is_err()
+    );
+
+    // 3. Tampered base file surfaces distinct base SHA-256 mismatch error.
+    let tampered_base = ws.join("tampered_base");
+    fs::create_dir_all(&tampered_base).unwrap();
+    let mut corrupt_a = base.clone();
+    corrupt_a[0] ^= 0xff;
+    write_file(&tampered_base, "a.bin", &corrupt_a, false);
+    write_file(&tampered_base, "b.txt", b"identical copy 1", false);
+    write_file(&tampered_base, "c.txt", b"identical copy 2", false);
+    let err_tamper = apply_patch(
+        &tampered_base,
+        &patch_path,
+        &ws.join("e5"),
+        None,
+        None,
+        None,
+    )
+    .expect_err("tampered base must fail");
+    assert!(
+        err_tamper.contains("does not match expected SHA-256"),
+        "expected tampered-base diagnosis, got: {err_tamper}"
+    );
+
+    // 4. CloneFileFn EOPNOTSUPP 1-shot latch: called EXACTLY ONCE across 3 files, fallback succeeds!
+    let clone_calls = AtomicUsize::new(0);
+    let eopnotsupp = |_src: &File, _dst: &Path, _mode: u32| -> io::Result<Option<File>> {
+        clone_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    };
+    let out_latch = ws.join("out-latch");
+    let stats_latch = apply_patch_reader_with(
+        &old_dir,
+        valid_bytes.as_slice(),
+        &out_latch,
+        None,
+        None,
+        ApplyHooks {
+            on_progress: None,
+            clone_file: Some(&eopnotsupp),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        clone_calls.load(Ordering::Relaxed),
+        1,
+        "EOPNOTSUPP must latch off after 1 call"
+    );
+    assert_eq!(stats_latch.cloned_files, 0);
+    assert_eq!(snapshot_tree(&out_latch), snapshot_tree(&new_dir));
+
+    // 5. CloneFileFn ENOSPC & EIO fault injection: fails cleanly, base_dir stays bit-identical!
+    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::Other] {
+        let inject = |_src: &File, _dst: &Path, _mode: u32| -> io::Result<Option<File>> {
+            Err(io::Error::new(kind, "injected clone fault"))
+        };
+        let res = apply_patch_reader_with(
+            &old_dir,
+            valid_bytes.as_slice(),
+            &ws.join(&format!("out-fault-{kind:?}")),
+            None,
+            None,
+            ApplyHooks {
+                on_progress: None,
+                clone_file: Some(&inject),
+            },
+        );
+        assert!(res.is_err(), "injected {kind:?} must fail apply");
+    }
+
+    // Verify base_dir is 100% bit-identical after all attacks & fault injections!
+    assert_eq!(
+        snapshot_tree(&old_dir),
+        base_snap,
+        "base_dir must remain bit-identical"
+    );
+
+    // On Unix, verify CoW patch actually reuses clean 16 KiB sub-blocks!
+    #[cfg(unix)]
+    {
+        let out_cow = ws.join("out-cow-reuse");
+        let cow_stats = apply_patch_reader_with(
+            &old_dir,
+            valid_bytes.as_slice(),
+            &out_cow,
+            None,
+            None,
+            ApplyHooks {
+                on_progress: None,
+                clone_file: Some(&simulated_cow_clone),
+            },
+        )
+        .unwrap();
+        assert!(cow_stats.cloned_files >= 1);
+        assert!(
+            cow_stats.cow_reused_bytes >= 48 * 1024,
+            "expected >= 48 KiB CoW reuse, got {}",
+            cow_stats.cow_reused_bytes
+        );
+        assert_eq!(snapshot_tree(&out_cow), snapshot_tree(&new_dir));
+    }
+}

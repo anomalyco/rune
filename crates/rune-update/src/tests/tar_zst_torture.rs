@@ -1,0 +1,489 @@
+//! Adversarial wire-format, bomb, symlink-confinement, and packer round-trip torture suite
+//! for `rune_update::tar_zst`.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+
+use crate::tar_zst::{self, ErrorKind, Hooks, MAX_WINDOW_LOG, Policy};
+use crate::tests::rng::TempDir;
+
+struct TarBuilder {
+    raw: Vec<u8>,
+}
+
+impl TarBuilder {
+    fn new() -> Self {
+        Self { raw: Vec::new() }
+    }
+
+    fn push_raw_header(
+        &mut self,
+        name: &[u8],
+        linkname: &[u8],
+        mode: u32,
+        size: u64,
+        typeflag: u8,
+        prefix: &[u8],
+    ) {
+        let mut h = [0u8; 512];
+        h[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+        write_octal(&mut h[100..108], u64::from(mode));
+        write_octal(&mut h[108..116], 0);
+        write_octal(&mut h[116..124], 0);
+        write_octal(&mut h[124..136], size);
+        write_octal(&mut h[136..148], 0);
+        h[148..156].fill(b' ');
+        h[156] = typeflag;
+        h[157..157 + linkname.len().min(100)].copy_from_slice(&linkname[..linkname.len().min(100)]);
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[345..345 + prefix.len().min(155)].copy_from_slice(&prefix[..prefix.len().min(155)]);
+        let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+        let sum_str = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(sum_str.as_bytes());
+        self.raw.extend_from_slice(&h);
+    }
+
+    fn push_padded(&mut self, data: &[u8]) {
+        self.raw.extend_from_slice(data);
+        let pad = (512 - data.len() % 512) % 512;
+        self.raw.resize(self.raw.len() + pad, 0);
+    }
+
+    fn file(mut self, name: &str, mode: u32, data: &[u8]) -> Self {
+        self.push_raw_header(name.as_bytes(), b"", mode, data.len() as u64, b'0', b"");
+        self.push_padded(data);
+        self
+    }
+
+    fn dir(mut self, name: &str, mode: u32) -> Self {
+        self.push_raw_header(name.as_bytes(), b"", mode, 0, b'5', b"");
+        self
+    }
+
+    fn symlink(mut self, name: &str, target: &str) -> Self {
+        self.push_raw_header(name.as_bytes(), target.as_bytes(), 0o777, 0, b'2', b"");
+        self
+    }
+
+    fn special(mut self, name: &str, linkname: &str, typeflag: u8) -> Self {
+        self.push_raw_header(
+            name.as_bytes(),
+            linkname.as_bytes(),
+            0o644,
+            0,
+            typeflag,
+            b"",
+        );
+        self
+    }
+
+    fn pax(mut self, records: &[(&str, &str)]) -> Self {
+        let mut body = Vec::new();
+        for &(k, v) in records {
+            let tail = format!(" {k}={v}\n");
+            let mut total = tail.len() + 1;
+            loop {
+                let next = total.to_string().len() + tail.len();
+                if next == total {
+                    break;
+                }
+                total = next;
+            }
+            body.extend_from_slice(format!("{total}{tail}").as_bytes());
+        }
+        self.push_raw_header(b"PaxHeader", b"", 0o644, body.len() as u64, b'x', b"");
+        self.push_padded(&body);
+        self
+    }
+
+    fn gnu_long(mut self, typeflag: u8, payload: &[u8]) -> Self {
+        let mut with_nul = payload.to_vec();
+        with_nul.push(0);
+        self.push_raw_header(
+            b"././@LongLink",
+            b"",
+            0o644,
+            with_nul.len() as u64,
+            typeflag,
+            b"",
+        );
+        self.push_padded(&with_nul);
+        self
+    }
+
+    fn finish_tar(mut self) -> Vec<u8> {
+        self.raw.resize(self.raw.len() + 1024, 0);
+        self.raw
+    }
+
+    fn finish_zst(self) -> Vec<u8> {
+        compress_zst(&self.finish_tar(), 1, MAX_WINDOW_LOG)
+    }
+}
+
+fn write_octal(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let s = format!("{value:0width$o}");
+    let bytes = s.as_bytes();
+    let start = bytes.len().saturating_sub(width);
+    field[..width].copy_from_slice(&bytes[start..]);
+    field[width] = 0;
+}
+
+fn compress_zst(tar_bytes: &[u8], level: i32, window_log: u32) -> Vec<u8> {
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), level).unwrap();
+    enc.window_log(window_log).unwrap();
+    enc.write_all(tar_bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+fn expect_format_err(bytes: &[u8], policy: Policy<'_>, label: &str) {
+    let dir = TempDir::new("tz-reject");
+    let err = tar_zst::unpack_with(bytes, dir.path(), policy, Hooks::default())
+        .expect_err(&format!("expected rejection for {label}"));
+    assert!(
+        matches!(err.kind(), ErrorKind::Format(_)),
+        "expected Format error for {label}, got {err:?}"
+    );
+}
+
+#[test]
+fn tar_zst_rejects_traversal_absolute_drive_reserved_and_control_paths() {
+    let bad_paths = [
+        "../evil.txt",
+        "a/../../evil.txt",
+        "a/../b.txt",
+        "/etc/passwd",
+        "///abs/file",
+        "C:foo.txt",
+        "C:/foo.txt",
+        "d:nested/bar",
+        "dir/CON",
+        "PRN",
+        "AUX.txt",
+        "NUL.tar.gz",
+        "COM1",
+        "LPT9.bin",
+        "con.txt",
+        "foo\\bar.txt",
+        "bad\x01ctrl.txt",
+        "trail.",
+        "trail ",
+        "has:colon",
+        "a<b",
+        "a|b",
+    ];
+    for p in bad_paths {
+        let zst = TarBuilder::new().file(p, 0o644, b"x").finish_zst();
+        expect_format_err(&zst, Policy::default(), p);
+    }
+
+    // Embedded NUL inside PAX path override.
+    let pax_nul = TarBuilder::new()
+        .pax(&[("path", "good\0evil.txt")])
+        .file("placeholder", 0o644, b"x")
+        .finish_zst();
+    expect_format_err(&pax_nul, Policy::default(), "pax embedded NUL");
+
+    // PAX path traversal override.
+    let pax_trav = TarBuilder::new()
+        .pax(&[("path", "a/../../escape.txt")])
+        .file("safe.txt", 0o644, b"x")
+        .finish_zst();
+    expect_format_err(&pax_trav, Policy::default(), "pax traversal");
+
+    // GNU long path traversal override.
+    let gnu_trav = TarBuilder::new()
+        .gnu_long(b'L', b"a/../../gnu_escape.txt")
+        .file("safe.txt", 0o644, b"x")
+        .finish_zst();
+    expect_format_err(&gnu_trav, Policy::default(), "gnu long traversal");
+}
+
+#[test]
+fn tar_zst_rejects_special_types_duplicates_and_conflicts() {
+    for &(label, tf) in &[
+        ("hardlink", b'1'),
+        ("char device", b'3'),
+        ("block device", b'4'),
+        ("fifo", b'6'),
+        ("unknown", b'9'),
+    ] {
+        let zst = TarBuilder::new().special("node", "target", tf).finish_zst();
+        expect_format_err(&zst, Policy::default(), label);
+    }
+
+    // Duplicate regular file.
+    let dup_file = TarBuilder::new()
+        .file("a.txt", 0o644, b"1")
+        .file("a.txt", 0o644, b"2")
+        .finish_zst();
+    expect_format_err(&dup_file, Policy::default(), "duplicate file");
+
+    // Directory then file at same path.
+    let dir_then_file = TarBuilder::new()
+        .dir("collide/", 0o755)
+        .file("collide", 0o644, b"x")
+        .finish_zst();
+    expect_format_err(&dir_then_file, Policy::default(), "dir then file");
+
+    // File then directory at same path.
+    let file_then_dir = TarBuilder::new()
+        .file("collide", 0o644, b"x")
+        .dir("collide/", 0o755)
+        .finish_zst();
+    expect_format_err(&file_then_dir, Policy::default(), "file then dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_zst_rejects_symlink_escapes_chains_cycles_and_midstream_writes() {
+    let allow_sym = Policy {
+        symlinks: true,
+        ..Policy::default()
+    };
+
+    // Disallowed when symlinks == false.
+    let dis = TarBuilder::new().symlink("ok", "target").finish_zst();
+    expect_format_err(&dis, Policy::default(), "disallowed symlink");
+
+    // Direct escape & absolute target.
+    let direct = TarBuilder::new().symlink("esc", "../outside").finish_zst();
+    expect_format_err(&direct, allow_sym, "direct symlink escape");
+    let abs = TarBuilder::new().symlink("abs", "/etc/passwd").finish_zst();
+    expect_format_err(&abs, allow_sym, "absolute symlink target");
+
+    // Multi-hop escape: a/l1 -> ../b/l2, b/l2 -> ../../outside (each individually in-root if not chained? Actually b/l2 -> ../.. escapes on single check; craft two-hop where each single link stays in-root!).
+    // a/b/l1 -> ../l2 (depth 2 -> 1), a/l2 -> ../x (depth 1 -> 0), wait: make a/l1 -> c/l2 (depth 1 -> 2), c/l2 -> ../../x (depth 1 -> -1 rejected).
+    // Genuine multi-hop where each link alone is valid:
+    // l1 at root -> a/b (depth 0 -> 2); a/b/l2 -> ../.. (depth 2 -> 0); combined through directory symlink:
+    // sub -> a/b (depth 0 -> 2); a/b -> ../.. (Wait: a/b depth 1 -> -1).
+    // Classic 2-hop escape:
+    // 1) a/d1/s1 -> ../../x  (depth 2 -> 0, valid alone!)
+    // 2) dirlink -> a/d1     (depth 0 -> 2, valid alone!)
+    // Wait: resolving `dirlink/s1` stays at depth 0; to escape root:
+    // 1) a/b/hop -> ../..    (depth 2 -> 0, valid alone!)
+    // 2) shallow -> a/b/hop/.. (wait: single check counts .. = 1, depth 0+3-1=2 valid alone! Resolving shallow: a/b/hop -> root, then `..` ESCAPES ROOT!)
+    let multi_hop = TarBuilder::new()
+        .symlink("a/b/hop", "../..")
+        .symlink("shallow", "a/b/hop/..")
+        .finish_zst();
+    expect_format_err(&multi_hop, allow_sym, "multi-hop symlink escape");
+
+    // Case-folded multi-hop escape (APFS protection even on Linux!).
+    let case_hop = TarBuilder::new()
+        .symlink("A/B/Hop", "../..")
+        .symlink("shallow", "a/b/hop/..")
+        .finish_zst();
+    expect_format_err(&case_hop, allow_sym, "case-folded multi-hop symlink escape");
+
+    // Symlink cycle: a -> b, b -> a.
+    let cycle = TarBuilder::new()
+        .symlink("a", "b")
+        .symlink("b", "a")
+        .finish_zst();
+    expect_format_err(&cycle, allow_sym, "symlink cycle");
+
+    // Mid-stream symlink write attack: symlink `dir -> real` followed by `dir/pwn.txt`.
+    let midstream = TarBuilder::new()
+        .dir("real/", 0o755)
+        .symlink("dir", "real")
+        .file("dir/pwn.txt", 0o644, b"pwned")
+        .finish_zst();
+    expect_format_err(&midstream, allow_sym, "mid-stream symlink write");
+
+    // Case-variant mid-stream symlink write (`dir` then `DIR/pwn.txt`).
+    let midstream_case = TarBuilder::new()
+        .dir("real/", 0o755)
+        .symlink("dir", "real")
+        .file("DIR/pwn.txt", 0o644, b"pwned")
+        .finish_zst();
+    expect_format_err(
+        &midstream_case,
+        allow_sym,
+        "case-variant mid-stream symlink write",
+    );
+
+    // Valid intra-root symlink succeeds!
+    let valid = TarBuilder::new()
+        .file("bin/app", 0o755, b"elf")
+        .symlink("current", "bin/app")
+        .finish_zst();
+    let out = TempDir::new("tz-sym-ok");
+    tar_zst::unpack_slice(&valid, out.path(), allow_sym).unwrap();
+    assert_eq!(fs::read(out.join("current")).unwrap(), b"elf");
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_zst_strips_setuid_setgid_sticky_and_world_write_bits() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let zst = TarBuilder::new()
+        .file("exec.bin", 0o4777, b"exe")
+        .file("data.txt", 0o6666, b"dat")
+        .finish_zst();
+    let out = TempDir::new("tz-mode");
+    tar_zst::unpack_slice(&zst, out.path(), Policy::default()).unwrap();
+
+    let exec_mode = fs::metadata(out.join("exec.bin"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    let data_mode = fs::metadata(out.join("data.txt"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(exec_mode, 0o755, "0o4777 must strip to 0o755");
+    assert_eq!(data_mode, 0o644, "0o6666 must strip to 0o644");
+}
+
+#[test]
+fn tar_zst_rejects_window_log_24_bomb_caps_truncation_and_trailing_garbage() {
+    // 1. Zstd window_log = 24 (> MAX_WINDOW_LOG = 23) bomb.
+    let tar = TarBuilder::new()
+        .file("ok.txt", 0o644, b"hello")
+        .finish_tar();
+    let bomb_zst = compress_zst(&tar, 1, MAX_WINDOW_LOG + 1);
+    expect_format_err(&bomb_zst, Policy::default(), "zstd window_log=24 bomb");
+
+    // 2. Entry size cap, total size cap, and max_entries cap.
+    let big = vec![0x41u8; 4096];
+    let two_files = TarBuilder::new()
+        .file("a.bin", 0o644, &big)
+        .file("b.bin", 0o644, &big)
+        .finish_zst();
+    expect_format_err(
+        &two_files,
+        Policy {
+            max_entry_bytes: 2048,
+            ..Policy::default()
+        },
+        "max_entry_bytes",
+    );
+    expect_format_err(
+        &two_files,
+        Policy {
+            max_total_bytes: 6000,
+            ..Policy::default()
+        },
+        "max_total_bytes",
+    );
+    expect_format_err(
+        &two_files,
+        Policy {
+            max_entries: 1,
+            ..Policy::default()
+        },
+        "max_entries",
+    );
+
+    // 3. Truncation at every tar boundary: mid-header, mid-payload, mid-padding, missing EOF.
+    let sample_tar = TarBuilder::new()
+        .file("hello.txt", 0o644, b"world12345")
+        .finish_tar();
+    for &cut in &[0usize, 100, 512, 517, 1020, 1024] {
+        let trunc_zst = compress_zst(&sample_tar[..cut], 1, MAX_WINDOW_LOG);
+        expect_format_err(&trunc_zst, Policy::default(), &format!("tar cut at {cut}"));
+    }
+    // Truncated zstd frame itself.
+    let full_zst = compress_zst(&sample_tar, 1, MAX_WINDOW_LOG);
+    for cut in [1, 4, full_zst.len() / 2, full_zst.len() - 1] {
+        expect_format_err(
+            &full_zst[..cut],
+            Policy::default(),
+            &format!("zst cut at {cut}"),
+        );
+    }
+
+    // 4. Dangling PAX extended header before EOF.
+    let dangling = TarBuilder::new()
+        .pax(&[("path", "orphan.txt")])
+        .finish_zst();
+    expect_format_err(&dangling, Policy::default(), "dangling PAX header");
+
+    // 5. Non-zero trailing garbage after tar EOF blocks.
+    let mut with_garbage = TarBuilder::new().file("ok.txt", 0o644, b"ok").finish_tar();
+    with_garbage.extend_from_slice(b"GARBAGE");
+    let garbage_zst = compress_zst(&with_garbage, 1, MAX_WINDOW_LOG);
+    expect_format_err(&garbage_zst, Policy::default(), "trailing garbage");
+}
+
+#[test]
+fn tar_zst_deep_nesting_zero_byte_and_pax_gnu_long_paths() {
+    let deep = (0..16)
+        .map(|i| format!("d{i:02}"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let long_name = format!("{deep}/{}", "x".repeat(180));
+    let pax_zst = TarBuilder::new()
+        .pax(&[("path", &long_name)])
+        .file("placeholder", 0o644, b"long-pax-body")
+        .file("empty.txt", 0o644, b"")
+        .finish_zst();
+    let out1 = TempDir::new("tz-pax-long");
+    tar_zst::unpack_slice(&pax_zst, out1.path(), Policy::default()).unwrap();
+    assert_eq!(fs::read(out1.join(&long_name)).unwrap(), b"long-pax-body");
+    assert_eq!(fs::read(out1.join("empty.txt")).unwrap(), b"");
+
+    let gnu_zst = TarBuilder::new()
+        .gnu_long(b'L', long_name.as_bytes())
+        .file("placeholder", 0o644, b"long-gnu-body")
+        .finish_zst();
+    let out2 = TempDir::new("tz-gnu-long");
+    tar_zst::unpack_slice(&gnu_zst, out2.path(), Policy::default()).unwrap();
+    assert_eq!(fs::read(out2.join(&long_name)).unwrap(), b"long-gnu-body");
+}
+
+#[cfg(feature = "packaging")]
+#[test]
+fn tar_zst_deterministic_pack_and_unpack_roundtrip() {
+    let src = TempDir::new("tz-pack-src");
+    fs::create_dir_all(src.join("nested/deep")).unwrap();
+    fs::write(src.join("alpha.txt"), b"hello world").unwrap();
+    fs::write(src.join("empty.dat"), b"").unwrap();
+    let long_sub = format!("nested/deep/{}.txt", "k".repeat(120));
+    fs::write(src.join(&long_sub), b"pax payload").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("alpha.txt", src.join("link_alpha")).unwrap();
+
+    let opts = tar_zst::PackOptions {
+        root_prefix: Some("MyApp.app"),
+        zstd_level: 1,
+        window_log: MAX_WINDOW_LOG,
+        symlinks: cfg!(unix),
+        portable_names: true,
+    };
+
+    let mut arch1 = Vec::new();
+    let mut arch2 = Vec::new();
+    let st1 = tar_zst::pack_dir_to_writer(src.path(), &mut arch1, &opts).unwrap();
+    let st2 = tar_zst::pack_dir_to_writer(src.path(), &mut arch2, &opts).unwrap();
+    assert_eq!(st1, st2);
+    assert_eq!(arch1, arch2, "pack_dir must be byte-for-byte deterministic");
+    assert!(tar_zst::is_zstd(&arch1));
+
+    let dst = TempDir::new("tz-pack-dst");
+    let policy = Policy {
+        symlinks: cfg!(unix),
+        required_root: Some("MyApp.app"),
+        ..Policy::default()
+    };
+    tar_zst::unpack_slice(&arch1, dst.path(), policy).unwrap();
+    assert_eq!(
+        fs::read(dst.join("MyApp.app/alpha.txt")).unwrap(),
+        b"hello world"
+    );
+    assert_eq!(fs::read(dst.join("MyApp.app/empty.dat")).unwrap(), b"");
+    assert_eq!(
+        fs::read(dst.join(&format!("MyApp.app/{long_sub}"))).unwrap(),
+        b"pax payload"
+    );
+    assert!(Path::new(&dst.join("MyApp.app")).is_dir());
+}

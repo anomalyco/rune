@@ -1,0 +1,29 @@
+[package]
+name = "rune-update"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform self-updater core, explicit state machines, safe streaming .tar.zst unpacker/packer, and dual-magic binary delta engine for Rune apps."
+
+[features]
+default = ["in-app", "tar-zst", "delta"]
+in-app = ["dep:rune-core", "local-tx"]
+local-tx = []
+tar-zst = ["dep:zstd"]
+delta = ["dep:bipatch", "dep:serde_json", "dep:sha2", "dep:zstd"]
+diff = ["delta", "dep:bidiff", "zstd?/zstdmt"]
+packaging = ["local-tx", "tar-zst", "diff"]
+
+[dependencies]
+rune-core = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
+bidiff = { version = "1.0.0", optional = true }
+bipatch = { version = "1.0.0", optional = true }
+sha2 = { version = "0.10", optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
+
+[lints]
+workspace = true
