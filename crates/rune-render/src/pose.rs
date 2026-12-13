@@ -273,6 +273,7 @@ impl Renderer {
         all.clear();
         self.uploads.lists = all;
         self.uploads.occlusion.invalidate();
+        self.uploads.invalidate_run_bounds();
         self.uploads.invalidate_ui_baseline();
         self.uploads.sync_gauge();
 

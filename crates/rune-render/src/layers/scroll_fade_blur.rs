@@ -10,17 +10,20 @@
 
 use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
-use std::num::NonZeroU64;
-
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
 
 pub mod encode;
 pub mod gpu;
+pub mod pipelines;
 mod wgsl;
 
 pub use gpu::ScrollFadeBlurState;
+pub use pipelines::{ScrollFadeBlurPipelines, pass1_bind_entries, pass2_bind_entries};
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub use pipelines::{scroll_fade_blur_composite_abi_hash, scroll_fade_blur_pass1_abi_hash};
+pub(crate) use pipelines::{compile_composite_wgsl_now, compile_pass1_wgsl_now};
 pub use wgsl::{composite_source, pass1_source};
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying progressive
@@ -407,184 +410,3 @@ const _: () = {
     assert!(offset_of!(ScrollFadeBlurUniforms, valid_bounds) == 32);
     assert!(offset_of!(ScrollFadeBlurUniforms, pass_axis) == 48);
 };
-
-/// Lazily compiled pipelines for Pass 1 (fade-axis blur into `layer_format`) and Pass 2
-/// (cross-axis blur + alpha fade composite into `(format, blend_mode)`).
-pub struct ScrollFadeBlurPipelines {
-    pub pass1_bind_layout: wgpu::BindGroupLayout,
-    pass1_layout: wgpu::PipelineLayout,
-    pass1_shader: Option<crate::dxbc::TrackedShader>,
-    pass1_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    pub pass2_uniform_layout: wgpu::BindGroupLayout,
-    pass2_layout: wgpu::PipelineLayout,
-    pass2_shader: Option<crate::dxbc::TrackedShader>,
-    pass2_entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
-}
-
-impl ScrollFadeBlurPipelines {
-    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
-        let pass1_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scroll fade blur pass1"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(size_of::<ScrollFadeBlurUniforms>() as u64),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pass1_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scroll fade blur pass1"),
-            bind_group_layouts: &[Some(&pass1_bind_layout)],
-            immediate_size: 0,
-        });
-
-        let pass2_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scroll fade blur pass2"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(size_of::<ScrollFadeBlurUniforms>() as u64),
-                },
-                count: None,
-            }],
-        });
-        let pass2_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scroll fade blur composite"),
-            bind_group_layouts: &[Some(bind_layout), Some(&pass2_uniform_layout)],
-            immediate_size: 0,
-        });
-
-        Self {
-            pass1_bind_layout,
-            pass1_layout,
-            pass1_shader: None,
-            pass1_entries: Vec::new(),
-            pass2_uniform_layout,
-            pass2_layout,
-            pass2_shader: None,
-            pass2_entries: Vec::new(),
-        }
-    }
-
-    pub fn drop_shader_modules(&mut self) {
-        self.pass1_shader = None;
-        self.pass2_shader = None;
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn has_shader_modules(&self) -> (bool, bool) {
-        (self.pass1_shader.is_some(), self.pass2_shader.is_some())
-    }
-
-    pub fn ensure_pass1(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.pass1_entries.iter().any(|(f, _)| *f == format) {
-            return;
-        }
-        let pass1_shader = self.pass1_shader.get_or_insert_with(|| {
-            let pass1_wgsl = pass1_source();
-            crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur pass1"), &pass1_wgsl)
-        });
-        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let pipeline = pass1_shader.create_render_pipeline(
-            device,
-            &crate::dxbc::RenderPipelineSpec {
-                label: Some("scroll fade blur pass1"),
-                layout: Some(&self.pass1_layout),
-                vertex_entry: Some("vs"),
-                vertex_buffers: &[],
-                primitive: wgpu::PrimitiveState::default(),
-                fragment_entry: Some("fs"),
-                fragment_constants: &[],
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                cache: pipeline_cache.as_deref(),
-            },
-        );
-        super::super::pipelines::cache::note_pipeline_compiled(device);
-        self.pass1_entries.push((format, pipeline));
-    }
-
-    pub fn ensure_pass2(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
-        if self.pass2_entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
-            return;
-        }
-        let pass2_shader = self.pass2_shader.get_or_insert_with(|| {
-            let pass2_wgsl = composite_source();
-            crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur composite"), &pass2_wgsl)
-        });
-        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let pipeline = pass2_shader.create_render_pipeline(
-            device,
-            &crate::dxbc::RenderPipelineSpec {
-                label: Some("scroll fade blur composite"),
-                layout: Some(&self.pass2_layout),
-                vertex_entry: Some("vs"),
-                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-                primitive: super::super::metallib::uber_primitive(),
-                fragment_entry: Some("fs"),
-                fragment_constants: &[],
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(super::super::blend_mode_state(blend)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                cache: pipeline_cache.as_deref(),
-            },
-        );
-        super::super::pipelines::cache::note_pipeline_compiled(device);
-        self.pass2_entries.push((format, blend, pipeline));
-    }
-
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        // At most `BlendMode::COUNT` distinct modes: dedup on the stack in first-seen order.
-        let mut modes = [BlendMode::Normal; BlendMode::COUNT];
-        let mut len = 1;
-        for &(_, m, _) in &self.pass2_entries {
-            if !modes[..len].contains(&m) {
-                modes[len] = m;
-                len += 1;
-            }
-        }
-        for &mode in &modes[..len] {
-            self.ensure_pass2(device, format, mode);
-        }
-    }
-
-    #[inline]
-    pub fn get_pass1(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
-        self.pass1_entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
-    }
-
-    #[inline]
-    pub fn get_pass2(&self, format: wgpu::TextureFormat, blend: BlendMode) -> Option<&wgpu::RenderPipeline> {
-        self.pass2_entries.iter().find(|(f, b, _)| *f == format && *b == blend).map(|(_, _, p)| p)
-    }
-}

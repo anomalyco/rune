@@ -312,6 +312,76 @@ fn main() {
 
     drop(logged);
 
+    // Affine/perspective layer composite (`layers::affine`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_affine_layer(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (affine_vs, affine_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/affine.vs.dxbc"), &affine_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/affine.fs.dxbc"), &affine_fs).unwrap();
+    let affine_wgsl = blake3::hash(rune::render::affine_layer_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let affine_vs_hash = blake3::hash(&affine_vs).to_hex();
+    let affine_fs_hash = blake3::hash(&affine_fs).to_hex();
+    println!("affine.vs.dxbc {} bytes, affine.fs.dxbc {} bytes, WGSL {affine_wgsl}, ABI {abi:#018x}", affine_vs.len(), affine_fs.len());
+
+    drop(logged);
+
+    // Linear-gradient alpha-masked layer composite (`layers::mask`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_layer_mask(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (layer_mask_vs, layer_mask_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/layer_mask.vs.dxbc"), &layer_mask_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/layer_mask.fs.dxbc"), &layer_mask_fs).unwrap();
+    let layer_mask_wgsl = blake3::hash(rune::render::layer_mask_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let layer_mask_vs_hash = blake3::hash(&layer_mask_vs).to_hex();
+    let layer_mask_fs_hash = blake3::hash(&layer_mask_fs).to_hex();
+    let layer_mask_abi = rune::render::layer_mask_abi_hash();
+    println!("layer_mask.vs.dxbc {} bytes, layer_mask.fs.dxbc {} bytes, WGSL {layer_mask_wgsl}, ABI {layer_mask_abi:#018x}", layer_mask_vs.len(), layer_mask_fs.len());
+
+    drop(logged);
+
+    // `ScrollFade::blur` Pass 1 (fade-axis strip Gaussian) and Pass 2 (cross-axis blur + fade composite).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_scroll_fade_blur_pass1(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (sfb_pass1_vs, sfb_pass1_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_pass1.vs.dxbc"), &sfb_pass1_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_pass1.fs.dxbc"), &sfb_pass1_fs).unwrap();
+    let sfb_pass1_wgsl = blake3::hash(rune::render::scroll_fade_blur_pass1_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let sfb_pass1_vs_hash = blake3::hash(&sfb_pass1_vs).to_hex();
+    let sfb_pass1_fs_hash = blake3::hash(&sfb_pass1_fs).to_hex();
+    let sfb_pass1_abi = rune::render::scroll_fade_blur_pass1_abi_hash();
+    println!("scroll_fade_blur_pass1.vs.dxbc {} bytes, scroll_fade_blur_pass1.fs.dxbc {} bytes, WGSL {sfb_pass1_wgsl}, ABI {sfb_pass1_abi:#018x}", sfb_pass1_vs.len(), sfb_pass1_fs.len());
+
+    drop(logged);
+
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_scroll_fade_blur_composite(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (sfb_comp_vs, sfb_comp_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_composite.vs.dxbc"), &sfb_comp_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_composite.fs.dxbc"), &sfb_comp_fs).unwrap();
+    let sfb_comp_wgsl = blake3::hash(rune::render::scroll_fade_blur_composite_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let sfb_comp_vs_hash = blake3::hash(&sfb_comp_vs).to_hex();
+    let sfb_comp_fs_hash = blake3::hash(&sfb_comp_fs).to_hex();
+    let sfb_comp_abi = rune::render::scroll_fade_blur_composite_abi_hash();
+    println!("scroll_fade_blur_composite.vs.dxbc {} bytes, scroll_fade_blur_composite.fs.dxbc {} bytes, WGSL {sfb_comp_wgsl}, ABI {sfb_comp_abi:#018x}", sfb_comp_vs.len(), sfb_comp_fs.len());
+
+    drop(logged);
+
     // The outline-free wide dual-source LCD atlas glyph pass (`glyph_lcd_atlas.wgsl`).
     let start = HLSL.lock().unwrap().len();
     renderer.make_glyph_lcd_atlas(&gpu.device);
@@ -430,7 +500,23 @@ fn main() {
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{backdrop_filter_wgsl}\";\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{backdrop_filter_vs_hash}\";\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{backdrop_filter_fs_hash}\";\n\
-         pub const BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64: u64 = {backdrop_filter_abi:#018x};\n")).unwrap();
+         pub const BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64: u64 = {backdrop_filter_abi:#018x};\n\
+         pub const AFFINE_DXBC_WGSL_BLAKE3: &str = \"{affine_wgsl}\";\n\
+         pub const AFFINE_DXBC_VS_BLAKE3: &str = \"{affine_vs_hash}\";\n\
+         pub const AFFINE_DXBC_FS_BLAKE3: &str = \"{affine_fs_hash}\";\n\
+         pub const AFFINE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const LAYER_MASK_DXBC_WGSL_BLAKE3: &str = \"{layer_mask_wgsl}\";\n\
+         pub const LAYER_MASK_DXBC_VS_BLAKE3: &str = \"{layer_mask_vs_hash}\";\n\
+         pub const LAYER_MASK_DXBC_FS_BLAKE3: &str = \"{layer_mask_fs_hash}\";\n\
+         pub const LAYER_MASK_DXBC_ABI_FNV64: u64 = {layer_mask_abi:#018x};\n\
+         pub const SCROLL_FADE_BLUR_PASS1_DXBC_WGSL_BLAKE3: &str = \"{sfb_pass1_wgsl}\";\n\
+         pub const SCROLL_FADE_BLUR_PASS1_DXBC_VS_BLAKE3: &str = \"{sfb_pass1_vs_hash}\";\n\
+         pub const SCROLL_FADE_BLUR_PASS1_DXBC_FS_BLAKE3: &str = \"{sfb_pass1_fs_hash}\";\n\
+         pub const SCROLL_FADE_BLUR_PASS1_DXBC_ABI_FNV64: u64 = {sfb_pass1_abi:#018x};\n\
+         pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{sfb_comp_wgsl}\";\n\
+         pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{sfb_comp_vs_hash}\";\n\
+         pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{sfb_comp_fs_hash}\";\n\
+         pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64: u64 = {sfb_comp_abi:#018x};\n")).unwrap();
 
 }
 

@@ -320,7 +320,7 @@ impl Renderer {
             .scroll_fade_blur
             .pipelines
             .get_or_insert_with(|| {
-                warmed.unwrap_or_else(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout))
+                warmed.unwrap_or_else(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout, self.uber_key))
             });
         cache.ensure_pass1(device, layer_fmt);
         for mode in BlendMode::ALL {
