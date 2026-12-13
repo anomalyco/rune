@@ -44,9 +44,11 @@ fn with_tooling_parses_rune_flags_and_keeps_extras() {
 
 #[test]
 fn explicit_parse_from_still_parses_flags() {
-    let args = Args::parse_from(vec_s(&["--size", "640x480", "--theme", "light", "--doc", "b.txt"]));
+    let (args, extra) = Args::try_parse_from(vec_s(&["--size", "640x480", "--theme", "light", "--doc", "b.txt"]))
+        .unwrap_or_else(|e| panic!("expected valid explicit args: {}", e.message()));
     assert_eq!(args.size, Some((640.0, 480.0)));
     assert_eq!(args.theme.as_deref(), Some("light"));
+    assert_eq!(extra, vec_s(&["--doc", "b.txt"]));
 }
 
 #[test]
