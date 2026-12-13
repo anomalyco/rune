@@ -30,7 +30,10 @@ const LCS_BUDGET: usize = 48 * 48;
 pub(crate) struct Wheel {
     pub base: i64,
     pub target: i64,
-    pub moved: i64,
+    /// Signed change of digit (at most nine), before discarding unseen laps.
+    pub moved: i32,
+    /// Distance to the previous target at retarget time, in faces.
+    lag: f32,
     pub rolls: u64,
     pub delay: f32,
     /// Last painted position, in lines relative to base. Survives hidden builds.
@@ -61,7 +64,7 @@ impl Track {
 impl Wheel {
     fn new(digit: u8) -> Self {
         let base = i64::from(digit);
-        Self { base, target: base, moved: 0, rolls: 0, delay: 0.0, painted: 0.0, advance: 0.0, pending: (base, base), track: None }
+        Self { base, target: base, moved: 0, lag: 0.0, rolls: 0, delay: 0.0, painted: 0.0, advance: 0.0, pending: (base, base), track: None }
     }
 
     pub fn span(&self) -> (i64, i64) {
@@ -90,7 +93,9 @@ impl Wheel {
         let advance = next.painted - self.painted;
         let advanced = advance.abs() > 1e-4;
         if advanced { next.advance = advance; }
-        if ((self.target - self.base) as f32 - next.painted).abs() <= 0.01 { next.advance = 0.0; }
+        next.lag = (self.target - self.base) as f32 - next.painted;
+        if next.lag.abs() <= 0.01 { next.advance = 0.0; }
+        next.moved = (target - self.target) as i32;
         let from = self.base + next.painted.round() as i64;
         // Skip whole unpainted revolutions, keeping enough runway for the
         // wheel to coast instead of braking at each discarded lap.
@@ -103,7 +108,6 @@ impl Wheel {
         let (lo, hi) = if advanced { (self.target, self.target) } else { self.pending };
         next.pending = (lo.min(target), hi.max(target));
         next.target = target;
-        next.moved = target - self.target;
         next.rolls += 1;
         // A delay lets the old curve keep accelerating after we solve the new
         // one from the painted pose. Stagger departures, never retargets.
@@ -124,13 +128,12 @@ impl Wheel {
     /// A nine-face critical spring peaks at 9ω/e, so faster springs need a higher floor.
     pub fn curve(&self, spring: rune::Spring) -> rune::Curve {
         let delta = self.travel();
-        let lag = delta - self.moved as f32;
         let cruise = wheel::cruise(spring);
         // A single roll, a reversal or an almost-settled wheel keeps the
         // caller's exact spring. Only govern sustained, same-direction pulls.
         if spring.bounce == 0.0 && spring != rune::Spring::NONE
             && self.advance * delta > 0.0 && self.moved as f32 * delta > 0.0
-            && lag * delta > 0.0 && lag.abs() >= 1.5 && delta.abs() * spring.omega() > 2.0 * cruise
+            && self.lag * delta > 0.0 && self.lag.abs() >= 1.5 && delta.abs() * spring.omega() > 2.0 * cruise
         {
             rune::Curve::Hermite { duration: 1.5 * delta.abs() / cruise, end_velocity: 0.0 }
         } else {

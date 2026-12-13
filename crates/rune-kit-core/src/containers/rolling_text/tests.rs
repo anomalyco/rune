@@ -228,27 +228,27 @@ fn a_running_reel_does_not_wait_for_the_next_cascade() {
     let opts = Opts { duration: 0.36, cascade: Cascade::Start, stagger: Some(0.05), ..OPTS };
     let roll = |s| memory::plan("cascade", s, FONT, opts);
     roll("10");
-    let first = roll("11");
+    let first = roll("21");
     let w = wheel_of(&first, "n0d0");
     assert!(w.delay > 0.0);
     paint_wheel(w, 0.0);
-    let queued = roll("20");
+    let queued = roll("30");
     let w = wheel_of(&queued, "n0d0");
     assert!(w.delay > 0.0, "no departure yet");
     paint_wheel(w, 0.58);
-    let moving = roll("21");
+    let moving = roll("41");
     let w = wheel_of(&moving, "n0d0");
     assert_eq!(w.delay, 0.0);
     assert!(matches!(w.curve(spring), Curve::Hermite { .. }));
-    assert_eq!(wheel_of(&roll("22"), "n0d0").delay, 0.0, "another update in the same paint");
+    assert_eq!(wheel_of(&roll("52"), "n0d0").delay, 0.0, "another update in the same paint");
     paint_wheel(w, 0.84);
-    let braking = roll("15");
+    let braking = roll("45");
     let w = wheel_of(&braking, "n0d0");
     assert!(w.travel() > 0.0 && w.moved < 0, "new target still ahead");
     assert_eq!(w.delay, 0.0);
     assert_eq!(w.curve(spring), Curve::Spring(spring));
     paint_wheel(w, 5.0);
-    assert!(wheel_of(&roll("16"), "n0d0").delay > 0.0, "depart from rest");
+    assert!(wheel_of(&roll("56"), "n0d0").delay > 0.0, "depart from rest");
 }
 
 #[test]
