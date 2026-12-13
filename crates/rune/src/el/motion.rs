@@ -304,7 +304,7 @@ impl El {
     #[doc(hidden)]
     pub fn reflow_motion(mut self, anim: impl Into<Anim>) -> Self {
         self.vis.cold_mut().reflow_motion = true;
-        self.animate_layout().animated_changes().frame_motion(anim)
+        self.animate_layout().frame_motion(anim)
     }
 
     /// When these axis pairs change, use them for the next reflow of the frame
