@@ -312,17 +312,23 @@ impl GpuHeadControl for ManagedHeadTexture {
 
 impl Renderer {
     /// Adopts a device-shared GPU tail pool page in O(1) with zero UI-thread texture creation and
-    /// zero UI-thread pixel writes (#6505).
+    /// zero UI-thread pixel writes (#6505). Returns `false` when the shared tail belongs to a
+    /// different device/backend so the caller falls through cleanly to synchronous shelf/tail upload.
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt_shared_tail_page(
         &mut self,
         device: &wgpu::Device,
         images: &ImageAtlas,
         index: usize,
         shared: &rune_image::SharedTailPageRef,
+        uploader_key: Option<u64>,
         is_new_append: bool,
         dropped_or_replaced: &mut bool,
-    ) {
+    ) -> bool {
+        if uploader_key != Some(shared.device_key) {
+            return false;
+        }
         if !shared.is_live() {
             if self.unbind_image_page(index) {
                 self.layers.clear_image_version(index);
@@ -330,15 +336,15 @@ impl Renderer {
                 self.layers.bump_image_page_content(index);
                 *dropped_or_replaced = true;
             }
-            return;
+            return true;
         }
         let Ok(uploaded) = std::sync::Arc::clone(&shared.texture)
             .downcast::<crate::upload::tail_pool::UploadedTailTexture>()
         else {
-            return;
+            return false;
         };
         if uploaded.device_key != shared.device_key || uploaded.page_id != shared.tail_page_id {
-            return;
+            return false;
         }
         let kind = crate::upload::compressed::PageTexKind::SharedTail(
             shared.device_key,
@@ -349,7 +355,7 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|(t, _)| *t == uploaded.texture);
         if same_binding {
-            return;
+            return true;
         }
         let replaced = self.unbind_image_page(index);
         *dropped_or_replaced |= replaced;
@@ -378,10 +384,12 @@ impl Renderer {
         self.layers.bump_image_page_content(index);
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_texture_adopted();
+        true
     }
 
     /// Uploads pending `<= 64 px` block-compressed tails into a fixed-size shared compressed
-    /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7).
+    /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7). Returns `true`
+    /// when a `with_gpu_only(true)` slot triggered an async reload and needs a retry on a future frame.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_block_tail_page(
         &mut self,
@@ -393,7 +401,7 @@ impl Renderer {
         srgb: bool,
         is_new_append: bool,
         dropped_or_replaced: &mut bool,
-    ) {
+    ) -> bool {
         let mut replaced = false;
         if self.uploads.block_images.keys[index].is_some()
             || self.uploads.block_images.page_kinds[index].is_some()
@@ -453,8 +461,11 @@ impl Renderer {
                 self.layers.bump_image_version(index);
             }
         }
+        let force_full = recreated
+            || images.pages[index].shared_tail_ref().is_some()
+            || images.pages[index].needs_upload_retry();
         let texture = &self.images[index].as_ref().unwrap().0;
-        let uploaded = images.drain_block_tail_uploads(index, recreated, native_ok, |x, y, w, h, bytes| {
+        let uploaded = images.drain_block_tail_uploads(index, force_full, native_ok, |x, y, w, h, bytes| {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::upload::worker::note_texture_write();
             let (bytes_per_row, rows_per_image) = if native_ok {
@@ -483,6 +494,7 @@ impl Renderer {
             self.layers.invalidate_caches_for_image_page(index);
             self.layers.bump_image_page_content(index);
         }
+        images.pages[index].needs_upload_retry()
     }
 }
 

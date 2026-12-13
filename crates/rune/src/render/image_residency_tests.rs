@@ -2,7 +2,7 @@
 //! global LRU eviction, head/tail non-blank scroll-back, Metal `MTLPurgeableState.volatile` +
 //! `empty` purge/reload, multi-window shared budgets, and rest/memory-pressure integration (#6108).
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, RwLockWriteGuard};
 use std::time::Duration;
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
@@ -10,15 +10,13 @@ use crate::{
     App, AppSpec, Color, Env, GpuBudget, Image, ImageCache, ImageLimits, Runtime, el, row,
 };
 
-static GPU_BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 struct GpuBudgetGuard {
-    _lock: MutexGuard<'static, ()>,
+    _lock: RwLockWriteGuard<'static, ()>,
 }
 
 impl GpuBudgetGuard {
     fn lock() -> Self {
-        let lock = GPU_BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = super::image_upload_offthread_tests::lock_gpu_image_test_exclusive();
         rune_image::reset_residency_for_test();
         Self { _lock: lock }
     }
@@ -96,6 +94,7 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
     let imgs: Vec<Image> = colors.iter().map(|&c| load_192_gpu_only(&cache, c)).collect();
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 192, 192, OFFSCREEN_FORMAT);
     let mut rt = Runtime::new(
         Option::<Image>::None,
@@ -189,6 +188,7 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
         .collect();
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 192, 192, OFFSCREEN_FORMAT);
     // Mode: 0 = all images, 1 = nothing, 2 = image 0 full-frame
     let mut rt = Runtime::new(
@@ -345,7 +345,9 @@ fn gpu_budget_shared_tails_zero_ui_writes_o_changed_steady_frame_and_two_windows
     };
 
     let mut r_a = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r_a.attach_gpu(&gpu);
     let mut r_b = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r_b.attach_gpu(&gpu);
     let target_a = Offscreen::with_format(&gpu.device, 256, 64, OFFSCREEN_FORMAT);
     let target_b = Offscreen::with_format(&gpu.device, 256, 64, OFFSCREEN_FORMAT);
     let mut rt_a = make_window(imgs[0..4].to_vec());
@@ -524,6 +526,7 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
     rt.images.set_backing(crate::pixels::Backing::Gpu);
     rt.images.set_gpu_device_key(Some(dev_key));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 512, 64, OFFSCREEN_FORMAT);
 
     // Frame 1 (serial 1): submit draw sampling all 16 slots on tail page 0 without waiting yet.
@@ -596,4 +599,273 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
     drop(renderer);
     imgs.clear();
     assert_eq!(ImageCache::gpu_stats().tail_bytes, 0);
+}
+
+/// Adopting a `SharedTailPageRef` published by one GPU device/backend (e.g. native Metal
+/// `test_headless()`) on a different GPU device/backend (e.g. wgpu-core `test_headless_wgpu()`)
+/// must reject the mismatched `device_key` and fall through cleanly to synchronous upload instead
+/// of binding a foreign `wgpu::Texture` (`DispatchTextureView is not core`).
+#[test]
+fn foreign_device_shared_tail_page_falls_back_cleanly_without_cross_backend_bind() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu_a) = Gpu::test_headless() else { return };
+    let Some(gpu_b) = Gpu::test_headless_wgpu() else { return };
+    let key_a = gpu_a.device_key().as_u64();
+
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 64 * 1024,
+        volatile: 0,
+    }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let color = [220u8, 70, 50, 255];
+    let img = cache.load_with_limits(encode_solid_png(128, 128, color), ImageLimits::new());
+    assert_eq!(img.wait(), Ok([128, 128]));
+    assert!(img.is_ready());
+
+    let mut images = crate::pixels::ImageAtlas::default();
+    images.set_backing(crate::pixels::Backing::Gpu);
+    images.set_gpu_device_key(Some(key_a));
+    let placed = images
+        .place(img.pixels(), [32.0, 32.0])
+        .expect("places device-A shared tail");
+    assert!(
+        images.pages[placed.page]
+            .shared_tail_ref()
+            .is_some_and(|r| r.device_key == key_a),
+        "tail page must belong to gpu_a before foreign-device upload"
+    );
+    images.end_frame();
+
+    let mut renderer_b = Renderer::new(&gpu_b.device, OFFSCREEN_FORMAT);
+    renderer_b.attach_gpu(&gpu_b);
+    let mut atlas = crate::text::Atlas::new();
+    let target_b = Offscreen::with_format(&gpu_b.device, 64, 64, OFFSCREEN_FORMAT);
+
+    // Must not bind gpu_a's texture onto gpu_b's device; falls through cleanly to sync upload.
+    renderer_b.upload_images(&gpu_b.device, &gpu_b.queue, &mut images);
+    let inst = crate::render::Instance {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [
+            placed.page as f32,
+            crate::render::KIND_IMAGE,
+            crate::render::instance::shader_consts::IMAGE_FLAG_PREMULTIPLIED as f32,
+            1.0,
+        ],
+        uv: placed.rect.map(|v| v as f32),
+        clip: crate::render::NO_CLIP,
+        fade: [0; 4],
+    };
+    renderer_b.prepare(&gpu_b.device, &gpu_b.queue, &mut atlas, &[inst], (64, 64));
+    let mut enc = gpu_b.device.create_command_encoder(&Default::default());
+    renderer_b.draw(&mut enc, &target_b.view, [0.0, 0.0, 0.0, 1.0]);
+    target_b.copy(&mut enc);
+    renderer_b.submit(&gpu_b.queue, enc);
+    let out = target_b.read(&gpu_b.device);
+    assert_rgb_near(
+        pixel_at(&out, 64, 32, 32),
+        color,
+        "foreign-device shared tail fallback pixels",
+    );
+}
+
+/// Foreign-device `SharedTailPageRef` holding a block-compressed (`ASTC 4x4`) tail must fall
+/// through to `upload_block_tail_page` and populate real pixels on the replacement texture
+/// (native ASTC or software RGBA8 fallback) instead of leaving it blank.
+#[test]
+fn foreign_device_shared_block_tail_page_falls_back_cleanly() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu_a) = Gpu::test_headless() else { return };
+    let Some(gpu_b) = Gpu::test_headless_wgpu() else { return };
+    let key_a = gpu_a.device_key().as_u64();
+
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 64 * 1024,
+        volatile: 0,
+    }));
+
+    let color = [60u8, 195, 110, 255];
+    let mut blk = [0u8; 16];
+    blk[0..8].copy_from_slice(&0xFFFF_FFFF_FFFF_FDFCu64.to_le_bytes());
+    let srgb_u16 = |c: u8| -> u16 { (u16::from(c) << 8) | 0x80 };
+    blk[8..10].copy_from_slice(&srgb_u16(color[0]).to_le_bytes());
+    blk[10..12].copy_from_slice(&srgb_u16(color[1]).to_le_bytes());
+    blk[12..14].copy_from_slice(&srgb_u16(color[2]).to_le_bytes());
+    blk[14..16].copy_from_slice(&(((u16::from(color[3])) << 8) | u16::from(color[3])).to_le_bytes());
+
+    let mut levels: Vec<Arc<[u8]>> = Vec::new();
+    let (mut w, mut h) = (128u32, 128u32);
+    loop {
+        let count = (w.div_ceil(4) * h.div_ceil(4)) as usize;
+        levels.push(Arc::from(blk.repeat(count)));
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let img = cache.blocks(
+        [0x69; 32],
+        crate::Blocks {
+            format: crate::BlockFormat::Astc { w: 4, h: 4 },
+            size: [128, 128],
+            levels,
+            gamut: crate::ColorGamut::Srgb,
+            srgb: true,
+            premultiplied: true,
+        },
+    );
+    assert_eq!(img.wait(), Ok([128, 128]));
+    assert!(
+        wait_until(Duration::from_secs(5), || img.is_ready()),
+        "block tail must publish on gpu_a"
+    );
+
+    let mut images = crate::pixels::ImageAtlas::default();
+    images.set_backing(crate::pixels::Backing::Gpu);
+    images.set_gpu_device_key(Some(key_a));
+    let placed = images
+        .place(img.pixels(), [32.0, 32.0])
+        .expect("places device-A shared block tail");
+    assert!(
+        images.pages[placed.page]
+            .shared_tail_ref()
+            .is_some_and(|r| r.device_key == key_a),
+        "block tail page must belong to gpu_a before foreign-device upload"
+    );
+    assert!(
+        matches!(
+            images.pages[placed.page].tail_meta(),
+            Some(rune_image::TailPageMeta::Block { .. })
+        ),
+        "expected block tail page metadata"
+    );
+    images.end_frame();
+
+    let mut renderer_b = Renderer::new(&gpu_b.device, OFFSCREEN_FORMAT);
+    renderer_b.attach_gpu(&gpu_b);
+    let mut atlas = crate::text::Atlas::new();
+    let target_b = Offscreen::with_format(&gpu_b.device, 64, 64, OFFSCREEN_FORMAT);
+
+    renderer_b.upload_images(&gpu_b.device, &gpu_b.queue, &mut images);
+    let inst = crate::render::Instance {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [
+            placed.page as f32,
+            crate::render::KIND_IMAGE,
+            crate::render::instance::shader_consts::IMAGE_FLAG_PREMULTIPLIED as f32,
+            1.0,
+        ],
+        uv: placed.rect.map(|v| v as f32),
+        clip: crate::render::NO_CLIP,
+        fade: [0; 4],
+    };
+    renderer_b.prepare(&gpu_b.device, &gpu_b.queue, &mut atlas, &[inst], (64, 64));
+    let mut enc = gpu_b.device.create_command_encoder(&Default::default());
+    renderer_b.draw(&mut enc, &target_b.view, [0.0, 0.0, 0.0, 1.0]);
+    target_b.copy(&mut enc);
+    renderer_b.submit(&gpu_b.queue, enc);
+    let out = target_b.read(&gpu_b.device);
+    assert_rgb_near(
+        pixel_at(&out, 64, 32, 32),
+        color,
+        "foreign-device shared block tail fallback pixels",
+    );
+}
+
+/// Foreign-device `SharedTailPageRef` for a `with_gpu_only(true)` image whose CPU pixels were
+/// already released must request an async reload on frame 1, keep the page queued for retry, and
+/// recover exact pixels on frame 2 without panicking or staying blank.
+#[test]
+fn foreign_device_shared_gpu_only_tail_reloads_and_recovers_pixels() {
+    let _guard = GpuBudgetGuard::lock();
+    let Some(gpu_a) = Gpu::test_headless() else { return };
+    let Some(gpu_b) = Gpu::test_headless_wgpu() else { return };
+    let key_a = gpu_a.device_key().as_u64();
+
+    ImageCache::set_gpu_budget(Some(GpuBudget {
+        resident: 64 * 1024,
+        volatile: 0,
+    }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let color = [55u8, 130, 230, 255];
+    let img = cache.load_with_limits(
+        encode_solid_png(128, 128, color),
+        ImageLimits::new().with_gpu_only(true),
+    );
+    assert_eq!(img.wait(), Ok([128, 128]));
+    assert!(img.is_ready());
+    assert!(
+        wait_until(Duration::from_secs(5), || img.decoded_bytes() == 0),
+        "gpu_only image must release CPU bytes after gpu_a tail upload"
+    );
+
+    let mut images = crate::pixels::ImageAtlas::default();
+    images.set_backing(crate::pixels::Backing::Gpu);
+    images.set_gpu_device_key(Some(key_a));
+    let placed = images
+        .place(img.pixels(), [32.0, 32.0])
+        .expect("places device-A gpu_only shared tail");
+    assert!(
+        images.pages[placed.page]
+            .shared_tail_ref()
+            .is_some_and(|r| r.device_key == key_a),
+        "gpu_only tail page must belong to gpu_a"
+    );
+    images.end_frame();
+
+    let mut renderer_b = Renderer::new(&gpu_b.device, OFFSCREEN_FORMAT);
+    renderer_b.attach_gpu(&gpu_b);
+    let mut atlas = crate::text::Atlas::new();
+    let target_b = Offscreen::with_format(&gpu_b.device, 64, 64, OFFSCREEN_FORMAT);
+
+    // Frame 1: foreign shared tail sees released CPU pixels -> schedules reload and queues retry.
+    renderer_b.upload_images(&gpu_b.device, &gpu_b.queue, &mut images);
+    assert!(
+        wait_until(Duration::from_secs(5), || img.decoded_bytes() > 0),
+        "foreign-device fallback must trigger async reload for released gpu_only image"
+    );
+
+    // Frame 2: retry uploads reloaded pixels onto gpu_b's texture and releases CPU bytes again.
+    renderer_b.upload_images(&gpu_b.device, &gpu_b.queue, &mut images);
+    assert_eq!(
+        img.decoded_bytes(),
+        0,
+        "recovered gpu_only fallback upload must release reloaded CPU pixels"
+    );
+    let inst = crate::render::Instance {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [
+            placed.page as f32,
+            crate::render::KIND_IMAGE,
+            crate::render::instance::shader_consts::IMAGE_FLAG_PREMULTIPLIED as f32,
+            1.0,
+        ],
+        uv: placed.rect.map(|v| v as f32),
+        clip: crate::render::NO_CLIP,
+        fade: [0; 4],
+    };
+    renderer_b.prepare(&gpu_b.device, &gpu_b.queue, &mut atlas, &[inst], (64, 64));
+    let mut enc = gpu_b.device.create_command_encoder(&Default::default());
+    renderer_b.draw(&mut enc, &target_b.view, [0.0, 0.0, 0.0, 1.0]);
+    target_b.copy(&mut enc);
+    renderer_b.submit(&gpu_b.queue, enc);
+    let out = target_b.read(&gpu_b.device);
+    assert_rgb_near(
+        pixel_at(&out, 64, 32, 32),
+        color,
+        "reloaded foreign-device gpu_only tail pixels",
+    );
 }
