@@ -24,6 +24,7 @@
 //!      and no non-pointwise ancestor): may stay partial when unchanged, when only rendered
 //!      children inside it change, or when added, removed, or parameter-modified if `rects`
 //!      completely covers both old and new bounds.
+//!
 //!    When a GPU `ScrollBlit` shift is armed (`!mode.allow_layer_redraw`), all layers fall back to
 //!    `DisjointOnly` because copied scroll regions are not redrawn.
 //!

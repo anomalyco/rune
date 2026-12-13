@@ -63,7 +63,7 @@ fn glyph_free_layers_survive_atlas_content_gen_bump_while_glyph_layers_invalidat
     let size = (256u32, 128u32);
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&device, size.0, size.1);
-    let mut atlas = rune_text::Atlas::default();
+    let mut atlas = rune_text::Atlas::new();
 
     // 3 isolated layers:
     //   0: pure vector (no Kind::Glyph)
