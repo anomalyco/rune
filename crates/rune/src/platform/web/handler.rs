@@ -639,6 +639,7 @@ impl ApplicationHandler<Wake> for Browser {
             if let Ok(mut running) = running
                 && let Some(r) = &mut *running
             {
+                let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !self.shared.is_visible();
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);

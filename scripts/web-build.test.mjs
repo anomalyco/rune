@@ -615,13 +615,34 @@ cp "${fixturePath}" "$out_dir/\${out_name}_bg.wasm"
     }
 });
 
-test('web-build patches generated wasm-bindgen glue with releaseInstance() and guards FinalizationRegistry', async () => {
-    const ws = makeStubWorkspace();
-    try {
-        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
-        writeFileSync(
-            bindgenPath,
-            `#!/usr/bin/env bash
+test('web-build patches generated wasm-bindgen glue with releaseInstance() for comma-separated and separate bindings', async () => {
+    const scenarios = [
+        {
+            label: 'comma-separated (wasm-bindgen 0.2.129+)',
+            decls: [
+                'let wasmModule, wasmInstance, wasm;',
+                'let cachedDataViewMemory0 = null, cachedUint8ArrayMemory0 = null;',
+            ].join('\n'),
+        },
+        {
+            label: 'separate declarations',
+            decls: [
+                'let wasm;',
+                'let wasmInstance;',
+                'let wasmModule;',
+                'let cachedDataViewMemory0 = null;',
+                'let cachedUint8ArrayMemory0 = null;',
+            ].join('\n'),
+        },
+    ];
+
+    for (const scenario of scenarios) {
+        const ws = makeStubWorkspace();
+        try {
+            const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+            writeFileSync(
+                bindgenPath,
+                `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
 out_dir=
@@ -635,11 +656,7 @@ while (($#)); do
 done
 mkdir -p "$out_dir"
 cat <<'JS' > "$out_dir/\${out_name}.js"
-let wasm;
-let wasmInstance;
-let wasmModule;
-let cachedDataViewMemory0 = null;
-let cachedUint8ArrayMemory0 = null;
+${scenario.decls}
 const CLOSURE_DTORS = new FinalizationRegistry(state => state.dtor(state.a, state.b));
 const WidgetFinalization = new FinalizationRegistry((ptr) => {
     wasm.__wbg_widget_free(ptr >>> 0, 1);
@@ -666,48 +683,54 @@ JS
 printf 'export default function init(): Promise<unknown>;\\n' > "$out_dir/\${out_name}.d.ts"
 printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
 `,
-        );
-        chmodSync(bindgenPath, 0o755);
+            );
+            chmodSync(bindgenPath, 0o755);
 
-        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
-            cwd: ws.dir,
-            env: ws.env,
-        });
-
-        const js = readFileSync(join(ws.out, 'app.js'), 'utf8');
-        const dts = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
-        assert.ok(js.includes('export function releaseInstance()'));
-        assert.ok(dts.includes('export function releaseInstance(): void;'));
-
-        // Execute the patched ES module with a synchronous FakeFinalizationRegistry so we can
-        // deterministically invoke its callbacks before and after releaseInstance().
-        const origFR = globalThis.FinalizationRegistry;
-        globalThis.FinalizationRegistry = class FakeFinalizationRegistry {
-            constructor(cb) { this._cb = cb; }
-            register() {}
-            unregister() {}
-        };
-        try {
-            const mod = await import(`file://${join(ws.out, 'app.js')}?t=${Date.now()}`);
-            await mod.default();
-            mod.__triggerFinalizersForTest();
-            assert.deepEqual(mod.__countsForTest(), { destroyed: 1, freed: 1 });
-
-            mod.releaseInstance();
-            assert.deepEqual(mod.__inspectForTest(), {
-                wasm: undefined,
-                wasmInstance: undefined,
-                wasmModule: undefined,
-                cachedDataViewMemory0: null,
-                cachedUint8ArrayMemory0: null,
+            execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
             });
-            // After releaseInstance(), both FinalizationRegistry callbacks must be silent no-ops.
-            assert.doesNotThrow(() => mod.__triggerFinalizersForTest());
-            assert.deepEqual(mod.__countsForTest(), { destroyed: 1, freed: 1 });
+
+            const js = readFileSync(join(ws.out, 'app.js'), 'utf8');
+            const dts = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
+            assert.ok(js.includes('export function releaseInstance()'), scenario.label);
+            assert.ok(js.includes('wasmModule = undefined;'), scenario.label);
+            assert.ok(js.includes('wasmInstance = undefined;'), scenario.label);
+            assert.ok(js.includes('wasm = undefined;'), scenario.label);
+            assert.ok(js.includes('cachedDataViewMemory0 = null;'), scenario.label);
+            assert.ok(js.includes('cachedUint8ArrayMemory0 = null;'), scenario.label);
+            assert.ok(dts.includes('export function releaseInstance(): void;'), scenario.label);
+
+            // Execute the patched ES module with a synchronous FakeFinalizationRegistry so we can
+            // deterministically invoke its callbacks before and after releaseInstance().
+            const origFR = globalThis.FinalizationRegistry;
+            globalThis.FinalizationRegistry = class FakeFinalizationRegistry {
+                constructor(cb) { this._cb = cb; }
+                register() {}
+                unregister() {}
+            };
+            try {
+                const mod = await import(`file://${join(ws.out, 'app.js')}?t=${Date.now()}-${Math.random()}`);
+                await mod.default();
+                mod.__triggerFinalizersForTest();
+                assert.deepEqual(mod.__countsForTest(), { destroyed: 1, freed: 1 }, scenario.label);
+
+                mod.releaseInstance();
+                assert.deepEqual(mod.__inspectForTest(), {
+                    wasm: undefined,
+                    wasmInstance: undefined,
+                    wasmModule: undefined,
+                    cachedDataViewMemory0: null,
+                    cachedUint8ArrayMemory0: null,
+                }, scenario.label);
+                // After releaseInstance(), both FinalizationRegistry callbacks must be silent no-ops.
+                assert.doesNotThrow(() => mod.__triggerFinalizersForTest(), scenario.label);
+                assert.deepEqual(mod.__countsForTest(), { destroyed: 1, freed: 1 }, scenario.label);
+            } finally {
+                globalThis.FinalizationRegistry = origFR;
+            }
         } finally {
-            globalThis.FinalizationRegistry = origFR;
+            rmSync(ws.dir, { recursive: true, force: true });
         }
-    } finally {
-        rmSync(ws.dir, { recursive: true, force: true });
     }
 });

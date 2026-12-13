@@ -604,6 +604,10 @@ js_path = pathlib.Path(sys.argv[1])
 dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
 src = js_path.read_text(encoding="utf-8")
 
+RELEASE_VAR_RE = re.compile(
+    r"^(?:wasm(?:Instance|Module)?|__wbg_init_memory|cached[A-Za-z0-9_]*Memory[0-9]*)$"
+)
+
 
 def guard_finalization_registries(code: str) -> str:
     marker = re.compile(r"new\s+FinalizationRegistry\s*\(")
@@ -637,7 +641,7 @@ def guard_finalization_registries(code: str) -> str:
         if "typeof wasm === 'undefined'" in inner:
             continue
         arrow = re.match(
-            r"^(\s*(?:\(\s*[A-Za-z_$][\w$]*\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*)([\s\S]*)$",
+            r"^(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*)([\s\S]*)$",
             inner,
         )
         func = re.match(
@@ -662,22 +666,54 @@ def guard_finalization_registries(code: str) -> str:
     return "".join(out)
 
 
+def split_top_level_commas(decl_body: str) -> list[str]:
+    parts = []
+    start = 0
+    depth = 0
+    quote = None
+    escaped = False
+    for idx, ch in enumerate(decl_body):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                parts.append(decl_body[start:idx])
+                start = idx + 1
+    parts.append(decl_body[start:])
+    return parts
+
+
+def discover_release_bindings(code: str) -> list[str]:
+    declared = []
+    seen = set()
+    for match in re.finditer(r"(?m)^(?:let|var)\s+([^;]+);", code):
+        for item in split_top_level_commas(match.group(1)):
+            ident_match = re.match(r"^\s*([A-Za-z_$][\w$]*)", item)
+            if not ident_match:
+                continue
+            name = ident_match.group(1)
+            if RELEASE_VAR_RE.match(name) and name not in seen:
+                seen.add(name)
+                declared.append(name)
+    return declared
+
+
 if "export function releaseInstance(" not in src:
     src = guard_finalization_registries(src)
 
-    declared = []
-    seen = set()
-    for match in re.finditer(
-        r"(?m)^let\s+(wasm(?:Instance|Module)?|cached[A-Za-z0-9_]*Memory[0-9]*)\b",
-        src,
-    ):
-        name = match.group(1)
-        if name not in seen:
-            seen.add(name)
-            declared.append(name)
-
     resets = []
-    for name in declared:
+    for name in discover_release_bindings(src):
         value = "null" if name.startswith("cached") else "undefined"
         resets.append(f"    {name} = {value};")
 

@@ -285,7 +285,9 @@ pub(super) fn watch(
                 }
             })
         };
+        let lost_slot = std::panic::AssertUnwindSafe(lost_slot);
         let on_lost = Closure::once_into_js(move |reason: String, message: String| {
+            let std::panic::AssertUnwindSafe(lost_slot) = lost_slot;
             gpu_lost.store(true, Ordering::Release);
             let taken = lost_slot.borrow_mut().take();
             if let Some(lost) = taken {

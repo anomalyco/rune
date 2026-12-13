@@ -194,6 +194,7 @@ pub(super) fn run_with_island_recovery<R>(
     if !r.app.rt().panic_recovery_enabled() {
         return Some(body(r));
     }
+    let was_panicked = r.app.rt().is_panicked();
     let capture_loc = r.app.rt().panic_location_capture_enabled();
     let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(r))) {
@@ -205,9 +206,16 @@ pub(super) fn run_with_island_recovery<R>(
                     core.handle_caught_panic(driver, phase, p);
                 }
             });
+            let is_repeat = r
+                .app
+                .rt()
+                .panic_report()
+                .is_some_and(crate::PanicReport::is_repeat);
             r.last_presented = None;
             r.frame_touch.mark_full();
-            r.request_redraw(window);
+            if web_math::panic::should_redraw_after_recovered_panic(was_panicked, is_repeat) {
+                r.request_redraw(window);
+            }
             None
         }
     }
@@ -324,6 +332,7 @@ fn unconfigure_registered_webgpu_canvases() {
 /// and WebGPU swap buffers without borrowing `Running` or winit's `Canvas`/`Runner` `RefCell`s.
 fn disconnect_all_observers_and_listeners() {
     super::platform::dispose_all_viewports();
+    super::platform::dispose_all_clipboard_writes();
     health::dispose_all_gpu_watches();
     unconfigure_registered_webgpu_canvases();
     run_registered_cleanups();
@@ -426,14 +435,26 @@ fn handle_panic(
     // Always report the panic and JS stack trace to `console.error`.
     console_error_panic_hook::hook(info);
 
-    let mut runnings = Vec::new();
+    for (_, _, _, shared, _) in &targets {
+        shared.quitting.store(true, Ordering::Release);
+    }
+    let runnings: Vec<_> = targets
+        .iter()
+        .map(|(_, _, _, _, running)| running.clone())
+        .collect();
+
     for effect in effects {
         match effect {
+            PanicTeardownEffect::RunCleanupHooks => {
+                // Detach every live Rune and winit observer/listener/timer BEFORE dispatching
+                // `runepanic` so even a host listener that synchronously calls `releaseInstance()`
+                // cannot race Rust observer teardown or leave callbacks firing into released Wasm.
+                disconnect_all_observers_and_listeners();
+            }
             PanicTeardownEffect::MarkAndDispatch => {
                 let console_msg = panic_info.console_message();
                 let mut event_canvas: Option<web_sys::HtmlCanvasElement> = None;
                 for (id, _, canvas, shared, _) in &targets {
-                    shared.quitting.store(true, Ordering::Release);
                     shared.try_set_window_error(Some(console_msg.clone()));
                     if let Some(c) = canvas {
                         c.set_attribute(
@@ -460,17 +481,6 @@ fn handle_panic(
                     plan.island.as_deref(),
                     plan.mark_document,
                 );
-
-                runnings = targets
-                    .iter()
-                    .map(|(_, _, _, _, running)| running.clone())
-                    .collect();
-            }
-            PanicTeardownEffect::RunCleanupHooks => {
-                // Detach every live Rune and winit observer/listener/timer before any chained hook
-                // or `App::on_panic` runs, so even a nested abort cannot leave callbacks firing
-                // into poisoned Wasm after an in-place restart.
-                disconnect_all_observers_and_listeners();
             }
             PanicTeardownEffect::InvokeChainedHook => {
                 prev(info);

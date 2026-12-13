@@ -126,10 +126,12 @@ pub(super) fn poll_until_done(device: wgpu::Device, flag: &Rc<Cell<bool>>, deadl
                 GlSyncPollEffect::RequestAnimationFrame { attempt } => {
                     if super::panic_hook::is_panicked() { return; }
                     let Some(window) = web_sys::window() else { return };
-                    let lp_cb = Rc::clone(lp);
+                    let lp_cb = std::panic::AssertUnwindSafe(Rc::clone(lp));
                     let cleanup_slot: Rc<RefCell<Option<super::panic_hook::CleanupGuard>>> = Rc::default();
-                    let cb_slot = Rc::clone(&cleanup_slot);
+                    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
                     let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+                        let std::panic::AssertUnwindSafe(lp_cb) = lp_cb;
                         let _ = cb_slot.borrow_mut().take();
                         if super::panic_hook::is_panicked() { return; }
                         let event = match lp_cb.weak.upgrade() {

@@ -630,7 +630,7 @@ impl FrameHost for WebFrameHost<'_> {
                 proxy.send_event(Wake::Islands).ok();
             });
         }
-        if self.drawn {
+        if self.drawn && !self.r.app.rt().is_panicked() {
             self.r.app.inspect_frame();
         }
         if self.r.app.rt_mut().shell_request.take().is_some() {

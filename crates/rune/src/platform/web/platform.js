@@ -370,6 +370,17 @@ export async function encodePngAsync(width, height, bytes, premul, maxBytes) {
 // CompressionStream('deflate') on Chrome 80+, Firefox 113+, Safari 16.4+; time-sliced
 // CompressionStream when CSP blocks blob: workers; legacy main-thread Rust encoder where
 // CompressionStream is absent).
+const activeClipboardCancels = new Set();
+
+// Cancels any deferred `writeClipboardImage` encode timers and mutes in-flight async PNG encodes
+// during fatal panic teardown or `rune::web::shutdown()` so Rust closures never fire after release.
+export function disposeAllClipboardWrites() {
+    for (const cancel of Array.from(activeClipboardCancels)) {
+        try { cancel(); } catch {}
+    }
+    activeClipboardCancels.clear();
+}
+
 export function writeClipboardImage(extract, checkOutcome, maxBytes) {
     const clipboard = navigator.clipboard;
     if (!clipboard || typeof clipboard.write !== 'function') {
@@ -433,9 +444,11 @@ export function writeClipboardImage(extract, checkOutcome, maxBytes) {
     });
     const cancel = () => {
         settled = true;
+        activeClipboardCancels.delete(cancel);
         if (timerId !== null) { clearTimeout(timerId); timerId = null; }
         blobPromise.catch(() => {});
     };
+    activeClipboardCancels.add(cancel);
     try {
         const writePromise = clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
         return writePromise.then(

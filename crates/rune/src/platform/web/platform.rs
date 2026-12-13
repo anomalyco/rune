@@ -49,6 +49,8 @@ extern "C" {
     pub(super) fn viewport(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool) -> js_sys::Function;
     #[wasm_bindgen(js_name = disposeAllViewports)]
     pub(super) fn dispose_all_viewports();
+    #[wasm_bindgen(js_name = disposeAllClipboardWrites)]
+    pub(super) fn dispose_all_clipboard_writes();
     #[wasm_bindgen(js_name = installPageLifecycle)]
     pub(super) fn install_page_lifecycle(on_page_hide: &js_sys::Function, on_page_show: &js_sys::Function) -> JsValue;
     #[wasm_bindgen(js_name = setConfirmLeave)]

@@ -427,6 +427,7 @@ impl IslandManager {
             {
                 let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
                 let Some(r) = &mut *running else { continue };
+                let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);

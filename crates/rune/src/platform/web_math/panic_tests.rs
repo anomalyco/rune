@@ -12,7 +12,7 @@ use super::{
     ActiveIsland, ActiveIslandStack, CleanupRegistry, NON_STRING_PANIC_MESSAGE, PANIC_DOM_ATTR,
     PANIC_DOM_ATTR_VALUE, PANIC_EVENT_NAME, PANIC_SOURCE_DOM_ATTR, PanicDispatchPlan,
     PanicEnterStatus, PanicGate, PanicTargetMeta, WebPanicInfo, resolve_panic_dispatch,
-    should_defer_fatal_teardown,
+    should_defer_fatal_teardown, should_redraw_after_recovered_panic,
 };
 
 #[test]
@@ -324,6 +324,13 @@ fn should_defer_fatal_teardown_and_recovery_scope_guards_track_nesting_and_unwin
     assert!(!should_defer_fatal_teardown(false, true));
     assert!(!should_defer_fatal_teardown(true, false));
     assert!(should_defer_fatal_teardown(true, true));
+
+    // Only schedule a fallback redraw on the first caught panic for a previously healthy island;
+    // suppress further redraws when already panicked or marked repeat to prevent infinite loops.
+    assert!(should_redraw_after_recovered_panic(false, false));
+    assert!(!should_redraw_after_recovered_panic(false, true));
+    assert!(!should_redraw_after_recovered_panic(true, false));
+    assert!(!should_redraw_after_recovered_panic(true, true));
 
     assert!(!in_recovery_scope());
     {

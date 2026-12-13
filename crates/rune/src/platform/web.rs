@@ -581,8 +581,11 @@ fn after(delay: Duration, f: impl FnOnce() + 'static) {
         return;
     };
     let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
-    let cb_slot = Rc::clone(&cleanup_slot);
+    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
+    let f = std::panic::AssertUnwindSafe(f);
     let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+        let std::panic::AssertUnwindSafe(f) = f;
         let _ = cb_slot.borrow_mut().take();
         if !panic_hook::is_panicked() {
             f();
@@ -605,20 +608,39 @@ async fn yield_turn() {
     sleep_turn(Duration::ZERO).await;
 }
 
-/// Waits `delay` on the browser's timer queue before resuming the async task.
+/// Waits `delay` on the browser's timer queue before resuming the async task, cancelling its
+/// timer automatically on fatal panic or `rune::web::shutdown()`.
 async fn sleep_turn(delay: Duration) {
+    if panic_hook::is_panicked() {
+        return;
+    }
     let ms = delay.as_millis().min(i32::MAX as u128) as i32;
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         let Some(window) = web_sys::window() else {
             resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             return;
         };
-        let done = resolve.clone();
+        let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+        let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
+        let done = std::panic::AssertUnwindSafe(resolve.clone());
         let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-            done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+            let std::panic::AssertUnwindSafe(done) = done;
+            let _ = cb_slot.borrow_mut().take();
+            if !panic_hook::is_panicked() {
+                done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            }
         });
-        if window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms).is_err() {
-            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+        match window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms) {
+            Ok(timer_id) => {
+                let cleanup_win = window.clone();
+                *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
+                    cleanup_win.clear_timeout_with_handle(timer_id);
+                }));
+            }
+            Err(_) => {
+                resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            }
         }
     });
     wasm_bindgen_futures::JsFuture::from(promise).await.ok();

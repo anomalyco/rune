@@ -277,6 +277,20 @@ pub(crate) const fn should_defer_fatal_teardown(
     unwind_enabled && in_recovery_scope
 }
 
+/// Whether an island that just caught a panic inside a recovery scope should schedule a follow-up
+/// redraw to display its fallback UI.
+///
+/// Suppresses redraw scheduling when the island was already panicked before the failing turn or
+/// latched as a repeat panic so a persistently failing fallback or post-frame hook cannot spin in
+/// an infinite recovery loop.
+#[inline]
+pub(crate) const fn should_redraw_after_recovered_panic(
+    was_panicked_before: bool,
+    is_repeat_after: bool,
+) -> bool {
+    !was_panicked_before && !is_repeat_after
+}
+
 struct CleanupEntry {
     id: u64,
     dispose: Box<dyn FnOnce()>,
@@ -472,8 +486,8 @@ pub(crate) fn step_panic_teardown(
         (PanicTeardownState::Live, PanicTeardownEvent::Enter) => {
             *state = PanicTeardownState::TearingDown;
             let mut effects = Effects::none();
-            effects.push(PanicTeardownEffect::MarkAndDispatch);
             effects.push(PanicTeardownEffect::RunCleanupHooks);
+            effects.push(PanicTeardownEffect::MarkAndDispatch);
             effects.push(PanicTeardownEffect::InvokeChainedHook);
             effects.push(PanicTeardownEffect::InvokeAppOnPanicAndDrop);
             effects

@@ -39,9 +39,10 @@ impl ResizeRedraw {
 
     pub(super) fn resized(&self) {
         if self.step(web_math::ResizeRedrawEvent::Resized) != Some(web_math::ResizeRedrawEffect::QueueMicrotask) { return; }
-        let proxy = self.proxy.clone();
+        let proxy = std::panic::AssertUnwindSafe(self.proxy.clone());
         let event = self.event;
         let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let std::panic::AssertUnwindSafe(proxy) = proxy;
             if !super::panic_hook::is_panicked() {
                 proxy.send_event(event).ok();
             }

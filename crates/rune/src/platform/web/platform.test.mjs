@@ -2997,3 +2997,62 @@ test('disposeAllViewports detaches active viewport listeners idempotently', () =
     doc.dispatchEvent({ type: 'visibilitychange' });
     assert.equal(events.length, 0);
 });
+
+test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers before extract runs', async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origClipItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const pendingTimers = new Map();
+    let nextTimerId = 1;
+    let cleared = 0;
+    let extractCalls = 0;
+    let checkCalls = 0;
+
+    globalThis.setTimeout = (fn) => {
+        const id = nextTimerId++;
+        pendingTimers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (pendingTimers.delete(id)) cleared += 1;
+    };
+    Object.defineProperty(globalThis, 'ClipboardItem', {
+        value: class FakeClipboardItem { constructor(items) { this.items = items; } },
+        configurable: true,
+        writable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+        value: {
+            clipboard: {
+                write() { return new Promise(() => {}); },
+            },
+        },
+        configurable: true,
+        writable: true,
+    });
+
+    try {
+        void platform.writeClipboardImage(
+            () => { extractCalls += 1; return { png: new Uint8Array([1, 2, 3]) }; },
+            () => { checkCalls += 1; return true; },
+            1024,
+        );
+        assert.equal(pendingTimers.size, 1);
+
+        platform.disposeAllClipboardWrites();
+        assert.equal(cleared, 1, 'deferred clipboard encode timer must be cancelled');
+        assert.equal(pendingTimers.size, 0);
+        // Repeated disposal is idempotent.
+        platform.disposeAllClipboardWrites();
+        assert.equal(extractCalls, 0);
+        assert.equal(checkCalls, 0);
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+        else delete globalThis.navigator;
+        if (origClipItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipItem);
+        else delete globalThis.ClipboardItem;
+    }
+});

@@ -232,19 +232,22 @@ handler and logs the panic and stack trace to `console.error`.
 On default `wasm32-unknown-unknown` (`panic = "abort"`), a panic traps the WebAssembly instance
 and stops every island sharing that module. Before the trap lands, Rune's panic hook:
 
-1. **Attributes the island.** Active-island RAII guards track which canvas's view, input handler,
-   or frame is running. `runepanic` is dispatched as a bubbling, cancelable DOM `CustomEvent` with
-   `detail: { message, location, phase, island }` directly on the panicking island's `<canvas>`
-   (which also gets `data-rune-panic-source="true"`). For panics belonging to no island—such as an
-   `AppHandle::update` closure—`detail.island` is `null` and `runepanic` dispatches on `window`
-   instead of naming the primary canvas. All stopped canvases receive `data-rune-panicked="true"`
-   (or `document.documentElement` if no canvas is mounted yet).
-2. **Disconnects all observers and listeners.** Rune runs the same idempotent teardown exposed as
-   `rune::web::shutdown()`: detaching JS input bridges, viewport and font watchers, page
-   lifecycle/location/network/dev-state listeners, WebGPU/WebGL watches, active `WasmWorker`s,
-   pending timers/rAF callbacks, and all `winit` per-canvas `ResizeObserver`,
-   `IntersectionObserver`, `MediaQueryList`, and DOM event listeners, then unconfiguring WebGPU
-   canvases and destroying owned/shared GPU devices before invoking any reachable `App::on_panic`.
+1. **Disconnects all observers and listeners first.** Before dispatching `runepanic`, Rune runs
+   the same idempotent teardown exposed as `rune::web::shutdown()`: detaching JS input bridges,
+   viewport and font watchers, deferred clipboard image timers, page lifecycle/location/network/dev-state
+   listeners, WebGPU/WebGL watches, active `WasmWorker`s, pending timers/rAF callbacks, and all
+   `winit` per-canvas `ResizeObserver`, `IntersectionObserver`, `MediaQueryList`, and DOM event
+   listeners, then unconfiguring WebGPU canvases and destroying owned/shared GPU devices. Running
+   cleanup before `runepanic` guarantees no dead callbacks remain even if a host listener calls
+   `releaseInstance()` synchronously.
+2. **Attributes the island and dispatches `runepanic`.** Active-island RAII guards track which
+   canvas's view, input handler, timer/rest hook, or frame is running. `runepanic` is dispatched
+   as a bubbling, cancelable DOM `CustomEvent` with `detail: { message, location, phase, island }`
+   directly on the panicking island's `<canvas>` (which also gets `data-rune-panic-source="true"`).
+   For panics belonging to no island—such as an `AppHandle::update` closure—`detail.island` is
+   `null` and `runepanic` dispatches on `window` instead of naming the primary canvas. All
+   stopped canvases receive `data-rune-panicked="true"` (or `document.documentElement` if no
+   canvas is mounted yet), and any reachable `App::on_panic` callback runs afterward.
 
 ```js
 window.addEventListener('runepanic', (event) => {
@@ -294,16 +297,20 @@ async function boot(ids) {
   glue = next;
 }
 
-window.addEventListener('runepanic', async () => {
-  const dead = glue;
-  glue = null;
-  dead?.releaseInstance();
-  for (const id of ['island', 'second']) {
-    const fresh = document.createElement('canvas');
-    fresh.id = id;
-    document.getElementById(id)?.replaceWith(fresh);
-  }
-  await boot(['island', 'second']);
+window.addEventListener('runepanic', () => {
+  // Defer releaseInstance() onto a microtask so the Rust panic hook finishes chained hooks and
+  // any reachable App::on_panic callback before the dead glue's module references are cleared.
+  queueMicrotask(async () => {
+    const dead = glue;
+    glue = null;
+    dead?.releaseInstance();
+    for (const id of ['island', 'second']) {
+      const fresh = document.createElement('canvas');
+      fresh.id = id;
+      document.getElementById(id)?.replaceWith(fresh);
+    }
+    await boot(['island', 'second']);
+  });
 });
 ```
 
