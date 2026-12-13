@@ -280,15 +280,9 @@ impl Scene {
                         rune::shape::Op::Stroke { .. }] = node.shape.ops.as_slice()
                     && color.a == 1.0
                 {
-                    t = el().key(format!("{key}.paper"))
-                        .absolute(0.0, 0.0)
-                        .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
-                        .origin(0.0, 0.0)
-                        .scale(scale)
-                        .size(l.size[0] + 2.0, l.size[1])
-                        .fill(*color)
-                        .transition(still(enter))
-                        .child(t.offset(0.0, 0.0).scale(1.0).transition(Transition::none()));
+                    // Give the text its own backing. A separate scaling parent
+                    // forces an offscreen affine composite as each node arrives.
+                    t = t.h(l.size[1]).fill(*color);
                 }
                 t = t.paint_order(2);
             }
