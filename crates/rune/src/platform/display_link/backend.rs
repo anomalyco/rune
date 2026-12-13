@@ -18,8 +18,9 @@ use super::callback::Callback;
 use super::timing::{cv_period_ns, nominal_period_ns, target_time};
 use crate::platform::display_link_machine::ThermalState;
 use crate::platform::promotion::{
-    CaDisplayLink, FrameRateRange, PromotionHint, ca_period_ns, current_media_time,
-    media_target_time, media_tick_age, promotion_hint_range, resolve_ca_target_secs,
+    CaDisplayLink, FrameRateRange, PromotionHint, ca_actual_interval_ns, ca_period_ns,
+    current_media_time, media_target_time, media_tick_age, promotion_hint_range,
+    resolve_ca_target_secs,
 };
 use crate::time::Instant;
 
@@ -87,8 +88,8 @@ impl NativeBackend {
     pub(super) fn stop(&mut self) {
         match self {
             Self::Ca(ca) => {
-                ca.set_desired_range(None);
                 ca.set_paused(true);
+                ca.set_desired_range(None);
             }
             Self::Cv { link, promotion } => {
                 link.stop();
@@ -252,6 +253,10 @@ pub(super) fn on_ca_tick(
     if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
+    callback.actual_period_ns.store(
+        ca_actual_interval_ns(timestamp, target_timestamp).unwrap_or(0),
+        Ordering::Relaxed,
+    );
     let media_now = current_media_time();
     let fallback_ns = callback.period_ns.load(Ordering::Relaxed);
     let target_secs = resolve_ca_target_secs(

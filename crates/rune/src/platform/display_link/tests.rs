@@ -398,3 +398,94 @@ fn pause_stopped_preserves_unclaimed_fresh_target_across_ca_coast() {
     cb.arm_active();
     assert_eq!(cb.take_target_seq(), (0, 0, None));
 }
+
+#[test]
+fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
+    use crate::platform::promotion::{FrameRateRange, ProMotionWatchdog, WATCHDOG_WEDGED_TICKS};
+
+    let cb = Callback::new(Arc::new(|| {}), host_clock_frequency());
+    let p120 = 1.0 / 120.0;
+    let p60 = 1.0 / 60.0;
+    let r120 = FrameRateRange { minimum: 80.0, maximum: 120.0, preferred: 120.0 };
+    let t0 = crate::time::now();
+    let cpu_fast = Duration::from_millis(2);
+    let mut wd = ProMotionWatchdog::new();
+
+    cb.arm_active();
+    for i in 0..u32::from(WATCHDOG_WEDGED_TICKS) {
+        let ts = 100.0 + f64::from(i) * p60;
+        on_ca_tick(&cb, ts, ts + p60, p120);
+
+        // `period_ns` stays anchored to `duration` (120 Hz / 8.33 ms) while `actual_period_ns`
+        // captures the wedged 60 Hz (16.67 ms) `targetTimestamp - timestamp` spacing.
+        let hw = Duration::from_nanos(cb.period_ns.load(Ordering::Relaxed));
+        assert!((1.0 / hw.as_secs_f64() - 120.0).abs() < 0.01);
+
+        let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("actual period recorded"));
+        assert!((1.0 / actual.as_secs_f64() - 60.0).abs() < 0.01);
+        assert_eq!(cb.take_actual_period_ns(), None, "second drain must not double-count tick");
+
+        let should_rebuild = wd.observe(
+            t0 + Duration::from_millis(u64::from(i) * 16),
+            true,
+            Some(r120),
+            hw,
+            Some(actual),
+            Some(cpu_fast),
+        );
+        assert_eq!(should_rebuild, i + 1 == u32::from(WATCHDOG_WEDGED_TICKS));
+    }
+
+    // Hard reset clears any pending actual_period_ns; first 120 Hz tick after rebuild resets backoff.
+    on_ca_tick(&cb, 200.0, 200.0 + p60, p120);
+    cb.reset();
+    assert_eq!(cb.take_actual_period_ns(), None);
+
+    cb.arm_active();
+    on_ca_tick(&cb, 201.0, 201.0 + p120, p120);
+    let hw = Duration::from_nanos(cb.period_ns.load(Ordering::Relaxed));
+    let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("healed 120 Hz tick"));
+    assert!(!wd.observe(
+        t0 + Duration::from_millis(120),
+        true,
+        Some(r120),
+        hw,
+        Some(actual),
+        Some(cpu_fast),
+    ));
+    assert_eq!(wd.backoff_step(), 0);
+    assert_eq!(wd.cooldown_until(), None);
+
+    // Invalid tick cadence yields None and resets an in-progress slow streak.
+    on_ca_tick(&cb, 202.0, 202.0 + p60, p120);
+    let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("slow tick"));
+    assert!(!wd.observe(
+        t0 + Duration::from_millis(140),
+        true,
+        Some(r120),
+        hw,
+        Some(actual),
+        Some(cpu_fast),
+    ));
+    assert_eq!(wd.slow_streak(), 1);
+    on_ca_tick(&cb, 203.0, 203.0, p120);
+    assert_eq!(cb.take_actual_period_ns(), None);
+    assert!(!wd.observe(t0 + Duration::from_millis(156), true, Some(r120), hw, None, Some(cpu_fast)));
+    assert_eq!(wd.slow_streak(), 0);
+}
+
+#[test]
+fn failed_watchdog_rebuild_promotes_wait_to_now_fallback() {
+    use super::Opportunity;
+    use super::slots::resolve_watchdog_rebuild_opportunity;
+
+    let tick = Opportunity::Tick(crate::time::now());
+    assert_eq!(resolve_watchdog_rebuild_opportunity(Opportunity::Wait, false), Opportunity::Now);
+    assert_eq!(resolve_watchdog_rebuild_opportunity(Opportunity::Wait, true), Opportunity::Wait);
+    assert_eq!(resolve_watchdog_rebuild_opportunity(tick, false), tick);
+    assert_eq!(resolve_watchdog_rebuild_opportunity(Opportunity::Now, false), Opportunity::Now);
+    assert_eq!(
+        resolve_watchdog_rebuild_opportunity(Opportunity::UrgentNow, false),
+        Opportunity::UrgentNow,
+    );
+}
