@@ -23,6 +23,8 @@ mod help_tests;
 mod layout;
 #[cfg(test)]
 mod overflow_tests;
+#[cfg(test)]
+mod saved_intrinsic_slop_tests;
 mod tab;
 #[cfg(test)]
 mod tests;
@@ -134,6 +136,8 @@ pub enum TabItemStatus {
     Unread,
     /// Something new that failed: a danger dot.
     Failed,
+    /// Recently saved: a success check in the close slot.
+    Saved,
 }
 
 /// A drop that moved tab `id` from index `from` to `to`.
@@ -197,11 +201,12 @@ pub struct TabWords {
     pub attention: &'static str,
     pub unread: &'static str,
     pub failed: &'static str,
+    pub saved: &'static str,
 }
 
 impl Default for TabWords {
     fn default() -> Self {
-        TabWords { close: "Close tab", busy: "Working", attention: "Needs attention", unread: "Unread", failed: "Failed" }
+        TabWords { close: "Close tab", busy: "Working", attention: "Needs attention", unread: "Unread", failed: "Failed", saved: "Saved" }
     }
 }
 
@@ -397,15 +402,12 @@ impl<'a, S: 'static> TabItem<'a, S> {
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }
 }
 
-fn close_handler<S: 'static>(
-    access: Option<Access<S>>,
-    close: Option<Each<S>>,
-    id: String,
-    lock: f32,
-) -> impl Fn(&mut S, &mut Tx) + 'static {
+fn close_handler<S: 'static>(access: Option<Access<S>>, close: Option<Each<S>>, id: String, lock: f32, ratio_lock: Option<f32>) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         if let Some(a) = access.as_ref().filter(|_| lock > 0.0) {
-            a(s).width_lock = Some(lock);
+            let drag = a(s);
+            drag.width_lock = Some(lock);
+            drag.set_ratio_lock(ratio_lock);
         }
         if let Some(f) = &close {
             f(s, &id, tx);
@@ -450,8 +452,8 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         })
     }
 
-    fn bind_close_button(&self, button: IconButton, id: String, lock: f32) -> IconButton {
-        button.on_press(close_handler(self.access.clone(), self.close.clone(), id, lock))
+    fn bind_close_button(&self, button: IconButton, id: String, lock: f32, ratio_lock: Option<f32>) -> IconButton {
+        button.on_press(close_handler(self.access.clone(), self.close.clone(), id, lock, ratio_lock))
     }
 
     fn bind_tab(&self, mut slot: El, ctx: TabBindCtx<'_>) -> El {
@@ -459,7 +461,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         let (select_early, active) = (ctx.select_early, ctx.active);
         let reveal = (ctx.scroll_key.to_owned(), format!("t-{}", ctx.id));
         if let Some(close) = self.close.clone().filter(|_| ctx.closable) {
-            slot = slot.on_middle_press(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock));
+            slot = slot.on_middle_press(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock, ctx.ratio_lock));
         }
         if access.is_some() || self.hover.is_some() {
             let (id, hover, access) = (ctx.id.to_owned(), self.hover.clone(), access.clone());
@@ -478,6 +480,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         if ctx.window_drag {
             return slot.window_drag();
         }
+        if let Some(slop) = ctx.click_slop { slot = slot.click_slop(slop); }
         {
             let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
             slot = slot.on_press(move |s: &mut S, tx: &mut Tx| {
@@ -548,6 +551,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 press(s, &id, tx);
             });
         }
+        if let Some(slop) = ctx.click_slop { header = header.click_slop(slop); }
         let Some(access) = access else { return header };
         let (reorder, tear, tear_move) = (self.group_reorder.clone(), self.group_tear_out.clone(), self.group_tear_move.clone());
         let target = group::GroupDragTarget { lane: ctx.lane, vertical: ctx.vertical, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
@@ -656,6 +660,12 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     }
     /// A tab's height (default 28).
     pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = Some(points.max(1.0)); self }
+    /// Pointer travel (points) before a tab or group drag starts (default `4.0`), also forwarded
+    /// as [`El::click_slop`] on tabs and group headers. Negative and non-finite values clamp to `0.0`.
+    pub fn drag_threshold(mut self, points: f32) -> Self {
+        self.core.drag_threshold = Some(if points.is_finite() && points > 0.0 { points } else { 0.0 });
+        self
+    }
     /// The strip's gestures, kept in the app's state; `access` finds them there. Without it the
     /// tabs select and close but don't drag, and closing doesn't lock their width.
     pub fn drag_state(mut self, state: &TabDragState, access: impl for<'s> Fn(&'s mut S) -> &'s mut TabDragState + 'static) -> Self {
@@ -673,6 +683,10 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// The overflow policy (default [`TabOverflow::HORIZONTAL_DEFAULT`] or
         /// [`TabOverflow::VERTICAL_DEFAULT`]).
         [some] overflow(policy: TabOverflow) => core.overflow;
+        /// Sizes unpinned horizontal [`TabOverflow::ShrinkThenScroll`] tabs to their intrinsic
+        /// title width (clamped to `[min_width, max_width]`), shrinking proportionally by excess
+        /// above `min_width` before scrolling (default `false`, equal-width shares).
+        [set] intrinsic_widths(enabled: bool) => core.intrinsic_widths;
         /// Narrowest horizontal tab at large text in points at text scale 1 (default `Some(TabOverflow::TITLE_FLOOR)`). `None` disables the floor.
         [set] title_floor(points: Option<f32>) => core.title_floor;
         /// Whether a horizontal strip overlays [`ScrollOverflow`](crate::ScrollOverflow) paging chevrons when overflowing (default `true`).

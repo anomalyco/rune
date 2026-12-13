@@ -163,3 +163,28 @@ fn edges_empty_single_zero_height_negative_cancel_and_huge_dy() {
     huge.follow(1, 1000, 0.0, -1e9, 24.0);
     assert_eq!(huge.target(), Some(0));
 }
+
+#[test]
+fn drag_threshold_customizes_slop_and_clamps_invalid_values() {
+    let mut r = Reorder::new().gap(2.0).drag_threshold(6.0);
+    r.follow(0, 3, 0.0, 5.5, 24.0);
+    assert_eq!(r.dragging(), None, "inside custom 6 pt threshold stays pressed");
+    r.follow(0, 3, 0.0, 6.0, 24.0);
+    assert_eq!(r.dragging(), Some(0), "at 6 pt threshold starts dragging");
+    assert_eq!(r.click_slop(), Some(6.0));
+
+    let mut tight = Reorder::new().gap(2.0).drag_threshold(2.0);
+    tight.follow(0, 3, 0.0, 2.0, 24.0);
+    assert_eq!(tight.dragging(), Some(0));
+
+    for raw in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+        let mut clamped = Reorder::new().gap(2.0).drag_threshold(raw);
+        assert_eq!(clamped.click_slop(), Some(0.0));
+        clamped.follow(0, 3, 0.0, 0.0, 24.0);
+        assert_eq!(clamped.dragging(), None, "zero travel never starts dragging");
+        clamped.follow(0, 3, 0.0, 0.5, 24.0);
+        assert_eq!(clamped.dragging(), Some(0));
+    }
+
+    assert_eq!(Reorder::default().click_slop(), None);
+}

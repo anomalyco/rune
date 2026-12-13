@@ -12,6 +12,7 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::NeedsAttention), "Needs attention");
     assert_eq!(label(Label::Unread), "Unread");
     assert_eq!(label(Label::Failed), "Failed");
+    assert_eq!(label(Label::Saved), "Saved");
     assert_eq!(label(Label::Loading), "Loading");
     assert_eq!(label(Label::Search(None)), "Search");
     assert_eq!(label(Label::Search(Some(""))), "Search");
@@ -43,6 +44,7 @@ fn kit_label_defaults_and_overrides() {
         Label::NeedsAttention => Some("Aufmerksamkeit erforderlich".into()),
         Label::Unread => Some("Ungelesen".into()),
         Label::Failed => Some("Fehlgeschlagen".into()),
+        Label::Saved => Some("Gespeichert".into()),
         Label::Loading => Some("Wird geladen".into()),
         Label::Search(None) => Some("Suchen".into()),
         Label::Search(Some(name)) => Some(format!("{name} durchsuchen")),
@@ -67,6 +69,7 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::NeedsAttention), "Aufmerksamkeit erforderlich");
     assert_eq!(label(Label::Unread), "Ungelesen");
     assert_eq!(label(Label::Failed), "Fehlgeschlagen");
+    assert_eq!(label(Label::Saved), "Gespeichert");
     assert_eq!(label(Label::Loading), "Wird geladen");
     assert_eq!(label(Label::Search(None)), "Suchen");
     assert_eq!(label(Label::Search(Some("Modelle"))), "Modelle durchsuchen");

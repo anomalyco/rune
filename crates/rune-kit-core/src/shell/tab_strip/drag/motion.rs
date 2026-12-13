@@ -3,7 +3,7 @@
 use super::super::group::GroupLane;
 use super::{
     ActiveDrag, DropState, Gesture, GroupDragActive, GroupReorderRelease, GroupTearOutRelease, Lane, Lifted, Release,
-    SLOP, TabDragMode, TabDragState,
+    TabDragMode, TabDragState,
 };
 
 impl TabDragState {
@@ -27,7 +27,8 @@ impl TabDragState {
         }
         let reordering = torn || self.reordering();
         // dnd-kit's Distance constraint measures the travel either way.
-        if !reordering && along.hypot(across) < SLOP {
+        let dist = along.hypot(across);
+        if !reordering && (dist < grab.slop || dist == 0.0) {
             return false;
         }
         let (to, delta) = lane.resolve(along);
@@ -63,7 +64,8 @@ impl TabDragState {
             return true;
         }
         let reordering = torn || self.reordering();
-        if !reordering && along.hypot(across) < SLOP {
+        let dist = along.hypot(across);
+        if !reordering && (dist < grab.slop || dist == 0.0) {
             return false;
         }
         let (to_unit, delta, to, to_group) = lane.resolve(along);
