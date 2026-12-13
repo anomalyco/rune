@@ -786,6 +786,23 @@ pub(crate) fn parked_virtuals(key: crate::runtime::memo_reuse::ParkedKey) -> Opt
     SCOPES.with_borrow(|scopes| scopes.last().and_then(|s| s.cache.parked.virtuals_for(key)))
 }
 
+pub(crate) fn reads_heap_bytes(r: &Reads) -> usize {
+    use reads::Read;
+    let mut b = r.cx.capacity().saturating_mul(std::mem::size_of::<Read>())
+        .saturating_add(r.states.capacity().saturating_mul(std::mem::size_of::<(u64, u64)>()))
+        .saturating_add(r.deps.capacity().saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>()))
+        .saturating_add(r.deferred.capacity().saturating_mul(std::mem::size_of::<deferred::Deferred>()));
+    for read in &r.cx {
+        b = b.saturating_add(match read {
+            Read::Caret(k, _) | Read::Layout(k, _) | Read::LayoutWith(k, _, _) | Read::AnchorPlacement(k, _) => k.capacity(),
+            Read::FieldSelection(k, s) => k.capacity().saturating_add(s.len().saturating_mul(std::mem::size_of::<[f32; 4]>())),
+            Read::Selection(s) => s.len().saturating_mul(std::mem::size_of::<[f32; 4]>()),
+            _ => 0,
+        });
+    }
+    b
+}
+
 /// Marks the memos `virtual_rows` rows tagged `tags` built as used this pass, with the memos
 /// built inside them: a list kept whole builds none of its rows, and they stay for when it does.
 pub(crate) fn keep_rows(tags: impl Iterator<Item = u64>) {

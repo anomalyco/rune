@@ -270,6 +270,7 @@ pub(in crate::runtime::commit::memo_reuse) fn try_splice_parked_memo(
         nodes,
         ctx,
     );
+    deck.note_spliced(core.key);
     #[cfg(test)]
     deck.splices.set(deck.splices.get() + 1);
     Some(nodes[new_start].taffy)
@@ -327,6 +328,7 @@ pub(in crate::runtime::commit::memo_reuse) fn try_splice_parked_list(
         nodes,
         ctx,
     );
+    deck.note_spliced(core.key);
     #[cfg(test)]
     deck.splices.set(deck.splices.get() + 1);
     Some(nodes[new_start].taffy)
@@ -409,6 +411,7 @@ pub(in crate::runtime::commit::memo_reuse) fn try_splice_parked_sibling_range(
             taffy.push_child(nodes[new_start + k].taffy);
         }
     }
+    deck.note_spliced(core.key);
     #[cfg(test)]
     deck.splices.set(deck.splices.get() + 1);
     true

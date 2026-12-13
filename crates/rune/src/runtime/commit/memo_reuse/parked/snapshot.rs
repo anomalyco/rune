@@ -228,6 +228,10 @@ fn try_reuse_live_core(
         let v = virtuals.get(vm.path.as_ref())?;
         if !v.indexed
             || v.mounted.as_ref() != Some(&vm.mounted)
+            || !v
+                .mounted_indices()
+                .map(|i| v.keys[i].as_str())
+                .eq(vm.mounted_keys.iter().map(AsRef::as_ref))
             || v.measured_env() != Some(vm.measured_env)
             || v.has_deferred_overscan_fill()
             || v.reveal_selected.is_some()
@@ -390,6 +394,38 @@ fn validate_flat_slice(
     true
 }
 
+/// Collects the direct child row keys mounted under `slice[list_rel]` in preorder and verifies
+/// exact 1-to-1 identity with `v.mounted_indices()`.
+fn collect_mounted_row_keys(
+    slice: &[Node],
+    flat_start: usize,
+    list_rel: usize,
+    v: &crate::el::virtual_list::VirtualList,
+) -> Option<Box<[Box<str>]>> {
+    let list_abs = flat_start + list_rel;
+    let mut expected = v.mounted_indices();
+    let mut keys = Vec::new();
+    let mut cur = list_rel + 1;
+    while cur < slice.len() && slice[cur].parent().is_some_and(|p| p >= list_abs) {
+        if slice[cur].parent() != Some(list_abs) {
+            return None;
+        }
+        let row_i = expected.next()?;
+        let row_key = slice[cur].key.as_deref()?;
+        if row_key != v.keys[row_i].as_str() {
+            return None;
+        }
+        keys.push(row_key.into());
+        let cur_abs = flat_start + cur;
+        let mut row_end = cur + 1;
+        while row_end < slice.len() && slice[row_end].parent().is_some_and(|p| p >= cur_abs) {
+            row_end += 1;
+        }
+        cur = row_end;
+    }
+    expected.next().is_none().then(|| keys.into_boxed_slice())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_parked_subtree(
     key: ParkedKey,
@@ -398,7 +434,6 @@ fn build_parked_subtree(
     tables: &types::NodeTables,
     taffy: &mut LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    text: &TextSystem,
     outgoing_epoch: u64,
     nested_flats: Box<[NestedFlat]>,
     max_bytes: usize,
@@ -418,7 +453,6 @@ fn build_parked_subtree(
     #[cfg(not(feature = "baseline-taffy"))]
     let mut snap_slots = Vec::with_capacity(len);
     let mut snap_locals = Vec::with_capacity(len);
-    let mut snap_text_keys: Vec<(u32, u64)> = Vec::new();
 
     for (k, old) in slice.iter().enumerate() {
         let rel_parent = match old.parent() {
@@ -445,13 +479,6 @@ fn build_parked_subtree(
         }
         snap_locals.push(old.local);
 
-        if old.has_text()
-            && let Some(crate::text::TextLayout::Single(l)) = old.text_layout()
-            && let Some(lid) = text.layout_id(l)
-        {
-            snap_text_keys.push((k as u32, lid));
-        }
-
         if old.cold.get().and_then(|c| c.pixel_aspect).is_some() {
             has_pixel_aspect = true;
         }
@@ -461,17 +488,14 @@ fn build_parked_subtree(
         if old.virtual_list() {
             let v = virtuals.get(old.path.as_str())?;
             let mounted = v.mounted.clone()?;
+            let mounted_keys = collect_mounted_row_keys(slice, flat.start, k, v)?;
             let measured_env = v.measured_env()?;
             parked_virtuals.push(ParkedVirtualMeta {
-                path: old.path.as_str().into(),
-                mounted,
+                path: old.path.as_str().into(), mounted, mounted_keys,
                 row_reads: v.row_reads.clone(),
                 group_path: v.selection.scope.group_path.as_deref().map(Into::into),
-                scroll_path: v.scroll_path.as_str().into(),
-                horizontal: v.horizontal,
-                grid_cols: v.grid_cols,
-                measured_env,
-                selection_scope: v.selection.scope.clone(),
+                scroll_path: v.scroll_path.as_str().into(), horizontal: v.horizontal,
+                grid_cols: v.grid_cols, measured_env, selection_scope: v.selection.scope.clone(),
             });
         }
 
@@ -492,8 +516,8 @@ fn build_parked_subtree(
         n.set_elided(None);
         n.clear_run_layout();
         n.clear_tabular_layout();
-        // Drop `TextLayout` handles on park while keeping Taffy `CompactCache` + `LayoutId` keys
-        // so warm splices hit `TextSystem::layouts` in O(1) with zero `Rc::strong_count > 1` pinning.
+        // Drop `TextLayout` handles on park while keeping Taffy `CompactCache` + `TextSpec`'s
+        // cached `shape_key` so warm splices re-link from `TextSystem::layouts` without pinning `Rc`.
         if n.has_text() {
             n.set_text_layout(None);
             n.set_text_epoch(0);
@@ -526,13 +550,11 @@ fn build_parked_subtree(
     let layout_snap = Some(ParkedLayoutSnap {
         slots: snap_slots.into_boxed_slice(),
         locals: snap_locals.into_boxed_slice(),
-        text_keys: snap_text_keys.into_boxed_slice(),
     });
     #[cfg(feature = "baseline-taffy")]
     let layout_snap = Some(ParkedLayoutSnap {
         slots: Box::new([]),
         locals: snap_locals.into_boxed_slice(),
-        text_keys: snap_text_keys.into_boxed_slice(),
     });
 
     let mut child_ends = Vec::with_capacity(len);
@@ -553,27 +575,16 @@ fn build_parked_subtree(
         }
     }
 
-    let virtuals_bytes: usize = parked_virtuals
-        .iter()
-        .map(ParkedVirtualMeta::estimated_bytes)
-        .sum();
-    let snap_bytes = layout_snap
-        .as_ref()
-        .map_or(0, ParkedLayoutSnap::estimated_bytes);
+    let virtuals_bytes: usize = parked_virtuals.iter().map(ParkedVirtualMeta::estimated_bytes).sum();
+    let snap_bytes = layout_snap.as_ref().map_or(0, ParkedLayoutSnap::estimated_bytes);
     let estimated_bytes = size_of::<ParkedFlatCore>()
         .saturating_add(estimate_nodes_backing_bytes(&nodes))
-        .saturating_add(nodes.len().saturating_mul(size_of::<Node>()))
-        .saturating_add(styles.len().saturating_mul(size_of::<CompactStyle>()))
+        .saturating_add(nodes.len().saturating_mul(size_of::<Node>() + size_of::<CompactStyle>() + size_of::<u32>()))
         .saturating_add(snap_bytes)
         .saturating_add(measures.len().saturating_mul(size_of::<(u32, u64)>()))
-        .saturating_add(child_ends.len().saturating_mul(size_of::<u32>()))
         .saturating_add(children.len().saturating_mul(size_of::<u32>()))
         .saturating_add(motions.len().saturating_mul(size_of::<(u32, Spring)>()))
-        .saturating_add(
-            hover_withins
-                .len()
-                .saturating_mul(size_of::<(u32, (Anim, Anim))>()),
-        )
+        .saturating_add(hover_withins.len().saturating_mul(size_of::<(u32, (Anim, Anim))>()))
         .saturating_add(nested_flats.len().saturating_mul(size_of::<NestedFlat>()))
         .saturating_add(virtuals_bytes);
     if estimated_bytes > max_bytes {
@@ -582,25 +593,13 @@ fn build_parked_subtree(
 
     #[allow(clippy::arc_with_non_send_sync)]
     let core = Arc::new(ParkedFlatCore {
-        key,
-        root_id: flat.root_id,
-        inherited: flat.inherited,
-        hover_within: flat.hover_within,
-        text_epoch: outgoing_epoch,
-        scale_bits: flat.inherited.scale_bits,
-        has_pixel_aspect,
-        has_pixels,
-        nodes: nodes.into_boxed_slice(),
-        styles: styles.into_boxed_slice(),
-        layout_snap,
-        measures: measures.into_boxed_slice(),
-        child_ends: child_ends.into_boxed_slice(),
-        children: children.into_boxed_slice(),
-        motions: motions.into_boxed_slice(),
-        hover_withins: hover_withins.into_boxed_slice(),
-        nested_flats,
-        virtuals: Arc::from(parked_virtuals),
-        estimated_bytes,
+        key, root_id: flat.root_id, inherited: flat.inherited, hover_within: flat.hover_within,
+        text_epoch: outgoing_epoch, scale_bits: flat.inherited.scale_bits, has_pixel_aspect, has_pixels,
+        nodes: nodes.into_boxed_slice(), styles: styles.into_boxed_slice(), layout_snap,
+        measures: measures.into_boxed_slice(), child_ends: child_ends.into_boxed_slice(),
+        children: children.into_boxed_slice(), motions: motions.into_boxed_slice(),
+        hover_withins: hover_withins.into_boxed_slice(), nested_flats,
+        virtuals: Arc::from(parked_virtuals), estimated_bytes,
     });
     Some(ParkedFlatSubtree::new_pending(core))
 }
@@ -620,7 +619,6 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     taffy: &mut LayoutEngine,
     pending: &[PendingFlat],
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    text: &TextSystem,
     incoming_text_epoch: u64,
     commit_seq: u64,
 ) {
@@ -773,7 +771,6 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             tables,
             taffy,
             virtuals,
-            text,
             outgoing_epoch,
             nested,
             max_bytes.saturating_sub(staged_bytes),

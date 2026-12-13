@@ -370,28 +370,26 @@ impl LayoutStore {
             let was_mutated = slot.has_mutated();
             let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
             let mut inset_bits = slot.child_len_and_flags & INSET_MODE_MASK;
-            let dirty = if let Some(w) = warm.filter(|_| !children_dirty) {
-                if !style_changed && !kids_changed && !measure_changed && !slot.cache.is_empty() {
-                    false
-                } else if !w.cache.is_empty() {
-                    if slot.cache_overflow != NO_OVERFLOW {
-                        self.cache_overflows.release(&mut slot.cache_overflow);
-                    }
-                    slot.cache = w.cache;
-                    slot.box_rect = w.box_rect;
-                    inset_bits = apply_parked_inset(
-                        s,
-                        &slot.style,
-                        slot.inset_mode(),
-                        w.inset,
-                        &mut self.resolved_insets,
-                    );
-                    false
-                } else {
-                    slot.cache
-                        .clear(&mut slot.cache_overflow, &mut self.cache_overflows);
-                    true
+            let dirty = if let Some(w) = warm.filter(|_| !children_dirty && !w.cache.is_empty()) {
+                // Always overwrite the slot's cache, box_rect, and inset from the parked snapshot
+                // so an intervening view that reused this key under different parent padding/gaps
+                // cannot leave stale child geometry beneath a warm parked parent cache.
+                if slot.cache_overflow != NO_OVERFLOW {
+                    self.cache_overflows.release(&mut slot.cache_overflow);
                 }
+                if !self.grid_infos.is_empty() {
+                    self.grid_infos.remove(&(s as u64));
+                }
+                slot.cache = w.cache;
+                slot.box_rect = w.box_rect;
+                inset_bits = apply_parked_inset(
+                    s,
+                    &slot.style,
+                    slot.inset_mode(),
+                    w.inset,
+                    &mut self.resolved_insets,
+                );
+                false
             } else {
                 slot.cache
                     .clear(&mut slot.cache_overflow, &mut self.cache_overflows);

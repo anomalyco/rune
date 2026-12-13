@@ -13,7 +13,9 @@ impl crate::memo::MemoCache {
         mut reused: Vec<ReusedSpan>,
     ) {
         self.present_len = present_len;
+        self.parked.clear_pending_targets();
         let Some(mut pending) = pending else {
+            self.parked.clear_live_cores();
             reused.clear();
             self.reused_scratch = reused;
             return;
@@ -91,6 +93,7 @@ impl crate::memo::MemoCache {
                 hover_within: p.hover_within,
                 flags: FlattenedMemo::slice_flags(slice),
             };
+            self.parked.note_pending_target(p.target);
             match p.target {
                 FlatTarget::Memo(id) => {
                     self.flattened.insert(id, flat);
@@ -113,6 +116,7 @@ impl crate::memo::MemoCache {
     pub(crate) fn commit_parked(&mut self, is_rebuild: bool, now_s: f64) {
         self.park_staging_commit = None;
         self.parked.remove_live(
+            is_rebuild,
             &self.flattened,
             &self.flattened_lists,
             &self.flattened_siblings,

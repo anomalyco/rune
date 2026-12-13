@@ -623,6 +623,7 @@ fn probe_parked_list(
 ) -> Result<ParkedProbe, Option<super::Window>> {
     if m.virtuals.contains_key(list_path)
         || m.windowed.contains_key(list_path)
+        || list_el.cold.focus.reveal_selected
         || m.scroll_requests.owns(&meta.scroll_path)
         || m.scroll_requests.owns_anchor(&meta.scroll_path)
         || meta.group_path.as_deref() != list_group
@@ -654,6 +655,9 @@ fn probe_parked_list(
     };
     v.select_with(list_offset, list_pinned, crate::el::virtual_list::SelectBudget::None, m.committing);
     let ok = crate::el::virtual_list::Mounted::of(v) == meta.mounted
+        && v.mounted_indices()
+            .map(|i| v.keys[i].as_str())
+            .eq(meta.mounted_keys.iter().map(AsRef::as_ref))
         && !v.has_deferred_overscan_fill()
         && !has_offscreen_focus(v, list_path, m.focused)
         && !has_offscreen_pin(v);

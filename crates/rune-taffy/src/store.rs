@@ -1040,4 +1040,128 @@ mod store_tests {
         assert_eq!(store.box_layout(parked_nodes[1].1), cold.box_layout(c11));
         assert_eq!(store.box_layout(parked_nodes[2].1), cold.box_layout(c12));
     }
+
+    #[test]
+    fn splice_parked_subtree_overwrites_intervening_view_geometry_on_existing_slots() {
+        use super::SlotId;
+        use taffy::geometry::Size;
+        use taffy::style::{AvailableSpace, Dimension, FlexDirection};
+        use taffy::tree::LayoutOutput;
+        use crate::style::CompactStyle;
+
+        let mut root_st = CompactStyle::default();
+        root_st.set_flex_direction(FlexDirection::Column);
+        root_st.set_width(Dimension::percent(1.0));
+        root_st.set_height(Dimension::percent(1.0));
+
+        let mut panel_a = CompactStyle::default();
+        panel_a.set_flex_direction(FlexDirection::Column);
+        panel_a.set_width(Dimension::percent(1.0));
+        panel_a.set_padding_all(8.0);
+
+        let mut panel_b = CompactStyle::default();
+        panel_b.set_flex_direction(FlexDirection::Column);
+        panel_b.set_width(Dimension::percent(1.0));
+        panel_b.set_padding_all(24.0);
+
+        let mut leaf_st = CompactStyle::default();
+        leaf_st.set_width(Dimension::percent(1.0));
+
+        let measure_fn = |input: taffy::tree::LayoutInput, _: Option<usize>, _: &CompactStyle| {
+            let w = input
+                .known_dimensions
+                .width
+                .or(match input.available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                })
+                .unwrap_or(200.0);
+            LayoutOutput::from_outer_size(Size { width: w, height: 24.0 })
+        };
+        let room = Size {
+            width: AvailableSpace::Definite(300.0),
+            height: AvailableSpace::Definite(200.0),
+        };
+
+        // Commit 1: panel_a (padding 8) -> [leaf 11, leaf 12].
+        let mut store = LayoutStore::new();
+        store.begin_commit();
+        let m11 = store.begin_children();
+        let (s11, _) = store.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
+        let m12 = store.begin_children();
+        let (s12, _) = store.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
+        let m10 = store.begin_children();
+        store.push_child(s11);
+        store.push_child(s12);
+        let (s10, _) = store.sync_node(10, 1, panel_a.clone(), None, false, m10, true);
+        let m1 = store.begin_children();
+        store.push_child(s10);
+        let (mut root, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
+        store.end_commit(&mut root, |_, _| {});
+        store.compute_layout(root, room, measure_fn);
+        let orig_l11 = store.box_layout(s11);
+        let orig_l12 = store.box_layout(s12);
+        assert_eq!(orig_l11.x, 8.0);
+        assert_eq!(orig_l11.w, 284.0);
+
+        // Snapshot panel_a + [11, 12] right before Commit 2 mounts panel_b (padding 24) reusing
+        // the exact same child keys 11 and 12.
+        let snap = [
+            store.snapshot_parked_slot(s10),
+            store.snapshot_parked_slot(s11),
+            store.snapshot_parked_slot(s12),
+        ];
+
+        store.begin_commit();
+        let m11 = store.begin_children();
+        let (b11, d11) = store.sync_node(11, 2, leaf_st.clone(), Some(101), false, m11, false);
+        let m12 = store.begin_children();
+        let (b12, d12) = store.sync_node(12, 3, leaf_st.clone(), Some(102), false, m12, false);
+        let m20 = store.begin_children();
+        store.push_child(b11);
+        store.push_child(b12);
+        let (s20, _) = store.sync_node(20, 1, panel_b, None, false, m20, d11 || d12);
+        let m1 = store.begin_children();
+        store.push_child(s20);
+        let (mut root2, _) = store.sync_node(1, 0, root_st.clone(), None, false, m1, true);
+        store.end_commit(&mut root2, |_, _| {});
+        store.compute_layout(root2, room, measure_fn);
+        assert_eq!(store.box_layout(b11).x, 24.0);
+        assert_eq!(store.box_layout(b11).w, 252.0);
+
+        // Commit 3: splice parked panel_a -> [11, 12] back while keys 11 and 12 still exist live
+        // in `by_key` from panel_b at x=24, w=252. Must restore exact panel_a geometry (x=8, w=284).
+        store.begin_commit();
+        let mut parked_nodes = [(10u64, SlotId(0)), (11u64, SlotId(0)), (12u64, SlotId(0))];
+        let styles = [panel_a, leaf_st.clone(), leaf_st];
+        let measures = [(1u32, 101u64), (2u32, 102u64)];
+        let child_ends = [2u32, 2u32, 2u32];
+        let children = [1u32, 2u32];
+        let (sp_root, sp_dirty) = store.splice_parked_subtree(
+            &mut parked_nodes,
+            1,
+            &styles,
+            &measures,
+            &child_ends,
+            &children,
+            Some(&snap),
+            |n| n.0,
+            |n| n.1,
+            |n, s| n.1 = s,
+        );
+        assert!(!sp_dirty);
+        let m1 = store.begin_children();
+        store.push_child(sp_root);
+        let (mut root3, _) = store.sync_node(1, 0, root_st, None, false, m1, true);
+        store.end_commit(&mut root3, |_, _| {});
+
+        let mut leaf_calls = 0usize;
+        store.compute_layout(root3, room, |inp, ctx, st| {
+            leaf_calls += 1;
+            measure_fn(inp, ctx, st)
+        });
+        assert_eq!(leaf_calls, 0);
+        assert_eq!(store.box_layout(parked_nodes[1].1), orig_l11);
+        assert_eq!(store.box_layout(parked_nodes[2].1), orig_l12);
+    }
 }

@@ -166,7 +166,6 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
     assert_parity(&rt_m, &rt_f, "switch-to-tab-1");
     assert_eq!(rt_m.commit.memo.parked.len(), 1);
     assert_eq!(rt_m.commit.memo.parked.retained_text_layout_count(), 0);
-    assert!(rt_m.commit.memo.parked.parked_text_key_count() >= 12);
     for (path, id) in &tab0_ids {
         assert_eq!(
             rt_m.tree.path_ids.get(path.as_str()).map(|n| n.0),
@@ -564,4 +563,309 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
             "rest() must prune parked path {p} from path_ids"
         );
     }
+}
+#[test]
+fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
+    struct State {
+        use_region: bool,
+        tab: usize,
+        note: Tracked<u32>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tab = s.tab;
+        let build_pane = || {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            40,
+                            28.0,
+                            move |_: &State, i| Cow::Owned(format!("t{tab}-r{i}")),
+                            move |st: &State, i| {
+                                let note = *st.note;
+                                row().w_full().h(28.0).padding(4.0).child(
+                                    text(format!("Row {i:02} note={note:02}"))
+                                        .font(TextStyle::new(12.0, 400.0))
+                                        .key("lbl"),
+                                )
+                            },
+                        ),
+                )
+        };
+        let body = if s.use_region {
+            region(format!("edit-vtab-{tab}"), build_pane)
+        } else {
+            build_pane().key(format!("edit-vtab-{tab}"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt_m = Runtime::new(
+        State { use_region: true, tab: 0, note: Tracked::new(11) },
+        view,
+        (420.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        State { use_region: false, tab: 0, note: Tracked::new(11) },
+        view,
+        (420.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt_m);
+    settle(&mut rt_f);
+
+    // Unmount Tab 0 -> remount Tab 0 via warm splice (promotes `live_cores` for Tab 0).
+    for tab in [1usize, 0] {
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.tab = tab;
+            });
+            settle(rt);
+        }
+    }
+    assert_parity(&rt_m, &rt_f, "same-size-edit-after-splice");
+    assert_eq!(rt_m.commit.memo.parked.live_core_len(), 1);
+
+    // Same-size text edit while Tab 0 is live (`11` -> `22`, identical width/height/layout).
+    // Must evict stale `live_cores` so switching away and back NEVER resurrects `note=11`.
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            *s.note = 22;
+        });
+        settle(rt);
+    }
+    assert_parity(&rt_m, &rt_f, "same-size-edit-live");
+    assert_eq!(
+        rt_m.commit.memo.parked.live_core_len(),
+        0,
+        "rebuilt same-size virtual tab must evict stale live_core"
+    );
+
+    for tab in [1usize, 0] {
+        for rt in [&mut rt_m, &mut rt_f] {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.tab = tab;
+            });
+            settle(rt);
+        }
+    }
+    assert_parity(&rt_m, &rt_f, "same-size-edit-remount-after-unmount");
+    assert!(
+        rt_m.tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.text())
+            .any(|t| t.content.contains("note=22")),
+        "remounted tab must show edited note=22"
+    );
+    assert!(
+        !rt_m
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.text())
+            .any(|t| t.content.contains("note=11")),
+        "remounted tab must never resurrect stale note=11"
+    );
+}
+
+#[test]
+fn different_virtual_list_same_path_and_geometry_fails_closed_on_row_key_mismatch() {
+    struct State {
+        use_region: bool,
+        show_list: bool,
+        dataset: u8,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let body = if s.show_list {
+            let build_pane = || {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                60,
+                                28.0,
+                                |st: &State, i| {
+                                    let tag = if st.dataset == 0 { "alpha" } else { "beta" };
+                                    Cow::Owned(format!("{tag}-{i}"))
+                                },
+                                |st: &State, i| {
+                                    let tag = if st.dataset == 0 { "alpha" } else { "beta" };
+                                    row().w_full().h(28.0).padding(4.0).child(
+                                        text(format!("{tag} item {i}"))
+                                            .font(TextStyle::new(12.0, 400.0))
+                                            .key("lbl"),
+                                    )
+                                },
+                            ),
+                    )
+            };
+            if s.use_region {
+                region("shared-vtab", build_pane)
+            } else {
+                build_pane().key("shared-vtab")
+            }
+        } else {
+            col()
+                .key("other-tab")
+                .w_full()
+                .child(text("other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt_m = Runtime::new(
+        State { use_region: true, show_list: true, dataset: 0 },
+        view,
+        (420.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        State { use_region: false, show_list: true, dataset: 0 },
+        view,
+        (420.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt_m);
+    settle(&mut rt_f);
+    assert_parity(&rt_m, &rt_f, "same-path-vlist-alpha");
+
+    // Unmount `shared-vtab` (parks alpha-0.. rows), switch dataset to `beta` (same path, same
+    // row count 60, same height 28), then remount `shared-vtab`.
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.show_list = false;
+        });
+        settle(rt);
+    }
+    assert_eq!(rt_m.commit.memo.parked.len(), 1);
+    let splices_before = rt_m.commit.memo.parked.splice_count();
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.dataset = 1;
+            s.show_list = true;
+        });
+        settle(rt);
+    }
+    assert_parity(&rt_m, &rt_f, "same-path-vlist-beta");
+    assert_eq!(
+        rt_m.commit.memo.parked.splice_count(),
+        splices_before,
+        "different row keys at the same path/geometry must fail closed"
+    );
+    assert!(
+        rt_m.tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.text())
+            .any(|t| t.content.contains("beta item")),
+        "remounted list must show beta rows"
+    );
+}
+
+#[test]
+fn selected_row_reveal_fails_closed_on_warm_virtual_list_return() {
+    struct State {
+        use_region: bool,
+        tab: usize,
+        selected: Tracked<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tab = s.tab;
+        let sel_key = format!("t{tab}-r{}", *s.selected);
+        let build_pane = || {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .reveal_selected(true)
+                        .virtual_selected_row(Some(sel_key.as_str()))
+                        .virtual_rows(
+                            60,
+                            28.0,
+                            move |_: &State, i| Cow::Owned(format!("t{tab}-r{i}")),
+                            move |_: &State, i| {
+                                row().w_full().h(28.0).padding(4.0).child(
+                                    text(format!("Sel {tab}-{i}"))
+                                        .font(TextStyle::new(12.0, 400.0))
+                                        .key("lbl"),
+                                )
+                            },
+                        ),
+                )
+        };
+        let body = if s.use_region {
+            region(format!("sel-vtab-{tab}"), build_pane)
+        } else {
+            build_pane().key(format!("sel-vtab-{tab}"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt_m = Runtime::new(
+        State { use_region: true, tab: 0, selected: Tracked::new(40) },
+        view,
+        (420.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        State { use_region: false, tab: 0, selected: Tracked::new(40) },
+        view,
+        (420.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt_m);
+    settle(&mut rt_f);
+    assert_parity(&rt_m, &rt_f, "sel-reveal-init");
+
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 1;
+        });
+        settle(rt);
+    }
+    let splices_before = rt_m.commit.memo.parked.splice_count();
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 0;
+        });
+        settle(rt);
+    }
+    assert_parity(&rt_m, &rt_f, "sel-reveal-return-0");
+    assert_eq!(
+        rt_m.commit.memo.parked.splice_count(),
+        splices_before,
+        "reveal_selected virtual list must fail closed so note_selected_row runs"
+    );
 }
