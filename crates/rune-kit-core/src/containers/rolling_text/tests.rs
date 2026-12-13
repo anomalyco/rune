@@ -223,6 +223,35 @@ fn a_delayed_or_still_reversing_wheel_does_not_start_at_cruising_speed() {
 }
 
 #[test]
+fn a_running_reel_does_not_wait_for_the_next_cascade() {
+    let spring = wheel::spring(0.36);
+    let opts = Opts { duration: 0.36, cascade: Cascade::Start, stagger: Some(0.05), ..OPTS };
+    let roll = |s| memory::plan("cascade", s, FONT, opts);
+    roll("10");
+    let first = roll("11");
+    let w = wheel_of(&first, "n0d0");
+    assert!(w.delay > 0.0);
+    paint_wheel(w, 0.0);
+    let queued = roll("20");
+    let w = wheel_of(&queued, "n0d0");
+    assert!(w.delay > 0.0, "no departure yet");
+    paint_wheel(w, 0.58);
+    let moving = roll("21");
+    let w = wheel_of(&moving, "n0d0");
+    assert_eq!(w.delay, 0.0);
+    assert!(matches!(w.curve(spring), Curve::Hermite { .. }));
+    assert_eq!(wheel_of(&roll("22"), "n0d0").delay, 0.0, "another update in the same paint");
+    paint_wheel(w, 0.84);
+    let braking = roll("15");
+    let w = wheel_of(&braking, "n0d0");
+    assert!(w.travel() > 0.0 && w.moved < 0, "new target still ahead");
+    assert_eq!(w.delay, 0.0);
+    assert_eq!(w.curve(spring), Curve::Spring(spring));
+    paint_wheel(w, 5.0);
+    assert!(wheel_of(&roll("16"), "n0d0").delay > 0.0, "depart from rest");
+}
+
+#[test]
 fn smear_tracks_the_cruise_speed_and_stays_sharp_at_a_standing_start() {
     let smear = |roll| wheel::blur_beats(roll, 0.18).1.unwrap();
     assert_eq!(smear(wheel::Roll::FromRest(7))[0].opacity, 0.0);

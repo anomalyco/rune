@@ -35,7 +35,7 @@ pub(crate) struct Wheel {
     pub delay: f32,
     /// Last painted position, in lines relative to base. Survives hidden builds.
     painted: f32,
-    /// Travel observed between retargets. The target may already be behind a coasting wheel.
+    /// Last painted movement while in flight, shared by retargets in the same frame.
     advance: f32,
     /// Extrema requested since the last painted advance, including delayed departures.
     pending: (i64, i64),
@@ -87,7 +87,10 @@ impl Wheel {
             return next;
         }
         next.painted = self.track.as_ref().and_then(Track::position).unwrap_or(self.painted);
-        next.advance = next.painted - self.painted;
+        let advance = next.painted - self.painted;
+        let advanced = advance.abs() > 1e-4;
+        if advanced { next.advance = advance; }
+        if ((self.target - self.base) as f32 - next.painted).abs() <= 0.01 { next.advance = 0.0; }
         let from = self.base + next.painted.round() as i64;
         // Skip whole unpainted revolutions, keeping enough runway for the
         // wheel to coast instead of braking at each discarded lap.
@@ -97,12 +100,14 @@ impl Wheel {
         }
         // Multiple commits can arrive before the first paint, or while waiting
         // out a cascade delay. Retire old bounds only once the reel actually moves.
-        let (lo, hi) = if next.advance.abs() > 1e-4 { (self.target, self.target) } else { self.pending };
+        let (lo, hi) = if advanced { (self.target, self.target) } else { self.pending };
         next.pending = (lo.min(target), hi.max(target));
         next.target = target;
         next.moved = target - self.target;
         next.rolls += 1;
-        next.delay = delay;
+        // A delay lets the old curve keep accelerating after we solve the new
+        // one from the painted pose. Stagger departures, never retargets.
+        next.delay = if next.advance == 0.0 { delay } else { 0.0 };
         next.track.get_or_insert_with(|| Track {
             slot: rune::Live::new([0.0; 4]),
             reel: rune::Live::new([0.0; 4]),
@@ -124,7 +129,7 @@ impl Wheel {
         // A single roll, a reversal or an almost-settled wheel keeps the
         // caller's exact spring. Only govern sustained, same-direction pulls.
         if spring.bounce == 0.0 && spring != rune::Spring::NONE
-            && self.advance.abs() > 1e-4 && self.advance * delta > 0.0
+            && self.advance * delta > 0.0 && self.moved as f32 * delta > 0.0
             && lag * delta > 0.0 && lag.abs() >= 1.5 && delta.abs() * spring.omega() > 2.0 * cruise
         {
             rune::Curve::Hermite { duration: 1.5 * delta.abs() / cruise, end_velocity: 0.0 }
