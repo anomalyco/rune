@@ -397,25 +397,23 @@ fn v1_to_v2_supervisor_options_merge_env_preserves_compiled_defaults_and_launch_
         ..SupervisorOptions::default()
     };
 
-    // 1. Empty env (v1 -> v2 handoff with zero RUNE_UPDATE_* vars): 100% compiled-in preserved.
-    let v1 = compiled.merge_env_with(|_| None);
-    assert_eq!(v1.legacy_env_prefix.as_deref(), Some("HOST_UPDATE"));
-    assert_eq!(
-        (&v1.gui_exe_names, &v1.excluded_sibling_binaries),
-        (
-            &vec!["host-gui".into()],
-            &vec!["host-cli".into(), "host-pty".into()]
-        )
-    );
-    assert_eq!(v1.warm, compiled.warm);
-    assert_eq!(
-        v1.launch_mode_env.as_deref(),
-        Some("HOST_RUNE_UPDATE_LAUNCH")
-    );
-    assert!(!v1.force_nsworkspace && !v1.warm.is_disabled_with(|_| None));
+    // 1. Unset (None) AND empty-string (Some("")) RUNE_UPDATE_* vars preserve 100% compiled-in defaults.
+    for empty_val in [None, Some(OsString::new())] {
+        let v1 = compiled.merge_env_with(|_| empty_val.clone());
+        assert_eq!(v1.legacy_env_prefix.as_deref(), Some("HOST_UPDATE"));
+        assert_eq!(v1.gui_exe_names, ["host-gui"]);
+        assert_eq!(v1.excluded_sibling_binaries, ["host-cli", "host-pty"]);
+        assert_eq!(v1.warm, compiled.warm);
+        assert_eq!(
+            v1.launch_mode_env.as_deref(),
+            Some("HOST_RUNE_UPDATE_LAUNCH")
+        );
+        assert!(!v1.force_nsworkspace && !v1.warm.is_disabled_with(|_| empty_val.clone()));
+    }
     for val in ["off", "helper-off"] {
         assert!(
-            v1.warm
+            compiled
+                .warm
                 .is_disabled_with(|k| (k == "HOST_IMAGE_PAGES").then(|| val.into()))
         );
     }

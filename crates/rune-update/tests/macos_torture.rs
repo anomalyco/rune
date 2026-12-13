@@ -767,6 +767,14 @@ fn macos_cjk_bundle_path_install_on_quit_and_ready_adoption() {
             plat_other.apply_sync().is_err(),
             "apply_sync from a distinct updates_dir must contend with BundleTx DestDirLock"
         );
+        // Unrelated sibling bundle in the exact same parent directory must NEVER contend.
+        let sibling_app = root.join("SiblingApp.app");
+        let _sibling_lock = rune_update::tx::macos::DestDirLock::acquire(&sibling_app, false)
+            .expect("distinct bundle in same parent dir must not contend on DestDirLock");
+        assert!(
+            !InstallLock::lock_path_for(&sibling_app).unwrap().exists(),
+            "sibling DestDirLock must leave zero lock dotfiles in parent dir"
+        );
     }
     assert!(
         !app_parent_lock.exists(),
