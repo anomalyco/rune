@@ -676,3 +676,238 @@ fn retained_splice_preserves_exterior_observer_gates_and_fires_for_interior_obse
     assert_eq!(rt.state.int_drawn.last(), Some(&44.0));
     assert_eq!(rt.state.int_vis.last(), Some(&false));
 }
+
+#[test]
+fn incremental_observer_gates_scroll_isolation_animated_opacity_and_quiet_transitions() {
+    struct GateState {
+        anc_opacity: Live<f32>,
+        shift_spring: bool,
+        chrome_layouts: usize,
+        chrome_drawns: usize,
+        chrome_vis: Vec<bool>,
+        b_layouts: Vec<[f32; 4]>,
+        b_drawns: Vec<[f32; 4]>,
+        b_vis: Vec<bool>,
+        b_inter_plain: Vec<bool>,
+        b_inter_clipped: Vec<bool>,
+        anc_vis: Vec<bool>,
+        anc_inter: Vec<bool>,
+        spring_drawns: Vec<[f32; 4]>,
+    }
+
+    fn view(s: &GateState, _: &mut Cx<GateState>) -> El {
+        let spacer_h = if s.shift_spring { 36.0 } else { 8.0 };
+        let chrome = el()
+            .key("chrome")
+            .size(120.0, 20.0)
+            .fill(Color::WHITE)
+            .on_layout(|st: &mut GateState, _| st.chrome_layouts += 1)
+            .on_drawn_layout(|st: &mut GateState, _| st.chrome_drawns += 1)
+            .on_visible(|st: &mut GateState, on, _| st.chrome_vis.push(on));
+
+        // Viewport A has zero observers inside it: scrolling it must skip LayoutGate in O(1).
+        let scroll_a = col()
+            .key("scroll_a")
+            .size(120.0, 60.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().size(100.0, 240.0));
+
+        // Viewport B encloses layout, drawn, visible, and custom-root intersection observers.
+        let root_b = IntersectionSpec::new().root("scroll_b");
+        let scroll_b = col()
+            .key("scroll_b")
+            .size(140.0, 60.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .w_full()
+                    .h(300.0)
+                    .child(
+                        el().key("b_item")
+                            .size(100.0, 20.0)
+                            .fill(Color::WHITE)
+                            .on_layout(|st: &mut GateState, r| st.b_layouts.push(r))
+                            .on_drawn_layout(|st: &mut GateState, r| st.b_drawns.push(r))
+                            .on_visible(|st: &mut GateState, on, _| st.b_vis.push(on))
+                            .on_intersection(root_b.clone(), |st: &mut GateState, e, _| {
+                                st.b_inter_plain.push(e.is_intersecting);
+                            }),
+                    )
+                    .child(
+                        el().key("b_mid_clip")
+                            .size(100.0, 20.0)
+                            .clip_soft(0.0)
+                            .child(
+                                el().key("b_clipped")
+                                    .size(100.0, 20.0)
+                                    .fill(Color::WHITE)
+                                    .on_intersection(root_b, |st: &mut GateState, e, _| {
+                                        st.b_inter_clipped.push(e.is_intersecting);
+                                    }),
+                            ),
+                    ),
+            );
+
+        // Animated ancestor live_opacity must remain visible to VisibleGate on exact_tree frames.
+        let anc_group = el()
+            .key("anc_group")
+            .size(120.0, 24.0)
+            .live_opacity(&s.anc_opacity)
+            .child(
+                el().key("anc_child")
+                    .size(80.0, 20.0)
+                    .fill(Color::WHITE)
+                    .on_visible(|st: &mut GateState, on, _| st.anc_vis.push(on))
+                    .on_intersection(IntersectionSpec::new(), |st: &mut GateState, e, _| {
+                        st.anc_inter.push(e.is_intersecting);
+                    }),
+            );
+
+        let spring_box = col()
+            .key("spring_wrap")
+            .size(120.0, 80.0)
+            .child(el().key("spring_spacer").size(80.0, spacer_h))
+            .child(
+                el().key("spring_obs")
+                    .size(80.0, 20.0)
+                    .fill(Color::WHITE)
+                    .on_drawn_layout(|st: &mut GateState, r| st.spring_drawns.push(r)),
+            );
+
+        col()
+            .key("root")
+            .size(280.0, 320.0)
+            .child(chrome)
+            .child(scroll_a)
+            .child(scroll_b)
+            .child(anc_group)
+            .child(spring_box)
+    }
+
+    let mut rt = Runtime::new(
+        GateState {
+            anc_opacity: Live::new(1.0),
+            shift_spring: false,
+            chrome_layouts: 0,
+            chrome_drawns: 0,
+            chrome_vis: Vec::new(),
+            b_layouts: Vec::new(),
+            b_drawns: Vec::new(),
+            b_vis: Vec::new(),
+            b_inter_plain: Vec::new(),
+            b_inter_clipped: Vec::new(),
+            anc_vis: Vec::new(),
+            anc_inter: Vec::new(),
+            spring_drawns: Vec::new(),
+        },
+        view,
+        (280.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.chrome_layouts, 1);
+    assert_eq!(rt.state.chrome_drawns, 1);
+    assert_eq!(rt.state.chrome_vis, vec![true]);
+    assert_eq!(rt.state.anc_vis, vec![true]);
+    assert_eq!(rt.state.anc_inter, vec![true]);
+    assert_eq!(rt.state.b_inter_plain, vec![true]);
+    assert_eq!(rt.state.b_inter_clipped, vec![true]);
+
+    let scroll_a_id = rt.core().tree.nodes.iter().find(|n| n.named("scroll_a")).unwrap().id;
+    let scroll_b_id = rt.core().tree.nodes.iter().find(|n| n.named("scroll_b")).unwrap().id;
+
+    // 1. Scrolling observer-free viewport A must NOT trigger a LayoutGate pass or chrome reports.
+    let layout_passes0 = rt.core().tree.report_gates.layout_passes;
+    rt.core_mut().scroll.scrolls.entry(scroll_a_id).or_default().offset = 40.0;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.core().tree.report_gates.layout_passes, layout_passes0,
+        "scrolling an observer-free viewport must skip LayoutGate completely"
+    );
+    assert_eq!(rt.state.chrome_layouts, 1);
+
+    // 1b. Exact scroll comparison never drops FxHash-colliding offsets (e.g. (0, 0) -> (5.27943046846707, 3.55)).
+    let b_layouts_collision0 = rt.state.b_layouts.len();
+    {
+        let st = rt.core_mut().scroll.scrolls.entry(scroll_b_id).or_default();
+        st.offset = 5.27943046846707;
+        st.x.offset = 3.55;
+    }
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.b_layouts.len() > b_layouts_collision0,
+        "exact scroll-offset comparison must fire on_layout even on 64-bit hash collisions"
+    );
+
+    // 2. Scrolling viewport B updates B's observers in place while stationary chrome stays silent.
+    let b_layouts0 = rt.state.b_layouts.len();
+    let b_drawns0 = rt.state.b_drawns.len();
+    rt.core_mut().scroll.scrolls.entry(scroll_b_id).or_default().offset = 100.0;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.b_layouts.len() > b_layouts0, "scroll_b observer layout must fire");
+    assert!(rt.state.b_drawns.len() > b_drawns0, "scroll_b observer drawn must fire");
+    assert_eq!(rt.state.b_vis.last(), Some(&false), "b_item scrolled out of scroll_b");
+    assert_eq!(rt.state.b_inter_plain.last(), Some(&false));
+    assert_eq!(rt.state.b_inter_clipped.last(), Some(&false));
+    assert_eq!(rt.state.chrome_layouts, 1, "stationary chrome layout must stay silent");
+    assert_eq!(rt.state.chrome_drawns, 1, "stationary chrome drawn must stay silent");
+    assert_eq!(rt.state.chrome_vis, vec![true], "stationary chrome visibility must stay silent");
+
+    // 3. Animated ancestor live_opacity updates on exact_tree frames must fire on_visible / on_intersection.
+    rt.state.anc_opacity.set(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.anc_vis.last(), Some(&false), "animated ancestor opacity 0 hides child");
+    assert_eq!(rt.state.anc_inter.last(), Some(&false), "animated ancestor opacity 0 clears intersection");
+    rt.state.anc_opacity.set(1.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.anc_vis.last(), Some(&true), "animated ancestor opacity 1 restores child");
+    assert_eq!(rt.state.anc_inter.last(), Some(&true), "animated ancestor opacity 1 restores intersection");
+
+    // 4. Quiet transition suppresses layout feedback while updating baselines, then reopening fires again.
+    for _ in 0..4 {
+        rt.core_mut()
+            .commit
+            .step_feedback(super::super::FeedbackEvent::Commit {
+                feedback: true,
+                other: false,
+            });
+    }
+    assert!(!rt.core().layout_feedback_open(), "layout feedback should now be quiet");
+    let b_layouts_quiet = rt.state.b_layouts.len();
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_b_id).unwrap().offset = 120.0;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.b_layouts.len(), b_layouts_quiet,
+        "quiet mode must suppress layout callback delivery while refreshing baseline"
+    );
+    rt.core_mut()
+        .commit
+        .step_feedback(super::super::FeedbackEvent::Reopened);
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_b_id).unwrap().offset = 140.0;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.b_layouts.len() > b_layouts_quiet,
+        "reopening layout feedback must resume on_layout delivery"
+    );
+
+    // 5. Per-observer DrawnGate springing waits for spring_obs without disturbing stationary chrome.
+    let spring_before = rt.state.spring_drawns.len();
+    rt.update(|s, _| s.shift_spring = true);
+    rt.frame(1.0 / 60.0);
+    for _ in 0..45 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.spring_drawns.len() > spring_before,
+        "springing observer must fire once settled"
+    );
+    assert_eq!(rt.state.chrome_drawns, 1, "stationary chrome must not re-fire during sibling spring");
+}
