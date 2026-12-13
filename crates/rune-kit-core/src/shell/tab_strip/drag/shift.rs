@@ -64,22 +64,24 @@ impl TabDragState {
             return unit.map_or([0.0; 2], |u| self.unit_shift(u, vertical));
         }
         let axis = |along: f32| if vertical { [0.0, along] } else { [along, 0.0] };
-        match self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, delta, pitch, .. }), .. } => {
-                let along = if index == from {
-                    delta
-                } else if from < index && index <= to {
-                    -pitch
-                } else if to <= index && index < from {
-                    pitch
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, delta, pitch, .. }), drop_onto, .. } => {
+                let along = if index == *from {
+                    *delta
+                } else if drop_onto.latched().is_some() {
+                    0.0
+                } else if *from < index && index <= *to {
+                    -*pitch
+                } else if *to <= index && index < *from {
+                    *pitch
                 } else {
                     0.0
                 };
                 axis(along)
             }
             Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, offset }), grab, .. } => match index {
-                i if i == from => offset,
-                i if i > from => axis(-grab.pitch),
+                i if i == *from => *offset,
+                i if i > *from => axis(-grab.pitch),
                 _ => [0.0; 2],
             },
             _ => [0.0; 2],
