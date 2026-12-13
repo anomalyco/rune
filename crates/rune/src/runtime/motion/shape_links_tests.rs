@@ -157,3 +157,42 @@ fn quiet_frames_follow_moving_anchors_without_a_morph() {
     assert!(saw_motion);
     assert_eq!(bars(&rt), [[110.0, 4.0], [70.0, 4.0]]);
 }
+
+fn replace_during_morph(replacement: El) {
+    use super::props::P_SHAPE_MIX;
+
+    let mut rt = window(vec![(10.0, bar(20.0))]);
+    let id = rt.tree.nodes[rt.tree.versioned_shape_nodes[0]].id;
+    rt.update(|s, _| s[0].1 = bar(120.0));
+    rt.frame(0.0);
+    rt.frame(0.05);
+    assert!(rt.scene.store().is_animating(id, P_SHAPE_MIX));
+
+    rt.update(|s, _| s[0].1 = replacement);
+    let more = rt.frame(DT);
+    assert!(rt.tree.node_index.contains_key(&id));
+    assert!(!rt.scene.store().has(id, P_SHAPE_MIX), "unlinked canvas kept its track, more={more}");
+    assert!(!more);
+    assert_eq!(bars(&rt), [[40.0, 4.0]]);
+
+    rt.update(|s, _| s[0].1 = bar(70.0));
+    assert!(!rt.frame(DT));
+    assert_eq!(bars(&rt), [[80.0, 9.0]]);
+    rt.update(|s, _| s[0].1 = bar(90.0));
+    assert!(rt.frame(0.0));
+    assert_eq!(bars(&rt), [[80.0, 6.0]]);
+}
+
+#[test]
+fn unlink_to_static_shape_cancels_the_morph() {
+    let shape = crate::Shape::new().rect([0.0, 0.0, 40.0, 4.0], Color::WHITE);
+    replace_during_morph(el().key("bar").size(200.0, 30.0).shape(shape));
+}
+
+#[test]
+fn unlink_to_ordinary_builder_cancels_the_morph() {
+    let canvas = el().key("bar").size(200.0, 30.0).shape_with(|_, _| {
+        crate::Shape::new().rect([0.0, 0.0, 40.0, 4.0], Color::WHITE)
+    });
+    replace_during_morph(canvas);
+}

@@ -115,6 +115,7 @@ impl RuntimeCore {
             &old_nodes,
             &nodes,
             &self.tree.node_index,
+            &mut self.scene,
             &mut self.paint,
         );
         let layer_order_structurally_same = scan::layer_order_unchanged(
