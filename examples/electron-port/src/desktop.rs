@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use rune::{
     AppHandle, CloseResponse, FileDialogOptions, Key, KeyEvent, MenuItem, PointerPress, PopupItem,
-    PopupMenu, QuitResponse, Shortcut, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
-    WindowHandle, WindowPlacement,
+    PopupMenu, QuitReason, QuitResponse, Shortcut, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    Tx, WindowHandle, WindowPlacement,
 };
 use rune_notify::{Click, Identity, Notification};
 
@@ -34,9 +34,11 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Workspace>> {
             "mod+n",
         ),
         with_shortcut(
-            MenuItem::new("Open…", |_: &mut Workspace, tx: &mut Tx| open_files_dialog(tx))
-                .id("file-open")
-                .menu("File"),
+            MenuItem::new("Open…", |_: &mut Workspace, tx: &mut Tx| {
+                open_files_dialog(tx)
+            })
+            .id("file-open")
+            .menu("File"),
             "mod+o",
         ),
         with_shortcut(
@@ -47,9 +49,11 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Workspace>> {
             .menu("File"),
             "mod+s",
         ),
-        MenuItem::new("Save As…", |s: &mut Workspace, tx: &mut Tx| save_file_dialog(s, tx))
-            .id("file-save-as")
-            .menu("File"),
+        MenuItem::new("Save As…", |s: &mut Workspace, tx: &mut Tx| {
+            save_file_dialog(s, tx)
+        })
+        .id("file-save-as")
+        .menu("File"),
         MenuItem::separator().menu("File"),
         with_shortcut(
             MenuItem::new("Close Window", |s: &mut Workspace, tx: &mut Tx| {
@@ -67,16 +71,37 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Workspace>> {
             .menu("File"),
             "mod+q",
         ),
-        MenuItem::new("Focus Secondary Window", |s: &mut Workspace, tx: &mut Tx| {
-            s.focus_slot(WindowSlot::Secondary, None, tx);
-        })
+        MenuItem::new(
+            "Focus Secondary Window",
+            |s: &mut Workspace, tx: &mut Tx| {
+                s.focus_slot(WindowSlot::Secondary, None, tx);
+            },
+        )
         .id("window-secondary")
         .menu("Window"),
-        MenuItem::new("Post Background Notification", |s: &mut Workspace, tx: &mut Tx| {
-            trigger_background_notification(s, WindowSlot::from_key(tx.window_key()));
-        })
+        MenuItem::new(
+            "Post Background Notification",
+            |s: &mut Workspace, tx: &mut Tx| {
+                trigger_background_notification(s, WindowSlot::from_key(tx.window_key()));
+            },
+        )
         .id("window-notify")
         .menu("Window"),
+        MenuItem::new("Check for Updates…", |s: &mut Workspace, _: &mut Tx| {
+            s.check_for_updates();
+        })
+        .id("updates-check")
+        .menu("Updates"),
+        MenuItem::new("Download Update", |s: &mut Workspace, _: &mut Tx| {
+            s.download_update();
+        })
+        .id("updates-download")
+        .menu("Updates"),
+        MenuItem::new("Restart to Update", |s: &mut Workspace, tx: &mut Tx| {
+            s.request_update_restart(tx);
+        })
+        .id("updates-restart")
+        .menu("Updates"),
     ]
 }
 
@@ -121,18 +146,36 @@ pub(crate) fn on_close_request(s: &mut Workspace, tx: &mut Tx) -> CloseResponse 
     }
 }
 
-/// `app.on('before-quit')` -> `App::on_quit_request`.
-pub(crate) fn on_quit_request(s: &mut Workspace, _tx: &mut Tx) -> QuitResponse {
+/// `app.on('before-quit')` -> `App::on_quit_request_with_reason`.
+pub(crate) fn on_quit_request_with_reason(
+    s: &mut Workspace,
+    reason: QuitReason,
+    _tx: &mut Tx,
+) -> QuitResponse {
+    if reason == QuitReason::SessionEnd {
+        return QuitResponse::Quit;
+    }
     if s.unsaved_count() > 0 {
-        s.prompt = UnsavedPrompt::Quit;
+        s.prompt = if reason == QuitReason::Update {
+            UnsavedPrompt::UpdateRestart
+        } else {
+            UnsavedPrompt::Quit
+        };
         QuitResponse::Defer
     } else {
         QuitResponse::Quit
     }
 }
 
+/// Convenience helper for `QuitReason::User` quit-request tests.
+#[cfg(test)]
+pub(crate) fn on_quit_request(s: &mut Workspace, tx: &mut Tx) -> QuitResponse {
+    on_quit_request_with_reason(s, QuitReason::User, tx)
+}
+
 /// `app.on('will-quit')` -> `App::on_quit`.
 pub(crate) fn on_quit(s: &mut Workspace, _tx: &mut Tx) {
+    s.updater.on_quit();
     s.flush_placements_on_quit();
 }
 
@@ -154,11 +197,14 @@ pub(crate) fn open_files_dialog(tx: &mut Tx) {
         ..FileDialogOptions::default()
     }
     .filter("Markdown & Text", &["md", "txt"]);
-    tx.open_files(options, |s: &mut Workspace, result, tx: &mut Tx| match result {
-        Ok(Some(paths)) => s.open_from_paths(WindowSlot::from_key(tx.window_key()), paths, tx),
-        Ok(None) => s.status = "Open dialog cancelled".into(),
-        Err(err) => s.status = format!("Open dialog unavailable: {err}"),
-    });
+    tx.open_files(
+        options,
+        |s: &mut Workspace, result, tx: &mut Tx| match result {
+            Ok(Some(paths)) => s.open_from_paths(WindowSlot::from_key(tx.window_key()), paths, tx),
+            Ok(None) => s.status = "Open dialog cancelled".into(),
+            Err(err) => s.status = format!("Open dialog unavailable: {err}"),
+        },
+    );
 }
 
 /// `dialog.showSaveDialog` -> `Tx::save_file`.
@@ -181,7 +227,9 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
                 doc.dirty = false;
                 let title = doc.title.clone();
                 s.sync_window_chrome(slot, tx);
-                let Some(handle) = s.app_handle.clone() else { return };
+                let Some(handle) = s.app_handle.clone() else {
+                    return;
+                };
                 if let Err(err) = rune::task::spawn("electron-port save file", move || {
                     let outcome = std::fs::write(&path, contents);
                     handle.update(move |s: &mut Workspace, _: &mut Tx| match outcome {
@@ -209,30 +257,44 @@ pub(crate) fn open_row_context_menu(
     tx: &mut Tx,
 ) {
     let menu = PopupMenu::new()
-        .item(PopupItem::new("open-other", format!("Open in {}", slot.other().label())))
+        .item(PopupItem::new(
+            "open-other",
+            format!("Open in {}", slot.other().label()),
+        ))
         .item(PopupItem::new("duplicate", "Duplicate"))
         .item(
-            PopupItem::new("toggle-dirty", if is_dirty { "Mark Saved" } else { "Mark Unsaved" })
-                .checked(is_dirty),
+            PopupItem::new(
+                "toggle-dirty",
+                if is_dirty {
+                    "Mark Saved"
+                } else {
+                    "Mark Unsaved"
+                },
+            )
+            .checked(is_dirty),
         )
         .item(PopupItem::new("copy-link", "Copy Deep Link"))
         .separator()
         .item(PopupItem::new("delete", "Delete").enabled(can_delete));
-    tx.popup_menu(menu, press, move |s: &mut Workspace, picked, tx: &mut Tx| match picked {
-        Some("open-other") => {
-            s.select_doc(slot.other(), idx, tx);
-            s.focus_slot(slot.other(), None, tx);
-        }
-        Some("duplicate") => s.duplicate_doc(idx, slot, tx),
-        Some("toggle-dirty") => s.toggle_dirty(idx, slot, tx),
-        Some("copy-link") => {
-            let link = [URL_SCHEME, "://open/", doc_id.as_str()].concat();
-            s.status = ["Copied ", link.as_str()].concat();
-            tx.copy(link);
-        }
-        Some("delete") => s.delete_doc(idx, slot, tx),
-        _ => {}
-    });
+    tx.popup_menu(
+        menu,
+        press,
+        move |s: &mut Workspace, picked, tx: &mut Tx| match picked {
+            Some("open-other") => {
+                s.select_doc(slot.other(), idx, tx);
+                s.focus_slot(slot.other(), None, tx);
+            }
+            Some("duplicate") => s.duplicate_doc(idx, slot, tx),
+            Some("toggle-dirty") => s.toggle_dirty(idx, slot, tx),
+            Some("copy-link") => {
+                let link = [URL_SCHEME, "://open/", doc_id.as_str()].concat();
+                s.status = ["Copied ", link.as_str()].concat();
+                tx.copy(link);
+            }
+            Some("delete") => s.delete_doc(idx, slot, tx),
+            _ => {}
+        },
+    );
 }
 
 /// `new Notification(...)` from a background task -> `rune::task::spawn` + `rune_notify::post`.
@@ -360,7 +422,11 @@ fn tray_menu(quiet: bool) -> Vec<TrayItem> {
 fn tray_icon(quiet: bool) -> TrayIcon {
     const SIZE: u32 = 32;
     let center = (SIZE as f32 - 1.0) * 0.5;
-    let rgb = if quiet { [150, 165, 195] } else { [240, 240, 240] };
+    let rgb = if quiet {
+        [150, 165, 195]
+    } else {
+        [240, 240, 240]
+    };
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -368,7 +434,11 @@ fn tray_icon(quiet: bool) -> TrayIcon {
             let dy = y as f32 - center;
             let dist = (dx * dx + dy * dy).sqrt();
             let ring = (1.4 - (dist - 9.5).abs()).clamp(0.0, 1.0);
-            let dot = if quiet { 0.0 } else { (3.2 - dist).clamp(0.0, 1.0) };
+            let dot = if quiet {
+                0.0
+            } else {
+                (3.2 - dist).clamp(0.0, 1.0)
+            };
             let alpha = (ring.max(dot) * 255.0).round() as u8;
             let idx = ((y * SIZE + x) * 4) as usize;
             pixels[idx..idx + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);

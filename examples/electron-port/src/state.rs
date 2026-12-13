@@ -50,7 +50,9 @@ pub(crate) fn decode_placement(s: SavedPlacement) -> WindowPlacement {
 }
 
 pub(crate) fn load_placement(prefs: &Prefs, slot: WindowSlot) -> Option<WindowPlacement> {
-    prefs.get::<SavedPlacement>(slot.prefs_key()).map(decode_placement)
+    prefs
+        .get::<SavedPlacement>(slot.prefs_key())
+        .map(decode_placement)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +104,7 @@ pub(crate) enum UnsavedPrompt {
     None,
     Close(WindowSlot),
     Quit,
+    UpdateRestart,
 }
 
 pub(crate) struct Document {
@@ -136,6 +139,7 @@ pub(crate) struct Workspace {
     pub(crate) main_placement: Option<WindowPlacement>,
     pub(crate) secondary_placement: Option<WindowPlacement>,
     pub(crate) prefs: Arc<Mutex<Prefs>>,
+    pub(crate) updater: crate::update_demo::UpdateDemo,
     pub(crate) app_handle: Option<AppHandle<Workspace>>,
     pub(crate) main_window: Option<WindowHandle>,
     pub(crate) secondary_window: Option<WindowHandle>,
@@ -175,6 +179,7 @@ impl Workspace {
             main_placement,
             secondary_placement,
             prefs,
+            updater: crate::update_demo::UpdateDemo::new(),
             app_handle: None,
             main_window: None,
             secondary_window: None,
@@ -218,7 +223,11 @@ impl Workspace {
         let doc = self.active_doc(slot);
         tx.set_document_edited(doc.dirty);
         let dot = if doc.dirty { " •" } else { "" };
-        tx.set_title(format!("{}{dot} — {} (Electron Port)", doc.title, slot.label()));
+        tx.set_title(format!(
+            "{}{dot} — {} (Electron Port)",
+            doc.title,
+            slot.label()
+        ));
         self.sync_taskbar_badge();
     }
 
@@ -257,7 +266,9 @@ impl Workspace {
     }
 
     pub(crate) fn duplicate_doc(&mut self, idx: usize, slot: WindowSlot, tx: &mut Tx) {
-        let Some(src) = self.docs.get(idx) else { return };
+        let Some(src) = self.docs.get(idx) else {
+            return;
+        };
         let n = self.next_doc_num;
         self.next_doc_num += 1;
         let mut copy = Document::new(
@@ -328,6 +339,35 @@ impl Workspace {
         self.sync_window_chrome(WindowSlot::from_key(tx.window_key()), tx);
     }
 
+    pub(crate) fn check_for_updates(&mut self) {
+        self.status = self.updater.check_for_updates();
+    }
+
+    pub(crate) fn download_update(&mut self) {
+        self.status = self.updater.download_update();
+    }
+
+    pub(crate) fn request_update_restart(&mut self, tx: &mut Tx) {
+        self.status = self.updater.request_restart(tx);
+    }
+
+    pub(crate) fn cancel_prompt(&mut self, tx: &mut Tx) {
+        let was_quit = matches!(
+            self.prompt,
+            UnsavedPrompt::Quit | UnsavedPrompt::UpdateRestart
+        );
+        self.prompt = UnsavedPrompt::None;
+        if was_quit {
+            tx.cancel_quit();
+            self.updater.on_quit_cancelled();
+            self.status = if let Some(ver) = self.updater.ready_version() {
+                format!("Update restart cancelled — v{ver} still staged")
+            } else {
+                "Quit cancelled".into()
+            };
+        }
+    }
+
     pub(crate) fn open_from_paths(&mut self, slot: WindowSlot, paths: Vec<PathBuf>, tx: &mut Tx) {
         if paths.is_empty() {
             return;
@@ -342,7 +382,8 @@ impl Workspace {
                 .to_owned();
             let id = slug_from_name(&name, self.next_doc_num);
             self.next_doc_num += 1;
-            let mut doc = Document::new(id.clone(), name.clone(), "Loading file off the UI thread…");
+            let mut doc =
+                Document::new(id.clone(), name.clone(), "Loading file off the UI thread…");
             doc.path = Some(path.clone());
             self.docs.push(doc);
             last_idx = self.docs.len() - 1;
@@ -358,7 +399,10 @@ impl Workspace {
                                     s.status = format!("Loaded \"{name}\"");
                                 }
                                 Err(read_err) => {
-                                    target.body.replace_text(format!("Could not read {}: {read_err}", path.display()));
+                                    target.body.replace_text(format!(
+                                        "Could not read {}: {read_err}",
+                                        path.display()
+                                    ));
                                     s.status = format!("Could not read \"{name}\"");
                                 }
                             }
@@ -392,7 +436,11 @@ impl Workspace {
             WindowSlot::Main
         };
         self.last_deep_link = Some([URL_SCHEME, "://open/", id].concat());
-        self.status = format!("Deep link -> \"{}\" ({})", self.docs[idx].title, target.label());
+        self.status = format!(
+            "Deep link -> \"{}\" ({})",
+            self.docs[idx].title,
+            target.label()
+        );
         target
     }
 

@@ -437,7 +437,9 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     #[cfg(feature = "win-install")]
     {
         rune_update::win_install::registry::remove_entry_under(&test_reg_base, &spec.app_id);
-        let _ = windows_registry::CURRENT_USER.remove_tree(&test_reg_base);
+        windows_registry::CURRENT_USER
+            .remove_tree(&test_reg_base)
+            .ok();
     }
     std::fs::remove_dir_all(&sandbox).ok();
 }
@@ -517,7 +519,7 @@ fn windows_thin_launcher_exe_plus_dll_swap_and_helper_dll() {
     ));
     let thin_reg = isolated_reg_key("c3-thin");
     run_helper_cmd(&helper_exe, &argv, &updates, Some(&ready_dir), &thin_reg);
-    let _ = dummy_parent.wait();
+    dummy_parent.wait().ok();
     assert!(helper_dll.is_file());
     assert_eq!(
         run_version(&root.join(exe_name)),
@@ -653,7 +655,7 @@ fn windows_reparse_point_junction_refusal_and_readonly_clear() {
             .contains("reparse")
     );
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
-    let _ = Command::new("cmd")
+    let _ok = Command::new("cmd")
         .args(["/C", "rmdir"])
         .arg(&junction)
         .status();
@@ -708,7 +710,7 @@ fn windows_multi_profile_pid_tagged_ready_and_dead_helper_exe_dll_sweep() {
     let live_pid = live_child.id();
     let mut exited = spawn_quiet(probe_bin(), &["--version"]);
     let dead_pid = exited.id();
-    let _ = exited.wait();
+    exited.wait().ok();
     assert!(bundle::process_gone(dead_pid) && !bundle::process_gone(live_pid));
 
     let sha = "a".repeat(64);
@@ -949,7 +951,7 @@ fn blade_defender_authenticode_and_non_txf_volume_stress() {
             let t = churn_root.join("ver.txt");
             std::thread::spawn(move || {
                 while !s.load(Ordering::Acquire) {
-                    let _ = OpenOptions::new().read(true).share_mode(7).open(&t);
+                    OpenOptions::new().read(true).share_mode(7).open(&t).ok();
                 }
             })
         })

@@ -1289,6 +1289,7 @@ version = "0.0.1"
 dependencies = [
  "rune",
  "rune-notify",
+ "rune-update",
 ]
 
 [[package]]
@@ -5288,6 +5289,7 @@ dependencies = [
  "bipatch",
  "block2 0.6.2",
  "ed25519-dalek",
+ "getrandom 0.3.4",
  "libc",
  "miniz_oxide 0.9.1",
  "objc2 0.6.5",

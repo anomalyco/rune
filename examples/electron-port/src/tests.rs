@@ -8,7 +8,10 @@ use crate::view::view;
 
 #[test]
 fn deep_link_parser_extracts_document_id_and_rejects_other_schemes() {
-    assert_eq!(parse_deep_link("electronport://open/architecture"), Some("architecture".into()));
+    assert_eq!(
+        parse_deep_link("electronport://open/architecture"),
+        Some("architecture".into())
+    );
     assert_eq!(
         parse_deep_link("ELECTRONPORT://open/ipc-notes/?ref=tray#top"),
         Some("ipc-notes".into())
@@ -98,4 +101,45 @@ fn main_and_secondary_views_render_different_documents_from_shared_state() {
     main_rt.frame(0.1);
     assert!(main_rt.find("doc-editor").is_some());
     assert!(main_rt.find("taskbar-badge").is_some());
+}
+
+#[test]
+fn loopback_update_check_and_restart_consent_roundtrip() {
+    let mut rt = Runtime::new(
+        Workspace::default_for_scene(),
+        view,
+        (760.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("update-bar").is_some());
+    assert!(rt.find("btn-update-check").is_some());
+
+    // Checking the loopback feed verifies the Ed25519-signed manifest and offers v0.2.0.
+    rt.update(|s: &mut Workspace, _: &mut Tx| s.check_for_updates());
+    rt.frame(0.1);
+    assert!(rt.find("btn-update-download").is_some());
+
+    // Staging moves to Ready and surfaces "Restart to Update".
+    rt.update(|s: &mut Workspace, _: &mut Tx| s.download_update());
+    rt.frame(0.2);
+    assert!(rt.find("btn-update-restart").is_some());
+
+    // With a dirty document, requesting update restart defers via on_quit_request.
+    rt.state.docs[0].dirty = true;
+    let mut quit_resp = QuitResponse::Quit;
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.request_update_restart(tx);
+        quit_resp = crate::desktop::on_quit_request_with_reason(s, rune::QuitReason::Update, tx);
+    });
+    rt.frame(0.3);
+    assert_eq!(quit_resp, QuitResponse::Defer);
+    assert_eq!(rt.state.prompt, UnsavedPrompt::UpdateRestart);
+    assert!(rt.find("unsaved-dialog").is_some());
+
+    // Cancelling the prompt invokes tx.cancel_quit() and restores the Ready banner.
+    rt.update(|s: &mut Workspace, tx: &mut Tx| s.cancel_prompt(tx));
+    rt.frame(0.4);
+    assert_eq!(rt.state.prompt, UnsavedPrompt::None);
+    assert!(rt.find("btn-update-restart").is_some());
 }
