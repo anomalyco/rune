@@ -947,4 +947,14 @@ fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_tr
         tf[4].abs() < 1e-6 && (tf[5] - (-35.0)).abs() < 1e-6,
         "sticky scroller transform must be pure scroll offset (-35), never double-translated: {tf:?}",
     );
+
+    // 3. Reusing the clean `clip-vp` subtree under `pane` after a commit keeps `walk.clip`
+    //    rebased in sync with `walk.shift` on subsequent scrolled-only and full-walk passes.
+    rt.update(|t, _| *t += 1);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "reused a11y_clip subtree after commit");
+    let _ = rt.update_if(|_, tx| {
+        tx.scroll_to_instant("clip-sc", 0.0, 20.0);
+        false
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "post-reuse clip-sc scroll parity");
 }

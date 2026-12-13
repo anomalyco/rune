@@ -1,0 +1,1 @@
+- Fix accessibility container-local transform assertions past `2^24` / `320m` pt, Frame-0 scroll deferral and touch-scroll pacing fixtures, virtual-list scroll-only viewport delta isolation, idle-paint clip test parity, `WalkCache::copy_subtree` screen-clip rebasing under translated transform containers, and touching elided spellcheck range coalescing.
