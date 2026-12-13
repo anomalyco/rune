@@ -97,7 +97,11 @@ impl RuntimeCore {
             && self.motion.flying.is_empty()
             && self.motion.flights().is_empty()
             && self.paint.paint_rank.is_none()
-            && !self.paint.has_busy_retained_layers()
+            && !self
+                .paint
+                .present
+                .as_deref()
+                .is_some_and(crate::present::PresentBridge::has_upload_prefix_blocker)
             && !self.paint.has_manual_retained_layers()
             && !self.paint.has_compositor_markers
             && !self.paint.keep.has_marks
