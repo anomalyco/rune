@@ -59,6 +59,7 @@ pub struct AndroidToolchain {
     pub llvm_ar: PathBuf,
     pub llvm_nm: PathBuf,
     pub llvm_readelf: PathBuf,
+    pub llvm_strip: Option<PathBuf>,
     pub kotlinc: PathBuf,
     pub kotlin_stdlib_jar: PathBuf,
     pub java: Option<PathBuf>,
@@ -190,6 +191,7 @@ pub fn discover_toolchain(
     let llvm_nm = find_required_tool(&ndk_bin_dir, &host.exe_candidates("llvm-nm"), "Android NDK")?;
     let llvm_readelf =
         find_required_tool(&ndk_bin_dir, &host.exe_candidates("llvm-readelf"), "Android NDK")?;
+    let llvm_strip = find_tool_in_dir(&ndk_bin_dir, &host.exe_candidates("llvm-strip"));
 
     let (platform_api, android_jar) = resolve_platform_jar(&sdk_dir, compile_sdk)?;
     let bt = resolve_build_tools(host, &sdk_dir)?;
@@ -228,6 +230,7 @@ pub fn discover_toolchain(
         llvm_ar,
         llvm_nm,
         llvm_readelf,
+        llvm_strip,
         kotlinc,
         kotlin_stdlib_jar,
         java,
