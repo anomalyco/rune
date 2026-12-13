@@ -161,3 +161,28 @@ fn negotiate_normalizes_variant_case_order_extensions_and_keeps_preference_prior
     // Earlier preferred language still wins via variant fallback before a later preferred language
     assert_eq!(negotiate(["ca-ES-valencia", "es-ES"], &["es-ES", "ca-ES"]), Some(1));
 }
+
+#[test]
+fn negotiate_preserves_script_tie_break_and_extension_parity() {
+    // Explicit vs inferred default script keeps first-listed catalog tie-break
+    assert_eq!(negotiate(["en-US"], &["en-Latn-US", "en-US"]), Some(0));
+    assert_eq!(negotiate(["en-US"], &["en-US", "en-Latn-US"]), Some(0));
+
+    // Extension subtags (-u-va-posix, -t-, -x-) are ignored and never treated as variants
+    assert_eq!(negotiate(["en-US-u-va-posix"], &["en-US", "en-US-posix"]), Some(0));
+    assert_eq!(negotiate(["en-US-u-va-posix"], &["en-US-posix", "en-US"]), Some(1));
+    assert_eq!(negotiate(["en-US-t-en-valencia"], &["en-US-valencia", "en-US"]), Some(1));
+    assert_eq!(negotiate(["en-US-x-valencia"], &["en-US-valencia", "en-US"]), Some(1));
+    assert_eq!(
+        negotiate(["ca-ES-valencia-t-es-m0-iso"], &["ca-ES", "ca-ES-valencia"]),
+        Some(1)
+    );
+    assert_eq!(
+        negotiate(["ca-ES-valencia-x-private"], &["ca-ES", "ca-ES-valencia"]),
+        Some(1)
+    );
+
+    // Malformed RFC 5646 extensions (duplicate singleton, >8-char subtag) are rejected
+    assert_eq!(negotiate(["en-a-foo-a-bar", "fr"], &["en", "fr"]), Some(1));
+    assert_eq!(negotiate(["en-u-123456789", "fr"], &["en", "fr"]), Some(1));
+}

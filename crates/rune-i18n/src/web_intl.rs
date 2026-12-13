@@ -200,7 +200,6 @@ pub(crate) fn canonical_tag(tag: &str) -> Box<str> {
 /// Raw and likely-subtag-maximized components of a BCP 47 tag for [`crate::negotiate`].
 pub(crate) struct MaximizedTag {
     pub(crate) raw_language: Box<str>,
-    pub(crate) raw_script: Option<Box<str>>,
     pub(crate) raw_region: Option<Box<str>>,
     pub(crate) variants: Box<[Box<str>]>,
     pub(crate) max_language: Box<str>,
@@ -228,11 +227,24 @@ fn is_variant_subtag(subtag: &str) -> bool {
     }
 }
 
-/// Extracts canonical (ASCII-lowercase, sorted, deduplicated) RFC 5646 variant subtags from an
-/// `Intl.Locale.prototype.baseName` string (`language[-script][-region][-variant]*`).
-fn extract_variants_from_base_name(base_name: &str) -> Box<[Box<str>]> {
-    let mut parts = base_name.split('-');
-    if parts.next().is_none() {
+fn extension_singleton_bit(byte: u8) -> Option<u64> {
+    let shift = match byte.to_ascii_lowercase() {
+        b'0'..=b'9' => byte - b'0',
+        lower @ b'a'..=b'z' => 10 + (lower - b'a'),
+        _ => return None,
+    };
+    Some(1u64 << shift)
+}
+
+/// Extracts canonical (ASCII-lowercase, sorted, deduplicated) RFC 5646 variant subtags from a
+/// normalized BCP 47 tag, stopping at the first extension or private-use singleton (`-u-`, `-t-`,
+/// `-x-`, etc.) so extension subtags such as `-u-va-posix` are never treated as variants.
+fn extract_variants_from_tag(tag: &str) -> Box<[Box<str>]> {
+    let mut parts = tag.split('-');
+    let Some(lang) = parts.next() else {
+        return Box::default();
+    };
+    if lang.len() == 1 {
         return Box::default();
     }
     let mut parts = parts.peekable();
@@ -244,6 +256,9 @@ fn extract_variants_from_base_name(base_name: &str) -> Box<[Box<str>]> {
     }
     let mut variants: Vec<Box<str>> = Vec::new();
     for subtag in parts {
+        if subtag.len() == 1 {
+            break;
+        }
         if is_variant_subtag(subtag) {
             variants.push(subtag.to_ascii_lowercase().into_boxed_str());
         }
@@ -265,12 +280,10 @@ pub(crate) fn parse_maximized_tag(tag: &str) -> Option<MaximizedTag> {
     let normalized = normalize_tag_sep(tag);
     if let Ok(raw) = Intl::Locale::new(&normalized) {
         let max = raw.maximize();
-        let base_name = String::from(raw.base_name());
         return Some(MaximizedTag {
             raw_language: String::from(raw.language()).into_boxed_str(),
-            raw_script: raw.script().map(|s| String::from(s).into_boxed_str()),
             raw_region: raw.region().map(|s| String::from(s).into_boxed_str()),
-            variants: extract_variants_from_base_name(&base_name),
+            variants: extract_variants_from_tag(&normalized),
             max_language: String::from(max.language()).into_boxed_str(),
             max_script: max.script().map(|s| String::from(s).into_boxed_str()),
             max_region: max.region().map(|s| String::from(s).into_boxed_str()),
@@ -293,6 +306,7 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
     let mut script: Option<Box<str>> = None;
     let mut region: Option<Box<str>> = None;
     let mut variants: Vec<Box<str>> = Vec::new();
+    let mut seen_extensions: u64 = 0;
     let mut in_extension = false;
     let mut in_private_use = false;
     let mut expecting_ext_subtag = false;
@@ -306,11 +320,22 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
                 return None;
             }
             in_extension = true;
-            in_private_use = subtag.eq_ignore_ascii_case("x");
+            if subtag.eq_ignore_ascii_case("x") {
+                in_private_use = true;
+            } else {
+                let bit = extension_singleton_bit(subtag.as_bytes()[0])?;
+                if seen_extensions & bit != 0 {
+                    return None;
+                }
+                seen_extensions |= bit;
+            }
             expecting_ext_subtag = true;
             continue;
         }
         if in_extension {
+            if subtag.len() > 8 || (!in_private_use && subtag.len() < 2) {
+                return None;
+            }
             expecting_ext_subtag = false;
             continue;
         }
@@ -345,7 +370,7 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
     };
 
     let (max_script, max_region) = if &*language == "zh" {
-        let inferred_script = script.clone().or_else(|| {
+        let inferred_script = script.or_else(|| {
             Some(Box::from(match region.as_deref() {
                 Some("TW" | "HK" | "MO") => "Hant",
                 _ => "Hans",
@@ -359,12 +384,11 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
         });
         (inferred_script, inferred_region)
     } else {
-        (script.clone(), region.clone())
+        (script, region.clone())
     };
 
     Some(MaximizedTag {
         raw_language: language.clone(),
-        raw_script: script,
         raw_region: region,
         variants,
         max_language: language,
@@ -605,4 +629,49 @@ fn format_list<'a>(
     }
     fmt.call(array.as_ref())
         .unwrap_or_else(|| join_commas(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_variants_from_tag, parse_bcp47_fallback};
+
+    fn as_strs(variants: &[Box<str>]) -> Vec<&str> {
+        variants.iter().map(|s| &**s).collect()
+    }
+
+    #[test]
+    fn extract_variants_stops_at_extension_singletons() {
+        assert!(extract_variants_from_tag("en-US-u-va-posix").is_empty());
+        assert!(extract_variants_from_tag("en-US-t-en-valencia").is_empty());
+        assert!(extract_variants_from_tag("en-US-x-valencia").is_empty());
+        assert_eq!(
+            as_strs(&extract_variants_from_tag("ca-ES-VALENCIA-u-nu-latn")),
+            ["valencia"]
+        );
+        assert_eq!(
+            as_strs(&extract_variants_from_tag("sl-SI-rozaj-biske-1994")),
+            ["1994", "biske", "rozaj"]
+        );
+    }
+
+    #[test]
+    fn fallback_rejects_malformed_extensions_and_duplicates() {
+        assert!(parse_bcp47_fallback("en-a-foo-a-bar").is_none());
+        assert!(parse_bcp47_fallback("en-a-foo-A-bar").is_none());
+        assert!(parse_bcp47_fallback("en-u-123456789").is_none());
+        assert!(parse_bcp47_fallback("en-x-123456789").is_none());
+        assert!(parse_bcp47_fallback("en-u-a").is_none());
+        assert!(parse_bcp47_fallback("ca-valencia-ES").is_none());
+        assert!(parse_bcp47_fallback("ca-ES-valencia-valencia").is_none());
+
+        let posix_ext = parse_bcp47_fallback("en-US-u-va-posix").expect("valid extension tag");
+        assert!(posix_ext.variants.is_empty());
+
+        let priv_use = parse_bcp47_fallback("en-x-a-b").expect("valid private-use tag");
+        assert!(priv_use.variants.is_empty());
+
+        let valencia = parse_bcp47_fallback("ca-ES-VALENCIA-t-es-m0-iso")
+            .expect("valid variant with transform extension");
+        assert_eq!(as_strs(&valencia.variants), ["valencia"]);
+    }
 }

@@ -12,7 +12,6 @@ trait NegotiateTag {
     type Variants: Eq + ?Sized;
 
     fn raw_language(&self) -> &str;
-    fn raw_script(&self) -> Option<&str>;
     fn raw_region(&self) -> Option<&str>;
     fn variants(&self) -> &Self::Variants;
     fn max_language(&self) -> &str;
@@ -33,10 +32,6 @@ impl NegotiateTag for ParsedTag {
 
     fn raw_language(&self) -> &str {
         self.raw.language.as_str()
-    }
-
-    fn raw_script(&self) -> Option<&str> {
-        self.raw.script.as_ref().map(Script::as_str)
     }
 
     fn raw_region(&self) -> Option<&str> {
@@ -72,10 +67,6 @@ impl NegotiateTag for crate::web_intl::MaximizedTag {
         &self.raw_language
     }
 
-    fn raw_script(&self) -> Option<&str> {
-        self.raw_script.as_deref()
-    }
-
     fn raw_region(&self) -> Option<&str> {
         self.raw_region.as_deref()
     }
@@ -108,7 +99,6 @@ impl NegotiateTag for crate::web_intl::MaximizedTag {
 /// `supported` (returning the first matching index in the highest-ranked pass), preferring
 /// matching normalized variant subtags at each geographic specificity tier before falling back
 /// across variants:
-/// 0. Exact normalized language identifier `(language, script, region, variants)`.
 /// 1. Exact maximized `(language, script, region)` with matching explicit language, region, and
 ///    variants (so `ca-ES-valencia` beats `ca-ES`, `en-US` beats bare `en`, and `no` beats `nb`).
 /// 2. Exact maximized `(language, script, region)` with matching variants (e.g. `ca-valencia`
@@ -152,20 +142,12 @@ fn negotiate_with<T: NegotiateTag>(
         };
         let same_variants = |t: &T| t.variants() == source.variants();
 
-        // Pass 0: exact normalized LanguageIdentifier (language, script, region, variants).
-        find(&|t| {
-            same_raw_lang_region(t)
-                && t.raw_script() == source.raw_script()
-                && same_variants(t)
-        })
         // Pass 1: maximized (language, script, region) + explicit language/region + matching variants.
-        .or_else(|| {
-            find(&|t| {
-                same_lang_script(t)
-                    && same_max_region(t)
-                    && same_raw_lang_region(t)
-                    && same_variants(t)
-            })
+        find(&|t| {
+            same_lang_script(t)
+                && same_max_region(t)
+                && same_raw_lang_region(t)
+                && same_variants(t)
         })
         // Pass 2: maximized (language, script, region) + matching variants.
         .or_else(|| find(&|t| same_lang_script(t) && same_max_region(t) && same_variants(t)))
