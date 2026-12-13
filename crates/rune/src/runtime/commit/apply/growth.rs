@@ -167,6 +167,13 @@ impl RuntimeCore {
         let pad_top = rows.first().map_or(stack.pad_top, |&j| nodes[j].target[1] - ctop);
         stack.pad_bottom = rows.last().map_or(nodes[c].target[3] - ctop - pad_top, |&j| nodes[c].target[3] - nodes[j].target[3]);
         stack.pad_top = pad_top;
+        let in_active_fold = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
+            .take_while(|&p| nodes[p].scroll.is_none())
+            .any(|p| self.motion.grows.get(&nodes[p].id).is_some_and(|g| g.glide().is_some() && g.moving()));
+        let explicit_instant = (tx.commit.snaps() && tx.commit != Commit::Unprompted)
+            || first
+            || concealing
+            || nodes[c].instant_changes();
         let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
         for &j in rows {
             let id = nodes[j].id;
@@ -212,12 +219,26 @@ impl RuntimeCore {
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
             let loop_lead = self.motion.loop_lead();
+            let is_new = !self.motion.grows.contains_key(&id);
+            let grow_new_in_fold = is_new && in_active_fold && !explicit_instant && !resized && !row_reading;
             let g = self.motion.grows.entry(id).or_insert_with(|| {
-                if existed && (!cut || live) && !nodes[j].virtual_mount() { GrowTrack::settled(0.0).with_duration(duration) } else { GrowTrack::settled(h) }
+                if existed && (!cut || live || grow_new_in_fold) && !nodes[j].virtual_mount() {
+                    GrowTrack::settled(0.0).with_duration(duration)
+                } else {
+                    GrowTrack::settled(h)
+                }
             });
             g.set_kind(streaming, whole, glide);
-            let snap_change = ((instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
-            if tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || row_reading {
+            // Keep an active fold (and newly appended/moving rows inside its nested stacks) gliding
+            // across unprompted background updates and detached-scroll virtual remounts
+            // (`row_reading`), while explicit `Commit::Instant`, `Commit::Settle`, window resizes
+            // (even at unchanged target height), concealing, and `reduced_motion` snap immediately.
+            let active_fold = g.glide().is_some() && g.moving();
+            let preserve_unprompted = active_fold || grow_new_in_fold || (in_active_fold && g.moving());
+            let row_instant = if preserve_unprompted { explicit_instant } else { instant };
+            let snap_change = ((row_instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
+            let snap_resized_fold = resized && active_fold;
+            if tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold) {
                 *g = g.restarted(h);
                 g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
                 stack.pending_heights.remove(&id);
