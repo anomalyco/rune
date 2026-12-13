@@ -1,0 +1,679 @@
+//! Enclosing-growth viewport projection for virtual lists mounted inside an ancestor
+//! `.growth(...)` stack (for example, windowed Markdown blocks or GFM tables inside an animated
+//! message row under a bottom-pinned scroll viewport).
+//!
+//! While an enclosing growth stack has not settled at its layout height, a bottom-pinned scroll
+//! viewport tracks the stack's *presented* height rather than the virtual list's full laid-out
+//! extent. Projecting the list's window against the presented vertical shift and unpinning the
+//! list locally (`list_pinned = false`, while keeping the viewport `held = true`) keeps the
+//! mounted rows aligned with the visible region on every frame without blank windows or anchor
+//! drift.
+
+use super::*;
+
+/// One ancestor non-instant `.growth(...)` stack and the direct in-flow row through which a
+/// descendant virtual list sits below its vertical scroll viewport.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct GrowthLink<'a> {
+    pub(in crate::runtime) stack_path: &'a str,
+    pub(in crate::runtime) row_path: &'a str,
+    pub(in crate::runtime) virtual_mount: bool,
+    pub(in crate::runtime) prev: EnclosingGrowth<'a>,
+}
+
+/// Owned counterpart of [`GrowthLink`] stored inside `OwnedScrollCtx` for memo-kept lists.
+#[derive(Clone, Debug)]
+pub(in crate::runtime) struct OwnedGrowthLink {
+    pub(in crate::runtime) stack_path: String,
+    pub(in crate::runtime) row_path: String,
+    pub(in crate::runtime) virtual_mount: bool,
+}
+
+/// Borrowed spine of enclosing non-instant `.growth(...)` `(stack_path, row_path)` pairs between
+/// the vertical scroll viewport and the current `El`, ordered innermost-first.
+#[derive(Clone, Copy, Default)]
+pub(in crate::runtime) enum EnclosingGrowth<'a> {
+    #[default]
+    Empty,
+    Linked(&'a GrowthLink<'a>),
+    Slice(&'a [OwnedGrowthLink]),
+}
+
+impl<'a> EnclosingGrowth<'a> {
+    #[inline]
+    pub(in crate::runtime) const fn is_empty(self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Linked(_) => false,
+            Self::Slice(s) => s.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn for_each(self, mut f: impl FnMut(&str, &str, bool)) {
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Empty => break,
+                Self::Linked(link) => {
+                    f(link.stack_path, link.row_path, link.virtual_mount);
+                    cur = link.prev;
+                }
+                Self::Slice(slice) => {
+                    for item in slice {
+                        f(item.stack_path.as_str(), item.row_path.as_str(), item.virtual_mount);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(in crate::runtime) fn to_owned_vec(self) -> Vec<OwnedGrowthLink> {
+        let mut out = Vec::new();
+        self.for_each(|stack_path, row_path, virtual_mount| {
+            out.push(OwnedGrowthLink {
+                stack_path: stack_path.to_owned(),
+                row_path: row_path.to_owned(),
+                virtual_mount,
+            });
+        });
+        out
+    }
+}
+
+/// Projected shift and settlement state of enclosing `.growth(...)` stacks between a virtual list
+/// and its vertical scroll viewport.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::runtime) struct EnclosingGrowthProjection {
+    pub(in crate::runtime) unsettled: bool,
+    pub(in crate::runtime) dy: f64,
+}
+
+/// Whether `nodes` passed to [`project_in_tree`] already reflect [`RuntimeCore::apply`] for
+/// enclosing growth stacks, or are a freshly solved post-Taffy tree measured before `apply`.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) enum TreeGrowthMode<'a> {
+    Applied,
+    PreApply {
+        tx: Option<&'a Tx>,
+        first: bool,
+        reduced_motion: bool,
+        viewport: (f32, f32),
+    },
+}
+
+/// Read-only inputs to [`project_prelayout`] during `Measurement::window` (before Taffy layout).
+pub(in crate::runtime) struct PrelayoutInput<'a> {
+    pub enclosing: EnclosingGrowth<'a>,
+    pub list_path: &'a str,
+    pub list_committed: Option<usize>,
+    pub prev_scroll: Option<usize>,
+    pub prior_list_extent: f64,
+    pub trusts_estimates: bool,
+    pub nodes: &'a [Node],
+    pub path_ids: &'a HashMap<types::NodePath, NodeId>,
+    pub node_index: &'a NodeIndex,
+    pub motion: Option<&'a tracks::MotionState>,
+    pub v: &'a crate::el::virtual_list::VirtualList,
+    pub tx: &'a Tx,
+    pub first: bool,
+    pub reduced_motion: bool,
+    pub viewport: (f32, f32),
+}
+
+#[inline]
+fn path_is_under(candidate: &str, ancestor: &str) -> bool {
+    candidate == ancestor
+        || (candidate.len() > ancestor.len()
+            && candidate.starts_with(ancestor)
+            && candidate.as_bytes()[ancestor.len()] == b'/')
+}
+
+#[inline]
+fn under_fold_header(motion: &tracks::MotionState, row_id: NodeId, list_path: &str) -> bool {
+    motion
+        .fold_headers
+        .get(&row_id)
+        .is_some_and(|header| path_is_under(list_path, header.as_str()))
+}
+
+#[inline]
+fn committed_node_in(nodes: &[Node], node_index: &NodeIndex, id: NodeId, path: &str) -> Option<usize> {
+    node_index
+        .get(&id)
+        .copied()
+        .filter(|&i| nodes.get(i).is_some_and(|n| n.id == id))
+        .or_else(|| nodes.iter().position(|n| n.path == path))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pre_apply_stack_shift(
+    nodes: &[Node],
+    c: usize,
+    r: usize,
+    stack: &Stack,
+    motion: &tracks::MotionState,
+    instant: bool,
+    explicit_instant: bool,
+    cut: bool,
+    resized: bool,
+    asks_growth: bool,
+) -> (f64, bool) {
+    let mut dy = 0.0f64;
+    for p in c + 1..r {
+        if nodes[p].parent() != Some(c) || !nodes[p].in_flow() {
+            continue;
+        }
+        let pid = nodes[p].id;
+        let p_h = nodes[p].target[3] - nodes[p].target[1];
+        if let Some(pg) = motion.grows.get(&pid) {
+            let p_active_fold = pg.glide().is_some() && pg.moving();
+            let p_row_instant = if p_active_fold { explicit_instant } else { instant };
+            let p_snaps = (((p_row_instant && !asks_growth) || resized)
+                && !nodes[p].streaming()
+                && (p_h - pg.target).abs() > 1e-4)
+                || (resized && p_active_fold);
+            if !p_snaps {
+                dy += f64::from(pg.h - nodes[p].local.h)
+                    + f64::from(stack.row_margin_delta(&pid, pg.h));
+            }
+        } else if !cut && !nodes[p].virtual_mount() {
+            dy -= f64::from(nodes[p].local.h);
+        }
+    }
+    // Include both already-closing rows and rows removed in the current commit (still in
+    // `stack.order` / `motion.grows`, absent from `c`'s new children, and not yet inserted into
+    // `stack.closing` before `apply_growth_stack` runs).
+    let mut has_closing_above = false;
+    let can_newly_close = !nodes[c].virtual_list() && (!cut || asks_growth);
+    if !stack.order.is_empty() && (!stack.closing.is_empty() || can_newly_close) {
+        let mut c_end = c + 1;
+        while c_end < nodes.len() && nodes[c_end].parent().is_some_and(|par| par >= c) {
+            c_end += 1;
+        }
+        let rid = nodes[r].id;
+        for &old_id in &stack.order {
+            if old_id == rid {
+                break;
+            }
+            let already_closing = stack.closing.contains_key(&old_id);
+            if !already_closing && !can_newly_close {
+                continue;
+            }
+            if nodes[c + 1..c_end]
+                .iter()
+                .any(|n| n.parent() == Some(c) && n.id == old_id)
+            {
+                continue;
+            }
+            if let Some(pg) = motion.grows.get(&old_id).filter(|g| g.h > 0.01) {
+                let (mt, mb) = stack.row_margin(&old_id, pg.h);
+                dy += f64::from(mt) + f64::from(pg.h) + f64::from(mb) + f64::from(stack.gap);
+                has_closing_above = true;
+            }
+        }
+    }
+    (dy, has_closing_above)
+}
+
+/// Walks enclosing `.growth(...)` ancestors between `list_idx` and `scroll_idx` (stopping at any
+/// `above.is_some()` overlay boundary) and computes their aggregate vertical shift `dy` and
+/// whether any enclosing growth stack is unsettled.
+pub(in crate::runtime) fn project_in_tree(
+    nodes: &[Node],
+    list_idx: usize,
+    scroll_idx: usize,
+    motion: &tracks::MotionState,
+    mode: TreeGrowthMode<'_>,
+) -> EnclosingGrowthProjection {
+    if motion.stacks.is_empty()
+        || list_idx <= scroll_idx
+        || list_idx >= nodes.len()
+        || scroll_idx >= nodes.len()
+    {
+        return EnclosingGrowthProjection::default();
+    }
+    let list_path = nodes[list_idx].path.as_str();
+    let mut r = list_idx;
+    let mut steps = 0usize;
+    let mut dy = 0.0f64;
+    let mut unsettled = false;
+    while r != scroll_idx && steps <= nodes.len() {
+        steps += 1;
+        let node_r = &nodes[r];
+        if node_r.above.is_some() {
+            break;
+        }
+        let Some(c) = node_r.parent() else {
+            break;
+        };
+        if c == r {
+            break;
+        }
+        let node_c = &nodes[c];
+        if node_c.growth.is_some()
+            && node_r.in_flow()
+            && let Some(stack) = motion.stacks.get(&node_c.id)
+        {
+            match mode {
+                TreeGrowthMode::Applied => {
+                    if let Some(g) = motion.grows.get(&node_r.id) {
+                        let top = stack
+                            .tops
+                            .get(&node_r.id)
+                            .copied()
+                            .unwrap_or(node_r.target[1] - node_c.target[1]);
+                        if let Some(pres_top) =
+                            stack.presented_row_top(&stack.order, &motion.grows, node_r.id)
+                        {
+                            dy += pres_top - f64::from(top);
+                        }
+                        if r != list_idx && !under_fold_header(motion, node_r.id, list_path) {
+                            dy -= f64::from(g.lift());
+                        }
+                        let layout_h = node_r.target[3] - node_r.target[1];
+                        if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
+                            || g.moving()
+                            || stack.moving
+                            || stack.growing
+                            || stack.row_margin_unsettled(&node_r.id, g.h)
+                        {
+                            unsettled = true;
+                        }
+                    }
+                }
+                TreeGrowthMode::PreApply {
+                    tx,
+                    first,
+                    reduced_motion,
+                    viewport,
+                } => {
+                    let lands = tx.is_some_and(|t| t.commit.lands());
+                    let tx_snaps = tx.is_some_and(|t| t.commit.snaps());
+                    let tx_unprompted = tx.is_some_and(|t| t.unprompted);
+                    let instant = tx_snaps || first || node_c.instant_changes();
+                    let explicit_instant = (tx_snaps
+                        && !tx.is_some_and(|t| t.commit == Commit::Unprompted))
+                        || first
+                        || node_c.instant_changes();
+                    let cut = instant || tx_unprompted;
+                    let asks_growth = tx.is_some_and(|t| !t.growth_asked().is_empty());
+                    let resized = stack.window != viewport;
+                    if !lands && !first && !reduced_motion && !node_c.instant_changes() {
+                        let (stack_dy, has_closing_above) = pre_apply_stack_shift(
+                            nodes,
+                            c,
+                            r,
+                            stack,
+                            motion,
+                            instant,
+                            explicit_instant,
+                            cut,
+                            resized,
+                            asks_growth,
+                        );
+                        dy += stack_dy;
+                        if has_closing_above {
+                            unsettled = true;
+                        }
+                        let layout_h = node_r.target[3] - node_r.target[1];
+                        if let Some(g) = motion.grows.get(&node_r.id) {
+                            if r != list_idx && !under_fold_header(motion, node_r.id, list_path) {
+                                dy -= f64::from(g.lift());
+                            }
+                            let active_fold = g.glide().is_some() && g.moving();
+                            let preserve_unprompted = active_fold
+                                || (tx.is_none() && g.moving())
+                                || (tx.is_some_and(|t| t.commit == Commit::Unprompted)
+                                    && g.moving());
+                            let row_instant = if preserve_unprompted {
+                                explicit_instant
+                            } else {
+                                instant
+                            };
+                            let snap_change = ((row_instant && !asks_growth) || resized)
+                                && !node_r.streaming()
+                                && (layout_h - g.target).abs() > 1e-4;
+                            let snap_resized_fold = resized && active_fold;
+                            if !(snap_change || snap_resized_fold)
+                                && ((f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
+                                    || g.moving()
+                                    || stack.moving
+                                    || stack.growing
+                                    || stack.row_margin_unsettled(&node_r.id, g.h))
+                            {
+                                unsettled = true;
+                            }
+                        } else if !cut && !node_r.virtual_mount() {
+                            if layout_h > 0.5 || stack.moving || stack.growing {
+                                unsettled = true;
+                            }
+                        } else if !instant && !resized && (stack.moving || stack.growing) {
+                            unsettled = true;
+                        }
+                    }
+                }
+            }
+        }
+        r = c;
+    }
+    EnclosingGrowthProjection { unsettled, dy }
+}
+
+/// Projects `(raw_scroll, held)` for virtual list `v` at `list_idx` under `scroll_idx`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn at_in_tree(
+    nodes: &[Node],
+    list_idx: usize,
+    scroll_idx: usize,
+    motion: Option<&tracks::MotionState>,
+    v: &crate::el::virtual_list::VirtualList,
+    raw_scroll: f64,
+    held: bool,
+    mode: TreeGrowthMode<'_>,
+) -> (f64, bool) {
+    if v.horizontal {
+        return v.at(raw_scroll, held);
+    }
+    let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
+        return v.at(raw_scroll, held);
+    };
+    let proj = project_in_tree(nodes, list_idx, scroll_idx, motion, mode);
+    if proj.unsettled {
+        let eff_top = (f64::from(v.top) + proj.dy).max(0.0);
+        ((raw_scroll - eff_top).max(0.0), false)
+    } else {
+        v.at(raw_scroll, held)
+    }
+}
+
+/// Like [`at_in_tree`], also updating `v.passed` when an enclosing growth stack is unsettled.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn locate_in_tree(
+    nodes: &[Node],
+    list_idx: usize,
+    scroll_idx: usize,
+    motion: Option<&tracks::MotionState>,
+    v: &mut crate::el::virtual_list::VirtualList,
+    raw_scroll: f64,
+    held: bool,
+    mode: TreeGrowthMode<'_>,
+) -> (f64, bool) {
+    if v.horizontal {
+        return v.locate(raw_scroll, held);
+    }
+    let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
+        return v.locate(raw_scroll, held);
+    };
+    let proj = project_in_tree(nodes, list_idx, scroll_idx, motion, mode);
+    if proj.unsettled {
+        let eff_top = (f64::from(v.top) + proj.dy).max(0.0);
+        let list_offset = (raw_scroll - eff_top).max(0.0);
+        v.set_passed((v.nested || !v.sole_scroll_child) && list_offset >= v.extent());
+        (list_offset, false)
+    } else {
+        v.locate(raw_scroll, held)
+    }
+}
+
+/// Fail-closed check for retained `VirtualWindowCertificate` eligibility: returns `true` if any
+/// ancestor `.growth(...)` stack between `list_idx` and `viewport_idx` is unsettled or holds
+/// deferred/closing/handoff/run growth state.
+pub(in crate::runtime) fn has_unsettled_enclosing_growth_for_cert(
+    nodes: &[Node],
+    list_idx: usize,
+    viewport_idx: usize,
+    motion: &tracks::MotionState,
+) -> bool {
+    if motion.stacks.is_empty()
+        || list_idx <= viewport_idx
+        || list_idx >= nodes.len()
+        || viewport_idx >= nodes.len()
+    {
+        return false;
+    }
+    let mut r = list_idx;
+    let mut steps = 0usize;
+    while r != viewport_idx && steps <= nodes.len() {
+        steps += 1;
+        let node_r = &nodes[r];
+        if node_r.above.is_some() {
+            break;
+        }
+        let Some(c) = node_r.parent() else {
+            break;
+        };
+        if c == r {
+            break;
+        }
+        let node_c = &nodes[c];
+        if node_c.growth.is_some()
+            && node_r.in_flow()
+            && let Some(stack) = motion.stacks.get(&node_c.id)
+        {
+            if stack.moving
+                || stack.growing
+                || !stack.closing.is_empty()
+                || !stack.pending_heights.is_empty()
+                || stack.width_hold != types::WidthHold::Off
+                || stack.handoff.row().is_some()
+                || !stack.runs.is_empty()
+            {
+                return true;
+            }
+            if let Some(g) = motion.grows.get(&node_r.id) {
+                let layout_h = node_r.target[3] - node_r.target[1];
+                if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
+                    || g.moving()
+                    || g.lift() > 0.0
+                    || stack.row_margin_unsettled(&node_r.id, g.h)
+                {
+                    return true;
+                }
+            }
+        }
+        r = c;
+    }
+    false
+}
+
+/// Pre-layout enclosing-growth projection for `Measurement::window` (and parked-list probes).
+/// Returns `Some(eff_top)` when any enclosing non-instant `.growth(...)` stack is unsettled or
+/// will grow/open on this commit, or `None` when settled.
+pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option<f64> {
+    if input.v.horizontal
+        || input.first
+        || input.reduced_motion
+        || input.tx.commit.lands()
+        || input.enclosing.is_empty()
+    {
+        return None;
+    }
+    let motion = input.motion.filter(|m| !m.stacks.is_empty())?;
+    let tx_snaps = input.tx.commit.snaps();
+    let explicit_instant = tx_snaps && input.tx.commit != Commit::Unprompted;
+    let cut = tx_snaps || input.tx.unprompted;
+    let asks_growth = !input.tx.growth_asked().is_empty();
+    let list_extent = input.v.extent();
+    let has_known_top = input.list_committed.is_some() || !input.trusts_estimates;
+
+    let mut unsettled = false;
+    let mut dy = 0.0f64;
+    let mut brand_new_base_top: Option<f64> = None;
+    let mut outer_dy_above_base = 0.0f64;
+
+    input.enclosing.for_each(|stack_path, row_path, virtual_mount| {
+        let Some(&cid) = input.path_ids.get(stack_path) else {
+            return;
+        };
+        let Some(stack) = motion.stacks.get(&cid) else {
+            return;
+        };
+        let resized = stack.window != input.viewport;
+        let rid = input.path_ids.get(row_path).copied();
+        let g = rid.and_then(|id| motion.grows.get(&id));
+        if let (Some(rid), Some(g)) = (rid, g) {
+            let active_fold = g.glide().is_some() && g.moving();
+            let preserve_unprompted =
+                active_fold || (input.tx.commit == Commit::Unprompted && g.moving());
+            let row_instant = if preserve_unprompted {
+                explicit_instant
+            } else {
+                tx_snaps
+            };
+            let row_node = committed_node_in(input.nodes, input.node_index, rid, row_path);
+            let projected_row_h = match (row_node, input.list_committed) {
+                (Some(ri), Some(li)) => {
+                    let rn = &input.nodes[ri];
+                    let ln = &input.nodes[li];
+                    let top_in_row = f64::from((ln.target[1] - rn.target[1]).max(0.0));
+                    let tail_in_row = f64::from((rn.target[3] - ln.target[3]).max(0.0));
+                    top_in_row + list_extent + tail_in_row
+                }
+                (Some(ri), None) if !input.trusts_estimates => {
+                    let rn = &input.nodes[ri];
+                    let row_scroll_top = input.prev_scroll.map_or(0.0, |si| {
+                        f64::from((rn.target[1] - input.nodes[si].target[1]).max(0.0))
+                    });
+                    let top_in_row = (f64::from(input.v.top) - row_scroll_top).max(0.0);
+                    top_in_row + list_extent
+                }
+                _ => list_extent,
+            };
+            let list_grew = list_extent > input.prior_list_extent + 0.5;
+            let target_changed = (projected_row_h - f64::from(g.target)).abs() > 0.5
+                || (input.list_committed.is_none() && list_grew);
+            let row_height_diff = if input.list_committed.is_some() || !input.trusts_estimates {
+                (f64::from(g.h) - projected_row_h).abs() > 0.5
+            } else {
+                f64::from(g.h) + 0.5 < projected_row_h || list_grew
+            };
+            let snap_change = ((row_instant && !asks_growth) || resized)
+                && !g.streaming
+                && target_changed;
+            let snap_resized_fold = resized && active_fold;
+            if !(snap_change || snap_resized_fold)
+                && (row_height_diff
+                    || g.moving()
+                    || stack.moving
+                    || stack.growing
+                    || stack.row_margin_unsettled(&rid, g.h))
+            {
+                unsettled = true;
+            }
+            let top = stack.tops.get(&rid).copied().unwrap_or(0.0);
+            let lift = if row_path != input.list_path
+                && !under_fold_header(motion, rid, input.list_path)
+            {
+                f64::from(g.lift())
+            } else {
+                0.0
+            };
+            let pres_top = stack.presented_row_top(&stack.order, &motion.grows, rid);
+            let link_dy = pres_top.map_or(0.0, |pt| pt - f64::from(top)) - lift;
+            if has_known_top {
+                dy += link_dy;
+            } else if brand_new_base_top.is_none() {
+                if let (Some(ci), Some(si)) = (
+                    committed_node_in(input.nodes, input.node_index, cid, stack_path),
+                    input.prev_scroll,
+                ) {
+                    let stack_top =
+                        f64::from((input.nodes[ci].target[1] - input.nodes[si].target[1]).max(0.0));
+                    let row_top = pres_top.unwrap_or_else(|| f64::from(top));
+                    brand_new_base_top = Some((stack_top + row_top - lift).max(0.0));
+                } else {
+                    dy += link_dy;
+                }
+            } else {
+                outer_dy_above_base += link_dy;
+            }
+        } else {
+            if !cut && !virtual_mount {
+                if list_extent > 0.5 || stack.moving || stack.growing {
+                    unsettled = true;
+                }
+            } else if !tx_snaps && !resized && (stack.moving || stack.growing) {
+                unsettled = true;
+            }
+            if !has_known_top
+                && brand_new_base_top.is_none()
+                && let (Some(ci), Some(si)) = (
+                    committed_node_in(input.nodes, input.node_index, cid, stack_path),
+                    input.prev_scroll,
+                )
+            {
+                let stack_top =
+                    f64::from((input.nodes[ci].target[1] - input.nodes[si].target[1]).max(0.0));
+                let stack_end = (tracks::MotionState::stack_presented_h(
+                    stack,
+                    &stack.order,
+                    &motion.grows,
+                ) - f64::from(stack.pad_bottom))
+                .max(0.0);
+                brand_new_base_top = Some((stack_top + stack_end).max(0.0));
+            }
+        }
+    });
+
+    if !unsettled {
+        return None;
+    }
+    let eff_top = if let Some(base) = brand_new_base_top {
+        (base + outer_dy_above_base).max(0.0)
+    } else {
+        (f64::from(input.v.top) + dy).max(0.0)
+    };
+    Some(eff_top)
+}
+
+/// Convenience wrapper around [`project_prelayout`] that updates `v.passed` and falls back to
+/// `v.locate(raw_scroll, held)` when enclosing growth is settled.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn locate_prelayout(
+    enclosing: EnclosingGrowth<'_>,
+    list_path: &str,
+    list_committed: Option<usize>,
+    prev_scroll: Option<usize>,
+    prior_list_extent: f64,
+    trusts_estimates: bool,
+    nodes: &[Node],
+    path_ids: &HashMap<types::NodePath, NodeId>,
+    node_index: &NodeIndex,
+    motion: Option<&tracks::MotionState>,
+    v: &mut crate::el::virtual_list::VirtualList,
+    raw_scroll: f64,
+    held: bool,
+    tx: &Tx,
+    first: bool,
+    reduced_motion: bool,
+    viewport: (f32, f32),
+) -> (f64, bool) {
+    if let Some(eff_top) = project_prelayout(PrelayoutInput {
+        enclosing,
+        list_path,
+        list_committed,
+        prev_scroll,
+        prior_list_extent,
+        trusts_estimates,
+        nodes,
+        path_ids,
+        node_index,
+        motion,
+        v,
+        tx,
+        first,
+        reduced_motion,
+        viewport,
+    }) {
+        let lo = (raw_scroll - eff_top).max(0.0);
+        v.set_passed((v.nested || !v.sole_scroll_child) && lo >= v.extent());
+        (lo, false)
+    } else {
+        v.locate(raw_scroll, held)
+    }
+}

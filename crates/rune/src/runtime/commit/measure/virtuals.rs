@@ -123,7 +123,11 @@ impl Measurement<'_> {
             let anchor_owned = self.scroll_requests.owns_anchor(&v.scroll_path);
             retry |= resize_proportion::finish_measured(
                 self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
-                resize_proportion::ConfirmInput { committing: self.committing, nodes, scroll_idx: si, list_path: path, held, owned, anchor_owned, tx, touch_scroll: *self.touch_scroll },
+                resize_proportion::ConfirmInput {
+                    committing: self.committing, nodes, list_idx: ci, scroll_idx: si, list_path: path,
+                    held, owned, anchor_owned, tx, touch_scroll: *self.touch_scroll,
+                    motion: self.motion, first: self.commits == 0, reduced_motion: self.reduced_motion, viewport: self.viewport,
+                },
             );
         }
         retry
@@ -148,6 +152,9 @@ impl Measurement<'_> {
         }
         let (flow, _) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el));
         let path = node_path(parent, el.key.as_deref(), index);
+        let el_instant = scroll.el_instant(el);
+        let growth_link = scroll.pending_link(el, path.as_str());
+        let scroll = scroll.enter_el(el, growth_link.as_ref(), el_instant);
         // A memo reused whole (live or warm-parked) whose lists mount what the last commit did
         // stays a placeholder, so flattening reuses or warm-splices its nodes, rows included.
         let _ = parent_sx;

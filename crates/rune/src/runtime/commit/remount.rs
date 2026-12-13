@@ -154,8 +154,20 @@ impl Measurement<'_> {
             let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
             let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
-            let (mut offset, pinned) = v.locate(offset, held);
-            v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
+            let (mut offset, pinned) = virtual_list::enclosing_growth::locate_in_tree(
+                self.nodes,
+                old_list_idx,
+                scroll_idx,
+                self.motion,
+                v,
+                offset,
+                held,
+                virtual_list::enclosing_growth::TreeGrowthMode::Applied,
+            );
+            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
+            if held {
+                v.anchor_offset = None;
+            }
             let owned = self.scroll_requests.owns_anchor(&v.scroll_path);
             let delta = if held || owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
@@ -173,6 +185,10 @@ impl Measurement<'_> {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };
             v.select_with(offset, pinned, budget, true);
+            if held {
+                v.anchor = None;
+                v.anchor_offset = None;
+            }
             for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
                 self.virtual_culled.insert(node_path(&path, Some(key), 0));
             }

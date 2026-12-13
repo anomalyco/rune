@@ -23,7 +23,7 @@ impl Measurement<'_> {
             assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
         }
         let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
-        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, .. } = scroll_ctx;
+        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, enclosing_growth, .. } = scroll_ctx;
         let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
         let kept = self.scroll_requests.keeps().any(|k| k.viewport == scroll_path);
         let pinned = if horizontal {
@@ -32,11 +32,12 @@ impl Measurement<'_> {
             sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())))
         };
         let has_old_scroll = old_scroll.is_some();
-        let mut offset = if horizontal {
+        let raw_scroll_offset = if horizontal {
             old_scroll.map_or(0.0, |s| s.x.offset)
         } else {
             old_scroll.map_or(0.0, |s| s.offset)
         };
+        let mut offset = raw_scroll_offset;
         // A new viewport has no size yet: its bound from the tree, else the window's.
         let first = if horizontal {
             if scroll_bound_w.is_finite() { scroll_bound_w } else { self.viewport.0 }
@@ -172,7 +173,12 @@ impl Measurement<'_> {
         v.set_visible_inset(el.cold.virtual_visible_inset);
         // The viewport's own pin moves its offset; the list windows where that leaves it.
         let held = pinned;
-        let (list_offset, pinned) = v.locate(offset, held);
+        let prior_list_extent = v.extent();
+        let (list_offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
+            enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
+            self.nodes, self.path_ids, self.node_index, self.motion, v, raw_scroll_offset, held,
+            tx, self.commits == 0, self.reduced_motion, self.viewport,
+        );
         offset = list_offset;
         let source = el.cold.virtual_rows.as_ref();
         let state = self.app.states_ref();
@@ -211,11 +217,11 @@ impl Measurement<'_> {
                 {
                     undo.promote_full(path, v);
                 }
-                v.try_append_rows(path, rows, state, self.commits, (!pinned && !v.passed()).then_some(offset))
+                v.try_append_rows(path, rows, state, self.commits, (!held && !pinned && !v.passed()).then_some(offset))
             });
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {
-            if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
+            if held || pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = appended {
             anchor
         } else {
@@ -241,7 +247,7 @@ impl Measurement<'_> {
             // (`row_reorder.rs`). Anchoring to the formerly first row as it changes slots
             // would scroll the entire list a second time. Inserts/removals still preserve
             // the reader's anchor, and so does a reorder that lands at once.
-            let anchor_offset = (!pinned && !v.passed()).then_some(offset);
+            let anchor_offset = (!held && !pinned && !v.passed()).then_some(offset);
             let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
             let skip_anchor_on_reorder = anchor_offset.is_some() && keys.len() == v.keys.len()
                 && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
@@ -329,7 +335,19 @@ impl Measurement<'_> {
                 exact_need,
             },
         );
-        v.anchor = anchor;
+        let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
+            enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
+            self.nodes, self.path_ids, self.node_index, self.motion, v, raw_scroll_offset, held,
+            tx, self.commits == 0, self.reduced_motion, self.viewport,
+        );
+        offset = post_offset;
+        pinned = post_pinned;
+        if held {
+            v.anchor = None;
+            v.anchor_offset = None;
+        } else {
+            v.anchor = anchor;
+        }
         let owned = self.scroll_requests.owns(scroll_path);
         let anchor_owned = self.scroll_requests.owns_anchor(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
@@ -361,7 +379,7 @@ impl Measurement<'_> {
         let budgets_fresh_retry = matches!(self.pass, Pass::Retry { n: ..=4 });
         let fresh_window = (shown.is_empty() || restored || v.replaced_view())
             && (!pinned || tx.commit.lands() || self.commits > 0);
-        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), budgets_fresh_retry, rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), &shown);
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), budgets_fresh_retry, rescaled, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
@@ -369,6 +387,10 @@ impl Measurement<'_> {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);
+        }
+        if held {
+            v.anchor = None;
+            v.anchor_offset = None;
         }
         if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_header = None; }
         // Keys are unique, so a key is mounted when its row's index is in the window or pinned header.
