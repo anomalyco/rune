@@ -215,7 +215,7 @@ fn word_ends_cross_platform_tailoring() {
 #[test]
 fn mixed_script_digits_preserve_wb8_boundaries() {
     let mut calls = 0usize;
-    for sample in ["1๑2", "1๑๒2", "a1๑2b", "1.๑", "a\u{0E31}b"] {
+    for sample in ["1๑2", "1๑๒2", "a1๑2b", "1.๑", "a\u{0E31}b", "1\u{0E31}2"] {
         assert!(
             complex_script_runs(sample).is_empty(),
             "non-dictionary digits/marks must not start a complex run in {sample:?}",
@@ -227,6 +227,11 @@ fn mixed_script_digits_preserve_wb8_boundaries() {
         assert_eq!(slices(sample, &ends), vec![sample]);
     }
     assert_eq!(calls, 0);
+
+    // Surrounding whitespace still splits cleanly while WB4 keeps the SA Extend mark attached.
+    let spaced = "a\u{0E31} b";
+    let spaced_ends = words_with_complex_segmenter(spaced, |_, _, _| true);
+    assert_eq!(slices(spaced, &spaced_ends), vec!["a\u{0E31}", " ", "b"]);
 
     // Thai letters flanking Thai digits keep the digits as one Numeric word between dictionary runs.
     let mixed = "ภาษา๑๒๓ไทย";

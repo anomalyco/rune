@@ -599,14 +599,7 @@ impl NativeSurface {
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
     }
 
-    #[cfg_attr(
-        all(
-            target_arch = "wasm32",
-            target_os = "unknown",
-            not(feature = "web-video")
-        ),
-        allow(dead_code)
-    )]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
     pub(crate) fn latest_draw_snapshot(
         &self,
     ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDelta>)> {

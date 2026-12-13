@@ -266,8 +266,8 @@ struct Writing {
 
 const JAPANESE: Writing = Writing {
     families: &["Hiragino Sans", "Hiragino Kaku Gothic", "ヒラギノ角ゴ", "Yu Gothic", "Meiryo", "CJK JP", "Noto Sans JP", "Source Han Sans JP"],
-    // Hiragino Sans GB is Chinese despite its name.
-    not: &[" GB"],
+    // Hiragino Sans GB is Simplified Chinese despite sharing the "Hiragino Sans" prefix.
+    not: &["Hiragino Sans GB", " GB"],
 };
 const KOREAN: Writing = Writing {
     families: &["SD Gothic", "Malgun", "CJK KR", "Noto Sans KR", " KR", "AppleGothic", "Nanum"],
@@ -286,12 +286,29 @@ const HONG_KONG: Writing = Writing {
     not: &[],
 };
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    if needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.contains(needle)
+    }
+}
+
 /// Where `name` stands in `writing`'s preference, if it draws it.
 fn draws(writing: &Writing, name: &str) -> Option<usize> {
-    if writing.not.iter().any(|part| name.contains(part)) {
+    if writing.not.iter().any(|part| contains_ascii_ci(name, part)) {
         return None;
     }
-    writing.families.iter().position(|part| name.contains(part))
+    writing.families.iter().position(|part| contains_ascii_ci(name, part))
 }
 
 /// `names` reordered for `writing`: its families first, in its order of preference, then
@@ -370,10 +387,25 @@ mod tests {
         assert_eq!(order(&[None, Some("Yu Gothic".into())], &JAPANESE), [1, 0]);
     }
 
+    /// macOS's Hiragino Sans GB (any casing or weight suffix) classifies as Simplified Chinese,
+    /// never as Japanese despite sharing the "Hiragino Sans" prefix.
+    #[test]
+    fn hiragino_sans_gb_classifies_as_simplified_chinese_not_japanese() {
+        for name in ["Hiragino Sans GB", "Hiragino Sans GB W3", "hiragino sans gb"] {
+            assert_eq!(draws(&JAPANESE, name), None, "{name} must not match JAPANESE");
+            assert!(draws(&SIMPLIFIED, name).is_some(), "{name} must match SIMPLIFIED");
+        }
+        assert!(draws(&JAPANESE, "Hiragino Sans").is_some());
+        assert!(draws(&JAPANESE, "hiragino sans").is_some());
+    }
+
     /// Setting the language it already shapes in changes nothing.
     #[test]
     fn a_text_system_changes_language_once() {
+        let _lang = ThreadLanguageGuard::new();
         let mut ts = TextSystem::default();
+        // Sync `ts.language_epoch` with the active `ThreadLanguageGuard` before setting `ja`.
+        ts.follow_language();
         let ja = Language::parse("ja").ok();
         assert!(ts.set_language(ja));
         assert!(!ts.set_language(ja));
@@ -451,7 +483,6 @@ mod tests {
     /// paragraph with the Traditional Chinese family.
     #[test]
     fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
-        use std::path::PathBuf;
         use std::sync::Arc;
 
         use parley::PositionedLayoutItem;
@@ -464,20 +495,18 @@ mod tests {
         let jp_bytes = crate::fonts::system_fonts::tests::make_test_font("Hiragino Sans", &shared, false);
         let tc_bytes = crate::fonts::system_fonts::tests::make_test_font("PingFang TC", &shared, false);
 
-        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-        ts.set_language(Language::parse("zh-Hant").ok());
+        // Isolate from global language mutations and OS CJK discovery (e.g. macOS Hiragino Sans GB).
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .families("Inter", "Inter")
+                .system_fonts(false)
+                .language("zh-Hant"),
+        );
         let jp_blob = Blob::new(Arc::new(jp_bytes));
         let tc_blob = Blob::new(Arc::new(tc_bytes));
-        if crate::system_fonts_enabled() {
-            assert!(ts.register_cjk_entries(vec![
-                (PathBuf::from("test-hiragino-sans.ttf"), jp_blob),
-                (PathBuf::from("test-pingfang-tc.ttf"), tc_blob),
-            ]));
-        } else {
-            let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, jp_blob);
-            ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, tc_blob));
-            register(&mut ts.font_cx.collection, &ids);
-        }
+        let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, jp_blob);
+        ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, tc_blob));
+        register(&mut ts.font_cx.collection, &ids);
 
         let text = "日本語の\n直骨角";
         let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 2.0, None);

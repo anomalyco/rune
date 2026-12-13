@@ -248,8 +248,8 @@ fn manifest_declares_opt_in_exr_feature_and_forwards_from_rune() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        image_manifest.lines().any(|l| l.trim() == r#"exr = ["image?/exr"]"#),
-        "rune-image Cargo.toml must declare opt-in `exr = [\"image?/exr\"]`"
+        image_manifest.lines().any(|l| l.trim() == r#"exr = ["dep:image", "image?/exr"]"#),
+        "rune-image Cargo.toml must declare opt-in `exr = [\"dep:image\", \"image?/exr\"]`"
     );
     assert!(
         rune_manifest.lines().any(|l| l.trim() == r#"exr = ["rune-image/exr"]"#),

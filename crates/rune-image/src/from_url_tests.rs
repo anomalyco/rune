@@ -103,16 +103,22 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let image_default = feature_list(&image_manifest, "default")
         .expect("rune-image manifest must declare a default feature");
     assert!(
-        image_default.contains(&"png") && image_default.contains(&"svg"),
-        "rune-image must enable png and svg by default, got {image_default:?}"
+        image_default.contains(&"png")
+            && image_default.contains(&"icc")
+            && image_default.contains(&"svg"),
+        "rune-image must enable png, icc, and svg by default, got {image_default:?}"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms", "dep:png"]"#),
-        "rune-image png feature must gate optional wasm32 image, moxcms, and png dependencies"
+        image_manifest.contains(r#"png = ["dep:image", "image?/png", "dep:png"]"#),
+        "rune-image png feature must gate optional image/png and png dependencies"
     );
     assert!(
-        image_manifest.contains(r#"image = { workspace = true, features = ["png"], optional = true }"#),
-        "rune-image wasm32 image dependency must be optional"
+        image_manifest.contains(r#"icc = ["dep:moxcms"]"#),
+        "rune-image icc feature must gate optional moxcms dependency"
+    );
+    assert!(
+        image_manifest.contains(r#"image = { workspace = true, optional = true }"#),
+        "rune-image image dependency must be optional"
     );
     assert!(
         image_manifest.contains(r#"moxcms = { workspace = true, optional = true }"#),

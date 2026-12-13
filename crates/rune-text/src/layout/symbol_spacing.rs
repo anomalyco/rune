@@ -243,15 +243,33 @@ pub(crate) fn merge_symbol_spacing(
     }
 }
 
+/// Whether an RTL run's clusters emit zero-advance combining marks ahead of their base glyph
+/// (`[mark2, mark1, base]`, as native RTL scripts like Arabic and Hebrew do) rather than after
+/// their base (`[base, mark1, mark2]`, as HarfRust emits for LTR scripts forced RTL via `U+202E`).
+fn marks_precede_base(run: &parley::Run<'_, Ink>) -> bool {
+    for cluster in run.visual_clusters() {
+        let mut saw_zero = false;
+        for g in cluster.glyphs() {
+            if g.advance == 0.0 {
+                saw_zero = true;
+            } else if saw_zero {
+                return true;
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
 /// Computes adjusted Y-down glyph offsets for `glyph_run` when stacked above/below combining marks
 /// vertically collide in a font lacking `mark`/`mkmk` GPOS anchors (such as `a\u{0308}\u{0304}`,
 /// `\u{00E4}\u{0304}`, or RTL Arabic/Hebrew stacked diacritics).
 ///
-/// Handles both LTR runs (visual order = logical order: `[base, mark1, mark2]`) and RTL runs
-/// (visual order = reversed logical order: `[mark2, mark1, base]`), returning offsets indexed in
-/// `glyph_run.glyphs()` visual order. Returns `None` on runs without zero-advance marks or runs
-/// whose marks are already cleanly separated by GPOS, paying zero outline-inspection cost on
-/// ordinary text.
+/// Handles LTR runs, RLO-overridden RTL runs (`[base, mark1, mark2]`), and native RTL runs
+/// (`[mark2, mark1, base]`), returning offsets indexed in `glyph_run.glyphs()` visual order.
+/// Returns `None` on runs without zero-advance marks or runs whose marks are already cleanly
+/// separated by GPOS, paying zero outline-inspection cost on ordinary text.
 pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f32>> {
     let run = glyph_run.run();
     let font_size = run.font_size();
@@ -282,13 +300,13 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f3
     let below_thresh = BELOW_MARK_MAX_EM * font_size;
 
     let glyphs: Vec<_> = glyph_run.glyphs().collect();
-    let is_rtl = run.is_rtl();
+    let reverse = run.is_rtl() && marks_precede_base(run);
     let mut ys = vec![0.0f32; glyphs.len()];
     let mut any_adjusted = false;
     // Current cluster's vertical ink envelope `(top, bottom)` in Y-down px relative to baseline.
     let mut env: Option<(f32, f32)> = None;
     for step in 0..glyphs.len() {
-        let idx = if is_rtl { glyphs.len() - 1 - step } else { step };
+        let idx = if reverse { glyphs.len() - 1 - step } else { step };
         let g = glyphs[idx];
         let b = glyph_bounds(&outlines, g.id, font_size, &coords);
         if g.advance > 0.0 {
@@ -373,7 +391,12 @@ mod tests {
 
     #[test]
     fn stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
-        let mut ts = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .fonts(&[PLEX])
+                .families("IBM Plex Mono", "IBM Plex Mono")
+                .system_fonts(false),
+        );
         for sample in ["a\u{0308}\u{0304}", "\u{00E4}\u{0304}"] {
             let layout = ts.layout_rich(sample, &[], TextStyle::new(14.0, 400.0).mono(), 1.5, None);
             let mut found_run = false;
@@ -415,42 +438,86 @@ mod tests {
         assert!(crate::fonts::fallback::is_collision_guarded_symbol('\u{20E3}'));
     }
 
+    /// Builds an `mkmk`-free Arabic SFNT font from `PLEX` (keeping `PLEX`'s `GPOS` table so
+    /// HarfRust does not run fallback mark stacking, while remapping `U+0628`/`U+064E`/`U+0651` to
+    /// `PLEX`'s `a`/`U+0308`/`U+0304` glyphs for deterministic native RTL `[mark2, mark1, base]`).
+    fn make_mkmk_free_arabic_plex() -> Vec<u8> {
+        let cm = FontRef::new(PLEX).unwrap().charmap();
+        let entries = [
+            (0x0628u32, cm.map('a').unwrap().to_u32()),
+            (0x064Eu32, cm.map('\u{0308}').unwrap().to_u32()),
+            (0x0651u32, cm.map('\u{0304}').unwrap().to_u32()),
+        ];
+        let num = u16::from_be_bytes([PLEX[4], PLEX[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = PLEX[12..12 + num * 16]
+            .as_chunks::<16>().0.iter()
+            .filter_map(|rec| {
+                let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+                if matches!(&tag, b"cmap" | b"GSUB") { return None; }
+                let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+                let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+                Some((tag, PLEX[off..off + len].to_vec()))
+            })
+            .collect();
+        let sub_len = (16 + 12 * entries.len()) as u32;
+        let mut cmap = Vec::with_capacity(12 + sub_len as usize);
+        for v in [0u16, 1, 3, 10] { cmap.extend_from_slice(&v.to_be_bytes()); }
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        for v in [12u16, 0] { cmap.extend_from_slice(&v.to_be_bytes()); }
+        for v in [sub_len, 0, entries.len() as u32] { cmap.extend_from_slice(&v.to_be_bytes()); }
+        for (cp, gid) in entries {
+            for v in [cp, cp, gid] { cmap.extend_from_slice(&v.to_be_bytes()); }
+        }
+        tables.push((*b"cmap", cmap));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let count = tables.len() as u16;
+        let mut es = 0u16;
+        while (1u16 << (es + 1)) <= count { es += 1; }
+        let sr = (1u16 << es) * 16;
+        let mut out = vec![0, 1, 0, 0];
+        for v in [count, sr, es, count * 16 - sr] { out.extend_from_slice(&v.to_be_bytes()); }
+        let mut off = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            for v in [0u32, off as u32, data.len() as u32] { out.extend_from_slice(&v.to_be_bytes()); }
+            off += (data.len() + 3) & !3;
+        }
+        for (_, data) in tables {
+            out.extend_from_slice(&data);
+            out.resize((out.len() + 3) & !3, 0);
+        }
+        out
+    }
+
     #[test]
     fn rtl_stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
-        let mut ts = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
-        // U+202E (RLO) forces an RTL bidi run so HarfBuzz/Parley emit marks before their base in
-        // visual order (`[mark2, mark1, base]`).
-        for sample in ["\u{202E}a\u{0308}\u{0304}\u{202C}", "\u{202E}\u{00E4}\u{0304}\u{202C}"] {
+        let check = |ts: &mut TextSystem, sample: &str, expect_marks_first: bool| {
             let layout = ts.layout_rich(sample, &[], TextStyle::new(14.0, 400.0).mono(), 1.5, None);
             let mut found_rtl_run = false;
             for line in layout.lines() {
                 for item in line.items() {
                     let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
                     let run = gr.run();
-                    if !run.is_rtl() {
-                        continue;
-                    }
+                    if !run.is_rtl() { continue; }
                     let glyphs: Vec<_> = gr.glyphs().collect();
-                    if glyphs.len() < 2 {
-                        continue;
-                    }
+                    if glyphs.len() < 2 { continue; }
+                    assert_eq!(super::marks_precede_base(run), expect_marks_first, "cluster order for {sample:?}");
                     let ys = run_mark_y_offsets(&gr).expect("RTL stacked marks should adjust y");
                     let font = run.font();
                     let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
                     let outlines = font_ref.outline_glyphs();
                     assert_eq!(ys.len(), glyphs.len());
-                    // Filter to drawn glyphs (skipping any empty bidi-control glyphs). In RTL visual
-                    // order, index 0 is the outer stacked mark and index 1 is the inner mark or base.
-                    let drawn: Vec<(f32, [f32; 4])> = glyphs
-                        .iter()
-                        .zip(&ys)
-                        .filter_map(|(g, &y)| {
-                            glyph_bounds(&outlines, g.id, run.font_size(), &[]).map(|b| (y, b))
-                        })
+                    let drawn: Vec<(f32, [f32; 4])> = glyphs.iter().zip(&ys)
+                        .filter_map(|(g, &y)| glyph_bounds(&outlines, g.id, run.font_size(), &[]).map(|b| (y, b)))
                         .collect();
                     assert!(drawn.len() >= 2, "expected at least 2 drawn RTL glyphs for {sample:?}");
-                    let mark_bot = drawn[0].0 - drawn[0].1[1];
-                    let prev_top = drawn[1].0 - drawn[1].1[3];
+                    let (outer, inner) = if expect_marks_first {
+                        (drawn[0], drawn[1])
+                    } else {
+                        (drawn[drawn.len() - 1], drawn[drawn.len() - 2])
+                    };
+                    let mark_bot = outer.0 - outer.1[1];
+                    let prev_top = inner.0 - inner.1[3];
                     assert!(
                         mark_bot <= prev_top - 0.5,
                         "RTL stacked mark overlapped for {sample:?}: mark_bot={mark_bot}, prev_top={prev_top}"
@@ -459,6 +526,26 @@ mod tests {
                 }
             }
             assert!(found_rtl_run, "expected shaped RTL glyph run for {sample:?}");
+        };
+
+        // 1. Native RTL Arabic (`[mark2, mark1, base]`) with an `mkmk`-free synthetic font.
+        let mut ts_arabic = TextSystem::with_config(
+            crate::FontConfig::new()
+                .with_font(make_mkmk_free_arabic_plex())
+                .families("IBM Plex Mono", "IBM Plex Mono")
+                .system_fonts(false),
+        );
+        check(&mut ts_arabic, "\u{0628}\u{064E}\u{0651}", true);
+
+        // 2. RLO-overridden Latin RTL (`[base, mark1, mark2]` after HarfRust native-dir flip).
+        let mut ts_rlo = TextSystem::with_config(
+            crate::FontConfig::new()
+                .fonts(&[PLEX])
+                .families("IBM Plex Mono", "IBM Plex Mono")
+                .system_fonts(false),
+        );
+        for sample in ["\u{202E}a\u{0308}\u{0304}\u{202C}", "\u{202E}\u{00E4}\u{0304}\u{202C}"] {
+            check(&mut ts_rlo, sample, false);
         }
     }
 

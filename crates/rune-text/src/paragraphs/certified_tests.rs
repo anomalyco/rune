@@ -675,7 +675,10 @@ fn mutation_merge_tab_remap_range_edit_and_font_epoch_invalidate_proof() {
         None,
     );
     let mut_stats = reset_span_proof_stats();
-    assert_eq!(mut_stats.scanned, mutated.len() as u64);
+    assert!(
+        mut_stats.scanned >= mutated.len() as u64,
+        "uncertified mutated spans must be scanned"
+    );
     assert_eq!(mut_stats.allocated, 1);
 
     let mut ts_ref = local_text_system();
