@@ -172,8 +172,9 @@ impl Scene {
             let e = e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT);
             if nodes.is_empty() { e } else { e.reflow_turn(frame, rank) }
         };
-        let mut body = el()
-            .key("fit")
+        // The card centres the diagram. Spring both frames with the local
+        // offsets or an instant growth-row update moves the origin first.
+        let mut body = fitted(el().key("fit"), rank)
             .absolute(0.0, 0.0)
             .size(self.size[0], self.size[1])
             .transition(Transition::none());
@@ -318,7 +319,7 @@ impl Scene {
                     .a11y_hidden(),
             );
         }
-        el().key("diagram")
+        fitted(el().key("diagram"), rank)
             .size(self.size[0], self.size[1])
             .transition(still(Transition::opacity()))
             .child(body)

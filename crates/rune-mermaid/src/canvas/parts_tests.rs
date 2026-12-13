@@ -219,6 +219,61 @@ fn diagram(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
 }
 
 #[test]
+fn centred_diagram_keeps_its_screen_position_when_width_retargets() {
+    fn draw(width: &f32, _: &mut Cx<f32>) -> El {
+        let mut paint = DiagramStyle::neutral(true);
+        paint.max_width = *width;
+        col().key("stack").w_full().growth(rune::GrowthSpec::default())
+            .child(col().key("reply").w_full().streaming(true)
+                .children(render_streaming(LOOP, &paint, Hover::Off, paint.text)))
+    }
+    let mount = |width| {
+        let mut rt = Runtime::new(width, draw, (960.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt
+    };
+    let frames = |rt: &Runtime<f32>| {
+        let els = rt.elements();
+        ["diagram", "fit", "n:A", "n:B", "n:C", "n:D"].map(|name| {
+            let [x, y, w, h] = els.iter().find(|e| e.key.as_deref() == Some(name)).unwrap().rect;
+            [x, y, x + w, y + h]
+        })
+    };
+    // Use separately mounted resting layouts as the two screen-space
+    // destinations. A diagram-relative check cannot see a jumping parent.
+    for (wide, narrow, turn) in [(920.0, 320.0, true), (320.0, 180.0, false), (920.0, 180.0, true)] {
+        let mut rt = mount(wide);
+        let from = frames(&rt);
+        let to = frames(&mount(narrow));
+        assert!((to[0][0] + to[0][2] - 960.0).abs() < 0.1);
+        if narrow == 180.0 { assert!(to[5][2] - to[5][0] < (from[5][2] - from[5][0]) * 0.9); }
+        let mut motion = [(0.0, 0.0); 2];
+        let mut small = false;
+        for k in 1..=255 {
+            if matches!(k, 1 | 76 | 151 | 157 | 164 | 173) {
+                small = !small;
+                rt.update(|s, tx| { tx.instant(); *s = if small { narrow } else { wide }; });
+            }
+            rt.frame(1.0 / 120.0);
+            let actual = frames(&rt);
+            for (axis, state) in motion.iter_mut().enumerate() {
+                let duration = if !turn { 0.24 } else if small == (axis == 0) { 0.40 } else { 0.14 };
+                *state = rune::Spring::new(duration, 0.0)
+                    .sample(state.0, state.1, if small { 1.0 } else { 0.0 }, 1.0 / 120.0);
+            }
+            for (i, rect) in actual.iter().enumerate() {
+                assert!(rect[0] >= 0.0 && rect[2] <= 960.0, "frame {k}: clipped {rect:?}");
+                for j in 0..4 {
+                    let expected = from[i][j] + (to[i][j] - from[i][j]) * motion[j % 2].0;
+                    assert!((rect[j] - expected).abs() <= 0.5,
+                        "{wide} → {narrow} frame {k} box {i} edge {j}: {} vs {expected}", rect[j]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn routes_keep_their_labels_and_ports_through_both_turns() {
     let rt = Runtime::new((LOOP.to_owned(), false), diagram, (960.0, 800.0), Env::new(true, 1.0));
     let mut run = rune::motion_gate::Run::new(rt, 120.0);
