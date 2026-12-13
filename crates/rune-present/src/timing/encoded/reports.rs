@@ -8,7 +8,10 @@ use rune_core::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use super::FrameSkip;
 use super::input::InputLatency;
-use super::{FrameCacheCounts, FrameEncoded, FrameOutcome, OnFrameEncoded};
+use super::{
+    CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
+    FramePacingCode, OnFrameEncoded,
+};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, FrameGpuStats, GpuMeta};
 use crate::timing::stage::ObservationSlot;
@@ -41,6 +44,9 @@ pub struct SavedAttempt {
     obs_attempt: AttemptDemand,
     pending_cache: Option<FrameCacheCounts>,
     pending_gpu_stats: Option<FrameGpuStats>,
+    pending_exec_path: FrameExecPath,
+    pending_pacing_code: FramePacingCode,
+    pending_paint_passes: Option<u8>,
 }
 
 /// A window's hook(s) and the count it numbers reports with.
@@ -61,6 +67,9 @@ struct Reporter {
     input: InputLatency,
     pending_cache: Option<FrameCacheCounts>,
     pending_gpu_stats: Option<FrameGpuStats>,
+    pending_exec_path: FrameExecPath,
+    pending_pacing_code: FramePacingCode,
+    pending_paint_passes: Option<u8>,
 }
 
 impl Reporter {
@@ -122,6 +131,9 @@ impl FrameReports {
                 input: InputLatency::default(),
                 pending_cache: None,
                 pending_gpu_stats: None,
+                pending_exec_path: FrameExecPath::Unknown,
+                pending_pacing_code: FramePacingCode::Unknown,
+                pending_paint_passes: None,
             })
         }))
     }
@@ -134,6 +146,9 @@ impl FrameReports {
             obs_attempt: r.obs_attempt,
             pending_cache: r.pending_cache.take(),
             pending_gpu_stats: r.pending_gpu_stats.take(),
+            pending_exec_path: std::mem::take(&mut r.pending_exec_path),
+            pending_pacing_code: std::mem::take(&mut r.pending_pacing_code),
+            pending_paint_passes: r.pending_paint_passes.take(),
         };
         let (enabled, epoch) = obs_state.unwrap_or((false, 0));
         r.obs_attempt = AttemptDemand::Latched { enabled, epoch };
@@ -152,6 +167,9 @@ impl FrameReports {
             r.obs_attempt = saved.obs_attempt;
             r.pending_cache = saved.pending_cache;
             r.pending_gpu_stats = saved.pending_gpu_stats;
+            r.pending_exec_path = saved.pending_exec_path;
+            r.pending_pacing_code = saved.pending_pacing_code;
+            r.pending_paint_passes = saved.pending_paint_passes;
         }
     }
 
@@ -182,6 +200,36 @@ impl FrameReports {
             && r.wanted()
         {
             r.pending_gpu_stats = Some(stats);
+        }
+    }
+
+    /// Attaches the canonical execution path for the immediately following frame report.
+    #[inline]
+    pub fn set_exec_path(&mut self, path: FrameExecPath) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            r.pending_exec_path = path;
+        }
+    }
+
+    /// Attaches the canonical pacing admission/skip code for the immediately following frame report.
+    #[inline]
+    pub fn set_pacing_code(&mut self, code: FramePacingCode) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            r.pending_pacing_code = code;
+        }
+    }
+
+    /// Attaches the number of paint passes executed for the immediately following frame report.
+    #[inline]
+    pub fn set_paint_passes(&mut self, passes: u8) {
+        if let Some(r) = self.0.as_mut()
+            && r.wanted()
+        {
+            r.pending_paint_passes = Some(passes);
         }
     }
 
@@ -228,6 +276,29 @@ impl FrameReports {
             && let Some(obs) = &r.obs
         {
             obs.deliver_gpu_meta(meta);
+        }
+    }
+
+    /// Delivers an asynchronously resolved scanout/present timing sample to the active gated
+    /// observation consumer so it can backfill `present_dt_us` and `target_lag_us` on `seq`.
+    #[inline]
+    pub fn deliver_presented_time(&self, completed: CompletedPresentTime) {
+        if let Some(r) = self.0.as_ref()
+            && r.obs_wanted()
+            && let Some(obs) = &r.obs
+        {
+            obs.deliver_presented_time(completed);
+        }
+    }
+
+    /// Delivers a pacing gate-skip classification to the active gated observation consumer.
+    #[inline]
+    pub fn deliver_gate_skip(&self, code: FramePacingCode) {
+        if let Some(r) = self.0.as_ref()
+            && r.obs_wanted()
+            && let Some(obs) = &r.obs
+        {
+            obs.deliver_gate_skip(code);
         }
     }
 
@@ -340,6 +411,9 @@ impl FrameReports {
         let deliver_obs = r.obs_wanted();
         let cache_counts = r.pending_cache.take();
         let gpu_stats = r.pending_gpu_stats.take();
+        let exec_path = std::mem::take(&mut r.pending_exec_path);
+        let pacing_code = std::mem::take(&mut r.pending_pacing_code);
+        let paint_passes = r.pending_paint_passes.take().unwrap_or(1);
         r.obs_attempt = AttemptDemand::Unlatched;
         if (deliver_legacy || deliver_obs)
             && let Some(at) = at
@@ -359,6 +433,9 @@ impl FrameReports {
                 cache_counts,
                 gpu_stats,
                 urgent_admitted,
+                exec_path,
+                pacing_code,
+                paint_passes,
             );
         } else {
             r.input.clear();
@@ -386,6 +463,9 @@ impl FrameReports {
         r.obs_attempt = AttemptDemand::Unlatched;
         r.pending_cache = None;
         r.pending_gpu_stats = None;
+        let exec_path = std::mem::take(&mut r.pending_exec_path);
+        let pacing_code = std::mem::take(&mut r.pending_pacing_code);
+        let paint_passes = r.pending_paint_passes.take().unwrap_or(1);
         match outcome {
             ReportOutcome::Skipped(_) => r.input.on_skipped(),
             _ => r.input.on_unchanged(),
@@ -403,6 +483,9 @@ impl FrameReports {
                 None,
                 None,
                 false,
+                exec_path,
+                pacing_code,
+                paint_passes,
             );
         } else {
             r.seq += 1;
@@ -423,6 +506,9 @@ impl FrameReports {
         cache_counts: Option<FrameCacheCounts>,
         gpu_stats: Option<FrameGpuStats>,
         urgent_admitted: bool,
+        exec_path: FrameExecPath,
+        pacing_code: FramePacingCode,
+        paint_passes: u8,
     ) {
         let Some(r) = &mut self.0 else { return };
         let (outcome, skipped) = match outcome {
@@ -450,6 +536,9 @@ impl FrameReports {
             cache_counts,
             gpu_stats,
             urgent_admitted,
+            exec_path,
+            pacing_code,
+            paint_passes,
         };
         r.seq += 1;
         if deliver_legacy && let Some(hook) = r.hook.as_mut() {

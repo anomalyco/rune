@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use procwatch::alloc::ThreadTraffic;
 use rune::time::Instant;
+
+mod backfill;
 mod snapshot;
 
 pub use snapshot::WindowSnapshot;
@@ -11,12 +13,12 @@ pub use snapshot::WindowSnapshot;
 #[cfg(test)]
 use rune::FrameStage;
 use rune::{FrameCacheCounts, FrameGate, FrameObservation, FrameOutcome, SurfaceCounts};
-use rune_perf::live::{BinRange, CacheCounts, LatencyHistogram, Quantile};
+use rune_perf::live::{BinRange, CacheCounts, LatencyHistogram};
 
 use crate::activity::ActivityTracker;
 use crate::config::{ConfigError, MonitorConfig};
 use crate::export::{CaptureExport, ExportMeta, build_export, gauge_breakdown};
-use crate::export_ring::{AttemptRecord, ExportFrame, ExportRing, ExportRingState, RingEvent};
+use crate::export_ring::{ExportRing, ExportRingState, HeldExportFrame, RingEvent};
 use crate::fast_paths::{FastPathObserver, FastPathsReport};
 use crate::process::ProcessHistory;
 use crate::spans::{HostAttribution, HostSpanHandle, HostSpanSummary, HostSpanTable};
@@ -80,7 +82,7 @@ enum Visibility {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum CaptureState {
+pub(super) enum CaptureState {
     Live,
     ArmedTrigger,
     Frozen {
@@ -99,44 +101,47 @@ impl CaptureState {
     }
 
     #[inline]
-    fn is_frozen(&self) -> bool {
+    pub(super) fn is_frozen(&self) -> bool {
         matches!(self, Self::Frozen { .. })
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct HeldPeak {
-    sample: FrameSample,
-    host_spans: Option<HostSpanSummary>,
-    export_frame: Option<(ExportFrame, Option<&'static str>)>,
-    expires_at: Instant,
+pub(super) struct HeldPeak {
+    pub(super) sample: FrameSample,
+    pub(super) host_spans: Option<HostSpanSummary>,
+    pub(super) export_frame: Option<HeldExportFrame>,
+    pub(super) expires_at: Instant,
 }
 
 /// Per-window live performance monitor owned by one window instance.
 pub struct WindowMonitor {
-    config: MonitorConfig,
+    pub(super) config: MonitorConfig,
     gate: FrameGate,
     visibility: Visibility,
-    capture: CaptureState,
-    attempt: AttemptReducer,
-    spans: HostSpanHandle,
-    last_host_attribution: Option<HostAttribution>,
-    last_drawn_host_attribution: Option<HostAttribution>,
-    frame_host_spans: Ring<(u64, Option<HostSpanSummary>)>,
+    pub(super) capture: CaptureState,
+    pub(super) attempt: AttemptReducer,
+    pub(super) spans: HostSpanHandle,
+    pub(super) last_host_attribution: Option<HostAttribution>,
+    pub(super) last_drawn_host_attribution: Option<HostAttribution>,
+    pub(super) last_attempt_seq: Option<u64>,
+    pub(super) last_attempt_was_drawn: bool,
+    pub(super) frame_host_spans: Ring<(u64, Option<HostSpanSummary>)>,
     last_refresh_hz: Option<f64>,
     fast_paths: Option<Box<FastPathObserver>>,
-    gpu_meta: Option<Box<rune::GpuMeta>>,
-    export_ring: ExportRingState,
+    pub(super) gpu_meta: Option<Box<rune::GpuMeta>>,
+    pub(super) export_ring: ExportRingState,
     pub(crate) trace: Option<Box<crate::chrome_trace::ChromeTraceRecorder>>,
-    epoch: Option<Instant>,
-    latency: Box<LatencyHistogram>,
-    frames: Ring<FrameSample>,
-    recent_breaches: Ring<FrameSample>,
-    held_peak: Option<HeldPeak>,
-    stats_window: StatsWindow,
+    pub(super) epoch: Option<Instant>,
+    pub(super) latency: Box<LatencyHistogram>,
+    pub(super) frames: Ring<FrameSample>,
+    pub(super) recent_breaches: Ring<FrameSample>,
+    pub(super) held_peak: Option<HeldPeak>,
+    pub(super) stats_window: StatsWindow,
     app_caches: [CacheCounts; APP_CACHE_SLOTS],
-    activity: ActivityTracker,
+    pub(super) activity: ActivityTracker,
     gauge: procwatch::Lease,
+    last_gauge_bytes: usize,
 }
 
 impl Drop for WindowMonitor {
@@ -161,6 +166,8 @@ impl WindowMonitor {
             spans,
             last_host_attribution: None,
             last_drawn_host_attribution: None,
+            last_attempt_seq: None,
+            last_attempt_was_drawn: false,
             frame_host_spans: Ring::new(PLOT_CAPACITY),
             last_refresh_hz: None,
             fast_paths: None,
@@ -176,6 +183,7 @@ impl WindowMonitor {
             app_caches: [CacheCounts::default(); APP_CACHE_SLOTS],
             activity: ActivityTracker::default(),
             gauge: procwatch::Lease::empty(&MONITOR_GAUGE),
+            last_gauge_bytes: 0,
         };
         monitor.sync_gauge();
         Ok(monitor)
@@ -209,7 +217,10 @@ impl WindowMonitor {
             .saturating_add(self.recent_breaches.retained_bytes())
             .saturating_add(self.stats_window.retained_bytes())
             .saturating_add(export_bytes)
-            .saturating_add(self.trace.as_deref().map_or(0, |t| std::mem::size_of::<crate::chrome_trace::ChromeTraceRecorder>().saturating_add(t.retained_bytes())))
+            .saturating_add(self.trace.as_deref().map_or(0, |t| {
+                size_of::<crate::chrome_trace::ChromeTraceRecorder>()
+                    .saturating_add(t.retained_bytes())
+            }))
             .saturating_add(frozen_bytes)
             .saturating_add(fast_path_bytes)
             .saturating_add(gpu_meta_bytes)
@@ -226,8 +237,13 @@ impl WindowMonitor {
 
     #[inline]
     pub(crate) fn sync_gauge(&mut self) {
-        if procwatch::gauges_enabled() {
-            self.gauge.set(self.retained_bytes());
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let bytes = self.retained_bytes();
+        if bytes != self.last_gauge_bytes {
+            self.last_gauge_bytes = bytes;
+            self.gauge.set(bytes);
         }
     }
 
@@ -388,7 +404,7 @@ impl WindowMonitor {
         }
     }
 
-    fn enter_frozen(&mut self, at: Instant) {
+    pub(super) fn enter_frozen(&mut self, at: Instant) {
         // Sync `rune.perf.monitor` before snapshotting gauges so any trigger-frame ring growth is
         // accurately reflected in frozen exports.
         self.sync_gauge();
@@ -434,8 +450,11 @@ impl WindowMonitor {
         if self.capture.is_frozen() {
             return;
         }
+        let mut trace_grew = false;
         if let Some(trace) = self.trace.as_deref_mut() {
+            let prev_cap = trace.ring_allocated_capacity();
             trace.observe_ref(&event);
+            trace_grew = trace.ring_allocated_capacity() != prev_cap;
         }
         match event {
             FrameObservation::Stage(stage_ev) => {
@@ -451,22 +470,33 @@ impl WindowMonitor {
             FrameObservation::FastPaths(fp) => self.observe_fast_paths(fp),
             FrameObservation::GpuTime(gt) => self.observe_gpu_time(gt),
             FrameObservation::GpuMeta(meta) => self.observe_gpu_meta(meta),
+            FrameObservation::PresentedTime(pt) => self.observe_presented_time(pt),
+            FrameObservation::GateSkip(code) => self.observe_gate_skip(code),
             FrameObservation::Encoded(enc) => {
                 if let Some(hz) = enc.refresh_hz().filter(|hz| hz.is_finite() && *hz > 0.0) {
                     self.last_refresh_hz = Some(hz);
                 }
-                self.observe_encoded_with_gpu(
-                    enc.at(),
-                    enc.seq(),
-                    enc.outcome(),
-                    enc.update_ms(),
-                    enc.encode_ms(),
-                    enc.input_to_frame(),
-                    enc.cache_counts(),
-                    enc.gpu_stats(),
-                );
+                self.observe_encoded_full(backfill::EncodedInput {
+                    at: enc.at(),
+                    present_returned: enc.present_returned(),
+                    presents_at: enc.presents_at(),
+                    seq: enc.seq(),
+                    outcome: enc.outcome(),
+                    skipped: enc.skipped(),
+                    update_ms: enc.update_ms(),
+                    encode_ms: enc.encode_ms(),
+                    input_to_frame: enc.input_to_frame(),
+                    cache: enc.cache_counts(),
+                    gpu_stats: enc.gpu_stats(),
+                    exec_path: enc.exec_path(),
+                    pacing_code: enc.pacing_code(),
+                    paint_passes: enc.paint_passes(),
+                });
             }
             _ => {}
+        }
+        if trace_grew {
+            self.sync_gauge();
         }
     }
 
@@ -497,6 +527,8 @@ impl WindowMonitor {
                 self.reset_live_trackers();
                 self.last_host_attribution = None;
                 self.last_drawn_host_attribution = None;
+                self.last_attempt_seq = None;
+                self.last_attempt_was_drawn = false;
                 self.frame_host_spans.clear();
                 self.export_ring.step(RingEvent::Clear { visible });
                 if let Some(trace) = self.trace.as_deref_mut() {
@@ -572,11 +604,7 @@ impl WindowMonitor {
             _ => None,
         }
     }
-    pub(crate) fn held_peak_export(
-        &self,
-        eval_at: Instant,
-    ) -> Option<(ExportFrame, Option<&'static str>)> {
-        // Borrow the held peak: copy out only its export frame, not the whole sample.
+    pub(crate) fn held_peak_export(&self, eval_at: Instant) -> Option<HeldExportFrame> {
         self.held_peak
             .as_ref()
             .filter(|p| eval_at < p.expires_at)
@@ -584,6 +612,9 @@ impl WindowMonitor {
     }
     pub(crate) fn export_ring_ref(&self) -> Option<&ExportRing> {
         self.export_ring.readable()
+    }
+    pub(crate) fn stats_window_len(&self) -> usize {
+        self.stats_window.len()
     }
     pub(crate) fn mean_alloc_bytes(&self) -> Option<f64> {
         self.stats_window.mean_alloc_bytes()
@@ -621,10 +652,13 @@ impl WindowMonitor {
         if self.capture.is_frozen() {
             return;
         }
+        let newly_boxed = self.fast_paths.is_none();
         self.fast_paths
             .get_or_insert_with(FastPathObserver::boxed)
             .observe(fp);
-        self.sync_gauge();
+        if newly_boxed {
+            self.sync_gauge();
+        }
     }
 
     pub(crate) fn sync_gate(&self) {
@@ -665,10 +699,20 @@ impl WindowMonitor {
         input_to_frame: Option<Duration>,
         cache: Option<FrameCacheCounts>,
     ) {
-        self.observe_encoded_with_gpu(at, seq, outcome, update_ms, encode_ms, input_to_frame, cache, None);
+        self.observe_encoded_with_gpu(
+            at,
+            seq,
+            outcome,
+            update_ms,
+            encode_ms,
+            input_to_frame,
+            cache,
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn observe_encoded_with_gpu(
         &mut self,
         at: Instant,
@@ -680,108 +724,21 @@ impl WindowMonitor {
         cache: Option<FrameCacheCounts>,
         gpu_stats: Option<rune::FrameGpuStats>,
     ) {
-        if self.capture.is_frozen() {
-            return;
-        }
-        let epoch = *self.epoch.get_or_insert(at);
-        self.activity.on_outcome(at, outcome);
-        let (stages, ui_alloc) = self.attempt.take_for_encoded(seq);
-        let host_attr = self.spans.take_for_encoded(seq);
-        self.last_host_attribution = Some(host_attr);
-
-        let is_drawn = outcome == FrameOutcome::Drawn;
-        let work = is_drawn
-            .then(|| frame_work_parts(update_ms, encode_ms))
-            .flatten();
-        let breached = is_drawn && work.is_some_and(|w| w >= self.config.work_budget);
-        let trigger_hit = self.capture == CaptureState::ArmedTrigger && breached;
-
-        let recorded_export = self
-            .export_ring
-            .active_or_materialize_mut()
-            .and_then(|ring| {
-                ring.record_attempt(AttemptRecord {
-                    seq,
-                    epoch,
-                    at,
-                    outcome,
-                    work,
-                    stages,
-                    host_attr,
-                    input_to_frame,
-                    ui_alloc,
-                    gpu_stats,
-                    breached,
-                    trigger_hit,
-                    quiet_threshold_us: self.config.quiet_attempt_threshold_us,
-                })
-            });
-
-        if !is_drawn {
-            if recorded_export.is_some() {
-                self.sync_gauge();
-            }
-            return;
-        }
-
-        let rolling_p995 = work.and_then(|w| {
-            self.latency.push(w);
-            self.stats_window.push(
-                stages,
-                cache,
-                input_to_frame,
-                ui_alloc.map(|a| a.bytes),
-                breached,
-            );
-            self.latency.quantile(Quantile::P995)
-        });
-
-        let sample = FrameSample {
-            seq,
+        self.observe_encoded_full(backfill::EncodedInput {
             at,
-            work,
-            stages,
+            present_returned: None,
+            presents_at: None,
+            seq,
+            outcome,
+            skipped: None,
+            update_ms,
+            encode_ms,
             input_to_frame,
-            ui_alloc,
             cache,
-            rolling_p995,
-        };
-
-        self.last_drawn_host_attribution = Some(host_attr);
-        let drawn_spans = match host_attr {
-            HostAttribution::Available(sum) => Some(sum),
-            HostAttribution::Unavailable(_) => None,
-        };
-
-        self.frames.push(sample);
-        if !self.spans.table().is_empty() || drawn_spans.is_some() {
-            self.frame_host_spans.push((seq, drawn_spans));
-        }
-
-        if breached {
-            self.recent_breaches.push(sample);
-        }
-
-        if let Some(w) = work
-            && self
-                .held_peak
-                .as_ref()
-                .is_none_or(|p| at >= p.expires_at || p.sample.work.is_none_or(|prev| w >= prev))
-        {
-            self.held_peak = Some(HeldPeak {
-                sample,
-                host_spans: drawn_spans,
-                export_frame: recorded_export,
-                expires_at: at + self.config.peak_hold,
-            });
-        }
-
-        if trigger_hit {
-            self.enter_frozen(at);
-            self.sync_gate();
-        }
-        self.sync_gauge();
+            gpu_stats,
+            exec_path: rune_present::FrameExecPath::Unknown,
+            pacing_code: rune_present::FramePacingCode::Unknown,
+            paint_passes: 1,
+        });
     }
 }
-
-use snapshot::frame_work_parts;

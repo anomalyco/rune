@@ -582,8 +582,8 @@ fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
 }
 
 #[test]
-fn stage_times_84b_saturation_and_roundtrip_parity() {
-    assert_eq!(std::mem::size_of::<StageTimes>(), 84);
+fn stage_times_100b_saturation_and_roundtrip_parity() {
+    assert_eq!(std::mem::size_of::<StageTimes>(), 100);
 
     let mut st = StageTimes::default();
     st.add_stage(FrameStage::View, Duration::from_nanos(123_456));
@@ -633,11 +633,15 @@ fn stage_times_84b_saturation_and_roundtrip_parity() {
 
 #[test]
 fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_count() {
-    assert_eq!(EXPORT_STAGE_COUNT, 21);
+    assert_eq!(EXPORT_STAGE_COUNT, 25);
     assert_eq!(STAGE_NAMES[17], "input");
     assert_eq!(STAGE_NAMES[18], "motion");
     assert_eq!(STAGE_NAMES[19], "a11y");
-    assert_eq!(STAGE_NAMES[20], "other");
+    assert_eq!(STAGE_NAMES[20], "poll");
+    assert_eq!(STAGE_NAMES[21], "damage");
+    assert_eq!(STAGE_NAMES[22], "occlude");
+    assert_eq!(STAGE_NAMES[23], "layers");
+    assert_eq!(STAGE_NAMES[24], "other");
     assert_eq!(default_stage_group(FrameStage::Input), StageGroup::Host);
     assert_eq!(default_stage_group(FrameStage::Motion), StageGroup::Host);
     assert_eq!(default_stage_group(FrameStage::A11y), StageGroup::Host);

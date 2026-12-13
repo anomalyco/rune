@@ -14,7 +14,7 @@ pub use chrome::{
     PoseChromeQuad, PoseSubmit, VerticalNativeChromeSpec,
 };
 pub use step::step_pose_fast_path;
-pub use telemetry::{PoseRejectReason, PoseTelemetry};
+pub use telemetry::{PoseDirtySubreason, PoseNoArmedReason, PoseRejectReason, PoseTelemetry};
 
 use crate::composite::sample_translation_px;
 use crate::content::{LayerContentKey, RetainedLayerContent};

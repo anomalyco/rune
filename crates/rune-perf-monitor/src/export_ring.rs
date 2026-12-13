@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use procwatch::alloc::ThreadTraffic;
 use rune::time::Instant;
-use rune::{FrameOutcome, FrameStage};
+use rune::{FrameCacheCounts, FrameOutcome, FrameStage};
+use rune_perf::live::CacheCounts;
+use rune_present::{FrameExecPath, FramePacingCode};
 
 use crate::spans::{
     EXPORT_TOP_SPANS, HostAttribution, HostSpanEntry, nanos_to_us_round, nanos_to_us_round_u64,
@@ -33,6 +35,39 @@ pub(crate) fn outcome_index(outcome: FrameOutcome) -> usize {
     }
 }
 
+/// Counts of pacing gate skips observed over the active export ring horizon, by reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GateSkipCounts {
+    pub total: u64,
+    pub stale: u64,
+    pub submit_gap: u64,
+    pub target_gap: u64,
+    pub drain: u64,
+    pub other: u64,
+}
+
+impl GateSkipCounts {
+    #[inline]
+    pub fn record(&mut self, code: FramePacingCode) {
+        self.total = self.total.saturating_add(1);
+        match code {
+            FramePacingCode::SkipStale => self.stale = self.stale.saturating_add(1),
+            FramePacingCode::SkipSubmitGap => self.submit_gap = self.submit_gap.saturating_add(1),
+            FramePacingCode::SkipTargetGap => self.target_gap = self.target_gap.saturating_add(1),
+            FramePacingCode::SkipDrain => self.drain = self.drain.saturating_add(1),
+            _ => self.other = self.other.saturating_add(1),
+        }
+    }
+}
+
+/// Export frame plus resolved static interned labels pinned alongside a held peak.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldExportFrame {
+    pub(crate) frame: ExportFrame,
+    pub(crate) top_system: Option<&'static str>,
+    pub(crate) whole_why: Option<&'static str>,
+}
+
 pub(crate) struct AttemptRecord {
     pub(crate) seq: u64,
     pub(crate) epoch: Instant,
@@ -43,7 +78,12 @@ pub(crate) struct AttemptRecord {
     pub(crate) host_attr: HostAttribution,
     pub(crate) input_to_frame: Option<Duration>,
     pub(crate) ui_alloc: Option<ThreadTraffic>,
+    pub(crate) cache: Option<FrameCacheCounts>,
     pub(crate) gpu_stats: Option<rune::FrameGpuStats>,
+    pub(crate) exec_path: FrameExecPath,
+    pub(crate) pacing_code: FramePacingCode,
+    pub(crate) paint_passes: u8,
+    pub(crate) present_wait: Option<Duration>,
     pub(crate) breached: bool,
     pub(crate) trigger_hit: bool,
     pub(crate) quiet_threshold_us: u32,
@@ -54,11 +94,17 @@ pub(crate) struct AttemptRecord {
 pub(crate) struct ExportRing {
     items: Vec<ExportFrame>,
     top_systems: Vec<&'static str>,
+    whole_reasons: Vec<&'static str>,
     capacity: usize,
     head: usize,
     len: usize,
     outcome_counts: [u64; 3],
     omitted_quiet_attempts: u64,
+    omitted_unchanged: u64,
+    omitted_skipped: u64,
+    gate_skips: GateSkipCounts,
+    memo_cache: CacheCounts,
+    paint_cache: CacheCounts,
     host_unavailable_count: u64,
 }
 
@@ -73,30 +119,41 @@ impl ExportRing {
         Some(Self {
             items,
             top_systems: Vec::new(),
+            whole_reasons: Vec::new(),
             capacity,
             head: 0,
             len: 0,
             outcome_counts: [0; 3],
             omitted_quiet_attempts: 0,
+            omitted_unchanged: 0,
+            omitted_skipped: 0,
+            gate_skips: GateSkipCounts::default(),
+            memo_cache: CacheCounts::default(),
+            paint_cache: CacheCounts::default(),
             host_unavailable_count: 0,
         })
     }
 
-    pub(crate) fn record_attempt(
-        &mut self,
-        rec: AttemptRecord,
-    ) -> Option<(ExportFrame, Option<&'static str>)> {
+    pub(crate) fn record_attempt(&mut self, rec: AttemptRecord) -> (Option<HeldExportFrame>, bool) {
         let idx = outcome_index(rec.outcome);
         self.outcome_counts[idx] = self.outcome_counts[idx].saturating_add(1);
+        if let Some(c) = rec.cache {
+            self.memo_cache = self
+                .memo_cache
+                .saturating_add(CacheCounts::new(u64::from(c.memo_hits), u64::from(c.memo_misses)));
+            self.paint_cache = self
+                .paint_cache
+                .saturating_add(CacheCounts::new(u64::from(c.paint_hits), u64::from(c.paint_misses)));
+        }
 
         let is_drawn = rec.outcome == FrameOutcome::Drawn;
         let retain = if is_drawn || rec.quiet_threshold_us == 0 {
             true
         } else {
             let threshold = u64::from(rec.quiet_threshold_us);
-            let stage_over = rec.stages.is_some_and(|st| {
-                nanos_to_us_round_u64(st.work_exclusive_nanos()) >= threshold
-            });
+            let stage_over = rec
+                .stages
+                .is_some_and(|st| nanos_to_us_round_u64(st.work_exclusive_nanos()) >= threshold);
             let host_over = matches!(
                 rec.host_attr,
                 HostAttribution::Available(sum) if sum.non_pacing_measured_us() >= threshold
@@ -105,7 +162,15 @@ impl ExportRing {
         };
         if !retain {
             self.omitted_quiet_attempts = self.omitted_quiet_attempts.saturating_add(1);
-            return None;
+            match rec.outcome {
+                FrameOutcome::Unchanged => {
+                    self.omitted_unchanged = self.omitted_unchanged.saturating_add(1);
+                }
+                _ => {
+                    self.omitted_skipped = self.omitted_skipped.saturating_add(1);
+                }
+            }
+            return (None, false);
         }
 
         let mut flags = 0u16;
@@ -158,6 +223,11 @@ impl ExportRing {
                     ([HostSpanEntry::default(); EXPORT_TOP_SPANS], 0, 0, 0, None, 0)
                 }
             };
+        let prev_caps = (
+            self.items.capacity(),
+            self.top_systems.capacity(),
+            self.whole_reasons.capacity(),
+        );
         let top_system_idx = intern_top_system_into(&mut self.top_systems, top_system, &mut saturated);
         let top_system_us = if top_system_idx == 0 { 0 } else { top_system_us };
         let runtime_uninstrumented_us = match (rec.stages, rec.host_attr) {
@@ -167,15 +237,28 @@ impl ExportRing {
             }
             _ => 0,
         };
-        let work_us = if is_drawn { opt_dur_to_us(rec.work, &mut saturated) } else { None };
+        let work_us = if is_drawn {
+            opt_dur_to_us(rec.work, &mut saturated)
+        } else {
+            None
+        };
         let input_to_frame_us = opt_dur_to_us(rec.input_to_frame, &mut saturated);
-        let (gpu_us, draw_calls, render_passes, damage_pct) = match rec.gpu_stats {
+        let present_wait_us = opt_dur_to_us(rec.present_wait, &mut saturated);
+        let (gpu_us, draw_calls, render_passes, damage_pct, whole_why) = match rec.gpu_stats {
             Some(g) => {
                 flags |= EXPORT_FLAG_HAS_GPU_STATS;
-                (g.gpu_us, g.draw_calls, g.render_passes, Some(g.damage_pct))
+                (
+                    g.gpu_us,
+                    g.draw_calls,
+                    g.render_passes,
+                    Some(g.damage_pct),
+                    g.whole_why,
+                )
             }
-            None => (None, 0, 0, None),
+            None => (None, 0, 0, None, None),
         };
+        let whole_why_idx =
+            intern_top_system_into(&mut self.whole_reasons, whole_why, &mut saturated);
         if saturated {
             flags |= EXPORT_FLAG_SATURATED;
         }
@@ -201,9 +284,29 @@ impl ExportRing {
             draw_calls,
             render_passes,
             damage_pct,
+            exec_path: rec.exec_path,
+            whole_why_idx,
+            paint_passes: rec.paint_passes,
+            pacing_code: rec.pacing_code,
+            present_wait_us,
+            present_dt_us: None,
+            target_lag_us: None,
         });
         self.push(frame);
-        Some((frame, top_system))
+        let grew = prev_caps
+            != (
+                self.items.capacity(),
+                self.top_systems.capacity(),
+                self.whole_reasons.capacity(),
+            );
+        (
+            Some(HeldExportFrame {
+                frame,
+                top_system,
+                whole_why,
+            }),
+            grew,
+        )
     }
 
     fn push(&mut self, frame: ExportFrame) {
@@ -252,6 +355,33 @@ impl ExportRing {
         false
     }
 
+    /// Backfills asynchronously resolved scanout/present timing onto the retained frame matching `seq`.
+    pub(crate) fn backfill_presented_time(
+        &mut self,
+        seq: u64,
+        present_dt_us: Option<u32>,
+        target_lag_us: Option<i32>,
+    ) -> bool {
+        let count = self.items.len();
+        if self.len == 0 || count == 0 {
+            return false;
+        }
+        for offset in (0..self.len).rev() {
+            let idx = (self.head + offset) % count;
+            if self.items[idx].seq == seq {
+                self.items[idx].set_presented_time(present_dt_us, target_lag_us);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Records one pacing gate-skip classification on this ring's active horizon.
+    #[inline]
+    pub(crate) fn record_gate_skip(&mut self, code: FramePacingCode) {
+        self.gate_skips.record(code);
+    }
+
     /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`)
     /// and updated total main-thread work/breach flag onto the retained frame matching `seq` (or
     /// the newest frame when `seq` is `None`).
@@ -263,7 +393,7 @@ impl ExportRing {
         new_work: Option<std::time::Duration>,
         breached: bool,
         trigger_hit: bool,
-    ) -> Option<(ExportFrame, Option<&'static str>)> {
+    ) -> Option<HeldExportFrame> {
         let stage_idx = crate::stages::stage_index(stage)?;
         let count = self.items.len();
         if self.len == 0 || count == 0 {
@@ -278,8 +408,13 @@ impl ExportRing {
                     self.items[idx].set_work_and_breach(work, breached, trigger_hit);
                 }
                 let frame = self.items[idx];
-                let top_sys = frame.top_system_from(&self.top_systems);
-                return Some((frame, top_sys));
+                let top_system = frame.top_system_from(&self.top_systems);
+                let whole_why = frame.whole_why_from(&self.whole_reasons);
+                return Some(HeldExportFrame {
+                    frame,
+                    top_system,
+                    whole_why,
+                });
             }
         }
         None
@@ -302,24 +437,45 @@ impl ExportRing {
     pub(crate) fn clear(&mut self) {
         self.items.clear();
         self.top_systems.clear();
+        self.whole_reasons.clear();
         self.head = 0;
         self.len = 0;
         self.outcome_counts = [0; 3];
         self.omitted_quiet_attempts = 0;
+        self.omitted_unchanged = 0;
+        self.omitted_skipped = 0;
+        self.gate_skips = GateSkipCounts::default();
+        self.memo_cache = CacheCounts::default();
+        self.paint_cache = CacheCounts::default();
         self.host_unavailable_count = 0;
     }
 
     #[inline]
     pub(crate) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(self.items.capacity().saturating_mul(std::mem::size_of::<ExportFrame>()))
-            .saturating_add(self.top_systems.capacity().saturating_mul(std::mem::size_of::<&'static str>()))
+            .saturating_add(
+                self.items
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ExportFrame>()),
+            )
+            .saturating_add(
+                self.top_systems
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<&'static str>()),
+            )
+            .saturating_add(
+                self.whole_reasons
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<&'static str>()),
+            )
     }
     #[cfg(test)]
     #[inline]
     pub(crate) fn allocated_capacity(&self) -> usize { self.items.capacity() }
     #[inline]
     pub(crate) fn top_systems(&self) -> &[&'static str] { &self.top_systems }
+    #[inline]
+    pub(crate) fn whole_reasons(&self) -> &[&'static str] { &self.whole_reasons }
     #[inline]
     pub(crate) fn len(&self) -> usize { self.len }
     #[inline]
@@ -331,6 +487,16 @@ impl ExportRing {
     #[inline]
     pub(crate) fn omitted_quiet_attempts(&self) -> u64 { self.omitted_quiet_attempts }
     #[inline]
+    pub(crate) fn omitted_unchanged(&self) -> u64 { self.omitted_unchanged }
+    #[inline]
+    pub(crate) fn omitted_skipped(&self) -> u64 { self.omitted_skipped }
+    #[inline]
+    pub(crate) fn gate_skips(&self) -> GateSkipCounts { self.gate_skips }
+    #[inline]
+    pub(crate) fn memo_cache(&self) -> CacheCounts { self.memo_cache }
+    #[inline]
+    pub(crate) fn paint_cache(&self) -> CacheCounts { self.paint_cache }
+    #[inline]
     pub(crate) fn host_unavailable_count(&self) -> u64 { self.host_unavailable_count }
 }
 
@@ -340,23 +506,15 @@ impl ExportRing {
 pub(crate) enum ExportRingState {
     #[default]
     Inactive,
-    /// Recording is enabled while the ring holds zero recorded frames (e.g. enabled while hidden
-    /// or hidden before any frame is recorded); zero heap bytes are retained until shown or the
-    /// first frame is recorded.
     Dormant { capacity: usize },
     Active(Box<ExportRing>),
-    /// Recording was turned off while capture was `Frozen`; retain captured frames until unfreeze,
-    /// `Clear`, re-enable, or explicit [`RingEvent::Release`].
     PreservedWhileFrozen(Box<ExportRing>),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RingEvent {
     SetRecording { active: bool, visible: bool, frozen: bool, capacity: usize },
-    /// Monitor became hidden while unfrozen: release storage into `Dormant` only if empty
-    /// (`len == 0`), preserving any previously recorded frames across hide/show.
     HideUnfrozen,
-    /// Monitor became visible: materialize a `Dormant` export ring into `Active`.
     Show,
     Release,
     Unfreeze { visible: bool },
@@ -440,20 +598,21 @@ impl ExportRingState {
         }
     }
 
-    /// Returns the active export ring, lazily materializing a `Dormant` ring on first record.
     #[inline]
-    pub(crate) fn active_or_materialize_mut(&mut self) -> Option<&mut ExportRing> {
+    pub(crate) fn active_or_materialize_mut(&mut self) -> (Option<&mut ExportRing>, bool) {
+        let mut materialized = false;
         if let Self::Dormant { capacity } = *self {
             *self = ExportRing::try_new(capacity)
                 .map_or(Self::Inactive, |r| Self::Active(Box::new(r)));
+            materialized = matches!(self, Self::Active(_));
         }
-        match self {
-            Self::Active(ring) => Some(ring),
+        let ring = match self {
+            Self::Active(ring) => Some(ring.as_mut()),
             Self::Inactive | Self::Dormant { .. } | Self::PreservedWhileFrozen(_) => None,
-        }
+        };
+        (ring, materialized)
     }
 
-    /// Returns the active export ring without materializing a `Dormant` ring.
     #[inline]
     pub(crate) fn active_mut(&mut self) -> Option<&mut ExportRing> {
         match self {

@@ -96,6 +96,11 @@ enum ScratchState {
         seq: u64,
         summary: HostSpanSummary,
     },
+    /// Collecting post-Redraw `FrameStage::A11y` host spans after `Redraw::End` closed `base`.
+    PostA11y {
+        base: HostSpanSummary,
+        collecting: Collecting,
+    },
     Invalid {
         seq: u64,
         reason: HostSpanInvalidReason,
@@ -291,6 +296,65 @@ fn invalidate(
     StepResult::None
 }
 
+fn merge_summaries(mut base: HostSpanSummary, extra: HostSpanSummary) -> HostSpanSummary {
+    let mut len = usize::from(base.len).min(EXPORT_TOP_SPANS);
+    let mut omitted_us = base.omitted_us.saturating_add(extra.omitted_us);
+    for entry in extra.entries() {
+        let mut merged_existing = false;
+        for slot in &mut base.entries[..len] {
+            if slot.stage_idx == entry.stage_idx && slot.span_id == entry.span_id {
+                slot.us = slot.us.saturating_add(entry.us);
+                merged_existing = true;
+                break;
+            }
+        }
+        if merged_existing {
+            // Re-sort small fixed array (`<= 8`) descending by `us`, tie-break ascending by key.
+            let mut i = len;
+            while i > 1 {
+                let mut swapped = false;
+                for j in 1..i {
+                    let a = base.entries[j - 1];
+                    let b = base.entries[j];
+                    let b_better = b.us > a.us
+                        || (b.us == a.us && (b.stage_idx, b.span_id) < (a.stage_idx, a.span_id));
+                    if b_better {
+                        base.entries.swap(j - 1, j);
+                        swapped = true;
+                    }
+                }
+                if !swapped {
+                    break;
+                }
+                i -= 1;
+            }
+        } else {
+            insert_top_entry(&mut base.entries, &mut len, &mut omitted_us, *entry);
+        }
+    }
+    base.len = len as u8;
+    base.omitted_us = omitted_us;
+    for (dst, &src) in base
+        .stage_attributed_us
+        .iter_mut()
+        .zip(extra.stage_attributed_us.iter())
+    {
+        *dst = dst.saturating_add(src);
+    }
+    base.runtime_attributed_ns = base
+        .runtime_attributed_ns
+        .saturating_add(extra.runtime_attributed_ns);
+    base.non_pacing_attributed_ns = base
+        .non_pacing_attributed_ns
+        .saturating_add(extra.non_pacing_attributed_ns);
+    base.poll_count = base.poll_count.saturating_add(extra.poll_count);
+    if extra.top_system.is_some() && extra.top_system_us > base.top_system_us {
+        base.top_system = extra.top_system;
+        base.top_system_us = extra.top_system_us;
+    }
+    base
+}
+
 /// Single explicit transition function for per-attempt host sub-span attribution.
 fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers) -> StepResult {
     if matches!(*state, ScratchState::Detached) {
@@ -315,8 +379,11 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
             StepResult::None
         }
         ScratchEvent::Reset | ScratchEvent::SetTable(_) => {
-            if let ScratchState::Collecting(c) = *state {
-                bufs.clear_dirty(c.dirty_stages);
+            match *state {
+                ScratchState::Collecting(c) | ScratchState::PostA11y { collecting: c, .. } => {
+                    bufs.clear_dirty(c.dirty_stages);
+                }
+                _ => {}
             }
             if let ScratchEvent::SetTable(table) = event {
                 bufs.table = table;
@@ -334,12 +401,42 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
             boundary,
             seq,
         } => {
-            let Some(seq) = seq else {
+            if stage == FrameStage::A11y
+                && boundary == StageBoundary::Begin
+                && let ScratchState::Closed {
+                    seq: closed_seq,
+                    summary,
+                } = *state
+                && seq.is_none_or(|s| s == closed_seq)
+            {
+                bufs.stage_stack[0] = FrameStage::A11y;
+                *state = ScratchState::PostA11y {
+                    base: summary,
+                    collecting: Collecting {
+                        generation: bufs.alloc_generation(),
+                        seq: closed_seq,
+                        stage_depth: 1,
+                        last_ts: at,
+                        span_depth: 0,
+                        next_entry_id: 1,
+                        dirty_stages: 0,
+                        poll_count: 0,
+                        top_system: None,
+                        top_system_ns: 0,
+                    },
+                };
                 return StepResult::None;
-            };
+            }
             if stage == FrameStage::Redraw && boundary == StageBoundary::Begin {
-                if let ScratchState::Collecting(c) = *state {
-                    bufs.clear_dirty(c.dirty_stages);
+                let Some(seq) = seq else {
+                    return StepResult::None;
+                };
+                match *state {
+                    ScratchState::Collecting(c)
+                    | ScratchState::PostA11y { collecting: c, .. } => {
+                        bufs.clear_dirty(c.dirty_stages);
+                    }
+                    _ => {}
                 }
                 bufs.stage_stack[0] = FrameStage::Redraw;
                 *state = ScratchState::Collecting(Collecting {
@@ -356,12 +453,36 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
                 });
                 return StepResult::None;
             }
-            let ScratchState::Collecting(mut c) = *state else {
-                return StepResult::None;
+            let (base, mut c) = match *state {
+                ScratchState::Collecting(c) => {
+                    let Some(seq) = seq else {
+                        return StepResult::None;
+                    };
+                    if c.seq != seq {
+                        return invalidate(
+                            state,
+                            bufs,
+                            c,
+                            HostSpanInvalidReason::SequenceMismatch,
+                        );
+                    }
+                    (None, c)
+                }
+                ScratchState::PostA11y { base, collecting } => {
+                    if let Some(seq) = seq
+                        && seq != collecting.seq
+                    {
+                        return invalidate(
+                            state,
+                            bufs,
+                            collecting,
+                            HostSpanInvalidReason::SequenceMismatch,
+                        );
+                    }
+                    (Some(base), collecting)
+                }
+                _ => return StepResult::None,
             };
-            if c.seq != seq {
-                return invalidate(state, bufs, c, HostSpanInvalidReason::SequenceMismatch);
-            }
             if at < c.last_ts {
                 return invalidate(state, bufs, c, HostSpanInvalidReason::NonMonotonicTimestamp);
             }
@@ -378,7 +499,13 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
                     }
                     bufs.stage_stack[usize::from(c.stage_depth)] = stage;
                     c.stage_depth += 1;
-                    *state = ScratchState::Collecting(c);
+                    *state = match base {
+                        Some(base) => ScratchState::PostA11y {
+                            base,
+                            collecting: c,
+                        },
+                        None => ScratchState::Collecting(c),
+                    };
                 }
                 StageBoundary::End => {
                     if c.stage_depth == 0
@@ -403,10 +530,20 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
                             );
                         }
                         let seq = c.seq;
-                        let summary = finalize_summary(c, bufs);
+                        let part = finalize_summary(c, bufs);
+                        let summary = match base {
+                            Some(base) => merge_summaries(base, part),
+                            None => part,
+                        };
                         *state = ScratchState::Closed { seq, summary };
                     } else {
-                        *state = ScratchState::Collecting(c);
+                        *state = match base {
+                            Some(base) => ScratchState::PostA11y {
+                                base,
+                                collecting: c,
+                            },
+                            None => ScratchState::Collecting(c),
+                        };
                     }
                 }
             }
@@ -414,7 +551,7 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
         }
         ScratchEvent::Interrupted => {
             match *state {
-                ScratchState::Collecting(c) => {
+                ScratchState::Collecting(c) | ScratchState::PostA11y { collecting: c, .. } => {
                     bufs.clear_dirty(c.dirty_stages);
                     *state = ScratchState::Invalid {
                         seq: c.seq,
@@ -432,8 +569,10 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
             StepResult::None
         }
         ScratchEvent::SpanEnter { at, id } => {
-            let ScratchState::Collecting(mut c) = *state else {
-                return StepResult::None;
+            let (base, mut c) = match *state {
+                ScratchState::Collecting(c) => (None, c),
+                ScratchState::PostA11y { base, collecting } => (Some(base), collecting),
+                _ => return StepResult::None,
             };
             if !bufs.table.contains(id) {
                 return invalidate(state, bufs, c, HostSpanInvalidReason::UnknownSpan);
@@ -460,12 +599,20 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
                 depth: c.span_depth,
             };
             c.span_depth += 1;
-            *state = ScratchState::Collecting(c);
+            *state = match base {
+                Some(base) => ScratchState::PostA11y {
+                    base,
+                    collecting: c,
+                },
+                None => ScratchState::Collecting(c),
+            };
             StepResult::Entered(token)
         }
         ScratchEvent::SpanExit { at, token } => {
-            let ScratchState::Collecting(mut c) = *state else {
-                return StepResult::None;
+            let (base, mut c) = match *state {
+                ScratchState::Collecting(c) => (None, c),
+                ScratchState::PostA11y { base, collecting } => (Some(base), collecting),
+                _ => return StepResult::None,
             };
             if token.monitor_id != bufs.monitor_id
                 || token.generation != c.generation
@@ -485,23 +632,35 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
             }
             c.charge(at, bufs);
             c.span_depth -= 1;
-            *state = ScratchState::Collecting(c);
+            *state = match base {
+                Some(base) => ScratchState::PostA11y {
+                    base,
+                    collecting: c,
+                },
+                None => ScratchState::Collecting(c),
+            };
             StepResult::None
         }
         ScratchEvent::NotePollPass => {
-            if let ScratchState::Collecting(c) = state {
-                c.poll_count = c.poll_count.saturating_add(1);
+            match state {
+                ScratchState::Collecting(c) | ScratchState::PostA11y { collecting: c, .. } => {
+                    c.poll_count = c.poll_count.saturating_add(1);
+                }
+                _ => {}
             }
             StepResult::None
         }
         ScratchEvent::SystemSample { name, dur } => {
-            if !name.is_empty()
-                && let ScratchState::Collecting(c) = state
-            {
-                let ns = dur.as_nanos().min(u128::from(u64::MAX)) as u64;
-                if ns > c.top_system_ns {
-                    c.top_system = Some(name);
-                    c.top_system_ns = ns;
+            if !name.is_empty() {
+                match state {
+                    ScratchState::Collecting(c) | ScratchState::PostA11y { collecting: c, .. } => {
+                        let ns = dur.as_nanos().min(u128::from(u64::MAX)) as u64;
+                        if ns > c.top_system_ns {
+                            c.top_system = Some(name);
+                            c.top_system_ns = ns;
+                        }
+                    }
+                    _ => {}
                 }
             }
             StepResult::None
@@ -517,14 +676,17 @@ fn step(state: &mut ScratchState, event: ScratchEvent, bufs: &mut ScratchBuffers
                     *state = ScratchState::Idle;
                     HostAttribution::Unavailable(reason)
                 }
-                ScratchState::Collecting(c) if c.seq == seq => {
+                ScratchState::Collecting(c) | ScratchState::PostA11y { collecting: c, .. }
+                    if c.seq == seq =>
+                {
                     bufs.clear_dirty(c.dirty_stages);
                     *state = ScratchState::Idle;
                     HostAttribution::Unavailable(HostSpanInvalidReason::UnbalancedStage)
                 }
                 ScratchState::Closed { .. }
                 | ScratchState::Invalid { .. }
-                | ScratchState::Collecting(_) => {
+                | ScratchState::Collecting(_)
+                | ScratchState::PostA11y { .. } => {
                     HostAttribution::Unavailable(HostSpanInvalidReason::SequenceMismatch)
                 }
                 ScratchState::Idle | ScratchState::Detached => {
@@ -556,7 +718,10 @@ impl HostSpanScratch {
 
     #[inline]
     pub(super) fn is_collecting(&self) -> bool {
-        matches!(self.state, ScratchState::Collecting(_))
+        matches!(
+            self.state,
+            ScratchState::Collecting(_) | ScratchState::PostA11y { .. }
+        )
     }
 
     #[inline]
@@ -564,7 +729,8 @@ impl HostSpanScratch {
         self.bufs.monitor_id == token.monitor_id
             && matches!(
                 self.state,
-                ScratchState::Collecting(c) if c.generation == token.generation && c.seq == token.seq
+                ScratchState::Collecting(c) | ScratchState::PostA11y { collecting: c, .. }
+                    if c.generation == token.generation && c.seq == token.seq
             )
     }
 }
