@@ -211,9 +211,7 @@ fn png_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
         chunks += 1;
         let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
         let kind = &bytes[pos + 4..pos + 8];
-        let Some(end) = pos.checked_add(12).and_then(|n| n.checked_add(len)) else {
-            return None;
-        };
+        let end = pos.checked_add(12).and_then(|n| n.checked_add(len))?;
         if end > bytes.len() {
             break;
         }

@@ -219,7 +219,7 @@ impl Renderer {
         target: &Target,
         mb_idx: usize,
     ) {
-        self.draw_motion_blur_pass(&mut **pass, format, blend, target, mb_idx);
+        self.draw_motion_blur_pass(pass, format, blend, target, mb_idx);
     }
 
     pub(crate) fn draw_motion_blur_pass(

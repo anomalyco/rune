@@ -88,7 +88,7 @@ pub(crate) fn clamp_adjacent_line_overlaps_by(
             if prev_max_y1 > curr_min_y0 {
                 let split = seam(prev_li, curr_li)
                     .filter(|&y| y.is_finite() && y > prev_min_y0 && y < curr_max_y1)
-                    .unwrap_or_else(|| 0.5 * (prev_max_y1 + curr_min_y0));
+                    .unwrap_or(0.5 * (prev_max_y1 + curr_min_y0));
                 for (bb, _) in &mut rects[prev_start..prev_end] {
                     bb.y1 = bb.y1.min(split).max(bb.y0);
                 }

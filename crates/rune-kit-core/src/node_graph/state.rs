@@ -510,7 +510,8 @@ impl NodeGraphState {
         self.nodes
             .iter()
             .zip(rects)
-            .filter_map(|(node, rect)| rects_intersect(rect, vis).then(|| node.id.clone()))
+            .filter(|(_, rect)| rects_intersect(*rect, vis))
+            .map(|(node, _)| node.id.clone())
             .collect()
     }
 

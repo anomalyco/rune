@@ -1,7 +1,7 @@
 //! Keep the routed path, including each arrowhead, attached to moving node ports.
 use std::collections::HashMap;
 
-use rune::{El, Shape, shape::Op};
+use rune::{El, shape::Op};
 
 use super::Piece;
 

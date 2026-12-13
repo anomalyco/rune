@@ -127,7 +127,7 @@ impl Renderer {
         } else {
             images.take_dirty_pages(&mut to_visit);
             if !self.uploads.block_images.retry_pages.is_empty() {
-                to_visit.extend(self.uploads.block_images.retry_pages.drain(..));
+                to_visit.append(&mut self.uploads.block_images.retry_pages);
             }
             if new_len > old_len {
                 to_visit.extend(old_len..new_len);
