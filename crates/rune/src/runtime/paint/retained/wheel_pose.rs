@@ -12,6 +12,10 @@ use crate::runtime::scroll_nudge::Nudge;
 use crate::runtime::scroll_touch::TouchScroll;
 use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
 
+/// Trailing settle window (seconds) after an unphased direct-wheel `PoseOnly` frame before
+/// scheduling one non-`view()` `build()` pass to resync an active `Rewind` tape.
+pub(super) const DIRECT_WHEEL_REWIND_SETTLE: f64 = 0.15;
+
 pub(super) struct WheelEasePoseRollback {
     id: NodeId,
     layer_id: RetainedLayerId,
@@ -622,20 +626,37 @@ impl RuntimeCore {
     /// mounted `scroll_chrome` drivers without clobbering unrelated loop or caret wakes.
     pub(super) fn sync_retained_scroll_hold_wake(&mut self) {
         let now = self.now_clock();
+        let earliest_hold_due = self.earliest_retained_scroll_hold_due(now);
+        self.wake_for_scroll_hold(earliest_hold_due);
+    }
+
+    pub(super) fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
         let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(now))
             .flatten();
         let chrome_hold_due = self.earliest_chrome_hold_wake_at(now);
-        let earliest_hold_due = self
-            .scroll
+        self.scroll
             .scrolls
             .values()
             .flat_map(|st| [st.nudge.due(), st.hand.due()])
             .flatten()
             .chain(phased_hold_due)
             .chain(chrome_hold_due)
-            .min_by(f64::total_cmp);
-        self.wake_for_scroll_hold(earliest_hold_due);
+            .min_by(f64::total_cmp)
+    }
+
+    /// Arms `scroll_hold_wake` at `due` (preserving any earlier scroll/chrome hold wake and
+    /// independent of distant unrelated `loop_wake`s) so an active unpaused `Rewind` resyncs via
+    /// one trailing non-`view()` `build()` pass.
+    #[inline]
+    pub(super) fn schedule_rewind_resync_at(&mut self, due: f64) {
+        if self.motion.rewind().is_some_and(|r| !r.is_paused()) && !self.needs_commit() {
+            let now = self.now_clock();
+            let target = self
+                .earliest_retained_scroll_hold_due(now)
+                .map_or(due, |existing| existing.min(due));
+            self.wake_for_scroll_hold(Some(target));
+        }
     }
 
     /// Returns `true` when a persistent per-frame blocker is active that would immediately reject

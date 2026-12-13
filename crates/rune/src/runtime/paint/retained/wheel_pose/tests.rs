@@ -529,6 +529,21 @@ fn classify_pose_gate_rejection_explicit_state_table() {
     );
 }
 
+fn rewind_synced(rt: &Runtime<HudScrollState>) -> bool {
+    rt.core()
+        .motion
+        .rewind_can_record_unchanged(rt.core().viewport)
+}
+
+fn wants_lazy_arm(rt: &Runtime<HudScrollState>) -> bool {
+    rt.core()
+        .paint
+        .present
+        .as_deref()
+        .unwrap()
+        .wants_lazy_pose_arm()
+}
+
 fn rewind_node_y(clip: &crate::rewind::Clip, name: &str) -> f32 {
     let last = clip.len().checked_sub(1).expect("rewind clip must have frames");
     clip.frame(last)
@@ -586,32 +601,20 @@ fn wheel_ease_and_burst_with_active_rewind_run_pose_only_mark_needs_sync_and_res
     let rewind = crate::rewind::Rewind::new();
     rt.update(|_, tx| tx.record_rewind(Some(&rewind)));
     let _ = rt.frame(1.0 / 120.0);
-    assert!(
-        rt.core()
-            .motion
-            .rewind_can_record_unchanged(rt.core().viewport),
-        "initial full frame must leave active Rewind in Synced state"
-    );
+    assert!(rewind_synced(&rt), "initial full frame must leave Rewind Synced");
     let vp_id = viewport_node_id(&rt);
     let initial_row_y = rewind_node_y(&rewind.snapshot_clip(), "row-4");
 
-    // 1. Notched WheelEase with active Rewind attached runs wholly on PoseOnly with 0
-    //    UnrelatedDirtyOrCommit rejections, marks Rewind NeedsSync mid-burst, and schedules one
-    //    trailing non-view() build() resync upon landing.
-    let _ = rt
-        .present_arm_pose_headless([240, 190])
-        .expect("retained scrollport with active Rewind must arm PoseOnly");
+    // 1. Notched WheelEase with active Rewind runs wholly on PoseOnly (0 UnrelatedDirtyOrCommit),
+    //    marks Rewind NeedsSync mid-burst, and schedules immediate resync on landing even when a
+    //    distant unrelated `loop_wake` is armed.
+    let _ = rt.present_arm_pose_headless([240, 190]).expect("arm with Rewind must succeed");
+    let distant_land = rt.core().now_clock() + 5.0;
+    rt.core_mut().motion.arm_loop_wake(distant_land, distant_land);
     let pose0 = rt.present_pose_telemetry().pose_only_frames;
-    let rej0 = rt
-        .present_pose_telemetry()
-        .rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit);
+    let rej0 = rt.present_pose_telemetry().rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit);
 
-    rt.wheel_event(
-        WheelEvent::new(0.0, -36.0)
-            .at(100.0, 100.0)
-            .precise(false)
-            .notch(true),
-    );
+    rt.wheel_event(WheelEvent::new(0.0, -36.0).at(100.0, 100.0).precise(false).notch(true));
     assert!(rt.core().retained_present_animating());
 
     let mut pose_steps = 0usize;
@@ -619,101 +622,69 @@ fn wheel_ease_and_burst_with_active_rewind_run_pose_only_mark_needs_sync_and_res
         if !rt.core().retained_present_animating() {
             break;
         }
-        assert_eq!(
-            rt.core().can_pose_only_frame(),
-            Ok(()),
-            "WheelEase with active Rewind must admit PoseOnly"
-        );
-        let _ = rt
-            .present_step_pose_headless([240, 190])
-            .expect("WheelEase PoseOnly step with active Rewind must succeed");
+        assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+        let _ = rt.present_step_pose_headless([240, 190]).expect("WheelEase PoseOnly must succeed");
         pose_steps += 1;
-        assert!(
-            !rt.core()
-                .motion
-                .rewind_can_record_unchanged(rt.core().viewport),
-            "PoseOnly frame must mark Rewind NeedsSync so stale pre-scroll rects are never recorded unchanged"
-        );
+        assert!(!rewind_synced(&rt), "PoseOnly must mark Rewind NeedsSync mid-burst");
     }
     assert!(pose_steps >= 2, "expected multi-frame WheelEase glide, got {pose_steps}");
     let tel = rt.present_pose_telemetry();
     assert_eq!(tel.pose_only_frames - pose0, pose_steps as u64);
-    assert_eq!(
-        tel.rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit),
-        rej0,
-        "active Rewind must never trigger UnrelatedDirtyOrCommit during WheelEase"
-    );
+    assert_eq!(tel.rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit), rej0);
 
-    let views_before_resync = rt.present_view_commits();
-    assert!(
-        !rt.core().needs_commit(),
-        "settled WheelEase Rewind resync must not force a view() commit"
-    );
-    assert!(
-        !rt.core().rests(),
-        "settled WheelEase with unsynced Rewind must schedule a trailing build() resync wake"
-    );
+    let views_before = rt.present_view_commits();
+    assert!(!rt.core().needs_commit());
+    assert!(rt.core().wake_deadline().is_some_and(|d| d <= rt.core().now_clock() + 1e-6));
     let settled_scroll_y = rt.core().scroll.scrolls[&vp_id].offset as f32;
     assert!(settled_scroll_y > 10.0);
 
     let _ = rt.frame(1.0 / 60.0);
-    assert_eq!(
-        rt.present_view_commits(),
-        views_before_resync,
-        "trailing Rewind resync must paint settled rects without rebuilding view()"
-    );
-    assert!(
-        rt.core()
-            .motion
-            .rewind_can_record_unchanged(rt.core().viewport),
-        "trailing build() must resync Rewind back to Synced"
-    );
-    assert!(rt.core().rests(), "runtime must rest cleanly after Rewind resync");
+    assert_eq!(rt.present_view_commits(), views_before, "resync must skip view()");
+    assert!(rewind_synced(&rt), "trailing build() must resync Rewind to Synced");
+    assert!(rt.core().rests());
     let settled_row_y = rewind_node_y(&rewind.snapshot_clip(), "row-4");
-    assert!(
-        (settled_row_y - (initial_row_y - settled_scroll_y)).abs() <= 0.5,
-        "Rewind must capture settled WheelEase rect (initial={initial_row_y}, scroll={settled_scroll_y}, recorded={settled_row_y})"
-    );
+    assert!((settled_row_y - (initial_row_y - settled_scroll_y)).abs() <= 0.5);
 
-    // 2. Direct precise wheel burst ended via `wheel_ended` (`finish_retained_pose_wheel_burst`)
-    //    likewise marks NeedsSync mid-burst and schedules one trailing non-view() build() resync.
-    let _ = rt
-        .present_arm_pose_headless([240, 190])
-        .expect("re-arm after WheelEase resync must succeed");
+    // 2. Phased direct wheel burst ended via `wheel_ended()` resyncs immediately without `view()`.
+    let _ = rt.present_arm_pose_headless([240, 190]).expect("re-arm must succeed");
     rt.wheel_event(
         WheelEvent::new(0.0, -20.0)
             .at(100.0, 100.0)
             .phase(crate::GesturePhase::Began)
             .precise(true),
     );
-    let _ = rt
-        .present_step_pose_headless([240, 190])
-        .expect("direct precise wheel with active Rewind must step PoseOnly");
-    assert!(
-        !rt.core()
-            .motion
-            .rewind_can_record_unchanged(rt.core().viewport)
-    );
+    let _ = rt.present_step_pose_headless([240, 190]).expect("direct wheel PoseOnly must succeed");
+    assert!(!rewind_synced(&rt));
     rt.wheel_ended();
-    let views_before_burst_resync = rt.present_view_commits();
-    assert!(!rt.core().needs_commit());
-    assert!(
-        !rt.core().rests(),
-        "finish_retained_pose_wheel_burst with unsynced Rewind must schedule a trailing resync wake"
-    );
+    let views_burst = rt.present_view_commits();
+    assert!(!rt.core().needs_commit() && !rt.core().rests());
     let burst_scroll_y = rt.core().scroll.scrolls[&vp_id].offset as f32;
     let _ = rt.frame(1.0 / 60.0);
-    assert_eq!(rt.present_view_commits(), views_before_burst_resync);
-    assert!(
-        rt.core()
-            .motion
-            .rewind_can_record_unchanged(rt.core().viewport)
-    );
+    assert_eq!(rt.present_view_commits(), views_burst);
+    assert!(rewind_synced(&rt));
     let burst_row_y = rewind_node_y(&rewind.snapshot_clip(), "row-4");
-    assert!(
-        (burst_row_y - (initial_row_y - burst_scroll_y)).abs() <= 0.5,
-        "Rewind must capture settled burst rect (initial={initial_row_y}, scroll={burst_scroll_y}, recorded={burst_row_y})"
-    );
+    assert!((burst_row_y - (initial_row_y - burst_scroll_y)).abs() <= 0.5);
+
+    // 3. Unphased direct wheel burst (no `wheel_ended()`) arms a sliding trailing settle wake
+    //    earlier than any distant `loop_wake` and resyncs Rewind once the settle window elapses.
+    let _ = rt.present_arm_pose_headless([240, 190]).expect("re-arm before unphased wheel");
+    let distant_wake = rt.core().now_clock() + 5.0;
+    rt.core_mut().motion.arm_loop_wake(distant_wake, distant_wake);
+    for _ in 0..2 {
+        rt.wheel_event(WheelEvent::new(0.0, -12.0).at(100.0, 100.0).precise(true));
+        let _ = rt.present_step_pose_headless([240, 190]).expect("unphased wheel PoseOnly");
+    }
+    assert!(!rewind_synced(&rt));
+    let settle_wake = rt.core().wake_deadline().expect("unphased wheel must arm settle wake");
+    assert!(settle_wake > rt.core().now_clock() && settle_wake < distant_wake);
+    let views_unphased = rt.present_view_commits();
+    let unphased_scroll_y = rt.core().scroll.scrolls[&vp_id].offset as f32;
+    let _ = rt.frame(super::DIRECT_WHEEL_REWIND_SETTLE + 0.01);
+    assert_eq!(rt.present_view_commits(), views_unphased);
+    assert!(rewind_synced(&rt), "elapsed settle wake must resync Rewind to Synced");
+    assert!(rt.core().rests());
+    let unphased_row_y = rewind_node_y(&rewind.snapshot_clip(), "row-4");
+    assert!((unphased_row_y - (initial_row_y - unphased_scroll_y)).abs() <= 0.5);
     rt.present_shutdown();
 }
 
@@ -724,66 +695,40 @@ fn touch_coast_with_active_rewind_steps_pose_only_marks_needs_sync_and_resyncs_o
     let rewind = crate::rewind::Rewind::new();
     rt.update(|_, tx| tx.record_rewind(Some(&rewind)));
     let _ = rt.frame(1.0 / 120.0);
-    assert!(
-        rt.core()
-            .motion
-            .rewind_can_record_unchanged(rt.core().viewport)
-    );
+    assert!(rewind_synced(&rt));
     let vp_id = viewport_node_id(&rt);
 
     let t0 = rt.core().clock;
     swipe_y_at_vel(&mut rt, 1, 100.0, 140.0, -2000.0, 0.04, t0);
     assert!(rt.frame(FRAME), "post-lift frame must enter TouchScroll::Coasting");
-    assert!(
-        rt.core()
-            .motion
-            .rewind_can_record_unchanged(rt.core().viewport)
-    );
+    assert!(rewind_synced(&rt));
     let before_pose_offset = rt.core().scroll.scrolls[&vp_id].offset as f32;
     let before_pose_row_y = rewind_node_y(&rewind.snapshot_clip(), "row-4");
 
-    let _ = rt
-        .present_arm_pose_headless([240, 190])
-        .expect("retained touch-coast viewport with active Rewind must arm PoseOnly");
-    {
-        let st = rt.core_mut().scroll.scrolls.get_mut(&vp_id).unwrap();
-        st.mode = st.mode.to_momentum(180.0);
-    }
+    let _ = rt.present_arm_pose_headless([240, 190]).expect("touch coast arm with Rewind");
+    let st = rt.core_mut().scroll.scrolls.get_mut(&vp_id).unwrap();
+    st.mode = st.mode.to_momentum(180.0);
 
     let pose0 = rt.present_pose_telemetry().pose_only_frames;
-    let rej0 = rt
-        .present_pose_telemetry()
-        .rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit);
+    let rej0 = rt.present_pose_telemetry().rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit);
 
     for step in 0..3 {
-        assert_eq!(
-            rt.core().can_pose_only_frame_with_touch_coast(),
-            Ok(()),
-            "TouchCoast frame {step} with active Rewind must admit PoseOnly"
-        );
+        assert_eq!(rt.core().can_pose_only_frame_with_touch_coast(), Ok(()));
         let plan = rt
             .core_mut()
             .step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1)
-            .expect("TouchCoast PoseOnly step with active Rewind must succeed");
+            .expect("TouchCoast PoseOnly with active Rewind must succeed");
         rt.core_mut()
             .paint
             .present
             .as_deref_mut()
             .unwrap()
             .note_pose_submit_succeeded(plan.encoded_frame_id);
-        assert!(
-            !rt.core()
-                .motion
-                .rewind_can_record_unchanged(rt.core().viewport),
-            "TouchCoast PoseOnly frame {step} must mark Rewind NeedsSync"
-        );
+        assert!(!rewind_synced(&rt), "TouchCoast PoseOnly frame {step} must mark Rewind NeedsSync");
     }
 
-    // Approach settle threshold: one more PoseOnly frame above 10 pt/s, then settle via Full.
-    {
-        let st = rt.core_mut().scroll.scrolls.get_mut(&vp_id).unwrap();
-        st.mode = st.mode.to_momentum(10.5);
-    }
+    let st = rt.core_mut().scroll.scrolls.get_mut(&vp_id).unwrap();
+    st.mode = st.mode.to_momentum(10.5);
     let plan = rt
         .core_mut()
         .step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1)
@@ -797,36 +742,18 @@ fn touch_coast_with_active_rewind_steps_pose_only_marks_needs_sync_and_resyncs_o
 
     let tel = rt.present_pose_telemetry();
     assert_eq!(tel.pose_only_frames - pose0, 4);
-    assert_eq!(
-        tel.rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit),
-        rej0,
-        "active Rewind must not trigger UnrelatedDirtyOrCommit during TouchCoast PoseOnly"
-    );
+    assert_eq!(tel.rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit), rej0);
 
     assert_eq!(
-        rt.core_mut()
-            .step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1),
+        rt.core_mut().step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1),
         Err(PoseRejectReason::UnrelatedDirtyOrCommit),
-        "settling coast tick must hand off cleanly to Full"
     );
-    assert!(
-        !rt.frame(FRAME),
-        "Full fallback on settling coast frame must halt coast and resync Rewind"
-    );
-    assert!(
-        rt.core()
-            .motion
-            .rewind_can_record_unchanged(rt.core().viewport),
-        "settling Full frame must resync Rewind back to Synced"
-    );
-    let settled_offset = rt.core().scroll.scrolls[&vp_id].offset as f32;
-    let delta_scroll = settled_offset - before_pose_offset;
+    assert!(!rt.frame(FRAME), "Full fallback on settling coast must halt coast and resync Rewind");
+    assert!(rewind_synced(&rt), "settling Full frame must resync Rewind back to Synced");
+    let delta_scroll = rt.core().scroll.scrolls[&vp_id].offset as f32 - before_pose_offset;
     assert!(delta_scroll > 5.0, "expected coast movement > 5 pt, got {delta_scroll}");
     let settled_row_y = rewind_node_y(&rewind.snapshot_clip(), "row-4");
-    assert!(
-        (settled_row_y - (before_pose_row_y - delta_scroll)).abs() <= 0.5,
-        "Rewind must capture settled TouchCoast rect (before={before_pose_row_y}, delta={delta_scroll}, recorded={settled_row_y})"
-    );
+    assert!((settled_row_y - (before_pose_row_y - delta_scroll)).abs() <= 0.5);
     rt.present_shutdown();
 }
 
@@ -836,90 +763,39 @@ fn continuous_pose_blocker_gates_all_lazy_pose_arm_sites_and_arm_and_draw_predic
     let vp_id = viewport_node_id(&rt);
     assert!(!rt.core().has_continuous_pose_blocker());
 
-    // Activate a continuous blocker: dirty active `El::shape_with_live`.
     let _ = live_rev.bump();
     let _ = rt.core_mut().take_live_wake();
     assert!(rt.core().has_continuous_pose_blocker());
 
-    // 1. Notched wheel on unarmed active retained layer (`wheel_pose.rs`) must NOT request arming.
-    rt.wheel_event(
-        WheelEvent::new(0.0, -36.0)
-            .at(100.0, 100.0)
-            .precise(false)
-            .notch(true),
-    );
-    assert!(
-        !rt.core()
-            .paint
-            .present
-            .as_deref()
-            .unwrap()
-            .wants_lazy_pose_arm(),
-        "notched wheel under continuous blocker must not request lazy_pose_arm"
-    );
+    // 1. Notched wheel on unarmed active retained layer (`wheel_pose.rs`).
+    rt.wheel_event(WheelEvent::new(0.0, -36.0).at(100.0, 100.0).precise(false).notch(true));
+    assert!(!wants_lazy_arm(&rt));
 
-    // 2. Direct precise wheel on unarmed active retained layer (`pose.rs`) must NOT request arming.
+    // 2. Direct precise wheel on unarmed active retained layer (`pose.rs`).
     rt.wheel_event(
         WheelEvent::new(0.0, -16.0)
             .at(100.0, 100.0)
             .phase(crate::GesturePhase::Began)
             .precise(true),
     );
-    assert!(
-        !rt.core()
-            .paint
-            .present
-            .as_deref()
-            .unwrap()
-            .wants_lazy_pose_arm(),
-        "direct wheel under continuous blocker must not request lazy_pose_arm"
-    );
+    assert!(!wants_lazy_arm(&rt));
 
-    // 3. Touch-coast lazy arm request (`touch_pose.rs`) must NOT request arming.
+    // 3. Touch-coast lazy arm request (`touch_pose.rs`).
     rt.core_mut().request_lazy_pose_arm_for_touch_coast(vp_id);
-    assert!(
-        !rt.core()
-            .paint
-            .present
-            .as_deref()
-            .unwrap()
-            .wants_lazy_pose_arm(),
-        "touch coast under continuous blocker must not request lazy_pose_arm"
-    );
+    assert!(!wants_lazy_arm(&rt));
 
-    // 4. Passthrough wheel (`wheel_pose.rs`) must NOT request arming.
-    rt.core_mut()
-        .paint
-        .present
-        .as_deref_mut()
-        .unwrap()
-        .contents
-        .clear();
-    rt.wheel_event(
-        WheelEvent::new(0.0, -24.0)
-            .at(100.0, 100.0)
-            .precise(false)
-            .notch(true),
-    );
-    assert!(
-        !rt.core()
-            .paint
-            .present
-            .as_deref()
-            .unwrap()
-            .wants_lazy_pose_arm(),
-        "passthrough wheel under continuous blocker must not request lazy_pose_arm"
-    );
+    // 4. Passthrough wheel (`wheel_pose.rs`).
+    rt.core_mut().paint.present.as_deref_mut().unwrap().contents.clear();
+    rt.wheel_event(WheelEvent::new(0.0, -24.0).at(100.0, 100.0).precise(false).notch(true));
+    assert!(!wants_lazy_arm(&rt));
 
-    // 5. Web host `ArmAndDraw` gate rejects staging whenever `has_continuous_pose_blocker` is true.
+    // 5. Web host `ArmAndDraw` gate rejects staging when `has_continuous_pose_blocker` is true.
     let clean_gate = crate::platform::web_math::present::WebPoseArmGate {
         has_active_retained: true,
         surface_size: (240, 190),
         ..crate::platform::web_math::present::WebPoseArmGate::default()
     };
-    assert!(crate::platform::web_math::present::can_attempt_web_pose_arm(
-        clean_gate
-    ));
+    assert!(crate::platform::web_math::present::can_attempt_web_pose_arm(clean_gate));
     assert!(!crate::platform::web_math::present::can_attempt_web_pose_arm(
         crate::platform::web_math::present::WebPoseArmGate {
             has_continuous_pose_blocker: rt.core().has_continuous_pose_blocker(),
@@ -927,7 +803,8 @@ fn continuous_pose_blocker_gates_all_lazy_pose_arm_sites_and_arm_and_draw_predic
         }
     ));
 
-    // 6. Clearing the blocker restores lazy arming cleanly on the next wheel gesture.
+    // 6. Clearing the blocker restores lazy arming, and re-introducing a blocker suppresses
+    //    `wants_pending_pose_arm()` so unchanged-frame host skips stay intact.
     for _ in 0..90 {
         if !rt.frame(1.0 / 60.0) {
             break;
@@ -940,14 +817,10 @@ fn continuous_pose_blocker_gates_all_lazy_pose_arm_sites_and_arm_and_draw_predic
             .phase(crate::GesturePhase::Began)
             .precise(true),
     );
-    assert!(
-        rt.core()
-            .paint
-            .present
-            .as_deref()
-            .unwrap()
-            .wants_lazy_pose_arm(),
-        "clearing the continuous blocker must allow subsequent wheel gestures to request lazy_pose_arm"
-    );
+    assert!(wants_lazy_arm(&rt));
+    assert!(rt.core().wants_pending_pose_arm());
+    let _ = live_rev.bump();
+    let _ = rt.core_mut().take_live_wake();
+    assert!(!rt.core().wants_pending_pose_arm());
     rt.present_shutdown();
 }
