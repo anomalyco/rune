@@ -24,7 +24,8 @@ use rune_update::apply::{MacosApplyArgs, build_macos_apply_argv, parse_macos_app
 use rune_update::macos::receipt::{
     APPLY_ERROR_RECEIPT, ApplyError, INSTALLED_RECEIPT, InstalledBundle, STAGED_RECEIPT,
     StagedBundle, current_euid, ensure_private_dir, read_installed_receipt, read_staged_receipt,
-    sweep_old_stages, take_apply_failure, target_volume_stage_dir,
+    same_dir, sweep_old_stages, sweep_startup_workspace, take_apply_failure,
+    target_volume_stage_dir,
 };
 use rune_update::macos::spawn::{READY_CHILD_FD, SpawnPlan, build_envp};
 
@@ -322,6 +323,39 @@ fn frozen_v1_staged_installed_and_apply_error_receipt_roundtrips() {
     assert!(
         dev_ready.exists(),
         "sweeping stable channel stage root must never clobber dev channel ready dir"
+    );
+
+    // 7. Case-insensitive APFS regression: sweeping with lowercase slug `opencode-rune` and
+    //    legacy slug `OpenCode-Rune` must preserve a persisted stage under `.OpenCode-Rune.updates-<uid>`
+    //    when both spellings resolve to the same physical directory inode.
+    let apfs_dir = sb.join("ApfsCase");
+    let apfs_updates = sb.join("apfs-updates");
+    std::fs::create_dir_all(&apfs_dir).unwrap();
+    std::fs::create_dir_all(&apfs_updates).unwrap();
+    let apfs_app = apfs_dir.join("OpenCode (Rune).app");
+    let mixed_root = apfs_dir.join(format!(".OpenCode-Rune.updates-{}", current_euid()));
+    let lower_root = apfs_dir.join(format!(".opencode-rune.updates-{}", current_euid()));
+    ensure_private_dir(&mixed_root).unwrap();
+    let ready_name = format!("ready-{sha}-999998-1");
+    let persisted_ready = mixed_root.join(&ready_name);
+    std::fs::create_dir_all(&persisted_ready).unwrap();
+    let apfs_receipt = format!(
+        r#"{{"version":"1.9.0","sha256":"{sha}","dir":"{ready_name}","root":"{}","exe_dev":1,"exe_ino":2,"exe_size":10,"exe_ctime_nsec":3,"app_dev":1,"app_ino":4}}"#,
+        mixed_root.display()
+    );
+    std::fs::write(apfs_updates.join(STAGED_RECEIPT), apfs_receipt).unwrap();
+    if lower_root.exists() {
+        assert!(same_dir(&mixed_root, &lower_root));
+    }
+    sweep_startup_workspace(
+        &apfs_app,
+        &apfs_updates,
+        "opencode-rune",
+        Some("OpenCode-Rune"),
+    );
+    assert!(
+        persisted_ready.exists(),
+        "startup sweep must preserve active persisted stage across case-variant APFS stage roots"
     );
 
     let _ = StagedBundle {

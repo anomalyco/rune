@@ -656,8 +656,9 @@ fn macos_apfs_fclonefileat_cow_quarantine_strip_and_install_lock() {
             .success()
     );
 
-    // 2. FaultSite::Custom("mac_clone") ENOTSUP falls back cleanly with zero partial file.
+    // 2. FaultSite::Custom("mac_clone") ENOTSUP cleans up partial dst and returns Ok(None).
     let fb_dst = root.join("fallback.bin");
+    std::fs::write(&fb_dst, b"partial-leftover").unwrap();
     let plan = FaultPlan::default().with_rule(
         FaultSite::Custom(FAULT_MAC_CLONE.to_owned()),
         FaultAction::Fail("ENOTSUP".to_owned()),
@@ -669,7 +670,10 @@ fn macos_apfs_fclonefileat_cow_quarantine_strip_and_install_lock() {
                 .is_none()
         )
     });
-    assert!(!fb_dst.exists());
+    assert!(
+        !fb_dst.exists(),
+        "partial dst must be removed on clone fallback"
+    );
 
     // 3. Persistent sibling InstallLock exclusivity without unlink on drop.
     let app = root.join("LockTest.app");
@@ -731,11 +735,26 @@ fn macos_cjk_bundle_path_install_on_quit_and_ready_adoption() {
         .expect("stage CJK zip");
     assert!(plat1.has_staged() && read_staged_receipt(&updates).is_some());
 
-    // Fresh MacPlatform adopts persisted staged-bundle.json and runs install-on-quit (relaunch = false).
+    // Version mismatch must be rejected even on full verification (not only verify_quick).
+    assert!(
+        plat1
+            .stage_local_zip("9.9.9-wrong", &zip_sha, &zip_path)
+            .is_err()
+    );
+
+    // Fresh MacPlatform adopts persisted staged-bundle.json and respects InstallLock in supervisor.
     let plat2 = make_mac_platform(&exe_v1, bundle_id, "Rune CJK", &updates, true);
     assert!(plat2.adopt_persisted_stage("2.0.0", &zip_sha).unwrap());
     let quit_args = plat2.build_handoff_args(false, 0).unwrap();
     assert!(!quit_args.relaunch);
+    {
+        let _held = InstallLock::acquire(&app_dir, false).expect("hold competing install lock");
+        assert_eq!(
+            run_supervisor(&quit_args, &SupervisorOptions::default(), None),
+            1
+        );
+    }
+    assert_eq!(bundle_info(&app_dir).unwrap().version, "1.0.0");
     assert_eq!(
         run_supervisor(&quit_args, &SupervisorOptions::default(), None),
         0

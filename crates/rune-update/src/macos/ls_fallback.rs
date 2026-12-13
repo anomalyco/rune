@@ -95,8 +95,16 @@ pub fn normalize_bundle_path(path: &Path) -> PathBuf {
 /// Drains residual Launch Services ASN entries for `wait_pid` and any stale sibling registered at
 /// the same bundle URL using `NSRunningApplication`/`NSWorkspace` in-process with 2 ms polling
 /// bounded to 500 ms.
-pub fn drain_launch_services(wait_pid: u32, dest: &Path) {
+pub fn drain_launch_services(
+    wait_pid: u32,
+    dest: &Path,
+    exe_rel: &Path,
+    gui_exe_names: &[String],
+    excluded_sibling_binaries: &[String],
+) {
     let target = normalize_bundle_path(dest);
+    let dest_exe = normalize_bundle_path(&dest.join(exe_rel));
+    let dest_macos = target.join("Contents/MacOS");
     let self_pid = std::process::id() as i32;
     let start = now();
     let mut signalled = false;
@@ -132,7 +140,17 @@ pub fn drain_launch_services(wait_pid: u32, dest: &Path) {
                 // SAFETY: `path` returns nil or a live `NSString`.
                 let path: Option<Retained<NSString>> = unsafe { msg_send![&*url, path] };
                 let Some(path) = path else { continue };
-                if normalize_bundle_path(Path::new(&path.to_string())) == target {
+                if normalize_bundle_path(Path::new(&path.to_string())) == target
+                    && is_swept_gui_pid(
+                        spid,
+                        &dest_exe,
+                        None,
+                        &dest_macos,
+                        None,
+                        gui_exe_names,
+                        excluded_sibling_binaries,
+                    )
+                {
                     matching_pids.push(spid);
                 }
             }
@@ -524,33 +542,20 @@ pub fn terminate_stale_siblings(
     let old_exe = normalize_bundle_path(&old_bundle.join(exe_rel));
     let dest_macos = normalize_bundle_path(dest).join("Contents/MacOS");
     let old_macos = normalize_bundle_path(old_bundle).join("Contents/MacOS");
-    let mut path_buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let mut siblings = Vec::new();
-
     for &pid in &pids[..count] {
         if pid <= 0 || pid == self_pid || (wait_pid != 0 && pid == wait_pid as libc::pid_t) {
             continue;
         }
-        // SAFETY: `path_buf` is a valid writable `PROC_PIDPATHINFO_MAXSIZE` byte buffer.
-        let len =
-            unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
-        if len <= 0 {
-            continue;
-        }
-        let raw = &path_buf[..(len as usize).min(path_buf.len())];
-        let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
-        let proc_norm = normalize_bundle_path(Path::new(OsStr::from_bytes(trimmed)));
-        let file_name = proc_norm.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if excluded_sibling_binaries.iter().any(|ex| ex == file_name) {
-            continue;
-        }
-        let exact_exe = proc_norm == dest_exe || proc_norm == old_exe;
-        let named_gui = !gui_exe_names.is_empty()
-            && gui_exe_names.iter().any(|g| g == file_name)
-            && proc_norm
-                .parent()
-                .is_some_and(|p| p == dest_macos || p == old_macos);
-        if exact_exe || named_gui {
+        if is_swept_gui_pid(
+            pid,
+            &dest_exe,
+            Some(&old_exe),
+            &dest_macos,
+            Some(&old_macos),
+            gui_exe_names,
+            excluded_sibling_binaries,
+        ) {
             siblings.push(pid);
         }
     }
@@ -573,4 +578,39 @@ pub fn terminate_stale_siblings(
         std::thread::sleep(Duration::from_millis(2));
     }
     siblings.len()
+}
+
+/// Checks via `proc_pidpath(2)` whether `pid` is a GUI executable belonging to `dest` (or
+/// `old_bundle`) and NOT listed in `excluded_sibling_binaries`, preventing sidecars from ever
+/// receiving `SIGTERM` during Launch Services or BSD sibling sweeps.
+fn is_swept_gui_pid(
+    pid: libc::pid_t,
+    dest_exe: &Path,
+    old_exe: Option<&Path>,
+    dest_macos: &Path,
+    old_macos: Option<&Path>,
+    gui_exe_names: &[String],
+    excluded_sibling_binaries: &[String],
+) -> bool {
+    let mut path_buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `path_buf` is a valid writable `PROC_PIDPATHINFO_MAXSIZE` byte buffer.
+    let len =
+        unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
+    if len <= 0 {
+        return false;
+    }
+    let raw = &path_buf[..(len as usize).min(path_buf.len())];
+    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    let proc_norm = normalize_bundle_path(Path::new(OsStr::from_bytes(trimmed)));
+    let file_name = proc_norm.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if excluded_sibling_binaries.iter().any(|ex| ex == file_name) {
+        return false;
+    }
+    let exact_exe = proc_norm == dest_exe || old_exe.is_some_and(|o| proc_norm == o);
+    let named_gui = !gui_exe_names.is_empty()
+        && gui_exe_names.iter().any(|g| g == file_name)
+        && proc_norm
+            .parent()
+            .is_some_and(|p| p == dest_macos || old_macos.is_some_and(|o| p == o));
+    exact_exe || named_gui
 }

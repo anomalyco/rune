@@ -33,12 +33,13 @@ unsafe extern "C" {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-fn check_clone_fault() -> Option<io::Result<Option<File>>> {
+fn check_clone_fault(dst: &Path) -> Option<io::Result<Option<File>>> {
     use crate::fault::{FaultAction, FaultSite, check_site};
 
     if let Some(FaultAction::Fail(msg)) = check_site(&FaultSite::Custom(FAULT_MAC_CLONE.to_owned()))
     {
         if msg.contains("ENOTSUP") || msg.contains("EXDEV") {
+            std::fs::remove_file(dst).ok();
             return Some(Ok(None));
         }
         return Some(Err(io::Error::other(msg)));
@@ -47,7 +48,7 @@ fn check_clone_fault() -> Option<io::Result<Option<File>>> {
 }
 
 #[cfg(not(any(test, feature = "test-hooks")))]
-fn check_clone_fault() -> Option<io::Result<Option<File>>> {
+fn check_clone_fault(_dst: &Path) -> Option<io::Result<Option<File>>> {
     None
 }
 
@@ -58,7 +59,7 @@ fn check_clone_fault() -> Option<io::Result<Option<File>>> {
 /// non-kernel extended attribute cannot be removed (removing the partial `dst` so the caller can
 /// fall back to a clean `create_new` write). Propagates `EEXIST` and hard I/O errors.
 pub fn try_clone_regular_file(src: &File, dst: &Path, safe_mode: u32) -> io::Result<Option<File>> {
-    if let Some(faulted) = check_clone_fault() {
+    if let Some(faulted) = check_clone_fault(dst) {
         return faulted;
     }
 
@@ -93,6 +94,7 @@ pub fn try_clone_regular_file(src: &File, dst: &Path, safe_mode: u32) -> io::Res
                     | libc::EACCES
             )
         ) {
+            std::fs::remove_file(dst).ok();
             return Ok(None);
         }
         return Err(err);

@@ -693,45 +693,61 @@ fn reap_or_terminate(child: &mut SpawnedChild, prefix: &str) -> String {
         }
         return prefix.to_owned();
     }
-    terminate_and_reap(child);
+    if !terminate_and_reap(child) {
+        return format!(
+            "{prefix} (child pid {} did not confirm termination after SIGKILL)",
+            child.pid
+        );
+    }
     prefix.to_owned()
+}
+
+fn wait_until_gone(pid: libc::pid_t, timeout: Duration) -> bool {
+    let start = now();
+    while now().saturating_duration_since(start) < timeout {
+        // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // SAFETY: final existence probe after timeout.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Terminates and reaps an unresponsive child (`SIGTERM` -> 150 ms -> `SIGKILL` -> `waitpid` reap)
 /// so rollback never races a still-running replacement process.
-pub fn terminate_and_reap(child: &mut SpawnedChild) {
+///
+/// Returns `true` (and marks `child.reaped = true`) **only** when exit/reap is confirmed by
+/// `waitpid` or `ESRCH`.
+pub fn terminate_and_reap(child: &mut SpawnedChild) -> bool {
     if child.reaped || child.pid <= 0 {
-        return;
+        return true;
     }
     if child.direct && try_reap(child.pid).is_some() {
         child.reaped = true;
-        return;
+        return true;
     }
     // SAFETY: terminating our unresponsive replacement child process.
     unsafe { libc::kill(child.pid, libc::SIGTERM) };
-    if child.direct {
-        if !wait_until_reaped(child.pid, Duration::from_millis(150)) {
+    let confirmed = if child.direct {
+        if wait_until_reaped(child.pid, Duration::from_millis(150)) {
+            true
+        } else {
             // SAFETY: forceful kill after 150 ms grace period.
             unsafe { libc::kill(child.pid, libc::SIGKILL) };
-            let _ = wait_until_reaped(child.pid, Duration::from_secs(2));
+            wait_until_reaped(child.pid, Duration::from_secs(2))
         }
+    } else if wait_until_gone(child.pid, Duration::from_millis(150)) {
+        true
     } else {
-        let start = now();
-        let mut exited = false;
-        while now().saturating_duration_since(start) < Duration::from_millis(150) {
-            // SAFETY: `kill(pid, 0)` only probes process existence.
-            if unsafe { libc::kill(child.pid, 0) } != 0
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if !exited {
-            // SAFETY: forceful kill of unresponsive fallback child.
-            unsafe { libc::kill(child.pid, libc::SIGKILL) };
-        }
-    }
-    child.reaped = true;
+        // SAFETY: forceful kill of unresponsive fallback child.
+        unsafe { libc::kill(child.pid, libc::SIGKILL) };
+        wait_until_gone(child.pid, Duration::from_secs(2))
+    };
+    child.reaped = confirmed;
+    confirmed
 }

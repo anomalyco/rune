@@ -25,8 +25,9 @@ use crate::model::{
     DeliveryMode, InstallKind, PayloadFormat, StagePhase, TargetArch, TargetOs, TargetPlatform,
 };
 use crate::platform::{Platform, Report, StageStep};
-use crate::store::{FileUpdateStore, UpdateStore};
+use crate::store::{FileUpdateStore, MemoryUpdateStore, UpdateStore};
 use crate::trust::MacTeamPolicy;
+use crate::tx::InstallLock;
 
 pub mod bundle;
 pub mod clone;
@@ -171,6 +172,24 @@ impl MacPlatform {
         })
     }
 
+    /// Creates a [`MacPlatform`] wired to an explicit [`UpdateEngine`] and in-memory store.
+    pub fn with_engine(
+        exe: &Path,
+        config: UpdaterConfig,
+        mac_config: MacUpdateConfig,
+        engine: Arc<UpdateEngine>,
+        hooks: Arc<dyn UpdateHooks>,
+    ) -> Option<Self> {
+        Self::from_bundle(
+            exe,
+            config,
+            mac_config,
+            Some(engine),
+            Arc::new(MemoryUpdateStore::default()),
+            hooks,
+        )
+    }
+
     pub fn bundle(&self) -> &BundleInfo {
         &self.bundle
     }
@@ -203,17 +222,34 @@ impl MacPlatform {
         )
     }
 
+    fn verify_full_with_version(
+        &self,
+        app: &Path,
+        expected_version: &str,
+        check_gatekeeper: bool,
+    ) -> Result<(), String> {
+        verify_bundle(
+            app,
+            &self.bundle.id,
+            &self.config.trust.mac_team,
+            check_gatekeeper,
+        )?;
+        let info = bundle_info(app)?;
+        if info.version != expected_version {
+            return Err(format!(
+                "staged bundle version {} did not match expected {expected_version}",
+                info.version
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_staged(&self, staged: &Staged, check_gatekeeper: bool) -> Result<(), String> {
         match self.verify_quick(staged) {
             Ok(()) => Ok(()),
             Err(why) => {
                 eprintln!("updater: fast receipt check fell back to full verification ({why})");
-                verify_bundle(
-                    &staged.app,
-                    &self.bundle.id,
-                    &self.config.trust.mac_team,
-                    check_gatekeeper,
-                )
+                self.verify_full_with_version(&staged.app, &staged.version, check_gatekeeper)
             }
         }
     }
@@ -229,12 +265,7 @@ impl MacPlatform {
         let staged = self.stage_in_dir(version, sha256, |_dir, unpacked| {
             bundle::unpack_zip(zip_path, unpacked)?;
             let app = bundle::find_app_bundle(unpacked)?;
-            verify_bundle(
-                &app,
-                &self.bundle.id,
-                &self.config.trust.mac_team,
-                self.check_gatekeeper(),
-            )?;
+            self.verify_full_with_version(&app, version, self.check_gatekeeper())?;
             Ok(app)
         })?;
         self.install_staged_slot(staged);
@@ -315,7 +346,7 @@ impl MacPlatform {
         }
         receipt::sweep_old_stages(&self.updates_dir, &self.updates_dir);
         if let Some(root) = stage_root
-            && root != self.updates_dir
+            && !receipt::same_dir(&root, &self.updates_dir)
         {
             receipt::sweep_old_stages(&root, &self.updates_dir);
         }
@@ -334,6 +365,8 @@ impl MacPlatform {
             std::fs::remove_dir_all(&staged.dir).ok();
             return Err(e);
         }
+        let _install_lock =
+            InstallLock::acquire(&self.bundle.path, false).map_err(|e| e.to_string())?;
         bundle::swap(&staged.app, &self.bundle.path)?;
         receipt::clear_staged_receipt(&self.updates_dir);
         receipt::write_installed_receipt(
@@ -681,12 +714,7 @@ impl Platform for MacPlatform {
             std::fs::remove_file(&archive).ok();
             let app = bundle::find_app_bundle(unpacked)?;
             report(StageStep::Verifying, 0, 0);
-            verify_bundle(
-                &app,
-                &self.bundle.id,
-                &self.config.trust.mac_team,
-                self.check_gatekeeper(),
-            )?;
+            self.verify_full_with_version(&app, &cand.offer.version, self.check_gatekeeper())?;
             Ok(app)
         })?;
         self.install_staged_slot(staged);

@@ -150,7 +150,8 @@ pub fn sweep_old_stages(stage_root: &Path, updates_dir: &Path) {
     }
     let active_ready = read_staged_receipt(updates_dir).and_then(|r| {
         let dir = r.ready_dir(updates_dir)?;
-        (dir.parent() == Some(stage_root)).then_some(r.dir)
+        let parent = dir.parent()?;
+        same_dir(parent, stage_root).then_some(r.dir)
     });
     let Ok(entries) = std::fs::read_dir(stage_root) else {
         return;
@@ -305,6 +306,12 @@ pub fn file_dev(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.dev())
 }
 
+/// Returns `true` when `a` and `b` resolve to the same physical directory inode `(st_dev, st_ino)`
+/// (handling macOS case-insensitive APFS and `/var` vs `/private/var` symlinks).
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
+}
+
 pub fn staged_meta(app: &Path, exe: &Path) -> Option<StagedMeta> {
     let app_m = std::fs::symlink_metadata(app).ok()?;
     if app_m.file_type().is_symlink() || !app_m.is_dir() {
@@ -361,7 +368,7 @@ pub fn write_staged_receipt(
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
-    let root = (stage_root != updates)
+    let root = (!same_dir(stage_root, updates))
         .then(|| stage_root.to_str().map(str::to_owned))
         .flatten();
     let json = serde_json::to_vec(&StagedBundle {
@@ -581,14 +588,24 @@ pub fn sweep_startup_workspace(
     app_slug: &str,
     legacy_stage_slug: Option<&str>,
 ) {
-    sweep_old_stages(updates_dir, updates_dir);
+    let mut swept: Vec<(u64, u64)> = Vec::with_capacity(3);
+    let mut sweep_once = |root: &Path| {
+        if let Some(id) = file_id(root) {
+            if swept.contains(&id) {
+                return;
+            }
+            swept.push(id);
+            sweep_old_stages(root, updates_dir);
+        }
+    };
+    sweep_once(updates_dir);
     if let Some(vol_dir) = target_volume_stage_dir(app, app_slug) {
-        sweep_old_stages(&vol_dir, updates_dir);
+        sweep_once(&vol_dir);
     }
     if let Some(legacy) = legacy_stage_slug
         && let Some(leg_dir) = legacy_volume_stage_dir(app, legacy)
     {
-        sweep_old_stages(&leg_dir, updates_dir);
+        sweep_once(&leg_dir);
     }
     sweep_swap_leftovers(app);
 }

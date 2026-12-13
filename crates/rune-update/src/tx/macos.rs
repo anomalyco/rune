@@ -347,12 +347,22 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
                 None => move_bundle(&incoming, live_path),
             };
             if let Err(err) = place_res {
-                move_bundle(&outgoing, live_path).ok();
-                move_bundle(&incoming, staged_path).ok();
-                std::fs::remove_dir_all(&incoming).ok();
-                return Err(UpdateError::handoff(format!(
-                    "could not move update into place: {err}"
-                )));
+                let restore_res = move_bundle(&outgoing, live_path);
+                let restage_err = move_bundle(&incoming, staged_path).err();
+                if restage_err.is_some() {
+                    std::fs::remove_dir_all(&incoming).ok();
+                }
+                let mut msg = format!("could not move update into place: {err}");
+                if let Err(restore_err) = restore_res {
+                    msg.push_str(&format!(
+                        "; failed to restore previous bundle from {}: {restore_err}",
+                        outgoing.display()
+                    ));
+                }
+                if let Some(re_err) = restage_err {
+                    msg.push_str(&format!("; failed to return staged bundle: {re_err}"));
+                }
+                return Err(UpdateError::handoff(msg));
             }
             Ok(SwapHandle {
                 live_path: live_path.to_path_buf(),
@@ -362,10 +372,11 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
             })
         }
         Err(e) => {
-            move_bundle(&incoming, staged_path).ok();
-            Err(UpdateError::handoff(format!(
-                "could not atomically swap update into place: {e}"
-            )))
+            let mut msg = format!("could not atomically swap update into place: {e}");
+            if let Err(re_err) = move_bundle(&incoming, staged_path) {
+                msg.push_str(&format!("; failed to restore staged bundle: {re_err}"));
+            }
+            Err(UpdateError::handoff(msg))
         }
     }
 }
@@ -436,10 +447,15 @@ pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
                 ))
             })?;
             if let Err(err) = move_bundle(&handle.backup_path, &handle.live_path) {
-                move_bundle(&failed, &handle.live_path).ok();
-                return Err(UpdateError::handoff(format!(
-                    "rollback could not restore previous bundle: {err}"
-                )));
+                let mut msg = format!("rollback could not restore previous bundle: {err}");
+                if let Err(reput_err) = move_bundle(&failed, &handle.live_path) {
+                    msg.push_str(&format!(
+                        "; failed to put {} back at {}: {reput_err}",
+                        failed.display(),
+                        handle.live_path.display()
+                    ));
+                }
+                return Err(UpdateError::handoff(msg));
             }
             std::fs::remove_dir_all(&failed).ok();
             let _ = ls_register_url(&handle.live_path);

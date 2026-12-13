@@ -23,7 +23,7 @@ use rune_core::time::{Instant, now};
 use crate::apply::{MacosApplyArgs, parse_macos_apply_argv};
 use crate::handoff::macos::{HandoffEffect, HandoffEvent, HandoffState, LaunchVia, step};
 use crate::handoff::{EXIT_WAIT_TIMEOUT, FALLBACK_SURVIVAL_WINDOW, FIRST_FRAME_TIMEOUT};
-use crate::tx::SwapHandle;
+use crate::tx::{InstallLock, SwapHandle};
 
 use super::spawn::{
     ENV_EXCLUDED_SIBLINGS, ENV_GUI_EXES, ENV_LAUNCH_MODE, ENV_LEGACY_PREFIX, ReadyPipe, SpawnPlan,
@@ -265,6 +265,8 @@ pub fn run_supervisor(
         .filter(|arg| !arg.to_str().is_some_and(|s| s.starts_with("-psn_")))
         .collect();
 
+    // Held across swap -> verify -> commit/rollback so no competing installer can mutate `dest`.
+    let mut _install_lock: Option<InstallLock> = None;
     let mut state: HandoffState<SwapHandle, SpawnedChild, ReadyPipe> = HandoffState::Init;
     let mut effect = step(
         &mut state,
@@ -289,6 +291,17 @@ pub fn run_supervisor(
             }
 
             HandoffEffect::SwapBundle => {
+                if _install_lock.is_none() {
+                    match InstallLock::acquire(&a.dest, false) {
+                        Ok(lock) => _install_lock = Some(lock),
+                        Err(e) => {
+                            let msg = format!("could not acquire install lock: {e}");
+                            timing.log(&msg);
+                            effect = step(&mut state, HandoffEvent::SwapFailed(msg));
+                            continue;
+                        }
+                    }
+                }
                 let next_ev = match bundle::swap_atomic(&a.staged, &a.dest) {
                     Ok(swapped) => {
                         timing.swapped_via = Some(swapped.strategy);
@@ -407,14 +420,25 @@ pub fn run_supervisor(
                 reason,
                 ..
             } => {
-                if let Some(ref mut child) = failed_child {
-                    terminate_and_reap(child);
+                if let Some(ref mut child) = failed_child
+                    && !terminate_and_reap(child)
+                {
+                    timing.log(&format!(
+                        "warning: failed child pid {} did not confirm exit before NSWorkspace fallback",
+                        child.pid
+                    ));
                 }
                 drop(ready_pipe);
                 if let Some(why) = reason {
                     timing.log(&format!("entering NSWorkspace launch after: {why}"));
                 }
-                ls_fallback::drain_launch_services(a.wait, &a.dest);
+                ls_fallback::drain_launch_services(
+                    a.wait,
+                    &a.dest,
+                    &a.exe_rel,
+                    &opts.gui_exe_names,
+                    &opts.excluded_sibling_binaries,
+                );
                 timing.mark("helper.asn_cleared");
                 let ls_status = ls_fallback::ls_register_bundle(&a.dest);
                 timing.mark("helper.ls_registered");
@@ -471,8 +495,16 @@ pub fn run_supervisor(
                 ready_pipe,
                 reason,
             } => {
-                if let Some(ref mut child) = failed_child {
-                    terminate_and_reap(child);
+                let mut reason = reason;
+                if let Some(ref mut child) = failed_child
+                    && !terminate_and_reap(child)
+                {
+                    let note = format!(
+                        "child pid {} did not confirm termination after SIGKILL",
+                        child.pid
+                    );
+                    timing.log(&format!("warning: {note}"));
+                    reason = format!("{reason}; {note}");
                 }
                 drop(ready_pipe);
                 // Persist the error receipt BEFORE rolling back / reopening so the restored app
@@ -530,7 +562,13 @@ pub fn run_supervisor(
                 timing.log(&reason);
                 receipt::record_apply_failure(&a.updates, &a.version, &reason);
                 if reopen_old {
-                    ls_fallback::drain_launch_services(a.wait, &a.dest);
+                    ls_fallback::drain_launch_services(
+                        a.wait,
+                        &a.dest,
+                        &a.exe_rel,
+                        &opts.gui_exe_names,
+                        &opts.excluded_sibling_binaries,
+                    );
                     let log = |m: &str| timing.log(m);
                     ls_fallback::open_bundle_retrying(
                         &a.dest,
