@@ -171,6 +171,8 @@ struct Entry {
     retained_region: u64,
     /// Nesting depth when built, used to evict enclosing parents before nested children on ties.
     depth: u16,
+    /// `true` once reused across commits or re-inserted from the recently-evicted ghost ring.
+    promoted: bool,
 }
 
 struct ColdEvictItem {
@@ -217,6 +219,7 @@ pub(crate) struct MemoCache {
     nested_scratch: Vec<(EntryKey, u64)>,
     live_ids_scratch: crate::runtime::HashSet<u64>,
     cold_evict_scratch: Vec<ColdEvictItem>,
+    ghost: retention::GhostRing,
     pub(crate) present_len: usize,
     pass: u64,
     last_since: u64,
@@ -262,6 +265,7 @@ impl MemoCache {
         self.nested_scratch = Vec::new();
         self.live_ids_scratch = crate::runtime::HashSet::default();
         self.cold_evict_scratch = Vec::new();
+        self.ghost.clear();
         self.remount_clean_scrollport = None;
         self.present_len = 0;
         self.last_since = 0;
@@ -286,8 +290,6 @@ impl MemoCache {
         self.entries.values().any(|e| e.built.has_pixels)
             || self.digest_entries.values().any(|e| e.built.has_pixels)
     }
-
-
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
     pub(crate) fn emptied(&self) -> MemoCache {
@@ -554,7 +556,7 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
         }
     }
     if !nested.is_empty() {
-        keep_nested_rows(cache, &mut nested, pass);
+        keep_nested_rows(cache, &mut nested, pass, false);
     }
     cache.nested_scratch = nested;
 }
@@ -753,7 +755,7 @@ fn memo_inner(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, build: 
 }
 
 /// Marks the memos built inside a reused one as used, so they survive to its next build.
-fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass: u64) {
+fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass: u64, promote: bool) {
     while let Some((id, virtual_row)) = ids.pop() {
         let entry = match &id {
             EntryKey::Named(name) => cache.entries.get_mut(name),
@@ -763,6 +765,9 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
             && e.pass != pass
         {
             e.pass = pass;
+            if promote {
+                e.promoted = true;
+            }
             retention::revive_entry(&mut cache.gauges, e);
             e.virtual_row = virtual_row;
             ids.extend(e.nested.iter().map(|nested| (nested.clone(), virtual_row)));

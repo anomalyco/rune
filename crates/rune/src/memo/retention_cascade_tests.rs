@@ -448,13 +448,14 @@ fn unmounted_shape_memos_evict_under_cold_max_bytes_across_120_frame_pan() {
     // 120 continuous pan frames (< COLD_GRACE_COMMITS = 128), each unmounting the prior frame's
     // 200-path gradient-stroke El::shape memo. Without VisualRare shape byte accounting, all 120
     // unmounted memos would stay resident past COLD_MAX_BYTES for 128 commits.
+    let paths = if COLD_MAX_BYTES >= (16 << 20) { 300 } else { 200 };
     let mut cache = MemoCache::default();
     for frame in 0..120usize {
         let pan_x = 10.0 + (frame as f32 * 0.2).sin() * 40.0;
         let since = cache.next_pass();
         let g = enter_cache(cache);
         drop(memo(format!("pan-frame-{frame}"), 0u32, move || {
-            el().shape(gradient_stroke_pan_shape(200, pan_x))
+            el().shape(gradient_stroke_pan_shape(paths, pan_x))
         }));
         cache = g.finish().0;
         cache.keep_since(since, f64::NAN);
@@ -480,4 +481,95 @@ fn unmounted_shape_memos_evict_under_cold_max_bytes_across_120_frame_pan() {
         "unmounted shape memos must evict under COLD_MAX_BYTES (retained {} of 120)",
         cache.entries.len(),
     );
+}
+
+#[test]
+fn cold_slru_and_ghost_ring_resist_scans_promote_cyclic_tabs_and_flush_on_rest() {
+    use super::GHOST_RING_CAP;
+
+    // 1. Reused warm tabs promote into the 80% protected segment and survive one-shot scans,
+    //    while evicted cyclic tab keys enter the ghost ring and promote directly on re-insert.
+    let mut cache = MemoCache::default();
+    for id in ["t0", "t1"] {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(id, 0u32, || text("w".repeat(1024))));
+        cache = g.finish().0;
+        cache.keep_since_with_budget(since, 64, 10);
+    }
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("t0", 0u32, || text("w".repeat(1024))));
+    drop(memo("t1", 0u32, || text("w".repeat(1024))));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 64, 10);
+    assert!(cache.entries["t0"].promoted && cache.entries["t1"].promoted);
+
+    // One-shot scan of 12 distinct tabs under `max_cold = 5` (4 protected / 1 probationary):
+    // t0 & t1 stay protected while scan tabs evict from probationary and populate the ghost ring.
+    for i in 0..12u32 {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(format!("scan-{i}"), 0u32, || text("s".repeat(1024))));
+        cache = g.finish().0;
+        cache.keep_since_with_budget(since, 64, 5);
+    }
+    assert!(cache.entries.contains_key("t0"), "promoted t0 must survive one-shot scan");
+    assert!(cache.entries.contains_key("t1"), "promoted t1 must survive one-shot scan");
+    assert!(!cache.entries.contains_key("scan-0"), "oldest one-shot scan entry evicted");
+    assert!(!cache.ghost.is_empty(), "capacity evictions populate ghost promotion ring");
+    assert_cold_gauge_exact(&cache);
+
+    // Cyclic revisit of evicted `scan-0`: ghost ring promotes it directly (`promoted = true`).
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("scan-0", 0u32, || text("s".repeat(1024))));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 64, 5);
+    assert!(
+        cache.entries["scan-0"].promoted,
+        "re-inserting a recently evicted key from the ghost ring must promote directly",
+    );
+
+    // Protected overflow (> 80% cap = 4 of 5): promote 6 tabs so oldest protected demotes into
+    // probationary rather than discarding active working sets ahead of budget.
+    for id in ["p0", "p1", "p2", "p3", "p4", "p5"] {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(id, 0u32, || text("p".repeat(512))));
+        cache = g.finish().0;
+        cache.keep_since_with_budget(since, 64, 32);
+    }
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for id in ["p0", "p1", "p2", "p3", "p4", "p5"] {
+        drop(memo(id, 0u32, || text("p".repeat(512))));
+    }
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 64, 32);
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("live-now", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 64, 5);
+    let cold_entries: Vec<&Entry> = cache.entries.values().filter(|e| e.cold_since != 0).collect();
+    assert_eq!(cold_entries.len(), 5, "total cold entries must fill full 100% cap");
+    let prot_left = cold_entries.iter().filter(|e| e.promoted).count();
+    assert!(prot_left <= 4, "protected segment capped at 80% (got {prot_left})");
+    assert_cold_gauge_exact(&cache);
+
+    // 2. Ghost ring stays strictly bounded at 4,096 slots with zero unbounded growth.
+    let mut ring = super::GhostRing::default();
+    for h in 1..=(GHOST_RING_CAP as u64 + 64) {
+        ring.push(h);
+    }
+    assert_eq!(ring.len(), GHOST_RING_CAP);
+    assert!(!ring.contains(1));
+    assert!(ring.contains(GHOST_RING_CAP as u64 + 64));
+
+    // 3. MemoCache::rest() flushes all cold entries to 0 B AND clears the ghost ring.
+    cache.rest();
+    assert_eq!(cache.cold_bytes(), 0, "rest() must flush cold bytes to 0 B");
+    assert_eq!(cache.ghost.len(), 0, "rest() must clear ghost ring");
+    assert_cold_gauge_exact(&cache);
 }

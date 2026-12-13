@@ -266,7 +266,7 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert_eq!(
         (STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
-        (5 << 20, 256 << 10, 256 << 10),
+        (16 << 20, 256 << 10, 256 << 10),
     );
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert_eq!(
@@ -280,9 +280,9 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     let g = text.generation;
 
     // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry) with independently
-    // owned `Rc`s (`strong_count == 1` after `scratch` drops) so none are excluded as pinned:
-    // 280 layouts (~5.68 MiB > 5 MiB) and 30 entries each (~623 KiB > 512 KiB / 256 KiB).
-    for i in 0..280u64 {
+    // owned `Rc`s (`strong_count == 1` after `scratch` drops) so none are excluded as pinned.
+    let layout_count = (STALE_BYTES / 21_280 + 64) as u64;
+    for i in 0..layout_count {
         text.layouts.insert(
             i + 1,
             Entry::new(std::rc::Rc::new(crate::Layout::default()), g, 500, 0),

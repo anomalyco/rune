@@ -64,6 +64,7 @@ fn record_hit_on_entry(
     retained_region: u64,
 ) -> (BuiltRc, Option<Rc<str>>) {
     e.pass = pass;
+    e.promoted = true;
     retention::revive_entry(gauges, e);
     e.virtual_row = virtual_row;
     e.retained_region = retained_region;
@@ -91,7 +92,7 @@ fn finish_hit(cache: &mut MemoCache, pass: u64) {
     cache.hits = cache.hits.wrapping_add(1);
     if !cache.nested_scratch.is_empty() {
         let mut scratch = std::mem::take(&mut cache.nested_scratch);
-        keep_nested_rows(cache, &mut scratch, pass);
+        keep_nested_rows(cache, &mut scratch, pass, true);
         cache.nested_scratch = scratch;
     }
 }
@@ -547,6 +548,7 @@ pub(super) fn finish_build(
             virtual_row: s.virtual_row,
             retained_region: s.retained_region,
             depth,
+            promoted: false,
         };
         s.cache.insert_entry(id, entry);
         el
