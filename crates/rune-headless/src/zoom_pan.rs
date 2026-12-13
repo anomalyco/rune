@@ -34,6 +34,17 @@ pub fn magnify_zoom_factor(delta: f32) -> f32 {
     (1.0 + delta).max(0.01)
 }
 
+/// How a plain mouse wheel behaves on a [`ZoomPan`] canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WheelMode {
+    /// Plain mouse wheel pans; `Ctrl`/`⌘` + wheel zooms around the pointer (default).
+    #[default]
+    Pan,
+    /// Plain mouse wheel zooms around the pointer; `Shift`/`Ctrl`/`⌘` + wheel pans.
+    /// `Ctrl+Option+wheel` and two-finger touch pans (`WheelEvent::touch`) always pan.
+    Zoom,
+}
+
 /// Pointer press state machine on a canvas background: drag pans, double-click fits, cancel restores.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ZoomPanGesture {
@@ -152,6 +163,7 @@ pub struct ZoomPan {
     gesture: ZoomPanGesture,
     geom: Cell<ZoomPanGeom>,
     pan: Live<[f32; 2]>,
+    wheel_mode: WheelMode,
 }
 
 impl Default for ZoomPan {
@@ -161,6 +173,7 @@ impl Default for ZoomPan {
             gesture: ZoomPanGesture::default(),
             geom: Cell::default(),
             pan: Live::new([0.0, 0.0]),
+            wheel_mode: WheelMode::default(),
         }
     }
 }
@@ -171,6 +184,7 @@ impl std::fmt::Debug for ZoomPan {
             .field("view", &self.view)
             .field("gesture", &self.gesture)
             .field("geom", &self.geom)
+            .field("wheel_mode", &self.wheel_mode)
             .finish()
     }
 }
@@ -189,7 +203,24 @@ impl ZoomPan {
             gesture: ZoomPanGesture::default(),
             geom: Cell::new(geom),
             pan: Live::new([0.0, 0.0]),
+            wheel_mode: WheelMode::default(),
         }
+    }
+
+    /// Current plain mouse-wheel behaviour (default [`WheelMode::Pan`]).
+    pub fn wheel_mode(&self) -> WheelMode {
+        self.wheel_mode
+    }
+
+    /// Sets how a plain mouse wheel behaves on this canvas.
+    pub fn set_wheel_mode(&mut self, mode: WheelMode) {
+        self.wheel_mode = mode;
+    }
+
+    /// Builder-style plain mouse-wheel mode configuration.
+    pub fn with_wheel_mode(mut self, mode: WheelMode) -> Self {
+        self.wheel_mode = mode;
+        self
     }
 
     /// The raw [`ZoomPanView`] state (`Fit` or `Held`).
@@ -366,12 +397,28 @@ impl ZoomPan {
         }
     }
 
-    /// Handles wheel panning and Ctrl/⌘ + wheel cursor-anchored zooming.
+    /// Handles wheel panning and cursor-anchored zooming using [`Self::wheel_mode`].
     ///
-    /// Returns `false` when a plain mouse wheel cannot pan further so an enclosing scroll view
-    /// may consume it. Two-finger touch pans (`WheelEvent::touch`) are always claimed.
+    /// Returns `false` when a pan-mode wheel cannot pan further so an enclosing scroll view may
+    /// consume it. Two-finger touch pans (`WheelEvent::touch`) are always claimed.
     pub fn handle_wheel(&mut self, e: WheelEvent, tx: &mut Tx) -> bool {
-        if (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
+        self.handle_wheel_with_mode(e, self.wheel_mode, tx)
+    }
+
+    /// Like [`Self::handle_wheel`], using an explicit `mode` instead of [`Self::wheel_mode`].
+    ///
+    /// In [`WheelMode::Pan`] (default), `Ctrl`/`⌘` + wheel zooms around the pointer and plain
+    /// wheel pans. In [`WheelMode::Zoom`], a plain mouse wheel zooms around the pointer while
+    /// `Shift`/`Ctrl`/`⌘` + wheel pans. In both modes, `Ctrl+Option+wheel` and two-finger touch
+    /// scrolls (`WheelEvent::touch`) keep panning.
+    pub fn handle_wheel_with_mode(&mut self, e: WheelEvent, mode: WheelMode, tx: &mut Tx) -> bool {
+        let should_zoom = match mode {
+            WheelMode::Pan => (e.mods.ctrl || e.mods.cmd) && !e.mods.alt,
+            WheelMode::Zoom => {
+                !e.touch && !e.mods.shift && !e.mods.ctrl && !e.mods.cmd && !e.mods.alt
+            }
+        };
+        if should_zoom {
             self.zoom_at(self.scale() * wheel_zoom_factor(-e.dy), [e.x, e.y], tx);
             return true;
         }
@@ -410,12 +457,37 @@ pub fn bind_canvas<S: 'static>(
     lens: Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ZoomPan>,
     focus_key: String,
 ) -> El {
-    bind_canvas_lens(pane, Rc::new(crate::pin_lens(move |s| lens(s.downcast::<S>()))), focus_key)
+    bind_canvas_with_wheel_mode(pane, lens, focus_key, None)
+}
+
+/// Like [`bind_canvas`], optionally overriding [`ZoomPan::wheel_mode`] for wheel events.
+pub fn bind_canvas_with_wheel_mode<S: 'static>(
+    pane: El,
+    lens: Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ZoomPan>,
+    focus_key: String,
+    wheel_mode: Option<WheelMode>,
+) -> El {
+    bind_canvas_lens_with_wheel_mode(
+        pane,
+        Rc::new(crate::pin_lens(move |s| lens(s.downcast::<S>()))),
+        focus_key,
+        wheel_mode,
+    )
 }
 
 /// Like [`bind_canvas`], accepting a pre-erased [`crate::Lens<ZoomPan>`] without threading
 /// `<S: 'static>`.
 pub fn bind_canvas_lens(pane: El, lens: crate::Lens<ZoomPan>, focus_key: String) -> El {
+    bind_canvas_lens_with_wheel_mode(pane, lens, focus_key, None)
+}
+
+/// Like [`bind_canvas_lens`], optionally overriding [`ZoomPan::wheel_mode`] for wheel events.
+pub fn bind_canvas_lens_with_wheel_mode(
+    pane: El,
+    lens: crate::Lens<ZoomPan>,
+    focus_key: String,
+    wheel_mode: Option<WheelMode>,
+) -> El {
     let (drag_lens, wheel_lens, key_lens, magnify_lens) =
         (lens.clone(), lens.clone(), lens.clone(), lens);
     pane.on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
@@ -424,7 +496,11 @@ pub fn bind_canvas_lens(pane: El, lens: crate::Lens<ZoomPan>, focus_key: String)
         }
         drag_lens(s).handle_drag(d, tx);
     }))
-    .on_wheel_handler(WheelHandler::from_erased(move |s, ev, tx| wheel_lens(s).handle_wheel(ev, tx)))
+    .on_wheel_handler(WheelHandler::from_erased(move |s, ev, tx| {
+        let z = wheel_lens(s);
+        let mode = wheel_mode.unwrap_or_else(|| z.wheel_mode());
+        z.handle_wheel_with_mode(ev, mode, tx)
+    }))
     .on_key_handler(KeyHandler::from_erased(move |s, ev, tx| key_lens(s).handle_key(ev, tx)))
     .on_magnify_handler(MagnifyHandler::from_erased(move |s, ev, tx| magnify_lens(s).handle_magnify(ev, tx)))
 }

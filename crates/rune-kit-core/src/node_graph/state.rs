@@ -2,22 +2,26 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
-use rune::{Live, LiveShape, Shape, Tx};
+use rune::{Live, LiveShape, Path, Shape, Tx};
 
 use super::geometry::{
-    has_ancestor_in, lookup_endpoint, port_local_anchor, rects_intersect, resolve_world_position,
-    snap_point,
+    edge_midpoint, edge_path, has_ancestor_in, lookup_endpoint, path_midpoint,
+    port_local_anchor_for_size, rects_intersect, resolve_world_position, snap_point_xy,
+};
+use super::groups::{
+    apply_reparent_in_place, compute_effective_rects, hit_test_group_in, refit_groups_in_place,
 };
 use super::layers::NodeGraphTheme;
 use super::machine::NodeGraphPhase;
 use super::types::{
     ConnectionError, ConnectionRequest, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_PORT_SNAP_RADIUS,
-    GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, NodeGraphChange, NodeMove,
-    PortEndpoint, ViewportSnapshot, sanitize_point,
+    EdgeRouter, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, NodeGraphChange,
+    NodeMove, PortEndpoint, PortSide, ViewportSnapshot, sanitize_point,
 };
 use super::validation::{ConnectionRules, has_cycle, validate_connection, would_create_cycle};
-use crate::zoom_pan::{CanvasBounds, ZoomPan, ZoomPanGeom, ZoomPanView};
+use crate::zoom_pan::{CanvasBounds, WheelMode, ZoomPan, ZoomPanGeom, ZoomPanView};
 
 /// Application-owned state for an interactive [`NodeGraph`](super::NodeGraph).
 ///
@@ -33,10 +37,11 @@ pub struct NodeGraphState {
     pub(super) hovered_edge: Option<GraphEdgeId>,
     pub(super) camera: ZoomPan,
     pub(super) phase: NodeGraphPhase,
-    pub(super) snap_grid: Option<f32>,
+    pub(super) snap_grid: Option<[f32; 2]>,
     pub(super) rules: ConnectionRules,
     pub(super) edge_hit_tolerance: f32,
     pub(super) port_snap_radius: f32,
+    pub(super) edge_router: Option<EdgeRouter>,
     next_edge_seq: u64,
     pub(super) drag_live_offset: Live<[f32; 2]>,
     pub(super) grid_shape: LiveShape,
@@ -65,6 +70,7 @@ impl std::fmt::Debug for NodeGraphState {
             .field("phase", &self.phase)
             .field("snap_grid", &self.snap_grid)
             .field("rules", &self.rules)
+            .field("has_edge_router", &self.edge_router.is_some())
             .finish()
     }
 }
@@ -85,6 +91,7 @@ impl NodeGraphState {
             rules: ConnectionRules::default(),
             edge_hit_tolerance: DEFAULT_EDGE_HIT_TOLERANCE,
             port_snap_radius: DEFAULT_PORT_SNAP_RADIUS,
+            edge_router: None,
             next_edge_seq: 1,
             drag_live_offset: Live::new([0.0, 0.0]),
             grid_shape: LiveShape::new(Shape::new()),
@@ -98,18 +105,125 @@ impl NodeGraphState {
 
     /// Enables or disables snapping moved nodes to a square world-space grid (`None` = free).
     pub fn set_snap_grid(&mut self, spacing: Option<f32>) {
-        self.snap_grid = spacing.filter(|s| s.is_finite() && *s > 0.0);
+        self.snap_grid = spacing.filter(|s| s.is_finite() && *s > 0.0).map(|s| [s, s]);
     }
 
-    /// Builder-style grid snap configuration.
+    /// Builder-style uniform grid snap configuration.
     pub fn with_snap_grid(mut self, spacing: f32) -> Self {
         self.set_snap_grid(Some(spacing));
         self
     }
 
-    /// Current grid snapping spacing in world points, if enabled.
+    /// Current uniform grid snapping spacing in world points, if X and Y spacing match.
+    /// Use [`Self::snap_grid_xy`] when independent X/Y spacing is configured.
     pub fn snap_grid(&self) -> Option<f32> {
+        self.snap_grid.and_then(|[x, y]| (x == y && x > 0.0).then_some(x))
+    }
+
+    /// Enables or disables independent `[x, y]` world-space snap spacing (`None` = free).
+    /// Non-positive or non-finite components leave that axis unsnapped; if neither axis is
+    /// positive, snapping is disabled.
+    pub fn set_snap_grid_xy(&mut self, spacing: Option<[f32; 2]>) {
+        self.snap_grid = spacing.and_then(|[x, y]| {
+            let sx = if x.is_finite() && x > 0.0 { x } else { 0.0 };
+            let sy = if y.is_finite() && y > 0.0 { y } else { 0.0 };
+            (sx > 0.0 || sy > 0.0).then_some([sx, sy])
+        });
+    }
+
+    /// Builder-style independent `[x, y]` grid snap configuration.
+    pub fn with_snap_grid_xy(mut self, spacing: [f32; 2]) -> Self {
+        self.set_snap_grid_xy(Some(spacing));
+        self
+    }
+
+    /// Current `[x, y]` grid snapping spacing in world points, if enabled.
+    pub fn snap_grid_xy(&self) -> Option<[f32; 2]> {
         self.snap_grid
+    }
+
+    /// Current plain mouse-wheel behaviour on the camera (default [`WheelMode::Pan`]).
+    pub fn wheel_mode(&self) -> WheelMode {
+        self.camera.wheel_mode()
+    }
+
+    /// Sets how a plain mouse wheel behaves on the graph camera.
+    pub fn set_wheel_mode(&mut self, mode: WheelMode) {
+        self.camera.set_wheel_mode(mode);
+    }
+
+    /// Builder-style plain mouse-wheel mode configuration.
+    pub fn with_wheel_mode(mut self, mode: WheelMode) -> Self {
+        self.camera.set_wheel_mode(mode);
+        self
+    }
+
+    /// Installs a custom world-space edge router used as the single source of truth for drawing,
+    /// [`Self::hit_test_edge`], viewport culling, and label midpoints. Returning `None` falls back
+    /// to `edge.style` (default Bézier).
+    pub fn set_edge_router(
+        &mut self,
+        router: impl Fn([f32; 2], PortSide, [f32; 2], PortSide, &GraphEdge) -> Option<Path> + 'static,
+    ) {
+        self.edge_router = Some(Rc::new(router));
+        self.sync_edges_shape();
+    }
+
+    /// Builder-style custom edge router configuration.
+    pub fn with_edge_router(
+        mut self,
+        router: impl Fn([f32; 2], PortSide, [f32; 2], PortSide, &GraphEdge) -> Option<Path> + 'static,
+    ) -> Self {
+        self.set_edge_router(router);
+        self
+    }
+
+    /// Removes any installed custom edge router, reverting all edges to their [`EdgeStyle`](super::EdgeStyle).
+    pub fn clear_edge_router(&mut self) {
+        if self.edge_router.take().is_some() {
+            self.sync_edges_shape();
+        }
+    }
+
+    pub(crate) fn custom_edge_path(
+        &self,
+        edge: &GraphEdge,
+        from_world: [f32; 2],
+        from_side: PortSide,
+        to_world: [f32; 2],
+        to_side: PortSide,
+    ) -> Option<Path> {
+        let router = self.edge_router.as_ref()?;
+        router(from_world, from_side, to_world, to_side, edge)
+    }
+
+    /// Resolves the world-space [`Path`] for `edge`, consulting any custom edge router first and
+    /// falling back to [`edge_path`] for `edge.style`.
+    pub fn resolve_edge_path(&self, edge: &GraphEdge) -> Option<Path> {
+        let (_, fp) = lookup_endpoint(&self.nodes, &edge.from)?;
+        let (_, tp) = lookup_endpoint(&self.nodes, &edge.to)?;
+        let from_w = self.port_world_position(&edge.from)?;
+        let to_w = self.port_world_position(&edge.to)?;
+        Some(
+            self.custom_edge_path(edge, from_w, fp.side, to_w, tp.side)
+                .unwrap_or_else(|| edge_path(edge.style, from_w, fp.side, to_w, tp.side)),
+        )
+    }
+
+    /// Computes the world-space visual midpoint for `edge`, consulting any custom edge router.
+    pub fn resolve_edge_midpoint(&self, edge: &GraphEdge) -> Option<[f32; 2]> {
+        let (_, fp) = lookup_endpoint(&self.nodes, &edge.from)?;
+        let (_, tp) = lookup_endpoint(&self.nodes, &edge.to)?;
+        let from_w = self.port_world_position(&edge.from)?;
+        let to_w = self.port_world_position(&edge.to)?;
+        if let Some(custom) = self.custom_edge_path(edge, from_w, fp.side, to_w, tp.side) {
+            Some(
+                path_midpoint(&custom)
+                    .unwrap_or_else(|| [(from_w[0] + to_w[0]) * 0.5, (from_w[1] + to_w[1]) * 0.5]),
+            )
+        } else {
+            Some(edge_midpoint(edge.style, from_w, fp.side, to_w, tp.side))
+        }
     }
 
     /// Sets whether directed cycles are allowed during connection validation.
@@ -180,6 +294,11 @@ impl NodeGraphState {
     /// Looks up an edge by ID.
     pub fn edge(&self, id: &GraphEdgeId) -> Option<&GraphEdge> {
         self.edges.iter().find(|e| &e.id == id)
+    }
+
+    /// Looks up a mutable edge by ID.
+    pub fn edge_mut(&mut self, id: &GraphEdgeId) -> Option<&mut GraphEdge> {
+        self.edges.iter_mut().find(|e| &e.id == id)
     }
 
     /// Currently selected node identifiers (sorted deterministically).
@@ -253,21 +372,31 @@ impl NodeGraphState {
         resolve_world_position(&self.nodes, id)
     }
 
-    /// Computes a node's rendered world-space top-left position including any active drag offset.
+    /// Computes effective world-space rectangles `[x, y, w, h]` for every node in `self.nodes`
+    /// order, deriving auto-sized group bounds bottom-up from non-dragged members.
+    pub(crate) fn compute_effective_rects(&self) -> Vec<[f32; 4]> {
+        compute_effective_rects(&self.nodes, &self.phase)
+    }
+
+    /// Computes a node's rendered world-space rectangle `[x, y, width, height]`, accounting for
+    /// active drags and bottom-up auto-sized group refitting.
+    pub fn effective_node_rect(&self, id: &GraphNodeId) -> Option<[f32; 4]> {
+        let idx = self.nodes.iter().position(|n| &n.id == id)?;
+        let rects = self.compute_effective_rects();
+        rects.get(idx).copied()
+    }
+
+    /// Computes a node's rendered world-space top-left position including any active drag offset
+    /// and live group refit.
     pub fn effective_world_position(&self, id: &GraphNodeId) -> Option<[f32; 2]> {
-        let mut pos = resolve_world_position(&self.nodes, id)?;
-        if let Some(delta) = self.active_drag_delta_for(id) {
-            pos[0] += delta[0];
-            pos[1] += delta[1];
-        }
-        Some(pos)
+        self.effective_node_rect(id).map(|r| [r[0], r[1]])
     }
 
     pub(crate) fn is_node_actively_dragged(&self, id: &GraphNodeId) -> bool {
         self.active_drag_delta_for(id).is_some()
     }
 
-    fn active_drag_delta_for(&self, id: &GraphNodeId) -> Option<[f32; 2]> {
+    pub(crate) fn active_drag_delta_for(&self, id: &GraphNodeId) -> Option<[f32; 2]> {
         if let NodeGraphPhase::DraggingNodes { origins, delta, moved: true, .. } = &self.phase {
             let direct = origins.iter().any(|(nid, _)| nid == id);
             if direct
@@ -281,12 +410,53 @@ impl NodeGraphState {
         None
     }
 
-    /// Computes a port's world-space anchor position (accounting for active node drags).
+    /// Computes a port's world-space anchor position (accounting for active node drags and live
+    /// auto-sized group bounds).
     pub fn port_world_position(&self, endpoint: &PortEndpoint) -> Option<[f32; 2]> {
         let node = self.node(&endpoint.node)?;
-        let origin = self.effective_world_position(&endpoint.node)?;
-        let local = port_local_anchor(node, &endpoint.port)?;
-        Some([origin[0] + local[0], origin[1] + local[1]])
+        let rect = self.effective_node_rect(&endpoint.node)?;
+        let local = port_local_anchor_for_size(node, [rect[2], rect[3]], &endpoint.port)?;
+        Some([rect[0] + local[0], rect[1] + local[1]])
+    }
+
+    /// Recomputes all auto-sized group bounds bottom-up from their members while preserving every
+    /// member's world position.
+    pub fn refit_groups(&mut self) {
+        refit_groups_in_place(&mut self.nodes);
+        self.sync_live_shapes();
+    }
+
+    /// Returns the innermost eligible auto-sized group under `world_point` that is neither in
+    /// `excluded_roots` nor inside one.
+    pub fn hit_test_group(
+        &self,
+        world_point: [f32; 2],
+        excluded_roots: &[GraphNodeId],
+    ) -> Option<GraphNodeId> {
+        let rects = self.compute_effective_rects();
+        hit_test_group_in(&self.nodes, &rects, world_point, excluded_roots)
+    }
+
+    /// Reparents every eligible node in `ids` into `parent` (`None` = root) while preserving
+    /// world coordinates and refitting affected auto-sized groups. Returns IDs whose parent
+    /// changed.
+    pub fn reparent_nodes(
+        &mut self,
+        ids: &[GraphNodeId],
+        parent: Option<GraphNodeId>,
+    ) -> Vec<GraphNodeId> {
+        let changed = apply_reparent_in_place(&mut self.nodes, ids, parent);
+        if !changed.is_empty() {
+            refit_groups_in_place(&mut self.nodes);
+            self.sync_live_shapes();
+        }
+        changed
+    }
+
+    /// Reparents one node into `parent` (`None` = root) while preserving its world position.
+    /// Returns `true` when the node's parent changed.
+    pub fn reparent_node(&mut self, id: &GraphNodeId, parent: Option<GraphNodeId>) -> bool {
+        !self.reparent_nodes(std::slice::from_ref(id), parent).is_empty()
     }
 
     /// World-space bounding box `[x, y, width, height]` containing all nodes, or `None` when empty.
@@ -300,23 +470,22 @@ impl NodeGraphState {
     }
 
     fn bounds_of<'a>(&self, ids: impl IntoIterator<Item = &'a GraphNodeId>) -> Option<[f32; 4]> {
+        let rects = self.compute_effective_rects();
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         let mut any = false;
         for id in ids {
-            let Some(node) = self.node(id) else {
+            let Some(idx) = self.nodes.iter().position(|n| &n.id == id) else {
                 continue;
             };
-            let Some(pos) = self.effective_world_position(id) else {
-                continue;
-            };
+            let rect = rects[idx];
             any = true;
-            min_x = min_x.min(pos[0]);
-            min_y = min_y.min(pos[1]);
-            max_x = max_x.max(pos[0] + node.size[0]);
-            max_y = max_y.max(pos[1] + node.size[1]);
+            min_x = min_x.min(rect[0]);
+            min_y = min_y.min(rect[1]);
+            max_x = max_x.max(rect[0] + rect[2]);
+            max_y = max_y.max(rect[1] + rect[3]);
         }
         any.then_some([min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)])
     }
@@ -338,13 +507,11 @@ impl NodeGraphState {
     /// back-to-front draw order.
     pub fn visible_node_ids(&self, viewport: [f32; 2], overscan: f32) -> Vec<GraphNodeId> {
         let vis = self.visible_world_rect(viewport, overscan);
+        let rects = self.compute_effective_rects();
         self.nodes
             .iter()
-            .filter_map(|node| {
-                let pos = self.effective_world_position(&node.id)?;
-                let rect = [pos[0], pos[1], node.size[0], node.size[1]];
-                rects_intersect(rect, vis).then(|| node.id.clone())
-            })
+            .zip(rects)
+            .filter_map(|(node, rect)| rects_intersect(rect, vis).then(|| node.id.clone()))
             .collect()
     }
 
@@ -394,6 +561,7 @@ impl NodeGraphState {
         } else {
             self.nodes.push(node);
         }
+        refit_groups_in_place(&mut self.nodes);
         self.sync_live_shapes();
     }
 
@@ -405,13 +573,14 @@ impl NodeGraphState {
         snap: bool,
     ) -> Option<NodeMove> {
         let target = sanitize_point(position);
-        let to = if snap { snap_point(target, self.snap_grid) } else { target };
+        let to = if snap { snap_point_xy(target, self.snap_grid) } else { target };
         let node = self.nodes.iter_mut().find(|n| &n.id == id)?;
         let from = node.position;
         if from == to {
             return None;
         }
         node.position = to;
+        refit_groups_in_place(&mut self.nodes);
         self.sync_live_shapes();
         Some(NodeMove { id: id.clone(), from, to })
     }
@@ -442,6 +611,7 @@ impl NodeGraphState {
                 child.parent.clone_from(&removed.parent);
             }
         }
+        refit_groups_in_place(&mut self.nodes);
         self.sync_live_shapes();
         Some((removed, removed_edges))
     }

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use rune::{Cursor, El, el};
 
-use super::{CanvasBounds, ZoomPan, ZoomPanGeom, bind_canvas};
+use super::{CanvasBounds, WheelMode, ZoomPan, ZoomPanGeom, bind_canvas_with_wheel_mode};
 
 type Lens<S> = std::rc::Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ZoomPan>;
 
@@ -41,6 +41,7 @@ pub struct Canvas<S> {
     min_scale: f32,
     max_scale: f32,
     grows: bool,
+    wheel_mode: Option<WheelMode>,
 }
 
 impl<S: 'static> Canvas<S> {
@@ -67,6 +68,7 @@ impl<S: 'static> Canvas<S> {
             min_scale: g.min_scale,
             max_scale: g.max_scale,
             grows: g.grows,
+            wheel_mode: None,
         }
     }
 
@@ -109,6 +111,13 @@ impl<S: 'static> Canvas<S> {
         self
     }
 
+    /// Sets how a plain mouse wheel behaves on this canvas (default defers to [`ZoomPan::wheel_mode`],
+    /// which defaults to [`WheelMode::Pan`]).
+    pub fn wheel_mode(mut self, mode: WheelMode) -> Self {
+        self.wheel_mode = Some(mode);
+        self
+    }
+
     /// The pane, `size` points (as the app measured it, e.g. with `Cx::layout_size`). It fills
     /// its parent's width and grows in a column.
     pub fn build(self, zoom: &ZoomPan, size: [f32; 2]) -> El {
@@ -142,6 +151,6 @@ impl<S: 'static> Canvas<S> {
             .focusable(true)
             .cursor(cursor);
         if let Some(label) = self.label { pane = pane.label(label); }
-        bind_canvas(pane, self.lens, key).child(content)
+        bind_canvas_with_wheel_mode(pane, self.lens, key, self.wheel_mode).child(content)
     }
 }

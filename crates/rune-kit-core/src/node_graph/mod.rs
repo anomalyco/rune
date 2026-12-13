@@ -9,6 +9,7 @@
 
 mod card;
 mod geometry;
+mod groups;
 mod interaction;
 mod layers;
 mod machine;
@@ -17,18 +18,22 @@ mod types;
 mod validation;
 mod view;
 
+pub use crate::zoom_pan::WheelMode;
 pub use card::node_el_key;
 pub use card::port_el_key;
 pub use geometry::cubic_bezier_controls;
 pub use geometry::distance_to_edge;
+pub use geometry::distance_to_path;
 pub use geometry::distance_to_segment;
 pub use geometry::edge_midpoint;
 pub use geometry::edge_path;
 pub use geometry::eval_cubic;
 pub use geometry::normalize_rect;
+pub use geometry::path_midpoint;
 pub use geometry::port_local_anchor;
 pub use geometry::rects_intersect;
 pub use geometry::snap_point;
+pub use geometry::snap_point_xy;
 pub use geometry::step_edge_points;
 pub use machine::NodeGraphEffect;
 pub use machine::NodeGraphEvent;
@@ -43,10 +48,12 @@ pub use types::ConnectionError;
 pub use types::ConnectionRequest;
 pub use types::DEFAULT_EDGE_HIT_TOLERANCE;
 pub use types::DEFAULT_GRID_SPACING;
+pub use types::DEFAULT_GROUP_SIZE;
 pub use types::DEFAULT_NODE_SIZE;
 pub use types::DEFAULT_NUDGE_STEP;
 pub use types::DEFAULT_PORT_RADIUS;
 pub use types::DEFAULT_PORT_SNAP_RADIUS;
+pub use types::EdgeRouter;
 pub use types::EdgeStyle;
 pub use types::GraphEdge;
 pub use types::GraphEdgeId;
@@ -54,6 +61,7 @@ pub use types::GraphNode;
 pub use types::GraphNodeId;
 pub use types::GraphPortId;
 pub use types::GridStyle;
+pub use types::GroupPadding;
 pub use types::NodeGraphChange;
 pub use types::NodeMove;
 pub use types::NodeRenderCtx;
@@ -69,6 +77,9 @@ pub use validation::has_cycle;
 pub use validation::validate_connection;
 pub use validation::would_create_cycle;
 pub use view::NodeGraph;
+pub use view::edge_label_el_key;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod features_tests;

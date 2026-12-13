@@ -97,3 +97,62 @@ fn gesture_threshold_double_click_and_cancel_restore() {
     );
     assert!(!g.panning());
 }
+
+#[test]
+fn wheel_mode_zoom_zooms_plain_wheel_and_pans_modified_or_touch_wheels() {
+    let plain = Mods::default();
+    let shift = Mods { shift: true, ..plain };
+    let ctrl = Mods { ctrl: true, ..plain };
+    let cmd = Mods { cmd: true, ..plain };
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..plain };
+
+    let mut z = ZoomPan::new_unbounded().with_wheel_mode(WheelMode::Zoom);
+    assert_eq!(z.wheel_mode(), WheelMode::Zoom);
+    z.measure(ZoomPanGeom::unbounded([400.0, 400.0]));
+    let mut tx = Tx::default();
+
+    // Plain mouse wheel zooms anchored at pointer.
+    let anchor = [120.0, 260.0];
+    let world_before = z.screen_to_world(anchor);
+    assert!(z.handle_wheel(WheelEvent::new(0.0, 24.0).at(anchor[0], anchor[1]), &mut tx));
+    let zoomed = z.scale();
+    assert!(zoomed > 1.0);
+    let world_after = z.screen_to_world(anchor);
+    assert!(close(world_before[0], world_after[0]) && close(world_before[1], world_after[1]));
+
+    // Shift/Ctrl/Cmd + wheel pan instead of zooming.
+    let pan0 = z.resolved().1;
+    assert!(z.handle_wheel(WheelEvent::new(10.0, -5.0).at(200.0, 200.0).mods(shift), &mut tx));
+    assert!(close(z.scale(), zoomed));
+    assert_eq!(z.resolved().1, [pan0[0] + 10.0, pan0[1] - 5.0]);
+
+    let pan1 = z.resolved().1;
+    assert!(z.handle_wheel(WheelEvent::new(6.0, 8.0).at(200.0, 200.0).mods(ctrl), &mut tx));
+    assert!(close(z.scale(), zoomed));
+    assert_eq!(z.resolved().1, [pan1[0] + 6.0, pan1[1] + 8.0]);
+
+    let pan2 = z.resolved().1;
+    assert!(z.handle_wheel(WheelEvent::new(-4.0, 12.0).at(200.0, 200.0).mods(cmd), &mut tx));
+    assert!(close(z.scale(), zoomed));
+    assert_eq!(z.resolved().1, [pan2[0] - 4.0, pan2[1] + 12.0]);
+
+    // Ctrl+Option+wheel keeps panning.
+    let pan3 = z.resolved().1;
+    assert!(z.handle_wheel(WheelEvent::new(15.0, -10.0).at(200.0, 200.0).mods(ctrl_alt), &mut tx));
+    assert!(close(z.scale(), zoomed));
+    assert_eq!(z.resolved().1, [pan3[0] + 15.0, pan3[1] - 10.0]);
+
+    // Two-finger touch pan keeps panning without zooming.
+    let pan4 = z.resolved().1;
+    assert!(z.handle_wheel(WheelEvent::new(-20.0, 14.0).at(200.0, 200.0).touch(true), &mut tx));
+    assert!(close(z.scale(), zoomed));
+    assert_eq!(z.resolved().1, [pan4[0] - 20.0, pan4[1] + 14.0]);
+
+    // Default mode remains Pan.
+    let mut default_z = ZoomPan::new_unbounded();
+    assert_eq!(default_z.wheel_mode(), WheelMode::Pan);
+    default_z.measure(ZoomPanGeom::unbounded([400.0, 400.0]));
+    assert!(default_z.handle_wheel(WheelEvent::new(12.0, -8.0).at(200.0, 200.0), &mut tx));
+    assert!(close(default_z.scale(), 1.0));
+    assert_eq!(default_z.resolved().1, [12.0, -8.0]);
+}
