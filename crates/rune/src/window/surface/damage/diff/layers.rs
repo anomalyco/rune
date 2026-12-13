@@ -5,8 +5,8 @@ use crate::render::{
 
 use super::super::occlude;
 use super::{
-    Area, Counts, MOST, Scratch, area_u64, bounds, checked_bounds, clip_bounds, intersect_rect,
-    join, primitive_clusters,
+    Area, Counts, Scratch, area_u64, bounds, checked_bounds, clip_bounds, intersect_rect, join,
+    primitive_clusters,
 };
 
 #[derive(Clone, Copy)]
@@ -236,11 +236,11 @@ fn accumulate_unequal_union(
 /// Bounds a reordered or `> MANY` middle slice (plus any matching suffix layer tail) into tight
 /// disjoint clusters or one union rect, narrowing around static opaque suffix occluders when
 /// `allow_suffix_occlude` is true, and returning `Area::All` if unsafe or `fallback` if the
-/// remaining area exceeds `MOST` of `size`.
+/// remaining area exceeds `most_share` of `size`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn middle_union_with_occlude(
     old_full: &[Instance], new_full: &[Instance], start: usize, end: usize,
-    size: (u32, u32), s: &mut Scratch, fallback: Area, allow_suffix_occlude: bool,
+    size: (u32, u32), s: &mut Scratch, fallback: Area, allow_suffix_occlude: bool, most_share: f32,
 ) -> Area {
     let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, &mut s.clip_stack) else { return Area::All; };
     let prefix_depth = s.clip_stack.len();
@@ -252,7 +252,7 @@ pub(super) fn middle_union_with_occlude(
     let ctx = UnionCtx {
         size,
         prefix_clip,
-        max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
+        max_area: most_share * (u64::from(size.0) * u64::from(size.1)) as f32,
         check_max: s.suffix_occluders.is_empty(),
     };
     let (old_end, new_end) = (old_full.len() - end, new_full.len() - end);
@@ -306,7 +306,7 @@ pub(in crate::window::surface::damage) fn middle_union(
     size: (u32, u32), clip_stack: &mut Vec<[u32; 4]>, fallback: Area,
 ) -> Area {
     let mut s = Scratch { clip_stack: std::mem::take(clip_stack), ..Scratch::default() };
-    let area = middle_union_with_occlude(old_full, new_full, start, end, size, &mut s, fallback, true);
+    let area = middle_union_with_occlude(old_full, new_full, start, end, size, &mut s, fallback, true, super::MOST);
     *clip_stack = s.clip_stack;
     area
 }

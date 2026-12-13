@@ -226,6 +226,26 @@ impl Damage {
         )
     }
 
+    /// Resolves and caches the adapter-aware partial-damage area share cap ([`LOW_UMA_MOST`] on
+    /// `LowFillRateUma`, else [`MOST`]), keyed by `gpu.device_key()` so per-frame checks avoid
+    /// `wgpu::Adapter::get_info()` heap allocations.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn most_share_for_gpu(&mut self, gpu: &crate::render::Gpu) -> f32 {
+        let key = gpu.device_key();
+        if let Some((cached_key, share)) = self.most_share_cache
+            && cached_key == key
+        {
+            return share;
+        }
+        let share = most_share_for_policy(
+            rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+        );
+        self.most_share_cache = Some((key, share));
+        share
+    }
+
     /// Like [`Self::plan_with_images_and_surfaces_inline`], also accepting a runtime
     /// `scrolling_hint` so active scroll frames can probe and validate [`scroll::plan_scroll_hinted`]
     /// before running the full multiset diff.
@@ -250,6 +270,49 @@ impl Damage {
         allow_scroll: bool,
         scrolling_hint: bool,
     ) -> InlineImagePlan {
+        self.plan_with_images_surfaces_scroll_hint_and_most_inline(
+            prev,
+            instances,
+            size,
+            clear,
+            swap,
+            atlas,
+            fade_stops,
+            in_place,
+            dirty_images,
+            surface_rects,
+            skip_prefix,
+            allow_scroll,
+            scrolling_hint,
+            MOST,
+        )
+    }
+
+    /// Like [`Self::plan_with_images_surfaces_and_scroll_hint_inline`], using an explicit
+    /// adapter-aware partial-damage area share cap `most_share` ([`LOW_UMA_MOST`] on
+    /// `LowFillRateUma` adapters, [`MOST`] everywhere else).
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn plan_with_images_surfaces_scroll_hint_and_most_inline(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        dirty_images: &[DirtyAtlasRect],
+        surface_rects: &[[u32; 4]],
+        skip_prefix: usize,
+        allow_scroll: bool,
+        scrolling_hint: bool,
+        most_share: f32,
+    ) -> InlineImagePlan {
         self.plan_inline_inner(
             prev,
             instances,
@@ -265,6 +328,7 @@ impl Damage {
             skip_prefix,
             allow_scroll,
             scrolling_hint,
+            most_share,
         )
     }
 
@@ -383,6 +447,7 @@ impl Damage {
             skip_prefix,
             allow_scroll,
             false,
+            MOST,
         )
     }
 
@@ -403,6 +468,7 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
         scrolling_hint: bool,
+        most_share: f32,
     ) -> InlineImagePlan {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -502,6 +568,7 @@ impl Damage {
                     prev_rasterized,
                     &mut self.scratch,
                     skip_prefix,
+                    most_share,
                 );
                 let (now, why) = match now {
                     InlineArea::Rects(existing) if !dirty_images.is_empty() => {

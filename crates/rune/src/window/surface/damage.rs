@@ -36,7 +36,28 @@ use diff::{
 use diff::{changed, changed_general, changed_with_prefix, middle_union};
 
 /// Above this share of the window, a frame draws all of it.
-const MOST: f32 = 0.6;
+pub(crate) const MOST: f32 = 0.6;
+/// Raised partial-damage area share cap on
+/// [`rune_render::damaged::RetainedDamagePolicy::LowFillRateUma`] adapters so ~80%–88% main-pane
+/// animations stay scissored instead of redrawing unchanged sidebar/chrome pixels on fill-rate-limited
+/// UMA memory.
+pub(crate) const LOW_UMA_MOST: f32 = 0.88;
+
+/// Returns [`LOW_UMA_MOST`] on [`rune_render::damaged::RetainedDamagePolicy::LowFillRateUma`]
+/// adapters and [`MOST`] on all other policies.
+#[cfg_attr(
+    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) const fn most_share_for_policy(
+    policy: rune_render::damaged::RetainedDamagePolicy,
+) -> f32 {
+    match policy {
+        rune_render::damaged::RetainedDamagePolicy::LowFillRateUma => LOW_UMA_MOST,
+        _ => MOST,
+    }
+}
 /// Past this many added or removed instances in the trimmed middle slice, `changed` skips
 /// per-instance order checking and bounds the middle slice as one union rectangle (stopping early
 /// and falling back to the whole frame as soon as the union exceeds `MOST` or hits an unsafe layer
@@ -104,6 +125,10 @@ pub(crate) struct Damage {
     /// The current window draw synthesized a one-pixel present for an empty diff.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::window) synthetic_present: bool,
+    /// Cached adapter-aware partial-damage area share cap keyed by GPU device identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    most_share_cache: Option<(crate::compose::DeviceKey, f32)>,
     scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     scroll: scroll::ScrollScratch,
@@ -282,11 +307,20 @@ fn classify_changed(
     prev_rasterized: u64,
     scratch: &mut Scratch,
 ) -> (Area, &'static str, Option<[u32; 4]>) {
-    let (area, why, seen) =
-        classify_changed_from_inline(last, instances, size, atlas, prev_rasterized, scratch, 0);
+    let (area, why, seen) = classify_changed_from_inline(
+        last,
+        instances,
+        size,
+        atlas,
+        prev_rasterized,
+        scratch,
+        0,
+        MOST,
+    );
     (area.into_area(), why, seen)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_changed_from_inline(
     last: &[Instance],
     instances: &[Instance],
@@ -295,6 +329,7 @@ fn classify_changed_from_inline(
     prev_rasterized: u64,
     scratch: &mut Scratch,
     skip_prefix: usize,
+    most_share: f32,
 ) -> (InlineArea, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
     let (now, raw_unchanged) = changed_with_occlude_inline(
@@ -304,6 +339,7 @@ fn classify_changed_from_inline(
         scratch,
         !inplace_atlas_overwrite,
         skip_prefix,
+        most_share,
     );
     let seen = match now {
         InlineArea::Rects(r) => r.iter().copied().reduce(join),
@@ -326,7 +362,7 @@ fn classify_changed_from_inline(
         }
         InlineArea::Rects(r)
             if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32
-                > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 =>
+                > most_share * (u64::from(size.0) * u64::from(size.1)) as f32 =>
         {
             (InlineArea::All, "most of it changed")
         }
@@ -437,6 +473,7 @@ impl PresentDamage {
                 prev_rasterized,
                 &mut self.scratch,
                 0,
+                MOST,
             )
             .0
         } else {
