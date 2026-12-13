@@ -878,9 +878,16 @@ fn x11_icon_prep_scales_hotspot_premultiplies_bgra_and_selects_visual() {
         .unwrap()
         .size(20.0, 10.0)
         .hotspot(5.0, 4.0);
-    let prepared = prepare_x11_icon(&img, [0.0, 0.0, 100.0, 40.0], (50.0, 20.0), 2.0).unwrap();
-    assert_eq!((prepared.width, prepared.height), (40, 20));
-    assert_eq!(prepared.hotspot, (10, 8));
+    #[cfg(feature = "png")]
+    {
+        let prepared = prepare_x11_icon(&img, [0.0, 0.0, 100.0, 40.0], (50.0, 20.0), 2.0).unwrap();
+        assert_eq!((prepared.width, prepared.height), (40, 20));
+        assert_eq!(prepared.hotspot, (10, 8));
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        assert!(prepare_x11_icon(&img, [0.0, 0.0, 100.0, 40.0], (50.0, 20.0), 2.0).is_none());
+    }
 
     let visuals = [
         VisualCandidate { visual_id: 1, depth: 24, true_color: true, rgb_masks: (0xff0000, 0xff00, 0xff) },

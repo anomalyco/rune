@@ -192,7 +192,7 @@ pub fn write_png(
     height: u32,
     rgba: &[u8],
 ) -> std::io::Result<()> {
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(feature = "png")]
     {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -205,6 +205,19 @@ pub fn write_png(
         let mut w = enc.write_header().map_err(std::io::Error::other)?;
         w.write_image_data(rgba).map_err(std::io::Error::other)?;
         Ok(())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "png")))]
+    {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let bytes = rune_transfer::drag_out::encode_png_stored(width, height, rgba).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid PNG dimensions or RGBA buffer",
+            )
+        })?;
+        std::fs::write(path, bytes)
     }
     #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
     {

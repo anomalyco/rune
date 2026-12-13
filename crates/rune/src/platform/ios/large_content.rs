@@ -98,8 +98,9 @@ pub(crate) fn encode_icon_png(icon: &IconSource, scale: f32) -> Option<(Vec<u8>,
     for alpha in coverage {
         rgba.extend_from_slice(&[255, 255, 255, alpha]);
     }
-    let mut out = Vec::new();
-    {
+    #[cfg(feature = "png")]
+    let out = {
+        let mut out = Vec::new();
         let mut enc = png::Encoder::new(&mut out, px, px);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
@@ -107,6 +108,9 @@ pub(crate) fn encode_icon_png(icon: &IconSource, scale: f32) -> Option<(Vec<u8>,
         let mut writer = enc.write_header().ok()?;
         writer.write_image_data(&rgba).ok()?;
         writer.finish().ok()?;
-    }
+        out
+    };
+    #[cfg(not(feature = "png"))]
+    let out = rune_transfer::drag_out::encode_png_stored(px, px, &rgba)?;
     Some((out, px, clean_scale))
 }

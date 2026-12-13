@@ -7,7 +7,7 @@ use crate::{ImageError, ImageLimits};
 mod codec;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "avif")), allow(dead_code))]
 mod limits;
-mod orientation;
+pub(crate) mod orientation;
 
 /// An AVIF brand an ISO-BMFF `ftyp` box declares.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,7 +63,7 @@ pub(super) fn rgba_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32
     let orientation = orientation::parse_orientation(bytes).unwrap_or_default();
     let (w, h, mut pixels) = codec::decode_avif(bytes, limits)?;
     super::icc::convert_rgba_to_srgb(icc, &mut pixels);
-    crate::scaled::apply_orientation_rgba(w, h, pixels, orientation.to_image_orientation())
+    orientation.apply_rgba(w, h, pixels)
 }
 
 #[cfg(not(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown")))))]
@@ -104,6 +104,7 @@ pub(super) fn checked_rgba_bytes_raw(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize), ImageError> {
     checked_rgba_bytes_with(w, h, ImageLimits::new())
 }
@@ -124,10 +125,10 @@ pub(super) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
     Some(orientation.upright_dimensions(w, h))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "icc"))]
 #[path = "tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png"))]
 #[path = "orientation_tests.rs"]
 pub(crate) mod orientation_tests;

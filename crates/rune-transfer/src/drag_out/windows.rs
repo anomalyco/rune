@@ -22,7 +22,10 @@
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU8, AtomicUsize, Ordering}};
 
-use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, POINT, SIZE, S_OK};
+use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, S_OK};
+#[cfg(feature = "png")]
+use windows::Win32::Foundation::{POINT, SIZE};
+#[cfg(feature = "png")]
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize};
@@ -489,6 +492,7 @@ fn url_a_format() -> u16 {
 
 /// The picture as the drag image manager takes it: a top-down 32-bit DIB of premultiplied BGRA,
 /// with where the pointer sits in it.
+#[cfg(feature = "png")]
 fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<SHDRAGIMAGE> {
     let rgba = rune_image::png_rgba8(picture.png_data()).ok()?;
     let (w, h) = (rgba.width() as i32, rgba.height() as i32);
@@ -513,6 +517,11 @@ fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<S
         o.copy_from_slice(&[pre(p[2]), pre(p[1]), pre(p[0]), p[3]]);
     }
     Some(SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: offset, hbmpDragImage: HBITMAP(bitmap), crColorKey: windows::Win32::Foundation::COLORREF(0xFFFF_FFFF) })
+}
+
+#[cfg(not(feature = "png"))]
+fn drag_image(_picture: &DragImage, _start: &DragOutStart, _scale: f32) -> Option<SHDRAGIMAGE> {
+    None
 }
 
 /// Maps offered operations to OLE `DROPEFFECT` flags; `DragOperation::Ask` has no Win32

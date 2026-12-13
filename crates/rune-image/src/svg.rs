@@ -540,6 +540,6 @@ pub fn svg_rgba_cover(_: &[u8], _: u32) -> Result<Vec<u8>, ImageError> {
     Err(needs_svg_feature())
 }
 
-#[cfg(all(test, feature = "svg"))]
+#[cfg(all(test, feature = "svg", feature = "png"))]
 #[path = "svg_tests.rs"]
 mod tests;

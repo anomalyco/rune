@@ -101,6 +101,7 @@ fn align_snapshot_to_bounds_shifts_only_after_handoff() {
     assert_eq!(handed.frame(handoff_bounds, (240.0, 50.0), (80.0, 40.0)), handoff_bounds);
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn an_opaque_backing_fills_transparent_pixels_and_keeps_opaque_ones() {
     let image = DragImage::rgba(3, 1, &[255, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 128]).unwrap().size(3.0, 1.0).over_element();
@@ -121,8 +122,15 @@ fn the_picture_is_the_items_image_else_the_snapshot_over_the_backing() {
     assert_eq!(picture(&DragItem::new(), Some(snap.clone())), Some(snap.clone()));
     assert_eq!(picture(&DragItem::new().image(own.clone()), Some(snap.clone())), Some(own));
     assert_eq!(picture(&DragItem::new(), None), None);
-    let flat = picture(&DragItem::new().opaque(Color::WHITE), Some(snap)).unwrap();
-    assert_eq!(image::load_from_memory(flat.png_data()).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 255, 255, 255]);
+    #[cfg(feature = "png")]
+    {
+        let flat = picture(&DragItem::new().opaque(Color::WHITE), Some(snap)).unwrap();
+        assert_eq!(image::load_from_memory(flat.png_data()).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 255, 255, 255]);
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        assert_eq!(picture(&DragItem::new().opaque(Color::WHITE), Some(snap.clone())), Some(snap));
+    }
 }
 
 #[test]
@@ -241,12 +249,52 @@ fn drag_image_hotspot_places_frame_and_survives_backing() {
     let sanitized = image.clone().hotspot(f32::NAN, f32::INFINITY);
     assert_eq!(sanitized.hotspot_point(), Some((0.0, 0.0)));
 
-    let flat = hot.over(Color::WHITE).unwrap();
-    assert_eq!(flat.hotspot_point(), Some((12.0, 18.0)));
-    assert_eq!(flat.frame(rect, press, (64.0, 64.0)), [38.0, 42.0, 48.0, 48.0]);
+    #[cfg(feature = "png")]
+    {
+        let flat = hot.over(Color::WHITE).unwrap();
+        assert_eq!(flat.hotspot_point(), Some((12.0, 18.0)));
+        assert_eq!(flat.frame(rect, press, (64.0, 64.0)), [38.0, 42.0, 48.0, 48.0]);
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        assert!(hot.over(Color::WHITE).is_none());
+    }
 }
 
 
+#[test]
+fn encode_png_stored_emits_valid_png_chunks_without_codec_deps() {
+    assert!(encode_png_stored(0, 1, &[]).is_none());
+    assert!(encode_png_stored(1, 0, &[]).is_none());
+    assert!(encode_png_stored(2, 2, &[0; 12]).is_none());
+
+    let rgba = [255u8, 0, 128, 255, 10, 20, 30, 128];
+    let bytes = encode_png_stored(2, 1, &rgba).expect("encode 2x1 stored PNG");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(&bytes[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 2);
+    assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 1);
+    assert_eq!(bytes[24], 8); // 8-bit depth
+    assert_eq!(bytes[25], 6); // RGBA color type
+
+    // Walk top-level PNG chunks and verify sRGB + IDAT + IEND framing.
+    let mut chunks = Vec::new();
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = bytes[pos + 4..pos + 8].try_into().unwrap();
+        let next = pos + 12 + len;
+        assert!(next <= bytes.len(), "truncated chunk {kind:?}");
+        chunks.push((kind, &bytes[pos + 8..pos + 8 + len]));
+        pos = next;
+    }
+    assert_eq!(pos, bytes.len());
+    assert_eq!(chunks.iter().map(|(k, _)| k).collect::<Vec<_>>(), vec![b"IHDR", b"sRGB", b"IDAT", b"IEND"]);
+    assert_eq!(chunks[1].1, &[0]); // Perceptual sRGB intent
+    assert!(chunks[2].1.starts_with(&[0x78, 0x01])); // zlib stored header
+}
+
+#[cfg(feature = "png")]
 #[test]
 fn encode_png_stored_roundtrips_small_and_multiblock_rgba_images() {
     assert!(encode_png_stored(0, 1, &[]).is_none());

@@ -52,24 +52,24 @@ impl std::fmt::Debug for PointSize {
 /// Largest side accepted by [`TrayIcon::from_png`] and [`TrayIcon::from_png_resized`], matching
 /// `rune-image`'s raster limit so decoded and resized RGBA buffers stay bounded and fit every
 /// platform backend's integer dimensions.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
+#[cfg(any(feature = "png", test))]
 pub(super) const MAX_PNG_SIDE: u32 = 8192;
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 #[cold]
 #[inline(never)]
 fn invalid_png(e: &dyn std::fmt::Display) -> TrayError {
     TrayError::Backend(format!("invalid tray icon PNG: {e}"))
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 #[cold]
 #[inline(never)]
 fn dimensions_too_large(w: u32, h: u32) -> TrayError {
     TrayError::Backend(format!("tray icon dimensions {w}x{h} exceed maximum side {MAX_PNG_SIDE}"))
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 #[cold]
 #[inline(never)]
 fn target_too_large(size_px: u32) -> TrayError {
@@ -79,7 +79,7 @@ fn target_too_large(size_px: u32) -> TrayError {
 /// Computes the target `(width, height)` that fits `(width, height)` inside a `size_px × size_px`
 /// box while preserving aspect ratio, scaling the longest side to `size_px` and clamping the
 /// shorter side to at least 1 pixel.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png", test))]
+#[cfg(any(feature = "png", test))]
 pub(super) fn scaled_icon_size(width: u32, height: u32, size_px: u32) -> (u32, u32) {
     if width == 0 || height == 0 || size_px == 0 {
         return (0, 0);
@@ -146,9 +146,10 @@ impl TrayIcon {
     /// Decodes a PNG image synchronously into a straight-alpha sRGB RGBA8 [`TrayIcon`] at its
     /// encoded dimensions.
     ///
-    /// Any embedded RGB ICC profile is converted to sRGB. Fails with [`TrayError::Backend`] when
-    /// `bytes` is not a valid PNG or its dimensions are zero or exceed 8192 pixels on a side.
-    /// Returns [`TrayError::Unsupported`] on `wasm32` builds without the `png` feature.
+    /// Any embedded RGB ICC profile is converted to sRGB (when the `icc` feature is enabled).
+    /// Fails with [`TrayError::Backend`] when `bytes` is not a valid PNG or its dimensions are
+    /// zero or exceed 8192 pixels on a side. Returns [`TrayError::Unsupported`] when the `png`
+    /// feature is disabled.
     ///
     /// ```
     /// use rune::{TrayError, TrayIcon};
@@ -159,7 +160,7 @@ impl TrayIcon {
     /// assert!(load_tray_icon(b"not a png").is_err());
     /// ```
     pub fn from_png(bytes: &[u8]) -> Result<Self, TrayError> {
-        #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+        #[cfg(feature = "png")]
         {
             let rgba = crate::image::png_rgba8(bytes).map_err(|e| invalid_png(&e))?;
             let (w, h) = rgba.dimensions();
@@ -171,7 +172,7 @@ impl TrayIcon {
             }
             Ok(Self::rgba(w, h, rgba.into_raw()))
         }
-        #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+        #[cfg(not(feature = "png"))]
         {
             let _ = bytes;
             Err(TrayError::Unsupported)
@@ -187,8 +188,7 @@ impl TrayIcon {
     /// edges stay free of dark halos.
     ///
     /// Fails with [`TrayError::Backend`] when `size_px` is zero or exceeds 8192, or when `bytes`
-    /// is not a valid PNG. Returns [`TrayError::Unsupported`] on `wasm32` builds without the
-    /// `png` feature.
+    /// is not a valid PNG. Returns [`TrayError::Unsupported`] when the `png` feature is disabled.
     ///
     /// ```
     /// use rune::{TrayError, TrayIcon};
@@ -199,7 +199,7 @@ impl TrayIcon {
     /// assert!(load_tray_icon(b"not a png").is_err());
     /// ```
     pub fn from_png_resized(bytes: &[u8], size_px: u32) -> Result<Self, TrayError> {
-        #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+        #[cfg(feature = "png")]
         {
             if size_px == 0 {
                 return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
@@ -221,7 +221,7 @@ impl TrayIcon {
             );
             Ok(Self::rgba(dst_w, dst_h, resized))
         }
-        #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+        #[cfg(not(feature = "png"))]
         {
             let _ = (bytes, size_px);
             Err(TrayError::Unsupported)

@@ -17,9 +17,8 @@ embedded-fonts = []
 # On macOS this opts back into the full ~3.8 MB CJK + Southeast Asian word and line dictionaries.
 # Other native platforms always link `parley/complex-scripts`.
 segmenter-dictionaries = ["parley/complex-scripts"]
-# Web (`wasm32`): decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
-# Off on `wasm32`, PNG bitmap strikes are skipped and no Rust PNG codec is linked. Native targets
-# always decode PNG bitmap strikes.
+# Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
+# Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
 png = ["rune-image/png"]
 # Colour SVG icons rasterized through rune-image/resvg. Off, native targets draw every icon
 # monochrome, while browser `wasm32` rasterizes restricted colour SVG icons synchronously via

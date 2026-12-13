@@ -48,6 +48,7 @@ fn images_are_equal_by_bytes_and_hot_spot() {
     assert_eq!(format!("{a:?}"), "CursorImage { png_bytes: 8, hot: [1.0, 2.0] }");
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn the_cache_decodes_each_image_once_per_scale() {
     let image = CursorImage::png(png(32, 32), [4.0, 4.0]);
@@ -65,6 +66,7 @@ fn the_cache_decodes_each_image_once_per_scale() {
     assert_eq!(cache.cached(image, 2.0), Some(Some(32)));
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn the_cache_is_bounded_and_keeps_the_newest() {
     let mut cache = ImageCursors::<usize>::new();
@@ -79,6 +81,7 @@ fn the_cache_is_bounded_and_keeps_the_newest() {
     assert!(cache.bytes <= MAX_BYTES);
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn the_hot_spot_is_clamped_into_the_image() {
     let bytes = png(32, 20);
@@ -90,6 +93,7 @@ fn the_hot_spot_is_clamped_into_the_image() {
     assert_eq!(hot([16.0, 10.0], 1.0), [15, 9], "the far edge is just outside a 16×10 px image");
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn decoding_scales_to_the_display_and_keeps_edges_clean() {
     let d = decode(CursorImage::png(png(32, 20), [0.0, 0.0]), 1.0).unwrap();
@@ -129,7 +133,16 @@ fn web_css_names_the_png_at_2x_with_the_hot_spot_in_points() {
 
 /// The NSCursor `Cursor::Image` sets: its image is sized in points with the PNG's pixels as
 /// its bitmap, and its hot spot is in points.
-#[cfg(target_os = "macos")]
+#[cfg(not(feature = "png"))]
+#[test]
+fn decode_reports_missing_png_feature() {
+    let err = decode(CursorImage::png(png(32, 32), [0.0, 0.0]), 2.0)
+        .err()
+        .expect("cursor decode should fail without `png`");
+    assert!(err.contains("`png`"), "unexpected error: {err}");
+}
+
+#[cfg(all(target_os = "macos", feature = "png"))]
 #[test]
 fn a_macos_image_cursor_is_sized_in_points() {
     let d = decode(CursorImage::png(png(64, 40), [2.0, 30.0]), SOURCE_SCALE).unwrap();

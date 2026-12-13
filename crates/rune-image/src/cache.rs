@@ -679,6 +679,6 @@ pub(crate) async fn decode_input_web(
     }
 }
 
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[path = "cache_tests.rs"]
 mod tests;

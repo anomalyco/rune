@@ -6,22 +6,43 @@
 //! - Web preflight resize-target computation so `createImageBitmap` can decode directly to the
 //!   target box on `wasm32`.
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
 use std::io::Cursor;
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
 use crate::icc;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    test,
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
 use crate::mips::{ColSpan, byte, col_spans, srgb_decode_f64, srgb_encode_f64};
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    test,
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
 use crate::MAX_SIDE;
 use crate::mips::scaled_dimensions;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
 use crate::ColorGamut;
 use crate::{ImageError, ImageLimits};
 
 /// The pixel-budget refusal every scaled decode path shares, outlined off the row loops.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    test,
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
 #[cold]
 #[inline(never)]
 fn over_budget() -> ImageError {
@@ -29,7 +50,7 @@ fn over_budget() -> ImageError {
 }
 
 /// Outcome of a codec-specific bounded scaled decode attempt.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
 pub(crate) enum ScaledDecodeOutcome {
     /// Decoded and downscaled to straight-alpha RGBA8 with its preserved [`ColorGamut`], or failed
     /// with a definitive error (such as exceeding `ImageLimits` or corrupt codec data).
@@ -46,7 +67,14 @@ pub(crate) enum ScaledDecodeOutcome {
 /// Consumes source rows sequentially (`0..src_h`) and emits straight-alpha sRGB RGBA8 output rows
 /// (`0..dst_h`), holding only `O(dst_w)` scratch accumulators plus the final `(dst_w × dst_h × 4)`
 /// output buffer. Produces the same linear-premultiplied area average as `mips::downsample_area`.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    test,
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
 pub(crate) struct RowDownsampler {
     src_w: u32,
     src_h: u32,
@@ -61,7 +89,14 @@ pub(crate) struct RowDownsampler {
     cur_y: u32,
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(any(
+    test,
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
 impl RowDownsampler {
     pub(crate) fn new(
         src_w: u32,
@@ -219,10 +254,17 @@ impl RowDownsampler {
 
 /// Scans a PNG datastream's chunks (pre- or post-`IDAT`, bounded to 4096 chunks) for an `eXIf`
 /// chunk and returns its EXIF orientation, or `NoTransforms` when absent or malformed.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-pub(crate) fn png_exif_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+#[cfg(any(
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
+pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::image_crate::metadata::Orientation {
+    use crate::image_crate::metadata::Orientation;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return image::metadata::Orientation::NoTransforms;
+        return Orientation::NoTransforms;
     }
     let mut pos = 8usize;
     for _ in 0..4_096 {
@@ -235,23 +277,24 @@ pub(crate) fn png_exif_orientation(bytes: &[u8]) -> image::metadata::Orientation
             break;
         }
         if kind == b"eXIf" {
-            return image::metadata::Orientation::from_exif_chunk(&bytes[pos + 8..data_end])
-                .unwrap_or(image::metadata::Orientation::NoTransforms);
+            return Orientation::from_exif_chunk(&bytes[pos + 8..data_end])
+                .unwrap_or(Orientation::NoTransforms);
         }
         if kind == b"IEND" {
             break;
         }
         pos = next;
     }
-    image::metadata::Orientation::NoTransforms
+    Orientation::NoTransforms
 }
 
 /// Scans a RIFF WebP container (bounded to 4096 chunks) for an `EXIF` chunk and returns its EXIF
 /// orientation, or `NoTransforms` when absent or malformed.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> crate::image_crate::metadata::Orientation {
+    use crate::image_crate::metadata::Orientation;
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return image::metadata::Orientation::NoTransforms;
+        return Orientation::NoTransforms;
     }
     let mut pos = 12usize;
     for _ in 0..4_096 {
@@ -260,22 +303,28 @@ pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> image::metadata::Orientatio
         };
         if &fourcc == b"EXIF" {
             let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
-            return image::metadata::Orientation::from_exif_chunk(tiff)
-                .unwrap_or(image::metadata::Orientation::NoTransforms);
+            return Orientation::from_exif_chunk(tiff).unwrap_or(Orientation::NoTransforms);
         }
         pos = next;
     }
-    image::metadata::Orientation::NoTransforms
+    Orientation::NoTransforms
 }
 
-/// Applies an EXIF [`image::metadata::Orientation`] to a straight-alpha RGBA8 buffer.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+/// Applies an EXIF [`crate::image_crate::metadata::Orientation`] to a straight-alpha RGBA8 buffer.
+#[cfg(any(
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
 pub(crate) fn apply_orientation_rgba(
     w: u32,
     h: u32,
     rgba: Vec<u8>,
-    orientation: image::metadata::Orientation,
+    orientation: crate::image_crate::metadata::Orientation,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    use crate::image_crate as image;
     if orientation == image::metadata::Orientation::NoTransforms {
         return Ok((w, h, rgba));
     }
@@ -288,7 +337,7 @@ pub(crate) fn apply_orientation_rgba(
 }
 
 /// Row-streamed non-interlaced PNG decode directly into [`RowDownsampler`].
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 pub(crate) fn decode_png_scaled(
     bytes: &[u8],
     budget: ImageLimits,
@@ -436,8 +485,8 @@ pub(crate) fn decode_png_scaled(
         .info()
         .exif_metadata
         .as_deref()
-        .and_then(image::metadata::Orientation::from_exif_chunk)
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+        .and_then(crate::image_crate::metadata::Orientation::from_exif_chunk)
+        .unwrap_or(crate::image_crate::metadata::Orientation::NoTransforms);
 
     let (w, h, rgba) = match downsampler.finish() {
         Ok(v) => v,
@@ -453,14 +502,14 @@ pub(crate) fn decode_png_scaled(
     ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 pub(crate) fn dct_scaled_side(full: u32, scale_eighths: u32) -> u32 {
     (full * scale_eighths).div_ceil(8)
 }
 
 /// DCT-scaled JPEG decode (1/8, 1/4, or 1/2) via `jpeg-decoder`, followed by linear-light
 /// resampling to the exact target box and EXIF orientation on the small output.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 pub(crate) fn decode_jpeg_scaled(
     bytes: &[u8],
     budget: ImageLimits,
@@ -527,8 +576,8 @@ pub(crate) fn decode_jpeg_scaled(
     };
     let orientation = decoder
         .exif_data()
-        .and_then(image::metadata::Orientation::from_exif_chunk)
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+        .and_then(crate::image_crate::metadata::Orientation::from_exif_chunk)
+        .unwrap_or(crate::image_crate::metadata::Orientation::NoTransforms);
     let icc = decoder.icc_profile();
 
     let (w, h, rgba, gamut) = match info.pixel_format {
