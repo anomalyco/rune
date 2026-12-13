@@ -1,12 +1,17 @@
 //! Display-link slot updates, frame admission, and transitions between active and idle pacing.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use winit::window::Window;
 
 use super::backend::{NativeBackend, resolve_tick};
 use super::{DisplayLink, Opportunity};
-use crate::platform::display_link_machine::{LinkEffect, power_poll_due, tick_is_fresh_for_scroll};
+use crate::platform::display_link_machine::{
+    LinkEffect, PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS, PROMOTION_WATCHDOG_DEGRADED_TICKS,
+    PromotionWatchdog, PromotionWatchdogEffect, PromotionWatchdogEvent, power_poll_due,
+    step_promotion_watchdog, tick_is_fresh_for_scroll,
+};
 use crate::time::Instant;
 
 impl DisplayLink {
@@ -83,8 +88,10 @@ impl DisplayLink {
             return Opportunity::Now;
         }
         before_claim(pacing);
-        let opp = pacing.next_frame_with_retry(slot_retry);
-        if pacing.is_broken() {
+        let (opp, rebuild_link) = pacing.next_frame_with_retry(slot_retry);
+        if (rebuild_link && !pacing.is_broken() && !pacing.rebuild_inner(window, false))
+            || pacing.is_broken()
+        {
             *slot = None;
         }
         opp
@@ -187,15 +194,57 @@ impl DisplayLink {
     /// Claims one display opportunity: a tick and its target presentation time, or at once
     /// when the surface has rested (`rested`) or one-shot urgent admission bypassed `Wait`.
     /// Consume before rendering so a tick arriving during rendering can queue the next opportunity.
+    fn observe_promotion_watchdog(
+        &mut self,
+        now: Instant,
+        consumed: Option<(u64, u64)>,
+    ) -> bool {
+        let Some((seq, _)) = consumed else {
+            return false;
+        };
+        if seq == self.last_watchdog_seq
+            || !self.backend.as_ref().is_some_and(NativeBackend::is_ca)
+        {
+            return false;
+        }
+        self.last_watchdog_seq = seq;
+        let ca_period_ns = self.callback.period_ns.load(Ordering::Relaxed);
+        // Before a degraded tick can trigger `RebuildLink`, refresh Low Power Mode and thermal
+        // state so a system power transition within the last second never causes a false rebuild.
+        if ca_period_ns >= PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS
+            && matches!(
+                self.watchdog,
+                PromotionWatchdog::Observing { degraded_ticks, .. }
+                    if degraded_ticks.saturating_add(1) >= PROMOTION_WATCHDOG_DEGRADED_TICKS
+            )
+        {
+            self.refresh_power_state(now);
+        }
+        let effect = step_promotion_watchdog(
+            &mut self.watchdog,
+            PromotionWatchdogEvent::Tick {
+                ca_period_ns,
+                now_ns: self.watchdog_now_ns(now),
+                link_state: self.core.state(),
+                focused: self.core.focused(),
+                capped: self.core.capped(),
+                thermal: self.core.thermal(),
+                has_active_cap: self.core.cap_period_at(now).is_some(),
+                screen_max_hz: self.screen_max_hz,
+            },
+        );
+        effect == PromotionWatchdogEffect::RebuildLink
+    }
+
     fn next_frame_with_retry(
         &mut self,
         slot_retry: Option<(Option<Instant>, bool)>,
-    ) -> Opportunity {
+    ) -> (Opportunity, bool) {
         self.last_claim = None;
         let was_coasting = !self.core.paced();
         if !self.start() {
             let _ = self.core.take_urgent();
-            return Opportunity::Now;
+            return (Opportunity::Now, false);
         }
         let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
         let now = crate::time::now();
@@ -233,7 +282,8 @@ impl DisplayLink {
         #[cfg(not(feature = "frame-profile"))]
         let _ = skip;
         self.sync_promotion(now);
-        opportunity
+        let rebuild_link = self.observe_promotion_watchdog(now, consumed);
+        (opportunity, rebuild_link)
     }
 
     /// Rolls back the tentative claim from `next_frame_slot` when a quiet `DisplayTick` produced

@@ -122,3 +122,313 @@ fn promotion_vote_eligibility_tracks_active_state_only() {
     assert!(!LinkState::Coasting { ticks_left: 0 }.active());
     assert!(LinkState::Active.active());
 }
+
+fn watchdog_tick(ca_period_ns: u64, now_ns: u64) -> PromotionWatchdogEvent {
+    PromotionWatchdogEvent::Tick {
+        ca_period_ns,
+        now_ns,
+        link_state: LinkState::Active,
+        focused: true,
+        capped: false,
+        thermal: ThermalState::Nominal,
+        has_active_cap: false,
+        screen_max_hz: Some(120.0),
+    }
+}
+
+#[test]
+fn promotion_watchdog_rebuilds_after_12_degraded_ticks_caps_at_2_and_resets_on_healthy_or_reset() {
+    const P60_NS: u64 = 16_666_667;
+    const P120_NS: u64 = 8_333_333;
+    let mut wd = PromotionWatchdog::default();
+    assert_eq!(wd, PromotionWatchdog::Idle);
+
+    // 11 consecutive degraded ticks observe without rebuilding.
+    let mut now = 1_000_000_000u64;
+    for i in 1..PROMOTION_WATCHDOG_DEGRADED_TICKS {
+        assert_eq!(
+            step_promotion_watchdog(&mut wd, watchdog_tick(P60_NS, now)),
+            PromotionWatchdogEffect::None,
+        );
+        assert_eq!(
+            wd,
+            PromotionWatchdog::Observing {
+                degraded_ticks: i,
+                rebuilds_on_display: 0,
+            },
+        );
+        now += P60_NS;
+    }
+
+    // 12th consecutive degraded tick emits RebuildLink #1 and enters cooldown.
+    let rebuild1_at = now;
+    assert_eq!(
+        step_promotion_watchdog(&mut wd, watchdog_tick(P60_NS, rebuild1_at)),
+        PromotionWatchdogEffect::RebuildLink,
+    );
+    let cooldown_until = rebuild1_at + PROMOTION_WATCHDOG_COOLDOWN_NS;
+    assert_eq!(
+        wd,
+        PromotionWatchdog::Cooldown {
+            until_ns: cooldown_until,
+            rebuilds_on_display: 1,
+        },
+    );
+
+    // Persistent 60 Hz ticks during cooldown never emit a rebuild.
+    for step_idx in 1..=20 {
+        let t = rebuild1_at + step_idx * P60_NS;
+        assert!(t < cooldown_until);
+        assert_eq!(
+            step_promotion_watchdog(&mut wd, watchdog_tick(P60_NS, t)),
+            PromotionWatchdogEffect::None,
+        );
+    }
+    assert_eq!(
+        wd,
+        PromotionWatchdog::Cooldown {
+            until_ns: cooldown_until,
+            rebuilds_on_display: 1,
+        },
+    );
+
+    // Once cooldown expires, 12 more degraded ticks emit RebuildLink #2 and enter Exhausted.
+    now = cooldown_until;
+    for i in 1..PROMOTION_WATCHDOG_DEGRADED_TICKS {
+        assert_eq!(
+            step_promotion_watchdog(&mut wd, watchdog_tick(P60_NS, now)),
+            PromotionWatchdogEffect::None,
+        );
+        assert_eq!(
+            wd,
+            PromotionWatchdog::Observing {
+                degraded_ticks: i,
+                rebuilds_on_display: 1,
+            },
+        );
+        now += P60_NS;
+    }
+    assert_eq!(
+        step_promotion_watchdog(&mut wd, watchdog_tick(P60_NS, now)),
+        PromotionWatchdogEffect::RebuildLink,
+    );
+    assert_eq!(wd, PromotionWatchdog::Exhausted);
+
+    // Under a persistent 60 Hz OS override, Exhausted never thrashes.
+    for _ in 0..100 {
+        now += PROMOTION_WATCHDOG_COOLDOWN_NS;
+        assert_eq!(
+            step_promotion_watchdog(&mut wd, watchdog_tick(P60_NS, now)),
+            PromotionWatchdogEffect::None,
+        );
+        assert_eq!(wd, PromotionWatchdog::Exhausted);
+    }
+
+    // A healthy 8.33 ms (< 11 ms) tick clears Exhausted and rebuild budget back to Idle.
+    assert_eq!(
+        step_promotion_watchdog(&mut wd, watchdog_tick(P120_NS, now + P120_NS)),
+        PromotionWatchdogEffect::None,
+    );
+    assert_eq!(wd, PromotionWatchdog::Idle);
+
+    // Intermediate 80 Hz (12.5 ms) tick breaks a degraded streak without emitting RebuildLink.
+    for _ in 0..11 {
+        now += P60_NS;
+        assert_eq!(
+            step_promotion_watchdog(&mut wd, watchdog_tick(P60_NS, now)),
+            PromotionWatchdogEffect::None,
+        );
+    }
+    assert_eq!(
+        step_promotion_watchdog(&mut wd, watchdog_tick(12_500_000, now + 12_500_000)),
+        PromotionWatchdogEffect::None,
+    );
+    assert_eq!(wd, PromotionWatchdog::Idle);
+
+    // Reset (display change / external rebuild / focus / unocclude) clears Cooldown and Exhausted.
+    wd = PromotionWatchdog::Exhausted;
+    assert_eq!(
+        step_promotion_watchdog(&mut wd, PromotionWatchdogEvent::Reset),
+        PromotionWatchdogEffect::None,
+    );
+    assert_eq!(wd, PromotionWatchdog::Idle);
+
+    // Healthy tick during Cooldown also resets rebuild budget to Idle.
+    wd = PromotionWatchdog::Cooldown {
+        until_ns: now + PROMOTION_WATCHDOG_COOLDOWN_NS,
+        rebuilds_on_display: 1,
+    };
+    assert_eq!(
+        step_promotion_watchdog(&mut wd, watchdog_tick(P120_NS, now + P120_NS)),
+        PromotionWatchdogEffect::None,
+    );
+    assert_eq!(wd, PromotionWatchdog::Idle);
+}
+
+#[test]
+fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_displays() {
+    const P60_NS: u64 = 16_666_667;
+    let ineligible_cases = [
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Stopped,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Coasting { ticks_left: 5 },
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: false,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: true,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Fair,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Serious,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Critical,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: true,
+            screen_max_hz: Some(120.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: Some(60.0),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: Some(118.9),
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: P60_NS,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: None,
+        },
+        PromotionWatchdogEvent::Tick {
+            ca_period_ns: 0,
+            now_ns: 1_000_000_000,
+            link_state: LinkState::Active,
+            focused: true,
+            capped: false,
+            thermal: ThermalState::Nominal,
+            has_active_cap: false,
+            screen_max_hz: Some(120.0),
+        },
+    ];
+
+    for (idx, event) in ineligible_cases.into_iter().enumerate() {
+        let mut wd = PromotionWatchdog::Idle;
+        for _ in 0..30 {
+            assert_eq!(
+                step_promotion_watchdog(&mut wd, event),
+                PromotionWatchdogEffect::None,
+                "ineligible case {idx} must never trigger RebuildLink",
+            );
+        }
+        assert_eq!(wd, PromotionWatchdog::Idle, "case {idx} must stay Idle");
+    }
+
+    // An ineligible tick mid-streak clears degraded_ticks while preserving rebuilds_on_display.
+    let mut wd = PromotionWatchdog::Observing {
+        degraded_ticks: 10,
+        rebuilds_on_display: 1,
+    };
+    assert_eq!(
+        step_promotion_watchdog(
+            &mut wd,
+            PromotionWatchdogEvent::Tick {
+                ca_period_ns: P60_NS,
+                now_ns: 2_000_000_000,
+                link_state: LinkState::Active,
+                focused: false,
+                capped: false,
+                thermal: ThermalState::Nominal,
+                has_active_cap: false,
+                screen_max_hz: Some(120.0),
+            },
+        ),
+        PromotionWatchdogEffect::None,
+    );
+    assert_eq!(
+        wd,
+        PromotionWatchdog::Observing {
+            degraded_ticks: 0,
+            rebuilds_on_display: 1,
+        },
+    );
+}
