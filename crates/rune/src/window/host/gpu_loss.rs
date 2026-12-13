@@ -295,6 +295,7 @@ impl Host {
             wide_color_blend: self.wide_color_blend,
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
+            present_mode: self.present_mode,
             frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
             prewarm_shaders: &prewarm_shaders,
@@ -372,6 +373,9 @@ impl Host {
             }
             w.native.slot.reset();
             w.native.dxgi_present.reset();
+            if let Some((gpu, _)) = self.gpu.as_ref() {
+                w.configure_compositor_pace(gpu.backend());
+            }
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]

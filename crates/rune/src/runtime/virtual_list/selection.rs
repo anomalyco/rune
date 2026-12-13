@@ -21,10 +21,9 @@ pub(crate) use order::{OrderStep, TreeOrder};
 #[path = "pins.rs"]
 pub(crate) mod pins;
 pub(crate) use pins::{OffscreenText, PinnedSelection, Pins, PinsEvent, Scope, Source};
-pub(crate) use row_walk::{
-    collect_row_into_pins, collect_row_into_pins_with_state,
-    collect_virtual_row_selection, collect_virtual_row_selection_with_state,
-};
+#[cfg(test)]
+pub(crate) use row_walk::{collect_row_into_pins, collect_virtual_row_selection};
+pub(crate) use row_walk::{collect_row_into_pins_with_state, collect_virtual_row_selection_with_state};
 
 /// Maximum number of unbuilt virtual rows built on demand when copying or reading a selection.
 /// Past this cap, collection stops building further unbuilt rows and returns the prefix collected

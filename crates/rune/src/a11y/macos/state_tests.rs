@@ -24,6 +24,75 @@ fn make_rt() -> Runtime<()> {
 }
 
 #[test]
+fn app_ax_mode_screen_reader_active_excludes_manual_accessibility_only() {
+    assert!(!AppAxMode::Lazy.screen_reader_active());
+    assert!(!AppAxMode::Active { manual: true, enhanced: false }.screen_reader_active());
+    assert!(AppAxMode::Active { manual: false, enhanced: true }.screen_reader_active());
+    assert!(AppAxMode::Active { manual: true, enhanced: true }.screen_reader_active());
+    assert!(AppAxMode::HeldByWorkspaceAt.screen_reader_active());
+
+    let registry = AppAxRegistry::new();
+    assert!(!registry.screen_reader_active());
+    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
+    assert!(registry.is_active());
+    assert!(
+        !registry.screen_reader_active(),
+        "AXManualAccessibility alone must not count as a screen reader"
+    );
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, true, false);
+    assert!(registry.screen_reader_active());
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, false);
+    assert!(
+        !registry.screen_reader_active(),
+        "dropping AXEnhancedUserInterface while manual remains clears screen reader"
+    );
+    registry.set_attr(AppAxAttr::ManualAccessibility, false, true);
+    assert!(registry.screen_reader_active(), "HeldByWorkspaceAt keeps screen reader active");
+    registry.workspace_changed(false);
+    assert!(!registry.screen_reader_active());
+}
+
+#[test]
+fn enhanced_ui_toggle_while_manual_active_wakes_windows_without_reactivating() {
+    let registry = Arc::new(AppAxRegistry::new());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_count = Arc::clone(&wakes);
+    let mut link = AccessibilityLink::with_wake(Arc::new(move || {
+        wake_count.fetch_add(1, Ordering::Relaxed);
+    }));
+    let (_reg, _direct) = registry.register(&link.shared);
+    let mut rt = make_rt();
+
+    // AXManualAccessibility activates the tree (wakes once), without enabling screen-reader mode.
+    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert!(!registry.screen_reader_active());
+    let _ = link.service(&mut rt, "Win");
+    let rev_before = link.published_revision();
+    assert!(rt.core().a11y_active());
+
+    // Turning on AXEnhancedUserInterface while AXManualAccessibility is already active must wake
+    // registered windows so covered dirty windows arm their 1 Hz refresh, without deactivating.
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, true, false);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2, "screen-reader activation must wake windows");
+    assert!(registry.screen_reader_active());
+    assert!(!link.receive_core(rt.core_mut(), "Win"), "must not spuriously re-activate or deactivate");
+    assert!(rt.core().a11y_active());
+    assert_eq!(link.published_revision(), rev_before);
+
+    // Turning off AXEnhancedUserInterface while AXManualAccessibility stays active wakes again.
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, false);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3, "screen-reader deactivation must wake windows");
+    assert!(!registry.screen_reader_active());
+    assert!(!link.receive_core(rt.core_mut(), "Win"));
+    assert!(rt.core().a11y_active());
+
+    // Redundant manual set (no mode or screen-reader change) emits zero wakes.
+    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+}
+
+#[test]
 fn direct_view_lease_state_machine_arms_renews_defers_and_disarms() {
     let t0 = crate::time::now();
     let mut lease = DirectViewLease::default();

@@ -352,6 +352,8 @@ impl WindowFrame<'_> {
                     &l.window,
                 );
             }
+            #[cfg(target_os = "windows")]
+            l.start_deferred_compositor_frame(crate::time::now());
             Gate::Draw
         }
     }
@@ -541,11 +543,11 @@ impl WindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.from_display_tick {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.state.quiet_tick {
             l.unclaim_pacing();
         }
@@ -642,6 +644,10 @@ impl WindowFrame<'_> {
                 &mut l.native.pacing,
                 &l.window,
             );
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(l) = self.host.win.as_mut() {
+            l.start_deferred_compositor_frame(crate::time::now());
         }
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
     }

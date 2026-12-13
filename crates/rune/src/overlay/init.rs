@@ -118,7 +118,7 @@ impl OverlayCore {
             backoff: Default::default(),
             hidden_pace: Default::default(),
             app_woken: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]
             slot_wake: None,
@@ -141,6 +141,7 @@ impl OverlayCore {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            present_mode: None,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
             frame_hold: Default::default(),

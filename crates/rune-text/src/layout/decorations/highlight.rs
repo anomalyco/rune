@@ -97,7 +97,8 @@ impl TextSystem {
 /// Unwrapped single-line ranges keep `pad` on both edges. Wrapped multi-line fragments suppress
 /// `pad` on interior break edges (which carry no inline `CodePad` and may sit flush against
 /// adjacent punctuation, such as a trailing RTL `.` opposite `CodePad`).
-pub(super) fn wrapped_edge_pads(
+#[doc(hidden)]
+pub fn wrapped_edge_pads(
     line: &parley::Line<'_, Ink>,
     range_start: usize,
     range_end: usize,
@@ -241,7 +242,7 @@ fn push_highlight_boxes(
             last = Some((line_idx, idx, x0 + w));
         } else {
             last = Some((line_idx, out.len(), x0 + w));
-            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line((base_line + line_idx) as u32));
+            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line((base_line + line_idx) as u32).as_highlight());
         }
     }
 }

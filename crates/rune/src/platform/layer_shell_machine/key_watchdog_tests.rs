@@ -668,7 +668,7 @@ fn release_diagnostic_emits_after_dropping_watchdog_mutex() {
         )
         .expect("spawn watchdog"),
     );
-    wd_slot.set(Arc::downgrade(&watchdog)).ok().expect("set watchdog weak ref");
+    wd_slot.set(Arc::downgrade(&watchdog)).expect("set watchdog weak ref");
 
     watchdog.arm_with(|| {});
     input.set_readable(true);

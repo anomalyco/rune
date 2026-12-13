@@ -397,9 +397,9 @@ mod placeholder {
         let mut field = text_input(&TextEdit::new(""), style()).placeholder(HINT, Color::WHITE);
         let inp = field.cold.input.as_deref().unwrap();
         let spec = field.text.as_deref_mut().unwrap();
-        let full = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0));
+        let full = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0), false, false, false);
         spec.max_lines = 2;
-        let clamped = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0));
+        let clamped = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0), false, false, false);
         assert!(full > clamped, "unclamped {full} should exceed 2-line clamp {clamped}");
         assert_eq!(clamped, 36.0);
     }
@@ -436,5 +436,278 @@ mod placeholder {
 
         let unwrapped = text_input(&TextEdit::new(""), style()).placeholder("Short", Color::WHITE).nowrap();
         assert_ne!(k_base, placeholder_measure_key(unwrapped.cold.input.as_deref(), unwrapped.text.as_deref().unwrap(), 1.0));
+    }
+
+    type SeenCalls = std::rc::Rc<std::cell::RefCell<Vec<(String, TextStyle)>>>;
+
+    struct CellMeasurer {
+        cell_w: f32,
+        seen: SeenCalls,
+    }
+
+    impl CellMeasurer {
+        fn new(cell_w: f32) -> (std::rc::Rc<dyn crate::text::TextMeasurer>, SeenCalls) {
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let measurer: std::rc::Rc<dyn crate::text::TextMeasurer> = std::rc::Rc::new(Self {
+                cell_w,
+                seen: std::rc::Rc::clone(&seen),
+            });
+            (measurer, seen)
+        }
+    }
+
+    impl crate::text::TextMeasurer for CellMeasurer {
+        fn layout(&self, req: &crate::text::TextMeasureRequest<'_>) -> Option<crate::text::MeasuredText> {
+            use crate::text::{
+                CaretSide, CaretStop, LineEnd, MeasuredLine, MeasuredText, PlainWrap, TextWidth,
+                VisualCluster,
+            };
+
+            self.seen.borrow_mut().push((req.display.to_owned(), req.style));
+            let cw = self.cell_w;
+            let line_h = req.style.line_px();
+            let max_w = match req.width {
+                TextWidth::MaxContent => f32::INFINITY,
+                TextWidth::MinContent => 0.0,
+                TextWidth::AtMost(w) => w.max(0.0),
+            };
+            let chars: Vec<(usize, usize)> = req
+                .display
+                .char_indices()
+                .map(|(i, c)| (i, i + c.len_utf8()))
+                .collect();
+            if chars.is_empty() {
+                return Some(MeasuredText {
+                    lines: vec![MeasuredLine {
+                        bytes: 0..0,
+                        end: LineEnd::EndOfText,
+                        top: 0.0,
+                        height: line_h,
+                        baseline: line_h * 0.8,
+                        advance: 0.0,
+                        full_advance: 0.0,
+                        clusters: Vec::new(),
+                        carets: vec![CaretStop { byte: 0, side: CaretSide::Downstream, x: 0.0 }],
+                    }],
+                });
+            }
+            let mut lines = Vec::new();
+            let mut top = 0.0f32;
+            let mut i = 0;
+            while i < chars.len() {
+                let lstart = chars[i].0;
+                let mut x = 0.0f32;
+                let mut clusters = Vec::new();
+                let mut carets = vec![CaretStop {
+                    byte: lstart,
+                    side: CaretSide::Downstream,
+                    x: 0.0,
+                }];
+                let mut lend = lstart;
+                let mut wrapped = false;
+                while i < chars.len() {
+                    let (cs, ce) = chars[i];
+                    if req.wrap != PlainWrap::NoWrap && !clusters.is_empty() && x + cw > max_w + 1e-4 {
+                        wrapped = true;
+                        break;
+                    }
+                    clusters.push(VisualCluster { bytes: cs..ce, x: x..(x + cw) });
+                    x += cw;
+                    lend = ce;
+                    i += 1;
+                }
+                for (ci, cl) in clusters.iter().enumerate() {
+                    let soft_last = wrapped && ci + 1 == clusters.len();
+                    carets.push(CaretStop {
+                        byte: cl.bytes.end,
+                        side: if soft_last { CaretSide::Upstream } else { CaretSide::Downstream },
+                        x: cl.x.end,
+                    });
+                }
+                lines.push(MeasuredLine {
+                    bytes: lstart..lend,
+                    end: if wrapped { LineEnd::SoftWrap } else { LineEnd::EndOfText },
+                    top,
+                    height: line_h,
+                    baseline: top + line_h * 0.8,
+                    advance: x,
+                    full_advance: x,
+                    clusters,
+                    carets,
+                });
+                top += line_h;
+            }
+            Some(MeasuredText { lines })
+        }
+    }
+
+    #[test]
+    fn custom_measurer_empty_multiline_field_measures_wrapped_placeholder() {
+        const PLACEHOLDER: &str = "abcdefghi";
+        let base_style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let custom_ph_style = TextStyle::new(18.0, 400.0).lh(30.0);
+
+        struct S {
+            edit: TextEdit,
+            ph_style: Option<TextStyle>,
+        }
+
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let base = TextStyle::new(14.0, 400.0).lh(20.0);
+            let mut field = text_input(&s.edit, base)
+                .wrap_anywhere()
+                .placeholder(PLACEHOLDER, Color::WHITE)
+                .key("field")
+                .w(30.0);
+            if let Some(ps) = s.ph_style {
+                field = field.placeholder_font(ps);
+            }
+            let auto_field = text_input(&TextEdit::new(""), base)
+                .wrap_anywhere()
+                .placeholder(PLACEHOLDER, Color::WHITE)
+                .w_full();
+            col()
+                .items_start()
+                .child(field)
+                .child(col().w(30.0).child(auto_grow(auto_field, 1, 2).key("autogrow")))
+        }
+
+        let (measurer, seen) = CellMeasurer::new(10.0);
+        let mut rt = Runtime::with_text(
+            S { edit: TextEdit::new(""), ph_style: None },
+            view,
+            (200.0, 400.0),
+            Env::new(true, 1.0),
+            TextSystem::default().with_measurer(measurer),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rect_of(&rt, "field")[3],
+            60.0,
+            "9 chars at 10x20 pt cells in 30 pt width must measure 3 rows (60 pt)",
+        );
+        assert_eq!(
+            rect_of(&rt, "autogrow")[3],
+            40.0,
+            "auto_grow(1, 2) must clamp to 2 rows (40 pt)",
+        );
+
+        // Entering 1-row text drops the height back to a single 20 pt row.
+        rt.update(|s, tx| {
+            s.edit = TextEdit::new("a");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rect_of(&rt, "field")[3], 20.0, "1-row typed text must drop height to 20 pt");
+
+        // Clearing text returns to the 3-row placeholder height, then starting IME preedit drops it to 20 pt.
+        rt.update(|s, tx| {
+            s.edit = TextEdit::new("");
+            tx.instant();
+        });
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rect_of(&rt, "field")[3], 60.0, "clearing text must restore 3-row placeholder height");
+
+        rt.update(|s, tx| {
+            let mut pre = TextEdit::new("");
+            pre.ime(&crate::edit::Ime::Preedit("a".into(), Some((1, 1)), Vec::new()));
+            s.edit = pre;
+            tx.instant();
+        });
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rect_of(&rt, "field")[3], 20.0, "active IME preedit must drop height to 20 pt");
+
+        // Clearing preedit and setting a custom placeholder_font drives placeholder sizing.
+        seen.borrow_mut().clear();
+        rt.update(|s, tx| {
+            s.edit = TextEdit::new("");
+            s.ph_style = Some(custom_ph_style);
+            tx.instant();
+        });
+        rt.frame(4.0 / 60.0);
+        assert_eq!(
+            rect_of(&rt, "field")[3],
+            90.0,
+            "30 pt custom placeholder line height across 3 rows must measure 90 pt",
+        );
+        assert!(
+            seen.borrow().iter().any(|(d, st)| d == PLACEHOLDER && *st == custom_ph_style),
+            "custom measurer must receive placeholder text with custom placeholder_style: {:?}",
+            *seen.borrow(),
+        );
+
+        // Direct guard for internal spec.max_lines clamping and MinContent probes on custom placeholders.
+        let (direct_m, _) = CellMeasurer::new(10.0);
+        let mut ts = TextSystem::default().with_measurer(direct_m);
+        let mut field = text_input(&TextEdit::new(""), base_style)
+            .wrap_anywhere()
+            .placeholder(PLACEHOLDER, Color::WHITE);
+        let inp = field.cold.input.as_deref().unwrap();
+        let spec = field.text.as_deref_mut().unwrap();
+        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(30.0), false, true, false), 60.0);
+        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(0.0), true, true, false), 180.0);
+        spec.max_lines = 2;
+        assert_eq!(placeholder_height(&mut ts, inp, spec, 1.0, Some(30.0), false, true, false), 40.0);
+    }
+
+    #[test]
+    fn custom_measurer_never_receives_placeholder_for_secure_multiline_field() {
+        const DIRECT_HINT: &str = "secret-direct-placeholder";
+        const REVEALED_HINT: &str = "secret-revealed-placeholder";
+        const ANCESTOR_HINT: &str = "secret-ancestor-placeholder";
+
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let base = TextStyle::new(14.0, 400.0).lh(20.0);
+            col()
+                .items_start()
+                .child(
+                    text_input(&TextEdit::new("").secure(), base)
+                        .secure()
+                        .wrap_anywhere()
+                        .placeholder(DIRECT_HINT, Color::WHITE)
+                        .key("sec_direct")
+                        .w(30.0),
+                )
+                .child(
+                    text_input(&TextEdit::new("").secure().revealed(true), base)
+                        .secure()
+                        .revealed(true)
+                        .wrap_anywhere()
+                        .placeholder(REVEALED_HINT, Color::WHITE)
+                        .key("sec_revealed")
+                        .w(30.0),
+                )
+                .child(
+                    col().secure().child(
+                        text_input(&TextEdit::new(""), base)
+                            .wrap_anywhere()
+                            .placeholder(ANCESTOR_HINT, Color::WHITE)
+                            .key("sec_ancestor")
+                            .w(30.0),
+                    ),
+                )
+        }
+
+        let (measurer, seen) = CellMeasurer::new(10.0);
+        let mut rt = Runtime::with_text(
+            (),
+            view,
+            (200.0, 400.0),
+            Env::new(true, 1.0),
+            TextSystem::default().with_measurer(measurer),
+        );
+        rt.frame(0.0);
+        assert!(
+            !seen.borrow().iter().any(|(d, _)| {
+                d == DIRECT_HINT || d == REVEALED_HINT || d == ANCESTOR_HINT || d.contains("placeholder")
+            }),
+            "custom measurer must never be called with secure field placeholder text: {:?}",
+            *seen.borrow(),
+        );
+        assert_eq!(
+            rt.core().text.cached_layout_count(),
+            0,
+            "secure multiline placeholders must not populate the shared layout cache",
+        );
     }
 }

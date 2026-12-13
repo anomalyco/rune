@@ -281,9 +281,10 @@ pub(crate) trait AnyHost {
     /// Reconciles opt-in overlay suspension against whether any host in the app currently has an
     /// active file dialog. Regular windows are no-ops.
     fn sync_file_dialog_suspension(&mut self, _event_loop: &ActiveEventLoop, _active: bool) {}
-    /// Hard-stops an active or coasting macOS display link immediately when a panic is caught so
-    /// no further display ticks fire while the loop unwinds.
-    #[cfg(target_os = "macos")]
+    /// Hard-stops an active or coasting display link / Win11 compositor clock immediately when a
+    /// panic is caught so no further display ticks fire while the loop unwinds.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn stop_pacing(&mut self) {}
     /// False for hosts that must not keep the loop running alone (overlays).
     fn keeps_loop(&self) -> bool { true }

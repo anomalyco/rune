@@ -32,7 +32,7 @@ pub(super) struct HostWaker {
     app_woken: WakeGate,
     pub(super) waker: Waker,
     live_proxy: EventLoopProxy<WakeEvent>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_proxy: EventLoopProxy<WakeEvent>,
 }
 
@@ -57,7 +57,7 @@ impl HostWaker {
         let _ = standard_menus;
         native_handle.bind(proxy.clone(), slot, extract_startup_token);
         let live_proxy = proxy.clone();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let frame_proxy = proxy.clone();
         let app_woken = WakeGate::new();
         let waker = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
@@ -65,7 +65,7 @@ impl HostWaker {
             app_woken,
             waker,
             live_proxy,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_proxy,
         };
         (prepared, native_handle, slot, gpu_pool, wayland)
@@ -96,6 +96,7 @@ pub(super) struct HostInit {
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) vsync: bool,
+    pub(super) present_mode: Option<wgpu::PresentMode>,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -207,6 +208,7 @@ impl Host {
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
         let vsync = app.vsync;
+        let present_mode = app.present_mode;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -340,6 +342,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            present_mode,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -390,7 +393,7 @@ impl Host {
                 app_woken,
                 waker,
                 live_proxy,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 frame_proxy,
             },
             shared,
@@ -415,6 +418,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            present_mode,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -606,6 +610,7 @@ impl Host {
             wide_color_blend,
             wide_color_depth,
             vsync,
+            present_mode,
             applied_theme: None,
             native_handle,
             hooks,
@@ -710,7 +715,7 @@ impl Host {
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             #[cfg(target_os = "macos")]
             present_log,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
         }
     }

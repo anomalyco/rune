@@ -77,6 +77,7 @@ mod slots;
 mod svg;
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
+mod webp;
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
@@ -153,6 +154,7 @@ pub use svg::sanitize::{
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
+pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
 pub(crate) use decode::icon_pixels;
@@ -169,7 +171,11 @@ use mips::byte;
 #[cfg(test)]
 #[allow(unused_imports)]
 use mips::mip_chain;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    test,
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png")
+))]
 #[allow(unused_imports)]
 use mips::mip_chain_eager;
 

@@ -416,6 +416,7 @@ pub(crate) struct Built {
 static NEXT_BUILT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
+    #[allow(clippy::new_ret_no_self)]
     pub(super) fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (BuiltRc, Option<Rc<str>>) {
         let key = el.key.take_rc();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);

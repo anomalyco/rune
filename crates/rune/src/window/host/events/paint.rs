@@ -38,6 +38,11 @@ impl Host {
             clear_quiet_on_expose(l.redraw.get(), &mut l.timer_frame);
             l.timer_frame.drawn();
         }
+        #[cfg(target_os = "windows")]
+        let win32_satisfied = self.win.as_ref().is_some_and(|l| {
+            l.native.compositor_pace.is_enabled()
+                && l.redraw.get() == crate::window::surface::Redraw::Satisfied
+        });
         // AppKit paints off its own display link; elsewhere a paint holds what it asks for.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Paint); }
@@ -113,6 +118,14 @@ impl Host {
                 return;
             }
         }
+        #[cfg(target_os = "windows")]
+        if win32_satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission() && !crate::platform::win32::repaint_owed(&l.window)) {
+            let rt = self.app.rt();
+            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
+                if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Painted); }
+                return;
+            }
+        }
         // The window procedure asks for this paint when a caption button's hover or
         // press changes.
         #[cfg(target_os = "windows")]
@@ -144,7 +157,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.sync_windows_input_pane_focus();
         #[cfg(target_os = "windows")]
-        if dm_keep_polling && let Some(l) = &self.win && !l.waits_for_slot() {
+        if dm_keep_polling && let Some(l) = &self.win && !l.waits_for_slot() && !l.paced() {
             l.request_redraw();
         }
         // What asked for a frame while it painted waits for the turn's end.

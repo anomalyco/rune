@@ -143,15 +143,18 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let caret_rect = caret_pixel_rect(x, y, bb.x0 as f32, bb.y0 as f32, line_h, scale, s, glide_x, style);
     // The candidate window opens under the clause being converted, its left edge at the
     // clause's start, as it does in a native field; else at the caret.
-    let area = match (e.preedit_target(), e.range().0) {
-        (Some((ta, tb)), at) => {
-            let len = content.len();
-            let (a, b) = (layout.caret((at + ta).min(len), e.affinity, 0.0), layout.caret((at + tb).min(len), e.affinity, 0.0));
-            let (ax, ay) = (x + a.x0 as f32 * scale, y + a.y0 as f32 * scale);
-            let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) as f32 * scale } else { 2.0 * scale * s };
-            [ax / s, ay / s, w / s, h / s]
-        }
-        (None, _) => [cx / s, cy / s, 2.0 * scale, h / s],
+    let area = if let Some((ta, tb)) = e.preedit_target() {
+        let len = content.len();
+        let start = e.display_preedit_start();
+        let (a, b) = (
+            layout.caret(start.saturating_add(ta).min(len), e.affinity, 0.0),
+            layout.caret(start.saturating_add(tb).min(len), e.affinity, 0.0),
+        );
+        let (ax, ay) = (x + a.x0 as f32 * scale, y + a.y0 as f32 * scale);
+        let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) as f32 * scale } else { 2.0 * scale * s };
+        [ax / s, ay / s, w / s, h / s]
+    } else {
+        [cx / s, cy / s, 2.0 * scale, h / s]
     };
     Some((caret_rect, area))
 }
@@ -175,7 +178,11 @@ fn geometry_caret(
     // Under the clause being converted, its left edge at the clause's start, as in a native field.
     // The clause's end on the line it ends, even where that line breaks.
     let end = |b: usize| crate::el::TextGeometryLine::caret_end(g, content, b.min(content.len()));
-    let area = match e.preedit_target().map(|(ta, tb)| (at(e.range().0 + ta), if tb > ta { end(e.range().0 + tb) } else { at(e.range().0 + tb) })) {
+    let area = match e.preedit_target().map(|(ta, tb)| {
+        let start = e.display_preedit_start();
+        let (sa, sb) = (start.saturating_add(ta), start.saturating_add(tb));
+        (at(sa), if tb > ta { end(sb) } else { at(sb) })
+    }) {
         Some((Some(a), Some(b))) if (a[1] - b[1]).abs() < 0.5 && b[0] > a[0] => { let p = point(a); [p[0], p[1], (b[0] - a[0]) * scale, a[2] * scale] }
         Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
         _ => [cx / s, cy / s, 2.0 * scale, h / s],

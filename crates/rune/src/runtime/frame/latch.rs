@@ -322,55 +322,93 @@ impl RuntimeCore {
         if let Some(provider) = primary { self.offer_primary(app, provider); }
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary;
-        for read in tx.take_cold(|cold| &mut cold.clipboard_reads).into_iter().filter_map(|read| read.take()) {
-            self.edit.next_clipboard_read += 1;
-            self.edit.clipboard_reads.push((self.edit.next_clipboard_read, read));
-            self.edit.read_requests.push(self.edit.next_clipboard_read);
-        }
-        for read in tx.take_cold(|cold| &mut cold.clipboard_formats_reads).into_iter().filter_map(|read| read.take()) {
-            self.edit.next_clipboard_read += 1;
-            self.edit.clipboard_formats_reads.push((self.edit.next_clipboard_read, read));
-            self.edit.format_list_requests.push(self.edit.next_clipboard_read);
-        }
-        for (mime, read) in tx.take_cold(|cold| &mut cold.clipboard_format_reads) {
-            if let Some(read) = read.take() {
-                self.edit.next_clipboard_read += 1;
-                let id = self.edit.next_clipboard_read;
-                self.edit.clipboard_format_reads.push((id, read));
-                self.edit.format_read_requests.push((id, mime));
-            }
-        }
-        let primary_reads: Vec<_> = tx.take_cold(|cold| &mut cold.primary_selection_reads)
-            .into_iter().filter_map(|read| read.take()).collect();
-        let primary_format_reads: Vec<_> = tx.take_cold(|cold| &mut cold.primary_format_reads)
-            .into_iter().filter_map(|(mime, read)| read.take().map(|r| (mime, r))).collect();
-        if !primary_reads.is_empty() || !primary_format_reads.is_empty() {
+        let clipboard_reads = tx.take_cold(|cold| &mut cold.clipboard_reads);
+        if !clipboard_reads.is_empty() {
             #[cfg(any(target_os = "linux", test))]
-            let own_primary = self.owns_in_process_primary().then(|| self.owned_primary_text(app));
+            let mut own_primary: Option<Option<Option<String>>> = None;
             #[cfg(not(any(target_os = "linux", test)))]
             let own_primary: Option<Option<String>> = None;
-            for read in primary_reads {
-                self.edit.next_clipboard_read += 1;
-                let id = self.edit.next_clipboard_read;
-                self.edit.primary_reads.push((id, read));
-                if let Some(text) = &own_primary {
-                    self.primary_read_result(id, text.clone());
-                } else {
-                    self.edit.primary_read_requests.push(id);
-                }
-            }
-            for (mime, read) in primary_format_reads {
-                self.edit.next_clipboard_read += 1;
-                let id = self.edit.next_clipboard_read;
-                self.edit.clipboard_format_reads.push((id, read));
-                if let Some(text) = &own_primary {
-                    let bytes = (crate::clipboard::is_valid_mime(&mime)
-                        && crate::clipboard::is_plain_text_mime(&mime))
-                        .then(|| text.as_ref().map(|t| t.as_bytes().to_vec()))
-                        .flatten();
-                    self.format_read_result(id, bytes);
-                } else {
-                    self.edit.primary_format_read_requests.push((id, mime));
+            for pending in clipboard_reads {
+                match pending {
+                    crate::el::PendingClipboardRead::Content(read) => {
+                        if let Some(read) = read.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_reads.push((id, false, read));
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                id,
+                                kind: crate::ClipboardReadKind::Content,
+                            });
+                        }
+                    }
+                    crate::el::PendingClipboardRead::Formats(read) => {
+                        if let Some(read) = read.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_formats_reads.push((id, false, read));
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                id,
+                                kind: crate::ClipboardReadKind::Formats,
+                            });
+                        }
+                    }
+                    crate::el::PendingClipboardRead::Format { mime, cb } => {
+                        if let Some(read) = cb.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_format_reads.push((id, false, read));
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                id,
+                                kind: crate::ClipboardReadKind::Format { mime },
+                            });
+                        }
+                    }
+                    crate::el::PendingClipboardRead::PrimarySelection(read) => {
+                        if let Some(read) = read.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.primary_reads.push((id, false, read));
+                            #[cfg(any(target_os = "linux", test))]
+                            let own = own_primary.get_or_insert_with(|| {
+                                self.owns_in_process_primary().then(|| self.owned_primary_text(app))
+                            });
+                            #[cfg(not(any(target_os = "linux", test)))]
+                            let own = &own_primary;
+                            if let Some(text) = own {
+                                let _ = self.primary_read_result(id, text.clone());
+                            } else {
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                    id,
+                                    kind: crate::ClipboardReadKind::PrimarySelection,
+                                });
+                            }
+                        }
+                    }
+                    crate::el::PendingClipboardRead::PrimarySelectionFormat { mime, cb } => {
+                        if let Some(read) = cb.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_format_reads.push((id, false, read));
+                            #[cfg(any(target_os = "linux", test))]
+                            let own = own_primary.get_or_insert_with(|| {
+                                self.owns_in_process_primary().then(|| self.owned_primary_text(app))
+                            });
+                            #[cfg(not(any(target_os = "linux", test)))]
+                            let own = &own_primary;
+                            if let Some(text) = own {
+                                let bytes = (crate::clipboard::is_valid_mime(&mime)
+                                    && crate::clipboard::is_plain_text_mime(&mime))
+                                    .then(|| text.as_ref().map(|t| t.as_bytes().to_vec()))
+                                    .flatten();
+                                let _ = self.format_read_result(id, bytes);
+                            } else {
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                    id,
+                                    kind: crate::ClipboardReadKind::PrimarySelectionFormat { mime },
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }

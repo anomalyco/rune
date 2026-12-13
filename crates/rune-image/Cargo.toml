@@ -22,9 +22,10 @@ jpeg = ["dep:image", "image?/jpeg", "dep:jpeg-decoder"]
 # Native GIF (still and animated) decoding (`image/gif`). Off on native targets, GIF bytes resolve
 # to an `ImageError` naming `gif`. No effect on browser `wasm32`, where the browser decodes GIF.
 gif = ["dep:image", "image?/gif"]
-# Native WebP (still and animated) decoding (`image/webp`). Off on native targets, WebP bytes
-# resolve to an `ImageError` naming `webp`. No effect on browser `wasm32`, where the browser
-# decodes WebP.
+# WebP (still and animated) decoding and lossless encoding (`encode_webp_lossless`, `image/webp`).
+# Off on native targets, WebP decoding resolves to an `ImageError` naming `webp`; off on any
+# target, `encode_webp_lossless` returns an `ImageError` naming `webp`. On browser `wasm32`, the
+# browser decodes WebP regardless of this feature.
 webp = ["dep:image", "image?/webp"]
 # Native BMP decoding (`image/bmp`). Off on native targets, BMP bytes resolve to an `ImageError`
 # naming `bmp`. No effect on browser `wasm32`, where the browser decodes BMP.

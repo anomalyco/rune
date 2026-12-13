@@ -555,7 +555,8 @@ fn settle_retention_entries<V: Clone>(
     if cold_count > cap {
         let mut cold: Vec<(u64, String)> = retention
             .iter()
-            .filter_map(|(k, r)| r.phase.is_cold().then(|| (r.last_read_commit, k.clone())))
+            .filter(|(_, r)| r.phase.is_cold())
+            .map(|(k, r)| (r.last_read_commit, k.clone()))
             .collect();
         if cold.len() > cap {
             let excess = cold.len() - cap;

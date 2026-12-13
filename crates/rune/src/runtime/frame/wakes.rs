@@ -255,6 +255,15 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn window_has_focus(&self) -> bool { self.host.window_focused == Some(true) }
 
+    /// Clears the tracked native focus state when a window hides, closes, or is replaced
+    /// without delivering a blur, so a reopened or replacement window starts unfocused and
+    /// suppresses any initial pre-focus `Focused(false)` until it actually gains focus.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_window_focus(&mut self) {
+        self.host.window_focused = None;
+        self.pointer.hover_paused = false;
+    }
+
     /// The window gets no more keys: it lost focus or hid, which may never report a blur. The
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
     /// until the window has focus again (or until unfocused input leaves held keys/modifiers
@@ -408,7 +417,20 @@ impl RuntimeCore {
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
             .chain(self.edit.paste_queue.pending_deadline())
+            .chain(self.covered_a11y_deadline())
             .min_by(f64::total_cmp)
+    }
+
+    fn covered_a11y_deadline(&self) -> Option<f64> {
+        if self.live_visible()
+            || self.host.a11y.is_none()
+            || !self.host.system_screen_reader
+            || self.host.covered_a11y_commit != self.commit.commits
+            || !(self.needs_commit() || self.commit.commits == 0)
+        {
+            return None;
+        }
+        self.host.covered_a11y.deadline()
     }
 
     /// The next frame motion asks for at its own cadence (a loop's next step, a video's next

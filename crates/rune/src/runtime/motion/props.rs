@@ -74,6 +74,7 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         110 => "conic-angle",
         111 => "dash-phase",
         112 => "rotate-x",
+        113 => "shape-mix",
         _ => "custom",
     }
 }
@@ -113,6 +114,8 @@ pub(in crate::runtime) const P_MOTION_BLUR_AFFINE: Prop<rune_motion::Corners> = 
 pub(in crate::runtime) const P_CONIC_ANGLE: Prop<f32> = Prop::custom(110, PropClass::Rotation);
 /// `El::live_dash_phase`'s presented dashed-border phase, in logical points.
 pub(in crate::runtime) const P_DASH_PHASE: Prop<f32> = Prop::custom(111, PropClass::Spatial);
+/// A linked shape's keyed pose, in fractions of the route to its goal.
+pub(in crate::runtime) const P_SHAPE_MIX: Prop<f32> = Prop::custom(113, PropClass::Scale);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -120,13 +123,14 @@ pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(92, PropClass::Shape),
     Prop::custom(93, PropClass::Shape),
 ];
-/// Whether a shadow colour or geometry spring, icon turn/progress, conic angle, or dash phase is moving node `id`.
+/// Whether a shadow colour or geometry spring, icon turn/progress, linked pose, conic angle, or dash phase is moving node `id`.
 pub(in crate::runtime) fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)
         || store.is_animating(id, P_ICON_PROGRESS)
         || store.is_animating(id, P_BRIGHTNESS)
         || store.is_animating(id, P_CONIC_ANGLE)
         || store.is_animating(id, P_DASH_PHASE)
+        || store.is_animating(id, P_SHAPE_MIX)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }

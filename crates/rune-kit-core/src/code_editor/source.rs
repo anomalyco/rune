@@ -246,7 +246,7 @@ impl<'a> CodeView<'a> {
             &self.surface,
             SurfaceBody {
                 code_el: code,
-                plan: &plan,
+                plan,
                 style,
                 pad_x,
                 pad_y,
@@ -254,6 +254,7 @@ impl<'a> CodeView<'a> {
                 wrap: self.wrap,
                 active_bg: self.active_line.map(|_| active_line_bg(k)),
                 stretch_body: true,
+                editor_select: None,
                 disabled: false,
             },
         );

@@ -177,28 +177,49 @@ pub(crate) enum Effect {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const fn clamp_after(after: After, reason: QuitReason) -> After {
+    if reason.is_session_end() { After::Exit } else { after }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn step(state: State, event: Event) -> (State, Vec<Effect>) {
     use {Effect::*, Event::*, State::*};
     let close = |ending: bool| if ending { vec![CloseAndExit] } else { vec![] };
     match (state, event) {
         (Done { reason }, _) => (Done { reason }, vec![]),
-        (Quitting { after: After::Relaunch, reason, .. }, Exited) => (Done { reason }, vec![Relaunch]),
+        (Quitting { after: After::Relaunch, reason, .. }, Exited) if !reason.is_session_end() => {
+            (Done { reason }, vec![Relaunch])
+        }
         (Quitting { reason, .. } | Closed { reason }, Exited) => (Done { reason }, vec![]),
         (Running, Exited) => (Done { reason: QuitReason::Unknown }, vec![]),
         // A session ending closed the windows: the system ends the app, and nothing restarts it.
         (Closed { reason }, _) => (Closed { reason }, vec![]),
         (Running, Start { ending, after, reason }) => (
-            Quitting { hooks: Hooks::Owed, after, reason },
+            Quitting { hooks: Hooks::Owed, after: clamp_after(after, reason), reason },
             [vec![RunHooks], close(ending)].concat(),
         ),
-        (Quitting { hooks: Hooks::Owed, after: was, reason: prev }, Start { ending, after, reason }) => (
-            Quitting { hooks: Hooks::Owed, after: was.max(after), reason: prev.merge(reason) },
-            [vec![RunHooks], close(ending)].concat(),
-        ),
-        (Quitting { hooks: Hooks::Ran, after: was, reason: prev }, Start { ending, after, reason }) => (
-            Quitting { hooks: Hooks::Ran, after: was.max(after), reason: prev.merge(reason) },
-            close(ending),
-        ),
+        (Quitting { hooks: Hooks::Owed, after: was, reason: prev }, Start { ending, after, reason }) => {
+            let merged = prev.merge(reason);
+            (
+                Quitting {
+                    hooks: Hooks::Owed,
+                    after: clamp_after(was.max(after), merged),
+                    reason: merged,
+                },
+                [vec![RunHooks], close(ending)].concat(),
+            )
+        }
+        (Quitting { hooks: Hooks::Ran, after: was, reason: prev }, Start { ending, after, reason }) => {
+            let merged = prev.merge(reason);
+            (
+                Quitting {
+                    hooks: Hooks::Ran,
+                    after: clamp_after(was.max(after), merged),
+                    reason: merged,
+                },
+                close(ending),
+            )
+        }
         (Quitting { after, reason, .. }, HooksRan) => (Quitting { hooks: Hooks::Ran, after, reason }, vec![]),
         (Quitting { reason, .. }, WindowsClosed) => (Closed { reason }, vec![]),
         #[cfg(any(test, target_os = "windows"))]
@@ -302,6 +323,20 @@ pub fn quit_reason() -> Option<QuitReason> {
 /// shutdown via `WM_ENDSESSION` with `wParam == 0`).
 pub fn session_ending() -> bool {
     quit_reason() == Some(QuitReason::SessionEnd)
+}
+
+/// Spawns a fresh copy of the current application to start once this process exits, matching
+/// [`Tx::relaunch`](crate::Tx::relaunch) and [`AppHandle::relaunch`](crate::AppHandle::relaunch).
+///
+/// Intended for callers that drive their own exit path (for example after
+/// [`App::try_run`](crate::App::try_run)) and want Rune's detached relaunch behavior, including
+/// macOS `.app` bundle relaunch without duplicating the Dock icon. No-op on `wasm32` and while
+/// [`session_ending`] is `true` (OS logout, restart, or shutdown).
+pub fn spawn_relaunch() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !session_ending() {
+        relaunch::spawn();
+    }
 }
 
 /// Hooks the system's quit requests into the loop: `send` delivers a quit (`true` when the

@@ -162,7 +162,13 @@ impl OverlayCore {
         {
             pacing.admit_once();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        if urgent && !self.frameless() && !self.backoff.waiting(now)
+            && let Some(live) = self.surface.live_mut()
+        {
+            live.compositor_pace.admit_once();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = urgent;
         if self.frameless() {
             self.reset_frame_hold();
@@ -336,6 +342,8 @@ impl OverlayCore {
                 crate::window::BackoffEffect::StopPacing => {
                     #[cfg(target_os = "macos")]
                     if let Some(pacing) = self.surface.live_mut().and_then(|l| l.pacing.as_mut()) { pacing.stop(); }
+                    #[cfg(target_os = "windows")]
+                    if let Some(live) = self.surface.live_mut() { live.compositor_pace.stop(); }
                 }
             }
         }
@@ -348,6 +356,10 @@ impl OverlayCore {
     pub(in crate::overlay) fn pacing_state(&self, moving: bool) -> crate::Pacing {
         #[cfg(target_os = "macos")]
         return crate::platform::display_link::pacing(self.surface.live().and_then(|l| l.pacing.as_ref()), moving);
+        #[cfg(target_os = "windows")]
+        if moving && self.surface.live().is_some_and(|l| l.compositor_pace.paced()) {
+            return crate::Pacing::DisplayLink;
+        }
         #[cfg(not(target_os = "macos"))]
         crate::window::pacing_for_present_mode(moving, self.surface.live().map_or(wgpu::PresentMode::AutoVsync, |l| l.config.present_mode))
     }

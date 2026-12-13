@@ -329,6 +329,9 @@ struct Live {
     /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
     #[cfg(target_os = "windows")]
     native_views: crate::native_view::windows::NativeViews,
+    /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer; drops before `surface`.
+    #[cfg(target_os = "windows")]
+    compositor_pace: crate::window::CompositorPace,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]
@@ -453,7 +456,7 @@ pub(in crate::overlay) struct OverlayCore {
     hidden_pace: crate::window::HiddenPace,
     /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
     app_woken: Option<crate::window::WakeGate>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
     #[cfg(target_os = "windows")]
@@ -491,6 +494,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wide_color_depth: crate::WideColorDepth,
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
+    /// `OverlaySpec::present_mode`, read when the surface is made.
+    pub(in crate::overlay) present_mode: Option<wgpu::PresentMode>,
     /// `OverlaySpec::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.

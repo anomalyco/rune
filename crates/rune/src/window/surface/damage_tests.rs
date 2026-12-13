@@ -791,7 +791,7 @@ fn overlay_card_layout_change_bounds_reorder_and_many_to_single_union_rect() {
 
         // > MANY instances spanning > MOST of the surface (e.g. full scroll) fall back to whole.
         let scrolled: Vec<Instance> = (0..(MANY as u32 + 40))
-            .map(|i| glyph(10.0 + (i % 2) as f32 * 550.0, 10.0 + (i % 300) as f32 * 3.5))
+            .map(|i| glyph(10.0 + (i % 32) as f32 * 18.0, 10.0 + (i / 32) as f32 * 32.0))
             .collect();
         assert!(planner.plan_and_commit_with(&scrolled, input, false).is_none());
 

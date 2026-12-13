@@ -85,6 +85,7 @@ static FIRST_FRAME: (Mutex<GateState>, Condvar) = (Mutex::new(GateState::Waiting
 /// Signals that the first visible window presented Frame 1, releasing the `image-pages` worker
 /// to capture the resident working set. Idempotent and lock-free after Frame 1; no-op on
 /// mobile/web targets.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn first_frame() {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {

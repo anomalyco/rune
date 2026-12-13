@@ -53,6 +53,7 @@ impl LoopbackEndpoint {
     }
 
     /// Human-readable endpoint description for debug logs.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
     pub(crate) fn display_label(&self) -> String {
         match self {
             Self::Tcp(addr) => format!("tcp://{addr}"),
@@ -569,16 +570,43 @@ mod native {
     }
 
     fn serve_tcp_client(
-        stream: TcpStream,
+        mut stream: TcpStream,
         stopped: Arc<AtomicBool>,
         req_tx: mpsc::SyncSender<IncomingRequest>,
         wake: crate::runtime::Waker,
         global_inflight: Arc<AtomicUsize>,
     ) {
-        let Ok(writer) = stream.try_clone() else { return };
+        use std::io::Read as _;
+
+        let Ok(mut writer) = stream.try_clone() else { return };
         stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT)).ok();
         writer.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)).ok();
-        serve_stream(stream, writer, stopped, req_tx, wake, global_inflight);
+        serve_stream(&mut stream, &mut writer, stopped, req_tx, wake, global_inflight);
+
+        // Half-close writes so the peer observes a clean FIN after any terminal reply (e.g.
+        // -32600 on an oversized line), then drain a strictly bounded tail of unread bytes so
+        // closing the socket does not emit TCP RST on macOS/BSD and discard the reply in flight.
+        if writer.shutdown(std::net::Shutdown::Write).is_ok() {
+            const MAX_DRAIN_BYTES: usize = 256 * 1024;
+            const MAX_DRAIN_TIME: Duration = Duration::from_millis(50);
+            let deadline = crate::time::now() + MAX_DRAIN_TIME;
+            let mut sink = [0u8; 4096];
+            let mut remaining_bytes = MAX_DRAIN_BYTES;
+            while remaining_bytes > 0 {
+                let remaining_dur = deadline.saturating_duration_since(crate::time::now());
+                if remaining_dur.is_zero() {
+                    break;
+                }
+                if stream.set_read_timeout(Some(remaining_dur)).is_err() {
+                    break;
+                }
+                let to_read = remaining_bytes.min(sink.len());
+                match stream.read(&mut sink[..to_read]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => remaining_bytes = remaining_bytes.saturating_sub(n),
+                }
+            }
+        }
     }
 }
 

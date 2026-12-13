@@ -224,13 +224,13 @@ pub(crate) fn layered_canvas_with_rect_radius(
     let labels: Vec<Option<Measured>> = edges.iter().map(|e| e.label.as_ref().map(|l| measure_balanced(l, edge_font))).collect();
     let titles: Vec<Measured> = clusters.iter().map(|c| measure_wrap(&c.title, title_font, TITLE_WRAP)).collect();
     let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles, edge_font, title_font, spacing, paint, hover, rect_radius };
-    let mut canvas = draw_in(dir, &parts)?;
+    let mut canvas = draw_in(dir, &parts, false)?;
     // The turn: a horizontal diagram that would shrink below `TURN_BELOW` of its size to fit
     // the card is drawn top-down instead, when that comes out narrower.
     // A diagram streaming in that has turned stays turned.
     let stay = super::steady::turned();
     if (stay || canvas.width() > room(paint) / TURN_BELOW) && matches!(dir, Dir::Right | Dir::Left) {
-        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts)?;
+        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts, true)?;
         if stay || down.width() < canvas.width() {
             canvas = down;
             canvas.turned = true;
@@ -255,7 +255,7 @@ struct Parts<'a> {
     rect_radius: f32,
 }
 
-fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
+fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover, rect_radius } = *p;
     let across = matches!(dir, Dir::Right | Dir::Left);
     let ax = |s: [f32; 2]| if across { [s[1], s[0]] } else { s };
@@ -287,6 +287,7 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
             .collect(),
         ids: ids.to_vec(),
         across,
+        turned,
     };
     let placed = layout(&graph, spacing)?;
     let pt = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };

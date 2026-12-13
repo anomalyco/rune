@@ -85,7 +85,18 @@ impl RuntimeCore {
         let mut content_w = self
             .scroll_children(i)
             .map(|c| {
-                let r = self.tree.nodes[c].target;
+                let child = &self.tree.nodes[c];
+                // A reflow can outlive the commit that narrowed the content. Clamp to
+                // its current local layout edge, without counting paint offsets or scale.
+                if self.scene.store().is_reflowing(child.id, prop::FRAME)
+                    && let Some(frame) = self.scene.get(child.id, prop::FRAME)
+                {
+                    return f64::from(match flow {
+                        crate::el::Flow::Ltr => frame.x + frame.w,
+                        crate::el::Flow::Rtl => view[2] - view[0] - frame.x,
+                    });
+                }
+                let r = child.target;
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],

@@ -167,18 +167,13 @@ impl ScratchPool {
             return Self::checkout_detached();
         };
         let taken = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let scratch = match taken {
-            Some(s) => {
-                #[cfg(test)]
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                s
-            }
-            None => {
-                #[cfg(test)]
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                WorkerScratch::default()
-            }
-        };
+        #[cfg(test)]
+        if taken.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        let scratch = taken.unwrap_or_default();
         ScratchGuard { pool: Some((self, slot)), scratch: Some(scratch) }
     }
 

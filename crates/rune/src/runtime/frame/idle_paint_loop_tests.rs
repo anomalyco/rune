@@ -250,11 +250,11 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
                 proof.prefix_len
             );
             assert!(
-                fast.core().instances.len() - proof.suffix_len >= icon_idx + 1,
+                fast.core().instances.len() - proof.suffix_len > icon_idx,
                 "top step {step}: suffix must exclude patched icon {icon_idx}"
             );
             assert!(fast.core().paint.fast.upload_prefix.loop_dirty_min_inst <= icon_idx);
-            assert!(fast.core().paint.fast.upload_prefix.loop_dirty_max_end >= icon_idx + 1);
+            assert!(fast.core().paint.fast.upload_prefix.loop_dirty_max_end > icon_idx);
             prev_uv = cur_uv;
         } else {
             saw_non_tick = true;
@@ -449,7 +449,7 @@ fn clamped_wheel_with_continuous_cycle_skips_full_build_bit_identically() {
             proof.prefix_len
         );
         assert!(
-            fast.core().instances.len() - proof.suffix_len >= dot_idx + 1,
+            fast.core().instances.len() - proof.suffix_len > dot_idx,
             "step {step}: suffix must exclude mutated cycle dot {dot_idx}"
         );
         prev_stream_gen = proof.next_stream_gen;

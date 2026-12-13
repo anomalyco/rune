@@ -320,7 +320,7 @@ pub(super) fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, st
 }
 
 #[inline]
-fn layer_is_spatial(inst: &Instance) -> bool {
+pub(super) fn layer_is_spatial(inst: &Instance) -> bool {
     !inst.rect.iter().all(|v| v.is_finite())
         || !inst.clip.iter().all(|v| v.is_finite())
         || !inst.params[2].is_finite()
@@ -328,6 +328,34 @@ fn layer_is_spatial(inst: &Instance) -> bool {
         || inst.layer_transform().is_some()
         || inst.params[3] == LAYER_MOTION_BLUR_PARAM
         || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+}
+
+/// Returns `true` when `prefix` underflows a `Kind::LayerEnd` or leaves any spatial
+/// `Kind::Layer` open across the start of the differing middle slice.
+pub(super) fn prefix_has_open_spatial_layer(prefix: &[Instance]) -> bool {
+    let mut depth = 0usize;
+    let mut spatial_depth: Option<usize> = None;
+    for inst in prefix {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if spatial_depth.is_none() && layer_is_spatial(inst) {
+                    spatial_depth = Some(depth);
+                }
+                depth += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return true;
+                };
+                depth = next;
+                if spatial_depth == Some(depth) {
+                    spatial_depth = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    spatial_depth.is_some()
 }
 
 /// Adds the clipped bounds of every instance inside each changed `Kind::Layer` scope in

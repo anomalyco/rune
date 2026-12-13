@@ -183,6 +183,7 @@ pub(in crate::runtime) enum Action {
     TextDrag(Box<crate::runtime::selection::drag::TextDragDrop>),
     Blur,
     /// External host blur (web canvas/field blur), clearing `tab_start` and optionally firing `on_focus_exit`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     HostBlur(Option<crate::FocusExit>),
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::a11y::actions::A11yAct),

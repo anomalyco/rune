@@ -518,8 +518,11 @@ impl RuntimeCore {
     /// Cmd+C (Ctrl+C elsewhere) copies a non-empty selection and Cmd+A selects all of the text
     /// holding it, or all of its selection group (a click on it makes it the holder, as it makes
     /// an AppKit text view first responder), unless a text field has the keyboard. Only the plain
-    /// chord: with Shift, Option (Alt) or Control added it's the app's shortcut.
+    /// chord: with Shift, Option (Alt), Control, Hyper or XKB Meta added it's the app's shortcut.
     pub(in crate::runtime) fn selection_key(&mut self, app: &dyn ViewDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta() {
+            return false;
+        }
         let key_platform = self.kbd.key_platform;
         let Some(c @ ('c' | 'a')) = ev.edit_command_on(key_platform) else { return false };
         if crate::edit::held(ev.mods, key_platform) != crate::edit::PRIMARY || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }

@@ -1,0 +1,1 @@
+- Fix square `Span::bg(..., 0.0)` backgrounds being misclassified as underlines in snapshots, ring sort ordering, and link hover recoloring (including wrapped links and overlapping `TextHighlight`s) via explicit `PaintedDeco::kind` tracking and wrapped edge padding, and preserve `TextDecoration` color, thickness, offset, and range line decorations on `TextFlow::Custom` layouts.

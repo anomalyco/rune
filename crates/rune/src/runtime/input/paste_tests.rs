@@ -3,8 +3,8 @@
 use super::*;
 use crate::runtime::EditAction;
 use crate::{
-    ClipboardContent, Cx, El, Env, Ime, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode,
-    Runtime, TextEdit, TextStyle, col, text_input,
+    ClipboardContent, Cx, El, Env, Ime, Key, KeyEvent, KeyModifierState, KeyPlatform, Mods,
+    PhysicalInput, PhysicalKeyCode, Runtime, TextEdit, TextStyle, col, text_input,
 };
 
 #[derive(Default)]
@@ -13,6 +13,7 @@ struct State {
     second: TextEdit,
     submitted: Vec<String>,
     root_pasted: Vec<String>,
+    app_keys: Vec<(Key, KeyModifierState)>,
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -527,4 +528,67 @@ fn memory_clipboard_delivers_back_to_back_pastes_and_following_keys_in_order() {
     rt.frame(0.0);
     assert_eq!(rt.state.first.text, "HI:HI:abc");
     assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+}
+
+#[test]
+fn extended_modifier_paste_chord_buffers_behind_inflight_paste_and_reaches_on_key() {
+    let mut rt = focused_first();
+    rt.set_key_platform(KeyPlatform::Linux);
+    rt.on_key = Some(|s, ev, tx| {
+        s.app_keys.push((ev.key.clone(), tx.key_modifier_state()));
+        true
+    });
+
+    let ctrl_v = KeyEvent {
+        key: Key::Text("v".into()),
+        mods: Mods { ctrl: true, ..Mods::default() },
+    };
+    let hyper = KeyModifierState::default().with_hyper(true);
+
+    // 1. Same-turn Ctrl+V followed by Ctrl+Hyper+V (with Hyper released before frame drain,
+    //    exercising `queued.mods_snapshot` resolution in `should_buffer`).
+    rt.key(ctrl_v.clone());
+    rt.set_key_modifier_state(hyper);
+    rt.key(ctrl_v.clone());
+    rt.set_key_modifier_state(KeyModifierState::default());
+    rt.frame(0.0);
+
+    assert_eq!(rt.edit.paste_queue.pending_len(), 1, "only real Ctrl+V enqueues a paste");
+    assert_eq!(rt.edit.paste_queue.outbound_len(), 1, "Ctrl+Hyper+V must not enqueue a second PasteRequest");
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 1, "Ctrl+Hyper+V must buffer behind the paste barrier");
+    assert!(rt.state.app_keys.is_empty(), "buffered Ctrl+Hyper+V must wait for paste resolution");
+
+    let req = rt.edit.paste_queue.pop_outbound().expect("first paste queued");
+    assert!(rt.paste_result_queued(req.id, Some(ClipboardContent::new("CLIP"))));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.first.text, "CLIP");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+    assert_eq!(rt.edit.paste_queue.outbound_len(), 0);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
+    assert_eq!(rt.state.app_keys, [(Key::Text("v".into()), hyper)]);
+
+    // 2. Cross-frame: while a real Ctrl+V is in flight, live `key_modifier_state` with Hyper held
+    //    buffers Ctrl+Hyper+V (`mods_snapshot: None`) and delivers it only after resolution.
+    rt.state.first.clear();
+    rt.state.app_keys.clear();
+    rt.frame(0.0);
+
+    rt.key(ctrl_v.clone());
+    rt.frame(0.0);
+    let req2 = rt.edit.paste_queue.pop_outbound().expect("second paste queued");
+
+    rt.set_key_modifier_state(hyper);
+    rt.key(ctrl_v);
+    rt.frame(0.0);
+    assert_eq!(rt.edit.paste_queue.outbound_len(), 0, "no second PasteRequest enqueued");
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 1, "cross-frame Ctrl+Hyper+V buffered");
+    assert!(rt.state.app_keys.is_empty());
+
+    assert!(rt.paste_result_queued(req2.id, Some(ClipboardContent::new("NEXT"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "NEXT");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
+    assert_eq!(rt.state.app_keys, [(Key::Text("v".into()), hyper)]);
 }

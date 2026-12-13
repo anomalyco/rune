@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::app::Shared;
 use crate::machine::{Attempt, Seq};
-use crate::{AppHandle, Tx};
+use crate::AppHandle;
 
 use super::{
     Description, EntryKind, Location, MenuAction, MenuError, MenuItem, NATIVE_SUPPORTED,

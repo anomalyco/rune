@@ -80,7 +80,7 @@ unsafe extern "C" {
     /// the static `_mh_execute_header` linker symbol is undefined).
     fn _NSGetMachExecuteHeader() -> *const MachHeader64;
     fn _dyld_image_count() -> u32;
-    fn _dyld_get_image_header(image_index: u32) -> *const MachHeader64;
+    fn _dyld_get_image_header(image_index: u32) -> *const c_void;
     fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
     fn _dyld_get_image_name(image_index: u32) -> *const c_char;
 }
@@ -352,7 +352,7 @@ pub(super) fn image() -> Option<Image> {
         let count = unsafe { _dyld_image_count() };
         for i in 0..count {
             // SAFETY: `i < count` is a valid index into the startup dyld image table.
-            let header = unsafe { _dyld_get_image_header(i) };
+            let header = unsafe { _dyld_get_image_header(i) }.cast::<MachHeader64>();
             if header.is_null() || std::ptr::eq(header, main_hdr) {
                 continue;
             }

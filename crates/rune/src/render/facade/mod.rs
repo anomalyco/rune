@@ -267,7 +267,7 @@ impl Renderer {
         self.core.try_set_format(device, format)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
     #[inline]
     pub(crate) fn is_windfoil(&self) -> bool {
         self.core.is_windfoil()

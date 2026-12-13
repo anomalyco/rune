@@ -746,9 +746,22 @@ fn wide_f64_bounds_and_transform_preserved_past_2_pow_24() {
         .expect("scroller transform")
         .as_coeffs();
     assert_eq!(
-        tf[5],
-        -(BASE_Y + 1.0),
-        "scroller transform must keep exact f64 -offset"
+        tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, -(BASE_Y + 1.0)],
+        "scroller transform must be a pure translation with exact f64 -offset"
+    );
+    let rows_tf = mirror
+        .nodes
+        .values()
+        .find(|n| n.author_id() == Some("rows"))
+        .expect("missing mirrored rows container")
+        .transform()
+        .expect("rows container transform")
+        .as_coeffs();
+    assert_eq!(
+        rows_tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, BASE_Y],
+        "rows container transform must be a pure translation with exact f64 BASE_Y origin"
     );
     let b1 = find_label("item-10001")
         .bounds()
@@ -761,7 +774,22 @@ fn wide_f64_bounds_and_transform_preserved_past_2_pow_24() {
         .expect("item-10003 bounds");
     assert_eq!(
         (b1.y0, b2.y0, b3.y0),
-        (BASE_Y + 1.0, BASE_Y + 2.0, BASE_Y + 3.0)
+        (1.0, 2.0, 3.0),
+        "items inside transform container keep exact container-local y0"
+    );
+    assert_eq!(
+        (rows_tf[5] + b1.y0, rows_tf[5] + b2.y0, rows_tf[5] + b3.y0),
+        (BASE_Y + 1.0, BASE_Y + 2.0, BASE_Y + 3.0),
+        "composed scroll-content y0 must preserve exact f64 precision past 2^24"
+    );
+    assert_eq!(
+        (
+            tf[5] + rows_tf[5] + b1.y0,
+            tf[5] + rows_tf[5] + b2.y0,
+            tf[5] + rows_tf[5] + b3.y0,
+        ),
+        (0.0, 1.0, 2.0),
+        "composed screen-space y0 must cancel wide scroll offset exactly"
     );
 }
 

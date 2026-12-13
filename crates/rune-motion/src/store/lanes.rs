@@ -1,6 +1,6 @@
 //! Lane segments, additive layer stacks, delayed pending queues, settling and track lifecycle.
 
-use super::{AnimationStore, Extra, MotionEvent, NONE, Pending};
+use super::{AnimationStore, Extra, META_REFLOW, MotionEvent, NONE, Pending};
 use crate::curve::{Blend, Curve};
 use crate::layer::{Eps, Kind, Layer, proportional_tween};
 use crate::props::NodeId;
@@ -256,6 +256,7 @@ impl AnimationStore {
             self.t_slot[moved] = slot as u32;
         }
         self.t_slot[t] = NONE;
+        self.t_meta[t].flags &= !META_REFLOW;
     }
 
     pub(super) fn push_pending(&mut self, l: usize, mut ev: Pending) {
@@ -314,6 +315,7 @@ impl AnimationStore {
         let m = &mut self.t_meta[t];
         m.token = token;
         m.logical_at = logical_at;
+        m.flags &= !META_REFLOW;
         m.epoch = m.epoch.wrapping_add(1);
         self.recompute(t);
         self.activate(t);

@@ -20,7 +20,9 @@ mod tests;
 use crate::Color;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) use params::{BoundedMaskCache, build_fade_mask_pixels};
-pub(crate) use params::{FadeMaskKey, MAX_MATERIAL_SATURATION, visual_effect_config};
+pub(crate) use params::{FadeMaskKey, visual_effect_config};
+#[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+pub(crate) use params::MAX_MATERIAL_SATURATION;
 pub use params::{MacVisualEffectMaterial, MaterialParams};
 use rune_motion::NodeId;
 

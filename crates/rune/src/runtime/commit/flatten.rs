@@ -298,6 +298,9 @@ fn flatten_node<E: FlattenEl>(
         let (text_m, vis_m) = el.text_and_vis_mut(&mut s);
         take_foreground(text_m, input.as_deref_mut(), vis_m, t.memo_ctx.foreground);
     }
+    if let Some(link) = el.vis(&s).cold.get().and_then(|v| v.shape_builder.as_ref()).and_then(|b| b.mount_link()) {
+        el.vis_mut(&mut s).cold_mut().shape_builder = Some(link);
+    }
     if el.vis(&s).border_layout {
         let (style, vis) = el.style_mut_and_vis(&mut s);
         device::border(style, vis, scale);

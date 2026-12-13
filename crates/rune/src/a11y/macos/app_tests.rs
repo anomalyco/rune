@@ -218,25 +218,36 @@ fn ns_application_hook_toggles_manual_and_enhanced_and_activates_links() {
         let mut rt_c = make_runtime();
         assert!(link_c.service(&mut rt_c, "WinC").is_some());
 
-        // Setting AXEnhancedUserInterface = YES while already active forwards to base without extra wake.
+        // Setting AXEnhancedUserInterface = YES while AXManualAccessibility is active forwards
+        // to base, enables screen-reader mode, and wakes registered windows so covered dirty
+        // windows arm their 1 Hz refresh without re-activating or deactivating the tree.
+        assert!(!registry.screen_reader_active());
         set_bool_attr(&obj, ns_string!("AXEnhancedUserInterface"), true);
         assert!(read_bool_attr(&obj, ns_string!("AXEnhancedUserInterface")));
+        assert!(registry.screen_reader_active());
         assert_eq!(BASE_ENHANCED_SET_CALLS.load(Ordering::SeqCst), 1);
-        assert_eq!(wakes_a.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 2);
+        assert!(link_a.service(&mut rt_a, "WinA").is_none());
+        assert!(rt_a.core().a11y_active());
 
-        // Clearing AXManualAccessibility while AXEnhancedUserInterface is still YES keeps tree active.
+        // Clearing AXManualAccessibility while AXEnhancedUserInterface is still YES keeps tree
+        // and screen-reader mode active without an extra wake.
         set_bool_attr(&obj, ns_string!("AXManualAccessibility"), false);
         assert!(!read_bool_attr(&obj, ns_string!("AXManualAccessibility")));
         assert!(read_bool_attr(&obj, ns_string!("AXEnhancedUserInterface")));
-        assert_eq!(wakes_a.load(Ordering::SeqCst), 1);
+        assert!(registry.screen_reader_active());
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 2);
         assert!(rt_a.core().a11y_active());
 
         // Clearing AXEnhancedUserInterface too deactivates all unpinned windows.
         set_bool_attr(&obj, ns_string!("AXEnhancedUserInterface"), false);
         assert!(!read_bool_attr(&obj, ns_string!("AXEnhancedUserInterface")));
+        assert!(!registry.screen_reader_active());
         assert_eq!(BASE_ENHANCED_SET_CALLS.load(Ordering::SeqCst), 2);
-        assert_eq!(wakes_a.load(Ordering::SeqCst), 2);
-        assert_eq!(wakes_b.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 3);
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 3);
         assert!(link_a.service(&mut rt_a, "WinA").is_none());
         assert!(link_b.service(&mut rt_b, "WinB").is_none());
         assert!(!rt_a.core().a11y_active());

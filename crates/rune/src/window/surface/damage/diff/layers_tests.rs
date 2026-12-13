@@ -123,3 +123,57 @@ fn expand_changed_layers_covers_nested_spatial_layers_unchanged_ancestor_and_rej
     each.clear();
     assert!(!expand_changed_layers(&bad, 0, &bad_hashes, &bad_counts, size, &mut clip_stack, &mut each));
 }
+
+#[test]
+fn changed_and_general_expand_spatial_layer_trimmed_into_prefix_and_suffix() {
+    use super::super::super::Area;
+    use super::super::{Scratch, changed, changed_general};
+
+    let size = (320u32, 160u32);
+    // Both `turned_layer` (index 0) and `LayerEnd` (index 2) are identical across frames, so
+    // `trim_common_edges` trims them into `old_prefix` and `suffix`, leaving ONLY the changed
+    // child in the middle slice (`has_layer == false`). Both fast and general diff must still
+    // expand through the open spatial prefix layer to cover its rotated screen footprint.
+    let turned_layer = Instance::begin_layer([20.0, 60.0, 30.0, 30.0], NO_CLIP, LayerSpec::default())
+        .turned(std::f32::consts::PI, [120.0, 80.0]);
+    let child_a = rect_inst([20.0, 60.0, 30.0, 30.0]);
+    let mut child_b = child_a;
+    child_b.fill = [0.1, 0.7, 0.9, 1.0];
+    let frame_a = vec![turned_layer, child_a, Instance::end_layer()];
+    let frame_b = vec![turned_layer, child_b, Instance::end_layer()];
+
+    let (mut s_fast, mut s_gen) = (Scratch::default(), Scratch::default());
+    let fast = changed(&frame_a, &frame_b, size, &mut s_fast);
+    let general = changed_general(&frame_a, &frame_b, size, &mut s_gen);
+    assert_eq!(fast, general, "fast and general diff must match for prefix/suffix-trimmed turned layer");
+    let Area::Rects(rects) = fast else {
+        panic!("expected localized Area::Rects covering rotated footprint, got {fast:?}");
+    };
+    assert!(
+        cover_check(&rects, [19, 59, 51, 91]),
+        "local bounds must be covered: {rects:?}",
+    );
+    assert!(
+        cover_check(&rects, [189, 69, 221, 101]),
+        "rotated screen bounds must be covered when layer markers trim into prefix/suffix: {rects:?}",
+    );
+
+    // Same invariant for an unchanged blurred layer trimmed into prefix and suffix (sigma = 4 -> +12 px).
+    let blurred_layer = Instance::begin_layer(
+        [20.0, 60.0, 30.0, 30.0],
+        NO_CLIP,
+        LayerSpec { blur: 4.0, ..Default::default() },
+    );
+    let blur_a = vec![blurred_layer, child_a, Instance::end_layer()];
+    let blur_b = vec![blurred_layer, child_b, Instance::end_layer()];
+    let blur_fast = changed(&blur_a, &blur_b, size, &mut s_fast);
+    let blur_gen = changed_general(&blur_a, &blur_b, size, &mut s_gen);
+    assert_eq!(blur_fast, blur_gen);
+    let Area::Rects(blur_rects) = blur_fast else {
+        panic!("expected Area::Rects covering blur halo, got {blur_fast:?}");
+    };
+    assert!(
+        cover_check(&blur_rects, [7, 47, 63, 103]),
+        "blurred halo bounds must be covered when layer markers trim into prefix/suffix: {blur_rects:?}",
+    );
+}

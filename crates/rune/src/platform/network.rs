@@ -156,16 +156,16 @@ impl NetworkGate {
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
 pub(crate) const NW_PATH_STATUS_SATISFIED: i32 = 1;
 /// Apple `nw_interface_type_other`.
-#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) const NW_INTERFACE_TYPE_OTHER: i32 = 0;
 /// Apple `nw_interface_type_wifi`.
-#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) const NW_INTERFACE_TYPE_WIFI: i32 = 1;
 /// Apple `nw_interface_type_cellular`.
-#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) const NW_INTERFACE_TYPE_CELLULAR: i32 = 2;
 /// Apple `nw_interface_type_wired`.
-#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) const NW_INTERFACE_TYPE_WIRED: i32 = 3;
 
 /// Pure classifier mapping Apple `Network.framework` `nw_path_t` properties into [`NetworkStatus`].

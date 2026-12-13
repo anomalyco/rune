@@ -78,7 +78,7 @@ pub(crate) fn kit_tone_color(kit: &Kit, tone: PortTone) -> Color {
 
 /// Builds the viewport-space repeating dot or line background grid into `buf`.
 pub(crate) fn build_grid_shape(
-    mut buf: Shape,
+    buf: Shape,
     grid: GridStyle,
     viewport: [f32; 2],
     scale: f32,

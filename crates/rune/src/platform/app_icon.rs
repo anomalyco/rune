@@ -173,6 +173,7 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = icon;
+    #[allow(unreachable_code)]
     Ok(())
 }
 

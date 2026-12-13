@@ -1,0 +1,1 @@
+- fix(macos): relaunch `.app` bundles after the quitting process exits and retires its Launch Services ASN without `open -n` to prevent duplicate Dock icons, drain `RUNE_RELAUNCH_AFTER` ASN entries on macOS handoff, clamp/block relaunches during `QuitReason::SessionEnd`, and expose `rune::spawn_relaunch()`.

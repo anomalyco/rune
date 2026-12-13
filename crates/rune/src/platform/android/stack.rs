@@ -382,9 +382,9 @@ impl PageStack {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn top_transparent(&self) -> bool {
-        self.top_page().is_some_and(AndroidPage::transparent)
-    }
+    pub(crate) fn top_transparent(&self) -> bool { self.top_page().is_some_and(AndroidPage::transparent) }
+    #[cfg(target_os = "android")]
+    pub(crate) fn top_present_mode(&self) -> Option<wgpu::PresentMode> { self.top_page().and_then(AndroidPage::present_mode) }
 
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn set_refresh_hz(&mut self, hz: f32) {

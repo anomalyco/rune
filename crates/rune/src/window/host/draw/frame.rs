@@ -122,19 +122,45 @@ impl FrameHost for WindowFrame<'_> {
                 &msg,
             );
         }
-        // The swap chain still holds a frame the compositor hasn't shown: this one draws when it
-        // has room, built from the input that came by then (`slot`). When `settle_window_frame`
-        // already claimed room (`SlotState::Ready`), `take_surface` consumes it without re-polling
-        // `WaitForSingleObject`.
+        // Win11 compositor-clock pacing gates 1 present per vblank tick BEFORE checking `slot`
+        // so skipped duplicate/mixed-refresh wakes never touch the swap-chain semaphore, while
+        // `slot` (`FRAME_LATENCY = 2`) stays active alongside it to bound GPU queue depth.
         #[cfg(target_os = "windows")]
-        if !hidden
-            && let Some(l) = self.host.win.as_mut()
-            && let Some(surface) = l.surface.as_ref()
-            && l.native.slot.take_surface(surface) == slot::Take::Later
-        {
-            l.note_settle_pace_compositor_wait(gate_now);
-            return Gate::Skip;
-        }
+        let win32_urgent_admitted = {
+            let urgent_req = !hidden && self.host.app.rt_mut().take_urgent_frame();
+            if let Some(l) = self.host.win.as_mut() {
+                if urgent_req {
+                    l.admit_urgent_frame();
+                }
+                let comp_gate = l.gate_compositor_pace(
+                    hidden || owed,
+                    self.resizing,
+                    self.from_display_tick,
+                    gate_now,
+                );
+                if comp_gate
+                    == crate::window::win32::compositor_pace::CompositorGateOutcome::Wait
+                {
+                    return Gate::Skip;
+                }
+                if !hidden
+                    && let Some(surface) = l.surface.as_ref()
+                    && l.native.slot.take_surface(surface) == slot::Take::Later
+                {
+                    l.native.compositor_pace.unclaim_frame();
+                    l.note_settle_pace_compositor_wait(gate_now);
+                    return Gate::Skip;
+                }
+                matches!(
+                    comp_gate,
+                    crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted {
+                        urgent: true
+                    }
+                )
+            } else {
+                false
+            }
+        };
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
         };
@@ -157,6 +183,7 @@ impl FrameHost for WindowFrame<'_> {
                 return Gate::Skip;
             }
         }
+        #[cfg(not(target_os = "windows"))]
         if self.host.app.rt_mut().take_urgent_frame() && !hidden {
             l.admit_urgent_frame();
         }
@@ -232,7 +259,9 @@ impl FrameHost for WindowFrame<'_> {
         } else {
             (None, false)
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let urgent_admitted = win32_urgent_admitted;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let urgent_admitted = false;
         #[cfg(target_os = "macos")]
         let shown = if !hidden && l.native.prime.presumes() {

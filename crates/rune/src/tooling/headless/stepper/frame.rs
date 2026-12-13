@@ -569,12 +569,10 @@ impl<S: 'static> HeadlessStepper<S> {
                 color: encode.color_info(plan.sink_format, srgb_blend),
                 required_usage,
             };
-            let acquired = match self
-                .gpu_sink
-                .as_mut()
-                .expect("checked gpu_sink.is_some()")
-                .acquire(&self.gpu.device, request)
-            {
+            let Some(driver) = self.gpu_sink.as_mut() else {
+                unreachable!("checked gpu_sink.is_some()");
+            };
+            let acquired = match driver.acquire(&self.gpu.device, request) {
                 Ok(frame) => frame,
                 Err(err) => {
                     self.sink_failed = true;
@@ -599,26 +597,22 @@ impl<S: 'static> HeadlessStepper<S> {
                 wgpu::Extent3d { width: self.wp, height: self.hp, depth_or_array_layers: 1 },
             );
             let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-            if let Some(driver) = self.gpu_sink.as_mut() {
-                driver.encode_hdr_frame(
-                    &self.gpu.device,
-                    &self.gpu.queue,
-                    &mut encoder,
-                    &self.target.view,
-                    &acquired,
-                );
-                if let Err(err) = driver.before_submit(&mut encoder, &acquired.request) {
-                    self.sink_failed = true;
-                    return Err(err);
-                }
+            driver.encode_hdr_frame(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &mut encoder,
+                &self.target.view,
+                &acquired,
+            );
+            if let Err(err) = driver.before_submit(&mut encoder, &acquired.request) {
+                self.sink_failed = true;
+                return Err(err);
             }
-            drop(self.gpu.queue.submit([encoder.finish()]));
-            if let Some(driver) = self.gpu_sink.as_mut() {
-                driver.submitted(&self.gpu.queue, acquired);
-                if let Err(err) = driver.finish_in_flight(&self.gpu.device) {
-                    self.sink_failed = true;
-                    return Err(err);
-                }
+            let _ = self.gpu.queue.submit([encoder.finish()]);
+            driver.submitted(&self.gpu.queue, acquired);
+            if let Err(err) = driver.finish_in_flight(&self.gpu.device) {
+                self.sink_failed = true;
+                return Err(err);
             }
         }
         self.sink_frame_index += 1;

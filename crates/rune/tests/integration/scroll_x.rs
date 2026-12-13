@@ -87,6 +87,60 @@ fn the_content_takes_its_natural_width_and_scrolls_clamped() {
 }
 
 #[test]
+fn horizontal_clamp_follows_reflow_through_a_reversal() {
+    use rune::{Direction, Spring};
+    const DT: f64 = 1.0 / 120.0;
+    fn reflow(s: &(f32, Direction), _: &mut Cx<(f32, Direction)>) -> El {
+        col().child(col().key("strip").dir(s.1).size(480.0, 80.0).padding(16.0).scroll_x()
+            .child(el().key("canvas").size(s.0, 40.0).reflow_motion(Spring::new(0.4, 0.0))))
+    }
+    for dir in [Direction::Ltr, Direction::Rtl] {
+        for start in [80.0, 176.0] {
+            let mut rt = Runtime::new((640.0, dir), reflow, (480.0, 100.0), Env::new(true, 2.0));
+            rt.set_system_reduced_motion(false);
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_to_x("strip", start));
+            rt.frame(DT);
+            let mut offset = f64::from(start);
+            assert_eq!(rt.scroll_offset_f64("strip").unwrap().0, offset);
+            for k in 0..150 {
+                // An instant stream commit still springs the explicitly reflowing canvas.
+                if matches!(k, 0 | 6 | 14) {
+                    rt.update(|s, tx| { tx.instant(); s.0 = if k == 6 { 640.0 } else { 300.0 }; });
+                }
+                let moving = rt.frame(DT);
+                let canvas = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("canvas")).unwrap();
+                let range = f64::from((16.0 + canvas.rect[2] - 480.0).max(0.0));
+                if k == 0 { assert!(range > 160.0, "must start in flight"); }
+                let max = rt.scroll_max_f64("strip").unwrap().0;
+                assert!((max - range).abs() < 0.02, "{dir:?} frame {k}: max {max}, expected {range}");
+                offset = offset.min(range);
+                let x = rt.scroll_offset_f64("strip").unwrap().0;
+                assert!((x - offset).abs() < 0.02, "{dir:?} frame {k}: offset {x}, expected {offset}");
+                if !moving && k > 14 { break; }
+            }
+            assert_eq!(rt.scroll_max_f64("strip").unwrap().0, 0.0);
+            assert!(!rt.frame(DT), "no wake after landing");
+        }
+    }
+
+    for reduced in [false, true] {
+        let mut rt = Runtime::new((640.0, Direction::Ltr), reflow, (480.0, 100.0), Env::default());
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_x("strip", 80.0));
+        rt.frame(DT);
+        rt.update(|s, tx| {
+            s.0 = 300.0;
+            if !reduced { tx.settle(); }
+        });
+        assert!(!rt.frame(DT));
+        assert_eq!(rt.scroll_offset_f64("strip").unwrap().0, 0.0);
+        assert_eq!(rt.scroll_max_f64("strip").unwrap().0, 0.0);
+    }
+}
+
+#[test]
 fn a_vertical_wheel_over_a_horizontal_only_viewport_does_not_move_it() {
     let mut rt = app(S::default());
     rt.wheel(150.0, 50.0, -50.0);

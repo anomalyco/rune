@@ -56,10 +56,7 @@ impl Renderer {
             return None;
         }
         rune_staging::track_encoder(encoder);
-        let proj_buf = match self.pose.as_deref() {
-            Some(pose) => pose.projection_buf.clone_handle(),
-            None => return None,
-        };
+        let proj_buf = self.pose.as_deref()?.projection_buf.clone_handle();
         let proj_bytes: [u8; 16] = bytemuck::cast(plan.projection);
         // Record the 16-byte pose projection uniform write plus any changed bounded chrome slots
         // directly into this frame's encoder ahead of the render pass (0 child-instance uploads).

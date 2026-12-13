@@ -95,3 +95,45 @@ fn png_disabled_returns_unsupported_errors_for_tray_and_image_decode() {
         .expect_err("cover PNG must fail without `png` feature");
     assert!(cover_err.0.contains("`png`"), "expected `png` feature hint: {cover_err}");
 }
+
+#[cfg(feature = "webp")]
+#[test]
+fn encode_webp_lossless_roundtrips_through_rune_reexport() {
+    let rgba: Vec<u8> = [
+        [255u8, 0, 128, 255],
+        [10, 20, 30, 128],
+        [0, 0, 0, 0],
+        [200, 150, 50, 0],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let webp = rune::encode_webp_lossless(2, 2, &rgba).expect("encode lossless WebP");
+    assert!(
+        webp.len() >= 16
+            && &webp[..4] == b"RIFF"
+            && &webp[8..12] == b"WEBP"
+            && &webp[12..16] == b"VP8L",
+        "expected RIFF/WEBP/VP8L lossless header"
+    );
+    let (info, format) = rune::probe_raster_with_format(&webp, rune::ImageLimits::new())
+        .expect("probe encoded lossless WebP");
+    assert_eq!(format, rune::RasterFormat::Webp);
+    assert_eq!(info.encoded_size, [2, 2]);
+    assert_eq!(info.upright_size, Some([2, 2]));
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let decoded = rune::raster_rgba_cover(&webp, 2, rune::ImageLimits::new())
+            .expect("decode encoded lossless WebP");
+        assert_eq!(decoded, rgba);
+    }
+}
+
+#[cfg(not(feature = "webp"))]
+#[test]
+fn webp_disabled_returns_feature_error_for_encode_webp_lossless() {
+    let err = rune::encode_webp_lossless(1, 1, &[255, 0, 0, 255])
+        .expect_err("encode_webp_lossless must fail without `webp` feature");
+    assert!(err.0.contains("`webp`"), "expected `webp` feature hint: {err}");
+}

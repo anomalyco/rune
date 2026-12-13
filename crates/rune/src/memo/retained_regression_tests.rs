@@ -280,8 +280,10 @@ fn scrolled_virtual_rows_anchor_does_not_jump_across_isolated_splice() {
         tx.scroll_to_y("transcript-vp", 600.0);
         false
     });
-    for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
+    for _ in 0..16 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
     }
     let y0 = find_live(&rt.elements(), "transcript-vp").unwrap().scrolled[1];
     assert!(y0 > 0.0, "expected scrolled viewport, got {y0}");

@@ -751,7 +751,7 @@ pub(crate) fn push_highlight_boxes(
         let top = (origin[1] + bb.y0 as f32 - vpad).round();
         let bot = (origin[1] + bb.y1 as f32 + vpad).round();
         let rect = [x0 - pad, top, w + 2.0 * pad, (bot - top).max(0.0)];
-        out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line(line_idx as u32));
+        out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line(line_idx as u32).as_highlight());
     }
 }
 

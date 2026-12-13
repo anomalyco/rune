@@ -537,8 +537,8 @@ fn zero_budget_and_unset_budget_preserve_expected_drop_semantics() {
     );
 }
 
-/// Acceptance check #1 (#6505): per-frame residency work (`place` + `end_frame` + `all_shown_current`
-/// + `dirty_images` + `page_gpu_handle`) is O(visible / changed), not O(library): drawing the same
+/// Acceptance check #1 (#6505): per-frame residency work (`place`, `end_frame`, `all_shown_current`,
+/// `dirty_images`, `page_gpu_handle`) is O(visible / changed), not O(library): drawing the same
 /// 24 tiles with 10,000 tracked images performs the exact same zero slot-table scans as with 100.
 #[test]
 fn per_frame_work_is_o_visible_at_10000_tracked_images() {

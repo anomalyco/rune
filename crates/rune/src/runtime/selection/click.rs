@@ -121,9 +121,21 @@ pub(in crate::runtime) fn hit(e: &crate::edit::TextEdit, l: TextFlow<'_>, x: f32
     let h = (l.height() - 1e-3).max(0.0);
     let ys = if single || x < 0.0 { (y * s).clamp(0.0, h) } else { (y * s).max(0.0) };
     let at = l.hit(x * s, ys);
-    let caret = e.model_index_nearest(at.index);
     let display_cluster = at.before.unwrap_or(at.index);
-    let cluster = at.before.map_or(caret, |b| e.model_index_nearest(b));
+    let (caret, cluster) = if e.is_secure() {
+        let caret = e.model_index_nearest(at.index);
+        (caret, at.before.map_or(caret, |b| e.model_index_nearest(b)))
+    } else {
+        let clamp = |idx: usize| e.text.floor_char_boundary(idx.min(e.text.len()));
+        if e.preedit().is_some() {
+            let map = e.display_map_cow();
+            let caret = clamp(map.display_to_model_nearest(at.index));
+            (caret, at.before.map_or(caret, |b| clamp(map.display_to_model_nearest(b))))
+        } else {
+            let caret = clamp(e.model_index_nearest(at.index));
+            (caret, at.before.map_or(caret, |b| clamp(e.model_index_nearest(b))))
+        }
+    };
     Hit { caret, side: at.side, cluster, display_cluster }
 }
 

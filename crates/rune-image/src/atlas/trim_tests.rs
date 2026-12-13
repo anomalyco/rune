@@ -852,14 +852,16 @@ fn multipage_unshown_grace_keeps_live_slots_across_pages_and_releases_on_rest_an
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn budgeted_unmanaged_multipage_grace_keeps_page1_live_and_releases_on_rest() {
-    struct ResetGuard(crate::gpu_upload::test_scope::ScopeGuard);
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
     impl Drop for ResetGuard {
         fn drop(&mut self) {
             crate::reset_residency_for_test();
         }
     }
 
-    let _guard = ResetGuard(crate::gpu_upload::test_scope::enter());
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
     crate::reset_residency_for_test();
     crate::ImageCache::set_gpu_budget(Some(crate::GpuBudget {
         resident: 64 * 1024 * 1024,

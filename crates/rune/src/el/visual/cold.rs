@@ -206,6 +206,8 @@ pub struct VisualRare {
     pub(crate) flight_fit: FlightFit,
     /// `El::matched_in_place`: a matched flight stays in its destination's paint order and layers.
     pub(crate) flight_in_place: bool,
+    /// Initial destination fill for launches from this keyed source.
+    pub(crate) launch_fill: Option<Color>,
     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
     pub(crate) hold_landing: bool,
     pub(crate) row_face: Option<&'static str>,
@@ -248,6 +250,7 @@ pub struct VisualRare {
     pub(crate) reflow_motion: bool,
     /// Paint the same clusters between the old and new wraps on this frame spring.
     pub(crate) glide_wrap: bool,
+    pub(crate) reflow_turn: Option<Box<[[crate::Spring; 2]; 2]>>,
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
     pub(crate) hairline: bool,
@@ -360,6 +363,7 @@ impl VisualRare {
             .saturating_add(grid_bytes)
             .saturating_add(opt_box_bytes(&self.dot_cycle))
             .saturating_add(opt_box_bytes(&self.offset_motion))
+            .saturating_add(opt_box_bytes(&self.reflow_turn))
             .saturating_add(opt_box_bytes(&self.scale_motion))
             .saturating_add(opt_box_bytes(&self.rotate_motion))
             .saturating_add(opt_box_bytes(&self.rotate_y_motion))
@@ -462,6 +466,7 @@ impl Empty for VisualRare {
         instant_motion: false,
         flight_fit: FlightFit::Cover,
         flight_in_place: false,
+        launch_fill: None,
         hold_landing: false,
         row_face: None,
         press_color: None,
@@ -482,6 +487,7 @@ impl Empty for VisualRare {
         motion_snaps: false,
         reflow_motion: false,
         glide_wrap: false,
+        reflow_turn: None,
         hairline: false,
         no_offset_snap: false,
         growth_card: None,

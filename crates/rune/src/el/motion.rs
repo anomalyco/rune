@@ -304,7 +304,15 @@ impl El {
     #[doc(hidden)]
     pub fn reflow_motion(mut self, anim: impl Into<Anim>) -> Self {
         self.vis.cold_mut().reflow_motion = true;
-        self.animate_layout().animated_changes().frame_motion(anim)
+        self.animate_layout().frame_motion(anim)
+    }
+
+    /// When these axis pairs change, use them for the next reflow of the frame
+    /// and offset respectively. Ordinary updates keep the fitted spring.
+    #[doc(hidden)]
+    pub fn reflow_turn(mut self, frame: [Spring; 2], offset: [Spring; 2]) -> Self {
+        self.vis.cold_mut().reflow_turn = Some(Box::new([frame, offset]));
+        self
     }
 
     fn set_motion(&mut self, s: Spring, authored_instant: bool) {
@@ -570,6 +578,11 @@ impl El {
         /// # let _ = pill;
         /// ```
         [vis_cold(flight_in_place)] matched_in_place() => true;
+        /// Start the destination's fill at `color` instead of transparent when this keyed element
+        /// is the source of [`Tx::launch`](crate::Tx::launch) or [`Tx::launch_gated`](crate::Tx::launch_gated).
+        /// The flight's spring takes it to the destination's own fill, including its alpha.
+        /// A fully transparent destination stays clear: its children may own the visible surface.
+        [vis_cold(launch_fill)] launch_fill(color: Color) => Some(color);
         /// When an animated commit changes this element's width (a side panel springing open
         /// beside a column of text), it and everything in it take the layout they land at in
         /// that frame, so text wraps once rather than on every frame of the travel, and the whole

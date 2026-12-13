@@ -41,8 +41,8 @@ fn airborne(launches: &Launches, id: NodeId) -> usize {
 fn a_launch_waits_for_its_destination_under_its_own_attempt() {
     let mut launches = Launches::default();
     assert!(!launches.pending(), "nothing asked for");
-    launches.wait(NodeId(1), "msg-2/body".into(), [4.0, 9.0], None, [0.0; 4], None, false);
-    launches.wait(NodeId(1), "msg-3".into(), [0.0; 2], None, [0.0; 4], None, false);
+    launches.wait(NodeId(1), "msg-2/body".into(), [4.0, 9.0], None, [0.0; 4], None, None, false);
+    launches.wait(NodeId(1), "msg-3".into(), [0.0; 2], None, [0.0; 4], None, None, false);
     assert!(launches.pending());
     let asked = mounts(&mut launches);
     assert_eq!(asked.len(), 2);
@@ -55,7 +55,7 @@ fn a_launch_waits_for_its_destination_under_its_own_attempt() {
 #[test]
 fn a_waiting_launch_whose_destination_never_mounts_ends_by_its_answer() {
     let mut launches = Launches::default();
-    launches.wait(NodeId(1), "nowhere".into(), [0.0; 2], None, [0.0; 4], None, false);
+    launches.wait(NodeId(1), "nowhere".into(), [0.0; 2], None, [0.0; 4], None, None, false);
     let asked = mounts(&mut launches);
     launches.miss(asked[0].0, "target_not_found", false);
     assert!(!launches.pending(), "answered, it is over rather than waiting forever");
@@ -67,7 +67,7 @@ fn a_waiting_launch_whose_destination_never_mounts_ends_by_its_answer() {
 #[test]
 fn a_launch_in_the_air_flies_at_its_own_size_until_its_flight_leaves() {
     let mut launches = Launches::default();
-    launches.wait(NodeId(1), "body".into(), [0.0; 2], None, [0.0; 4], None, false);
+    launches.wait(NodeId(1), "body".into(), [0.0; 2], None, [0.0; 4], None, None, false);
     let asked = mounts(&mut launches);
     let to = NodeId(7);
     launches.take_off(asked[0].0, flight(to));
@@ -103,7 +103,7 @@ fn a_launch_over_a_node_matched_unclipped_is_one_flight_that_stays_unclipped() {
     let mut launches = Launches::default();
     let to = NodeId(9);
     launches.unclip(to, true);
-    launches.wait(NodeId(1), "body".into(), [1.0, 2.0], None, [0.0; 4], None, false);
+    launches.wait(NodeId(1), "body".into(), [1.0, 2.0], None, [0.0; 4], None, None, false);
     let asked = mounts(&mut launches);
     launches.take_off(asked[0].0, flight(to));
     assert_eq!(airborne(&launches, to), 1, "the matched entry gives way to the launch, not beside it");
@@ -138,9 +138,9 @@ fn each_launching_input_fades_its_own_placeholder_back_in() {
 fn gated_launch_holds_live_gate_until_last_peer_lands() {
     let gate = crate::Live::new(1.0_f32);
     let mut launches = Launches::default();
-    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0; 2], None, [0.0; 4], Some(gate.clone()), false);
+    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0; 2], None, [0.0; 4], None, Some(gate.clone()), false);
     assert_eq!(gate.get(), 0.0, "gate drops to 0 on ask");
-    launches.wait(NodeId(1), "u-2/bubble".into(), [0.0; 2], None, [0.0; 4], Some(gate.clone()), false);
+    launches.wait(NodeId(1), "u-2/bubble".into(), [0.0; 2], None, [0.0; 4], None, Some(gate.clone()), false);
     let asked = mounts(&mut launches);
     let mut f1 = flight(NodeId(10));
     f1.gate = Some(gate.clone());
@@ -160,7 +160,7 @@ fn dropping_launches_releases_held_gates() {
     let gate = crate::Live::new(1.0_f32);
     {
         let mut launches = Launches::default();
-        launches.wait(NodeId(1), "u-1/bubble".into(), [0.0; 2], None, [0.0; 4], Some(gate.clone()), false);
+        launches.wait(NodeId(1), "u-1/bubble".into(), [0.0; 2], None, [0.0; 4], None, Some(gate.clone()), false);
         assert_eq!(gate.get(), 0.0);
     }
     assert_eq!(gate.get(), 1.0, "Drop releases any gate still held by a torn-down runtime");
@@ -170,7 +170,7 @@ fn dropping_launches_releases_held_gates() {
 fn peer_launch_does_not_evict_active_overlapping_placeholder() {
     let (a, b) = (NodeId(1), NodeId(2));
     let mut launches = Launches::default();
-    launches.wait(a, "u-a/bubble".into(), [0.0; 2], None, [0.0, 0.0, 100.0, 40.0], None, false);
+    launches.wait(a, "u-a/bubble".into(), [0.0; 2], None, [0.0, 0.0, 100.0, 40.0], None, None, false);
     let asked = mounts(&mut launches);
     let mut fa = flight(NodeId(10));
     fa.source = a;
@@ -184,7 +184,7 @@ fn peer_launch_does_not_evict_active_overlapping_placeholder() {
 #[test]
 fn slot_clip_unrolls_hidden_top_across_x_travel_when_y_already_landed() {
     let mut launches = Launches::default();
-    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 200.0], Some([0.0, 500.0, 400.0, 680.0]), [0.0, 500.0, 400.0, 680.0], None, false);
+    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 200.0], Some([0.0, 500.0, 400.0, 680.0]), [0.0, 500.0, 400.0, 680.0], None, None, false);
     let asked = mounts(&mut launches);
     let id = NodeId(10);
     let mut f = flight(id);
@@ -206,7 +206,7 @@ fn slot_clip_unrolls_hidden_top_across_x_travel_when_y_already_landed() {
 /// A launch at `NodeId(10)` taken off under a scroll offset of `(0, -100)`, and its scene.
 fn scrolled_launch() -> (Launches, Scene, NodeId) {
     let mut launches = Launches::default();
-    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 500.0], None, [0.0; 4], None, false);
+    launches.wait(NodeId(1), "u-1/bubble".into(), [0.0, 500.0], None, [0.0; 4], None, None, false);
     let asked = mounts(&mut launches);
     let id = NodeId(10);
     let mut f = flight(id);
@@ -391,7 +391,7 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
 /// A launch of `source`'s text to `NodeId(10)`, guarded on `receiver`, taken off at 0.
 fn received_launch(source: NodeId, receiver: NodeId) -> Launches {
     let mut launches = Launches::default();
-    launches.wait(source, "u-1/bubble".into(), [0.0; 2], None, [0.0; 4], None, false);
+    launches.wait(source, "u-1/bubble".into(), [0.0; 2], None, [0.0; 4], None, None, false);
     let asked = mounts(&mut launches);
     let mut f = flight(NodeId(10));
     f.source = source;
@@ -511,7 +511,7 @@ fn a_rapid_retarget_replaces_the_guard_and_leaves_no_stale_receiver() {
     let (source, first) = (NodeId(1), NodeId(2));
     let second = NodeId(3);
     let mut launches = received_launch(source, first);
-    launches.wait(source, "u-2/bubble".into(), [0.0; 2], None, [0.0; 4], None, false);
+    launches.wait(source, "u-2/bubble".into(), [0.0; 2], None, [0.0; 4], None, None, false);
     let asked = mounts(&mut launches);
     let mut f = flight(NodeId(11));
     f.source = source;
@@ -542,7 +542,7 @@ fn a_receiver_that_left_the_tree_or_rolled_back_drops_its_binding() {
 
     // A rolled-back launch that never took off leaves no guard behind.
     let mut launches = Launches::default();
-    launches.wait(source, "nowhere".into(), [0.0; 2], None, [0.0; 4], None, false);
+    launches.wait(source, "nowhere".into(), [0.0; 2], None, [0.0; 4], None, None, false);
     let asked = mounts(&mut launches);
     launches.miss(asked[0].0, "target_not_found", false);
     launches.update_placeholder_clearance(|_| VisibleRect::Missing, |_| false, 1.0);

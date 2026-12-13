@@ -474,7 +474,7 @@ fn read_clipboard_answers_once_even_when_empty_and_pastes_nowhere() {
     let got = rt.state.reads.pop().unwrap();
     assert_eq!((got.text(), got.html(), got.rtf()), ("a", Some("<a>a</a>"), Some("{\\rtf1 a}")));
     assert!(rt.state.field.text.is_empty() && rt.state.reads.len() == 1);
-    assert!(rt.edit.clipboard_reads.is_empty() && rt.edit.read_requests.is_empty());
+    assert!(rt.edit.clipboard_reads.is_empty() && rt.edit.clipboard_read_requests.is_empty());
 }
 
 #[test]
@@ -949,4 +949,32 @@ fn on_input_copy_covers_keyboard_and_context_menu_respects_secure_empty_and_has_
         rt.frame(0.0);
     }
     assert_eq!(rt.state.copies.len(), copies_before);
+}
+
+#[test]
+fn complete_clipboard_read_apis_keep_input_waiting_and_commit_why_input_clear() {
+    use crate::runtime::CommitWhy;
+    let mut rt = Runtime::new(0usize, |_: &usize, _| el(), (120.0, 80.0), Env::default());
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.read_clipboard(|s: &mut usize, _, _| *s += 1);
+        tx.clipboard_formats(|s: &mut usize, _, _| *s += 1);
+        tx.read_clipboard_format("text/plain", |s: &mut usize, _, _| *s += 1);
+        tx.read_primary_selection(|s: &mut usize, _, _| *s += 1);
+        tx.read_primary_selection_format("text/plain", |s: &mut usize, _, _| *s += 1);
+        tx.read_clipboard(|s: &mut usize, _, _| *s += 1);
+    });
+    let reqs = rt.take_clipboard_read_requests();
+    assert_eq!(reqs.len(), 6);
+    assert!(rt.complete_clipboard_read(reqs[0].id, crate::ClipboardContent::new("a")));
+    assert!(rt.complete_clipboard_formats(reqs[1].id, vec!["text/plain".into()]));
+    assert!(rt.complete_clipboard_format_read(reqs[2].id, Some(b"ok".to_vec())));
+    assert!(rt.complete_primary_selection_read(reqs[3].id, Some("p".into())));
+    assert!(rt.complete_clipboard_format_read(reqs[4].id, None));
+    assert!(rt.complete_clipboard_read_empty(reqs[5].id));
+    assert!(rt.has_pending_input());
+    assert!(!rt.has_input_waiting(), "clipboard read replies must not set has_input_waiting");
+    rt.frame(0.0);
+    assert_eq!(rt.state, 6);
+    assert_eq!(rt.core().commit.commit_why() & CommitWhy::INPUT, 0);
 }

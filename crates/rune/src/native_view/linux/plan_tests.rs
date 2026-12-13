@@ -459,9 +459,10 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
         );
     }
 
-    // Non-modal occluder intersecting the view -> Hidden(Occluded).
+    // Non-modal occluder intersecting a second distinct slot -> Hidden(Occluded).
+    let occluded_slot = NativeView::new();
     let occluded = make_draw(
-        &slot,
+        &occluded_slot,
         [24.0, 48.0, 320.0, 160.0],
         None,
         0.0,

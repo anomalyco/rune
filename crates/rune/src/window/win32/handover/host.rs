@@ -144,7 +144,7 @@ impl Host {
         };
         let slot = Arc::new(Mutex::new(None));
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, &w.window);
-        let (out, handle, srgb, wide_color, wide_color_blend, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.wide_color_blend, self.vsync, (w.config.width, w.config.height));
+        let (out, handle, srgb, wide_color, wide_color_blend, vsync, present_mode, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.wide_color_blend, self.vsync, self.present_mode, (w.config.width, w.config.height));
         // What the window draws, for the GPU thread's first frame of its own (`warm_frame`): each CPU
         // frame until then replaces it.
         let latest = Arc::new(Mutex::new(warm_instances(&self.app.rt().instances)));
@@ -153,7 +153,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, frame_latency, features, &instances, defer_software, direct_warp_hwnd));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, present_mode, frame_latency, features, &instances, defer_software, direct_warp_hwnd));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -299,6 +299,7 @@ impl Host {
         w.config = config;
         w.surface_ok = true;
         w.bump_swap_generation();
+        w.configure_compositor_pace(gpu.backend());
         if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
             w.surface_retries.note_software();
         }
@@ -565,6 +566,7 @@ impl Host {
         // From a hand-over: unregister waits and drop the swap chain before replacing `mode`,
         // which drops its DirectComposition `Handover`. DWM kept the window's own content, which
         // the CPU goes on drawing.
+        w.native.compositor_pace.disable();
         w.native.slot.reset();
         w.native.dxgi_present.reset();
         w.alpha = None;

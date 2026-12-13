@@ -28,6 +28,8 @@ mod fold_anchor_tests;
 #[cfg(test)]
 mod fold_byte_map_tests;
 mod gutter;
+#[cfg(test)]
+mod gutter_press_tests;
 mod highlight;
 mod source;
 #[cfg(test)]
@@ -65,7 +67,7 @@ pub use self::fold::{
 };
 #[cfg(test)]
 pub(crate) use self::gutter::{GutterCaches, gutter_caches_slot};
-pub use self::gutter::{LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
+pub use self::gutter::{GutterEvent, GutterPhase, LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
 pub use self::highlight::HighlightSpanFn;
 pub use self::source::CodeView;
 
@@ -95,6 +97,7 @@ pub struct CodeEditor {
     pub(super) wrap: bool,
     pub(super) wrap_anywhere: bool,
     pub(super) placeholder: String,
+    pub(super) gutter_line_selection: bool,
     pub(super) highlight_active_line: bool,
     pub(super) highlight_matching_brackets: bool,
     pub(super) indent: IndentStyle,
@@ -142,6 +145,7 @@ impl CodeEditor {
             wrap: false,
             wrap_anywhere: false,
             placeholder: String::new(),
+            gutter_line_selection: true,
             highlight_active_line: true,
             highlight_matching_brackets: true,
             indent: IndentStyle::default(),
@@ -176,6 +180,14 @@ impl CodeEditor {
     }
 
     impl_code_surface_builders!();
+
+    /// Selects full logical lines on primary gutter press and drag (`true` by default).
+    ///
+    /// Disable when handling gutter gestures exclusively via [`Self::on_gutter_press`].
+    pub fn gutter_line_selection(mut self, on: bool) -> Self {
+        self.gutter_line_selection = on;
+        self
+    }
 
     /// Highlights the active caret line across both the gutter and code pane (`true` by default).
     pub fn highlight_active_line(mut self, on: bool) -> Self {
