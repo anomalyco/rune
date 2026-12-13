@@ -291,6 +291,7 @@ fn run_one_drag_step<S: 'static>(
         paced_for_stats: true,
         next_tick: None,
         base_format: format,
+        damage_snapshot: None,
     };
     run_drag_frame(sync, gpu, renderer, &mut consumers, seam, size, phase, || {})
 }
@@ -837,4 +838,114 @@ fn idle_compositor_reuses_capacited_drag_ring_and_switches_exact_when_active() {
 
     sync.release_drag_resources();
     sync2.release_drag_resources();
+}
+
+#[test]
+fn drag_resize_sync_records_damage_reason_and_drag_exec_path_when_observed() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.attach_gpu(&gpu);
+    renderer.set_srgb_blend(true);
+
+    let now = crate::time::now();
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| crate::col().w_full().h_full(),
+        (240.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.wall_start = Some(now);
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+    let mut app = TypedWindowApp::for_test(rt, None);
+    let mut sync = DragResizeSync::default();
+    let mut seam = RecordingSeam { dwm_frame: Some(10), ..RecordingSeam::default() };
+
+    let gate = crate::FrameGate::new(true);
+    let seen_exec = Rc::new(RefCell::new(Vec::new()));
+    let seen_dmg = Rc::new(RefCell::new(Vec::new()));
+    let exec_cb = seen_exec.clone();
+    let dmg_cb = seen_dmg.clone();
+    let obs = crate::frame::stage::new_host_observability(
+        crate::frame::stage::WindowObservability {
+            on_frame_observation: Some(crate::frame::stage::ObservationRegistration {
+                gate,
+                hook: Box::new(move |ev| match ev {
+                    crate::FrameObservation::FastPaths(fp) => {
+                        if let Some(d) = fp.damage() {
+                            dmg_cb.borrow_mut().push(*d);
+                        }
+                    }
+                    crate::FrameObservation::Encoded(enc) => {
+                        exec_cb.borrow_mut().push((enc.exec_path(), enc.gpu_stats()));
+                    }
+                    _ => {}
+                }),
+            }),
+            ..Default::default()
+        },
+        Some("drag"),
+    );
+    let mut frame_reports = FrameReports::with_observability(
+        None,
+        obs.wants_stages(),
+        obs.observation_slot(),
+        Some("drag"),
+    );
+    let mut clock = FrameClock::new(now);
+    let mut meter = SurfaceMeter::new("drag", Default::default());
+    let mut rest = Rest::default();
+    let mut damage = Damage::default();
+    let mut trace = None;
+    let mut trace_frames = 0;
+    let mut idle = true;
+    let mut damage_snap = crate::DamageFastPathSnapshot::new().with_producer(7);
+
+    let mut consumers = DragFrameConsumers {
+        app: &mut app,
+        clock: &mut clock,
+        meter: &mut meter,
+        frame_reports: &mut frame_reports,
+        observability: Some(&obs),
+        rest: &mut rest,
+        damage: &mut damage,
+        trace: &mut trace,
+        trace_start: Some(now),
+        trace_frames: &mut trace_frames,
+        trace_limit: None,
+        frame_moving: false,
+        idle: &mut idle,
+        refresh_hz: Some(239.0),
+        paced_for_stats: true,
+        next_tick: None,
+        base_format: format,
+        damage_snapshot: Some(&mut damage_snap),
+    };
+    run_drag_frame(
+        &mut sync,
+        &gpu,
+        &mut renderer,
+        &mut consumers,
+        &mut seam,
+        (240, 160),
+        DragFramePhase::Begin,
+        || {},
+    )
+    .expect("observed drag frame");
+
+    assert_eq!(damage_snap.whole_frames, 1);
+    assert_eq!(damage_snap.whole_reasons.drag_resize, 1);
+    assert_eq!(seen_dmg.borrow().len(), 1);
+    assert_eq!(seen_dmg.borrow()[0].whole_reasons.drag_resize, 1);
+    assert_eq!(seen_exec.borrow().len(), 1);
+    assert_eq!(seen_exec.borrow()[0].0, crate::frame::stage::FrameExecPath::DragResizeSync);
+    assert_eq!(
+        seen_exec.borrow()[0].1.and_then(|s| s.whole_why),
+        Some("drag resize sync")
+    );
+    sync.release_drag_resources();
 }

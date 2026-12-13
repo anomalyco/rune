@@ -55,6 +55,7 @@ pub(super) struct DragFrameConsumers<'a> {
     pub paced_for_stats: bool,
     pub next_tick: Option<Instant>,
     pub base_format: wgpu::TextureFormat,
+    pub damage_snapshot: Option<&'a mut crate::DamageFastPathSnapshot>,
 }
 
 /// Presentation phase of one [`run_drag_frame`] pass.
@@ -206,6 +207,10 @@ fn run_drag_frame_inner<S: DragSeam>(
     let (drag, target) = sync.borrow_slot(slot_idx)?;
     drag.wait_before_d3d12(&gpu.queue, slot_release)?;
     let mut encode_stage = StageGuard::enter(FrameStage::Encode);
+    let obs_active = consumers.frame_reports.obs_fast_path_target().is_some();
+    if obs_active {
+        renderer.reset_frame_draw_stats();
+    }
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -293,15 +298,43 @@ fn run_drag_frame_inner<S: DragSeam>(
     crate::haptics::flush_live(consumers.app.rt_mut(), true);
     consumers.meter.presented();
     frame_scope.end();
+    let rt = consumers.app.rt();
+    consumers.frame_reports.set_cache_counts(rt.cache_counts());
     consumers
         .frame_reports
-        .set_cache_counts(consumers.app.rt().cache_counts());
-    crate::window::host::draw::emit_fast_paths_if_observed(
-        consumers.frame_reports,
-        encoded,
-        consumers.app.rt(),
-        Some(&*renderer),
-    );
+        .set_exec_path(crate::frame::stage::FrameExecPath::DragResizeSync);
+    consumers
+        .frame_reports
+        .set_pacing_code(crate::frame::stage::FramePacingCode::UnpacedAuth);
+    consumers
+        .frame_reports
+        .set_paint_passes(rt.last_frame_paint_passes());
+    if encoded.is_some()
+        && let Some((gate_epoch, seq)) = consumers.frame_reports.obs_fast_path_target()
+    {
+        let draw_stats = renderer.take_frame_draw_stats();
+        consumers.frame_reports.set_gpu_stats(crate::FrameGpuStats::new(
+            None,
+            draw_stats.draw_calls,
+            draw_stats.render_passes,
+            100,
+            Some("drag resize sync"),
+        ));
+        let damage_snap = consumers.damage_snapshot.as_deref_mut().map(|d| {
+            d.record_frame(100, Some("drag resize sync"));
+            *d
+        });
+        let snapshot = crate::FrameFastPaths::new(
+            gate_epoch,
+            seq,
+            rt.fast_path_remount_snapshot(),
+            Some(renderer.fast_path_upload_snapshot()),
+        )
+        .with_damage(damage_snap)
+        .with_paint_keep(Some(rt.fast_path_paint_keep_snapshot()))
+        .with_pose(Some(rt.fast_path_pose_snapshot()));
+        consumers.frame_reports.deliver_fast_paths(&snapshot);
+    }
     let _ = consumers.frame_reports.drawn_with_present(
         encoded,
         present_returned,
@@ -386,6 +419,7 @@ impl Host {
     ) -> Result<DragFrameOutcome, String> {
         let now = crate::time::now();
         self.open_trace_if_needed(now);
+        self.ensure_observed_gpu_telemetry();
         let trace_frames = self.has_trace_frames();
         let (Some(l), Some((gpu, renderer))) = (self.win.as_mut(), self.gpu.as_mut()) else {
             return Err("window or GPU missing during drag".into());
@@ -441,6 +475,7 @@ impl Host {
                 paced_for_stats,
                 next_tick,
                 base_format,
+                damage_snapshot: self.gpu_telemetry.as_deref_mut().map(|t| t.damage_mut()),
             };
             run_drag_frame(
                 &mut sync,

@@ -33,6 +33,9 @@ impl RuntimeCore {
         self.frame.cache_counts = crate::FrameCacheCounts::default();
         let (memo_hits0, memo_misses0) = self.commit.memo_counts();
         self.paint.reset_keep_frame_counts();
+        self.paint
+            .keep
+            .begin_frame_telemetry(crate::frame::stage::active());
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
             if app.has_hot_setup() {
@@ -187,26 +190,10 @@ impl RuntimeCore {
         self.frame.set_poll_capped(false);
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
-            self.run_frame_poll(
-                app,
-                &mut tx,
-                frame_had_input,
-                &mut ran,
-                &mut ran_shared,
-                &mut why,
-            );
+            self.poll_frame_staged(app, &mut tx, frame_had_input, &mut ran, &mut ran_shared, &mut why);
         }
         if !polled && app.playground().is_some_and(|p| p.polls()) {
-            let mut one = self.transaction(app);
-            let clock = self.clock;
-            if self.poll_playground(app, clock, &mut one) {
-                ran = true;
-                if !one.stays_local() {
-                    ran_shared = true;
-                }
-                why |= CommitWhy::POLL;
-            }
-            merge(&mut tx, one);
+            self.poll_playground_staged(app, &mut tx, &mut ran, &mut ran_shared, &mut why);
         }
         if self.commit.commits == 0
             && self
@@ -334,7 +321,7 @@ impl RuntimeCore {
         }
         input_stage.end();
         if app.has_poll() {
-            self.run_poll_follow_ups(
+            self.poll_follow_ups_staged(
                 app,
                 &mut tx,
                 &mut ran,
@@ -391,7 +378,7 @@ impl RuntimeCore {
                 popup_input.end();
                 if app.has_poll() && !self.frame.poll_capped() && (popup_handler_ran || tx.request_poll)
                 {
-                    self.run_poll_follow_ups(
+                    self.poll_follow_ups_staged(
                         app,
                         &mut tx,
                         &mut ran,
@@ -528,16 +515,7 @@ impl RuntimeCore {
         {
             self.frame.clear_live_check();
         }
-        let mut post_commit_stage = stage_if(
-            self.commit.commits != commits0
-                || self.commit.mounted_gen() != self.commit.commit_gen()
-                || self.edit.caret_follow
-                || self.edit.selectable.pending_move.is_seeking()
-                || defer_shift
-                || tx.cold().is_some_and(|c| c.scrolls() || c.select.is_some())
-                || self.needs_frame_interaction(),
-            FrameStage::Commit,
-        );
+        let mut post_commit_stage = stage_if(self.commit.commits != commits0, FrameStage::Commit);
         let (mount_rounds, mount_shared) = self.deliver_mounts(
             app,
             &mut tx,
@@ -745,6 +723,7 @@ impl RuntimeCore {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
         }
         self.animating = (animating && self.time_scale > 0.0) || filling;
+        self.finish_keep_frame_telemetry(self.commit.commits != commits0, paint_hits, paint_misses);
         #[cfg(debug_assertions)]
         if !self.paint.is_snapshot() {
             let clear = self.clear_color();

@@ -1,26 +1,318 @@
-//! Paint keep: copying a subtree from the last paint, as it was or shifted, and the records
-//! the next paint copies it from.
+//! Paint keep: copying a subtree from the last paint, as it was or shifted, the records
+//! the next paint copies it from, and gated zero-overhead miss-reason telemetry.
 use super::*;
+use crate::frame::stage::PaintKeepMissReason;
+
+#[cfg(debug_assertions)]
+pub(super) fn should_panic_on_mismatch(strict_check: bool, is_test: bool, env: Option<&str>) -> bool {
+    strict_check || env == Some("1") || (is_test && env != Some("0"))
+}
+
+impl PaintKeep {
+    /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
+    /// when strict mode is active. Cold path: healthy debug frames never call this, and release
+    /// builds compile it out.
+    #[cfg(debug_assertions)]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_mismatch(&mut self, shifted: bool, path: &str, differ: &[&str]) {
+        if shifted {
+            self.verify_mismatches += 1;
+        } else {
+            self.check_mismatches += 1;
+        }
+        let kind = if shifted { " (scroll)" } else { "" };
+        let joined = differ.join(", ");
+        eprintln!(
+            "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
+        );
+        #[cfg(test)]
+        let allowed = self.allow_check_mismatch;
+        #[cfg(not(test))]
+        let allowed = false;
+        if !allowed {
+            static STRICT_ENV: std::sync::OnceLock<Option<Box<str>>> = std::sync::OnceLock::new();
+            let env = STRICT_ENV
+                .get_or_init(|| rune_core::env::var("RUNE_PAINT_KEEP_STRICT").map(String::into_boxed_str))
+                .as_deref();
+            if should_panic_on_mismatch(self.strict_check, cfg!(test), env) {
+                panic!("rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)");
+            }
+        }
+    }
+
+    /// Resets per-frame paint-keep telemetry state and latches whether `FrameGate` is active.
+    #[inline]
+    pub(in crate::runtime) fn begin_frame_telemetry(&mut self, track_reasons: bool) {
+        self.track_reasons = track_reasons;
+        self.frame_paint_passes = 0;
+        self.frame_retry_passes = 0;
+        self.frame_unshifted_hits = 0;
+        self.frame_exec_path = crate::frame::stage::FrameExecPath::Unknown;
+        self.global_miss_reason = None;
+        if !track_reasons && !self.node_miss_reasons.is_empty() {
+            self.node_miss_reasons.clear();
+            self.node_miss_reasons.shrink_to_fit();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn bump_miss_reason(&mut self, reason: PaintKeepMissReason) {
+        let idx = reason as usize;
+        self.stats.miss_reasons[idx] = self.stats.miss_reasons[idx].saturating_add(1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bump_miss_reason_n(&mut self, reason: PaintKeepMissReason, count: usize) {
+        let idx = reason as usize;
+        self.stats.miss_reasons[idx] = self.stats.miss_reasons[idx].saturating_add(count as u64);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn classify_unfit_node(n: &Node) -> PaintKeepMissReason {
+    if n.vis.has_surface()
+        || n.vis.pixels.is_some()
+        || n.vis.cold.get().is_some_and(|vc| vc.web_image.is_some())
+    {
+        return PaintKeepMissReason::ImageOrMedia;
+    }
+    if n.vis_flags.cache()
+        || n.vis_flags.raise()
+        || n.scroll_edges.fade_style.has_blur()
+        || n.vis.cold.get().is_some_and(|vc| {
+            vc.backdrop_blur > 0.0
+                || vc.effect.is_some()
+                || vc.shader.is_some()
+                || vc.mask.is_some()
+                || vc.motion_blur.is_some()
+                || vc.alpha_cast != 0
+        })
+        || n.cold.get().is_some_and(|c| {
+            c.material.is_some() || c.native_view.is_some() || c.retained_layer.is_some()
+        })
+    {
+        return PaintKeepMissReason::EffectOrLayer;
+    }
+    if n.vis.cold.get().is_some_and(|vc| vc.clip_in_scroll || vc.clip_fade_while_moving) {
+        return PaintKeepMissReason::ClipChanged;
+    }
+    if n.static_scale != 1.0 || n.scale_track() {
+        return PaintKeepMissReason::OpacityOrTransform;
+    }
+    if n.input.is_some() || n.ime_cursor() || n.text().is_some() {
+        return PaintKeepMissReason::TextOrSelection;
+    }
+    if n.growth.is_some()
+        || n.cold.get().is_some_and(|c| c.looping.is_some() || c.matched.is_some())
+    {
+        return PaintKeepMissReason::MotionActive;
+    }
+    if n.cold.get().is_some_and(|c| c.scroll.is_some() || c.scroll_axes.x() || c.sticky.is_some()) {
+        return PaintKeepMissReason::ScrollShiftBlocked;
+    }
+    PaintKeepMissReason::Other
+}
 
 impl RuntimeCore {
+    /// Cold-path miss classifier invoked from `keep_begin` strictly when `track_reasons` is true
+    /// and global paint-keep is off (`!recording` or `!on`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_keep_begin_off(
+        &mut self,
+        n: usize,
+        flying: bool,
+        prev_key: Option<u64>,
+        key: Option<u64>,
+        retry_stamp_ok: bool,
+        recording: bool,
+    ) {
+        let k = &mut self.paint.keep;
+        let reason = if k.prev.is_empty() {
+            PaintKeepMissReason::FirstPaint
+        } else if flying || !self.motion.flights().is_empty() {
+            PaintKeepMissReason::MotionActive
+        } else if !retry_stamp_ok {
+            PaintKeepMissReason::CacheEvicted
+        } else if prev_key.is_some() && key != prev_key {
+            PaintKeepMissReason::StyleChanged
+        } else {
+            PaintKeepMissReason::Other
+        };
+        k.global_miss_reason = Some(reason);
+        if !recording {
+            k.bump_miss_reason_n(reason, n);
+        }
+    }
+
+    /// Cold-path per-node miss classifier invoked from `keep_begin` strictly when `track_reasons`
+    /// is true and `k.on` is true. Classifies every node whose `SCAN_CLEAN` bit is clear.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_keep_begin_node_reasons(
+        &mut self,
+        n: usize,
+        same_topo: bool,
+        evicted_pages: u64,
+    ) {
+        let k = &mut self.paint.keep;
+        k.global_miss_reason = None;
+        k.node_miss_reasons.clear();
+        k.node_miss_reasons.resize(n, PaintKeepMissReason::Other as u8);
+        for i in 0..n {
+            let flags = k.scan_flags[i];
+            if (flags & SCAN_CLEAN) != 0 {
+                continue;
+            }
+            let node = &self.tree.nodes[i];
+            let o = if same_topo { i as u32 } else { k.old[i] };
+            let reason = if o == NONE {
+                PaintKeepMissReason::FirstPaint
+            } else if (flags & SCAN_MOVED) != 0 {
+                PaintKeepMissReason::MotionActive
+            } else if (flags & SCAN_LIFTED_EXCL) != 0 {
+                PaintKeepMissReason::EffectOrLayer
+            } else if (flags & SCAN_RANGED) != 0 {
+                PaintKeepMissReason::TextOrSelection
+            } else if (flags & SCAN_KEEP) == 0 {
+                classify_unfit_node(node)
+            } else {
+                let r = &k.prev[o as usize];
+                let parent = node.parent();
+                let up = parent.map_or(0, |p| (i - p) as u32);
+                let topo_ok = if same_topo {
+                    r.up == up && r.end - o == k.end[i] - i as u32
+                } else {
+                    r.end - o == k.end[i] - i as u32
+                        && parent.map_or(r.up == 0, |p| {
+                            let po = k.old[p];
+                            po != NONE && r.up > 0 && o >= r.up && o - r.up == po
+                        })
+                };
+                if !topo_ok || r.epoch != node.epoch {
+                    PaintKeepMissReason::TreeChanged
+                } else if pages::rec_touches_mask(
+                    r,
+                    &k.prev_rec_extras,
+                    &k.prev_pages,
+                    evicted_pages,
+                ) {
+                    PaintKeepMissReason::CacheEvicted
+                } else if r.own != k.own_at[i] {
+                    let layout_moved = k.drawn.get(o as usize).zip(self.scene.presented(node.id)).is_some_and(
+                        |(&prev_r, p)| {
+                            (prev_r[2] - p.rect.w).abs() > 1e-3
+                                || (prev_r[3] - p.rect.h).abs() > 1e-3
+                                || (prev_r[0] - p.rect.x).abs() > 1e-3
+                                || (prev_r[1] - p.rect.y).abs() > 1e-3
+                        },
+                    );
+                    if layout_moved {
+                        PaintKeepMissReason::LayoutChanged
+                    } else if node.text().is_some() || node.input.is_some() {
+                        PaintKeepMissReason::TextOrSelection
+                    } else if node.vis.pixels.is_some() || node.vis.has_surface() {
+                        PaintKeepMissReason::ImageOrMedia
+                    } else {
+                        PaintKeepMissReason::StyleChanged
+                    }
+                } else {
+                    PaintKeepMissReason::ParentDirty
+                }
+            };
+            k.node_miss_reasons[i] = reason as u8;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn classify_shift_plan_miss(
+        &self,
+        o: usize,
+        pinh: &Inh,
+        pinh_clips: ([f32; 4], [f32; 4]),
+        inh_base: u64,
+    ) -> PaintKeepMissReason {
+        let k = &self.paint.keep;
+        let prev_sr = &k.prev_shift[o];
+        if prev_sr.inh_base != inh_base {
+            return PaintKeepMissReason::OpacityOrTransform;
+        }
+        let prev_clips = k.prev_inh_clips_of(&k.inh[o]);
+        if prev_clips != pinh_clips {
+            return PaintKeepMissReason::ClipChanged;
+        }
+        let s = self.env.scale;
+        let ddx_px = (pinh.dx - prev_sr.origin[0]) * s;
+        let ddy_px = (pinh.dy - prev_sr.origin[1]) * s;
+        if (ddx_px - ddx_px.round()).abs() > 1e-3 || (ddy_px - ddy_px.round()).abs() > 1e-3 {
+            return PaintKeepMissReason::SubpixelShift;
+        }
+        PaintKeepMissReason::ScrollShiftBlocked
+    }
+
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
     /// paint, and returns how many nodes it holds.
     pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
-        if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep { return None; }
+        if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep {
+            if self.paint.keep.track_reasons && self.paint.keep.recording {
+                let reason = if self.paint.keep.in_lifted {
+                    PaintKeepMissReason::EffectOrLayer
+                } else {
+                    classify_unfit_node(&self.tree.nodes[i])
+                };
+                self.paint.keep.bump_miss_reason(reason);
+            }
+            return None;
+        }
         let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.paint.pixel_snap, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pinh_clips, pcold_buf);
         self.paint.keep.recs[i].inh = inh;
         let sr = &mut self.paint.keep.shift[i];
         sr.inh_base = inh_base;
         sr.origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
         let atlas_stamp = self.keep_atlas_stamp();
-        if self.paint.keep.on && self.paint.keep.atlas_stamp != atlas_stamp { self.paint.keep.on = false; }
+        if self.paint.keep.on && self.paint.keep.atlas_stamp != atlas_stamp {
+            self.paint.keep.on = false;
+            if self.paint.keep.track_reasons {
+                self.paint.keep.global_miss_reason = Some(PaintKeepMissReason::CacheEvicted);
+            }
+        }
         let k = &self.paint.keep;
-        if !k.on || !k.scan_flag(i, SCAN_CLEAN) { return None; }
+        if !k.on || !k.scan_flag(i, SCAN_CLEAN) {
+            if k.track_reasons {
+                let reason = if !k.on {
+                    k.global_miss_reason.unwrap_or(PaintKeepMissReason::Other)
+                } else {
+                    k.node_miss_reasons
+                        .get(i)
+                        .and_then(|&v| PaintKeepMissReason::ALL.get(usize::from(v)).copied())
+                        .unwrap_or(PaintKeepMissReason::Other)
+                };
+                self.paint.keep.bump_miss_reason(reason);
+            }
+            return None;
+        }
         let o = k.old[i] as usize;
         let r = k.prev[o];
         let end = k.end[i] as usize;
-        if !r.keep || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot) { return None; }
+        if !r.keep || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot) {
+            if self.paint.keep.track_reasons {
+                let reason = if !self.retained_keep_slot_matches(r.capture_slot) {
+                    PaintKeepMissReason::EffectOrLayer
+                } else if r.end as usize - o != end - i {
+                    PaintKeepMissReason::TreeChanged
+                } else {
+                    PaintKeepMissReason::Other
+                };
+                self.paint.keep.bump_miss_reason(reason);
+            }
+            return None;
+        }
         #[cfg(debug_assertions)]
         let force_copy = k.force_copy;
         // Inside a scaled layer: in-place copy requires a settled, steady, still layer; shifted
@@ -32,6 +324,9 @@ impl RuntimeCore {
                 && (pinh.scale_motion != ScaleMotion::Still
                     || !self.paint.pixel_snap.layer_steady(layer))
             {
+                if self.paint.keep.track_reasons {
+                    self.paint.keep.bump_miss_reason(PaintKeepMissReason::MotionActive);
+                }
                 return None;
             }
             if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
@@ -45,17 +340,34 @@ impl RuntimeCore {
                     (ry - ry.round()).abs() >= 1.0 / 256.0
                 };
                 if !self.text.draws_outline_glides() || !(subpx_x || subpx_y) || pcold.rigid_corr != [0.0; 2] {
+                    if self.paint.keep.track_reasons {
+                        self.paint.keep.bump_miss_reason(PaintKeepMissReason::SubpixelShift);
+                    }
                     return None;
                 }
             }
             None
         } else {
-            Some(shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base)?)
+            match shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base) {
+                Some(p) => Some(p),
+                None => {
+                    if self.paint.keep.track_reasons {
+                        let reason = self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base);
+                        self.paint.keep.bump_miss_reason(reason);
+                    }
+                    return None;
+                }
+            }
         };
         if r.capture_slot != 0 {
             let sr = self.paint.keep.prev_shift[o];
             let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
-            if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) { return None; }
+            if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) {
+                if self.paint.keep.track_reasons {
+                    self.paint.keep.bump_miss_reason(PaintKeepMissReason::EffectOrLayer);
+                }
+                return None;
+            }
         }
         let r_imgs = r.images(&self.paint.keep.prev_rec_extras);
         let needs_images = r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible);
@@ -63,6 +375,9 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         if !force_copy {
             if needs_images && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
+                if self.paint.keep.track_reasons {
+                    self.paint.keep.bump_miss_reason(PaintKeepMissReason::ImageOrMedia);
+                }
                 return None;
             }
             // Checked as one: what it holds paints as it does, inside it.
@@ -74,11 +389,16 @@ impl RuntimeCore {
                 self.paint.keep.kept += end - i;
                 if plan.is_none() {
                     self.paint.keep.unshifted_kept += end - i;
+                    self.paint.keep.frame_unshifted_hits =
+                        self.paint.keep.frame_unshifted_hits.saturating_add((end - i) as u64);
                 }
             }
             return None;
         }
         if needs_images && !self.images.hold_all(&self.paint.keep.prev_images[imgs]) {
+            if self.paint.keep.track_reasons {
+                self.paint.keep.bump_miss_reason(PaintKeepMissReason::ImageOrMedia);
+            }
             return None;
         }
         if (self.paint.keep.prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0
@@ -213,6 +533,7 @@ impl RuntimeCore {
             );
         }
         k.unshifted_kept += len;
+        k.frame_unshifted_hits = k.frame_unshifted_hits.saturating_add(len as u64);
         self.finish_kept_copy(i, o, len, r.inst[0], bases[0], Some([0.0, 0.0]));
     }
 }

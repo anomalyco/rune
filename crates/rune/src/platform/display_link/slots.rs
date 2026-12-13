@@ -273,8 +273,10 @@ impl DisplayLink {
     ) -> (Opportunity, bool) {
         self.last_claim = None;
         let was_coasting = !self.core.paced();
+        let had_slot_retry = slot_retry.is_some();
         if !self.start() {
             let _ = self.core.take_urgent();
+            self.stats.record_claim(Opportunity::Now, None, had_slot_retry);
             return (Opportunity::Now, false);
         }
         let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
@@ -303,6 +305,7 @@ impl DisplayLink {
             }
             None => self.core.claim_with_skip(tick, stale_tick, now),
         };
+        self.stats.record_claim(opportunity, skip, had_slot_retry);
         if opportunity.target().is_some() {
             self.last_claim = Some((rollback, consumed));
         }
@@ -310,8 +313,6 @@ impl DisplayLink {
         if let Some(reason) = skip {
             crate::frame::live_log::pacing_skip(reason);
         }
-        #[cfg(not(feature = "frame-profile"))]
-        let _ = skip;
         self.sync_promotion(now);
         let rebuild_link = self.observe_promotion_watchdog(now, raw_target, raw_fired, consumed);
         (opportunity, rebuild_link)
@@ -325,6 +326,7 @@ impl DisplayLink {
             if let Some((seq, prev)) = consumed {
                 self.callback.unconsume(seq, prev);
             }
+            self.stats.record_unclaim();
         }
     }
 

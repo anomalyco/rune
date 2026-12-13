@@ -223,6 +223,15 @@ pub(in crate::runtime) struct PaintKeep {
     /// Per-frame paint-keep reuse counts (reset each frame step, populated on `keep_end`).
     pub(in crate::runtime) frame_hits: u32,
     pub(in crate::runtime) frame_misses: u32,
+    /// Latched from `frame::stage::active()` at frame start; miss-reason tracking is zero-cost when false.
+    pub(in crate::runtime) track_reasons: bool,
+    pub(in crate::runtime) frame_paint_passes: u8,
+    pub(in crate::runtime) frame_retry_passes: u8,
+    pub(in crate::runtime) frame_unshifted_hits: u64,
+    pub(in crate::runtime) frame_exec_path: crate::frame::stage::FrameExecPath,
+    pub(in crate::runtime) stats: crate::frame::stage::PaintKeepFastPathSnapshot,
+    global_miss_reason: Option<crate::frame::stage::PaintKeepMissReason>,
+    node_miss_reasons: Vec<u8>,
     why: [usize; 6],
     /// The next paint paints everything (the raster check's fresh paint).
     pub(in crate::runtime) off_once: bool,
@@ -238,11 +247,6 @@ pub(in crate::runtime) struct PaintKeep {
     /// Debug builds: panic on any self-check mismatch for this runtime (`Runtime::set_paint_keep_strict`).
     #[cfg(debug_assertions)]
     pub(in crate::runtime) strict_check: bool,
-}
-
-#[cfg(debug_assertions)]
-fn should_panic_on_mismatch(strict_check: bool, is_test: bool, env: Option<&str>) -> bool {
-    strict_check || env == Some("1") || (is_test && env != Some("0"))
 }
 
 /// Previous paint frame's swapped hit and geometry slices kept by [`PaintKeep`].
@@ -306,35 +310,6 @@ impl PaintKeep {
         }
     }
 
-    /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
-    /// when strict mode is active. Cold path: healthy debug frames never call this, and release
-    /// builds compile it out.
-    #[cfg(debug_assertions)]
-    #[cold]
-    #[inline(never)]
-    pub(super) fn record_mismatch(&mut self, shifted: bool, path: &str, differ: &[&str]) {
-        if shifted {
-            self.verify_mismatches += 1;
-        } else {
-            self.check_mismatches += 1;
-        }
-        let kind = if shifted { " (scroll)" } else { "" };
-        let joined = differ.join(", ");
-        eprintln!(
-            "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
-        );
-        #[cfg(test)]
-        let allowed = self.allow_check_mismatch;
-        #[cfg(not(test))]
-        let allowed = false;
-        if !allowed {
-            static STRICT_ENV: std::sync::OnceLock<Option<Box<str>>> = std::sync::OnceLock::new();
-            let env = STRICT_ENV.get_or_init(|| rune_core::env::var("RUNE_PAINT_KEEP_STRICT").map(String::into_boxed_str)).as_deref();
-            if should_panic_on_mismatch(self.strict_check, cfg!(test), env) {
-                panic!("rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)");
-            }
-        }
-    }
 }
 
 fn disabled() -> bool {
@@ -450,6 +425,10 @@ impl RuntimeCore {
     /// of its subtrees are as last paint left them.
     pub(in crate::runtime) fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
         let retry_pass = std::mem::take(&mut self.paint.keep.in_retry);
+        self.paint.keep.frame_paint_passes = self.paint.keep.frame_paint_passes.saturating_add(1);
+        if retry_pass {
+            self.paint.keep.frame_retry_passes = self.paint.keep.frame_retry_passes.saturating_add(1);
+        }
         let second = !retry_pass && self.paint.keep.painted == self.paint.keep.frame;
         self.paint.keep.painted = self.paint.keep.frame;
         // Flying flights still paint out of order dynamically; `.raise()` and lifted anchors are
@@ -494,7 +473,9 @@ impl RuntimeCore {
                     && r.drop_hits(ex)[1] as usize <= k.drop.len()
             }
         });
-        k.on = key.is_some() && key == k.key && !second && retry_stamp_ok && !std::mem::take(&mut k.off_once) && prev_hits_ok;
+        let prev_key = k.key;
+        let was_off_once = std::mem::take(&mut k.off_once);
+        k.on = key.is_some() && key == prev_key && !second && retry_stamp_ok && !was_off_once && prev_hits_ok;
         (k.key, k.vp) = (key, vp);
         let n = self.tree.nodes.len();
         #[cfg(debug_assertions)] {
@@ -506,6 +487,10 @@ impl RuntimeCore {
             return;
         }
         if !k.recording {
+            if k.track_reasons {
+                self.record_keep_begin_off(n, flying, prev_key, key, retry_stamp_ok, false);
+            }
+            let k = &mut self.paint.keep;
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;
             return;
@@ -548,6 +533,10 @@ impl RuntimeCore {
         scan::fill_fits(self);
         let k = &mut self.paint.keep;
         if !k.on {
+            if k.track_reasons {
+                self.record_keep_begin_off(n, flying, prev_key, key, retry_stamp_ok, true);
+            }
+            let k = &mut self.paint.keep;
             scan::sync_focus_stamp(k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;
             return;
@@ -648,6 +637,9 @@ impl RuntimeCore {
                 }
             }
         }
+        if self.paint.keep.track_reasons {
+            self.record_keep_begin_node_reasons(n, same_topo, evicted_pages);
+        }
     }
 
     #[inline]
@@ -719,6 +711,8 @@ impl RuntimeCore {
 
 mod close;
 mod copy;
+#[cfg(test)]
+use copy::should_panic_on_mismatch;
 mod pages;
 #[path = "cycle.rs"]
 pub(super) mod cycle;

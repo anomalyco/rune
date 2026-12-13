@@ -311,6 +311,165 @@ impl RuntimeCore {
         self.frame.cache_counts
     }
 
+    /// Cumulative paint-keep reuse, build-path, and gated miss-reason totals tagged with this
+    /// runtime's internal producer identity.
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn fast_path_paint_keep_snapshot(&self) -> crate::frame::stage::PaintKeepFastPathSnapshot {
+        self.paint
+            .keep
+            .stats
+            .with_producer(self.host.companion.runtime_id())
+    }
+
+    /// Cumulative GPU pose-only scroll telemetry tagged with this runtime's internal producer identity.
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn fast_path_pose_snapshot(&self) -> crate::frame::stage::PoseFastPathSnapshot {
+        crate::frame::stage::PoseFastPathSnapshot::new(
+            self.host.companion.runtime_id(),
+            self.present_pose_telemetry(),
+        )
+    }
+
+    /// Canonical execution path recorded by the latest runtime frame step.
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_frame_exec_path(&self) -> crate::frame::stage::FrameExecPath {
+        self.paint.keep.frame_exec_path
+    }
+
+    /// Number of paint passes (`build()`) executed by the latest runtime frame step (`0` on idle
+    /// paint skips and shape splices, `1` on normal builds, `2+` on double builds or retries).
+    #[cfg_attr(not(any(test, not(target_arch = "wasm32"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_frame_paint_passes(&self) -> u8 {
+        self.paint.keep.frame_paint_passes
+    }
+
+    /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
+    pub(super) fn poll_frame_staged(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        frame_had_input: bool,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+    ) {
+        let _poll = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Poll);
+        self.run_frame_poll(app, tx, frame_had_input, ran, ran_shared, why);
+    }
+
+    /// Brackets `FrameStage::Poll` around the playground `poll()` pass.
+    pub(super) fn poll_playground_staged(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+    ) {
+        let _poll = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Poll);
+        let mut one = self.transaction(app);
+        let clock = self.clock;
+        if self.poll_playground(app, clock, &mut one) {
+            *ran = true;
+            if !one.stays_local() {
+                *ran_shared = true;
+            }
+            *why |= CommitWhy::POLL;
+        }
+        merge(tx, one);
+    }
+
+    /// Brackets `FrameStage::Poll` around follow-up app `poll()` rounds when a follow-up poll is due.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn poll_follow_ups_staged(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        ran_layout: &mut bool,
+        why: &mut u16,
+        pointer_hover: &mut bool,
+        handler_ran: &mut bool,
+        frame_had_input: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) {
+        let _poll = if !self.commit.panic.caught_in_frame() && (*handler_ran || tx.request_poll) {
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Poll)
+        } else {
+            crate::frame::stage::StageGuard::default()
+        };
+        self.run_poll_follow_ups(
+            app,
+            tx,
+            ran,
+            ran_shared,
+            ran_layout,
+            why,
+            pointer_hover,
+            handler_ran,
+            frame_had_input,
+            #[cfg(debug_assertions)]
+            ran_other,
+        );
+    }
+
+    /// Updates cumulative `PaintKeepFastPathSnapshot` totals and classifies this frame's execution
+    /// path once `step_motion` and `cache_counts` have finalized.
+    pub(super) fn finish_keep_frame_telemetry(
+        &mut self,
+        committed: bool,
+        paint_hits: u32,
+        paint_misses: u32,
+    ) {
+        let passes = self.paint.keep.frame_paint_passes;
+        let retries = self.paint.keep.frame_retry_passes;
+        let hits = u64::from(paint_hits);
+        let misses = u64::from(paint_misses);
+        let unshifted = if passes == 0 {
+            hits
+        } else {
+            self.paint.keep.frame_unshifted_hits.min(hits)
+        };
+        let shifted = hits.saturating_sub(unshifted);
+        let shape_spliced = passes == 0
+            && paint_hits == 0
+            && !self.tree.nodes.is_empty()
+            && self.paint.fast.idle_stamp.is_some()
+            && self.motion.anim_sources() == 0;
+        let k = &mut self.paint.keep;
+        k.stats.hits = k.stats.hits.saturating_add(hits);
+        k.stats.unshifted_hits = k.stats.unshifted_hits.saturating_add(unshifted);
+        k.stats.shifted_hits = k.stats.shifted_hits.saturating_add(shifted);
+        k.stats.misses = k.stats.misses.saturating_add(misses);
+        if passes == 0 {
+            if shape_spliced {
+                k.stats.shape_spliced_frames = k.stats.shape_spliced_frames.saturating_add(1);
+                k.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
+            } else {
+                k.stats.idle_skipped_frames = k.stats.idle_skipped_frames.saturating_add(1);
+                k.frame_exec_path = crate::frame::stage::FrameExecPath::IdlePaintSkip;
+            }
+        } else {
+            k.stats.frames_built = k.stats.frames_built.saturating_add(1);
+            if retries > 0 {
+                k.stats.retained_retry_frames = k.stats.retained_retry_frames.saturating_add(1);
+                k.frame_exec_path = crate::frame::stage::FrameExecPath::RetainedRetry;
+            } else if passes > 1 {
+                k.stats.double_build_frames = k.stats.double_build_frames.saturating_add(1);
+                k.frame_exec_path = crate::frame::stage::FrameExecPath::DoubleBuildShape;
+            } else if committed {
+                k.frame_exec_path = crate::frame::stage::FrameExecPath::Commit;
+            } else {
+                k.frame_exec_path = crate::frame::stage::FrameExecPath::PaintKeep;
+            }
+        }
+    }
+
     /// Carries out a deferred `Tx::cancel_pointer` once its calling handler or poll has
     /// returned: ends pointer capture/hover without re-entrancy and delivers the cancelled
     /// `Phase::Up` drag and hover-leave actions in this same frame. Returns whether a held
