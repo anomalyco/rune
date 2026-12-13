@@ -214,6 +214,12 @@ fn probe_retry_stops_immediately_on_access_denied_and_service_unavailable() {
         combine_sandboxed_probe(ProbeOutcome::ServiceUnavailable, ProbeOutcome::Transient),
         ProbeOutcome::Transient
     );
+
+    // FDO owner changes must be ignored whenever portal is active or explicitly denied access.
+    assert!(!should_ignore_fdo_owner(false, false));
+    assert!(should_ignore_fdo_owner(true, false));
+    assert!(should_ignore_fdo_owner(false, true));
+    assert!(should_ignore_fdo_owner(true, true));
 }
 
 #[test]

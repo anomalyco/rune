@@ -65,16 +65,29 @@ async fn connect_fdo(
     Ok((proxy, signals, Caps::from_list(&caps)))
 }
 
-pub(super) async fn probe_fdo(conn: &Connection) -> (ActiveBackend, ProbeOutcome) {
+pub(super) struct ProbeResult {
+    pub(super) active: ActiveBackend,
+    pub(super) outcome: ProbeOutcome,
+    pub(super) portal_denied: bool,
+}
+
+pub(super) async fn probe_fdo(conn: &Connection) -> ProbeResult {
     match timeout(PROBE_TIMEOUT, Box::pin(connect_fdo(conn))).await {
-        Some(Ok((proxy, signals, caps))) => (
-            ActiveBackend::Fdo { proxy, signals, caps, shown: FdoShown::new() },
-            ProbeOutcome::Ready,
-        ),
-        Some(Err(err)) => {
-            (ActiveBackend::None, ProbeOutcome::from_error_kind(classify_zbus_error(&err)))
-        }
-        None => (ActiveBackend::None, ProbeOutcome::Transient),
+        Some(Ok((proxy, signals, caps))) => ProbeResult {
+            active: ActiveBackend::Fdo { proxy, signals, caps, shown: FdoShown::new() },
+            outcome: ProbeOutcome::Ready,
+            portal_denied: false,
+        },
+        Some(Err(err)) => ProbeResult {
+            active: ActiveBackend::None,
+            outcome: ProbeOutcome::from_error_kind(classify_zbus_error(&err)),
+            portal_denied: false,
+        },
+        None => ProbeResult {
+            active: ActiveBackend::None,
+            outcome: ProbeOutcome::Transient,
+            portal_denied: false,
+        },
     }
 }
 
@@ -82,25 +95,30 @@ pub(super) async fn probe_backend(
     conn: &Connection,
     sandboxed: bool,
     portal_shown: Option<PortalShown>,
-) -> (ActiveBackend, ProbeOutcome) {
+) -> ProbeResult {
     let mut portal_outcome = None;
     if sandboxed {
         match timeout(PROBE_TIMEOUT, Box::pin(connect_portal(conn))).await {
             Some(Ok((proxy, signals, version))) => {
-                return (
-                    ActiveBackend::Portal {
+                return ProbeResult {
+                    active: ActiveBackend::Portal {
                         proxy,
                         signals,
                         version,
                         shown: portal_shown.unwrap_or_else(PortalShown::new),
                     },
-                    ProbeOutcome::Ready,
-                );
+                    outcome: ProbeOutcome::Ready,
+                    portal_denied: false,
+                };
             }
             Some(Err(err)) => {
                 let kind = classify_zbus_error(&err);
                 if portal_probe_fallback(kind) == PortalProbeFallback::ReportDenied {
-                    return (ActiveBackend::None, ProbeOutcome::Denied);
+                    return ProbeResult {
+                        active: ActiveBackend::None,
+                        outcome: ProbeOutcome::Denied,
+                        portal_denied: true,
+                    };
                 }
                 portal_outcome = Some(ProbeOutcome::from_error_kind(kind));
             }
@@ -109,17 +127,21 @@ pub(super) async fn probe_backend(
             }
         }
     }
-    let (active, fdo_outcome) = probe_fdo(conn).await;
-    let outcome = match portal_outcome {
-        Some(portal) => combine_sandboxed_probe(portal, fdo_outcome),
-        None => fdo_outcome,
-    };
-    (active, outcome)
+    let mut result = probe_fdo(conn).await;
+    if let Some(portal) = portal_outcome {
+        result.outcome = combine_sandboxed_probe(portal, result.outcome);
+    }
+    result
 }
 
-fn apply_rpc_error(active: &mut ActiveBackend, kind: DbusErrorKind) {
+fn apply_rpc_error(active: &mut ActiveBackend, portal_denied: &mut bool, kind: DbusErrorKind) {
     match kind {
-        DbusErrorKind::AccessDenied => publish_status(BackendStatus::Denied),
+        DbusErrorKind::AccessDenied => {
+            if matches!(active, ActiveBackend::Portal { .. }) {
+                *portal_denied = true;
+            }
+            publish_status(BackendStatus::Denied);
+        }
         DbusErrorKind::ServiceUnavailable => {
             *active = ActiveBackend::None;
             publish_status(BackendStatus::Unavailable);
@@ -128,7 +150,7 @@ fn apply_rpc_error(active: &mut ActiveBackend, kind: DbusErrorKind) {
     }
 }
 
-pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
+pub(super) async fn handle_post(active: &mut ActiveBackend, portal_denied: &mut bool, post: Post) {
     let outcome = match active {
         ActiveBackend::None => return,
         ActiveBackend::Portal { proxy, version, shown, .. } => {
@@ -192,13 +214,22 @@ pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
         }
     };
     match outcome {
-        Some(Ok(())) => publish_status(BackendStatus::Ready),
-        Some(Err(kind)) => apply_rpc_error(active, kind),
+        Some(Ok(())) => {
+            if matches!(active, ActiveBackend::Portal { .. }) {
+                *portal_denied = false;
+            }
+            publish_status(BackendStatus::Ready);
+        }
+        Some(Err(kind)) => apply_rpc_error(active, portal_denied, kind),
         None => {}
     }
 }
 
-pub(super) async fn handle_remove(active: &mut ActiveBackend, ids: Vec<String>) {
+pub(super) async fn handle_remove(
+    active: &mut ActiveBackend,
+    portal_denied: &mut bool,
+    ids: Vec<String>,
+) {
     let mut rpc_err = None;
     match active {
         ActiveBackend::None => return,
@@ -238,11 +269,15 @@ pub(super) async fn handle_remove(active: &mut ActiveBackend, ids: Vec<String>) 
         }
     }
     if let Some(kind) = rpc_err {
-        apply_rpc_error(active, kind);
+        apply_rpc_error(active, portal_denied, kind);
     }
 }
 
-pub(super) async fn handle_remove_group(active: &mut ActiveBackend, group: String) {
+pub(super) async fn handle_remove_group(
+    active: &mut ActiveBackend,
+    portal_denied: &mut bool,
+    group: String,
+) {
     let mut rpc_err = None;
     match active {
         ActiveBackend::None => return,
@@ -288,7 +323,7 @@ pub(super) async fn handle_remove_group(active: &mut ActiveBackend, group: Strin
         }
     }
     if let Some(kind) = rpc_err {
-        apply_rpc_error(active, kind);
+        apply_rpc_error(active, portal_denied, kind);
     }
 }
 

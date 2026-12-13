@@ -222,14 +222,15 @@ pub(crate) const fn combine_sandboxed_probe(portal: ProbeOutcome, fdo: ProbeOutc
     }
 }
 
+/// Ignores FDO owner changes while the portal is active or explicitly denied access.
+pub(crate) const fn should_ignore_fdo_owner(portal_active: bool, portal_denied: bool) -> bool { portal_active || portal_denied }
+
 /// Bounded exponential-backoff schedule for retrying transient backend probe timeouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProbeRetry { attempts: u32, max_attempts: u32, next_delay: Duration, max_delay: Duration }
 
 impl ProbeRetry {
-    pub(crate) const fn new(initial: Duration, max: Duration, max_attempts: u32) -> Self {
-        Self { attempts: 0, max_attempts, next_delay: initial, max_delay: max }
-    }
+    pub(crate) const fn new(initial: Duration, max: Duration, max_attempts: u32) -> Self { Self { attempts: 0, max_attempts, next_delay: initial, max_delay: max } }
     pub(crate) fn on_outcome(&mut self, outcome: ProbeOutcome) -> Option<Duration> {
         if outcome == ProbeOutcome::Transient && self.attempts < self.max_attempts {
             let delay = self.next_delay.min(self.max_delay);
