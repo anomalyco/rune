@@ -265,6 +265,7 @@ fn build_backdrop_blur(
     uber_key: crate::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
     layer_format: wgpu::TextureFormat,
+    prefer_backdrop_blit: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<backdrop_blur::WarmedBackdropBlur> {
     // A cancelled worker stops between the build's steps, so that a renderer that drops waits
@@ -277,6 +278,9 @@ fn build_backdrop_blur(
             blur.ensure_composite(device, layer_format);
         }
         blur.drop_shader_module();
+        if prefer_backdrop_blit && !cancelled() {
+            crate::pass::prewarm_backdrop_blit(device, format, layer_format, cancelled);
+        }
         Some(blur)
     })
     .ok()
@@ -284,7 +288,7 @@ fn build_backdrop_blur(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_worker(job: WarmJob) {
+fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
     let WarmJob {
         device,
         layout,
@@ -377,7 +381,7 @@ fn run_worker(job: WarmJob) {
             continue;
         } else if effect == PrewarmEffects::BACKDROP_BLUR {
             shader = None;
-            part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
+            part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, prefer_backdrop_blit, &cancelled);
         } else if effect == PrewarmEffects::AFFINE {
             shader = None;
             part.affine = build_affine(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
@@ -450,13 +454,14 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             on_build: self.effect_warm.on_build.clone(),
         };
+        let prefer_backdrop_blit = self.prefer_backdrop_blit;
         let spawned = std::thread::Builder::new()
             .name("rune-effect-warm".into())
             .spawn(move || {
                 #[cfg(target_vendor = "apple")]
-                objc2::rc::autoreleasepool(|_| run_worker(job));
+                objc2::rc::autoreleasepool(|_| run_worker(job, prefer_backdrop_blit));
                 #[cfg(not(target_vendor = "apple"))]
-                run_worker(job);
+                run_worker(job, prefer_backdrop_blit);
             });
         let next = match spawned {
             Ok(thread) => Event::WorkerSpawned { cancel, receiver, thread },

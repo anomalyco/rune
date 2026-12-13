@@ -272,7 +272,7 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
     }
     let passed = files.iter().filter(|(_, ok)| *ok).count();
     println!("{passed}/{} WGSL files compile in every module they are part of", files.len());
-    assert_eq!(files.len(), 28, "a WGSL file was added or removed: update this test");
+    assert_eq!(files.len(), 30, "a WGSL file was added or removed: update this test");
     assert!(failures.is_empty(), "failed: {failures:?}");
 }
 

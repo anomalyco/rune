@@ -1,0 +1,1 @@
+- Prewarm Metal `BackdropBlit` pipelines off-thread alongside `PrewarmEffects::BACKDROP_BLUR` (dropping the temporary WGSL shader module) so the first Apple Silicon backdrop-blur frame compiles zero pipelines synchronously, and align Apple TBDR policy, standalone layer-reuse, and Metal WGSL-count tests.

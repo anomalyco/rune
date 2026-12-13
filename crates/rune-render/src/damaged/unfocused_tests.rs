@@ -223,6 +223,7 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
     assert_eq!(renderer.damage_drawn(), Err("unfocused"));
 
     // Size-cap policy rejection takes precedence over unfocused suppression.
+    renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), None);
     super::super::lock(&renderer.damage).policy = RetainedDamagePolicy::AppleTbdr;
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), Some("apple tbdr size"));

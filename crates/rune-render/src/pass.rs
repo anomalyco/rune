@@ -654,6 +654,30 @@ pub fn apply_subrect_viewport(
     verified_mip0
 }
 
+/// Prewarms [`blit::BackdropBlit`] pipelines into `DevicePipelineCache` for `format` (and
+/// `layer_format` when distinct) and drops the temporary WGSL shader module so the first Metal
+/// backdrop-blur frame compiles zero pipelines synchronously.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prewarm_backdrop_blit(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
+) {
+    if !cancelled() && blit::supports_render_pass_blit(format) {
+        drop(blit::BackdropBlit::new(device, format));
+    }
+    if layer_format != format && !cancelled() && blit::supports_render_pass_blit(layer_format) {
+        drop(blit::BackdropBlit::new(device, layer_format));
+    }
+    if let Some(cache) = pipelines::cache::for_device(device)
+        && let Some(mut base) = cache.get_backdrop_blit_base()
+        && base.module.take().is_some()
+    {
+        cache.put_backdrop_blit_base(base);
+    }
+}
+
 #[cfg(test)]
 #[path = "pass_tests.rs"]
 mod pass_tests;
