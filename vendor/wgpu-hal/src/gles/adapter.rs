@@ -141,18 +141,27 @@ impl super::Adapter {
             "v3d",
             "apple m", // all apple m are integrated
         ];
-        let strings_that_imply_cpu = ["mesa offscreen", "swiftshader", "llvmpipe"];
+        let strings_that_imply_cpu = [
+            "mesa offscreen",
+            "swiftshader",
+            "llvmpipe",
+            "softpipe",
+            "swrast",
+        ];
 
         //TODO: handle Intel Iris XE as discreet
-        let inferred_device_type = if vendor.contains("qualcomm")
+        let inferred_device_type = if strings_that_imply_cpu
+            .iter()
+            .any(|&s| renderer.contains(s))
+        {
+            wgt::DeviceType::Cpu
+        } else if vendor.contains("qualcomm")
             || vendor.contains("intel")
             || strings_that_imply_integrated
                 .iter()
                 .any(|&s| renderer.contains(s))
         {
             wgt::DeviceType::IntegratedGpu
-        } else if strings_that_imply_cpu.iter().any(|&s| renderer.contains(s)) {
-            wgt::DeviceType::Cpu
         } else {
             // At this point the Device type is Unknown.
             // It's most likely DiscreteGpu, but we do not know for sure.
@@ -190,6 +199,38 @@ impl super::Adapter {
             vendor: vendor_id,
             driver_info: version,
             ..wgt::AdapterInfo::new(inferred_device_type, wgt::Backend::Gl)
+        }
+    }
+
+    /// Whether `Queue::submit` should call `glFinish()` before `AdapterContextLock::drop`
+    /// unbinds the GL context. Native software GL drivers (Mesa llvmpipe/softpipe/swrast,
+    /// SwiftShader) can leave `glFenceSync` fences permanently unsignaled with idle worker
+    /// threads across `eglMakeCurrent(None)`, and explicit `GlFenceBehavior::AutoFinish`
+    /// on native contexts should drain submitted commands before advancing the fence.
+    /// WebGL/Emscripten contexts never unbind on lock drop and must not stall on `glFinish()`.
+    const fn should_finish_on_submit(
+        device_type: wgt::DeviceType,
+        fence_behavior: wgt::GlFenceBehavior,
+        is_web: bool,
+    ) -> bool {
+        !is_web
+            && (matches!(device_type, wgt::DeviceType::Cpu)
+                || matches!(fence_behavior, wgt::GlFenceBehavior::AutoFinish))
+    }
+
+    /// Effective fence behavior stored in `AdapterShared::options`.
+    /// When `should_finish_on_submit` is enabled, `Queue::submit` synchronously drains work
+    /// via `glFinish()`, so `Fence` advances `last_completed` directly without creating
+    /// `GLsync` objects or waiting in `glClientWaitSync`.
+    const fn effective_fence_behavior(
+        device_type: wgt::DeviceType,
+        requested: wgt::GlFenceBehavior,
+        is_web: bool,
+    ) -> wgt::GlFenceBehavior {
+        if Self::should_finish_on_submit(device_type, requested, is_web) {
+            wgt::GlFenceBehavior::AutoFinish
+        } else {
+            requested
         }
     }
 
@@ -941,6 +982,18 @@ impl super::Adapter {
             workarounds.set(super::Workarounds::MESA_I915_SRGB_SHADER_CLEAR, true);
         }
 
+        let info = Self::make_info(vendor, renderer, version);
+        let is_web = cfg!(any(webgl, Emscripten));
+        if Self::should_finish_on_submit(info.device_type, backend_options.fence_behavior, is_web) {
+            workarounds.set(super::Workarounds::FINISH_ON_SUBMIT, true);
+        }
+        let mut backend_options = backend_options;
+        backend_options.fence_behavior = Self::effective_fence_behavior(
+            info.device_type,
+            backend_options.fence_behavior,
+            is_web,
+        );
+
         let downlevel_defaults = wgt::DownlevelLimits {};
         let max_samples = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
 
@@ -968,7 +1021,7 @@ impl super::Adapter {
                     max_msaa_samples: max_samples,
                 }),
             },
-            info: Self::make_info(vendor, renderer, version),
+            info,
             features,
             capabilities: crate::Capabilities {
                 limits,
@@ -1481,5 +1534,106 @@ mod tests {
             Adapter::parse_version("WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)").unwrap(),
             (3, 0)
         );
+    }
+
+    #[test]
+    fn test_make_info_detects_software_gl_renderers() {
+        use alloc::string::String;
+
+        for (vendor, renderer) in [
+            ("Mesa", "llvmpipe (LLVM 19.1.0, 256 bits)"),
+            ("Mesa/X.org", "softpipe"),
+            ("Mesa", "Gallium 0.4 on swrast"),
+            ("Mesa", "swrast"),
+            ("Mesa", "Mesa Offscreen"),
+            ("Google Inc.", "SwiftShader"),
+        ] {
+            let info = Adapter::make_info(
+                String::from(vendor),
+                String::from(renderer),
+                String::from("OpenGL ES 3.2 Mesa 24.0"),
+            );
+            assert_eq!(
+                info.device_type,
+                wgt::DeviceType::Cpu,
+                "expected DeviceType::Cpu for renderer {renderer:?}"
+            );
+        }
+
+        let intel = Adapter::make_info(
+            String::from("Intel"),
+            String::from("Mesa Intel(R) UHD Graphics 630"),
+            String::from("OpenGL ES 3.2 Mesa 24.0"),
+        );
+        assert_eq!(intel.device_type, wgt::DeviceType::IntegratedGpu);
+
+        let discrete = Adapter::make_info(
+            String::from("AMD"),
+            String::from("AMD Radeon RX 7900 XTX"),
+            String::from("OpenGL ES 3.2 Mesa 24.0"),
+        );
+        assert_eq!(discrete.device_type, wgt::DeviceType::Other);
+    }
+
+    #[test]
+    fn test_software_gl_and_autofinish_fence_policy() {
+        use wgt::{DeviceType, GlFenceBehavior};
+
+        // Native CPU software rasterizers always finish on submit and avoid glClientWaitSync.
+        assert!(Adapter::should_finish_on_submit(
+            DeviceType::Cpu,
+            GlFenceBehavior::Normal,
+            false
+        ));
+        assert_eq!(
+            Adapter::effective_fence_behavior(DeviceType::Cpu, GlFenceBehavior::Normal, false),
+            GlFenceBehavior::AutoFinish
+        );
+        assert!(Adapter::should_finish_on_submit(
+            DeviceType::Cpu,
+            GlFenceBehavior::AutoFinish,
+            false
+        ));
+        assert_eq!(
+            Adapter::effective_fence_behavior(DeviceType::Cpu, GlFenceBehavior::AutoFinish, false),
+            GlFenceBehavior::AutoFinish
+        );
+
+        // Native hardware adapters keep async fences under Normal and finish on submit under AutoFinish.
+        for hw in [
+            DeviceType::DiscreteGpu,
+            DeviceType::IntegratedGpu,
+            DeviceType::Other,
+        ] {
+            assert!(!Adapter::should_finish_on_submit(
+                hw,
+                GlFenceBehavior::Normal,
+                false
+            ));
+            assert_eq!(
+                Adapter::effective_fence_behavior(hw, GlFenceBehavior::Normal, false),
+                GlFenceBehavior::Normal
+            );
+            assert!(Adapter::should_finish_on_submit(
+                hw,
+                GlFenceBehavior::AutoFinish,
+                false
+            ));
+            assert_eq!(
+                Adapter::effective_fence_behavior(hw, GlFenceBehavior::AutoFinish, false),
+                GlFenceBehavior::AutoFinish
+            );
+        }
+
+        // WebGL/Emscripten contexts do not unbind on lock drop and never force glFinish().
+        for dt in [DeviceType::Cpu, DeviceType::Other] {
+            for behavior in [GlFenceBehavior::Normal, GlFenceBehavior::AutoFinish] {
+                assert!(!Adapter::should_finish_on_submit(dt, behavior, true));
+                assert_eq!(
+                    Adapter::effective_fence_behavior(dt, behavior, true),
+                    behavior
+                );
+            }
+        }
     }
 }

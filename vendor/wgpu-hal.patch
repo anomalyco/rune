@@ -4955,7 +4955,7 @@ index 89c7dc4..f50410e 100644
 +    }
 +}
 diff --git a/src/gles/adapter.rs b/src/gles/adapter.rs
-index 47b8115..eb04cdd 100644
+index 47b8115..de2a31c 100644
 --- a/src/gles/adapter.rs
 +++ b/src/gles/adapter.rs
 @@ -1,5 +1,5 @@
@@ -4965,7 +4965,78 @@ index 47b8115..eb04cdd 100644
 
  use glow::HasContext;
  use parking_lot::Mutex;
-@@ -726,6 +726,12 @@ impl super::Adapter {
+@@ -141,18 +141,27 @@ impl super::Adapter {
+             "v3d",
+             "apple m", // all apple m are integrated
+         ];
+-        let strings_that_imply_cpu = ["mesa offscreen", "swiftshader", "llvmpipe"];
++        let strings_that_imply_cpu = [
++            "mesa offscreen",
++            "swiftshader",
++            "llvmpipe",
++            "softpipe",
++            "swrast",
++        ];
+
+         //TODO: handle Intel Iris XE as discreet
+-        let inferred_device_type = if vendor.contains("qualcomm")
++        let inferred_device_type = if strings_that_imply_cpu
++            .iter()
++            .any(|&s| renderer.contains(s))
++        {
++            wgt::DeviceType::Cpu
++        } else if vendor.contains("qualcomm")
+             || vendor.contains("intel")
+             || strings_that_imply_integrated
+                 .iter()
+                 .any(|&s| renderer.contains(s))
+         {
+             wgt::DeviceType::IntegratedGpu
+-        } else if strings_that_imply_cpu.iter().any(|&s| renderer.contains(s)) {
+-            wgt::DeviceType::Cpu
+         } else {
+             // At this point the Device type is Unknown.
+             // It's most likely DiscreteGpu, but we do not know for sure.
+@@ -193,6 +202,38 @@ impl super::Adapter {
+         }
+     }
+
++    /// Whether `Queue::submit` should call `glFinish()` before `AdapterContextLock::drop`
++    /// unbinds the GL context. Native software GL drivers (Mesa llvmpipe/softpipe/swrast,
++    /// SwiftShader) can leave `glFenceSync` fences permanently unsignaled with idle worker
++    /// threads across `eglMakeCurrent(None)`, and explicit `GlFenceBehavior::AutoFinish`
++    /// on native contexts should drain submitted commands before advancing the fence.
++    /// WebGL/Emscripten contexts never unbind on lock drop and must not stall on `glFinish()`.
++    const fn should_finish_on_submit(
++        device_type: wgt::DeviceType,
++        fence_behavior: wgt::GlFenceBehavior,
++        is_web: bool,
++    ) -> bool {
++        !is_web
++            && (matches!(device_type, wgt::DeviceType::Cpu)
++                || matches!(fence_behavior, wgt::GlFenceBehavior::AutoFinish))
++    }
++
++    /// Effective fence behavior stored in `AdapterShared::options`.
++    /// When `should_finish_on_submit` is enabled, `Queue::submit` synchronously drains work
++    /// via `glFinish()`, so `Fence` advances `last_completed` directly without creating
++    /// `GLsync` objects or waiting in `glClientWaitSync`.
++    const fn effective_fence_behavior(
++        device_type: wgt::DeviceType,
++        requested: wgt::GlFenceBehavior,
++        is_web: bool,
++    ) -> wgt::GlFenceBehavior {
++        if Self::should_finish_on_submit(device_type, requested, is_web) {
++            wgt::GlFenceBehavior::AutoFinish
++        } else {
++            requested
++        }
++    }
++
+     pub(super) unsafe fn expose(
+         context: super::AdapterContext,
+         backend_options: wgt::GlBackendOptions,
+@@ -726,6 +767,12 @@ impl super::Adapter {
              super::PrivateCapabilities::TEXTURE_FORMAT_NORM16_STORAGE,
              supports_16bit_norm_storage,
          );
@@ -4978,7 +5049,26 @@ index 47b8115..eb04cdd 100644
 
          // GLSL ES 3.10+ / GLSL 4.30+ natively support coherent/volatile qualifiers
          // on storage buffers. These were introduced alongside storage buffer support.
-@@ -956,6 +962,8 @@ impl super::Adapter {
+@@ -935,6 +982,18 @@ impl super::Adapter {
+             workarounds.set(super::Workarounds::MESA_I915_SRGB_SHADER_CLEAR, true);
+         }
+
++        let info = Self::make_info(vendor, renderer, version);
++        let is_web = cfg!(any(webgl, Emscripten));
++        if Self::should_finish_on_submit(info.device_type, backend_options.fence_behavior, is_web) {
++            workarounds.set(super::Workarounds::FINISH_ON_SUBMIT, true);
++        }
++        let mut backend_options = backend_options;
++        backend_options.fence_behavior = Self::effective_fence_behavior(
++            info.device_type,
++            backend_options.fence_behavior,
++            is_web,
++        );
++
+         let downlevel_defaults = wgt::DownlevelLimits {};
+         let max_samples = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
+
+@@ -956,11 +1015,13 @@ impl super::Adapter {
                      shading_language_version,
                      next_shader_id: Default::default(),
                      program_cache: Default::default(),
@@ -4987,7 +5077,13 @@ index 47b8115..eb04cdd 100644
                      es: es_ver.is_some(),
                      max_msaa_samples: max_samples,
                  }),
-@@ -1373,7 +1381,14 @@ impl crate::Adapter for super::Adapter {
+             },
+-            info: Self::make_info(vendor, renderer, version),
++            info,
+             features,
+             capabilities: crate::Capabilities {
+                 limits,
+@@ -1373,7 +1434,14 @@ impl crate::Adapter for super::Adapter {
                  } else {
                      vec![wgt::PresentMode::Fifo] //TODO
                  },
@@ -5003,6 +5099,112 @@ index 47b8115..eb04cdd 100644
                  maximum_frame_latency: 2..=2, //TODO, unused currently
                  current_extent: None,
                  usage: wgt::TextureUses::COLOR_TARGET,
+@@ -1467,4 +1535,105 @@ mod tests {
+             (3, 0)
+         );
+     }
++
++    #[test]
++    fn test_make_info_detects_software_gl_renderers() {
++        use alloc::string::String;
++
++        for (vendor, renderer) in [
++            ("Mesa", "llvmpipe (LLVM 19.1.0, 256 bits)"),
++            ("Mesa/X.org", "softpipe"),
++            ("Mesa", "Gallium 0.4 on swrast"),
++            ("Mesa", "swrast"),
++            ("Mesa", "Mesa Offscreen"),
++            ("Google Inc.", "SwiftShader"),
++        ] {
++            let info = Adapter::make_info(
++                String::from(vendor),
++                String::from(renderer),
++                String::from("OpenGL ES 3.2 Mesa 24.0"),
++            );
++            assert_eq!(
++                info.device_type,
++                wgt::DeviceType::Cpu,
++                "expected DeviceType::Cpu for renderer {renderer:?}"
++            );
++        }
++
++        let intel = Adapter::make_info(
++            String::from("Intel"),
++            String::from("Mesa Intel(R) UHD Graphics 630"),
++            String::from("OpenGL ES 3.2 Mesa 24.0"),
++        );
++        assert_eq!(intel.device_type, wgt::DeviceType::IntegratedGpu);
++
++        let discrete = Adapter::make_info(
++            String::from("AMD"),
++            String::from("AMD Radeon RX 7900 XTX"),
++            String::from("OpenGL ES 3.2 Mesa 24.0"),
++        );
++        assert_eq!(discrete.device_type, wgt::DeviceType::Other);
++    }
++
++    #[test]
++    fn test_software_gl_and_autofinish_fence_policy() {
++        use wgt::{DeviceType, GlFenceBehavior};
++
++        // Native CPU software rasterizers always finish on submit and avoid glClientWaitSync.
++        assert!(Adapter::should_finish_on_submit(
++            DeviceType::Cpu,
++            GlFenceBehavior::Normal,
++            false
++        ));
++        assert_eq!(
++            Adapter::effective_fence_behavior(DeviceType::Cpu, GlFenceBehavior::Normal, false),
++            GlFenceBehavior::AutoFinish
++        );
++        assert!(Adapter::should_finish_on_submit(
++            DeviceType::Cpu,
++            GlFenceBehavior::AutoFinish,
++            false
++        ));
++        assert_eq!(
++            Adapter::effective_fence_behavior(DeviceType::Cpu, GlFenceBehavior::AutoFinish, false),
++            GlFenceBehavior::AutoFinish
++        );
++
++        // Native hardware adapters keep async fences under Normal and finish on submit under AutoFinish.
++        for hw in [
++            DeviceType::DiscreteGpu,
++            DeviceType::IntegratedGpu,
++            DeviceType::Other,
++        ] {
++            assert!(!Adapter::should_finish_on_submit(
++                hw,
++                GlFenceBehavior::Normal,
++                false
++            ));
++            assert_eq!(
++                Adapter::effective_fence_behavior(hw, GlFenceBehavior::Normal, false),
++                GlFenceBehavior::Normal
++            );
++            assert!(Adapter::should_finish_on_submit(
++                hw,
++                GlFenceBehavior::AutoFinish,
++                false
++            ));
++            assert_eq!(
++                Adapter::effective_fence_behavior(hw, GlFenceBehavior::AutoFinish, false),
++                GlFenceBehavior::AutoFinish
++            );
++        }
++
++        // WebGL/Emscripten contexts do not unbind on lock drop and never force glFinish().
++        for dt in [DeviceType::Cpu, DeviceType::Other] {
++            for behavior in [GlFenceBehavior::Normal, GlFenceBehavior::AutoFinish] {
++                assert!(!Adapter::should_finish_on_submit(dt, behavior, true));
++                assert_eq!(
++                    Adapter::effective_fence_behavior(dt, behavior, true),
++                    behavior
++                );
++            }
++        }
++    }
+ }
 diff --git a/src/gles/command.rs b/src/gles/command.rs
 index 427551c..5cb4b7c 100644
 --- a/src/gles/command.rs
@@ -5545,7 +5747,7 @@ index 1c61cf3..6e348d5 100644
          }
 
 diff --git a/src/gles/mod.rs b/src/gles/mod.rs
-index 24e26c6..54f5498 100644
+index 24e26c6..cf666e8 100644
 --- a/src/gles/mod.rs
 +++ b/src/gles/mod.rs
 @@ -113,11 +113,17 @@ use self::wgl::AdapterContext;
@@ -5578,7 +5780,20 @@ index 24e26c6..54f5498 100644
      }
  }
 
-@@ -295,6 +304,8 @@ struct AdapterShared {
+@@ -265,6 +274,12 @@ bitflags::bitflags! {
+         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
+         /// Buffer map must emulated because it is not supported natively
+         const EMULATE_BUFFER_MAP = 1 << 1;
++        /// Drain queued GL commands with `glFinish()` in `Queue::submit` before
++        /// releasing the GL context lock (`eglMakeCurrent(None)` / `wglMakeCurrent(0, 0)`)
++        /// so software rasterizer worker threads (Mesa llvmpipe/softpipe/swrast) cannot
++        /// strand unsignaled sync fences across context unbind, and so native
++        /// `GlFenceBehavior::AutoFinish` completes work before marking fences satisfied.
++        const FINISH_ON_SUBMIT = 1 << 2;
+     }
+ }
+
+@@ -295,6 +310,8 @@ struct AdapterShared {
      shading_language_version: naga::back::glsl::Version,
      next_shader_id: AtomicU32,
      program_cache: Mutex<ProgramCache>,
@@ -5587,7 +5802,7 @@ index 24e26c6..54f5498 100644
      es: bool,
 
      /// Result of `gl.get_parameter_i32(glow::MAX_SAMPLES)`.
-@@ -315,6 +326,8 @@ impl fmt::Debug for AdapterShared {
+@@ -315,6 +332,8 @@ impl fmt::Debug for AdapterShared {
              shading_language_version,
              next_shader_id,
              program_cache: _,
@@ -5596,7 +5811,7 @@ index 24e26c6..54f5498 100644
              es,
              max_msaa_samples,
          } = self;
-@@ -326,6 +339,7 @@ impl fmt::Debug for AdapterShared {
+@@ -326,6 +345,7 @@ impl fmt::Debug for AdapterShared {
              .field("options", options)
              .field("shading_language_version", shading_language_version)
              .field("next_shader_id", next_shader_id)
@@ -5604,7 +5819,7 @@ index 24e26c6..54f5498 100644
              .field("es", es)
              .field("max_msaa_samples", max_msaa_samples)
              .finish_non_exhaustive()
-@@ -737,13 +751,54 @@ unsafe impl Send for ImmediateDesc {}
+@@ -737,13 +757,54 @@ unsafe impl Send for ImmediateDesc {}
  /// sampler (in this layout) that the texture is used with.
  type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 
@@ -5661,7 +5876,7 @@ index 24e26c6..54f5498 100644
  }
 
  #[cfg(send_sync)]
-@@ -1125,6 +1180,7 @@ unsafe impl Send for CommandBuffer {}
+@@ -1125,6 +1186,7 @@ unsafe impl Send for CommandBuffer {}
  // inside the encoder and stays there until `reset_all`.
 
  pub struct CommandEncoder {
@@ -5669,6 +5884,45 @@ index 24e26c6..54f5498 100644
      cmd_buffer: CommandBuffer,
      state: command::State,
      private_caps: PrivateCapabilities,
+diff --git a/src/gles/queue.rs b/src/gles/queue.rs
+index 9984cd5..a273057 100644
+--- a/src/gles/queue.rs
++++ b/src/gles/queue.rs
+@@ -1944,13 +1944,28 @@ impl crate::Queue for super::Queue {
+             }
+         }
+
+-        signal_fence.maintain(gl);
+-        signal_fence.signal(gl, signal_value)?;
++        if self
++            .shared
++            .workarounds
++            .contains(super::Workarounds::FINISH_ON_SUBMIT)
++        {
++            // SAFETY: `gl` holds `AdapterContextLock`, so this GL context is current on
++            // this thread. Finishing before signaling the fence and before `gl` drops
++            // (`eglMakeCurrent(None)`) drains software rasterizer worker threads
++            // (Mesa llvmpipe/softpipe/swrast) so fences cannot strand unsignaled across
++            // context unbind.
++            unsafe { gl.finish() };
++            signal_fence.maintain(gl);
++            signal_fence.signal(gl, signal_value)?;
++        } else {
++            signal_fence.maintain(gl);
++            signal_fence.signal(gl, signal_value)?;
+
+-        // This is extremely important. If we don't flush, the above fences may never
+-        // be signaled, particularly in headless contexts. Headed contexts will
+-        // often flush every so often, but headless contexts may not.
+-        unsafe { gl.flush() };
++            // This is extremely important. If we don't flush, the above fences may never
++            // be signaled, particularly in headless contexts. Headed contexts will
++            // often flush every so often, but headless contexts may not.
++            unsafe { gl.flush() };
++        }
+
+         Ok(())
+     }
 diff --git a/src/gles/web.rs b/src/gles/web.rs
 index 326b4f3..218eeb2 100644
 --- a/src/gles/web.rs
