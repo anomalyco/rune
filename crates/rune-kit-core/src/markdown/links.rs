@@ -2,6 +2,7 @@
 use super::*;
 use rune::PointerPress;
 
+#[derive(Clone)]
 pub(super) struct LinkWire {
     pub(super) wire: Rc<dyn Fn(El) -> El>,
     pub(super) type_id: std::any::TypeId,
@@ -18,7 +19,7 @@ pub(super) type ResolvedLinkPills = Vec<(usize, usize, rune::PillStyle, Option<r
 /// Explicit caller-supplied cache keys for capturing link callbacks, so settled blocks and
 /// 32-block chunks containing links stay memoised across streaming tokens and invalidate only
 /// when the key changes.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct LinkMemoKeys {
     pub(super) on_link: Option<u64>,
     pub(super) on_link_secondary: Option<u64>,

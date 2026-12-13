@@ -48,48 +48,67 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     }
     r.record_reason("whole");
 
-    assert_eq!(r.most_changed, 3);
+    assert_eq!(r.most_changed, 2);
     assert_eq!(r.many_changed, 1);
     assert_eq!(r.reordered, 1);
     assert_eq!(r.layer_or_effect, 4);
-    assert_eq!(r.surface_forces_whole, 11);
-    assert_eq!(r.kept_behind_or_init, 12);
+    assert_eq!(r.surface_forces_whole, 8);
+    assert_eq!(r.kept_behind_or_init, 9);
     assert_eq!(r.glyph_atlas, 4);
     assert_eq!(r.image, 1);
     assert_eq!(r.retained_pose, 2);
+    assert_eq!(r.unfocused_gate, 1);
+    assert_eq!(r.damage_gate, 1);
+    assert_eq!(r.tbdr_area, 1);
+    assert_eq!(r.tbdr_size, 1);
+    assert_eq!(r.scroll_fallback, 2);
+    assert_eq!(r.drag_resize, 1);
     assert_eq!(r.other, 1);
     assert_eq!(r.total(), 40);
 
     let mut next = r;
     next.record_reason("most of it changed");
     next.record_reason("many changed");
+    next.record_reason("unfocused");
+    next.record_reason("drag resize sync");
     let delta = next.checked_delta_since(&r).expect("monotonic delta");
     assert_eq!(delta.most_changed, 1);
     assert_eq!(delta.many_changed, 1);
-    assert_eq!(delta.total(), 2);
+    assert_eq!(delta.unfocused_gate, 1);
+    assert_eq!(delta.drag_resize, 1);
+    assert_eq!(delta.total(), 4);
     assert_eq!(r.checked_delta_since(&next), None);
 }
 
 #[test]
-fn damage_whole_reasons_buckets_area_gates_as_most_changed_and_tbdr_size_as_surface() {
+fn damage_whole_reasons_splits_gate_tbdr_scroll_and_drag_buckets() {
     let mut r = DamageWholeReasons::default();
     r.record_reason("apple tbdr area");
-    assert_eq!(r.most_changed, 1);
+    assert_eq!(r.tbdr_area, 1);
+    assert_eq!(r.most_changed, 0);
     assert_eq!(r.surface_forces_whole, 0);
 
     r.record_reason("low fill rate uma area");
-    assert_eq!(r.most_changed, 2);
-    assert_eq!(r.surface_forces_whole, 0);
+    assert_eq!(r.most_changed, 1);
+    assert_eq!(r.tbdr_area, 1);
 
     r.record_reason("apple tbdr size");
-    assert_eq!(r.most_changed, 2);
-    assert_eq!(r.surface_forces_whole, 1);
-    assert_eq!(r.total(), 3);
+    assert_eq!(r.tbdr_size, 1);
+    assert_eq!(r.surface_forces_whole, 0);
 
     r.record_reason("unfocused");
-    assert_eq!(r.kept_behind_or_init, 1);
-    assert_eq!(r.surface_forces_whole, 1);
-    assert_eq!(r.total(), 4);
+    assert_eq!(r.unfocused_gate, 1);
+    assert_eq!(r.kept_behind_or_init, 0);
+    assert_eq!(r.surface_forces_whole, 0);
+
+    r.record_reason("damage gate");
+    r.record_reason("scroll");
+    r.record_reason("scroll blit");
+    r.record_reason("drag resize sync");
+    assert_eq!(r.damage_gate, 1);
+    assert_eq!(r.scroll_fallback, 2);
+    assert_eq!(r.drag_resize, 1);
+    assert_eq!(r.total(), 8);
 }
 
 #[test]

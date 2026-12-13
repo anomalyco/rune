@@ -1,0 +1,1 @@
+- `ScrollBarStyle` now exposes `.hold(Duration)`, `.fade(enter, leave)`, and `.min_thumb_ratio(f32)` builders so overlay scroll bars can configure their post-scroll hold time, fade-in/fade-out animations, and track-proportional minimum thumb length with exact pulse, hit-gate, and `PoseOnly` scroll-chrome timing.

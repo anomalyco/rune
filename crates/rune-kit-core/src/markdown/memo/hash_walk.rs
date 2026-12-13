@@ -93,7 +93,7 @@ impl Renderer<'_> {
         true
     }
 
-    fn can_use_pre(&self, flags: u8, links: &[Rc<str>]) -> bool {
+    pub(in crate::markdown) fn can_use_pre(&self, flags: u8, links: &[Rc<str>]) -> bool {
         self.emoji.is_none()
             && (self.code_link.is_none() || flags & HAS_INLINE_CODE == 0)
             && (self.link_targets.is_none() || links.is_empty())
@@ -318,9 +318,9 @@ impl Renderer<'_> {
         Highlights: FnOnce(&mut PairHasher),
     {
         if !self.can_memo_inline_text() { return None; }
-        let srcs = self.sources.get(src_at..src_at + src_n)?;
+        let srcs = self.sources_slice(src_at, src_n)?;
         if srcs.iter().any(|s| s.open) { return None; }
-        let tasks = self.tasks.get(task_at..task_at + task_n)?;
+        let tasks = self.tasks_slice(task_at, task_n)?;
         if self.on_task.is_some() && !self.tasks_read_only && tasks.iter().any(Option::is_some) { return None; }
         let mut h = PairHasher::new();
         seed(&mut h);

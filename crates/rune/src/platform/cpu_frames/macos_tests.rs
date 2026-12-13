@@ -25,6 +25,7 @@ struct RecordingSink {
     uploads: Vec<RecordedUpload>,
     scales: Vec<f64>,
     anchors: Vec<ResizeAnchor>,
+    alphas: Vec<bool>,
     teardowns: Arc<AtomicUsize>,
     present_ok: bool,
 }
@@ -37,6 +38,7 @@ impl RecordingSink {
                 uploads: Vec::new(),
                 scales: Vec::new(),
                 anchors: Vec::new(),
+                alphas: Vec::new(),
                 teardowns: teardowns.clone(),
                 present_ok: true,
             },
@@ -52,6 +54,10 @@ impl LayerSink for RecordingSink {
 
     fn set_anchor(&mut self, anchor: ResizeAnchor) {
         self.anchors.push(anchor);
+    }
+
+    fn set_alpha(&mut self, alpha: bool) {
+        self.alphas.push(alpha);
     }
 
     fn present(&mut self, upload: FrameUpload<'_>) -> bool {
@@ -263,6 +269,30 @@ fn macos_frames_paint_with_cpu_painter_across_resize_and_degraded_blur() {
 
     drop(frames);
     assert_eq!(teardowns.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn mac_frames_set_alpha_switches_sink_and_bitmap_info() {
+    let (sink, _teardowns) = RecordingSink::new();
+    let mut frames = MacFrames::with_sink(sink, false, 1.0, ResizeAnchor::TopLeft);
+    assert!(!frames.has_alpha());
+    assert!(!frames.set_alpha(false));
+    assert!(frames.set_alpha(true));
+    assert!(frames.has_alpha());
+    assert_eq!(frames.sink().alphas, vec![true]);
+
+    let canvas = frames.begin((8, 4)).expect("8x4");
+    canvas.bytes.fill(0x80);
+    assert!(frames.present(Put::All));
+    assert!(frames.sink().uploads.last().unwrap().alpha);
+    assert_eq!(frames.sink().uploads.last().unwrap().bitmap_info, bitmap_info_bits(true));
+
+    assert!(frames.set_alpha(false));
+    assert!(!frames.has_alpha());
+    assert_eq!(frames.sink().alphas, vec![true, false]);
+    assert!(frames.present(Put::All));
+    assert!(!frames.sink().uploads.last().unwrap().alpha);
+    assert_eq!(frames.sink().uploads.last().unwrap().bitmap_info, bitmap_info_bits(false));
 }
 
 #[cfg(target_os = "macos")]

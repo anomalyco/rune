@@ -135,7 +135,13 @@ pub fn detect_install(exe: &Path, cfg: &LinuxUpdateConfig) -> Option<InstallKind
         }
         return match appimage::check_writable(&path) {
             Ok(parent_id) => Some(InstallKind::AppImageInPlace { path, parent_id }),
-            Err(_) => Some(InstallKind::AppImageExternal),
+            Err(err) => {
+                eprintln!(
+                    "updater: AppImage {} is not writable ({err}); falling back to download link",
+                    path.display()
+                );
+                Some(InstallKind::AppImageExternal)
+            }
         };
     }
     if let Some((root, parent_id)) = unpacked::detect_unpacked(exe, cfg) {
@@ -171,9 +177,7 @@ pub fn detect_install(exe: &Path, cfg: &LinuxUpdateConfig) -> Option<InstallKind
 /// Opens an external download URL strictly after [`UpdateHooks::preflight_external_url`] accepts
 /// it, trying `xdg-open` with a `gio open` fallback (or delegating to `hooks.open_external_url`
 /// if the host overrides it).
-pub fn open_external_url(url: &str, hooks: &dyn UpdateHooks) -> Result<(), String> {
-    let trimmed = url.trim();
-    hooks.preflight_external_url(trimmed)?;
+pub fn open_external_url_system(trimmed: &str) -> Result<(), String> {
     if let Some(opener) = resolve_trusted_binary("xdg-open") {
         let status = Command::new(opener)
             .arg(trimmed)
@@ -200,7 +204,22 @@ pub fn open_external_url(url: &str, hooks: &dyn UpdateHooks) -> Result<(), Strin
             Err(e) => Err(format!("Could not open the download: {e}")),
         };
     }
-    hooks.open_external_url(trimmed)
+    Err("Could not open the download: neither xdg-open nor gio found".to_owned())
+}
+
+/// Dispatches an external download URL through [`crate::platform::open_external_with_hooks`],
+/// invoking `os_opener` only when `hooks.open_external_url` returns
+/// `Ok(ExternalOpen::UseSystemDefault)`.
+pub fn open_external_url_with(
+    url: &str,
+    hooks: &dyn UpdateHooks,
+    os_opener: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::platform::open_external_with_hooks(url, hooks, os_opener)
+}
+
+pub fn open_external_url(url: &str, hooks: &dyn UpdateHooks) -> Result<(), String> {
+    open_external_url_with(url, hooks, open_external_url_system)
 }
 /// Linux-specific updater configuration built cleanly from [`UpdaterConfig`] (zero hardcoded app
 /// slugs or app-specific compile-time `option_env!` reads).
@@ -218,10 +237,24 @@ pub struct LinuxUpdateConfig {
     pub desktop_prefix_key: String,
     pub legacy_desktop_prefix_keys: Vec<String>,
     pub user_data_sentinels: Vec<String>,
+    pub forbidden_data_dirs: Vec<String>,
     pub prewarm_data_files: Vec<String>,
     pub extra_share_files: Vec<String>,
     pub appimage_inner_bin: Option<String>,
     pub legacy_stage_warm_env: Option<String>,
+    pub allow_local_channel: bool,
+}
+
+pub(super) fn derive_legacy_stage_warm_env(legacy_env_prefix: Option<&str>) -> Option<String> {
+    let trimmed = legacy_env_prefix?.trim().trim_end_matches('_');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.strip_suffix("_UPDATE").unwrap_or(trimmed);
+    if base.is_empty() {
+        return None;
+    }
+    Some(format!("{base}_STAGE_WARM"))
 }
 
 impl LinuxUpdateConfig {
@@ -247,11 +280,42 @@ impl LinuxUpdateConfig {
             desktop_prefix_key: "X-Rune-Prefix".to_owned(),
             legacy_desktop_prefix_keys: Vec::new(),
             user_data_sentinels: sentinels,
+            forbidden_data_dirs: Vec::new(),
             prewarm_data_files: Vec::new(),
             extra_share_files: Vec::new(),
             appimage_inner_bin: Some(config.app_slug.clone()),
             legacy_stage_warm_env: None,
+            allow_local_channel: false,
         }
+    }
+
+    /// Returns the explicit `legacy_stage_warm_env` or auto-derives `<BASE>_STAGE_WARM` from
+    /// `updater.legacy_env_prefix` (for example `ACME_UPDATE` -> `ACME_STAGE_WARM`).
+    pub fn effective_legacy_stage_warm_env(&self) -> Option<String> {
+        self.legacy_stage_warm_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| derive_legacy_stage_warm_env(self.updater.legacy_env_prefix.as_deref()))
+    }
+
+    pub fn with_forbidden_data_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.forbidden_data_dirs = dirs;
+        self
+    }
+
+    pub fn with_forbidden_data_dir(mut self, dir: impl Into<String>) -> Self {
+        let d = dir.into();
+        if !d.is_empty() && !self.forbidden_data_dirs.contains(&d) {
+            self.forbidden_data_dirs.push(d);
+        }
+        self
+    }
+
+    pub fn with_allow_local_channel(mut self, allow: bool) -> Self {
+        self.allow_local_channel = allow;
+        self
     }
 
     pub fn with_legacy_desktop_prefix_key(mut self, key: impl Into<String>) -> Self {
@@ -530,6 +594,14 @@ pub(super) fn default_updates_dir(cfg: &UpdaterConfig) -> Option<PathBuf> {
 
 pub(super) fn linux_target_prefix() -> &'static str {
     if cfg!(target_arch = "aarch64") {
+        "linux-arm64"
+    } else {
+        "linux-x64"
+    }
+}
+
+pub(super) fn legacy_linux_target_prefix() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
         "linux-aarch64"
     } else {
         "linux-x86_64"
@@ -624,11 +696,15 @@ pub(super) fn startup_housekeeping(
 }
 
 /// Constructs a default Linux [`Platform`] backend for `exe` and `config`, or `None` when the
-/// running build is not self-updatable (Snap, Flatpak, Nix store, or unmanaged binary).
+/// running build is not self-updatable (local channel, Snap, Flatpak, Nix store, or unmanaged
+/// binary).
 pub fn platform(
     exe: &Path,
     config: &UpdaterConfig,
 ) -> Option<std::sync::Arc<dyn crate::platform::Platform>> {
+    if config.build_channel == crate::model::BuildChannel::Local {
+        return None;
+    }
     let linux_cfg = LinuxUpdateConfig::from_updater(config);
     let updates = default_updates_dir(config)?;
     let store: std::sync::Arc<dyn crate::store::UpdateStore> = Arc::new(

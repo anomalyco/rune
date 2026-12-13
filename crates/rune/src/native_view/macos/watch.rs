@@ -36,6 +36,7 @@ pub(super) struct DispatchState {
     inbox: Rc<FocusInbox>,
     content_view: RefCell<Option<Retained<NSView>>>,
     host_view: RefCell<Option<Retained<NSView>>>,
+    under_host_view: RefCell<Option<Retained<NSView>>>,
     slots: RefCell<Vec<(NativeViewId, RcWeak<NativeViewInner>)>>,
     pending: Cell<Option<ResponderCommand>>,
     armed: Cell<bool>,
@@ -50,6 +51,7 @@ impl DispatchState {
             inbox,
             content_view: RefCell::new(None),
             host_view: RefCell::new(None),
+            under_host_view: RefCell::new(None),
             slots: RefCell::new(Vec::new()),
             pending: Cell::new(None),
             armed: Cell::new(false),
@@ -66,9 +68,11 @@ impl DispatchState {
         &self,
         content_view: Option<Retained<NSView>>,
         host_view: Option<Retained<NSView>>,
+        under_host_view: Option<Retained<NSView>>,
     ) {
         *self.content_view.borrow_mut() = content_view;
         *self.host_view.borrow_mut() = host_view;
+        *self.under_host_view.borrow_mut() = under_host_view;
     }
 
     pub(super) fn set_slots(&self, slots: Vec<(NativeViewId, RcWeak<NativeViewInner>)>) {
@@ -81,7 +85,18 @@ impl DispatchState {
         self.last_active_hosted.set(None);
         self.slots.borrow_mut().clear();
         *self.host_view.borrow_mut() = None;
+        *self.under_host_view.borrow_mut() = None;
         *self.content_view.borrow_mut() = None;
+    }
+
+    fn reclaim_from_hosts(&self, window: &NSWindow, content_view: &NSView) -> bool {
+        let above = self.host_view.borrow().clone();
+        let under = self.under_host_view.borrow().clone();
+        if above.is_none() && under.is_none() {
+            return reclaim_to_content_view(window, content_view, None);
+        }
+        above.as_deref().is_some_and(|h| reclaim_to_content_view(window, content_view, Some(h)))
+            || under.as_deref().is_some_and(|u| reclaim_to_content_view(window, content_view, Some(u)))
     }
 
     /// Stores `cmd` (coalescing any older unexecuted command) and schedules a single main-queue
@@ -138,24 +153,23 @@ impl DispatchState {
                     self.inbox.push(PlatformFocusEvent::Entered { view, seq });
                 } else {
                     self.last_active_hosted.set(None);
-                    let scope = self.host_view.borrow().clone();
-                    let _restored =
-                        reclaim_to_content_view(&window, &content_view, scope.as_deref());
+                    let _restored = self.reclaim_from_hosts(&window, &content_view);
                     self.inbox.push(PlatformFocusEvent::Refused { view, seq });
                 }
             }
             ResponderCommand::Reclaim { view } => {
-                let scope: Option<Retained<NSView>> = view
-                    .and_then(|target| {
-                        self.slots
-                            .borrow()
-                            .iter()
-                            .find(|(id, _)| *id == target)
-                            .and_then(|(_, w)| w.upgrade())
-                            .and_then(|slot| slot.backend.clip_retained())
-                    })
-                    .or_else(|| self.host_view.borrow().clone());
-                let restored = reclaim_to_content_view(&window, &content_view, scope.as_deref());
+                let target_clip: Option<Retained<NSView>> = view.and_then(|target| {
+                    self.slots
+                        .borrow()
+                        .iter()
+                        .find(|(id, _)| *id == target)
+                        .and_then(|(_, w)| w.upgrade())
+                        .and_then(|slot| slot.backend.clip_retained())
+                });
+                let restored = match target_clip.as_deref() {
+                    Some(clip) => reclaim_to_content_view(&window, &content_view, Some(clip)),
+                    None => self.reclaim_from_hosts(&window, &content_view),
+                };
                 if restored {
                     self.last_active_hosted.set(None);
                 }
@@ -163,20 +177,27 @@ impl DispatchState {
         }
     }
 
-    /// Whether `window.firstResponder` currently resides inside `host_view`.
+    /// Whether `window.firstResponder` currently resides inside either the above or under host.
     pub(super) fn has_hosted_first_responder(&self) -> bool {
         if MainThreadMarker::new().is_none() {
             return false;
         }
-        let (Some(content_view), Some(host_view)) =
-            (self.content_view.borrow().clone(), self.host_view.borrow().clone())
-        else {
+        let Some(content_view) = self.content_view.borrow().clone() else {
             return false;
         };
         let Some(win) = content_view.window() else {
             return false;
         };
-        is_responder_inside_view(win.firstResponder().as_deref(), &host_view)
+        let resp = win.firstResponder();
+        self.host_view
+            .borrow()
+            .as_deref()
+            .is_some_and(|h| is_responder_inside_view(resp.as_deref(), h))
+            || self
+                .under_host_view
+                .borrow()
+                .as_deref()
+                .is_some_and(|u| is_responder_inside_view(resp.as_deref(), u))
     }
 
     /// Called by [`FirstResponderWatch`] when `NSWindow.firstResponder` changes outside Rune's

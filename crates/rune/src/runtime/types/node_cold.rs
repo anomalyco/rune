@@ -70,7 +70,7 @@ pub(crate) struct NodeRare {
     pub(crate) input: Option<Box<InputSpec>>,
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
-    pub(in crate::runtime) ride_bottom: Option<f32>,
+    pub(in crate::runtime) ride_bottom: Option<crate::el::RowBottom>,
     pub(in crate::runtime) live: Vec<crate::live::Bound>,
     /// Bitmask of `live_w_frac` / `live_h_frac` tracks kept readable after `retire_removed_nodes`
     /// clears `live` on an exiting node (`Self::RETIRED_W_FRAC` / `Self::RETIRED_H_FRAC`).

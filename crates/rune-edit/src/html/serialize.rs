@@ -4,23 +4,32 @@ use std::ops::Range;
 
 use rune_text::{Direction, Flow};
 
-use super::{ListKind, escape_html};
+use super::{HtmlImage, ListKind, escape_html, escape_html_attr, is_safe_img_src};
 use crate::{Block, Mark, MarkRange, ParagraphInfo, TextEdit};
 
 fn close_list(kind: ListKind, out: &mut String) {
     out.push_str(if kind == ListKind::Bullet { "</ul>" } else { "</ol>" });
 }
 
-fn emit_block(edit: &TextEdit, paras: &[(usize, Range<usize>, Block, bool)], dirs: &[&str], idx: &mut usize, tag: &str, block: Block, out: &mut String) {
+fn emit_block(
+    edit: &TextEdit,
+    paras: &[(usize, Range<usize>, Block, bool)],
+    dirs: &[&str],
+    idx: &mut usize,
+    tag: &str,
+    block: Block,
+    export_image: &mut Option<&mut dyn FnMut(&str, &str) -> Option<HtmlImage>>,
+    out: &mut String,
+) {
     out.push('<');
     out.push_str(tag);
     out.push_str(dirs[*idx]);
     out.push('>');
-    serialize_inline(edit, paras[*idx].1.clone(), out);
+    serialize_inline(edit, paras[*idx].1.clone(), export_image, out);
     *idx += 1;
     while *idx < paras.len() && paras[*idx].3 && paras[*idx].2 == block {
         out.push_str("<br>");
-        serialize_inline(edit, paras[*idx].1.clone(), out);
+        serialize_inline(edit, paras[*idx].1.clone(), export_image, out);
         *idx += 1;
     }
     out.push_str("</");
@@ -28,8 +37,13 @@ fn emit_block(edit: &TextEdit, paras: &[(usize, Range<usize>, Block, bool)], dir
     out.push('>');
 }
 
-/// Serializes byte range `range` of `edit` to HTML.
-pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
+/// Serializes byte range `range` of `edit` to HTML, optionally mapping [`Mark::Pill`] runs to
+/// `<img>` elements via `export_image`.
+pub(crate) fn serialize_html_with(
+    edit: &TextEdit,
+    range: Range<usize>,
+    mut export_image: Option<&mut dyn FnMut(&str, &str) -> Option<HtmlImage>>,
+) -> String {
     let start = range.start.min(edit.text.len());
     let end = range.end.min(edit.text.len()).max(start);
     if start == end && edit.blocks.is_empty() {
@@ -98,13 +112,13 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
                         out.push('>');
                         open_lists.push(k);
                     }
-                    emit_block(edit, &paras, &dirs, &mut idx, "li", blk, &mut out);
+                    emit_block(edit, &paras, &dirs, &mut idx, "li", blk, &mut export_image, &mut out);
                 }
                 while let Some(k) = open_lists.pop() {
                     close_list(k, &mut out);
                 }
             }
-            Block::Quote => emit_block(edit, &paras, &dirs, &mut idx, "blockquote", Block::Quote, &mut out),
+            Block::Quote => emit_block(edit, &paras, &dirs, &mut idx, "blockquote", Block::Quote, &mut export_image, &mut out),
             Block::Heading(l) => {
                 let tag = match l.clamp(1, crate::MAX_HEADING_LEVEL) {
                     1 => "h1",
@@ -114,13 +128,13 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
                     5 => "h5",
                     _ => "h6",
                 };
-                emit_block(edit, &paras, &dirs, &mut idx, tag, block, &mut out);
+                emit_block(edit, &paras, &dirs, &mut idx, tag, block, &mut export_image, &mut out);
             }
             Block::Rule => {
                 out.push_str("<hr>");
                 idx += 1;
             }
-            Block::Paragraph => emit_block(edit, &paras, &dirs, &mut idx, "p", Block::Paragraph, &mut out),
+            Block::Paragraph => emit_block(edit, &paras, &dirs, &mut idx, "p", Block::Paragraph, &mut export_image, &mut out),
         }
     }
     out
@@ -162,18 +176,54 @@ fn block_dirs(
 }
 
 /// Serializes inline marks within `range` (a single line/paragraph slice) to HTML. A pill
-/// wholly inside `range` is one `<span data-pill>` around its label's own marks, so marks
-/// that cross its edges never split it; a pill cut by `range` is plain text.
-fn serialize_inline(edit: &TextEdit, range: Range<usize>, out: &mut String) {
+/// wholly inside `range` is exported via `export_image` when provided and safe (wrapped in any
+/// non-pill marks covering the entire pill range), or else as one `<span data-pill>` around its
+/// label's own marks so marks crossing its edges never split it; a pill cut by `range` is plain
+/// text.
+fn serialize_inline(
+    edit: &TextEdit,
+    range: Range<usize>,
+    export_image: &mut Option<&mut dyn FnMut(&str, &str) -> Option<HtmlImage>>,
+    out: &mut String,
+) {
     let mut at = range.start;
     for m in edit.marks().iter().filter(|m| range.start <= m.start && m.end <= range.end) {
         let Some(id) = m.mark.pill_id() else { continue };
         serialize_marks(edit, at..m.start, out);
-        out.push_str("<span data-pill=\"");
-        escape_html(id, out);
-        out.push_str("\">");
-        serialize_marks(edit, m.range(), out);
-        out.push_str("</span>");
+        let exported = export_image
+            .as_deref_mut()
+            .and_then(|cb| cb(id, &edit.text[m.range()]))
+            .filter(|img| is_safe_img_src(img.src()));
+        if let Some(img) = exported {
+            let mut outer: Vec<MarkTag<'_>> = edit
+                .marks()
+                .iter()
+                .filter(|om| !om.mark.is_pill() && om.start <= m.start && m.end <= om.end)
+                .filter_map(|om| mark_tag(&om.mark))
+                .collect();
+            outer.sort_unstable_by_key(|t| t.order);
+            for t in &outer {
+                open_mark_tag(t, out);
+            }
+            out.push_str("<img src=\"");
+            escape_html_attr(img.src(), out);
+            out.push('"');
+            if let Some(alt) = img.alt_text() {
+                out.push_str(" alt=\"");
+                escape_html_attr(alt, out);
+                out.push('"');
+            }
+            out.push('>');
+            for t in outer.iter().rev() {
+                close_mark_tag(t, out);
+            }
+        } else {
+            out.push_str("<span data-pill=\"");
+            escape_html(id, out);
+            out.push_str("\">");
+            serialize_marks(edit, m.range(), out);
+            out.push_str("</span>");
+        }
         at = m.end;
     }
     serialize_marks(edit, at..range.end, out);
@@ -198,6 +248,23 @@ fn mark_tag(m: &Mark) -> Option<MarkTag<'_>> {
         Mark::Pill(_) => return None,
     };
     Some(MarkTag { order, tag, attr })
+}
+
+fn open_mark_tag(t: &MarkTag<'_>, out: &mut String) {
+    out.push('<');
+    out.push_str(t.tag);
+    if let Some((prefix, val)) = t.attr {
+        out.push_str(prefix);
+        escape_html(val, out);
+        out.push('"');
+    }
+    out.push('>');
+}
+
+fn close_mark_tag(t: &MarkTag<'_>, out: &mut String) {
+    out.push_str("</");
+    out.push_str(t.tag);
+    out.push('>');
 }
 
 /// Serializes the inline marks other than pills within `range`.
@@ -246,20 +313,11 @@ fn serialize_marks(edit: &TextEdit, range: Range<usize>, out: &mut String) {
         // Normalized marks never overlap within a kind, so `order` is unique per covering span.
         active.sort_unstable_by_key(|t| t.order);
         for t in &active {
-            out.push('<');
-            out.push_str(t.tag);
-            if let Some((prefix, val)) = t.attr {
-                out.push_str(prefix);
-                escape_html(val, out);
-                out.push('"');
-            }
-            out.push('>');
+            open_mark_tag(t, out);
         }
         escape_html(&edit.text[a..b], out);
         for t in active.iter().rev() {
-            out.push_str("</");
-            out.push_str(t.tag);
-            out.push('>');
+            close_mark_tag(t, out);
         }
     }
 }

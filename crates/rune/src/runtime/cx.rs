@@ -126,6 +126,7 @@ pub(crate) struct CxCore {
     pub(super) system_languages: Option<Rc<[String]>>,
     pub(super) system_hour_cycle: Option<crate::HourCycle>,
     pub(super) system_reduced_motion: bool,
+    pub(super) double_click_interval: f64,
     pub(super) pointer_locked: bool,
     pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
@@ -156,7 +157,7 @@ pub(crate) struct CxCore {
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
     pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
     pub(super) network_status_read: std::cell::Cell<bool>,
-    pub(super) clock_generation: Rc<std::cell::Cell<u64>>,
+    pub(super) clock_generation: Rc<std::cell::Cell<u64>>, pub(super) clock_generation_read: std::cell::Cell<bool>,
     pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(super) wall_wake: std::cell::Cell<Option<i128>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
@@ -237,7 +238,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read),
         ] {
             dst.set(dst.get() || src.get());
         }
@@ -343,6 +344,9 @@ impl CxCore {
         self.display_features.as_deref().unwrap_or_else(|| display_features::default_display_features())
     }
     pub(crate) fn overlay_scroll_bars(&self) -> bool { self.system_scroll_bars.is_overlay() }
+    pub(crate) fn double_click_interval(&self) -> f64 {
+        crate::platform::preferences::sanitize_double_click_interval(self.double_click_interval)
+    }
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
     pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }
     pub(crate) fn zoom(&mut self, k: f32) { self.zoom = super::zoom::clamp(k); }
@@ -654,6 +658,13 @@ impl<S> Cx<S> {
         pub fn system_reduced_transparency() -> bool;
         /// The host's OS accessibility preference, independent of this commit's override.
         pub fn system_reduced_motion() -> bool;
+        /// The double-click interval (seconds) Rune uses to count consecutive presses
+        /// ([`Tx::press_clicks`](crate::Tx::press_clicks), [`Drag::clicks`](crate::Drag::clicks))
+        /// and trigger [`El::on_double_press`](crate::El::on_double_press): the OS setting on
+        /// macOS (`NSEvent.doubleClickInterval`), Windows (`GetDoubleClickTime`), and Linux (XDG
+        /// Settings portal, GSettings, or `kdeglobals`), and `0.5` elsewhere and headless.
+        /// Re-runs the view and its memos when the OS preference changes.
+        pub fn double_click_interval() -> f64;
         /// The system's text-size scale factor (`1.0` by default): Windows Settings > Accessibility >
         /// Text size (`UISettings.TextScaleFactor`, `1.0..=2.25`), iOS Dynamic Type relative to the
         /// default `Large` body size, Linux's `org.gnome.desktop.interface` `text-scaling-factor`,

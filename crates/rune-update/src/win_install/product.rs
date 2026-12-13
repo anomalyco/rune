@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
+
 /// Default toast icon filename shipped beside the app inside the install root.
 pub const DEFAULT_NOTIFICATION_ICON: &str = "notification-icon.png";
 
@@ -54,6 +56,12 @@ pub struct ProductSpec {
     pub homepage: String,
     /// Optional toast notification icon filename inside the install root.
     pub notification_icon: String,
+    /// Additional accepted `install.json` artifact names (for mixed-version or renamed artifacts).
+    pub accepted_artifacts: Vec<String>,
+    /// Additional executable filenames permitted to coexist inside the install root.
+    pub allowed_existing_exes: Vec<String>,
+    /// Application data directories that install-location validation must never overlap.
+    pub protected_data_dirs: Vec<PathBuf>,
 }
 
 impl ProductSpec {
@@ -85,6 +93,9 @@ impl ProductSpec {
             build_channel: "stable".to_owned(),
             homepage: String::new(),
             notification_icon: DEFAULT_NOTIFICATION_ICON.to_owned(),
+            accepted_artifacts: Vec::new(),
+            allowed_existing_exes: Vec::new(),
+            protected_data_dirs: Vec::new(),
         }
     }
 
@@ -141,6 +152,21 @@ impl ProductSpec {
 
     pub fn with_homepage(mut self, homepage: impl Into<String>) -> Self {
         self.homepage = homepage.into();
+        self
+    }
+
+    pub fn with_accepted_artifacts(mut self, artifacts: Vec<String>) -> Self {
+        self.accepted_artifacts = artifacts;
+        self
+    }
+
+    pub fn with_allowed_existing_exes(mut self, exes: Vec<String>) -> Self {
+        self.allowed_existing_exes = exes;
+        self
+    }
+
+    pub fn with_protected_data_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.protected_data_dirs = dirs;
         self
     }
 

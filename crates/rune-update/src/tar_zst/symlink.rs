@@ -117,6 +117,113 @@ mod imp {
             Ok(())
         }
 
+        /// Records and validates a symlink during archive packing before it is written.
+        #[cfg(feature = "packaging")]
+        pub(crate) fn record_for_pack(
+            &mut self,
+            rel: &Path,
+            raw_link: &str,
+            required_root: Option<&str>,
+        ) -> Result<(), Error> {
+            self.check_not_under_symlink(rel)?;
+            validate_single_symlink(rel, raw_link, isize::from(required_root.is_some()))?;
+            let segments = path_segments(rel);
+            let key = folded_key(&segments);
+            if self.links.contains_key(&key) {
+                return Err(Error::format(format!(
+                    "archive contains duplicate symlink entry {}",
+                    rel.display()
+                )));
+            }
+            self.links
+                .insert(key, (rel.to_path_buf(), raw_link.to_owned()));
+            Ok(())
+        }
+
+        /// Resolves every packed symlink through the case-folded symlink table (and on-disk
+        /// canonicalization against `src_dir`) so `pack_dir` never emits an archive `unpack` will
+        /// reject.
+        #[cfg(feature = "packaging")]
+        pub(crate) fn validate_pack_chains(
+            &self,
+            src_dir: &Path,
+            required_root: Option<&str>,
+        ) -> Result<(), Error> {
+            if self.links.is_empty() {
+                return Ok(());
+            }
+            let canon_src = std::fs::canonicalize(src_dir)
+                .map_err(|e| Error::write("could not canonicalize pack source root", e))?;
+            for (start_rel, _) in self.links.values() {
+                self.validate_logical_chain(start_rel, required_root)?;
+                let on_disk_rel = if let Some(root) = required_root {
+                    start_rel.strip_prefix(root).unwrap_or(start_rel.as_path())
+                } else {
+                    start_rel.as_path()
+                };
+                if let Ok(canon_target) = std::fs::canonicalize(src_dir.join(on_disk_rel))
+                    && !canon_target.starts_with(&canon_src)
+                {
+                    return Err(Error::format(format!(
+                        "archive symlink escapes root on disk: {}",
+                        start_rel.display()
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        fn validate_logical_chain(
+            &self,
+            start_rel: &Path,
+            required_root: Option<&str>,
+        ) -> Result<(), Error> {
+            let fail = |what: &str| {
+                Err(Error::format(format!(
+                    "archive symlink {what}: {}",
+                    start_rel.display()
+                )))
+            };
+            let mut pending: VecDeque<String> = path_segments(start_rel).into();
+            let mut resolved: Vec<String> = Vec::new();
+            let (mut hops, mut steps) = (0usize, 0usize);
+            while let Some(seg) = pending.pop_front() {
+                steps += 1;
+                if steps > MAX_CHAIN_STEPS {
+                    return fail("chain exceeds step limit");
+                }
+                match seg.as_str() {
+                    "" | "." => continue,
+                    ".." => {
+                        if resolved.pop().is_none()
+                            || (required_root.is_some() && resolved.is_empty())
+                        {
+                            return fail("chain escapes root");
+                        }
+                        continue;
+                    }
+                    _ => resolved.push(seg),
+                }
+                if let Some((_, target)) = self.links.get(&folded_key(&resolved)) {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return fail("chain exceeds hop limit");
+                    }
+                    resolved.pop();
+                    target
+                        .split('/')
+                        .rev()
+                        .for_each(|part| pending.push_front(part.to_owned()));
+                }
+            }
+            if let Some(root) = required_root
+                && resolved.first().map(String::as_str) != Some(root)
+            {
+                return fail("chain escapes root");
+            }
+            Ok(())
+        }
+
         /// Resolves every extracted symlink through the case-folded symlink table (and checks
         /// OS-canonicalized targets on disk), rejecting cycles and multi-hop escapes on both
         /// case-sensitive and case-insensitive (APFS) filesystems.
@@ -136,53 +243,14 @@ mod imp {
                 canon_dest
             };
             for (start_rel, _) in self.links.values() {
-                let fail = |what: &str| {
-                    Err(Error::format(format!(
-                        "archive symlink {what}: {}",
-                        start_rel.display()
-                    )))
-                };
-                let mut pending: VecDeque<String> = path_segments(start_rel).into();
-                let mut resolved: Vec<String> = Vec::new();
-                let (mut hops, mut steps) = (0usize, 0usize);
-                while let Some(seg) = pending.pop_front() {
-                    steps += 1;
-                    if steps > MAX_CHAIN_STEPS {
-                        return fail("chain exceeds step limit");
-                    }
-                    match seg.as_str() {
-                        "" | "." => continue,
-                        ".." => {
-                            if resolved.pop().is_none()
-                                || (required_root.is_some() && resolved.is_empty())
-                            {
-                                return fail("chain escapes root");
-                            }
-                            continue;
-                        }
-                        _ => resolved.push(seg),
-                    }
-                    if let Some((_, target)) = self.links.get(&folded_key(&resolved)) {
-                        hops += 1;
-                        if hops > MAX_SYMLINK_HOPS {
-                            return fail("chain exceeds hop limit");
-                        }
-                        resolved.pop();
-                        target
-                            .split('/')
-                            .rev()
-                            .for_each(|part| pending.push_front(part.to_owned()));
-                    }
-                }
-                if let Some(root) = required_root
-                    && resolved.first().map(String::as_str) != Some(root)
-                {
-                    return fail("chain escapes root");
-                }
+                self.validate_logical_chain(start_rel, required_root)?;
                 if let Ok(canon_target) = std::fs::canonicalize(dest.join(start_rel))
                     && !canon_target.starts_with(&confine_root)
                 {
-                    return fail("escapes root on disk");
+                    return Err(Error::format(format!(
+                        "archive symlink escapes root on disk: {}",
+                        start_rel.display()
+                    )));
                 }
             }
             Ok(())
@@ -256,6 +324,28 @@ mod imp {
             Err(Error::format(format!(
                 "archive contains unsupported symlink entry: {raw_path}"
             )))
+        }
+
+        #[cfg(feature = "packaging")]
+        pub(crate) fn record_for_pack(
+            &mut self,
+            rel: &Path,
+            _raw_link: &str,
+            _required_root: Option<&str>,
+        ) -> Result<(), Error> {
+            Err(Error::format(format!(
+                "archive contains unsupported symlink entry: {}",
+                rel.display()
+            )))
+        }
+
+        #[cfg(feature = "packaging")]
+        pub(crate) fn validate_pack_chains(
+            &self,
+            _src_dir: &Path,
+            _required_root: Option<&str>,
+        ) -> Result<(), Error> {
+            Ok(())
         }
 
         pub(crate) fn validate_chains(

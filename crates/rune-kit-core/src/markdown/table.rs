@@ -14,11 +14,15 @@ mod plan;
 #[cfg(test)]
 mod plan_tests;
 mod rows;
+mod window;
+#[cfg(test)]
+mod window_tests;
 use measure::Geometry;
 pub(super) use measure::auto_layout;
 #[cfg(test)]
 pub(super) use measure::widest_first_widths;
 pub use plan::TablePlan;
+pub(super) use window::{WINDOW_TABLE_MIN_ROWS, estimate_table_row_height};
 use rows::Rows;
 
 /// A GFM table. Rows may have fewer cells than there are columns.
@@ -340,6 +344,8 @@ impl Renderer<'_> {
         let ringed = |e: El, c: Color| {
             if framed { e.box_shadow(frame_ring(c)) } else { e.border(0.5, c) }
         };
+        let n = geom.cols.natural.len();
+        let windowed_body = self.windowed && t.rows.len() > window::WINDOW_TABLE_MIN_ROWS;
         let stationary_body = fixed.is_some() && s.table_body.is_some();
         let mut frame = col().role(if fixed.is_some() { "" } else { "table" }).w_full();
         if !stationary_body {
@@ -348,6 +354,13 @@ impl Renderer<'_> {
         let mut decor = col().role("table").w_full();
         if stationary_body {
             decor = decor.padding(inset);
+        }
+        if windowed_body {
+            if fixed.is_some() {
+                decor = decor.row_count(t.rows.len() + 1).column_count(n);
+            } else {
+                frame = frame.row_count(t.rows.len() + 1).column_count(n);
+            }
         }
         if !s.table_full_width {
             frame = frame.max_w(total + 2.0 * inset);
@@ -385,13 +398,20 @@ impl Renderer<'_> {
             // The header's overflow stops at the frame's rounded top corners (handled by the
             // stationary viewport when `fixed` is set).
             let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
-            frame = frame.child(data.head(self, &geom));
+            // Keep the header row mounted at the top of the table frame above `vrows` (outside
+            // the virtualized body) so it scrolls with the enclosing document.
+            let head = data.head(self, &geom);
+            frame = frame.child(if windowed_body { head.row_index(1) } else { head });
             let bot_r = if t.rows.is_empty() { r } else { body.radius };
             viewport_corners = [r, r, bot_r, bot_r];
             if !t.rows.is_empty() {
                 let mut rows = col().key("tbc").w_full().clip_rounded(body.radius);
-                for i in 0..t.rows.len() {
-                    rows = rows.child(data.body(self, &geom, i));
+                if windowed_body {
+                    rows = rows.child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
+                } else {
+                    for i in 0..t.rows.len() {
+                        rows = rows.child(data.body(self, &geom, i));
+                    }
                 }
                 let rows = if live_cols { col_motion(rows, true).growth_card(inset, 0.0) } else { rows };
                 if fixed.is_some() {
@@ -422,9 +442,16 @@ impl Renderer<'_> {
                 (None, true) => {}
                 (None, false) => frame = frame.clip_soft(0.0),
             }
-            frame = frame.child(data.head(self, &geom));
-            for i in 0..t.rows.len() {
-                frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i));
+            // Keep the header row mounted at the top of the table frame above `vrows` (outside
+            // the virtualized body) so it scrolls with the enclosing document.
+            let head = data.head(self, &geom);
+            frame = frame.child(if windowed_body { head.row_index(1) } else { head });
+            if windowed_body {
+                frame = frame.child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
+            } else {
+                for i in 0..t.rows.len() {
+                    frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i));
+                }
             }
             if ring.is_none() {
                 frame = frame.child(self.table_rule(None, t.rows.is_empty()));
@@ -505,7 +532,7 @@ impl Renderer<'_> {
         &self,
         cells: &[Inline],
         maps: &[SpanMap],
-        t: &Table,
+        align: &[Align],
         geom: &Geometry,
         font: TextStyle,
         color: Color,
@@ -529,7 +556,7 @@ impl Renderer<'_> {
         for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
             let (resolved, code_ranges) = self.resolve_links_with_code(inl);
-            let col_align = if self.s.table_align { t.align.get(j).copied().unwrap_or_default() } else { Align::Start };
+            let col_align = if self.s.table_align { align.get(j).copied().unwrap_or_default() } else { Align::Start };
             // A cell's words read their own way, and its column keeps the table's alignment: a
             // path in an Arabic table still starts at the column's right.
             let dir = super::bidi::inline_dir(inl);
@@ -550,36 +577,9 @@ impl Renderer<'_> {
                 spans.append(&mut d.spans);
                 highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
             }
-            let min_col_w =
-                widths.and_then(|w| w.get(j)).copied().unwrap_or(if self.scroll_wide { *natural } else { *min });
-            let min_inner_w = (min_col_w - self.pad_left(j, pad_x) - pad_x).max(0.0);
-            let single_line_aligned = !live_cols && (align != Align::Start || dir.or(table_dir) == Some(rune::Direction::Rtl))
-                && !self.wrap_anywhere
-                && !inl.text.is_empty()
-                && !inl.text.contains('\n')
-                && decor.is_none()
-                && shortcuts.is_empty()
-                && link_pills.is_empty()
-                && !self.has_link_icons(&resolved, &link_pills)
-                && self.emoji.is_none()
-                && !inl.spans.iter().any(|s| s.2 == Style::Math)
-                && {
-                    let max_w = if span_styles.is_empty() {
-                        rune::text::content_widths(&inl.text, &spans, font).1
-                    } else {
-                        rune::text::content_widths_styled(
-                            &inl.text,
-                            &spans,
-                            &span_styles,
-                            font,
-                            rune::text::RichLayoutOptions::default(),
-                        )
-                        .1
-                    };
-                    max_w <= min_inner_w + 1e-3
-                };
-            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align);
-            cell_text = if single_line_aligned { cell_text.nowrap() } else { cell_text.wrap_greedy() };
+            // The column can still be widening after streaming ends. Keep wrapping
+            // at its presented width even when the final width fits a single line.
+            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
             if !span_styles.is_empty() {
                 cell_text = cell_text.span_styles(span_styles);
             }

@@ -70,6 +70,7 @@ pub(crate) struct FrameUpload<'a> {
 pub(crate) trait LayerSink {
     fn set_scale(&mut self, scale: f64);
     fn set_anchor(&mut self, anchor: crate::ResizeAnchor);
+    fn set_alpha(&mut self, alpha: bool);
     fn present(&mut self, upload: FrameUpload<'_>) -> bool;
     fn teardown(&mut self);
 }
@@ -120,6 +121,16 @@ impl<S: LayerSink> MacFrames<S> {
             self.anchor = anchor;
             self.sink.set_anchor(anchor);
         }
+    }
+
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn set_alpha(&mut self, alpha: bool) -> bool {
+        if self.alpha == alpha {
+            return false;
+        }
+        self.alpha = alpha;
+        self.sink.set_alpha(alpha);
+        true
     }
 
     pub(crate) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
@@ -300,6 +311,15 @@ mod core_animation {
             unsafe {
                 with_disabled_actions(|| {
                     crate::platform::macos::set_layer_contents_gravity(&self.layer, anchor);
+                });
+            }
+        }
+
+        fn set_alpha(&mut self, alpha: bool) {
+            // SAFETY: `self.layer` is a live `CALayer` on the main thread.
+            unsafe {
+                with_disabled_actions(|| {
+                    let _: () = msg_send![&*self.layer, setOpaque: Bool::new(!alpha)];
                 });
             }
         }

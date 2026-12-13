@@ -25,12 +25,17 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Environment variable naming the directory where a Rune process writes its atomic readiness
 /// receipt (`<bundle_id>.<pid>`).
+///
+/// Update supervisors should supply a unique per-launch directory (or remove each receipt once
+/// verified) so receipts kept across immediate single-instance forward exits never collide across
+/// OS PID reuse.
 pub const READY_DIR_ENV: &str = "RUNE_READY_DIR";
 
 /// Canonical prefix for Rune update-handoff environment variables (`RUNE_UPDATE_*`).
@@ -52,68 +57,137 @@ static ENTERED: AtomicBool = AtomicBool::new(false);
 static READY_FD: AtomicI32 = AtomicI32::new(-1);
 static PREV_PID: AtomicU32 = AtomicU32::new(0);
 static UPDATE_WARMED: AtomicBool = AtomicBool::new(false);
+static READY_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Reads update-handoff environment variables while single-threaded at process startup, scrubs
+/// Reads update-handoff environment variables while single-threaded at process startup, caches
+/// and scrubs `RUNE_READY_DIR` (readable via [`ready_dir_cached`] / [`resolve_ready_dir`]), scrubs
 /// both `RUNE_UPDATE_*` and any `legacy_env_prefix` variables (e.g. `Some("OPENCODE_UPDATE")`)
 /// so spawned children never inherit them, secures and writes `'M'` to the readiness pipe fd,
 /// and (on Linux) waits on the `'G'` handover gate if provided.
 ///
 /// Idempotent: only the first call (or an earlier [`enter_if_not_yet`]) takes effect.
-pub fn enter_main(legacy_env_prefix: Option<&str>) {
-    enter_once(legacy_env_prefix, true);
-}
-
-/// Lazy fallback entry point for apps that did not call [`enter_main`] at the top of `main`.
 ///
-/// When `scrub_env` is `false` (the safe default once threads may already exist, such as right
-/// before `EventLoop::build()`), environment variables are read without calling `remove_var`.
-/// No-op if [`enter_main`] or [`enter_if_not_yet`] has already run.
-pub fn enter_if_not_yet(scrub_env: bool) {
-    enter_once(None, scrub_env);
-}
-
-fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
+/// # Safety
+///
+/// Must be called while the process is still single-threaded at startup (before spawning any
+/// background threads or worker pools) so calling `std::env::remove_var` cannot race with
+/// concurrent environment reads or writes.
+#[allow(unsafe_code)]
+pub unsafe fn enter_main(legacy_env_prefix: Option<&str>) {
     if ENTERED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return;
     }
+    let env = read_startup_env(legacy_env_prefix);
+    // SAFETY: caller upheld the single-threaded startup precondition of `enter_main`.
+    unsafe {
+        scrub_startup_env(legacy_env_prefix);
+    }
+    finish_enter(env);
+}
 
-    if let Some(prev) = read_dual_env("PREV_PID", legacy_env_prefix, scrub_env)
-        && let Some(pid) = prev
-            .to_str()
+/// Safe, non-scrubbing lazy entry point for apps that did not call [`enter_main`] at the top of
+/// `main` (or for sites where worker threads may already exist).
+///
+/// Reads `RUNE_READY_DIR` and `RUNE_UPDATE_*` without mutating the process environment.
+/// No-op if [`enter_main`], [`enter_if_not_yet`], or [`enter_if_not_yet_with_legacy`] has already
+/// run.
+pub fn enter_if_not_yet() {
+    enter_if_not_yet_with_legacy(None);
+}
+
+/// Safe, non-scrubbing entry point equivalent to [`enter_if_not_yet`] that also checks
+/// `legacy_env_prefix` (for example `Some("OPENCODE_UPDATE")`) behind `RUNE_UPDATE_*`.
+///
+/// Never calls `std::env::remove_var`. No-op if startup handoff has already run.
+pub fn enter_if_not_yet_with_legacy(legacy_env_prefix: Option<&str>) {
+    if ENTERED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let env = read_startup_env(legacy_env_prefix);
+    finish_enter(env);
+}
+
+struct StartupEnv {
+    ready_dir: Option<PathBuf>,
+    prev_pid: Option<u32>,
+    warmed: bool,
+    #[cfg(target_os = "linux")]
+    wait_fd: Option<libc::c_int>,
+    #[cfg(target_os = "linux")]
+    detach_stderr_pipe: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    raw_ready_fd: Option<OsString>,
+}
+
+fn read_startup_env(legacy_env_prefix: Option<&str>) -> StartupEnv {
+    let ready_dir = crate::env::var_os(READY_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let prev_pid = read_dual_env("PREV_PID", legacy_env_prefix).and_then(|prev| {
+        prev.to_str()
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&p| p != 0)
-    {
+    });
+    let warmed = read_dual_env("WARMED", legacy_env_prefix).is_some_and(|v| v == "1");
+    #[cfg(target_os = "linux")]
+    let wait_fd = parse_handoff_fd(read_dual_env("WAIT_FD", legacy_env_prefix).as_deref());
+    #[cfg(target_os = "linux")]
+    let detach_stderr_pipe =
+        read_dual_env("STDERR_PIPE", legacy_env_prefix).is_some_and(|v| v == "1");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let raw_ready_fd = read_dual_env("READY_FD", legacy_env_prefix);
+    StartupEnv {
+        ready_dir,
+        prev_pid,
+        warmed,
+        #[cfg(target_os = "linux")]
+        wait_fd,
+        #[cfg(target_os = "linux")]
+        detach_stderr_pipe,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        raw_ready_fd,
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn scrub_startup_env(legacy_env_prefix: Option<&str>) {
+    // SAFETY: caller of `enter_main` guaranteed single-threaded startup before any threads exist.
+    unsafe {
+        remove_env_var(READY_DIR_ENV);
+        for suffix in ["PREV_PID", "WARMED", "WAIT_FD", "STDERR_PIPE", "READY_FD"] {
+            let primary_key = env_key(CANONICAL_ENV_PREFIX, suffix);
+            remove_env_var(&primary_key);
+            if let Some(legacy_key) = legacy_env_prefix
+                .filter(|p| !p.trim_end_matches('_').is_empty())
+                .map(|p| env_key(p, suffix))
+                .filter(|k| k != &primary_key)
+            {
+                remove_env_var(&legacy_key);
+            }
+        }
+    }
+}
+
+fn finish_enter(env: StartupEnv) {
+    READY_DIR.set(env.ready_dir).ok();
+    if let Some(pid) = env.prev_pid {
         PREV_PID.store(pid, Ordering::Release);
     }
-
-    if let Some(warmed) = read_dual_env("WARMED", legacy_env_prefix, scrub_env)
-        && warmed == "1"
-    {
+    if env.warmed {
         UPDATE_WARMED.store(true, Ordering::Release);
     }
 
-    #[cfg(target_os = "linux")]
-    let wait_fd: Option<libc::c_int> =
-        parse_handoff_fd(read_dual_env("WAIT_FD", legacy_env_prefix, scrub_env).as_deref());
-    #[cfg(not(target_os = "linux"))]
-    let _ = read_dual_env("WAIT_FD", legacy_env_prefix, scrub_env);
-
-    #[cfg(target_os = "linux")]
-    let detach_stderr_pipe =
-        read_dual_env("STDERR_PIPE", legacy_env_prefix, scrub_env).is_some_and(|v| v == "1");
-    #[cfg(not(target_os = "linux"))]
-    let _ = read_dual_env("STDERR_PIPE", legacy_env_prefix, scrub_env);
-
-    let raw_ready_fd = read_dual_env("READY_FD", legacy_env_prefix, scrub_env);
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let Some(fd) = parse_handoff_fd(raw_ready_fd.as_deref()) else {
+        let Some(fd) = parse_handoff_fd(env.raw_ready_fd.as_deref()) else {
             #[cfg(target_os = "linux")]
-            if let Some(wfd) = wait_fd {
+            if let Some(wfd) = env.wait_fd {
                 // Supervisor supplied a handover wait gate without a valid READY_FD; abort
                 // immediately so this parked process never touches app storage or display.
                 close_fd(wfd);
@@ -125,13 +199,13 @@ fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
         secure_handoff_fds(
             fd,
             #[cfg(target_os = "linux")]
-            wait_fd,
+            env.wait_fd,
         );
 
         if !write_ready_byte(fd, b'M') {
             close_fd(fd);
             #[cfg(target_os = "linux")]
-            if let Some(wfd) = wait_fd {
+            if let Some(wfd) = env.wait_fd {
                 close_fd(wfd);
                 exit_immediate(0);
             }
@@ -139,25 +213,24 @@ fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
         }
 
         #[cfg(target_os = "linux")]
-        if let Some(wfd) = wait_fd {
+        if let Some(wfd) = env.wait_fd {
             let go = read_go_token(wfd);
             close_fd(wfd);
             if !go {
                 close_fd(fd);
                 exit_immediate(0);
             }
-            if detach_stderr_pipe && !redirect_fd_to_devnull(2) {
-                close_fd(fd);
-                exit_immediate(0);
+            if env.detach_stderr_pipe {
+                // Strictly after `'G'` the old process has already exited; detaching stderr is
+                // best-effort so a `/dev/null` error never kills a newly promoted app, and
+                // `cloexec = false` keeps fd 2 open across `execve` for spawned children.
+                let _ = redirect_fd_to_devnull(2, false);
             }
         }
 
         READY_FD.store(fd, Ordering::Release);
         crate::marks::mark("update.ready.main");
     }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = raw_ready_fd;
 }
 
 /// Signals readiness (`'R'`) to the waiting update supervisor and closes the pipe descriptor.
@@ -198,6 +271,26 @@ pub fn peek_prev_pid() -> u32 {
     PREV_PID.load(Ordering::Acquire)
 }
 
+/// Returns the `RUNE_READY_DIR` path captured at startup by [`enter_main`] (or
+/// [`enter_if_not_yet`]), if one was set.
+///
+/// Returns `None` when startup handoff has not run yet or when `RUNE_READY_DIR` was unset/empty.
+pub fn ready_dir_cached() -> Option<&'static Path> {
+    READY_DIR.get().and_then(Option::as_deref)
+}
+
+/// Resolves the active `RUNE_READY_DIR` path: returns the value cached by [`enter_main`] /
+/// [`enter_if_not_yet`] (even after `enter_main` scrubbed the environment variable), falling back
+/// to reading `RUNE_READY_DIR` from the environment only if startup handoff was never called.
+pub fn resolve_ready_dir() -> Option<Cow<'static, Path>> {
+    if let Some(cached) = READY_DIR.get() {
+        return cached.as_deref().map(Cow::Borrowed);
+    }
+    crate::env::var_os(READY_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(|v| Cow::Owned(PathBuf::from(v)))
+}
+
 /// Builds `<PREFIX>_<SUFFIX>`, trimming any trailing `_` from `prefix`.
 fn env_key(prefix: &str, suffix: &str) -> String {
     let trimmed = prefix.trim_end_matches('_');
@@ -209,25 +302,16 @@ fn env_key(prefix: &str, suffix: &str) -> String {
 }
 
 /// Resolves canonical `RUNE_UPDATE_<suffix>` with optional `<legacy_env_prefix>_<suffix>`
-/// fallback, scrubbing both variables when `scrub_env` is `true`.
-fn read_dual_env(
-    suffix: &str,
-    legacy_env_prefix: Option<&str>,
-    scrub_env: bool,
-) -> Option<OsString> {
+/// fallback without mutating the process environment.
+fn read_dual_env(suffix: &str, legacy_env_prefix: Option<&str>) -> Option<OsString> {
     let primary_key = env_key(CANONICAL_ENV_PREFIX, suffix);
     let primary = crate::env::var_os(&primary_key);
-    let legacy_key = legacy_env_prefix
+    let legacy = legacy_env_prefix
         .filter(|p| !p.trim_end_matches('_').is_empty())
         .map(|p| env_key(p, suffix))
-        .filter(|k| k != &primary_key);
-    let legacy = legacy_key.as_deref().and_then(crate::env::var_os);
-    if scrub_env {
-        remove_env_var(&primary_key);
-        if let Some(key) = legacy_key.as_deref() {
-            remove_env_var(key);
-        }
-    }
+        .filter(|k| k != &primary_key)
+        .as_deref()
+        .and_then(crate::env::var_os);
     primary.or(legacy)
 }
 
@@ -240,14 +324,14 @@ fn parse_handoff_fd(raw: Option<&OsStr>) -> Option<i32> {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[allow(unsafe_code)]
-fn remove_env_var(key: &str) {
-    // SAFETY: invoked only from `enter_main` / `enter_if_not_yet(true)` while single-threaded at
-    // process startup before any worker threads exist.
+unsafe fn remove_env_var(key: &str) {
+    // SAFETY: caller guaranteed single-threaded startup before any threads exist.
     unsafe { std::env::remove_var(key) };
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn remove_env_var(_key: &str) {}
+#[allow(unsafe_code)]
+unsafe fn remove_env_var(_key: &str) {}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
@@ -309,20 +393,41 @@ fn read_go_token(fd: libc::c_int) -> bool {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-#[must_use]
-fn redirect_fd_to_devnull(target_fd: libc::c_int) -> bool {
-    // SAFETY: replaces `target_fd` (the supervisor's pre-'M' stderr capture pipe) with `/dev/null`
-    // using `dup3(..., O_CLOEXEC)` so C libraries never hit broken-pipe writes after the
-    // supervisor exits and grandchildren never inherit the redirected descriptor.
+fn redirect_fd_to_devnull(target_fd: libc::c_int, cloexec: bool) -> bool {
+    let dup_flags = if cloexec { libc::O_CLOEXEC } else { 0 };
+    let fd_flags = if cloexec { libc::FD_CLOEXEC } else { 0 };
+    // SAFETY: replaces `target_fd` with `/dev/null` via `dup3` (opening `/dev/null` itself with
+    // `O_CLOEXEC` so the temporary fd never leaks). Passing `cloexec == false` for `STDERR_FILENO`
+    // keeps fd 2 open across `execve` so spawned shells, `git`, and sidecars never start with a
+    // closed stderr descriptor.
     unsafe {
-        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        let devnull = loop {
+            let fd = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break fd;
+        };
         if devnull < 0 {
             return false;
         }
         if devnull == target_fd {
-            return libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0;
+            return loop {
+                let rc = libc::fcntl(target_fd, libc::F_SETFD, fd_flags);
+                if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break rc >= 0;
+            };
         }
-        let rc = libc::dup3(devnull, target_fd, libc::O_CLOEXEC);
+        let rc = loop {
+            let r = libc::dup3(devnull, target_fd, dup_flags);
+            if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break r;
+        };
+        // Never retry `close` on `EINTR` on Linux (the descriptor is already closed).
         let _ = libc::close(devnull);
         rc >= 0
     }
@@ -404,6 +509,14 @@ impl ReadyReceipt {
             Cow::Borrowed(self.bundle_id.as_str())
         };
         format!("{safe_id}.{}", self.pid)
+    }
+
+    /// Atomically writes the receipt into the process's `RUNE_READY_DIR` (preferring the path
+    /// cached by [`enter_main`] before scrubbing, and falling back to `RUNE_READY_DIR` in the
+    /// environment only if [`enter_main`] was never called). Returns `None` when unset.
+    pub fn write_from_env(&self) -> Option<io::Result<PathBuf>> {
+        let dir = resolve_ready_dir()?;
+        self.write_in(Some(dir.as_os_str()))
     }
 
     /// Atomically writes the receipt into `dir` (creating `dir` with `0700` on macOS/Linux if

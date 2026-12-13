@@ -108,6 +108,72 @@ fn children_scale_with_the_flight() {
     assert!((d[2] - t[2] / 4.0).abs() < 1.0 && (d[3] - t[3] / 4.0).abs() < 1.0, "a quarter of the tile: {t:?} {d:?}");
 }
 
+fn crop_view(compact: &bool, _: &mut Cx<bool>) -> El {
+    let card = if *compact {
+        el().key("compact").absolute(240.0, 148.0).size(80.0, 28.0)
+    } else {
+        el().key("wide").absolute(20.0, 16.0).size(160.0, 64.0)
+    };
+    el().key("root").size(360.0, 220.0).child(
+        card.matched("card").matched_crop_centered().fill(Color::WHITE).center()
+            .child(el().key("label").size(52.0, 12.0).fill(Color::BLACK)),
+    )
+}
+
+fn record_centered_crop() -> rune::motion_gate::Recording {
+    let mut rt = Runtime::new(false, crop_view, (360.0, 220.0), Env::new(true, 2.0));
+    rt.set_paint_keep_strict(true);
+    let mut run = rune::motion_gate::Run::new(rt, 120.0);
+    run.step();
+    for (compact, key) in [(true, "compact"), (false, "wide")] {
+        run.act(key, |rt| rt.update(|s, _| *s = compact));
+        let mut flying = 0;
+        for frame in 0..120 {
+            if frame != 0 { run.step(); }
+            let rt = &mut run.rt;
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            let expected = [x + w / 2.0 - 26.0, y + h / 2.0 - 6.0, 52.0, 12.0];
+            let label = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("label") && !e.exiting).unwrap();
+            assert!(jump(label.rect, expected) <= 0.5, "{key} frame {frame}: {:?} vs {expected:?}", label.rect);
+            if moving_key(rt, key) {
+                flying += 1;
+                let scaled = rt.paint_at_scale(3.0).unwrap();
+                let ink = scaled.instances.iter().find(|q| q.params[1] == rune::render::KIND_RECT && q.fill[0] == 0.0 && q.fill[3] > 0.0).unwrap();
+                assert!(jump(ink.rect.map(|p| p / 3.0), expected) <= 0.5, "{key} frame {frame}: {:?} at 3x vs {expected:?}", ink.rect);
+            }
+        }
+        assert!(flying > 10 && !moving_key(&run.rt, key));
+    }
+    run.rec
+}
+
+#[test]
+fn matched_crop_centered_motion_gate() {
+    rune::motion_gate::gate_rows(vec![("matched-crop/centered".into(), Box::new(record_centered_crop))], &[]);
+}
+
+#[test]
+fn matched_crop_keeps_the_leading_edge() {
+    fn view(moved: &bool, _: &mut Cx<bool>) -> El {
+        let card = if *moved {
+            el().key("small").absolute(200.0, 100.0).size(80.0, 24.0)
+        } else {
+            el().key("large").size(160.0, 48.0)
+        };
+        el().size(300.0, 200.0).child(
+            card.matched("card").matched_crop().child(el().key("mark").absolute(8.0, 6.0).size(12.0, 12.0).fill(Color::BLACK)),
+        )
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|m, _| *m = true);
+    rt.frame(1.0 / 120.0);
+    let [x, y, w, h] = rt.presented("small").unwrap().0;
+    assert!(w > 140.0);
+    let mark = rt.presented("mark").unwrap().0;
+    assert!(jump(mark, [x + 8.0, y + h / 2.0 - 6.0, 12.0, 12.0]) <= 0.5, "{mark:?}");
+}
+
 #[test]
 fn unmatched_elements_are_untouched() {
     fn plain(zoomed: &bool, _: &mut Cx<bool>) -> El {

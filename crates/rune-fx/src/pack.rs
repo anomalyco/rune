@@ -293,6 +293,7 @@ impl FxLayer {
                         i.t[2] = 2.0;
                         let veil = if l.veil.is_finite() { l.veil.clamp(0.0, 1.0) } else { 0.0 };
                         let frost = if l.frost_blur_pt() > 0.0 { l.frost } else { 0.0 };
+                        i.xf[2] = if l.preserve_backdrop_alpha { 1.0 } else { 0.0 };
                         i.c0 = [l.tint.0[0], l.tint.0[1], l.tint.0[2], veil];
                         i.p0 = [l.bevel, l.depth, l.dispersion, l.magnification];
                         i.p1 = [l.presence.clamp(0.0, 1.0), frost, l.shadow, l.rim];

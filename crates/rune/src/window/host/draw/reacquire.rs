@@ -115,7 +115,7 @@ impl WindowFrame<'_> {
             return PostStepCheck::Reacquire(ReacquireReason::Reblend);
         }
         #[cfg(target_os = "macos")]
-        if self.needs_copy_src_upgrade() {
+        if self.needs_copy_src_upgrade() || self.needs_metal_alpha_upgrade() {
             return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
         }
         PostStepCheck::Keep
@@ -178,7 +178,7 @@ impl WindowFrame<'_> {
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
             #[cfg(target_os = "macos")]
-            ReacquireReason::SurfaceUsage => self.upgrade_copy_src(),
+            ReacquireReason::SurfaceUsage => self.upgrade_surface_usage(),
             #[cfg(all(
                 any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"),
                 not(target_os = "macos")
@@ -201,11 +201,34 @@ impl WindowFrame<'_> {
             );
         }
         self.state.frame_scope.end();
+        gpu_telemetry::drain_display_link_gate_skips(self.host);
+        let pacing_code = self.current_pacing_code();
+        self.host.frame_reports.set_pacing_code(pacing_code);
+        self.host.frame_reports.set_paint_passes(0);
         if missed == Missed::Unconfigured {
+            gpu_telemetry::record_acquire_miss(self.host, gpu_telemetry::AcquireMissKind::Surface);
+            self.host
+                .frame_reports
+                .set_exec_path(crate::frame::stage::FrameExecPath::SkippedSurface);
             self.host.missed_frame(Missed::Unconfigured, stepped);
             return;
         }
         if self.state.hidden {
+            let (miss_kind, exec_path) = match missed {
+                Missed::Timeout => (
+                    Some(gpu_telemetry::AcquireMissKind::Timeout),
+                    crate::frame::stage::FrameExecPath::SkippedTimeout,
+                ),
+                Missed::Occluded => (None, crate::frame::stage::FrameExecPath::SkippedCovered),
+                Missed::Outdated | Missed::Unconfigured => (
+                    Some(gpu_telemetry::AcquireMissKind::Surface),
+                    crate::frame::stage::FrameExecPath::SkippedSurface,
+                ),
+            };
+            if let Some(kind) = miss_kind {
+                gpu_telemetry::record_acquire_miss(self.host, kind);
+            }
+            self.host.frame_reports.set_exec_path(exec_path);
             if let Some(l) = self.host.win.as_mut() {
                 l.first_frame.missed();
                 l.backoff_step(BackoffEvent::HiddenMissed {
@@ -225,6 +248,13 @@ impl WindowFrame<'_> {
                 Some(TimeoutCause::SlotBusy) => {
                     #[cfg(feature = "frame-profile")]
                     crate::frame::live_log::slot_busy();
+                    gpu_telemetry::record_acquire_miss(
+                        self.host,
+                        gpu_telemetry::AcquireMissKind::SlotBusy,
+                    );
+                    self.host
+                        .frame_reports
+                        .set_exec_path(crate::frame::stage::FrameExecPath::SkippedSlotBusy);
                     self.host.handle_macos_slot_pressure(
                         self.state.target,
                         self.state.urgent_admitted,
@@ -235,6 +265,13 @@ impl WindowFrame<'_> {
                 Some(TimeoutCause::NextDrawableNil) => {
                     #[cfg(feature = "frame-profile")]
                     crate::frame::live_log::next_drawable_nil();
+                    gpu_telemetry::record_acquire_miss(
+                        self.host,
+                        gpu_telemetry::AcquireMissKind::DrawableNil,
+                    );
+                    self.host
+                        .frame_reports
+                        .set_exec_path(crate::frame::stage::FrameExecPath::SkippedDrawableNil);
                     if let Some(l) = self.host.win.as_mut() {
                         l.native
                             .slot_wake
@@ -243,10 +280,97 @@ impl WindowFrame<'_> {
                     self.host.missed_frame_with_log(missed, stepped, false);
                     return;
                 }
-                Some(TimeoutCause::Other) | None => {}
+                Some(TimeoutCause::Other) | None => {
+                    gpu_telemetry::record_acquire_miss(
+                        self.host,
+                        gpu_telemetry::AcquireMissKind::Timeout,
+                    );
+                    self.host
+                        .frame_reports
+                        .set_exec_path(crate::frame::stage::FrameExecPath::SkippedTimeout);
+                    self.host.missed_frame(missed, stepped);
+                    return;
+                }
+            }
+        }
+        match missed {
+            Missed::Timeout => {
+                gpu_telemetry::record_acquire_miss(
+                    self.host,
+                    gpu_telemetry::AcquireMissKind::Timeout,
+                );
+                self.host
+                    .frame_reports
+                    .set_exec_path(crate::frame::stage::FrameExecPath::SkippedTimeout);
+            }
+            Missed::Occluded => {
+                self.host
+                    .frame_reports
+                    .set_exec_path(crate::frame::stage::FrameExecPath::SkippedCovered);
+            }
+            Missed::Outdated | Missed::Unconfigured => {
+                gpu_telemetry::record_acquire_miss(
+                    self.host,
+                    gpu_telemetry::AcquireMissKind::Surface,
+                );
+                self.host
+                    .frame_reports
+                    .set_exec_path(crate::frame::stage::FrameExecPath::SkippedSurface);
             }
         }
         self.host.missed_frame(missed, stepped);
+    }
+
+    pub(super) fn current_pacing_code(&self) -> crate::frame::stage::FramePacingCode {
+        #[cfg(target_os = "macos")]
+        {
+            if self.state.deferred {
+                return crate::frame::stage::FramePacingCode::UnpacedDeferred;
+            }
+            if let Some(code) = self
+                .host
+                .win
+                .as_ref()
+                .and_then(|l| l.native.pacing.as_ref())
+                .map(|p| p.last_pacing_code())
+                .filter(|&c| c != crate::frame::stage::FramePacingCode::Unknown)
+            {
+                return code;
+            }
+            if self.state.urgent_admitted {
+                return crate::frame::stage::FramePacingCode::UrgentNow;
+            }
+            crate::frame::stage::FramePacingCode::UnpacedAuth
+        }
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
+        {
+            if self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| l.native.settle_pace.get().current_wake_deferred())
+            {
+                crate::frame::stage::FramePacingCode::UnpacedDeferred
+            } else {
+                crate::frame::stage::FramePacingCode::UnpacedAuth
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            crate::frame::stage::FramePacingCode::Unknown
+        }
     }
 
     pub(super) fn sync_after_step_inner(&mut self, info: &mut StepInfo) {
@@ -311,6 +435,7 @@ impl WindowFrame<'_> {
         {
             self.host.sync_macos_window_background();
             self.record_copy_src_usage();
+            self.record_metal_alpha_usage();
         }
     }
 
@@ -393,6 +518,151 @@ impl WindowFrame<'_> {
             self.state.transactional,
             info,
         )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn frame_needs_metal_alpha(&self) -> bool {
+        crate::window::frame_needs_under_alpha(
+            self.host.options.transparent,
+            self.host.app.rt().native_views(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_metal_alpha_pre_acquire(&mut self) -> bool {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return true;
+        };
+        if self.host.options.transparent {
+            l.native.metal_alpha.reset();
+            return true;
+        }
+        if !l.surface_ok {
+            return true;
+        }
+        let Some(surface) = l.surface.as_ref() else {
+            return true;
+        };
+        let rt = self.host.app.rt();
+        let transparent = self.host.options.transparent;
+        match crate::window::sync_metal_alpha_before_acquire(
+            surface,
+            gpu,
+            &mut l.config,
+            &mut l.native.metal_alpha,
+            || crate::window::frame_needs_under_alpha(transparent, rt.native_views()),
+            Some(&mut self.host.meter),
+        ) {
+            Ok(true) => {
+                l.bump_swap_generation();
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                let msg = format!("could not reconfigure a Metal surface alpha mode: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(self.host.native_handle.key()),
+                    &msg,
+                );
+                l.surface_ok = false;
+                self.host
+                    .meter
+                    .failed(crate::frame::surface_stats::failure_from_missed(
+                        Missed::Unconfigured,
+                    ));
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn needs_metal_alpha_upgrade(&self) -> bool {
+        self.host
+            .gpu
+            .as_ref()
+            .is_some_and(|(gpu, _)| gpu.backend() == wgpu::Backend::Metal)
+            && self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| l.native.metal_alpha.needs_post_step_check())
+            && self.frame_needs_metal_alpha()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upgrade_metal_alpha(&mut self) -> bool {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return false;
+        };
+        let Some(surface) = l.surface.as_ref() else {
+            return false;
+        };
+        match crate::window::upgrade_metal_alpha(
+            surface,
+            gpu,
+            &mut l.config,
+            &mut l.native.metal_alpha,
+            Some(&mut self.host.meter),
+        ) {
+            Ok(true) => {
+                l.bump_swap_generation();
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                let msg = format!("could not upgrade a Metal surface for native_view_under: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(self.host.native_handle.key()),
+                    &msg,
+                );
+                l.surface_ok = false;
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upgrade_surface_usage(&mut self) -> bool {
+        let mut ok = true;
+        if self.needs_copy_src_upgrade() {
+            ok &= self.upgrade_copy_src();
+        }
+        if ok && self.needs_metal_alpha_upgrade() {
+            ok &= self.upgrade_metal_alpha();
+        }
+        ok
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_copy_src_usage(&mut self) {
+        self.state.used_copy_src = self
+            .host
+            .win
+            .as_ref()
+            .is_some_and(|l| l.native.copy_src.tracks_presented())
+            && self.frame_needs_copy_src();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_metal_alpha_usage(&mut self) {
+        self.state.used_metal_alpha = self
+            .host
+            .win
+            .as_ref()
+            .is_some_and(|l| l.native.metal_alpha.tracks_presented())
+            && self.frame_needs_metal_alpha();
     }
 
     /// Flushes Win32 IME sync deferred out of `sync_after_step_inner` once presentation has

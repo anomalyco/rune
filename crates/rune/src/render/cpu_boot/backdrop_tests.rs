@@ -49,59 +49,61 @@ fn blur_scratch_matches_fresh_across_level_counts_and_reuses_buffers() {
         deep_rec.levels
     );
 
-    let cases: &[(usize, &Record, u32)] = &[
-        (0, &zero_rec, 0),
-        (0, &deep_rec, 1),
-        (1, &level_two_rec, 2),
-        (1, &medium_rec, 3),
-        (0, &small_rec, 4),
-        (0, &zero_rec, 5),
+    let cases: &[(u32, &Record, u32)] = &[
+        (10, &zero_rec, 0),
+        (10, &deep_rec, 1),
+        (25, &level_two_rec, 2),
+        (25, &medium_rec, 3),
+        (40, &small_rec, 4),
+        (40, &zero_rec, 5),
     ];
 
-    for &(slot, rec, phase) in cases {
+    for &(inst, rec, phase) in cases {
         reused.begin_frame();
-        reused.compute(slot, rec, viewport, &Spawn(2), |x, y| {
+        reused.compute(inst, rec, viewport, &Spawn(2), |x, y| {
             pattern_pixel(x, y, phase)
         });
 
         let mut fresh = BlurScratch::default();
         fresh.begin_frame();
-        fresh.compute(slot, rec, viewport, &Spawn(1), |x, y| {
+        fresh.compute(inst, rec, viewport, &Spawn(1), |x, y| {
             pattern_pixel(x, y, phase)
         });
 
-        let got = reused.results()[slot].get().expect("reused slot populated");
-        let expected = fresh.results()[slot].get().expect("fresh slot populated");
+        assert!(reused.current().valid_for(inst.wrapping_add(1)).is_none());
+        let got = reused.current().valid_for(inst).expect("reused slot populated");
+        let expected = fresh.current().valid_for(inst).expect("fresh slot populated");
         assert_eq!(got.place, expected.place);
         assert_eq!((got.up.w, got.up.h), (expected.up.w, expected.up.h));
         assert_eq!(got.up.px.len(), expected.up.px.len());
         for (idx, (a, b)) in got.up.px.iter().zip(&expected.up.px).enumerate() {
             assert_eq!(
-                a.map(f32::to_bits),
-                b.map(f32::to_bits),
-                "slot={slot} levels={} phase={phase} texel={idx} drifted",
+                a, b,
+                "inst={inst} levels={} phase={phase} texel={idx} drifted",
                 rec.levels,
             );
         }
     }
 
-    // Repeated identical-size computes must retain stable capacity with zero growth.
+    // Repeated identical-size computes across many distinct panels reuse the single O(1) slot
+    // with zero capacity growth.
     reused.begin_frame();
-    reused.compute(0, &medium_rec, viewport, &Spawn(1), |x, y| {
+    reused.compute(100, &medium_rec, viewport, &Spawn(1), |x, y| {
         pattern_pixel(x, y, 6)
     });
     let bytes_after_warm = reused.retained_bytes();
     assert!(bytes_after_warm > 0);
-    for phase in 7..11 {
-        reused.begin_frame();
-        reused.compute(0, &medium_rec, viewport, &Spawn(1), |x, y| {
+    for phase in 7..15u32 {
+        reused.compute(100 + phase, &medium_rec, viewport, &Spawn(1), |x, y| {
             pattern_pixel(x, y, phase)
         });
+        assert!(reused.current().valid_for(100 + phase).is_some());
+        assert!(reused.current().valid_for(100 + phase - 1).is_none());
     }
     assert_eq!(
         reused.retained_bytes(),
         bytes_after_warm,
-        "steady backdrop blur computes must reuse all buffers without growth",
+        "steady multi-panel backdrop blur computes must stay O(1) without growth",
     );
 }
 
@@ -113,10 +115,10 @@ fn blur_scratch_trim_unused_hysteresis_idle_drop_and_release_all() {
 
     let mut scratch = BlurScratch::default();
     scratch.begin_frame();
-    scratch.compute(0, &large, viewport, &Spawn(1), |x, y| {
+    scratch.compute(1, &large, viewport, &Spawn(1), |x, y| {
         pattern_pixel(x, y, 0)
     });
-    scratch.compute(1, &large, viewport, &Spawn(1), |x, y| {
+    scratch.compute(2, &large, viewport, &Spawn(1), |x, y| {
         pattern_pixel(x, y, 1)
     });
     let burst_bytes = scratch.retained_bytes();
@@ -128,7 +130,7 @@ fn blur_scratch_trim_unused_hysteresis_idle_drop_and_release_all() {
 
     // Next active window runs only one small blur: trim_unused shrinks via 2× hysteresis.
     scratch.begin_frame();
-    scratch.compute(0, &small, viewport, &Spawn(1), |x, y| {
+    scratch.compute(1, &small, viewport, &Spawn(1), |x, y| {
         pattern_pixel(x, y, 2)
     });
     scratch.trim_unused();
@@ -145,7 +147,7 @@ fn blur_scratch_trim_unused_hysteresis_idle_drop_and_release_all() {
 
     // Rest release_all drops immediately to zero bytes.
     scratch.begin_frame();
-    scratch.compute(0, &small, viewport, &Spawn(1), |x, y| {
+    scratch.compute(1, &small, viewport, &Spawn(1), |x, y| {
         pattern_pixel(x, y, 3)
     });
     assert!(scratch.retained_bytes() > 0);
@@ -154,55 +156,111 @@ fn blur_scratch_trim_unused_hysteresis_idle_drop_and_release_all() {
 }
 
 #[test]
-fn blur_scratch_caps_oversized_buffers_above_4mib_and_keeps_panel_blurs_warm() {
+fn blur_scratch_caps_oversized_buffers_above_1mib_and_keeps_panel_blurs_warm() {
     let mut scratch = BlurScratch::default();
 
-    // 1. Normal modal/panel blur (< 4 MiB) stays warm across compute() and end_frame().
+    // 1. Normal modal/panel blur (< 1 MiB at 8 B/texel) stays warm across compute() and end_frame().
     let panel_vp = (320u32, 240u32);
     let panel_rec = plan(&blur_instance([16.0, 16.0, 160.0, 120.0], 8.0), panel_vp).expect("panel");
     scratch.begin_frame();
-    scratch.compute(0, &panel_rec, panel_vp, &Spawn(1), |x, y| {
+    scratch.compute(7, &panel_rec, panel_vp, &Spawn(1), |x, y| {
         pattern_pixel(x, y, 0)
     });
-    assert!(scratch.cache.capacity() > 0);
-    assert!(scratch.results()[0].get().is_some());
+    assert!(scratch.current().valid_for(7).is_some());
     scratch.end_frame();
-    assert!(scratch.results()[0].get().is_some());
+    assert!(scratch.current().valid_for(7).is_some());
     assert!(scratch.retained_bytes() > 0);
 
-    // 2. Oversized blur whose pixel cache (> 4 MiB) and half-res level (> 4 MiB) exceed
+    // 2. Oversized blur whose half-res level (> 1 MiB, > 131,072 [u16; 4] texels) exceeds
     // MAX_RETAINED_BLUR_BUF_BYTES releases intermediates right after compute() while keeping the
     // output slot valid for compositing, then releases the oversized output slot on end_frame().
     let huge_vp = (1152u32, 1024u32);
     let huge_rec = plan(&blur_instance([0.0, 0.0, 1152.0, 1024.0], 4.0), huge_vp).expect("huge");
+    assert!(
+        (huge_rec.size[0] as usize) * (huge_rec.size[1] as usize) > super::MAX_RETAINED_BLUR_TEXELS,
+        "huge blur level 0 must exceed 1 MiB texel cap",
+    );
     scratch.begin_frame();
-    scratch.compute(0, &huge_rec, huge_vp, &Spawn(1), |x, y| {
+    scratch.compute(9, &huge_rec, huge_vp, &Spawn(1), |x, y| {
         pattern_pixel(x, y, 1)
     });
-    assert_eq!(
-        scratch.cache.capacity(),
-        0,
-        "cache > 4 MiB must release immediately after compute"
-    );
     assert!(
         scratch
             .down
             .iter()
             .all(|l| l.px.capacity() <= super::MAX_RETAINED_BLUR_TEXELS),
-        "down levels > 4 MiB must release immediately after compute",
+        "down levels > 1 MiB must release immediately after compute",
     );
     assert!(
-        scratch.results()[0].get().is_some(),
+        scratch.current().valid_for(9).is_some(),
         "output slot must remain valid for raster compositing until end_frame()",
     );
     scratch.end_frame();
     assert!(
-        scratch
-            .results()
-            .iter()
-            .all(|s| s.blurred.up.px.capacity() <= super::MAX_RETAINED_BLUR_TEXELS),
-        "output slots > 4 MiB must release on end_frame()",
+        scratch.current().valid_for(9).is_none(),
+        "oversized output slot must invalidate on end_frame()",
     );
+    assert!(
+        scratch.current.blurred.up.px.capacity() <= super::MAX_RETAINED_BLUR_TEXELS,
+        "output slot > 1 MiB must release on end_frame()",
+    );
+}
+
+#[test]
+fn packed_f16_levels_match_scalar_f16_bit_for_bit_and_sync_cpu_blur_gauge() {
+    use super::super::raster::{f16, f16_bits_to_f32x4, f32_to_f16_bits_rtz, f32x4_to_f16_bits};
+
+    let samples: &[[f32; 4]] = &[
+        [0.0, -0.0, 1.0, -1.0],
+        [0.123_456_79, -0.246_913_58, 1.750_123, 12.345_678],
+        [6.103_515_6e-5, 3.051_757_8e-5, 5.960_464_5e-8, 2.0e-8],
+        [-6.103_515_6e-5, -3.051_757_8e-5, -5.960_464_5e-8, -2.0e-8],
+        [1.0 + 1.0 / 2048.0, -(1.0 + 1.0 / 2048.0), 0.500_244_14, 65504.0],
+    ];
+    for &v in samples {
+        let packed = f32x4_to_f16_bits(v);
+        assert_eq!(packed, v.map(f32_to_f16_bits_rtz), "F16C/scalar pack mismatch for {v:?}");
+        let unpacked = f16_bits_to_f32x4(packed);
+        assert_eq!(
+            unpacked.map(f32::to_bits),
+            v.map(f16).map(f32::to_bits),
+            "packed binary16 roundtrip must be 0-ULP identical to f16 for {v:?}",
+        );
+    }
+
+    assert_eq!(super::CPU_BLUR_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    let viewport = (320u32, 240u32);
+    let panel = plan(&blur_instance([16.0, 16.0, 160.0, 120.0], 8.0), viewport).expect("panel");
+    {
+        let mut scratch = BlurScratch::default();
+        scratch.begin_frame();
+        scratch.compute(3, &panel, viewport, &Spawn(1), |x, y| pattern_pixel(x, y, 0));
+        scratch.end_frame();
+        if procwatch::gauges_enabled() {
+            assert_eq!(
+                scratch.gauge.bytes(),
+                scratch.retained_bytes(),
+                "end_frame() must sync CPU_BLUR_GAUGE lease to retained bytes",
+            );
+            assert!(super::CPU_BLUR_GAUGE.get() >= scratch.retained_bytes() as i64);
+        }
+        scratch.trim_unused();
+        if procwatch::gauges_enabled() {
+            assert_eq!(scratch.gauge.bytes(), scratch.retained_bytes());
+        }
+        scratch.release_all();
+        if procwatch::gauges_enabled() {
+            assert_eq!(scratch.gauge.bytes(), 0);
+        }
+        // Re-populate then drop to verify RAII Lease cleanup without underflow.
+        scratch.begin_frame();
+        scratch.compute(4, &panel, viewport, &Spawn(1), |x, y| pattern_pixel(x, y, 1));
+        scratch.end_frame();
+        if procwatch::gauges_enabled() {
+            assert!(scratch.gauge.bytes() > 0);
+        }
+    }
+    assert!(super::CPU_BLUR_GAUGE.get() >= 0);
 }
 
 #[test]

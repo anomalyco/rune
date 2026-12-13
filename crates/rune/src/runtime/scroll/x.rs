@@ -566,6 +566,8 @@ impl RuntimeCore {
                 rune_motion::Vec2::new(delta as f32, 0.0),
                 moved,
             );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -581,6 +583,11 @@ impl RuntimeCore {
         let Some(id) = self.scroll_at_axis(x, y, true) else {
             return;
         };
+        self.interrupt_scroll_coast(Some((id, true)));
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.coast_elastic[0] = false;
+            st.fling_snap[0] = false;
+        }
         if let Some(v) = self
             .scroll
             .scrolls

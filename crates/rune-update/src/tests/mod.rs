@@ -16,6 +16,22 @@ mod schedule_torture;
     feature = "in-app",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
+mod core_parity_torture;
+#[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod engine_stage_torture;
+#[cfg(all(
+    feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
 mod feed_crypto_torture;
 #[cfg(all(
     feature = "net",
@@ -42,3 +58,9 @@ mod tar_zst_torture;
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod delta_torture;
+
+#[cfg(all(
+    feature = "packaging",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod packaging_torture;

@@ -294,22 +294,151 @@ pub fn parse_linux_apply_argv(argv: &[OsString]) -> Option<LinuxApplyArgs> {
 
 fn skip_unknown_val<'a>(it: &mut std::iter::Peekable<std::slice::Iter<'a, OsString>>) {
     if let Some(next) = it.peek()
-        && let Some(s) = next.to_str()
-        && !s.starts_with("--")
+        && !next.as_encoded_bytes().starts_with(b"--")
     {
         let _ = it.next();
+    }
+}
+
+/// Typed host configuration evaluated lazily by [`run_if_asked_with`] **only** when `argv[1]`
+/// matches `--apply-update` (or Linux `--install-linux` / `--uninstall-linux`).
+///
+/// Preserves compiled-in host configuration (`companion_dll`, `ProductSpec`, `LinuxUpdateConfig`,
+/// `SupervisorOptions`, `WarmConfig`, legacy env prefixes) across `v1 -> v2` handoffs where the
+/// older parent process passes no `RUNE_UPDATE_*` environment variables.
+pub struct ApplyHostConfig<D> {
+    pub data_dir: D,
+    #[cfg(target_os = "linux")]
+    pub linux: Option<Box<dyn FnOnce() -> crate::linux::LinuxUpdateConfig>>,
+    #[cfg(target_os = "macos")]
+    pub macos: Option<Box<dyn FnOnce() -> crate::macos::SupervisorOptions>>,
+    #[cfg(windows)]
+    pub windows: Option<Box<dyn FnOnce() -> crate::windows::supervisor::SupervisorConfig>>,
+}
+
+impl<D> ApplyHostConfig<D> {
+    /// Creates a zero-config [`ApplyHostConfig`] backed only by `data_dir`.
+    pub fn new(data_dir: D) -> Self {
+        Self {
+            data_dir,
+            #[cfg(target_os = "linux")]
+            linux: None,
+            #[cfg(target_os = "macos")]
+            macos: None,
+            #[cfg(windows)]
+            windows: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_linux(
+        mut self,
+        make: impl FnOnce() -> crate::linux::LinuxUpdateConfig + 'static,
+    ) -> Self {
+        self.linux = Some(Box::new(make));
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_macos(
+        mut self,
+        make: impl FnOnce() -> crate::macos::SupervisorOptions + 'static,
+    ) -> Self {
+        self.macos = Some(Box::new(make));
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn with_windows(
+        mut self,
+        make: impl FnOnce() -> crate::windows::supervisor::SupervisorConfig + 'static,
+    ) -> Self {
+        self.windows = Some(Box::new(make));
+        self
+    }
+}
+
+/// Intercepts `--apply-update` (and Linux `--install-linux`/`--uninstall-linux`) early in `main`
+/// before GUI/storage initialization, preserving compiled-in host configuration.
+pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>) {
+    #[cfg(target_os = "linux")]
+    {
+        let first = std::env::args_os().nth(1);
+        let is_cli = first.as_deref().and_then(|s| s.to_str()).is_some_and(|s| {
+            matches!(
+                s,
+                "--apply-update" | "--install-linux" | "--uninstall-linux"
+            )
+        });
+        if !is_cli {
+            return;
+        }
+        if let Some(make_linux) = cfg.linux {
+            let linux_cfg = make_linux();
+            crate::linux::run_if_asked_with_config(cfg.data_dir, &linux_cfg);
+        } else {
+            crate::linux::run_if_asked(cfg.data_dir);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        if args.first().and_then(|s| s.to_str()) != Some("--apply-update") {
+            return;
+        }
+        if let Some(make_macos) = cfg.macos {
+            let Some(parsed) = parse_macos_apply_argv(&args) else {
+                std::process::exit(2);
+            };
+            let opts = make_macos();
+            std::process::exit(crate::macos::run_supervisor(
+                &parsed,
+                &opts,
+                (cfg.data_dir)(),
+            ));
+        } else {
+            crate::macos::run_if_asked(cfg.data_dir);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        if args.first().and_then(|s| s.to_str()) != Some("--apply-update") {
+            return;
+        }
+        if let Some(make_win) = cfg.windows {
+            let Some(parsed) = parse_windows_apply_argv(&args) else {
+                std::process::exit(2);
+            };
+            let mut win_cfg = make_win();
+            if let Some(dll) = std::env::var_os(crate::windows::supervisor::COMPANION_DLL_ENV)
+                .and_then(|v| v.into_string().ok())
+                .filter(|s| !s.is_empty())
+            {
+                win_cfg.companion_dll = Some(dll);
+            }
+            #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
+            if let Some(base) = std::env::var_os(crate::windows::supervisor::TEST_UNINSTALL_KEY_ENV)
+                .and_then(|v| v.into_string().ok())
+                .filter(|s| !s.is_empty())
+            {
+                win_cfg.registry_base = Some(base);
+            }
+            std::process::exit(crate::windows::supervisor::run_apply_args(
+                &parsed, &win_cfg,
+            ));
+        } else {
+            crate::windows::run_if_asked(cfg.data_dir);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = cfg.data_dir;
     }
 }
 
 /// Intercepts `--apply-update` (and Linux `--install-linux`/`--uninstall-linux`) early in `main`
 /// before GUI/storage initialization.
 pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
-    #[cfg(target_os = "linux")]
-    crate::linux::run_if_asked(data_dir);
-    #[cfg(target_os = "macos")]
-    crate::macos::run_if_asked(data_dir);
-    #[cfg(windows)]
-    crate::windows::run_if_asked(data_dir);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let _ = data_dir;
+    run_if_asked_with(ApplyHostConfig::new(data_dir));
 }

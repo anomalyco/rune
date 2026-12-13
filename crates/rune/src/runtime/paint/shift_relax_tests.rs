@@ -209,6 +209,7 @@ fn shift_reuses_clip_radius_corners_nested_and_dirty_child_bit_exact() {
     let mut rt = Runtime::new(State { tint_row: false }, view, (420.0, 420.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(State { tint_row: false }, view, (420.0, 420.0), Env::new(true, 1.0));
     for r in [&mut rt, &mut fresh] {
+        r.set_wheel_glide(false);
         r.frame(0.0);
         r.update(|_, tx| tx.scroll_to_y("vp", 48.0));
         for _ in 0..90 { r.frame(1.0 / 120.0); }
@@ -285,22 +286,38 @@ fn shift_reclip_with_inner_layer_preserves_no_clip() {
         )
     }
 
-    let w_rt = Live::new(360.0f32);
-    let w_fresh = Live::new(360.0f32);
+    let (w_strict, w_rt, w_fresh) = (Live::new(360.0f32), Live::new(360.0f32), Live::new(360.0f32));
+    let mut strict = Runtime::new(State { w: w_strict.clone() }, view, (420.0, 420.0), Env::new(true, 1.0));
     let mut rt = Runtime::new(State { w: w_rt.clone() }, view, (420.0, 420.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(State { w: w_fresh.clone() }, view, (420.0, 420.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    fresh.frame(0.0);
+    strict.set_paint_keep_strict(true);
+    for r in [&mut strict, &mut rt, &mut fresh] {
+        r.set_wheel_glide(false);
+        r.frame(0.0);
+    }
     rt.paint.keep.force_copy = true;
     for step in 1..=6 {
         let next_w = 360.0 - step as f32 * 8.0;
+        w_strict.set(next_w);
         w_rt.set(next_w);
         w_fresh.set(next_w);
-        rt.wheel(150.0, 150.0, -3.0);
-        fresh.wheel(150.0, 150.0, -3.0);
+        for r in [&mut strict, &mut rt, &mut fresh] {
+            r.wheel(150.0, 150.0, -3.0);
+        }
+        strict.frame(1.0 / 120.0);
         rt.frame(1.0 / 120.0);
         fresh.paint.keep.off_once = true;
         fresh.frame(1.0 / 120.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict verify mismatch");
+        #[cfg(debug_assertions)]
+        {
+            let card_idx = node_idx_by_key(&strict, "card-1");
+            let plan = strict.paint.keep.verify_shift[card_idx]
+                .unwrap_or_else(|| panic!("step={step}: visible flush-left card-1 must receive a shift plan"));
+            assert!(plan.mode == ShiftMode::Visible, "step={step}: card-1 must shift in ShiftMode::Visible");
+            assert!(plan.clip_changed, "step={step}: card-1 shift plan must record clip_changed");
+            assert_ne!(plan.flags & HAS_LAYER, 0, "step={step}: card-1 shift plan must carry HAS_LAYER");
+        }
         assert!(rt.paint.keep.last_kept > 0, "step={step}: expected reclip+shift reuse with KIND_LAYER");
         assert_bit_exact(&rt, &fresh, &format!("reclip_layer step={step}"));
     }
@@ -568,6 +585,7 @@ fn shift_refuses_stationary_outer_group_rect_with_overflowing_group_hidden_child
         let mut fresh = Runtime::new((), view, (300.0, 200.0), Env::new(true, scale));
         strict.set_paint_keep_strict(true);
         for r in [&mut strict, &mut copy, &mut fresh] {
+            r.set_wheel_glide(false);
             r.frame(0.0);
         }
         copy.paint.keep.force_copy = true;

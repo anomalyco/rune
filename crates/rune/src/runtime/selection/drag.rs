@@ -173,7 +173,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn can_drop_text_into_input(&self, i: usize) -> bool {
         let Some(n) = self.tree.nodes.get(i) else { return false };
         let Some(inp) = n.input.as_deref() else { return false };
-        inp.access.is_some()
+        inp.accepts_text_drop
+            && inp.access.is_some()
             && !self.subtree_exiting(i)
             && self.allowed(i)
             && !self.node_disabled(i)
@@ -238,8 +239,9 @@ impl RuntimeCore {
         direct: bool,
         clicks: u8,
         shift: bool,
+        additive: bool,
     ) -> bool {
-        if shift || clicks != 1 {
+        if shift || additive || clicks != 1 {
             return false;
         }
         self.fill_text_near_node(ji);
@@ -533,6 +535,7 @@ impl RuntimeCore {
         }
         if !self.edit.input_click.captured()
             && !self.kbd.held_mods.shift
+            && !self.is_additive_multi_caret_down(i, false)
             && self.point_in_input_selection(i, x, y).is_some()
         {
             return Some(crate::el::Cursor::Default);

@@ -40,8 +40,9 @@ pub struct Policy<'a> {
 impl Default for Policy<'_> {
     fn default() -> Self {
         Self {
+            symlinks: cfg!(unix),
             allow_extended_headers: true,
-            portable_names: true,
+            portable_names: cfg!(windows),
             required_root: None,
             ..Self::strict_bundle("")
         }

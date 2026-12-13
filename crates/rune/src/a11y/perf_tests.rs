@@ -742,6 +742,7 @@ fn desktop_throttle_streaming_paces_to_80ms_and_flushes_urgent_input_modal_annou
                 text(s.content.clone())
                     .key("stream")
                     .w_full()
+                    .h(56.0)
                     .wrap()
                     .font(TextStyle::new(14.0, 400.0))
                     .reveal(0.25),

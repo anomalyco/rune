@@ -39,9 +39,12 @@ pub use self::ops::{
     remove_dir, repair_scheme, settle_identity, unregister,
 };
 #[cfg(all(windows, feature = "win-install"))]
-pub use location::{InstallLocation, checked_path};
+pub use location::{InstallLocation, checked_path, checked_path_for};
 #[cfg(all(windows, feature = "win-install"))]
-pub use process::{close_running, file_sha256, raw_command_line, running_under};
+pub use process::{
+    close_for_install, close_running, file_sha256, raw_command_line, running_exe,
+    running_for_install, running_under,
+};
 #[cfg(all(windows, feature = "win-install"))]
 pub use ready::{
     LEGACY_READY_GRACE, ReadyOwner, ReadySweepContext, StageReceipt, bundle_version,

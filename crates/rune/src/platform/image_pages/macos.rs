@@ -1,5 +1,5 @@
-//! macOS adapter for `platform::image_pages`: main-thread Mach-O discovery via the static
-//! link-time `_mh_execute_header` symbol plus any startup-loaded bundle-local `.dylib` inside the
+//! macOS adapter for `platform::image_pages`: main-thread Mach-O discovery via
+//! `_NSGetMachExecuteHeader()` plus any startup-loaded bundle-local `.dylib` inside the
 //! executable's directory or enclosing `.app/Contents/`, `32 MiB` `__TEXT` head cold prefetch,
 //! `128 KiB`-chunked `madvise(MADV_WILLNEED)`, `QOS_CLASS_UTILITY` worker QoS, and `mincore`
 //! working-set capture.
@@ -55,7 +55,7 @@ impl ImageBase {
 #[allow(unsafe_code)]
 pub(super) fn read_page_byte(image: &Image, page: u32) -> u8 {
     // SAFETY: caller (`away`) verified `page < image.pages && readable(image, page)`, which lies
-    // inside a process-lifetime mapped `__TEXT` or `__DATA_CONST` segment of `_mh_execute_header`.
+    // inside a process-lifetime mapped `__TEXT` or `__DATA_CONST` segment of the main executable.
     unsafe { std::ptr::read_volatile(image.base.at(page as usize * image.page)) }
 }
 
@@ -75,8 +75,10 @@ struct MachHeader64 {
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    /// Linker-synthesized header of the main Mach-O executable, mapped for process lifetime.
-    static _mh_execute_header: MachHeader64;
+    /// Runtime Mach-O header of the main executable from `libSystem` (`<crt_externs.h>`),
+    /// linking cleanly from both `MH_EXECUTE` binaries and `MH_DYLIB` layered libraries (where
+    /// the static `_mh_execute_header` linker symbol is undefined).
+    fn _NSGetMachExecuteHeader() -> *const MachHeader64;
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_header(image_index: u32) -> *const MachHeader64;
     fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
@@ -205,7 +207,7 @@ fn parse_macho(
     if header.is_null() {
         return None;
     }
-    // SAFETY: `header` points to a mapped process-lifetime `mach_header_64` (`_mh_execute_header`
+    // SAFETY: `header` points to a mapped process-lifetime `mach_header_64` (main executable
     // or a startup-loaded bundle-local dylib captured on the main thread).
     let hdr = unsafe { header.read_unaligned() };
     if hdr.magic != MH_MAGIC_64 {
@@ -324,16 +326,18 @@ fn parse_macho(
     })
 }
 
-/// Discovers this process's main Mach-O image via `_mh_execute_header` and any startup-loaded
-/// bundle-local `.dylib` synchronously on the main thread before spawning the worker.
+/// Discovers this process's main Mach-O image via `_NSGetMachExecuteHeader()` and any
+/// startup-loaded bundle-local `.dylib` synchronously on the main thread before spawning the
+/// worker.
 #[allow(unsafe_code)]
 pub(super) fn image() -> Option<Image> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns the kernel page size.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .ok()
         .filter(|p| p.is_power_of_two())?;
-    // SAFETY: `_mh_execute_header` is the linker-synthesized Mach-O header of this executable.
-    let main_hdr = unsafe { &raw const _mh_execute_header };
+    // SAFETY: `_NSGetMachExecuteHeader()` returns a process-lifetime pointer to the main
+    // Mach-O executable's header (or null if unavailable, which `parse_macho` rejects).
+    let main_hdr = unsafe { _NSGetMachExecuteHeader() };
     let main = parse_macho(main_hdr, None, page)?;
     if main.sections.is_empty() || main.max_end_bytes == 0 {
         return None;
@@ -414,7 +418,7 @@ fn advise_runs(base: ImageBase, page: usize, runs: &[(u32, u32)], max_bytes: Opt
         while off < end && remaining > 0 {
             let len = ASK.min(end - off).min(remaining);
             // SAFETY: page-aligned range inside a readable mapped segment of this process's
-            // process-lifetime image (`_mh_execute_header` or startup-loaded bundle dylib);
+            // process-lifetime image (main executable or startup-loaded bundle dylib);
             // `MADV_WILLNEED` does not modify memory and failures are harmless.
             unsafe {
                 let _ = libc::madvise(base.at(off).cast_mut().cast(), len, libc::MADV_WILLNEED);
@@ -460,7 +464,7 @@ pub(super) fn held(image: &Image) -> Option<Runs> {
                 .at((first + done) as usize * image.page)
                 .cast::<c_void>();
             let len = chunk as usize * image.page;
-            // SAFETY: `addr` is page-aligned within a mapped segment of `_mh_execute_header` for
+            // SAFETY: `addr` is page-aligned within a mapped segment of the main executable for
             // `len` bytes, and `vec` has capacity `>= chunk` (`len / page`).
             let rc = unsafe { libc::mincore(addr, len, vec.as_mut_ptr().cast::<c_char>()) };
             if rc != 0 {

@@ -21,6 +21,8 @@ pub(in crate::window) mod launch_display;
 pub(in crate::window) mod launch_drawables;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod loop_frame;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(in crate::window) mod metal_alpha;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod native;
 pub(in crate::window) mod pacing;
@@ -98,6 +100,11 @@ pub(crate) use presented::{PresentedSurface, resting_app_runtime_eligible};
 pub(crate) use setup::{SurfaceParams, alpha_pass, build_renderer, configure_surface};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use usage::initial_surface_usage;
+#[cfg(target_os = "macos")]
+pub(crate) use metal_alpha::{
+    MetalAlpha, draws_need_under_alpha, frame_needs_under_alpha, sync_metal_alpha_before_acquire,
+    upgrade_metal_alpha,
+};
 #[cfg(target_vendor = "apple")]
 pub(crate) use usage::{
     MetalCopySrc, frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire,

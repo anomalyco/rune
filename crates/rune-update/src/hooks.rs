@@ -25,6 +25,16 @@ pub enum ProfileLease {
     Unknown,
 }
 
+/// Result of [`UpdateHooks::open_external_url`] indicating whether the host handled opening the
+/// external download link or wants the platform backend to invoke the OS default opener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalOpen {
+    /// Host handled opening the URL (for example, via a custom browser or test harness).
+    Handled,
+    /// Delegate opening the URL to the platform's default OS opener.
+    UseSystemDefault,
+}
+
 /// Host application callbacks injected into [`crate::service::UpdaterService`] and platform
 /// backends so `rune-update` remains 100% app-agnostic.
 pub trait UpdateHooks: Send + Sync {
@@ -46,9 +56,17 @@ pub trait UpdateHooks: Send + Sync {
         }
     }
 
-    /// Opens an external download URL (e.g. via `harness_log` or OS browser open).
-    fn open_external_url(&self, _url: &str) -> Result<(), String> {
-        Err("External installer is unavailable".to_owned())
+    /// Opens an external download URL (e.g. via `harness_log` or a custom host browser).
+    ///
+    /// Returning `Ok(ExternalOpen::UseSystemDefault)` delegates to the platform's native opener;
+    /// returning `Err(_)` fails closed without falling through to the OS opener.
+    fn open_external_url(&self, _url: &str) -> Result<ExternalOpen, String> {
+        Ok(ExternalOpen::UseSystemDefault)
+    }
+
+    /// Receives diagnostic log messages emitted by the updater state machine.
+    fn on_log(&self, _is_error: bool, msg: &str) {
+        eprintln!("updater: {msg}");
     }
 
     fn format_up_to_date(&self, version: &str) -> String {

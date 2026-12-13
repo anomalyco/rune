@@ -264,16 +264,15 @@ impl Renderer {
     /// steps so a region that grows or moves by a few pixels makes no texture, and a texture
     /// stays while it holds them and isn't four times their area. (A frosted pill in a
     /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
-    pub fn backdrop_frame(&self, (vw, vh): (u32, u32)) -> ([u32; 2], [u32; 2]) {
+    pub fn backdrop_frame(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> ([u32; 2], [u32; 2]) {
         let mut reads: Option<[u32; 4]> = None;
         for (at, i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
             if !is_blur && i.params[0] == 0.0 {
                 continue;
             }
-            if self.effect_target(*at).is_none() {
-                continue;
-            }
+            let Some((target, _)) = self.effect_target(*at) else { continue };
+            if is_blur && target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
             let rect = if is_blur {
                 let Some(plan) = backdrop_blur::plan_region(i, (vw, vh)) else { continue };
                 let r = plan.region;
@@ -320,7 +319,7 @@ impl Renderer {
     /// it via `add_format` / `set_format` — not merely because an isolated layer ran earlier and
     /// left it in `self.extra`. Unused copies age out via [`pass::BackdropRetention`], unbinding
     /// their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
-    pub fn prepare_backdrops(&mut self, device: &wgpu::Device, viewport: (u32, u32)) {
+    pub fn prepare_backdrops(&mut self, device: &wgpu::Device, viewport: (u32, u32), cull_root_blurs: bool) {
         let mut main_used = false;
         let mut layer_used = false;
         for &(at, ref i) in &self.effects {
@@ -333,8 +332,8 @@ impl Renderer {
             }
             match self.effect_target(at) {
                 Some((Some(_), _)) => layer_used = true,
-                Some((None, _)) => main_used = true,
-                None => {}
+                Some((None, _)) if !(is_blur && self.root_blur_occluded(at, cull_root_blurs)) => main_used = true,
+                _ => {}
             }
         }
         self.backdrop_used = main_used || layer_used;
@@ -344,7 +343,7 @@ impl Renderer {
         if self.backdrop_used {
             // Every active pooled copy holds the same part of the window, so a backdrop reads the
             // same texels whichever format its pass draws in.
-            let (origin, size) = self.backdrop_frame(viewport);
+            let (origin, size) = self.backdrop_frame(viewport, cull_root_blurs);
             if main_used {
                 self.ensure_backdrop(device, main_format, origin, size);
                 for index in 0..self.extra.len() {
@@ -520,21 +519,15 @@ impl Renderer {
             self.layers.release_blur_pool();
         }
         self.layers.forget_descriptors();
-        // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
-        // none (a session's jump button had blurred what was under it, and Home doesn't). When
-        // only a subset of formats stayed active (for example a layer-scoped blur closed while a
-        // root blur remained), drop the inactive format copies and any unused blur pyramid.
-        if all || !self.backdrop_used {
-            self.backdrops.clear();
-            if let Some(blur) = &mut self.backdrop_blur {
-                blur.give_back();
-            }
-        } else {
-            self.drop_inactive_backdrops();
+        // Drop backdrop copies and blur pyramid on both visible idle rest (`all == false`) and
+        // hidden rest (`all == true`) so idle windows hold 0 backdrop/pyramid texture bytes. Keep
+        // the lightweight `BackdropBlur` shell when a blur was active on screen (two-step contract).
+        let had_active_blur = self.has_backdrop_blur();
+        self.backdrops.clear();
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.give_back();
         }
-        // Release hidden or idle BackdropBlur persistent handles (white/dummy textures + uniforms
-        // buffer) outside any lock; compiled pipelines stay warm in the device pipeline cache.
-        if all || self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
+        if all || (!had_active_blur && self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle)) {
             drop(self.backdrop_blur.take());
         }
         crate::upload::drain_pending_head_drops();

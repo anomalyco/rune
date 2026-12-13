@@ -153,6 +153,7 @@ impl ElectronYamlFeed {
             channel: ctx.feed_channel.to_owned(),
             target_key: ctx.platform.target_key().to_owned(),
             fallback: None,
+            fallback_target_key: None,
             alternate_sha256s: Vec::new(),
             required: false,
             rollout_percent: rollout,

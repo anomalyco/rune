@@ -2,12 +2,12 @@
 //!
 //! - Layer-shell-only apps with no regular window own a clipboard `wl_data_source` directly on
 //!   winit's `wl_display` via `wl_data_device.set_selection` with zero persistent threads
-//!   (`!native_worker_started()`, `!drop::has_watch(display_ptr)`) even when the compositor
-//!   advertises `ext_data_control_manager_v1`.
+//!   (`!native_worker_started()`) even when the compositor advertises
+//!   `ext_data_control_manager_v1`.
 //! - The owned `wl_data_source` outlives closing the originating overlay: copy -> drop overlay
 //!   -> `wl_data_source.send` still serves the text through `wayland_wake::dispatch_pending_queues`.
 //! - `wl_data_source.cancelled` and replacement writes destroy the old source, fire `on_lost`,
-//!   ignore stale `cancelled` events, and disarm `needs_clipboard_wake()`.
+//!   ignore stale `cancelled` events, and disarm `needs_wayland_wake()`.
 //! - Unfocused writes (before input or after `wl_keyboard.leave` / `wl_pointer.leave`, including
 //!   without a prior `enter`) return `false` for worker fallback without firing `on_lost`.
 //! - Dead foreign-display teardowns (`mark_display_dead` and compositor EOF) skip
@@ -501,10 +501,10 @@ impl MockCompositor {
 }
 
 /// Layer-shell-only app (zero regular windows): copy from a keyboard-focused overlay writes
-/// directly via `wl_data_device.set_selection` with zero clipboard worker or `WaylandWatch`
-/// threads (even when `ext_data_control_manager_v1` is advertised), outlives dropping the
-/// overlay, serves `wl_data_source.send` through `wayland_wake::dispatch_pending_queues`, and
-/// frees the source on `cancelled`.
+/// directly via `wl_data_device.set_selection` with zero clipboard worker or reader threads
+/// (even when `ext_data_control_manager_v1` is advertised), outlives dropping the overlay,
+/// serves `wl_data_source.send` through `wayland_wake::dispatch_pending_queues`, and frees
+/// the source on `cancelled`.
 #[test]
 fn wayland_overlay_copy_survives_close_serves_send_and_frees_on_cancelled_with_zero_threads() -> std::io::Result<()> {
     let Some(mut mock) = MockCompositor::start(true)? else {
@@ -512,9 +512,8 @@ fn wayland_overlay_copy_survives_close_serves_send_and_frees_on_cancelled_with_z
     };
     mock.bind_clipboard();
     assert!(drop_wire::has_controller(mock.display_ptr));
-    assert!(!drop_wire::has_watch(mock.display_ptr), "clipboard binding must not spawn WaylandWatch");
     assert!(serial_wire::has_listeners(), "clipboard binding must attach serial::wire");
-    assert!(!drop_wire::needs_clipboard_wake(), "no wake_on_wayland_read before owning a selection");
+    assert!(!drop_wire::needs_wayland_wake(), "no wake_on_wayland_read before owning a selection");
 
     // Keyboard focus and Ctrl+C serial on the overlay surface.
     mock.send_keyboard_enter(76)?;
@@ -550,9 +549,8 @@ fn wayland_overlay_copy_survives_close_serves_send_and_frees_on_cancelled_with_z
         !crate::clipboard::native_worker_started(),
         "focused Wayland copy must not spawn rune-clipboard or rune-wl-clip",
     );
-    assert!(!drop_wire::has_watch(mock.display_ptr), "copy must not spawn WaylandWatch");
     assert!(drop_wire::owns_clipboard());
-    assert!(drop_wire::needs_clipboard_wake(), "owned wl_data_source must arm wake_on_wayland_read");
+    assert!(drop_wire::needs_wayland_wake(), "owned wl_data_source must arm wake_on_wayland_read");
 
     // Confirm `Tx::copy_then` callback receives Ok(()) on the next receive pass.
     assert!(overlay_host.core.clipboard.receive_core(overlay_host.app.rt_mut()));
@@ -579,7 +577,7 @@ fn wayland_overlay_copy_survives_close_serves_send_and_frees_on_cancelled_with_z
     let mut no_hosts: Vec<Option<Box<dyn AnyHost>>> = Vec::new();
     wayland_wake::dispatch_pending_queues(&mut no_hosts);
     assert!(drop_wire::owns_clipboard(), "owned wl_data_source must outlive closing the overlay");
-    assert!(drop_wire::needs_clipboard_wake(), "wake_on_wayland_read must stay armed after overlay closes");
+    assert!(drop_wire::needs_wayland_wake(), "wake_on_wayland_read must stay armed after overlay closes");
 
     // Another client pastes: mock compositor sends wl_data_source.send on the display connection.
     let (read_fd, write_fd) = make_pipe().expect("make_pipe");
@@ -602,7 +600,7 @@ fn wayland_overlay_copy_survives_close_serves_send_and_frees_on_cancelled_with_z
     wayland_wake::dispatch_pending_queues(&mut no_hosts);
     mock.wait_destroy_source(source_id);
     assert!(!drop_wire::owns_clipboard());
-    assert!(!drop_wire::needs_clipboard_wake(), "cancelled source must disarm wake_on_wayland_read");
+    assert!(!drop_wire::needs_wayland_wake(), "cancelled source must disarm wake_on_wayland_read");
     assert!(!crate::clipboard::native_worker_started());
 
     mock.finish(false);
@@ -719,11 +717,11 @@ fn wayland_dead_display_skips_clipboard_proxy_destroy_and_release() -> std::io::
     let offer = ClipboardOffer::new().text("before disconnect");
     assert!(drop_wire::try_write_focused(&offer, false));
     let (source_id, _) = mock.wait_set_selection();
-    assert!(drop_wire::needs_clipboard_wake());
+    assert!(drop_wire::needs_wayland_wake());
 
     // Simulate display failure / post-disconnect teardown while the socket is still inspectable.
     drop_wire::mark_display_dead(mock.display_ptr);
-    assert!(!drop_wire::needs_clipboard_wake(), "dead display must disarm wake_on_wayland_read");
+    assert!(!drop_wire::needs_wayland_wake(), "dead display must disarm wake_on_wayland_read");
     assert!(!drop_wire::owns_clipboard());
 
     let fallback_lost = Arc::new(AtomicUsize::new(0));
@@ -786,7 +784,7 @@ fn wayland_compositor_eof_abandons_owned_clipboard_cleanly() -> std::io::Result<
     drop_wire::dispatch_pending_clipboard();
 
     assert!(!drop_wire::owns_clipboard());
-    assert!(!drop_wire::needs_clipboard_wake());
+    assert!(!drop_wire::needs_wayland_wake());
     assert_eq!(lost.load(Ordering::Acquire), 1, "EOF must fire on_lost for abandoned selection");
 
     drop_wire::shutdown();

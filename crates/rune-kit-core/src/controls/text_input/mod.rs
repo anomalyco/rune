@@ -244,6 +244,14 @@ macro_rules! common_field_setters {
             self.edits.visual(move |e| e.reveal_caret_on_focus(on));
             self
         }
+        /// Configures modifier+click additive multi-caret placement and dragging
+        /// ([`El::multi_caret_click`](rune::El::multi_caret_click)). Off by default
+        /// ([`MultiCaretClick::Off`](rune::MultiCaretClick::Off)).
+        pub fn multi_caret_click(mut self, mode: impl Into<rune::MultiCaretClick>) -> Self {
+            let mode = mode.into();
+            self.edits.visual(move |e| e.multi_caret_click(mode));
+            self
+        }
         #[doc = concat!(
             "Make the field read-only ([`El::read_only`](rune::El::read_only)): keeps focus, caret,\n",
             "keyboard and pointer navigation/selection, and Copy while refusing typing, Cut, Paste,\n",

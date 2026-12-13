@@ -3,22 +3,25 @@
 use std::io::{self, Write};
 
 use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts};
+use rune_present::{FrameExecPath, FramePacingCode};
 
 use crate::activity::Activity;
 use crate::export::{CaptureExport, EXPORT_SCHEMA_VERSION};
-use crate::export_ring::outcome_index;
+use crate::export_ring::{ExportFrame, GateSkipCounts, outcome_index};
 use crate::monitor::Capture;
 use crate::spans::nanos_to_us_round_u64;
 use crate::stages::{EXPORT_STAGE_COUNT, STAGE_NAMES, stage_name_by_index};
 
+mod fast;
 mod memory;
 mod prim;
 
+use fast::write_fast_paths;
 use memory::write_memory;
 pub(crate) use prim::{write_f64, write_json_str, write_ns_as_us, write_u64};
 use prim::{
-    format_utc_iso8601_ms, write_comma_opt_u64, write_comma_u64, write_f32, write_i128,
-    write_json_pair_key, write_us_as_ms,
+    format_utc_iso8601_ms, write_comma_opt_i64, write_comma_opt_u64, write_comma_u64, write_f32,
+    write_i128, write_json_pair_key, write_signed_us_as_ms, write_us_as_ms,
 };
 
 pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
@@ -131,6 +134,28 @@ fn write_meta(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         m.running_plugin_count,
         m.server_count,
     )?;
+    if let Some(c) = m.app_commit {
+        kv(out, b", \"appCommit\": ", c, write_json_str)?;
+    }
+    if let Some(c) = m.rune_commit {
+        kv(out, b", \"runeCommit\": ", c, write_json_str)?;
+    }
+    if let Some(focused) = m.window_focused {
+        out.write_all(if focused {
+            b", \"windowFocused\": true"
+        } else {
+            b", \"windowFocused\": false"
+        })?;
+    }
+    if let Some(max_hz) = m.display_max_hz {
+        kv(out, b", \"displayMaxHz\": ", max_hz, write_f32)?;
+    }
+    if let Some(mode) = m.pacing_mode {
+        kv(out, b", \"pacingMode\": ", mode, write_json_str)?;
+    }
+    if let Some(cap) = m.pacing_cap {
+        write!(out, ", \"pacingCap\": {cap}")?;
+    }
     if let Some(gpu) = exp.gpu.as_deref() {
         out.write_all(b", \"gpu\": ")?;
         write_gpu_meta(out, gpu)?;
@@ -177,7 +202,30 @@ fn write_dictionaries(out: &mut impl Write, exp: &CaptureExport) -> io::Result<(
     write_json_str_array(out, &STAGE_NAMES)?;
     out.write_all(b",\n    \"hostSpans\": ")?;
     write_json_str_array(out, exp.host_span_table.names())?;
-    out.write_all(b",\n    \"outcomes\": [\"drawn\", \"unchanged\", \"skipped\"]\n  }")
+    out.write_all(b",\n    \"outcomes\": [\"drawn\", \"unchanged\", \"skipped\"]")?;
+    out.write_all(b",\n    \"execPaths\": ")?;
+    write_json_str_array(out, &FrameExecPath::NAMES)?;
+    out.write_all(b",\n    \"wholeReasons\": ")?;
+    write_json_str_array(out, &exp.whole_reason_names)?;
+    out.write_all(b",\n    \"pacingCodes\": ")?;
+    write_json_str_array(out, &FramePacingCode::NAMES)?;
+    out.write_all(b"\n  }")
+}
+
+fn write_gate_skips(out: &mut impl Write, gs: GateSkipCounts) -> io::Result<()> {
+    write!(out, "{{ \"total\": {}", gs.total)?;
+    for (k, v) in [
+        ("stale", gs.stale),
+        ("submitGap", gs.submit_gap),
+        ("targetGap", gs.target_gap),
+        ("drain", gs.drain),
+        ("other", gs.other),
+    ] {
+        if v != 0 {
+            write!(out, ", \"{k}\": {v}")?;
+        }
+    }
+    out.write_all(b" }")
 }
 
 fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
@@ -244,7 +292,11 @@ fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     out.write_all(b", \"dominantBreachStage\": ")?;
     write_opt(out, r.dominant_breach_stage, write_json_str)?;
 
-    out.write_all(b" },\n    \"caches\": { \"memo\": ")?;
+    write!(
+        out,
+        " }},\n    \"caches\": {{ \"windowSamples\": {}, \"memo\": ",
+        exp.cache_window_samples
+    )?;
     write_cache_counts(out, exp.memo_cache)?;
     kv(out, b", \"paint\": ", exp.paint_cache, write_cache_counts)?;
     kv(out, b", \"app\": ", exp.app_cache, write_cache_counts)?;
@@ -259,8 +311,17 @@ fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     write_us_as_ms(out, g.span_us)?;
     write!(
         out,
-        ", \"outcomeCounts\": {{ \"drawn\": {drawn}, \"unchanged\": {unchanged}, \"skipped\": {skipped} }}, \"omittedQuietAttempts\": {}, \"hostUnavailableCount\": {} }}",
-        g.omitted_quiet_attempts, g.host_unavailable_count,
+        ", \"outcomeCounts\": {{ \"drawn\": {drawn}, \"unchanged\": {unchanged}, \"skipped\": {skipped} }}, \"omittedQuietAttempts\": {}, \"omittedUnchanged\": {}, \"omittedSkipped\": {}, \"gateSkips\": ",
+        g.omitted_quiet_attempts, g.omitted_unchanged, g.omitted_skipped,
+    )?;
+    write_gate_skips(out, g.gate_skips)?;
+    out.write_all(b", \"caches\": { \"memo\": ")?;
+    write_cache_counts(out, g.memo_cache)?;
+    kv(out, b", \"paint\": ", g.paint_cache, write_cache_counts)?;
+    write!(
+        out,
+        " }}, \"hostUnavailableCount\": {} }}",
+        g.host_unavailable_count
     )?;
 
     out.write_all(b",\n    \"topHostSpans\": [")?;
@@ -298,113 +359,6 @@ fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     } else {
         close_array(out, exp.top_systems.is_empty(), b"]\n  }")
     }
-}
-
-fn write_fast_paths(out: &mut impl Write, fp: &crate::FastPathsReport) -> io::Result<()> {
-    let r = &fp.remount;
-    let b = &r.blockers;
-    write!(
-        out,
-        "{{\n    \"remount\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"bounded\": {},\n      \"blocked\": {},\n      \"classified\": {},\n      \"boundedRate\": ",
-        r.observed_samples,
-        r.interval_resets,
-        r.bounded,
-        r.blocked(),
-        r.classified(),
-    )?;
-    write_opt(out, r.bounded_rate(), write_f64)?;
-    write!(
-        out,
-        ",\n      \"blockers\": {{ \"multiOrItems\": {}, \"sizingOrEpoch\": {}, \"scrollport\": {}, \"boundaryStyle\": {}, \"interiorHazard\": {}, \"crossBoundary\": {}, \"postCheck\": {} }}",
-        b.multi_or_items,
-        b.sizing_or_epoch,
-        b.scrollport,
-        b.boundary_style,
-        b.interior_hazard,
-        b.cross_boundary,
-        b.post_check,
-    )?;
-    let reasons = &b.cross_boundary_reasons;
-    write!(
-        out,
-        ",\n      \"crossBoundaryReasons\": {{ \"layoutRead\": {}, \"scrollportState\": {}, \"exteriorHazard\": {}, \"interiorHazard\": {}, \"ancestorHazard\": {}, \"overlayPortal\": {}, \"shadowCheck\": {} }}\n    }}",
-        reasons.layout_read,
-        reasons.scrollport_state,
-        reasons.exterior_hazard,
-        reasons.interior_hazard,
-        reasons.ancestor_hazard,
-        reasons.overlay_portal,
-        reasons.shadow_check,
-    )?;
-    if let Some(u) = &fp.upload {
-        let rr = &u.reject_reasons;
-        write!(
-            out,
-            ",\n    \"upload\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"writeCalls\": {},\n      \"prefixHits\": {},\n      \"prefixFallbacks\": {},\n      \"candidateCalls\": {},\n      \"noCandidateCalls\": {},\n      \"patchedCalls\": {},\n      \"candidateHitRate\": ",
-            u.observed_samples,
-            u.interval_resets,
-            u.write_calls,
-            u.prefix_hits,
-            u.prefix_fallbacks,
-            u.candidate_calls(),
-            u.no_candidate_calls,
-            u.patched_calls,
-        )?;
-        write_opt(out, u.candidate_hit_rate(), write_f64)?;
-        out.write_all(b",\n      \"writeCallHitRate\": ")?;
-        write_opt(out, u.write_call_hit_rate(), write_f64)?;
-        write!(
-            out,
-            ",\n      \"skippedPrefixInstances\": {},\n      \"skippedPrefixBytes\": {},\n      \"scannedInstances\": {},\n      \"scannedBytes\": {},\n      \"comparedInstances\": {},\n      \"proofComparedInstances\": {},\n      \"uploadedSpans\": {},\n      \"uploadedInstances\": {},\n      \"uploadedBytes\": {},\n      \"rejectReasons\": {{ \"noShadowBaseline\": {}, \"streamOrPaintMismatch\": {}, \"deviceOrBufferChanged\": {}, \"atlasEpochChanged\": {}, \"imageEpochChanged\": {}, \"surfaceOrEnvChanged\": {}, \"layerOrEffectActive\": {}, \"guardMismatch\": {} }}\n    }}",
-            u.skipped_prefix_instances,
-            u.skipped_prefix_bytes,
-            u.scanned_instances,
-            u.scanned_bytes,
-            u.compared_instances,
-            u.proof_compared_instances,
-            u.uploaded_spans,
-            u.uploaded_instances,
-            u.uploaded_bytes,
-            rr.no_shadow_baseline,
-            rr.stream_or_paint_mismatch,
-            rr.device_or_buffer_changed,
-            rr.atlas_epoch_changed,
-            rr.image_epoch_changed,
-            rr.surface_or_env_changed,
-            rr.layer_or_effect_active,
-            rr.guard_mismatch,
-        )?;
-    }
-    if let Some(d) = &fp.damage {
-        let wr = &d.whole_reasons;
-        write!(
-            out,
-            ",\n    \"damage\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"partialFrames\": {},\n      \"wholeFrames\": {},\n      \"totalFrames\": {},\n      \"partialRate\": ",
-            d.observed_samples,
-            d.interval_resets,
-            d.partial_frames,
-            d.whole_frames,
-            d.total_frames(),
-        )?;
-        write_opt(out, d.partial_rate(), write_f64)?;
-        out.write_all(b",\n      \"meanDamagePct\": ")?;
-        write_opt(out, d.mean_damage_pct(), write_f64)?;
-        write!(
-            out,
-            ",\n      \"wholeReasons\": {{ \"mostChanged\": {}, \"manyChanged\": {}, \"reordered\": {}, \"layerOrEffect\": {}, \"surfaceForcesWhole\": {}, \"keptBehindOrInit\": {}, \"glyphAtlas\": {}, \"image\": {}, \"retainedPose\": {}, \"other\": {} }}\n    }}",
-            wr.most_changed,
-            wr.many_changed,
-            wr.reordered,
-            wr.layer_or_effect,
-            wr.surface_forces_whole,
-            wr.kept_behind_or_init,
-            wr.glyph_atlas,
-            wr.image,
-            wr.retained_pose,
-            wr.other,
-        )?;
-    }
-    out.write_all(b"\n  }")
 }
 
 fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
@@ -482,6 +436,42 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
             out.write_all(b", \"damagePct\": ")?;
             write_opt(out, f.damage_pct().map(u64::from), write_u64)?;
         }
+        if f.exec_path() != FrameExecPath::Unknown {
+            kv(out, b", \"path\": ", f.exec_path().as_str(), write_json_str)?;
+        }
+        if let Some(why) = f.whole_why_from(&exp.whole_reason_names) {
+            kv(out, b", \"wholeWhy\": ", why, write_json_str)?;
+        }
+        if f.paint_passes() != 1 {
+            write!(out, ", \"paintPasses\": {}", f.paint_passes())?;
+        }
+        if f.pacing_code() != FramePacingCode::Unknown {
+            kv(
+                out,
+                b", \"pacing\": ",
+                f.pacing_code().as_str(),
+                write_json_str,
+            )?;
+        }
+        if let Some(wait_us) = f.present_wait_us() {
+            kv(
+                out,
+                b", \"presentWaitMs\": ",
+                u64::from(wait_us),
+                write_us_as_ms,
+            )?;
+        }
+        if let Some(dt_us) = f.present_dt_us() {
+            kv(out, b", \"presentDtMs\": ", u64::from(dt_us), write_us_as_ms)?;
+        }
+        if let Some(lag_us) = f.target_lag_us() {
+            kv(
+                out,
+                b", \"targetLagMs\": ",
+                i128::from(lag_us),
+                write_signed_us_as_ms,
+            )?;
+        }
         out.write_all(b" }")?;
     }
     out.write_all(b"\n  ]")
@@ -490,11 +480,15 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
 fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     let seq_base = exp.frames.first().map_or(0, |f| f.seq);
     let at_base_us = exp.frames.first().map_or(0, |f| f.at_us);
-    let has_gpu_cols = exp
-        .frames
-        .iter()
-        .any(|f| f.has_gpu_stats() || f.gpu_us().is_some());
-    let cols = if has_gpu_cols {
+    let has_diag_cols = exp.frames.iter().any(ExportFrame::has_diag_cols);
+    let has_gpu_cols = has_diag_cols
+        || exp
+            .frames
+            .iter()
+            .any(|f| f.has_gpu_stats() || f.gpu_us().is_some());
+    let cols = if has_diag_cols {
+        "[\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\",\"gpuUs\",\"drawCalls\",\"renderPasses\",\"damagePct\",\"path\",\"wholeWhy\",\"paintPasses\",\"pacing\",\"presentWaitUs\",\"presentDtUs\",\"targetLagUs\"]"
+    } else if has_gpu_cols {
         "[\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\",\"gpuUs\",\"drawCalls\",\"renderPasses\",\"damagePct\"]"
     } else {
         "[\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\"]"
@@ -566,6 +560,15 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
             write_comma_opt_u64(out, f.draw_calls().map(u64::from))?;
             write_comma_opt_u64(out, f.render_passes().map(u64::from))?;
             write_comma_opt_u64(out, f.damage_pct().map(u64::from))?;
+        }
+        if has_diag_cols {
+            write_comma_u64(out, u64::from(f.exec_path().as_u8()))?;
+            write_comma_opt_u64(out, f.whole_why_idx().checked_sub(1).map(u64::from))?;
+            write_comma_u64(out, u64::from(f.paint_passes()))?;
+            write_comma_u64(out, u64::from(f.pacing_code().as_u8()))?;
+            write_comma_opt_u64(out, f.present_wait_us().map(u64::from))?;
+            write_comma_opt_u64(out, f.present_dt_us().map(u64::from))?;
+            write_comma_opt_i64(out, f.target_lag_us().map(i64::from))?;
         }
         out.write_all(b"]")?;
     }

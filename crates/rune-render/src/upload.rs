@@ -8,6 +8,7 @@
 
 use std::sync::atomic::Ordering;
 
+use rune_present::timing::stage::{FrameStage, StageGuard};
 use rune_staging::Staging;
 
 use super::*;
@@ -481,11 +482,9 @@ impl Renderer {
                     .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
                 || self.outlines_need_upload(&atlas.outlines, staging_lost));
         let mut glyph_atlas_stage = if atlas_work {
-            rune_present::timing::stage::StageGuard::enter(
-                rune_present::timing::stage::FrameStage::GlyphAtlas,
-            )
+            StageGuard::enter(FrameStage::GlyphAtlas)
         } else {
-            rune_present::timing::stage::StageGuard::default()
+            StageGuard::default()
         };
         let atlas_structural_gen_before = self.layers.atlas_structural_gen;
         let bindings_before = self.layers.binding_generation();
@@ -686,82 +685,89 @@ impl Renderer {
         }
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
-        let was_batched = self.uploads.batched;
-        if !was_batched {
-            if let Some((fc, prev_len)) = write_out.batch_resume {
-                self.batch_from(fc, prev_len, instances);
-            } else {
-                self.batch(instances);
-            }
-        } else {
-            // Same batches: only the effects' copies of their instances can be out of date.
-            for (at, effect) in &mut self.effects {
-                *effect = instances[*at as usize];
-            }
-        }
-        if self.uploads.shadow_instances().is_some() {
-            if self.uploads.run_bounds_valid || !self.uploads.run_bounds.is_empty() {
-                self.uploads.invalidate_run_bounds();
-            }
-        } else if !was_batched
-            || write_out.uploaded_any
-            || !self.uploads.run_bounds_valid_for(instances.len())
         {
-            draw::runs::build_run_bounds(&self.kinds, instances, &mut self.uploads.run_bounds);
-            self.uploads.run_bounds_len = instances.len();
-            self.uploads.run_bounds_valid = true;
-        }
-        let occ_before = self.uploads.occlusion.heap_bytes();
-        #[cfg(feature = "media")]
-        self.uploads
-            .occlusion
-            .ensure(instances, self.surfaces.as_ref());
-        #[cfg(not(feature = "media"))]
-        self.uploads.occlusion.ensure(instances);
-        if self.uploads.occlusion.heap_bytes() != occ_before {
-            self.uploads.sync_gauge();
-        }
-        let has_layers = self.uploads.has_layers;
-        // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
-        // scope untouched under matching renderer state, keeps the last frame's layer plan.
-        let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
-            || (has_layers
-                && if !write_out.layers_touched {
-                    self.can_keep_unchanged_layers(instances.len(), viewport, &staging)
+            let _occlude = StageGuard::enter(FrameStage::Occlude);
+            let was_batched = self.uploads.batched;
+            if !was_batched {
+                if let Some((fc, prev_len)) = write_out.batch_resume {
+                    self.batch_from(fc, prev_len, instances);
                 } else {
-                    write_out.same_layer_structure
-                        && self.try_keep_inline_only_layers(
-                            instances,
-                            viewport,
-                            &staging,
-                            write_out.first_changed.unwrap_or(0),
-                        )
-                });
-        if !layers_kept {
-            let scoped = has_layers && write_out.same_layer_structure;
-            self.prepare_layers_inner(
-                device,
-                queue,
-                if has_layers { instances } else { &[] },
-                viewport,
-                scoped,
-            );
-        } else {
-            self.tick_retained_age_and_expire_spares(device);
-            if atlas_changed || self.layers.binding_generation() != bindings_before {
-                self.refresh_layer_bindings(device);
+                    self.batch(instances);
+                }
+            } else {
+                // Same batches: only the effects' copies of their instances can be out of date.
+                for (at, effect) in &mut self.effects {
+                    *effect = instances[*at as usize];
+                }
             }
+            if self.uploads.shadow_instances().is_some() {
+                if self.uploads.run_bounds_valid || !self.uploads.run_bounds.is_empty() {
+                    self.uploads.invalidate_run_bounds();
+                }
+            } else if !was_batched
+                || write_out.uploaded_any
+                || !self.uploads.run_bounds_valid_for(instances.len())
+            {
+                draw::runs::build_run_bounds(&self.kinds, instances, &mut self.uploads.run_bounds);
+                self.uploads.run_bounds_len = instances.len();
+                self.uploads.run_bounds_valid = true;
+            }
+            let occ_before = self.uploads.occlusion.heap_bytes();
             #[cfg(feature = "media")]
-            if self.surfaces.is_some() {
-                self.position_layer_surfaces(queue);
+            self.uploads
+                .occlusion
+                .ensure(instances, self.surfaces.as_ref());
+            #[cfg(not(feature = "media"))]
+            self.uploads.occlusion.ensure(instances);
+            if self.uploads.occlusion.heap_bytes() != occ_before {
+                self.uploads.sync_gauge();
             }
-            self.sync_kept_layer_reuse(&staging);
         }
-        self.sync_resident_caches(&mut atlas.resident_caches);
-        self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
-        self.prepare_backdrops(device, viewport);
-        // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
-        self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush);
+        {
+            let _layers = StageGuard::enter(FrameStage::Layers);
+            let has_layers = self.uploads.has_layers;
+            // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
+            // scope untouched under matching renderer state, keeps the last frame's layer plan.
+            let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
+                || (has_layers
+                    && if !write_out.layers_touched {
+                        self.can_keep_unchanged_layers(instances.len(), viewport, &staging)
+                    } else {
+                        write_out.same_layer_structure
+                            && self.try_keep_inline_only_layers(
+                                instances,
+                                viewport,
+                                &staging,
+                                write_out.first_changed.unwrap_or(0),
+                            )
+                    });
+            if !layers_kept {
+                let scoped = has_layers && write_out.same_layer_structure;
+                self.prepare_layers_inner(
+                    device,
+                    queue,
+                    if has_layers { instances } else { &[] },
+                    viewport,
+                    scoped,
+                );
+            } else {
+                self.tick_retained_age_and_expire_spares(device);
+                if atlas_changed || self.layers.binding_generation() != bindings_before {
+                    self.refresh_layer_bindings(device);
+                }
+                #[cfg(feature = "media")]
+                if self.surfaces.is_some() {
+                    self.position_layer_surfaces(queue);
+                }
+                self.sync_kept_layer_reuse(&staging);
+            }
+            self.sync_resident_caches(&mut atlas.resident_caches);
+            self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+            let cull_root_blurs = is_ui && !self.layer_has_shader(None) && self.layer_blend(None) != Blend::PlusLighter;
+            self.prepare_backdrops(device, viewport, cull_root_blurs);
+            // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
+            self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);
+        }
         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);

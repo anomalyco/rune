@@ -49,7 +49,7 @@ pub(crate) mod app_drag;
 mod app_events;
 mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]
-mod chrome;
+pub(crate) mod chrome;
 mod color_scheme;
 pub(crate) mod cpu_first;
 #[cfg(all(
@@ -240,6 +240,10 @@ pub(crate) use surface::{
 };
 #[cfg(target_os = "macos")]
 pub(crate) use surface::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+#[cfg(target_os = "macos")]
+pub(crate) use surface::{
+    MetalAlpha, frame_needs_under_alpha, sync_metal_alpha_before_acquire, upgrade_metal_alpha,
+};
 #[cfg(target_vendor = "apple")]
 pub(crate) use surface::{
     MetalCopySrc, frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire,

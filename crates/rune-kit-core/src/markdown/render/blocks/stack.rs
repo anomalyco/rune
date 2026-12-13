@@ -95,7 +95,7 @@ pub(super) enum RenderFrame<'a> {
 
 impl<'a> RenderFrame<'a> {
     /// A block list frame at its start, with no pending block.
-    fn blocks(
+    pub(super) fn blocks(
         blocks: &'a [Block],
         pre: Option<&'a [Rc<memo::PreBlock>]>,
         maps: &'a [BlockMap],
@@ -126,7 +126,7 @@ impl<'a> RenderFrame<'a> {
         }
     }
 
-    fn quote(
+    pub(super) fn quote(
         quote_block: &'a Block,
         quote_dir: Option<rune::Direction>,
         inner: &'a [Block],
@@ -137,7 +137,7 @@ impl<'a> RenderFrame<'a> {
         RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, saved_flow, first_task }
     }
 
-    fn list(
+    pub(super) fn list(
         s: &MarkdownStyle,
         list_dir: Option<rune::Direction>,
         start: Option<u64>,
@@ -168,7 +168,7 @@ impl<'a> RenderFrame<'a> {
 }
 
 impl Renderer<'_> {
-    fn unmemoised_block(
+    pub(super) fn unmemoised_block(
         &self,
         b: &Block,
         pb: Option<&memo::PreBlock>,
@@ -248,7 +248,7 @@ impl Renderer<'_> {
                         let b = &blocks_slice[i];
                         if self.streaming && matches!(b, Block::Code(c) if c.is_empty()) {
                             let n = self.next_source.get();
-                            if self.sources.get(n).is_some_and(|s| s.open && s.len == 0) {
+                            if self.source_at(n).is_some_and(|s| s.open && s.len == 0) {
                                 self.next_source.set(n + 1);
                                 continue;
                             }
@@ -454,7 +454,7 @@ impl Renderer<'_> {
                             *pending_item = Some((k, gap_mt, None, true));
                             stack.push(RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, item_open_tail, false, col().w_full()));
                         } else {
-                            let task = self.tasks.get(task_idx).copied().flatten();
+                            let task = self.task_at(task_idx).flatten();
                             let lead = match (task, st) {
                                 (Some((state, _)), _) => Lead::Task(state),
                                 (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),

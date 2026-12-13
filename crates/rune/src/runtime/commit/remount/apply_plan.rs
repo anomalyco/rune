@@ -282,6 +282,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,
@@ -291,7 +292,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt: 0,
-            retained_window_reads: Vec::new(),
+            retained_region_reads: Vec::new(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -516,6 +517,7 @@ impl Measurement<'_> {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= replayed.network_status;
+        self.clock_generation_read |= replayed.clock_generation;
         if let Some(replayed_wake) = replayed.wall_wake {
             self.view_wall_wake = Some(match self.view_wall_wake {
                 Some(cur) => cur.min(replayed_wake),
@@ -725,6 +727,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,
@@ -734,7 +737,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt: 0,
-            retained_window_reads: Vec::new(),
+            retained_region_reads: Vec::new(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),

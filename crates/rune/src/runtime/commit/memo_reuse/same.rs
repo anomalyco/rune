@@ -119,7 +119,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         exit_delay,
         motion_intent,
         instant_motion,
-        flight_crop,
+        flight_fit,
         flight_in_place,
         hold_landing,
         row_face,
@@ -222,7 +222,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         && a.origin == *origin && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion) && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
         && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.enter_delay == *enter_delay && a.exit_delay == *exit_delay
         && a.motion_intent == *motion_intent && a.instant_motion == *instant_motion
-        && a.flight_crop == *flight_crop
+        && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
         && a.row_face == *row_face && a.hold_landing == *hold_landing && a.press_color == *press_color
         && a.hover_border == *hover_border && a.press_border == *press_border
@@ -379,7 +379,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.loop_times == *loop_times
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
-        && a.ride_bottom.map(f32::to_bits) == ride_bottom.map(f32::to_bits)
+        && a.ride_bottom == *ride_bottom
         && a.role == *role
         && a.live.is_empty()
         && live.is_empty()

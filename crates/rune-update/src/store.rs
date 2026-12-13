@@ -37,6 +37,17 @@ pub struct StoreData {
     pub installed_bundle: Option<serde_json::Value>,
 }
 
+impl StoreData {
+    /// Returns the persisted installed archive SHA-256 **if and only if** the recorded
+    /// `installed_release` matches `current_version` and carries a non-empty digest.
+    pub fn installed_sha256_for(&self, current_version: &str) -> Option<&str> {
+        self.installed_release
+            .as_ref()
+            .filter(|r| r.version == current_version && !r.sha256.is_empty())
+            .map(|r| r.sha256.as_str())
+    }
+}
+
 /// Persistence backend used by the updater service and platform engines.
 pub trait UpdateStore: Send + Sync {
     fn load(&self) -> Result<StoreData, UpdateError>;

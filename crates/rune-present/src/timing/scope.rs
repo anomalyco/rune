@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::timing::encoded::{FrameEncoded, SavedAttempt};
+use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, SavedAttempt};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use crate::timing::stage::{
@@ -87,6 +87,7 @@ impl ObservationSlot {
         });
         if let Some(sink) = outer {
             ACTIVE.set(false);
+            OBS_ACTIVE.set(false);
             let mut restore = RestoreSink(Some(sink));
             if let Some(sink) = restore.0.as_mut()
                 && let Some(hook) = sink.obs_hook.as_mut()
@@ -120,6 +121,18 @@ impl ObservationSlot {
     pub fn deliver_gpu_meta(&self, meta: &GpuMeta) {
         self.deliver_with(FrameObservation::GpuMeta(meta), true);
     }
+
+    /// Delivers `FrameObservation::PresentedTime(completed)` outside any `RefCell` borrow,
+    /// including when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_presented_time(&self, completed: CompletedPresentTime) {
+        self.deliver_with(FrameObservation::PresentedTime(completed), true);
+    }
+
+    /// Delivers `FrameObservation::GateSkip(code)` outside any `RefCell` borrow, including
+    /// when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_gate_skip(&self, code: FramePacingCode) {
+        self.deliver_with(FrameObservation::GateSkip(code), true);
+    }
 }
 
 struct ActiveSink {
@@ -133,6 +146,7 @@ struct ActiveSink {
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static OBS_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static SINK: RefCell<Option<ActiveSink>> = const { RefCell::new(None) };
 }
 
@@ -141,8 +155,10 @@ struct RestoreSink(Option<ActiveSink>);
 impl Drop for RestoreSink {
     fn drop(&mut self) {
         if let Some(sink) = self.0.take() {
+            let has_obs = sink.obs_hook.is_some();
             SINK.with_borrow_mut(|slot| *slot = Some(sink));
             ACTIVE.set(true);
+            OBS_ACTIVE.set(has_obs);
         }
     }
 }
@@ -275,6 +291,7 @@ impl HostObservability {
     ) -> StageScopeGuard {
         let prev = SINK.with_borrow_mut(Option::take);
         ACTIVE.set(false);
+        OBS_ACTIVE.set(false);
         let instance_id = self.0.as_deref().map_or(0, |inner| inner.instance_id);
         let stage_slot_ref = self.0.as_deref().and_then(|inner| inner.stages.as_ref());
         let stage_slot_ref = stage_slot_ref.map(|s| &s.hook);
@@ -319,6 +336,7 @@ impl HostObservability {
         let Some(inner) = self.0.as_deref().filter(|_| any) else {
             return false;
         };
+        let has_obs = obs_hook.is_some();
         SINK.with_borrow_mut(|cur| {
             *cur = Some(ActiveSink {
                 instance_id: inner.instance_id,
@@ -330,6 +348,7 @@ impl HostObservability {
             })
         });
         ACTIVE.set(true);
+        OBS_ACTIVE.set(has_obs);
         true
     }
 
@@ -387,6 +406,7 @@ pub fn mask_outer_scope() -> StageScopeGuard {
 fn mask_outer_scope_slow() -> StageScopeGuard {
     let outer = SINK.with_borrow_mut(Option::take);
     ACTIVE.set(false);
+    OBS_ACTIVE.set(false);
     match outer {
         Some(outer) => StageScopeGuard::lend(None, None, Some(notify_interrupted(outer))),
         None => StageScopeGuard(None),
@@ -491,8 +511,10 @@ impl Drop for StageScopeGuard {
         }
         let prev = inner.prev.take();
         let has_prev = prev.is_some();
+        let has_obs = prev.as_ref().is_some_and(|s| s.obs_hook.is_some());
         SINK.with_borrow_mut(|cur| *cur = prev);
         ACTIVE.set(has_prev);
+        OBS_ACTIVE.set(has_obs);
     }
 }
 
@@ -523,6 +545,13 @@ pub fn active() -> bool {
     ACTIVE.get()
 }
 
+/// Returns `true` strictly when a gated `FrameObservation` consumer is active on this thread
+/// (and `false` when disabled or when only a standalone `on_frame_stage` hook is installed).
+#[inline(always)]
+pub fn obs_active() -> bool {
+    OBS_ACTIVE.get()
+}
+
 #[inline(always)]
 pub fn emit(stage: FrameStage, boundary: StageBoundary) {
     if ACTIVE.get() {
@@ -537,6 +566,7 @@ fn emit_slow(stage: FrameStage, boundary: StageBoundary) {
         return;
     };
     ACTIVE.set(false);
+    OBS_ACTIVE.set(false);
     let event = FrameStageEvent {
         at: rune_core::time::now(),
         stage,

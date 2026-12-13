@@ -398,3 +398,157 @@ fn pause_stopped_preserves_unclaimed_fresh_target_across_ca_coast() {
     cb.arm_active();
     assert_eq!(cb.take_target_seq(), (0, 0, None));
 }
+
+#[test]
+fn display_link_stats_tracks_admissions_unclaims_skips_and_snapshot() {
+    use super::DisplayLinkStats;
+    use crate::frame::stage::FramePacingCode;
+    use crate::platform::display_link_machine::{Opportunity, PacingSkip};
+
+    let t0 = crate::time::now();
+    let mut stats = DisplayLinkStats::default();
+    // Skips while observation is disabled increment monotonic totals without queuing GateSkip.
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Stale), false, false);
+    let mut disabled_skips = Vec::new();
+    stats.drain_gate_skips(|code| disabled_skips.push(code));
+    assert!(disabled_skips.is_empty());
+
+    stats.record_claim(Opportunity::Tick(t0), None, false, true);
+    assert_eq!(stats.last_pacing_code, FramePacingCode::Tick);
+    stats.record_claim(Opportunity::Now, None, false, true);
+    assert_eq!(stats.last_pacing_code, FramePacingCode::RestedNow);
+    stats.record_claim(Opportunity::UrgentNow, None, false, true);
+    assert_eq!(stats.last_pacing_code, FramePacingCode::UrgentNow);
+    stats.record_claim(Opportunity::Tick(t0), None, true, true);
+    assert_eq!(stats.last_pacing_code, FramePacingCode::SlotRetry);
+    stats.record_unclaim();
+    assert_eq!(stats.last_pacing_code, FramePacingCode::QuietUnclaimed);
+    stats.record_transactional();
+
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Stale), false, true);
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::SubmitGap), false, true);
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::TargetGap), false, true);
+    stats.record_claim(Opportunity::Wait, Some(PacingSkip::Drain), false, true);
+    assert_eq!(stats.last_pacing_code, FramePacingCode::SkipDrain);
+
+    let snap = stats.to_snapshot(42, Duration::from_micros(8_333), Duration::from_micros(16_667));
+    assert_eq!(snap.producer_id(), 42);
+    assert_eq!(snap.hw_period_us, 8_333);
+    assert_eq!(snap.effective_period_us, 16_667);
+    assert_eq!(snap.admitted_tick, 1);
+    assert_eq!(snap.admitted_rested, 1);
+    assert_eq!(snap.admitted_urgent, 1);
+    assert_eq!(snap.admitted_slot_retry, 1);
+    assert_eq!(snap.quiet_unclaimed, 1);
+    assert_eq!(snap.display_link_skips_stale, 2);
+    assert_eq!(snap.display_link_skips_submit_gap, 1);
+    assert_eq!(snap.display_link_skips_target_gap, 1);
+    assert_eq!(snap.display_link_skips_drain, 1);
+    assert_eq!(snap.transactional_presents, 1);
+
+    let mut skips = Vec::new();
+    stats.drain_gate_skips(|code| skips.push(code));
+    assert_eq!(
+        skips,
+        vec![
+            FramePacingCode::SkipStale,
+            FramePacingCode::SkipSubmitGap,
+            FramePacingCode::SkipTargetGap,
+            FramePacingCode::SkipDrain,
+        ]
+    );
+    skips.clear();
+    stats.drain_gate_skips(|code| skips.push(code));
+    assert!(skips.is_empty());
+}
+
+#[test]
+fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
+    use crate::platform::promotion::{FrameRateRange, ProMotionWatchdog, WATCHDOG_WEDGED_TICKS};
+
+    let cb = Callback::new(Arc::new(|| {}), host_clock_frequency());
+    let p120 = 1.0 / 120.0;
+    let p60 = 1.0 / 60.0;
+    let r120 = FrameRateRange { minimum: 80.0, maximum: 120.0, preferred: 120.0 };
+    let t0 = crate::time::now();
+    let cpu_fast = Duration::from_millis(2);
+    let mut wd = ProMotionWatchdog::new();
+
+    cb.arm_active();
+    for i in 0..u32::from(WATCHDOG_WEDGED_TICKS) {
+        let ts = 100.0 + f64::from(i) * p60;
+        on_ca_tick(&cb, ts, ts + p60, p120);
+
+        // `period_ns` stays anchored to `duration` (120 Hz / 8.33 ms) while `actual_period_ns`
+        // captures the wedged 60 Hz (16.67 ms) `targetTimestamp - timestamp` spacing.
+        let hw = Duration::from_nanos(cb.period_ns.load(Ordering::Relaxed));
+        assert!((1.0 / hw.as_secs_f64() - 120.0).abs() < 0.01);
+
+        let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("actual period recorded"));
+        assert!((1.0 / actual.as_secs_f64() - 60.0).abs() < 0.01);
+        assert_eq!(cb.take_actual_period_ns(), None, "second drain must not double-count tick");
+
+        let should_rebuild = wd.observe(
+            t0 + Duration::from_millis(u64::from(i) * 16),
+            true,
+            Some(r120),
+            hw,
+            Some(actual),
+            Some(cpu_fast),
+        );
+        assert_eq!(should_rebuild, i + 1 == u32::from(WATCHDOG_WEDGED_TICKS));
+    }
+
+    // Hard reset clears any pending actual_period_ns; first 120 Hz tick after rebuild resets backoff.
+    on_ca_tick(&cb, 200.0, 200.0 + p60, p120);
+    cb.reset();
+    assert_eq!(cb.take_actual_period_ns(), None);
+
+    cb.arm_active();
+    on_ca_tick(&cb, 201.0, 201.0 + p120, p120);
+    let hw = Duration::from_nanos(cb.period_ns.load(Ordering::Relaxed));
+    let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("healed 120 Hz tick"));
+    assert!(!wd.observe(
+        t0 + Duration::from_millis(120),
+        true,
+        Some(r120),
+        hw,
+        Some(actual),
+        Some(cpu_fast),
+    ));
+    assert_eq!(wd.backoff_step(), 0);
+    assert_eq!(wd.cooldown_until(), None);
+
+    // Invalid tick cadence yields None and resets an in-progress slow streak.
+    on_ca_tick(&cb, 202.0, 202.0 + p60, p120);
+    let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("slow tick"));
+    assert!(!wd.observe(
+        t0 + Duration::from_millis(140),
+        true,
+        Some(r120),
+        hw,
+        Some(actual),
+        Some(cpu_fast),
+    ));
+    assert_eq!(wd.slow_streak(), 1);
+    on_ca_tick(&cb, 203.0, 203.0, p120);
+    assert_eq!(cb.take_actual_period_ns(), None);
+    assert!(!wd.observe(t0 + Duration::from_millis(156), true, Some(r120), hw, None, Some(cpu_fast)));
+    assert_eq!(wd.slow_streak(), 0);
+}
+
+#[test]
+fn failed_watchdog_rebuild_promotes_wait_to_now_fallback() {
+    use super::Opportunity;
+    use super::slots::resolve_watchdog_rebuild_opportunity;
+
+    let tick = Opportunity::Tick(crate::time::now());
+    assert_eq!(resolve_watchdog_rebuild_opportunity(Opportunity::Wait, false), Opportunity::Now);
+    assert_eq!(resolve_watchdog_rebuild_opportunity(Opportunity::Wait, true), Opportunity::Wait);
+    assert_eq!(resolve_watchdog_rebuild_opportunity(tick, false), tick);
+    assert_eq!(resolve_watchdog_rebuild_opportunity(Opportunity::Now, false), Opportunity::Now);
+    assert_eq!(
+        resolve_watchdog_rebuild_opportunity(Opportunity::UrgentNow, false),
+        Opportunity::UrgentNow,
+    );
+}

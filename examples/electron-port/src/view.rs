@@ -19,7 +19,11 @@ fn action_button(
     on_press: impl Fn(&mut Workspace, &mut Tx) + 'static,
 ) -> El {
     let bg = accent_fill.unwrap_or(t.control_off);
-    let fg = if accent_fill.is_some() { Color::WHITE } else { t.text };
+    let fg = if accent_fill.is_some() {
+        Color::WHITE
+    } else {
+        t.text
+    };
     row()
         .key(key)
         .role("button")
@@ -58,11 +62,19 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .px(space::S2)
         .center()
         .radius(radius::SM)
-        .fill(if unsaved > 0 { accent.alpha(0.22) } else { t.control_track })
+        .fill(if unsaved > 0 {
+            accent.alpha(0.22)
+        } else {
+            t.control_track
+        })
         .child(
             text(badge_text)
                 .font(type_::LABEL)
-                .color(if unsaved > 0 { accent } else { t.text_secondary })
+                .color(if unsaved > 0 {
+                    accent
+                } else {
+                    t.text_secondary
+                })
                 .a11y_hidden(),
         );
 
@@ -79,7 +91,12 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .gap(space::S2)
         .center_y()
         .fill(t.card)
-        .child(text(slot.label()).key("window-label").font(type_::TITLE).color(t.text))
+        .child(
+            text(slot.label())
+                .key("window-label")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
         .child(badge_pill)
         .child(
             row()
@@ -96,25 +113,51 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 ),
         )
         .child(spacer())
-        .child(action_button("btn-new", "New", None, t, move |s: &mut Workspace, tx: &mut Tx| {
-            s.new_doc(slot, tx);
-        }))
-        .child(action_button("btn-open", "Open", None, t, |_: &mut Workspace, tx: &mut Tx| {
-            open_files_dialog(tx);
-        }))
+        .child(action_button(
+            "btn-new",
+            "New",
+            None,
+            t,
+            move |s: &mut Workspace, tx: &mut Tx| {
+                s.new_doc(slot, tx);
+            },
+        ))
+        .child(action_button(
+            "btn-open",
+            "Open",
+            None,
+            t,
+            |_: &mut Workspace, tx: &mut Tx| {
+                open_files_dialog(tx);
+            },
+        ))
         .child(action_button(
             "btn-save",
             "Save",
             doc.dirty.then_some(accent),
             t,
-            move |s: &mut Workspace, tx: &mut Tx| s.save_active(slot, tx),
+            move |s: &mut Workspace, tx: &mut Tx| {
+                let _ = s.save_active(slot, tx);
+            },
         ))
-        .child(action_button("btn-save-as", "Save As", None, t, |s: &mut Workspace, tx: &mut Tx| {
-            save_file_dialog(s, tx);
-        }))
-        .child(action_button("btn-notify", "Notify", None, t, move |s: &mut Workspace, _: &mut Tx| {
-            trigger_background_notification(s, slot);
-        }))
+        .child(action_button(
+            "btn-save-as",
+            "Save As",
+            None,
+            t,
+            |s: &mut Workspace, tx: &mut Tx| {
+                save_file_dialog(s, tx);
+            },
+        ))
+        .child(action_button(
+            "btn-notify",
+            "Notify",
+            None,
+            t,
+            move |s: &mut Workspace, _: &mut Tx| {
+                trigger_background_notification(s, slot);
+            },
+        ))
         .child(action_button(
             "btn-other-window",
             other_label,
@@ -124,9 +167,15 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 s.focus_slot(slot.other(), None, tx);
             },
         ))
-        .child(action_button("btn-close", "Close", None, t, move |s: &mut Workspace, tx: &mut Tx| {
-            request_close_from_ui(s, slot, tx);
-        }));
+        .child(action_button(
+            "btn-close",
+            "Close",
+            None,
+            t,
+            move |s: &mut Workspace, tx: &mut Tx| {
+                request_close_from_ui(s, slot, tx);
+            },
+        ));
 
     let mut rows = col().key("doc-rows").w_full().gap(space::S1);
     let can_delete = s.docs.len() > 1;
@@ -153,8 +202,16 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .py(space::S2)
             .gap(2.0)
             .radius(radius::SM)
-            .fill(if selected { accent.alpha(0.85) } else { Color::TRANSPARENT })
-            .hover(if selected { Color::TRANSPARENT } else { t.hover })
+            .fill(if selected {
+                accent.alpha(0.85)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if selected {
+                Color::TRANSPARENT
+            } else {
+                t.hover
+            })
             .on_press(move |s: &mut Workspace, tx: &mut Tx| s.select_doc(slot, i, tx))
             .on_secondary_press(move |_: &mut Workspace, press: PointerPress, tx: &mut Tx| {
                 open_row_context_menu(i, slot, press, is_dirty, can_delete, doc_id.clone(), tx);
@@ -165,11 +222,11 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                     .color(if selected { Color::WHITE } else { t.text }),
             );
         if !where_open.is_empty() {
-            row_el = row_el.child(
-                text(where_open)
-                    .font(type_::LABEL)
-                    .color(if selected { Color::WHITE.alpha(0.8) } else { t.text_secondary }),
-            );
+            row_el = row_el.child(text(where_open).font(type_::LABEL).color(if selected {
+                Color::WHITE.alpha(0.8)
+            } else {
+                t.text_secondary
+            }));
         }
         rows = rows.child(row_el);
     }
@@ -181,8 +238,19 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .padding(space::S2)
         .gap(space::S2)
         .fill(t.card)
-        .child(text("DOCUMENTS").font(type_::SECTION).color(t.text_secondary).px(space::S2))
-        .child(col().w_full().grow(1.0).scroll(ScrollSpec::default()).child(rows))
+        .child(
+            text("DOCUMENTS")
+                .font(type_::SECTION)
+                .color(t.text_secondary)
+                .px(space::S2),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .child(rows),
+        )
         .child(
             text("Right-click a row for context menu")
                 .font(type_::LABEL)
@@ -207,11 +275,20 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             tx.copy(deep_link_copy.clone());
             s.status = format!("Copied {deep_link_copy}");
         })
-        .child(text(deep_link).font(type_::MONO_CAPTION).color(t.text_secondary).a11y_hidden());
+        .child(
+            text(deep_link)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .a11y_hidden(),
+        );
 
     let dirty_toggle = action_button(
         "toggle-dirty",
-        if doc.dirty { "Unsaved (Mark Saved)" } else { "Mark Unsaved" },
+        if doc.dirty {
+            "Unsaved (Mark Saved)"
+        } else {
+            "Mark Unsaved"
+        },
         doc.dirty.then_some(accent),
         t,
         move |s: &mut Workspace, tx: &mut Tx| s.toggle_dirty(active_idx, slot, tx),
@@ -250,6 +327,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .unwrap_or_else(|| "Placement: default (move or resize to persist)".into())
     };
 
+    let update_bar = update_status_bar(s, t, accent);
+
     let footer = row()
         .key("status-bar")
         .w_full()
@@ -258,9 +337,18 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .gap(space::S3)
         .center_y()
         .fill(t.card)
-        .child(text(s.status.as_str()).key("status-text").font(type_::LABEL).color(t.text_secondary))
+        .child(
+            text(s.status.as_str())
+                .key("status-text")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
         .child(spacer())
-        .child(text(placement_note).font(type_::LABEL).color(t.text_secondary));
+        .child(
+            text(placement_note)
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
 
     let editor_pane = col()
         .key("editor-pane")
@@ -274,7 +362,12 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 .w_full()
                 .gap(space::S2)
                 .center_y()
-                .child(text(doc.title.as_str()).key("doc-title").font(type_::TITLE.lh(22.0)).color(t.text))
+                .child(
+                    text(doc.title.as_str())
+                        .key("doc-title")
+                        .font(type_::TITLE.lh(22.0))
+                        .color(t.text),
+                )
                 .child(link_chip)
                 .child(spacer())
                 .child(dirty_toggle),
@@ -297,32 +390,55 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 .child(editor_pane),
         )
         .child(el().w_full().h(1.0).fill(t.separator).a11y_hidden())
+        .child(update_bar)
+        .child(el().w_full().h(1.0).fill(t.separator).a11y_hidden())
         .child(footer);
 
     let show_prompt = match s.prompt {
         UnsavedPrompt::None => false,
         UnsavedPrompt::Close(target) => target == slot,
-        UnsavedPrompt::Quit => slot == WindowSlot::Main,
+        UnsavedPrompt::Quit | UnsavedPrompt::UpdateRestart => slot == WindowSlot::Main,
     };
     if show_prompt {
-        let is_quit = s.prompt == UnsavedPrompt::Quit;
-        let body = if is_quit {
+        let is_update_restart = s.prompt == UnsavedPrompt::UpdateRestart;
+        let is_quit = matches!(s.prompt, UnsavedPrompt::Quit | UnsavedPrompt::UpdateRestart);
+        let heading = if is_update_restart {
+            "Unsaved changes before update"
+        } else {
+            "Unsaved changes"
+        };
+        let body = if is_update_restart {
+            let ver = s
+                .updater
+                .ready_version()
+                .unwrap_or(crate::update_demo::DEMO_RELEASE_VERSION);
+            format!(
+                "Update v{ver} is verified (loopback demo relaunches this binary without overwriting it), but {unsaved} unsaved document(s) have edits. Save before restarting?"
+            )
+        } else if is_quit {
             format!("{unsaved} unsaved document(s). Save before quitting?")
         } else {
-            format!("\"{}\" has unsaved changes. Save before closing?", doc.title)
+            format!(
+                "\"{}\" has unsaved changes. Save before closing?",
+                doc.title
+            )
         };
         let cancel = action_button(
             "prompt-cancel",
             "Cancel",
             None,
             t,
-            |s: &mut Workspace, _: &mut Tx| {
-                s.prompt = UnsavedPrompt::None;
+            |s: &mut Workspace, tx: &mut Tx| {
+                s.cancel_prompt(tx);
             },
         );
         let discard = action_button(
             "prompt-discard",
-            if is_quit { "Discard & Quit" } else { "Discard & Close" },
+            if is_quit {
+                "Discard & Quit"
+            } else {
+                "Discard & Close"
+            },
             None,
             t,
             move |s: &mut Workspace, tx: &mut Tx| {
@@ -339,34 +455,50 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         );
         let save = action_button(
             "prompt-save",
-            if is_quit { "Save & Quit" } else { "Save & Close" },
+            if is_quit {
+                "Save & Quit"
+            } else {
+                "Save & Close"
+            },
             Some(accent),
             t,
             move |s: &mut Workspace, tx: &mut Tx| {
                 if is_quit {
-                    s.save_all(tx);
-                    tx.quit();
+                    s.save_all_and_quit(tx);
                 } else {
-                    s.save_active(slot, tx);
-                    s.prompt = UnsavedPrompt::None;
-                    tx.close_window();
+                    s.save_active_and_close(slot, tx);
                 }
             },
         );
         let dialog = col()
             .key("unsaved-dialog")
             .role("dialog")
-            .label("Unsaved changes")
-            .modal(true, |s: &mut Workspace| s.prompt = UnsavedPrompt::None)
-            .w(380.0)
+            .label(heading)
+            .modal_tx(true, |s: &mut Workspace, tx: &mut Tx| {
+                s.cancel_prompt(tx);
+            })
+            .w(400.0)
             .padding(space::S3)
             .gap(space::S3)
             .radius(radius::LG)
             .fill(t.card)
             .border(1.0, t.card_border)
-            .child(text("Unsaved changes").font(type_::TITLE).color(t.text))
-            .child(text(body).font(type_::BODY).color(t.text_secondary))
-            .child(row().gap(space::S2).child(spacer()).child(cancel).child(discard).child(save));
+            .child(text(heading).font(type_::TITLE).color(t.text))
+            .child(
+                text(body)
+                    .font(type_::BODY.lh(20.0))
+                    .color(t.text_secondary)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(space::S2)
+                    .child(spacer())
+                    .child(cancel)
+                    .child(discard)
+                    .child(save),
+            );
         let scrim = el()
             .key("unsaved-scrim")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -377,4 +509,152 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     }
 
     root
+}
+
+fn update_status_bar(s: &Workspace, t: tok::Theme, accent: Color) -> El {
+    use crate::update_demo::{CURRENT_VERSION, UpdateDemoState};
+
+    let version_pill = row()
+        .key("app-version")
+        .h(22.0)
+        .px(space::S2)
+        .center()
+        .radius(radius::SM)
+        .fill(t.control_track)
+        .child(
+            text(format!("v{CURRENT_VERSION}"))
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+
+    let (summary, highlight, action) = match &s.updater.state {
+        UpdateDemoState::Idle => (
+            "rune-update · Loopback Ed25519 demo feed ready".to_owned(),
+            false,
+            action_button(
+                "btn-update-check",
+                "Check for Updates",
+                None,
+                t,
+                |s: &mut Workspace, _: &mut Tx| s.check_for_updates(),
+            ),
+        ),
+        UpdateDemoState::Checking => (
+            "Checking local loopback feed for signed updates…".to_owned(),
+            false,
+            row()
+                .key("btn-update-busy")
+                .h(24.0)
+                .px(space::S2)
+                .center()
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .child(text("Checking…").font(type_::LABEL).color(t.text_secondary)),
+        ),
+        UpdateDemoState::Available { version, notes } => (
+            format!("Update v{version} available · {notes}"),
+            true,
+            action_button(
+                "btn-update-download",
+                "Download",
+                Some(accent),
+                t,
+                |s: &mut Workspace, _: &mut Tx| s.download_update(),
+            ),
+        ),
+        UpdateDemoState::Downloading {
+            version,
+            downloaded,
+            total,
+            step,
+        } => {
+            let pct = ((*downloaded).min(*total) * 100)
+                .checked_div(*total)
+                .unwrap_or(0)
+                .min(100);
+            (
+                format!("Downloading v{version} ({pct}% · {step})…"),
+                true,
+                row()
+                    .key("btn-update-progress")
+                    .h(24.0)
+                    .px(space::S2)
+                    .center()
+                    .radius(radius::SM)
+                    .fill(accent.alpha(0.2))
+                    .child(
+                        text(format!("{pct}%"))
+                            .font(type_::MONO_CAPTION)
+                            .color(accent),
+                    ),
+            )
+        }
+        UpdateDemoState::Ready { version, notes } => (
+            format!("Update v{version} ready · {notes}"),
+            true,
+            action_button(
+                "btn-update-restart",
+                "Restart to Update",
+                Some(accent),
+                t,
+                |s: &mut Workspace, tx: &mut Tx| s.request_update_restart(tx),
+            ),
+        ),
+        UpdateDemoState::AwaitingQuit { version, .. } => (
+            format!("Update v{version} ready · awaiting unsaved-changes consent"),
+            true,
+            action_button(
+                "btn-update-restart",
+                "Restart to Update",
+                Some(accent),
+                t,
+                |s: &mut Workspace, tx: &mut Tx| s.request_update_restart(tx),
+            ),
+        ),
+        UpdateDemoState::Installing { version } => (
+            format!("Installing v{version} and relaunching…"),
+            true,
+            row()
+                .key("btn-update-installing")
+                .h(24.0)
+                .px(space::S2)
+                .center()
+                .radius(radius::SM)
+                .fill(accent.alpha(0.2))
+                .child(text("Installing…").font(type_::LABEL).color(accent)),
+        ),
+        UpdateDemoState::Error(msg) => (
+            format!("Update error: {msg}"),
+            false,
+            action_button(
+                "btn-update-check",
+                "Retry Check",
+                None,
+                t,
+                |s: &mut Workspace, _: &mut Tx| s.check_for_updates(),
+            ),
+        ),
+    };
+
+    row()
+        .key("update-bar")
+        .w_full()
+        .h(36.0)
+        .px(space::S3)
+        .gap(space::S2)
+        .center_y()
+        .fill(if highlight {
+            accent.alpha(0.10)
+        } else {
+            t.card
+        })
+        .child(version_pill)
+        .child(
+            text(summary)
+                .key("update-status")
+                .font(type_::LABEL)
+                .color(if highlight { t.text } else { t.text_secondary }),
+        )
+        .child(spacer())
+        .child(action)
 }

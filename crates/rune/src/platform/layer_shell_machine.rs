@@ -65,9 +65,9 @@ pub(crate) mod touch {
     }
 }
 
-/// Wayland reader watch loop (used by `wayland::drop`), kept cross-platform so its
-/// queue-draining, read-guard cancellation, wake gating and hangup/stop paths run tests on every
-/// host without a compositor.
+/// Wayland reader watch loop, kept under `#[cfg(test)]` so its queue-draining, read-guard
+/// cancellation, wake gating and hangup/stop paths remain covered on every host.
+#[cfg(test)]
 pub(crate) mod watch_loop {
     /// Result of polling the Wayland display socket alongside the watch's stop signal.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

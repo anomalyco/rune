@@ -769,6 +769,18 @@ mod tests {
             assert_eq!(p, SparePolicy::INTEGRATED_GPU);
             assert_eq!(p.max_bytes_for_bpp(4), 2 * 1024 * 1024);
         }
+        for desktop_apple in [
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0x106B, "Apple M4"),
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0, "Apple M4"),
+        ] {
+            assert_eq!(SparePolicy::for_adapter_info_for_target(&desktop_apple, false), SparePolicy::STANDARD);
+        }
+        for intel_metal in [
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, rune_gpu::present_policy::INTEL_VENDOR_ID, "Intel(R) Iris(TM) Plus Graphics 655"),
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0, "Intel(R) UHD Graphics 630"),
+        ] {
+            assert_eq!(SparePolicy::for_adapter_info_for_target(&intel_metal, false), SparePolicy::INTEGRATED_GPU);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

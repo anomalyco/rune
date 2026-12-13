@@ -697,7 +697,7 @@ fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
 fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_drop() {
     use crate::export_ring::ExportFrameParts;
 
-    assert!(std::mem::size_of::<ExportFrame>() <= 160);
+    assert!(std::mem::size_of::<ExportFrame>() <= 176);
 
     // 1. Packed ExportFrame round-trips all 21 24-bit stages (including 2s and max 16.78s),
     //    8 packed host spans, top_system index, and scalars without setting SATURATED.
@@ -742,6 +742,13 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
         draw_calls: 37,
         render_passes: 3,
         damage_pct: Some(28),
+        exec_path: crate::FrameExecPath::Commit,
+        whole_why_idx: 0,
+        paint_passes: 1,
+        pacing_code: crate::FramePacingCode::Tick,
+        present_wait_us: Some(120),
+        present_dt_us: Some(16_667),
+        target_lag_us: Some(-250),
     });
     assert!(!frame.is_saturated());
     assert_eq!(frame.stages_us(), stages);
@@ -786,6 +793,13 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
         draw_calls: 0,
         render_passes: 0,
         damage_pct: None,
+        exec_path: crate::FrameExecPath::Unknown,
+        whole_why_idx: 0,
+        paint_passes: 1,
+        pacing_code: crate::FramePacingCode::Unknown,
+        present_wait_us: None,
+        present_dt_us: None,
+        target_lag_us: None,
     });
     assert!(sat_frame.is_saturated());
     assert_eq!(sat_frame.stage_us(4), 0x00FF_FFFF);

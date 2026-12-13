@@ -79,7 +79,7 @@ fn same_node_rare(
         && a.custom_role == *custom_role
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
-        && opt_f32_bits(a.ride_bottom, *ride_bottom)
+        && a.ride_bottom == *ride_bottom
         && opt_rc_eq(&a.run_layout, run_layout)
         && opt_rc_eq(&a.tabular_layout, tabular_layout)
         && a.live_text_seen == *live_text_seen

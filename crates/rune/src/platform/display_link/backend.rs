@@ -18,8 +18,9 @@ use super::callback::Callback;
 use super::timing::{cv_period_ns, nominal_period_ns, target_time};
 use crate::platform::display_link_machine::ThermalState;
 use crate::platform::promotion::{
-    CaDisplayLink, FrameRateRange, PromotionHint, ca_period_ns, current_media_time,
-    media_target_time, media_tick_age, promotion_hint_range, resolve_ca_target_secs,
+    CaDisplayLink, FrameRateRange, PromotionHint, ca_actual_interval_ns, ca_period_ns,
+    current_media_time, media_target_time, media_tick_age, promotion_hint_range,
+    resolve_ca_target_secs,
 };
 use crate::time::Instant;
 
@@ -54,21 +55,42 @@ impl NativeBackend {
     }
 
     pub(super) fn sync_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
         match self {
-            Self::Ca(ca) if active => ca.set_desired_range(desired),
+            Self::Ca(ca) => ca.set_desired_range(desired),
             Self::Cv { promotion, .. } => {
                 // `PromotionHint` is a sidecar `CADisplayLink` used only to vote > 60 Hz ProMotion
                 // beside `CVDisplayLink`; sub-60 Hz ranges only pace callbacks on `CaDisplayLink`
                 // and must not allocate a sidecar link on 60 Hz displays.
                 promotion.sync(promotion_hint_range(desired));
             }
-            Self::Ca(_) => {}
+        }
+    }
+
+    /// Re-asserts an active `CAFrameRateRange` vote on `CADisplayLink` (for example on window
+    /// focus gain) by bouncing through `CAFrameRateRangeDefault` when `desired.is_some()` so both
+    /// `CaLinkState` and QuartzCore perform a real transition into `NSDisplayLink1`.
+    pub(super) fn reassert_promotion(&mut self, active: bool, desired: Option<FrameRateRange>) {
+        let desired = active.then_some(desired).flatten();
+        match self {
+            Self::Ca(ca) => {
+                if desired.is_some() {
+                    ca.set_desired_range(None);
+                }
+                ca.set_desired_range(desired);
+            }
+            Self::Cv { promotion, .. } => {
+                promotion.sync(promotion_hint_range(desired));
+            }
         }
     }
 
     pub(super) fn stop(&mut self) {
         match self {
-            Self::Ca(ca) => ca.set_paused(true),
+            Self::Ca(ca) => {
+                ca.set_paused(true);
+                ca.set_desired_range(None);
+            }
             Self::Cv { link, promotion } => {
                 link.stop();
                 promotion.sync(None);
@@ -231,6 +253,10 @@ pub(super) fn on_ca_tick(
     if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
+    callback.actual_period_ns.store(
+        ca_actual_interval_ns(timestamp, target_timestamp).unwrap_or(0),
+        Ordering::Relaxed,
+    );
     let media_now = current_media_time();
     let fallback_ns = callback.period_ns.load(Ordering::Relaxed);
     let target_secs = resolve_ca_target_secs(

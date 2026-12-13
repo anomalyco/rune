@@ -47,7 +47,7 @@ pub(super) struct SplicePlan {
     provided: Option<Rc<cx::provided::ScopeNode>>,
     builder: RetainedBuilderFn,
     child: Option<El>,
-    window_size_read: cx::WindowSizeRead,
+    region_reads: crate::memo::RetainedRegionReads,
     pub(super) expected_focused_input: Option<String>,
     pub(super) windowed_virtuals: Vec<String>,
     #[cfg(debug_assertions)]
@@ -125,7 +125,6 @@ impl Measurement<'_> {
         let mut extra_edr_read = false;
         let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
-        let mut extra_wall_wake: Option<i128> = None;
         let mut extra_layout_reads = layout_read::LayoutReads::new();
         #[cfg(test)]
         let mut built_order = Vec::with_capacity(plans.len());
@@ -147,7 +146,7 @@ impl Measurement<'_> {
                     sub_cx.provided = plan.provided.clone();
 
                     let ((mut child, child_cx), region_replayed) =
-                        crate::memo::in_retained_region_window_reads(plan.id, || {
+                        crate::memo::in_retained_region_reads(plan.id, || {
                             crate::runtime::with_provided(plan.provided.as_ref(), || {
                                 input::focus::access_keys::with_keyboard_cues(cues, || {
                                     (plan.builder)(state, sub_cx)
@@ -178,18 +177,17 @@ impl Measurement<'_> {
                     }
                     extra_a11y_read |= child_cx.a11y_read.get();
                     extra_caret_read |= child_cx.caret_read.get();
-                    plan.window_size_read = child_cx.window_size_read.get().merge(region_replayed);
+                    plan.region_reads = crate::memo::RetainedRegionReads {
+                        window_size: child_cx.window_size_read.get(),
+                        clock_generation: child_cx.clock_generation_read.get(),
+                        wall_wake: child_cx.wall_wake.get(),
+                    }
+                    .merge(region_replayed);
                     extra_edr_read |= child_cx.edr_headroom_read.get();
                     for hash in child_cx.shader_status_reads.into_inner() {
                         cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
                     }
                     extra_network_read |= child_cx.network_status_read.get();
-                    if let Some(child_wake) = child_cx.wall_wake.get() {
-                        extra_wall_wake = Some(match extra_wall_wake {
-                            Some(cur) => cur.min(child_wake),
-                            None => child_wake,
-                        });
-                    }
                     for read in child_cx.layout_reads.into_inner() {
                         layout_read::note_read_at(
                             &mut extra_layout_reads,
@@ -297,12 +295,6 @@ impl Measurement<'_> {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= extra_network_read || replayed.network_status;
-        for wake in [extra_wall_wake, replayed.wall_wake].into_iter().flatten() {
-            self.view_wall_wake = Some(match self.view_wall_wake {
-                Some(cur) => cur.min(wake),
-                None => wake,
-            });
-        }
         for read in extra_layout_reads.into_iter().chain(replayed.layout) {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -654,9 +646,9 @@ impl Measurement<'_> {
             self.retained.last_splice_order = built_order;
         }
         let retained_rebuilt = plans.len() as u64;
-        let retained_window_reads: Vec<(u64, cx::WindowSizeRead)> = plans
+        let retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)> = plans
             .iter()
-            .map(|p| (p.id, p.window_size_read))
+            .map(|p| (p.id, p.region_reads))
             .collect();
         #[cfg(debug_assertions)]
         let retained_snapshots: Vec<(u64, Vec<String>)> = plans
@@ -681,7 +673,8 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
-            view_wall_wake: Some(self.view_wall_wake),
+            clock_generation_read: None,
+            view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),
@@ -690,7 +683,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt,
-            retained_window_reads,
+            retained_region_reads,
             virtual_splice_rollback: self.splice_undo.take().map(Box::new),
             #[cfg(debug_assertions)]
             retained_snapshots,

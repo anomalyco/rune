@@ -363,6 +363,10 @@ pub struct InputSpec {
     pub(crate) select_all_on_focus: bool,
     /// [`El::drag_selection`]: dragging a non-empty selection moves/copies text or starts an OS text drag.
     pub(crate) drag_selection: bool,
+    /// [`El::accepts_text_drop`]: built-in plain-text drag-and-drop insertion into this field.
+    pub(crate) accepts_text_drop: bool,
+    /// [`El::multi_caret_click`]: modifier key mode for additive pointer multi-caret clicks/drags.
+    pub(crate) multi_caret_click: MultiCaretClick,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
@@ -472,6 +476,38 @@ impl InputSpec {
                 !self.is_spellcheck_skipped(a, b) && pause_caret.is_none_or(|c| c < a || c > b)
             })
             .collect()
+    }
+}
+
+/// Modifier key mode for adding or toggling carets with a pointer click in a [`text_input`]
+/// ([`El::multi_caret_click`]).
+///
+/// Defaults to [`MultiCaretClick::Off`] on plain text fields and [`MultiCaretClick::Primary`] on
+/// code editors. Accepts `bool` via `From<bool>` (`false => Off`, `true => Primary`).
+///
+/// ```
+/// # use rune::{MultiCaretClick, TextEdit, TextStyle, text_input};
+/// # let edit = TextEdit::default();
+/// let field = text_input(&edit, TextStyle::new(14.0, 400.0))
+///     .multi_caret_click(MultiCaretClick::Primary);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MultiCaretClick {
+    /// Pointer clicks always replace the selection (default for ordinary text fields).
+    #[default]
+    Off,
+    /// Primary modifier + click (`⌘+click` on macOS, `Ctrl+click` on Windows and Linux) adds a
+    /// caret or toggles an existing collapsed caret off.
+    Primary,
+    /// `Alt+click` (`Option+click` on macOS) adds a caret or toggles an existing collapsed caret
+    /// off.
+    Alt,
+}
+
+impl From<bool> for MultiCaretClick {
+    #[inline]
+    fn from(on: bool) -> Self {
+        if on { Self::Primary } else { Self::Off }
     }
 }
 

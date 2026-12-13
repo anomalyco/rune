@@ -63,6 +63,30 @@ pub(super) struct PreRow {
 pub(super) struct PreTable {
     pub(super) head: PreRow,
     pub(super) rows: Vec<PreRow>,
+    /// Rolling 64-bit prefix hash over `rows[0..=i].digest` (`prefix_hashes.len() == rows.len()`),
+    /// maintained incrementally in `O(delta)` by [`extend_table_meta`] so windowed table mirroring
+    /// and streaming column-width measurement verify settled prefixes in `O(1)`.
+    pub(super) prefix_hashes: Vec<u64>,
+}
+
+impl PreTable {
+    /// Returns the exact rolling hash of `rows[0..len]` (`Some(0)` for `len == 0`, `None` if
+    /// `len > self.rows.len()`).
+    #[inline]
+    pub(super) fn prefix_hash(&self, len: usize) -> Option<u64> {
+        if len == 0 {
+            Some(0)
+        } else {
+            self.prefix_hashes.get(len - 1).copied()
+        }
+    }
+}
+
+#[inline]
+fn next_prefix_hash(prev: u64, row_digest: (u64, u64)) -> u64 {
+    let mut h = PairHasher::new();
+    (prev, row_digest).hash(&mut h);
+    h.finish()
 }
 
 #[derive(Clone)]
@@ -332,6 +356,7 @@ impl PreBlock {
                     total += size_of::<PreTable>()
                         + t.head.heap_bytes()
                         + t.rows.capacity() * size_of::<PreRow>()
+                        + t.prefix_hashes.capacity() * size_of::<u64>()
                         + t.rows.iter().map(PreRow::heap_bytes).sum::<usize>();
                 }
             }
@@ -391,30 +416,55 @@ pub(super) fn extend_table_meta(
     settled_rows: usize,
     shrink: bool,
 ) -> Option<Rc<PreBlock>> {
-    let (head, mut rows) = match Rc::try_unwrap(prev) {
+    let (head, mut rows, mut prefix_hashes) = match Rc::try_unwrap(prev) {
         Ok(pb) => {
             let PreBlockExtra::Table(pt) = pb.cold?.extra else { return None };
             let mut pt = *pt;
             if settled_rows > pt.rows.len() { return None; }
             pt.rows.truncate(settled_rows);
-            (pt.head, pt.rows)
+            pt.prefix_hashes.truncate(settled_rows);
+            (pt.head, pt.rows, pt.prefix_hashes)
         }
         Err(shared) => {
             let pt = shared.table()?;
             if settled_rows > pt.rows.len() { return None; }
             let mut rows = Vec::with_capacity(t.rows.len());
             rows.extend_from_slice(&pt.rows[..settled_rows]);
-            (pt.head.clone(), rows)
+            let mut prefix_hashes = Vec::with_capacity(t.rows.len());
+            prefix_hashes.extend_from_slice(&pt.prefix_hashes[..settled_rows]);
+            (pt.head.clone(), rows, prefix_hashes)
         }
     };
+    let mut acc = prefix_hashes.last().copied().unwrap_or(0);
     for i in settled_rows..t.rows.len() {
-        rows.push(precompute_row(&t.rows[i], row_maps.get(i).map_or(&[][..], Vec::as_slice)));
+        let pr = precompute_row(&t.rows[i], row_maps.get(i).map_or(&[][..], Vec::as_slice));
+        acc = next_prefix_hash(acc, pr.digest);
+        prefix_hashes.push(acc);
+        rows.push(pr);
     }
-    if shrink { rows.shrink_to_fit(); }
-    Some(rebuild_table_meta(t, head, rows))
+    if shrink {
+        rows.shrink_to_fit();
+        prefix_hashes.shrink_to_fit();
+    }
+    Some(rebuild_table_meta_with_prefixes(t, head, rows, prefix_hashes))
 }
 
 pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Vec<PreRow>) -> Rc<PreBlock> {
+    let mut prefix_hashes = Vec::with_capacity(rows.len());
+    let mut acc = 0u64;
+    for pr in &rows {
+        acc = next_prefix_hash(acc, pr.digest);
+        prefix_hashes.push(acc);
+    }
+    rebuild_table_meta_with_prefixes(t, head, rows, prefix_hashes)
+}
+
+fn rebuild_table_meta_with_prefixes(
+    t: &Table,
+    head: PreRow,
+    rows: Vec<PreRow>,
+    prefix_hashes: Vec<u64>,
+) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     let mut flags = if t.open { HAS_OPEN_TABLE } else { 0u8 };
     let mut links = Vec::new();
@@ -434,7 +484,7 @@ pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Vec<PreRow>) -> 
         bidi::table_dir(t),
         links.into_boxed_slice(),
         (0, 0, 0),
-        PreBlockExtra::Table(Box::new(PreTable { head, rows })),
+        PreBlockExtra::Table(Box::new(PreTable { head, rows, prefix_hashes })),
     ))
 }
 

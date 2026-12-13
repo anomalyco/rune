@@ -236,3 +236,69 @@ fn per_window_runtime_snapshots_isolate_producers_and_preserve_runecap_v1() {
     assert_eq!(decoded.schema_version, 1);
     assert!(decoded.perf_observations.is_empty());
 }
+
+#[test]
+fn paint_keep_miss_reasons_collect_only_when_frame_gate_is_active() {
+    let gate = FrameGate::new(false);
+    // Standalone stage hook without observation must NOT enable PaintKeep miss-reason tracking.
+    let mut app = App::new(spec())
+        .on_frame_stage(|_| {})
+        .on_frame_observation_when(gate.clone(), |_| {});
+    let obs = new_host_observability(app.observability.take(), Some("pk"));
+
+    let mut rt = Runtime::new(
+        0u32,
+        |count, _| {
+            el().key("root")
+                .size(160.0, 120.0)
+                .child(el().key("steady").size(40.0, 20.0))
+                .child(el().key("label").child(text(format!("tick {count}"))))
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_copies(true);
+
+    // Gate OFF: builds still count hits/misses, but miss_reasons stay all-zero with zero tracking.
+    {
+        let _scope = obs.scope_stages(Some(0));
+        rt.frame(0.0);
+    }
+    rt.state = 1;
+    rt.invalidate();
+    {
+        let _scope = obs.scope_stages(Some(1));
+        rt.frame(1.0 / 60.0);
+    }
+    let off_snap = rt.core().fast_path_paint_keep_snapshot();
+    assert!(!rt.core().keep_track_reasons());
+    assert_eq!(off_snap.frames_built, 2);
+    assert_eq!(
+        off_snap.miss_reasons,
+        [0; crate::frame::stage::PaintKeepMissReason::COUNT],
+        "disabled FrameGate must not collect per-node PaintKeepMissReason counters"
+    );
+
+    // Gate ON: next mutated commit records granular miss reasons and preserves monotonic hits.
+    gate.set_enabled(true);
+    rt.state = 2;
+    rt.invalidate();
+    {
+        let _scope = obs.scope_stages(Some(2));
+        rt.frame(1.0 / 60.0);
+    }
+    let on_snap = rt.core().fast_path_paint_keep_snapshot();
+    assert!(rt.core().keep_track_reasons());
+    assert_eq!(on_snap.frames_built, 3);
+    assert!(on_snap.hits > 0, "steady sibling must hit paint-keep");
+    assert!(
+        on_snap.miss_reasons.iter().sum::<u64>() > 0,
+        "active FrameGate must populate PaintKeepMissReason counters: {:?}",
+        on_snap.miss_reasons
+    );
+    assert_eq!(
+        rt.core().last_frame_exec_path(),
+        crate::frame::stage::FrameExecPath::Commit
+    );
+    assert_eq!(rt.core().last_frame_paint_passes(), 1);
+}

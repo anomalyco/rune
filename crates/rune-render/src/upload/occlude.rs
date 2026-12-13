@@ -12,7 +12,7 @@ mod geometry;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use geometry::occluder_opaque_box;
 pub use geometry::{candidate_bounds, occluder_opaque_box_max_area};
-use geometry::{blur_source_reach, find_occluder, insert_occluder, rects_overlap};
+use geometry::{blur_composite_bounds, blur_source_reach, find_occluder, insert_occluder, rects_overlap};
 
 /// Sentinel stored in `Occlusion::occluded_by` when an instance is visible (not occluded).
 pub const VISIBLE: u32 = u32::MAX;
@@ -51,11 +51,13 @@ impl Occluder {
 #[derive(Clone, Copy)]
 pub struct BlurGuard {
     pub index: u32,
+    /// Occluder covering this blur (`VISIBLE` if unoccluded); blocks occluders `< covered_by`.
+    pub covered_by: u32,
     pub reach: [f32; 4],
 }
 
 impl BlurGuard {
-    const EMPTY: Self = Self { index: VISIBLE, reach: [0.0; 4] };
+    const EMPTY: Self = Self { index: VISIBLE, covered_by: VISIBLE, reach: [0.0; 4] };
 }
 
 /// Explicit validity and incremental-rebuild state of [`Occlusion`].
@@ -370,6 +372,13 @@ impl Occlusion {
         self.occluded_by.capacity()
     }
 
+    /// Returns `true` when instance `index` is fully occluded by an opaque rect at painter index
+    /// `< cull_end` in the current pass.
+    #[inline]
+    pub fn is_occluded_within(&self, index: u32, cull_end: u32) -> bool {
+        self.occluded_by.get(index as usize).is_some_and(|&occ| occ < cull_end)
+    }
+
     /// Visits maximal contiguous visible sub-ranges of `span` when drawing a pass that runs
     /// through `cull_end` (exclusive), preserving exact painter order. An instance occluded by
     /// `k >= cull_end` stays visible so partial `draw_range` / `prepare_lists` calls never drop
@@ -476,6 +485,18 @@ impl Occlusion {
                 if st.occ_len == 0 {
                     return false;
                 }
+                let mut covered_by = VISIBLE;
+                if let Some(bounds) = blur_composite_bounds(inst)
+                    && let Some(occ_index) =
+                        find_occluder(&st.occluders[..st.occ_len], &st.blurs[..st.blur_len], bounds)
+                {
+                    if self.occluded_by.is_empty() {
+                        self.occluded_by.resize(instances.len(), VISIBLE);
+                    }
+                    self.occluded_by[i] = occ_index;
+                    self.culled_count += 1;
+                    covered_by = occ_index;
+                }
                 let Some(reach) = blur_source_reach(inst) else {
                     st.occ_len = 0;
                     st.blur_len = 0;
@@ -483,12 +504,12 @@ impl Occlusion {
                 };
                 if !st.occluders[..st.occ_len]
                     .iter()
-                    .any(|o| rects_overlap(o.opaque, reach))
+                    .any(|o| o.index < covered_by && rects_overlap(o.opaque, reach))
                 {
                     return false;
                 }
                 if st.blur_len < MAX_BLUR_GUARDS {
-                    st.blurs[st.blur_len] = BlurGuard { index: i as u32, reach };
+                    st.blurs[st.blur_len] = BlurGuard { index: i as u32, covered_by, reach };
                     st.blur_len += 1;
                 } else {
                     st.occ_len = 0;

@@ -15,6 +15,7 @@
 //! - [`tx`]: persistent install locking and transactional bundle swap skeleton.
 //! - [`tar_zst`] (desktop, `feature = "tar-zst"`): safe streaming `.tar.zst` unpacker (and packer under `feature = "packaging"`).
 //! - [`delta`] (desktop, `feature = "delta"`): dual-magic (`rnpatch-v1` + `ocpatch-v1`) binary delta engine.
+//! - [`packaging`] (desktop, `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
 
 pub mod config;
 pub mod fault;
@@ -60,6 +61,12 @@ pub mod tar_zst;
 ))]
 pub mod delta;
 
+#[cfg(all(
+    feature = "packaging",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+pub mod packaging;
+
 #[cfg(all(target_os = "linux", feature = "in-app"))]
 pub mod linux;
 
@@ -72,7 +79,7 @@ pub mod windows;
 #[cfg(all(windows, feature = "authenticode"))]
 pub mod authenticode;
 
-#[cfg(any(all(windows, feature = "win-install"), feature = "win-resources"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub mod win_install;
 
 /// Returns `true` on desktop targets where native in-app staging and binary patching are supported.

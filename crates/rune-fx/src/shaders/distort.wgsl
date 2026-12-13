@@ -169,8 +169,19 @@ fn shade(i: Inst, px: vec2f) -> vec4f {
         let light = (0.004 + fres + spec + inner + edge) * presence * rimk;
         col = col * (1.0 - 0.04 * presence) + vec3f(light);
         // Coverage blends glass over the untouched backdrop + shadow.
-        let base = bd(c.p, s).rgb * (1.0 - dark);
-        return vec4f(mix(base, col, coverage), 1.0);
+        let bg = bd(c.p, s);
+        let base = bg.rgb * (1.0 - dark);
+        let lens = vec4f(mix(base, col, coverage), 1.0);
+        if (i.xf.z > 0.5) {
+            let veil = i.c0.a * presence * coverage;
+            let native = vec4f(i.c0.rgb * veil, veil + dark * (1.0 - veil));
+            // The lens pipeline uses premultiplied source-over blending (`src + dst * (1 - src.a)`),
+            // so emitting `src.a > native.a` over a partial-alpha backdrop (`0 < bg.a < 1`) would
+            // double-composite `bg.a`. Keep pure source-over `native` for translucent pixels and
+            // switch to full replacing `lens` only where the backdrop is opaque (`bg.a -> 1`).
+            return mix(native, lens, smoothstep(0.95, 1.0, clamp(bg.a, 0.0, 1.0)));
+        }
+        return lens;
     }
     if (c.variant == 3) {
         let feather = max(i.p1.w, c.aa);

@@ -16,6 +16,9 @@ use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
 /// scheduling one non-`view()` `build()` pass to resync an active `Rewind` tape.
 pub(super) const DIRECT_WHEEL_REWIND_SETTLE: f64 = 0.15;
 
+mod blockers;
+pub(super) use blockers::PACED_LOOP_ANIM_SOURCES;
+
 pub(super) struct WheelEasePoseRollback {
     id: NodeId,
     layer_id: RetainedLayerId,
@@ -78,7 +81,7 @@ impl RuntimeCore {
             {
                 return false;
             }
-            let can_lazy_arm = !self.has_continuous_pose_blocker()
+            let can_lazy_arm = !self.has_continuous_pose_blocker_for(Some(viewport_id))
                 && bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && (self.viewport_allows_lazy_pose_arm(
@@ -106,43 +109,26 @@ impl RuntimeCore {
         };
 
         if armed.root_node != viewport_id {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(
-                    PoseRejectReason::ScrollChainHandoff,
-                    Some(cur_offset),
-                    Vec2::ZERO,
-                );
-            }
+            self.invalidate_pose_on_wheel(
+                PoseRejectReason::ScrollChainHandoff,
+                Some(cur_offset),
+                false,
+            );
             return false;
         }
 
         if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some((sx, sy))) {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                if reason == PoseRejectReason::OutsidePaintedCoverage {
-                    bridge.request_same_gesture_rearm();
-                } else {
-                    bridge.clear_lazy_pose_arm();
-                }
-                let auth =
-                    (reason == PoseRejectReason::OutsidePaintedCoverage).then_some(cur_offset);
-                let _ = bridge.invalidate_pose(reason, auth, Vec2::ZERO);
-            }
+            let coverage = reason == PoseRejectReason::OutsidePaintedCoverage;
+            self.invalidate_pose_on_wheel(reason, coverage.then_some(cur_offset), coverage);
             return false;
         }
 
         if !self.viewport_allows_pose_only_scroll(viewport_id) {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(
-                    PoseRejectReason::UnsupportedSubtree,
-                    Some(cur_offset),
-                    Vec2::ZERO,
-                );
-            }
+            self.invalidate_pose_on_wheel(
+                PoseRejectReason::UnsupportedSubtree,
+                Some(cur_offset),
+                false,
+            );
             return false;
         }
 
@@ -172,12 +158,29 @@ impl RuntimeCore {
         self.request_lazy_pose_arm_for_passthrough_wheel_at(viewport_id, None);
     }
 
+    fn invalidate_pose_on_wheel(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        rearm: bool,
+    ) {
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.record_pose_wheel_frame();
+            if rearm {
+                bridge.request_same_gesture_rearm();
+            } else {
+                bridge.clear_lazy_pose_arm();
+            }
+            let _ = bridge.invalidate_pose(reason, authoritative_offset, Vec2::ZERO);
+        }
+    }
+
     fn request_lazy_pose_arm_for_passthrough_wheel_at(
         &mut self,
         viewport_id: NodeId,
         target_y: Option<f64>,
     ) {
-        if self.has_continuous_pose_blocker()
+        if self.has_continuous_pose_blocker_for(Some(viewport_id))
             || !self.viewport_allows_passthrough_pose_prearm(viewport_id, target_y)
         {
             return;
@@ -326,7 +329,8 @@ impl RuntimeCore {
         if self.reduced_motion || self.settled || self.time_scale <= 0.0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if (self.motion.anim_sources() & !AnimSource::SCROLL) != 0 {
+        let now_clock = self.now_clock();
+        if (self.motion.anim_sources() & !self.pose_frame_allowed_anim_sources(now_clock)) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         if !self.scroll.requests.is_empty()
@@ -479,15 +483,8 @@ impl RuntimeCore {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(None),
             Err(reason) => {
-                if let Some(bridge) = self.paint.present.as_deref_mut() {
-                    bridge.record_pose_wheel_frame();
-                    if reason == PoseRejectReason::OutsidePaintedCoverage {
-                        bridge.request_same_gesture_rearm();
-                    } else {
-                        bridge.clear_lazy_pose_arm();
-                    }
-                    let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
-                }
+                let rearm = reason == PoseRejectReason::OutsidePaintedCoverage;
+                self.invalidate_pose_on_wheel(reason, None, rearm);
                 return Err(reason);
             }
         };
@@ -659,27 +656,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Returns `true` when a persistent per-frame blocker is active that would immediately reject
-    /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
-    #[inline]
-    pub(crate) fn has_continuous_pose_blocker(&self) -> bool {
-        self.reduced_motion
-            || self.settled
-            || self.time_scale <= 0.0
-            || self.has_dirty_active_shape()
-            || self.live_pending()
-            || (self.motion.anim_sources() & !AnimSource::SCROLL) != 0
-            || self.edit.caret_blink.is_pulsing()
-            || !self.surfaces.is_empty()
-            || !self.paint.element_shaders.is_empty()
-            || !self.paint.layer_masks.is_empty()
-            || !self.paint.layer_scroll_fade_blurs.is_empty()
-            || !self.paint.layer_drop_shadows.is_empty()
-            || !self.paint.backdrop_filters.is_empty()
-            || !self.paint.materials.is_empty()
-            || self.has_post_composite_overlays()
-    }
-
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
     /// wheel, `WheelEase`, `TouchCoast`, or presenter frame fell back to `Full` at the frame gate.
     pub(crate) fn record_pose_gate_rejection(
@@ -692,6 +668,12 @@ impl RuntimeCore {
     ) {
         let active_runtime_glide = self.wheel_ease_pose_active() || self.touch_coast_animating();
         let continuous_blocker = self.has_continuous_pose_blocker();
+        let transient_paced_loop_wake = !continuous_blocker
+            && !other_input
+            && !resize_or_moving
+            && !comp_or_srgb
+            && matches!(runtime_pose, Err(PoseRejectReason::UnrelatedDirtyOrCommit))
+            && self.is_transient_paced_loop_wake_tick();
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
@@ -727,7 +709,11 @@ impl RuntimeCore {
             continuous_blocker,
         }) {
             PoseGateRejectAction::DisarmAndRearm => {
-                let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+                if transient_paced_loop_wake {
+                    let _ = bridge.invalidate_pose_transient_wake(reason, None, Vec2::ZERO);
+                } else {
+                    let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+                }
                 bridge.request_same_gesture_rearm();
             }
             PoseGateRejectAction::Disarm => {

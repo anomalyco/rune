@@ -22,8 +22,8 @@ fn t(base: Instant, us: u64) -> Instant {
 }
 
 #[test]
-fn export_frame_packs_gpu_stats_and_backfill_within_160_byte_lock() {
-    assert!(std::mem::size_of::<ExportFrame>() <= 160);
+fn export_frame_packs_gpu_stats_and_backfill_within_176_byte_lock() {
+    assert!(std::mem::size_of::<ExportFrame>() <= 176);
 
     let mut frame = ExportFrame::from_parts(ExportFrameParts {
         seq: 7,
@@ -47,6 +47,13 @@ fn export_frame_packs_gpu_stats_and_backfill_within_160_byte_lock() {
         draw_calls: 42,
         render_passes: 4,
         damage_pct: Some(19),
+        exec_path: crate::FrameExecPath::Unknown,
+        whole_why_idx: 0,
+        paint_passes: 1,
+        pacing_code: crate::FramePacingCode::Unknown,
+        present_wait_us: None,
+        present_dt_us: None,
+        target_lag_us: None,
     });
     assert!(frame.has_gpu_stats());
     assert_eq!(frame.gpu_us(), None);
@@ -140,10 +147,22 @@ fn async_gpu_time_backfills_exact_seq_and_exports_20_columns_and_gpu_summary() {
         .iter()
         .map(Json::as_str)
         .collect();
-    assert_eq!(cols.len(), 20);
+    assert_eq!(cols.len(), 27);
     assert_eq!(
-        &cols[16..],
+        &cols[16..20],
         &["gpuUs", "drawCalls", "renderPasses", "damagePct"]
+    );
+    assert_eq!(
+        &cols[20..],
+        &[
+            "path",
+            "wholeWhy",
+            "paintPasses",
+            "pacing",
+            "presentWaitUs",
+            "presentDtUs",
+            "targetLagUs"
+        ]
     );
 
     let rows = parsed.get("frames").get("rows").as_arr();
@@ -209,13 +228,15 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
         None,
     );
 
-    // Advance by 6 frames: 2 partial (10%, 30%) + 4 whole ("most of it changed", "many changed", "surface forces whole", "layer").
+    // Advance by 8 frames: 2 partial (10%, 30%) + 6 whole ("most of it changed", "many changed", "surface forces whole", "layer", "unfocused", "drag resize sync").
     dmg.record_frame(10, None);
     dmg.record_frame(30, None);
     dmg.record_frame(100, Some("most of it changed"));
     dmg.record_frame(100, Some("many changed"));
     dmg.record_frame(100, Some("surface forces whole"));
     dmg.record_frame(100, Some("layer"));
+    dmg.record_frame(100, Some("unfocused"));
+    dmg.record_frame(100, Some("drag resize sync"));
 
     let fp2 = FrameFastPaths::new(1, 2, rem, None).with_damage(Some(dmg));
     mon.observe(FrameObservation::FastPaths(&fp2));
@@ -244,11 +265,11 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
     assert_eq!(dmg_j.get("observedSamples").as_f64(), 2.0);
     assert_eq!(dmg_j.get("intervalResets").as_f64(), 0.0);
     assert_eq!(dmg_j.get("partialFrames").as_f64(), 2.0);
-    assert_eq!(dmg_j.get("wholeFrames").as_f64(), 4.0);
-    assert_eq!(dmg_j.get("totalFrames").as_f64(), 6.0);
-    assert!((dmg_j.get("partialRate").as_f64() - (2.0 / 6.0)).abs() < 1e-9);
-    // (10 + 30 + 100 + 100 + 100 + 100) / 6 = 440 / 6
-    assert!((dmg_j.get("meanDamagePct").as_f64() - (440.0 / 6.0)).abs() < 1e-9);
+    assert_eq!(dmg_j.get("wholeFrames").as_f64(), 6.0);
+    assert_eq!(dmg_j.get("totalFrames").as_f64(), 8.0);
+    assert!((dmg_j.get("partialRate").as_f64() - (2.0 / 8.0)).abs() < 1e-9);
+    // (10 + 30 + 6 * 100) / 8 = 640 / 8 = 80
+    assert!((dmg_j.get("meanDamagePct").as_f64() - 80.0).abs() < 1e-9);
 
     let reasons = dmg_j.get("wholeReasons");
     assert_eq!(reasons.get("mostChanged").as_f64(), 1.0);
@@ -260,6 +281,12 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
     assert_eq!(reasons.get("glyphAtlas").as_f64(), 0.0);
     assert_eq!(reasons.get("image").as_f64(), 0.0);
     assert_eq!(reasons.get("retainedPose").as_f64(), 0.0);
+    assert_eq!(reasons.get("unfocusedGate").as_f64(), 1.0);
+    assert_eq!(reasons.get("damageGate").as_f64(), 0.0);
+    assert_eq!(reasons.get("tbdrArea").as_f64(), 0.0);
+    assert_eq!(reasons.get("tbdrSize").as_f64(), 0.0);
+    assert_eq!(reasons.get("scrollFallback").as_f64(), 0.0);
+    assert_eq!(reasons.get("dragResize").as_f64(), 1.0);
     assert_eq!(reasons.get("other").as_f64(), 0.0);
 }
 
@@ -306,6 +333,7 @@ fn export_meta_and_gpu_meta_json_round_trip_and_optional_omission() {
         tab_count: 5,
         running_plugin_count: 1,
         server_count: 3,
+        ..Default::default()
     };
 
     let exp = mon.capture_export_at(base, meta, None, "active");
@@ -501,7 +529,7 @@ fn active_frame_scope_delivers_gpu_meta_same_frame_and_async_gpu_time_through_ob
         .iter()
         .map(Json::as_str)
         .collect();
-    assert_eq!(cols.len(), 20);
+    assert_eq!(cols.len(), 27);
     let rows = parsed.get("frames").get("rows").as_arr();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].as_arr()[16].as_f64(), 910.0);

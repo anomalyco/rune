@@ -19,18 +19,16 @@ pub(in crate::runtime::paint) use rest::{LARGE_ALLOC_BYTES, headroom_1_125};
 /// Clip edge magnitude at or past which an edge represents open `NO_CLIP` and never shifts.
 pub(super) const OPEN_EDGE: f32 = 1e6;
 
-/// Bitmask of axes whose outer logical or paint clip edge changed: bit 0 = X, bit 1 = Y.
+/// Bitmask of outer logical or paint clip edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).
 #[inline(always)]
-pub(super) fn changed_axes(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], new_pc: [f32; 4]) -> u8 {
-    let x = old_c[0].to_bits() != new_c[0].to_bits()
-        || old_c[2].to_bits() != new_c[2].to_bits()
-        || old_pc[0].to_bits() != new_pc[0].to_bits()
-        || old_pc[2].to_bits() != new_pc[2].to_bits();
-    let y = old_c[1].to_bits() != new_c[1].to_bits()
-        || old_c[3].to_bits() != new_c[3].to_bits()
-        || old_pc[1].to_bits() != new_pc[1].to_bits()
-        || old_pc[3].to_bits() != new_pc[3].to_bits();
-    u8::from(x) | (u8::from(y) << 1)
+pub(super) fn changed_edges(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], new_pc: [f32; 4]) -> u8 {
+    let mut mask = 0u8;
+    for e in 0..4 {
+        if old_c[e].to_bits() != new_c[e].to_bits() || old_pc[e].to_bits() != new_pc[e].to_bits() {
+            mask |= 1 << e;
+        }
+    }
+    mask
 }
 
 /// True when node `i` may have its inherited paint clip overridden by an enclosing sticky band,
@@ -42,23 +40,21 @@ pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
             || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
 }
 
-/// Bitmask of axes whose inherited hit or paint fade origin changed: bit 0 = X, bit 1 = Y.
+/// Bitmask of inherited hit or paint fade-origin edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).
 #[inline(always)]
-pub(super) fn fade_origin_changed_axes(
+pub(super) fn fade_origin_changed_edges(
     old_fo: [f32; 4],
     new_fo: [f32; 4],
     old_pfo: [f32; 4],
     new_pfo: [f32; 4],
 ) -> u8 {
-    let x = old_fo[0].to_bits() != new_fo[0].to_bits()
-        || old_fo[2].to_bits() != new_fo[2].to_bits()
-        || old_pfo[0].to_bits() != new_pfo[0].to_bits()
-        || old_pfo[2].to_bits() != new_pfo[2].to_bits();
-    let y = old_fo[1].to_bits() != new_fo[1].to_bits()
-        || old_fo[3].to_bits() != new_fo[3].to_bits()
-        || old_pfo[1].to_bits() != new_pfo[1].to_bits()
-        || old_pfo[3].to_bits() != new_pfo[3].to_bits();
-    u8::from(x) | (u8::from(y) << 1)
+    let mut mask = 0u8;
+    for e in 0..4 {
+        if old_fo[e].to_bits() != new_fo[e].to_bits() || old_pfo[e].to_bits() != new_pfo[e].to_bits() {
+            mask |= 1 << e;
+        }
+    }
+    mask
 }
 
 /// Shrinks `safe` away from the soft-edge fade bands defined by `(fade, origin)`.

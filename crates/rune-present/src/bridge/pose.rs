@@ -35,10 +35,18 @@ pub(super) enum PoseArmYield {
     #[default]
     Healthy,
     /// Armed layer has not yet delivered a successful `PoseOnly` frame; carries prior consecutive
-    /// zero-yield arm count in this gesture.
-    ArmedUnproven { prior_zero_yield_arms: u8 },
-    /// Disarmed after consecutive zero-yield arm cycles without an admitted `PoseOnly` frame.
-    ZeroYieldStreak { consecutive_zero_pose_arms: u8 },
+    /// zero-yield arm count and whether the single zero-yield transient-wake grace exemption in
+    /// this gesture has already been spent.
+    ArmedUnproven {
+        prior_zero_yield_arms: u8,
+        transient_wake_exempt_used: bool,
+    },
+    /// Disarmed after consecutive zero-yield arm cycles without an admitted `PoseOnly` frame
+    /// (or after spending the single zero-yield transient-wake grace exemption).
+    ZeroYieldStreak {
+        consecutive_zero_pose_arms: u8,
+        transient_wake_exempt_used: bool,
+    },
 }
 
 impl PresentBridge {
@@ -89,9 +97,11 @@ impl PresentBridge {
             PoseArmYield::Healthy => 0,
             PoseArmYield::ArmedUnproven {
                 prior_zero_yield_arms,
+                ..
             } => prior_zero_yield_arms,
             PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms,
+                ..
             } => consecutive_zero_pose_arms,
         }
     }
@@ -100,14 +110,41 @@ impl PresentBridge {
     fn note_zero_yield_arm_disarmed(&mut self) {
         if let PoseArmYield::ArmedUnproven {
             prior_zero_yield_arms,
+            transient_wake_exempt_used,
         } = self.pose_arm_yield
         {
             let next = prior_zero_yield_arms.saturating_add(1);
             self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms: next,
+                transient_wake_exempt_used,
             };
             if next >= Self::MAX_ZERO_YIELD_REARMS {
                 self.clear_lazy_pose_arm();
+            }
+        }
+    }
+
+    #[inline]
+    fn note_transient_wake_arm_disarmed(&mut self) {
+        if let PoseArmYield::ArmedUnproven {
+            prior_zero_yield_arms,
+            transient_wake_exempt_used,
+        } = self.pose_arm_yield
+        {
+            if !transient_wake_exempt_used {
+                self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                    consecutive_zero_pose_arms: prior_zero_yield_arms,
+                    transient_wake_exempt_used: true,
+                };
+            } else {
+                let next = prior_zero_yield_arms.saturating_add(1);
+                self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                    consecutive_zero_pose_arms: next,
+                    transient_wake_exempt_used: true,
+                };
+                if next >= Self::MAX_ZERO_YIELD_REARMS {
+                    self.clear_lazy_pose_arm();
+                }
             }
         }
     }
@@ -237,7 +274,17 @@ impl PresentBridge {
     pub fn commit_armed_pose(&mut self, armed: ArmedPoseLayer) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
         self.lazy_pose_arm = LazyPoseArmRequest::Idle;
-        let prior = self.consecutive_zero_pose_arms();
+        let (prior, exempt_used) = match self.pose_arm_yield {
+            PoseArmYield::Healthy => (0, false),
+            PoseArmYield::ArmedUnproven {
+                prior_zero_yield_arms,
+                transient_wake_exempt_used,
+            } => (prior_zero_yield_arms, transient_wake_exempt_used),
+            PoseArmYield::ZeroYieldStreak {
+                consecutive_zero_pose_arms,
+                transient_wake_exempt_used,
+            } => (consecutive_zero_pose_arms, transient_wake_exempt_used),
+        };
         let effect = step_pose_fast_path(
             &mut self.pose_state,
             PoseFastPathEvent::Arm(armed),
@@ -246,10 +293,12 @@ impl PresentBridge {
         if matches!(self.pose_state, PoseFastPathState::Armed(_)) {
             self.pose_arm_yield = PoseArmYield::ArmedUnproven {
                 prior_zero_yield_arms: prior,
+                transient_wake_exempt_used: exempt_used,
             };
         } else {
             self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms: prior.saturating_add(1),
+                transient_wake_exempt_used: exempt_used,
             };
         }
         effect
@@ -429,6 +478,28 @@ impl PresentBridge {
         authoritative_offset: Option<Vec2>,
         residual_delta: Vec2,
     ) -> PoseFastPathEffect {
+        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, true)
+    }
+
+    /// Like [`Self::invalidate_pose`], without incrementing [`Self::consecutive_zero_pose_arms`]
+    /// or clearing `lazy_pose_arm` when a transient paced wake (such as a non-mutating 30 Hz
+    /// `loop_wake` tick) legitimately preempted an armed frame.
+    pub fn invalidate_pose_transient_wake(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        residual_delta: Vec2,
+    ) -> PoseFastPathEffect {
+        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, false)
+    }
+
+    fn invalidate_pose_inner(
+        &mut self,
+        reason: PoseRejectReason,
+        authoritative_offset: Option<Vec2>,
+        residual_delta: Vec2,
+        count_zero_yield: bool,
+    ) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
         let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(
@@ -441,7 +512,11 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         );
         if was_armed_or_pending {
-            self.note_zero_yield_arm_disarmed();
+            if count_zero_yield {
+                self.note_zero_yield_arm_disarmed();
+            } else {
+                self.note_transient_wake_arm_disarmed();
+            }
         }
         if let PoseFastPathEffect::RetireEncodedPose {
             encoded_frame_id, ..

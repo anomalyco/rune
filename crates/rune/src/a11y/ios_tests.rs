@@ -379,6 +379,9 @@ fn runtime_switch_slider_custom_actions_and_inline_links_work_end_to_end() {
             .link(Link::new(6..10, "docs"))
             .on_link(|s: &mut AppState, _id, _| s.link_clicked = true);
 
+        let para = text("Read the Guide now").key("intro").role("paragraph").link(Link::new(9..14, "guide"))
+            .on_link(|s: &mut AppState, _id, _| s.link_clicked = true).a11y_action("next", "Next page", |s: &mut AppState, _| s.archived = true);
+
         col()
             .size(393.0, 852.0)
             .gap(12.0)
@@ -387,6 +390,7 @@ fn runtime_switch_slider_custom_actions_and_inline_links_work_end_to_end() {
             .child(slider)
             .child(card)
             .child(rich)
+            .child(para)
     }
 
     let (waker, wakes) = counting_waker();
@@ -513,6 +517,14 @@ fn runtime_switch_slider_custom_actions_and_inline_links_work_end_to_end() {
     assert!(adapter.receive(rt.core_mut(), "Demo"));
     rt.frame(5.0 / 60.0);
     assert!(rt.state.link_clicked);
+
+    // 5. Paragraph with inline link keeps full prose, STATIC_TEXT, custom actions, and its link.
+    let p_idx = adapter.elements().iter().position(|e| e.identifier.as_deref() == Some("intro")).expect("paragraph");
+    let p_el = &adapter.elements()[p_idx];
+    assert_eq!((p_el.role, p_el.label.as_deref()), (Role::Paragraph, Some("Read the Guide now")));
+    assert!(p_el.traits.contains(IosTraits::STATIC_TEXT));
+    assert_eq!(p_el.custom_actions.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["Next page"]);
+    assert_eq!((adapter.elements()[p_idx + 1].role, adapter.elements()[p_idx + 1].label.as_deref()), (Role::Link, Some("Guide")));
 }
 
 #[test]

@@ -190,6 +190,25 @@ pub(super) fn blur_source_reach(inst: &Instance) -> Option<[f32; 4]> {
     all_finite(out).then_some(out)
 }
 
+/// Conservative window device-pixel bounds `[x0, y0, x1, y1]` enclosing every pixel a
+/// `Kind::BackdropBlur` composite may write (`(rect ± 1 px) ∩ (clip ± 1 px)`), or `None` if
+/// `inst` has non-finite geometry or cannot be safely culled.
+pub(super) fn blur_composite_bounds(inst: &Instance) -> Option<[f32; 4]> {
+    if !inst.params[0].is_finite()
+        || !all_finite(inst.rect)
+        || !all_finite(inst.clip)
+        || inst.rect[2] < 0.0
+        || inst.rect[3] < 0.0
+    {
+        return None;
+    }
+    let x0 = (inst.rect[0] - 1.0).max(inst.clip[0] - 1.0);
+    let y0 = (inst.rect[1] - 1.0).max(inst.clip[1] - 1.0);
+    let x1 = (inst.rect[0] + inst.rect[2] + 1.0).min(inst.clip[2] + 1.0);
+    let y1 = (inst.rect[1] + inst.rect[3] + 1.0).min(inst.clip[3] + 1.0);
+    (all_finite([x0, y0, x1, y1]) && x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
 /// Conservative window device-pixel bounds `[x0, y0, x1, y1]` enclosing every pixel centre `inst`
 /// may rasterize, or `None` if `inst` must never be culled.
 pub fn candidate_bounds(inst: &Instance) -> Option<[f32; 4]> {
@@ -231,7 +250,7 @@ pub(super) fn find_occluder(occluders: &[Occluder], blurs: &[BlurGuard], bounds:
             continue;
         }
         let blocked = !blurs.is_empty()
-            && blurs.iter().any(|b| b.index < o.index && rects_overlap(bounds, b.reach));
+            && blurs.iter().any(|b| b.index < o.index && o.index < b.covered_by && rects_overlap(bounds, b.reach));
         if !blocked {
             return Some(o.index);
         }
@@ -267,7 +286,7 @@ pub(super) fn insert_occluder(
         // intervening blur over its area so disjoint occluders keep their slots.
         let redundant = occluders[..*occ_len].iter().any(|o| {
             rect_contains(o.opaque, candidate.opaque)
-                && !blurs.iter().any(|b| b.index < o.index && rects_overlap(candidate.opaque, b.reach))
+                && !blurs.iter().any(|b| b.index < o.index && o.index < b.covered_by && rects_overlap(candidate.opaque, b.reach))
         });
         if redundant {
             return;

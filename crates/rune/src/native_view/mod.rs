@@ -98,6 +98,23 @@ use self::stub::Backend;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Where a hosted [`NativeView`] composites relative to Rune's canvas.
+///
+/// - [`Self::Above`] (the default, used by [`El::native_view`](crate::El::native_view)) stacks
+///   the hosted container above Rune's canvas.
+/// - [`Self::Under`] (used by [`El::native_view_under`](crate::El::native_view_under) on targets
+///   where [`NativeView::under_supported`] is `true`) stacks the hosted container beneath Rune's
+///   canvas and punches a transparent hole at the element's paint position so Rune's UI, overlays,
+///   and glass composite cleanly over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NativeViewPlacement {
+    /// Hosted above Rune's canvas (default).
+    #[default]
+    Above,
+    /// Hosted beneath Rune's canvas so Rune's UI and glass draw over it.
+    Under,
+}
+
 /// Stable process-unique identifier for a [`NativeView`] slot.
 ///
 /// Every clone of a [`NativeView`] shares the same [`NativeViewId`].
@@ -159,6 +176,7 @@ pub(crate) struct NativeViewInner {
 #[derive(Clone)]
 pub struct NativeView {
     inner: Rc<NativeViewInner>,
+    placement: NativeViewPlacement,
 }
 
 impl NativeView {
@@ -177,6 +195,7 @@ impl NativeView {
                 inbox: RefCell::new(None),
                 occupied: Cell::new(false),
             }),
+            placement: NativeViewPlacement::Above,
         }
     }
 
@@ -194,6 +213,26 @@ impl NativeView {
             target_arch = "wasm32",
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
         ))
+    }
+
+    /// Whether the current target supports hosting a native view beneath Rune's canvas via
+    /// [`El::native_view_under`](crate::El::native_view_under) (`true` on macOS).
+    #[inline]
+    pub const fn under_supported() -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    #[inline]
+    pub(crate) const fn placement(&self) -> NativeViewPlacement {
+        self.placement
+    }
+
+    #[inline]
+    fn with_placement(&self, placement: NativeViewPlacement) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            placement,
+        }
     }
 
     /// Stable process-unique identifier shared across all clones of this slot.
@@ -341,7 +380,7 @@ impl Default for NativeView {
 impl PartialEq for NativeView {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
+        Rc::ptr_eq(&self.inner, &other.inner) && self.placement == other.placement
     }
 }
 
@@ -351,6 +390,7 @@ impl Hash for NativeView {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.inner.id.hash(state);
+        self.placement.hash(state);
     }
 }
 
@@ -406,8 +446,10 @@ pub struct NativeViewDraw {
     pub continuous: bool,
     /// Effective opacity in `0.0..=1.0`, ancestors included.
     pub opacity: f32,
-    /// Inside an [`El::inert`](crate::El::inert) subtree: container stays visible, hit-testing is
-    /// disabled, and Tab skips it.
+    /// Whether this hosted container composites above or beneath Rune's canvas.
+    pub placement: NativeViewPlacement,
+    /// Inside an [`El::inert`](crate::El::inert) subtree or behind a modal when hosted under the
+    /// canvas: container stays visible, hit-testing is disabled, and Tab skips it.
     pub inert: bool,
     /// Whether this hosted native view is exempted from system Smart Invert
     /// (`UIView.accessibilityIgnoresInvertColors` on iOS; `true` by default unless opted out via
@@ -435,6 +477,10 @@ pub struct NativeViewDraw {
         allow(dead_code)
     )]
     pub(crate) weak: Weak<NativeViewInner>,
+    /// Start index in `RuntimeCore::instances` of the 3-instance `BlendMode::DstOut` hole punch
+    /// emitted for a root-pass [`NativeViewPlacement::Under`] draw, used to neutralize earlier
+    /// duplicate punches when the same slot mounts again later in the same frame.
+    pub(crate) punch_at: Option<usize>,
 }
 
 impl NativeViewDraw {
@@ -477,6 +523,7 @@ impl NativeViewDraw {
             radius: self.radius,
             continuous: self.continuous,
             opacity: self.opacity,
+            placement: self.placement,
             inert: self.inert,
             ignores_invert_colors: self.ignores_invert_colors,
             occluders: self.occluders.clone(),
@@ -508,6 +555,7 @@ impl PartialEq for NativeViewDraw {
             && self.radius == other.radius
             && self.continuous == other.continuous
             && self.opacity == other.opacity
+            && self.placement == other.placement
             && self.inert == other.inert
             && self.ignores_invert_colors == other.ignores_invert_colors
             && self.occluders == other.occluders
@@ -524,6 +572,7 @@ impl fmt::Debug for NativeViewDraw {
             .field("radius", &self.radius)
             .field("continuous", &self.continuous)
             .field("opacity", &self.opacity)
+            .field("placement", &self.placement)
             .field("inert", &self.inert)
             .field("ignores_invert_colors", &self.ignores_invert_colors)
             .field("occluders", &self.occluders)
@@ -543,6 +592,7 @@ pub(crate) struct NativeViewStamp {
     pub(crate) radius: f32,
     pub(crate) continuous: bool,
     pub(crate) opacity: f32,
+    pub(crate) placement: NativeViewPlacement,
     pub(crate) inert: bool,
     pub(crate) ignores_invert_colors: bool,
     pub(crate) occluders: Vec<Occluder>,
@@ -574,7 +624,38 @@ impl crate::El {
     /// let _host = el().size(320.0, 200.0).radius(8.0).native_view(&slot);
     /// ```
     pub fn native_view(mut self, view: &NativeView) -> Self {
-        self.cold_mut().native_view = Some(view.clone());
+        self.cold_mut().native_view = Some(view.with_placement(NativeViewPlacement::Above));
+        self
+    }
+
+    /// Hosts an app-owned platform view beneath Rune's canvas so Rune's UI, borders, overlays,
+    /// and glass draw over it on targets where [`NativeView::under_supported`] is `true` (macOS).
+    ///
+    /// Punches a transparent hole through Rune's canvas at this element's paint position (after
+    /// ancestor backgrounds and outer shadows, before borders, outlines, and children). While
+    /// inside an isolated layer (rotated, cached, or group-isolated), the under-host hides rather
+    /// than flipping above. Behind an active [`El::modal`](Self::modal), the under-host stays
+    /// visible with hit-testing and VoiceOver disabled so the modal renders over it.
+    ///
+    /// On targets where [`NativeView::under_supported`] is `false`, records
+    /// [`NativeViewPlacement::Above`] gracefully.
+    pub fn native_view_under(mut self, view: &NativeView) -> Self {
+        let placement = if NativeView::under_supported() {
+            NativeViewPlacement::Under
+        } else {
+            NativeViewPlacement::Above
+        };
+        self.cold_mut().native_view = Some(view.with_placement(placement));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_view_with_placement(
+        mut self,
+        view: &NativeView,
+        placement: NativeViewPlacement,
+    ) -> Self {
+        self.cold_mut().native_view = Some(view.with_placement(placement));
         self
     }
 }
@@ -649,6 +730,8 @@ pub(crate) struct AppliedState {
     pub(crate) radius: f64,
     pub(crate) continuous: bool,
     pub(crate) alpha: f64,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) placement: NativeViewPlacement,
     pub(crate) hit_enabled: bool,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) ignores_invert_colors: bool,
@@ -669,6 +752,7 @@ impl AppliedState {
             radius,
             continuous: draw.continuous,
             alpha: f64::from(draw.opacity.clamp(0.0, 1.0)),
+            placement: draw.placement,
             hit_enabled: !draw.inert,
             ignores_invert_colors: draw.ignores_invert_colors,
             cutouts,

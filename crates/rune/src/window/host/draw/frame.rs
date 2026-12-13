@@ -207,7 +207,24 @@ impl FrameHost for WindowFrame<'_> {
                         },
                     )
                 };
+                let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
+                if let Some(pacing) = l.native.pacing.as_mut() {
+                    if obs_on {
+                        pacing.drain_gate_skips(|code| {
+                            self.host.frame_reports.deliver_gate_skip(code);
+                        });
+                    } else {
+                        pacing.drain_gate_skips(|_| {});
+                    }
+                }
                 let Some(target) = opp.target() else {
+                    if obs_on
+                        && let Some(log) = l.native.present_log.as_ref()
+                    {
+                        log.drain_obs_presented(|pt| {
+                            self.host.frame_reports.deliver_presented_time(pt);
+                        });
+                    }
                     return Gate::Skip;
                 };
                 (target, opp.urgent_admitted())
@@ -324,37 +341,34 @@ impl FrameHost for WindowFrame<'_> {
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         };
-        let has_active_retained = self.host.app.rt().has_active_retained_layers();
-        let has_busy_retained = self.host.app.rt().has_busy_retained_layers();
-        let runtime_pose = if has_active_retained {
-            self.host.app.rt().can_pose_only_frame()
-        } else {
-            Err(crate::present::PoseRejectReason::NoArmedLayer)
-        };
         let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend()
             && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config));
         let compositor_draws_own = self.host.app.compositor_draws_own();
-        self.state.frame_decision = crate::window::surface::decide_frame_path(
+        let virtual_clock = self.host.virtual_clock_enabled();
+        let resolved = super::quiet::resolve_pose_frame_decision(
+            self.host.app.as_mut(),
+            &self.host.app_woken,
             loop_gate,
-            crate::window::surface::PoseGate {
-                touch,
-                has_active_retained,
-                has_busy_retained,
-                runtime_allows_pose: runtime_pose.is_ok(),
-                compositor_draws_own,
-                srgb_matches,
-            },
+            touch,
+            compositor_draws_own,
+            srgb_matches,
+            virtual_clock,
         );
-        if has_active_retained
+        if resolved.pre_polled {
+            self.host.clipboard.flush_core(self.host.app.rt_mut());
+        }
+        let app_wake_pending = resolved.app_wake_pending;
+        self.state.frame_decision = resolved.decision;
+        if resolved.has_active_retained
             && self.state.frame_decision != crate::window::surface::FrameDecision::PoseOnly
         {
-            let wheel_only = touch == crate::window::surface::TouchKind::WheelOnly;
-            let other_input = touch == crate::window::surface::TouchKind::Other;
+            let wheel_only = resolved.pose_touch == crate::window::surface::TouchKind::WheelOnly;
+            let other_input = resolved.pose_touch == crate::window::surface::TouchKind::Other;
             self.host.app.rt_mut().record_pose_gate_rejection(
                 wheel_only,
                 other_input,
-                runtime_pose,
+                resolved.runtime_pose,
                 loop_gate.live_resize || loop_gate.frame_moving,
                 compositor_draws_own || !srgb_matches,
             );

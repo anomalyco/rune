@@ -245,6 +245,24 @@ impl IosTreeState {
                     | Role::RowHeader
             )
         {
+            if let Some(runs) = self.text_runs_text(node) {
+                return Some(runs);
+            }
+            if matches!(
+                node.role(),
+                Role::Heading
+                    | Role::Paragraph
+                    | Role::Article
+                    | Role::Status
+                    | Role::Alert
+                    | Role::Tooltip
+                    | Role::Note
+                    | Role::Code
+                    | Role::Blockquote
+            ) && let Some(v) = node.value().filter(|s| non_blank(s))
+            {
+                return Some(v.to_owned());
+            }
             return self.collect_descendant_text(node);
         }
         None

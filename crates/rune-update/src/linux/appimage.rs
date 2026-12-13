@@ -516,6 +516,7 @@ pub fn probe_binary_version(
     allow_any_channel: bool,
 ) -> Result<(), String> {
     validate_elf64_host_header(staged_bin, "staged binary")?;
+    let legacy_warm = cfg.effective_legacy_stage_warm_env();
     let spec = VersionSpec {
         banner_prefix: &cfg.version_banner_prefix,
         version: expected_version,
@@ -523,7 +524,7 @@ pub fn probe_binary_version(
         allow_any_channel,
         prewarm: cfg.updater.prewarm,
         legacy_env_prefix: cfg.updater.legacy_env_prefix.as_deref(),
-        legacy_stage_warm_env: cfg.legacy_stage_warm_env.as_deref(),
+        legacy_stage_warm_env: legacy_warm.as_deref(),
     };
     match run_version_probe(staged_bin, cwd, spec, None, FUSE_VERIFY_TIMEOUT) {
         VerifyOutcome::Matched => Ok(()),
@@ -544,6 +545,7 @@ pub fn verify_version(
     allow_any_channel: bool,
 ) -> Result<bool, String> {
     validate_appimage_header(staged)?;
+    let legacy_warm = cfg.effective_legacy_stage_warm_env();
     let spec = VersionSpec {
         banner_prefix: &cfg.version_banner_prefix,
         version: expected_version,
@@ -551,14 +553,18 @@ pub fn verify_version(
         allow_any_channel,
         prewarm: cfg.updater.prewarm,
         legacy_env_prefix: cfg.updater.legacy_env_prefix.as_deref(),
-        legacy_stage_warm_env: cfg.legacy_stage_warm_env.as_deref(),
+        legacy_stage_warm_env: legacy_warm.as_deref(),
     };
 
     if has_usable_fuse() && !env::launched_extracted() {
         match run_version_probe(staged, stage_dir, spec, None, FUSE_VERIFY_TIMEOUT) {
             VerifyOutcome::Matched => return Ok(false),
             VerifyOutcome::VersionMismatch(err) => return Err(err),
-            VerifyOutcome::ExecFailed(_) => {}
+            VerifyOutcome::ExecFailed(err) => {
+                eprintln!(
+                    "updater: AppImage FUSE verification failed ({err}); falling back to APPIMAGE_EXTRACT_AND_RUN=1"
+                );
+            }
         }
     }
 

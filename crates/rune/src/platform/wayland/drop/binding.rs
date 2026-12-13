@@ -1,9 +1,9 @@
 //! Lazy Wayland `wl_data_device` binding state machine for one window.
 //!
 //! Tracks pre-first-frame deferral, commit/modal sync gating (so steady and animation frames do
-//! zero work), a short grace timer before tearing down on unmount (preventing thread/round-trip
-//! churn across brief modal or screen switches), and terminal unavailability on missing global or
-//! lost display.
+//! zero work), a short grace timer before tearing down on unmount (preventing round-trip and
+//! binding churn across brief modal or screen switches), and terminal unavailability on missing
+//! global or lost display.
 
 use std::time::Duration;
 
@@ -11,9 +11,8 @@ use crate::machine::{Attempt, Effects, Seq};
 use crate::time::Instant;
 
 /// Grace period before tearing down a window's Wayland drop binding after its last drop handler
-/// unmounts. Prevents destroying and re-spawning the reader thread + `registry_queue_init`
-/// round-trip on brief modal/screen toggles while still tearing down promptly when drop handlers
-/// stay unmounted.
+/// unmounts. Prevents tearing down and re-running `registry_queue_init` on brief modal/screen
+/// toggles while still tearing down promptly when drop handlers stay unmounted.
 pub(crate) const TEARDOWN_GRACE: Duration = Duration::from_millis(500);
 
 /// Snapshot key gating `RuntimeCore::has_drop_targets()` / `has_drag_out()` scans: an unchanged
@@ -37,7 +36,7 @@ pub(crate) enum State {
     /// Window is registered with the shared per-display Wayland drop controller.
     Bound { last_sync: Option<SyncKey> },
     /// Last drop handler unmounted; waiting `TEARDOWN_GRACE` before unregistering and tearing
-    /// down so brief modal/screen switches do not churn threads or Wayland globals.
+    /// down so brief modal/screen switches do not churn Wayland globals or wake registrations.
     TearingDown {
         last_sync: Option<SyncKey>,
         attempt: Attempt,
@@ -110,7 +109,7 @@ pub(crate) enum Effect {
     LeaveRuntimeDrag,
     /// Wake the event loop at `Instant` to run `Event::GraceDue`.
     WakeAt(Instant),
-    /// Drop the window's `DropTarget` guard (unregisters surface; tears down controller + threads
+    /// Drop the window's `DropTarget` guard (unregisters surface; tears down controller
     /// when the last window on the display unregisters).
     Unbind,
 }

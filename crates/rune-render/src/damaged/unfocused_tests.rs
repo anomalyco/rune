@@ -171,10 +171,11 @@ fn unfocused_suppression_reports_unfocused_reason_and_skips_surface_forces_whole
         RetainedEffect::None,
     );
 
-    // Telemetry classification: "unfocused" increments kept_behind_or_init, NOT surface_forces_whole.
+    // Telemetry classification: "unfocused" increments unfocused_gate, NOT surface_forces_whole or kept_behind_or_init.
     let mut reasons = rune_present::DamageWholeReasons::default();
     reasons.record_reason("unfocused");
-    assert_eq!(reasons.kept_behind_or_init, 1);
+    assert_eq!(reasons.unfocused_gate, 1);
+    assert_eq!(reasons.kept_behind_or_init, 0);
     assert_eq!(reasons.surface_forces_whole, 0);
 
     // Regaining focus clears suppression immediately.

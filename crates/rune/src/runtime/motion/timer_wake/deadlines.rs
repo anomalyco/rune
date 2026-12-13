@@ -167,11 +167,6 @@ impl FrameState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn view_wall_wake(&self) -> Option<i128> {
-        self.wall_wakes.view_deadline()
-    }
-
-    #[inline]
     pub(in crate::runtime) fn schedule_wakes_from(
         &mut self,
         now: f64,
@@ -356,7 +351,7 @@ impl FrameState {
         self.keyed_wake_mutations
     }
 
-    #[cfg(test)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn has_wall_wakes(&self) -> bool {
         self.wall_wakes.has_any()

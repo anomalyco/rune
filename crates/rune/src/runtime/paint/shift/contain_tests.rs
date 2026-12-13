@@ -225,8 +225,8 @@ fn paint_contained_clip_expansion_exposing_clipped_child_repaints_without_droppi
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let interior = col()
             .key("interior-pane")
-            .absolute(20.0, 20.0)
-            .size(120.0, 140.0)
+            .absolute(52.0, 20.0)
+            .size(90.0, 140.0)
             .fill(rgb(0.16, 0.20, 0.26))
             .paint_contained([0.375, 0.25])
             .child(text("Interior").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE));
@@ -404,9 +404,8 @@ fn shifted_paint_contained_self_ancestor_reuses_clean_children_bit_exact() {
                         .gap(8.0)
                         .fill(bg)
                         .paint_contained_self()
-                        .child(crate::memo("clean-pane-memo", 0u64, || {
+                        .child(crate::memo("clean-child", 0u64, || {
                             row()
-                                .key("clean-child")
                                 .size(190.0, 36.0)
                                 .px(8.0)
                                 .gap(8.0)
@@ -467,9 +466,8 @@ fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_l
         extra_layer: bool,
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let card = crate::memo("layer-card-memo", 0u64, || {
+        let card = crate::memo("layer-card", 0u64, || {
             row()
-                .key("layer-card")
                 .absolute(100.0, 40.0)
                 .size(160.0, 40.0)
                 .px(8.0)

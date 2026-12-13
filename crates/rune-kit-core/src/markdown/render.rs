@@ -9,11 +9,12 @@ mod code;
 mod inline;
 mod source_copy;
 
+pub(crate) use blocks::WINDOW_BLOCKS_MIN;
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
-pub(super) use inline::{clear_streamed_greedy_doc, greedy_doc_id, has_streamed_greedy_doc};
+pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
 pub(super) use source_copy::source_copy;
@@ -21,16 +22,24 @@ pub(super) use source_copy::source_copy;
 pub(super) struct Renderer<'a> {
     /// The document being drawn: every wire, flag, highlighter and cached map on [`Markdown`].
     pub(super) cfg: &'a Markdown,
-    /// Borrowed Markdown source for this draw (either `cfg.src` or the caller's `render_str` slice).
-    pub(super) src: &'a str,
+    /// Whether the document's single trailing `open_tail` paragraph has already been closed by a
+    /// blank line in the source, evaluated once while `src` is borrowed so `'static` virtual
+    /// closures never need to retain or copy the document string.
+    pub(super) tail_para_closed: bool,
     /// The resolved style, borrowed for this draw instead of cloned into every renderer.
     pub(super) s: &'a MarkdownStyle,
     pub(super) sources: Rc<Vec<Source>>,
+    /// Document-wide index of `sources[0]` (0 for full-document renders; non-zero for isolated
+    /// windowed block builds).
+    pub(super) source_base: usize,
     /// The next of `sources`, advanced at each [`Block::Code`] in document order.
     pub(super) next_source: Cell<usize>,
     /// The next diff fence index, advanced at each [`Block::Diff`] in document order.
     pub(super) next_diff: Cell<usize>,
     pub(super) tasks: Rc<Vec<Option<(TaskState, usize)>>>,
+    /// Document-wide index of `tasks[0]` (0 for full-document renders; non-zero for isolated
+    /// windowed block builds).
+    pub(super) task_base: usize,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
     pub(super) current_block_key: RefCell<Rc<str>>,
@@ -55,6 +64,30 @@ pub(super) struct Renderer<'a> {
 /// A renderer reads every wire, flag and highlighter straight off the document it draws, so
 /// `r.on_link` and `r.wrap_anywhere` mean [`Markdown::on_link`] and [`Markdown::wrap_anywhere`];
 /// only per-draw state (source/task cursors, flow, the taken trailing line) lives here.
+impl Renderer<'_> {
+    #[inline]
+    pub(super) fn source_at(&self, n: usize) -> Option<&Source> {
+        self.sources.get(n.checked_sub(self.source_base)?)
+    }
+
+    #[inline]
+    pub(super) fn task_at(&self, n: usize) -> Option<Option<(TaskState, usize)>> {
+        self.tasks.get(n.checked_sub(self.task_base)?).copied()
+    }
+
+    #[inline]
+    pub(super) fn sources_slice(&self, at: usize, len: usize) -> Option<&[Source]> {
+        let rel = at.checked_sub(self.source_base)?;
+        self.sources.get(rel..rel.checked_add(len)?)
+    }
+
+    #[inline]
+    pub(super) fn tasks_slice(&self, at: usize, len: usize) -> Option<&[Option<(TaskState, usize)>]> {
+        let rel = at.checked_sub(self.task_base)?;
+        self.tasks.get(rel..rel.checked_add(len)?)
+    }
+}
+
 impl std::ops::Deref for Renderer<'_> {
     type Target = Markdown;
 
@@ -296,12 +329,14 @@ pub(super) fn test_renderer<'a>(
 ) -> Renderer<'a> {
     Renderer {
         cfg,
-        src: cfg.src.as_str(),
+        tail_para_closed: false,
         s: style,
         sources,
+        source_base: 0,
         next_source: Cell::new(0),
         next_diff: Cell::new(0),
         tasks,
+        task_base: 0,
         next_task: Cell::new(0),
         current_block_key: RefCell::new("b0".into()),
         current_top_block: Cell::new(0),

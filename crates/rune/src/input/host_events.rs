@@ -349,7 +349,7 @@ pub(crate) fn hide_reset(
 }
 
 /// Samples OS accessibility preferences (reduced motion, contrast theme, increased contrast,
-/// full keyboard access, and Linux double-click interval) onto `rt`.
+/// full keyboard access, and double-click interval) onto `rt`.
 ///
 /// Called on window and overlay construction and before reveal so non-activating hosts—which never
 /// receive `WindowEvent::Focused` and have no native handle to hear `WM_SETTINGCHANGE` before
@@ -358,8 +358,7 @@ pub(crate) fn hide_reset(
 pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
     rt.set_system_caret_blink(crate::platform::caret_blink::current());
-    #[cfg(target_os = "linux")]
-    { rt.double_click_interval = crate::platform::preferences::double_click_interval(); }
+    rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
     let contrast = crate::platform::preferences::contrast();
     rt.set_system_contrast(contrast);
     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));

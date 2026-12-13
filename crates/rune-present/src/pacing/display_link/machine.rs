@@ -251,6 +251,183 @@ pub fn step_urgent(state: &mut UrgentAdmission, event: UrgentEvent) -> Effects<U
     }
 }
 
+/// Minimum display refresh rate (Hz) expected to deliver ProMotion high-refresh cadence
+/// (`119.0 Hz` covers 120 Hz ProMotion and 119.88 Hz 2x NTSC panels while excluding 60/75/90/100 Hz).
+pub const PROMOTION_WATCHDOG_MIN_SCREEN_HZ: f64 = 119.0;
+/// Measured inter-callback period threshold (`>= 15 ms`, i.e. `<= 66.7 Hz`) classified as
+/// degraded when expecting 120 Hz ProMotion (even if nominal `CADisplayLink.duration` still
+/// reports `8.33 ms`).
+pub const PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS: u64 = 15_000_000;
+/// Measured inter-callback period threshold (`< 11 ms`, i.e. `> 90.9 Hz`) classified as healthy
+/// ProMotion cadence that resets both consecutive degraded ticks and display-epoch rebuild budget.
+pub const PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS: u64 = 11_000_000;
+/// Consecutive degraded ticks required before requesting a `CADisplayLink` rebuild
+/// (`12 * 16.67 ms ≈ 200 ms`).
+pub const PROMOTION_WATCHDOG_DEGRADED_TICKS: u8 = 12;
+/// Cooldown after a watchdog-triggered rebuild before observing degraded ticks again (`5 s`).
+pub const PROMOTION_WATCHDOG_COOLDOWN_NS: u64 = 5_000_000_000;
+/// Maximum watchdog-triggered rebuilds per display epoch before entering `Exhausted` so a
+/// user-locked 60 Hz OS override or battery/system mode never thrashes.
+pub const PROMOTION_WATCHDOG_MAX_REBUILDS: u8 = 2;
+
+/// Explicit cadence watchdog for macOS 14+ `CADisplayLink` ProMotion streams.
+///
+/// Detects when AppKit's `NSDisplayLink1` wedges at `<= 66.7 Hz` (`>= 15 ms` tick duration) on a
+/// `>= 119 Hz` ProMotion panel despite the link being `Active`, focused, uncapped, and thermally
+/// `Nominal`, then requests at most [`PROMOTION_WATCHDOG_MAX_REBUILDS`] rebuilds per display epoch
+/// separated by [`PROMOTION_WATCHDOG_COOLDOWN_NS`] before entering [`Self::Exhausted`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromotionWatchdog {
+    /// No degraded streak and zero rebuilds spent on the current display epoch.
+    #[default]
+    Idle,
+    /// Tracking consecutive degraded ticks on a ProMotion display while preserving the number of
+    /// rebuilds already spent in this display epoch.
+    Observing {
+        degraded_ticks: u8,
+        rebuilds_on_display: u8,
+    },
+    /// Waiting out post-rebuild cooldown before observing degraded ticks again.
+    Cooldown {
+        until_ns: u64,
+        rebuilds_on_display: u8,
+    },
+    /// Display-epoch rebuild budget exhausted (for example, a user-locked 60 Hz OS override);
+    /// remains inert until a healthy `< 11 ms` tick arrives or the display/focus epoch resets.
+    Exhausted,
+}
+
+/// Inputs to [`step_promotion_watchdog`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PromotionWatchdogEvent {
+    /// One `CADisplayLink` callback interval measured on the main thread (`actual_period_ns` is
+    /// the measured inter-callback delta, not nominal `CADisplayLink.duration`).
+    Tick {
+        actual_period_ns: u64,
+        now_ns: u64,
+        link_state: LinkState,
+        focused: bool,
+        capped: bool,
+        thermal: ThermalState,
+        has_active_cap: bool,
+        screen_max_hz: Option<f64>,
+    },
+    /// Display changed, external rebuild ran, window regained focus, or window unoccluded.
+    Reset,
+}
+
+/// Action requested by [`step_promotion_watchdog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromotionWatchdogEffect {
+    /// No action needed.
+    None,
+    /// Recreate the native `CADisplayLink` to recover a wedged ProMotion registration.
+    RebuildLink,
+}
+
+/// Pure transition for [`PromotionWatchdog`].
+pub fn step_promotion_watchdog(
+    state: &mut PromotionWatchdog,
+    event: PromotionWatchdogEvent,
+) -> PromotionWatchdogEffect {
+    match event {
+        PromotionWatchdogEvent::Reset => {
+            *state = PromotionWatchdog::Idle;
+            PromotionWatchdogEffect::None
+        }
+        PromotionWatchdogEvent::Tick {
+            actual_period_ns,
+            now_ns,
+            link_state,
+            focused,
+            capped,
+            thermal,
+            has_active_cap,
+            screen_max_hz,
+        } => {
+            if actual_period_ns == 0 {
+                return PromotionWatchdogEffect::None;
+            }
+            if link_state == LinkState::Active
+                && actual_period_ns < PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS
+            {
+                *state = PromotionWatchdog::Idle;
+                return PromotionWatchdogEffect::None;
+            }
+            let eligible = link_state == LinkState::Active
+                && focused
+                && !capped
+                && thermal == ThermalState::Nominal
+                && !has_active_cap
+                && screen_max_hz
+                    .is_some_and(|hz| hz.is_finite() && hz >= PROMOTION_WATCHDOG_MIN_SCREEN_HZ);
+            if !eligible || actual_period_ns < PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS {
+                if let PromotionWatchdog::Observing {
+                    rebuilds_on_display,
+                    ..
+                } = *state
+                {
+                    *state = if rebuilds_on_display == 0 {
+                        PromotionWatchdog::Idle
+                    } else {
+                        PromotionWatchdog::Observing {
+                            degraded_ticks: 0,
+                            rebuilds_on_display,
+                        }
+                    };
+                }
+                return PromotionWatchdogEffect::None;
+            }
+            match *state {
+                PromotionWatchdog::Idle => {
+                    *state = PromotionWatchdog::Observing {
+                        degraded_ticks: 1,
+                        rebuilds_on_display: 0,
+                    };
+                    PromotionWatchdogEffect::None
+                }
+                PromotionWatchdog::Observing {
+                    degraded_ticks,
+                    rebuilds_on_display,
+                } => {
+                    let next_ticks = degraded_ticks.saturating_add(1);
+                    if next_ticks >= PROMOTION_WATCHDOG_DEGRADED_TICKS {
+                        let next_rebuilds = rebuilds_on_display.saturating_add(1);
+                        *state = if next_rebuilds >= PROMOTION_WATCHDOG_MAX_REBUILDS {
+                            PromotionWatchdog::Exhausted
+                        } else {
+                            PromotionWatchdog::Cooldown {
+                                until_ns: now_ns.saturating_add(PROMOTION_WATCHDOG_COOLDOWN_NS),
+                                rebuilds_on_display: next_rebuilds,
+                            }
+                        };
+                        PromotionWatchdogEffect::RebuildLink
+                    } else {
+                        *state = PromotionWatchdog::Observing {
+                            degraded_ticks: next_ticks,
+                            rebuilds_on_display,
+                        };
+                        PromotionWatchdogEffect::None
+                    }
+                }
+                PromotionWatchdog::Cooldown {
+                    until_ns,
+                    rebuilds_on_display,
+                } => {
+                    if now_ns >= until_ns {
+                        *state = PromotionWatchdog::Observing {
+                            degraded_ticks: 1,
+                            rebuilds_on_display,
+                        };
+                    }
+                    PromotionWatchdogEffect::None
+                }
+                PromotionWatchdog::Exhausted => PromotionWatchdogEffect::None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "machine_tests.rs"]
 mod tests;

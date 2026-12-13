@@ -117,6 +117,17 @@ pub(super) fn write_comma_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::R
 }
 
 #[inline]
+pub(super) fn write_comma_opt_i64(out: &mut impl Write, v: Option<i64>) -> io::Result<()> {
+    match v {
+        Some(n) => {
+            out.write_all(b",")?;
+            write_i128(out, i128::from(n))
+        }
+        None => out.write_all(b",null"),
+    }
+}
+
+#[inline]
 pub(crate) fn write_ns_as_us(out: &mut impl Write, ns: u64) -> io::Result<()> {
     write_us_as_ms(out, ns)
 }

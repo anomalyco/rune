@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use crate::handoff::{EXIT_WAIT_TIMEOUT, FIRST_FRAME_TIMEOUT, ReleasedResources};
+use crate::handoff::{EXIT_WAIT_TIMEOUT, ReleasedResources, WINDOWS_READY_TIMEOUT};
 
 /// Non-transacted two-step directory swap state machine (`Mode::Plain`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,7 +325,7 @@ pub fn step<Swap, Child, Pipe>(
             *state = HandoffState::Failed;
             HandoffEffect::FailBeforeSwap {
                 reason,
-                retire_stage: true,
+                retire_stage: false,
                 reopen_old: relaunch && status.root_intact(),
             }
         }
@@ -336,7 +336,7 @@ pub fn step<Swap, Child, Pipe>(
                 ready_pipe,
             };
             HandoffEffect::WaitNewReady {
-                timeout: FIRST_FRAME_TIMEOUT,
+                timeout: WINDOWS_READY_TIMEOUT,
             }
         }
         (HandoffState::LaunchingNew { swap }, HandoffEvent::SpawnFailed(reason)) => {

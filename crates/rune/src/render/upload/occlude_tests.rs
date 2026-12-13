@@ -281,18 +281,19 @@ fn occluder_intersects_with_own_clip_rect() {
 #[test]
 fn backdrop_blur_protects_3sigma_plus_2_halo_between_candidate_and_occluder() {
     // Blur at [100, 100, 100, 100] with sigma = 10 -> reach = 32 px (+1 px guard = 33 px):
-    // protected box [67, 67, 233, 233].
+    // protected box [67, 67, 233, 233]. Modal starts at y=105 so a top strip of the blur stays
+    // exposed (visible blur exercises BlurGuard halo protection).
     let blur = blur_inst(100.0, 100.0, 100.0, 100.0, 10.0);
-    let modal = opaque_rect(0.0, 0.0, 800.0, 600.0);
+    let modal = opaque_rect(0.0, 105.0, 800.0, 495.0);
     let scene = [
         opaque_rect(120.0, 120.0, 40.0, 40.0), // 0: under blur rect, behind pre-blur panel -> culled by 1
         opaque_rect(110.0, 110.0, 80.0, 80.0), // 1: pre-blur opaque panel inside blur -> visible (read by blur!)
         opaque_rect(72.0, 120.0, 16.0, 16.0),  // 2: outside blur rect, INSIDE 3σ+2 halo -> visible!
         opaque_rect(225.0, 120.0, 16.0, 16.0), // 3: touches halo x1=233 -> visible!
         opaque_rect(400.0, 300.0, 80.0, 80.0), // 4: FAR outside blur halo, behind modal -> culled by 7!
-        blur,                                  // 5: BackdropBlur
+        blur,                                  // 5: BackdropBlur (top strip exposed above modal)
         opaque_rect(120.0, 120.0, 40.0, 40.0), // 6: painted AFTER blur, BEFORE modal -> culled by 7!
-        modal,                                 // 7: fullscreen modal
+        modal,                                 // 7: lower sheet covering y=105..600
     ];
     let occ = build(&scene);
     assert_eq!(occ.occluded_by(0), Some(1));
@@ -312,10 +313,10 @@ fn backdrop_blur_protects_3sigma_plus_2_halo_between_candidate_and_occluder() {
     ];
     assert!(build(&bad_blur).is_empty());
 
-    // More than `MAX_BLUR_GUARDS` overlapping blurs safely clear active occluders.
+    // More than `MAX_BLUR_GUARDS` visible blurs overlapping modal safely clear active occluders.
     let mut many = vec![opaque_rect(500.0, 400.0, 40.0, 40.0)];
     for k in 0..=MAX_BLUR_GUARDS {
-        many.push(blur_inst(10.0 + k as f32 * 5.0, 10.0, 20.0, 20.0, 4.0));
+        many.push(blur_inst(10.0 + k as f32 * 5.0, 100.0, 20.0, 20.0, 4.0));
     }
     many.push(modal);
     assert_eq!(build(&many).occluded_by(0), None);

@@ -444,10 +444,11 @@ impl AccessibilityLink {
             throttle.reset();
             return None;
         }
+        let dragging = rt.pointer_captured() || rt.is_app_dragging() || rt.has_active_drag_out();
         let view = rt.semantic_view();
         let streaming = tree::streaming_active(view);
         let motion = view.non_streaming_motion_active();
-        let dirty = tree::dirty_state(view);
+        let dirty = tree::dirty_state_for_turn(view, dragging);
         let settling_motion = !motion
             && !streaming
             && matches!(
@@ -469,7 +470,7 @@ impl AccessibilityLink {
             let urgent = if motion {
                 dirty.urgent_semantic_dirty
             } else {
-                *throttle != throttle::State::Rest && tree::urgent(view)
+                *throttle != throttle::State::Rest && tree::urgent_from_dirty(view, dirty)
             };
             throttle::Event::Turn { now, motion, streaming, urgent }
         };

@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 #[cfg(debug_assertions)]
-use crate::{Color, LiveText, Shape, TextEdit, TextStyle, Tracked, col, el, text_input};
+use crate::{Color, GrowthSpec, LiveText, Shape, TextEdit, TextStyle, Tracked, col, el, text_input};
 use crate::{Cx, El, Env, Runtime, Tx, memo, text};
 
 use super::MemoVerifyMode;
@@ -153,6 +153,27 @@ fn stale_text_label_detected_in_warn_and_panics_in_strict() {
         strict_rt.frame(1.0 / 60.0);
     }));
     assert!(res.is_err(), "strict mode must panic on stale memo reuse");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn matched_crop_alignment_is_part_of_visual_identity() {
+    use crate::runtime::memo_reuse::same_visual;
+    let leading = el().matched_crop();
+    let centered = el().matched_crop_centered();
+    assert!(!same_visual(&el().vis, &centered.vis));
+    assert!(!same_visual(&leading.vis, &centered.vis));
+    assert!(same_visual(&leading.matched_crop_centered().vis, &centered.vis));
+
+    fn view(centered: &bool, _: &mut Cx<bool>) -> El {
+        memo("card", 0, || if *centered { el().matched_crop_centered() } else { el().matched_crop() })
+    }
+    let mut rt = Runtime::new(false, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.verify_memos(MemoVerifyMode::WARN);
+    rt.frame(0.0);
+    rt.update(|centered, _| *centered = true);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.stale_memo_reuses().iter().any(|w| w.contains("visuals")));
 }
 
 #[cfg(debug_assertions)]
@@ -405,7 +426,7 @@ fn valid_memos_with_fresh_closures_nested_memos_tracked_live_and_empty_have_zero
                     ])
                 }),
                 // Virtual rows with fresh key/build closures and unchanged count.
-                col().key("vlist").size(160.0, 80.0).virtual_rows(
+                col().key("vlist").size(160.0, 80.0).growth(GrowthSpec::default()).virtual_rows(
                     row_count,
                     24.0,
                     |s: &State, i| Cow::Borrowed(s.rows[i]),
