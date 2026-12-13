@@ -129,3 +129,45 @@ fn decodes_atspi_screen_reader_enabled_values_and_properties_changed() {
     let empty_map: HashMap<String, OwnedValue> = HashMap::new();
     assert!(!decode_properties_changed("org.a11y.Status", &empty_map).unwrap_or(false));
 }
+
+#[cfg(all(feature = "accessibility", target_os = "linux", feature = "dbus"))]
+#[test]
+fn atspi_watcher_invalidation_errors_and_stream_end_clear_stale_state_with_bounded_backoff() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use zbus::zvariant::Value;
+
+    use super::unix::status::{
+        INITIAL_BACKOFF, MAX_BACKOFF, reconnect_backoff, resolve_invalidation_read,
+        update_cached_flag,
+    };
+
+    // Bounded exponential backoff: 1 s -> 2 s -> 4 s -> 8 s -> 16 s -> 30 s cap (no overflow).
+    assert_eq!(reconnect_backoff(0), INITIAL_BACKOFF);
+    assert_eq!(reconnect_backoff(1), Duration::from_secs(2));
+    assert_eq!(reconnect_backoff(2), Duration::from_secs(4));
+    assert_eq!(reconnect_backoff(3), Duration::from_secs(8));
+    assert_eq!(reconnect_backoff(4), Duration::from_secs(16));
+    assert_eq!(reconnect_backoff(5), MAX_BACKOFF);
+    assert_eq!(reconnect_backoff(10), MAX_BACKOFF);
+    assert_eq!(reconnect_backoff(u32::MAX), MAX_BACKOFF);
+
+    // Successful invalidation re-reads keep watching without reconnect.
+    assert_eq!(resolve_invalidation_read(Some(Ok(&Value::Bool(true)))), (true, false));
+    assert_eq!(
+        resolve_invalidation_read(Some(Ok(&Value::Value(Box::new(Value::Bool(true)))))),
+        (true, false),
+    );
+    assert_eq!(resolve_invalidation_read(Some(Ok(&Value::Bool(false)))), (false, false));
+
+    // RPC error or timeout on invalidation refresh resets to false and requests reconnect.
+    assert_eq!(resolve_invalidation_read(Some(Err(()))), (false, true));
+    assert_eq!(resolve_invalidation_read(None), (false, true));
+
+    // Cached flag reports true -> false transitions (stream end / error reset) so windows wake.
+    let cached = AtomicBool::new(false);
+    assert!(update_cached_flag(&cached, true));
+    assert!(!update_cached_flag(&cached, true));
+    assert!(update_cached_flag(&cached, false));
+    assert!(!update_cached_flag(&cached, false));
+}

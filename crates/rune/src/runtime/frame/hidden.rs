@@ -43,6 +43,11 @@ impl RuntimeCore {
     /// so their handlers hear them in this same wake with the poll's clock, then drain chained
     /// input through [`drain::drain_turn`]. Returns whether the last drawn frame went out of date.
     pub(crate) fn hidden_wake(&mut self, app: &mut dyn AppDriver) -> bool {
+        self.host.covered_a11y.reset();
+        self.hidden_wake_inner(app)
+    }
+
+    fn hidden_wake_inner(&mut self, app: &mut dyn AppDriver) -> bool {
         let commits = self.stats.commits;
         let mut poll_stale = false;
         let wake_clock = if self.has_pending_input() || self.drag_ends_pending() {
@@ -119,7 +124,7 @@ impl RuntimeCore {
     /// Returns what `hidden_wake` does.
     pub(crate) fn covered_wake(&mut self, app: &mut dyn AppDriver) -> bool {
         let commits_before = self.stats.commits;
-        let stale = self.hidden_wake(app);
+        let stale = self.hidden_wake_inner(app);
         if self.stats.commits != commits_before || self.host.covered_a11y_commit != self.commit.commits {
             self.host.covered_a11y.reset();
         }

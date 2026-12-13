@@ -535,7 +535,10 @@ fn a_covered_window_with_screen_reader_coalesces_burst_to_one_build_per_interval
     assert!(rt.animating, "animation must be in flight when covered");
 
     // Put throttle into State::Defer while visible motion runs.
-    let _ = link.update_paced(rt.core_mut(), &mut throttle, start + Duration::from_millis(60));
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, start + Duration::from_millis(60)).is_none(),
+        "visible motion defers non-urgent updates"
+    );
     assert!(throttle.is_deferred(), "visible motion defers non-urgent updates");
 
     rt.set_live_visible(false);
@@ -675,4 +678,73 @@ fn a_covered_window_with_screen_reader_disarms_deadline_on_immediate_exceptions_
     assert!(rt.wake_deadline().is_some());
     rt.a11y_deactivate();
     assert_eq!(rt.wake_deadline(), None, "deactivating a11y disarms deadline");
+}
+
+/// Hiding an armed covered window (so subsequent wakes route through `hidden_wake` rather than
+/// `covered_wake`) resets the covered screen-reader pacer immediately so `poll_wake_deadline`
+/// never spins on a stale covered deadline.
+#[test]
+fn hiding_an_armed_covered_window_disarms_screen_reader_deadline_without_spin() {
+    let mut rt = Runtime::new(Chat::default(), view, (200.0, 50.0), Env { system_dark: true, scale: 1.0 });
+    let start = crate::time::now();
+    rt.wall_start = Some(start);
+    rt.frame(0.0);
+    rt.a11y_activate("Chat");
+    rt.set_system_screen_reader(true);
+    assert!(rt.a11y_update().is_some());
+
+    rt.set_live_visible(false);
+    rt.update(|chat, _| chat.messages += 1);
+    covered_step(&mut rt);
+    let due = rt.wake_deadline().expect("dirty covered wake arms 1.0 s screen-reader deadline");
+
+    // Window becomes hidden and its due timer runs `hidden_wake` instead of `covered_wake`:
+    // the armed covered deadline must disarm immediately (no spin) without rebuilding the view.
+    let builds = BUILDS.get();
+    rt.wall_start = Some(start - Duration::from_secs_f64(due + 0.05));
+    let _ = rt.hidden_wake();
+    assert_eq!(BUILDS.get() - builds, 0, "hidden_wake does not build a hidden view");
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "hidden_wake disarms covered_a11y so hidden windows never spin on poll_wake_deadline"
+    );
+}
+
+/// `set_live_visible(true)` itself resets `covered_a11y`, so uncovering and immediately
+/// re-covering before any frame commit or accessibility sync cannot resurrect a stale deadline.
+#[test]
+fn uncover_then_immediate_recover_before_commit_does_not_resurrect_stale_deadline() {
+    let mut rt = Runtime::new(Chat::default(), view, (200.0, 50.0), Env { system_dark: true, scale: 1.0 });
+    let start = crate::time::now();
+    rt.wall_start = Some(start);
+    rt.frame(0.0);
+    rt.a11y_activate("Chat");
+    rt.set_system_screen_reader(true);
+    assert!(rt.a11y_update().is_some());
+
+    // Arm a covered deadline at t ~ 0.0 s -> due ~ 1.0 s.
+    rt.set_live_visible(false);
+    rt.update(|chat, _| chat.messages += 1);
+    covered_step(&mut rt);
+    let first_due = rt.wake_deadline().expect("dirty covered wake arms 1.0 s deadline");
+
+    // Uncover and immediately re-cover at t ~ 0.4 s WITHOUT drawing, committing, or running a11y_turn.
+    rt.wall_start = Some(start - Duration::from_millis(400));
+    rt.set_live_visible(true);
+    assert_eq!(rt.wake_deadline(), None, "set_live_visible(true) drops covered deadline at once");
+    rt.set_live_visible(false);
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "re-covering before commit must not resurrect the pre-uncover covered deadline"
+    );
+
+    // Next dirty covered wake at t ~ 0.4 s arms a fresh deadline ~1.0 s from now (> first_due).
+    covered_step(&mut rt);
+    let fresh_due = rt.wake_deadline().expect("new covered wake arms a fresh 1.0 s deadline");
+    assert!(
+        fresh_due > first_due + 0.3,
+        "re-armed deadline must count from re-cover (first_due={first_due}, fresh_due={fresh_due})"
+    );
 }

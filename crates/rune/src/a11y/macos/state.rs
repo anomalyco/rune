@@ -447,30 +447,50 @@ impl AppAxRegistry {
     fn apply_event(&self, event: AppAxEvent) {
         let targets: Vec<Arc<Shared>> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_sr = inner.mode.screen_reader_active();
             let effect = step(&mut inner.mode, event);
+            let sr_changed = inner.mode.screen_reader_active() != prev_sr;
             inner.windows.retain(|entry| entry.shared.strong_count() > 0);
-            let Some(effect) = effect else {
+            if effect.is_none() && !sr_changed {
                 return;
-            };
-            let targets: Vec<Arc<Shared>> = inner
-                .windows
-                .iter()
-                .filter(|entry| !entry.direct_view_active.load(Ordering::Acquire))
-                .filter_map(|entry| entry.shared.upgrade())
-                .collect();
+            }
+            let mut wake_targets: Vec<Arc<Shared>> = Vec::new();
             match effect {
-                AppAxEffect::ActivateUnpinned => {
-                    for shared in &targets {
-                        shared.enqueue(Inbox::activate);
+                Some(AppAxEffect::ActivateUnpinned) => {
+                    for entry in &inner.windows {
+                        let Some(shared) = entry.shared.upgrade() else { continue };
+                        if !entry.direct_view_active.load(Ordering::Acquire) {
+                            shared.enqueue(Inbox::activate);
+                            wake_targets.push(shared);
+                        } else if sr_changed {
+                            wake_targets.push(shared);
+                        }
                     }
                 }
-                AppAxEffect::DeactivateUnpinned => {
-                    for shared in &targets {
-                        shared.enqueue(Inbox::deactivate);
+                Some(AppAxEffect::DeactivateUnpinned) => {
+                    for entry in &inner.windows {
+                        let Some(shared) = entry.shared.upgrade() else { continue };
+                        if !entry.direct_view_active.load(Ordering::Acquire) {
+                            shared.enqueue(Inbox::deactivate);
+                            wake_targets.push(shared);
+                        } else if sr_changed {
+                            wake_targets.push(shared);
+                        }
+                    }
+                }
+                None => {
+                    // `screen_reader_active()` toggled while app-level AX remained active
+                    // (e.g. `AXEnhancedUserInterface` turned on/off while `AXManualAccessibility`
+                    // was already set): wake registered windows so `Host::a11y_receive`
+                    // refreshes `system_screen_reader` and arms/disarms covered refresh.
+                    for entry in &inner.windows {
+                        if let Some(shared) = entry.shared.upgrade() {
+                            wake_targets.push(shared);
+                        }
                     }
                 }
             }
-            targets
+            wake_targets
         };
         for shared in targets {
             shared.wake();

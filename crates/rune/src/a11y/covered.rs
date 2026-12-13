@@ -37,7 +37,8 @@ impl State {
     /// Disarms any pending covered refresh deadline via [`Event::Reset`].
     #[inline]
     pub(crate) fn reset(&mut self) {
-        let _ = step(self, Event::Reset);
+        let effects = step(self, Event::Reset);
+        debug_assert!(effects.is_empty());
     }
 }
 
