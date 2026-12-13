@@ -12,6 +12,9 @@ pub mod config;
 pub mod dev;
 pub mod doctor;
 pub mod dx;
+pub mod external;
+#[cfg(test)]
+mod external_tests;
 pub mod git_rev;
 pub mod glob;
 pub mod guard;
@@ -24,6 +27,7 @@ pub mod replay;
 pub mod pins_sync;
 pub mod watch;
 
+use std::ffi::OsString;
 use std::fmt;
 
 /// Default Rune git repository URL used when scaffolding new apps.
@@ -95,12 +99,49 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// Returns the non-zero process exit code to emit for `err`, preserving full `i32` codes.
+pub fn exit_code_for_error(err: &CliError) -> i32 {
+    if err.exit_code == 0 { 1 } else { err.exit_code }
+}
+
 /// Parses `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run(argv: &[String]) -> Result<(), CliError> {
-    let command = args::parse(argv)?;
+    run_command(args::parse(argv)?)
+}
+
+/// Parses OS-native `argv` (including `argv[0]`) and executes the requested subcommand.
+pub fn run_os(argv: &[OsString]) -> Result<(), CliError> {
+    run_command(args::parse_os(argv)?)
+}
+
+fn run_command(command: args::Command) -> Result<(), CliError> {
     match command {
-        args::Command::Help(topic) => {
-            print!("{}", args::help_text(topic.as_deref()));
+        args::Command::Help(topic) => match topic.as_deref() {
+            None => {
+                print!("{}", args::render_help(None));
+                Ok(())
+            }
+            Some(name) if args::is_builtin_topic(name) => {
+                print!("{}", args::help_text(Some(name)));
+                Ok(())
+            }
+            Some(name) => {
+                if external::is_valid_external_name(name) {
+                    let dirs = external::search_dirs();
+                    if let Some(program) = external::find_in_dirs(name, &dirs) {
+                        return external::run(&external::ExternalArgs {
+                            name: name.to_string(),
+                            program,
+                            args: vec![OsString::from("--help")],
+                        });
+                    }
+                }
+                print!("{}", args::help_text(None));
+                Ok(())
+            }
+        },
+        args::Command::List => {
+            print!("{}", args::render_list());
             Ok(())
         }
         args::Command::Version => {
@@ -127,5 +168,6 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
         args::Command::Replay(opts) => replay::run(&opts),
         args::Command::Inspect(cmd) => inspect::run(&cmd),
         args::Command::Android(cmd) => android::run(&cmd),
+        args::Command::External(opts) => external::run(&opts),
     }
 }
