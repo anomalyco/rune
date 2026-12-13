@@ -274,7 +274,16 @@ impl Browser {
         if let Some(scheme) = requests.color_scheme {
             crate::window::set_app_color_scheme_state(scheme);
         }
-        if requests.quit.is_some() {
+        if let Some(after) = requests.quit {
+            let end_now = self.running.borrow_mut().as_mut().is_none_or(|r| r.take_programmatic_quit(after));
+            if end_now {
+                self.end(event_loop);
+                return;
+            }
+        }
+        if let Some(consent) = requests.quit_consent
+            && self.running.borrow_mut().as_mut().is_some_and(|r| r.apply_handle_quit_consent(consent))
+        {
             self.end(event_loop);
             return;
         }
@@ -295,7 +304,7 @@ impl Browser {
                 }
             }
             r.commit_requests(window);
-            r.app.rt_mut().shell_request.take().is_some()
+            r.take_quit_or_consent()
         } else {
             false
         };

@@ -615,6 +615,7 @@ impl Host {
             frame_presented,
             #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             pacing_config: PacingConfig { ambient_period, unfocused_period, focused: true },
+            slot,
             life: Life::Unopened,
             keeps_loop,
             geometry,

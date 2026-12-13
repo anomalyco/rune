@@ -291,7 +291,7 @@ impl ApplicationHandler<Wake> for Browser {
                             }
                             let _ = r.note_covered_trim_wake(Instant::now());
                             r.commit_requests(window);
-                            should_end = r.app.rt_mut().shell_request.take().is_some();
+                            should_end = r.take_quit_or_consent();
                         } else {
                             needs_redraw = true;
                         }
@@ -419,9 +419,16 @@ impl ApplicationHandler<Wake> for Browser {
                     r.frame_cap.arm_urgent();
                     urgent_redraw = true;
                 }
-                if requests.quit.is_some() {
-                    should_end = true;
+                if let Some(after) = requests.quit {
+                    should_end = r.take_programmatic_quit(after);
+                    if !should_end && r.app.rt().needs_commit() {
+                        r.frame_touch.mark_full();
+                        needs_redraw = true;
+                    }
                 } else {
+                    if let Some(consent) = requests.quit_consent {
+                        should_end |= r.apply_handle_quit_consent(consent);
+                    }
                     warn_native_window(&requests);
                     let (in_canvas_changed, in_canvas_quit) = r.drain_in_canvas();
                     let stale_before = r.app.rt().stale();
@@ -474,7 +481,7 @@ impl ApplicationHandler<Wake> for Browser {
                     match plan {
                         web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
                             r.commit_requests(window);
-                            should_end |= r.app.rt_mut().shell_request.take().is_some();
+                            should_end |= r.take_quit_or_consent();
                             r.app.rt_mut().schedule_pending_wakes();
                         }
                         web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
@@ -484,7 +491,7 @@ impl ApplicationHandler<Wake> for Browser {
                             match r.app.app_wake() {
                                 Some(false) => {
                                     r.commit_requests(window);
-                                    should_end |= r.app.rt_mut().shell_request.take().is_some();
+                                    should_end |= r.take_quit_or_consent();
                                 }
                                 Some(true) | None => {
                                     if r.app.rt_mut().take_urgent_frame() {
@@ -507,7 +514,7 @@ impl ApplicationHandler<Wake> for Browser {
                                 }
                                 let _ = r.note_covered_trim_wake(Instant::now());
                                 r.commit_requests(window);
-                                should_end |= r.app.rt_mut().shell_request.take().is_some();
+                                should_end |= r.take_quit_or_consent();
                             } else {
                                 needs_redraw = true;
                             }
@@ -651,7 +658,7 @@ impl ApplicationHandler<Wake> for Browser {
                         should_end |= r.flush_pending_unseen_rest(window);
                         if !should_end && r.step_covered_trim_tick(now) {
                             r.commit_requests(window);
-                            should_end |= r.app.rt_mut().shell_request.take().is_some();
+                            should_end |= r.take_quit_or_consent();
                         }
                     }
                     false

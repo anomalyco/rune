@@ -458,6 +458,7 @@ struct Running {
     frame_capture: crate::frame::capture::CaptureClient,
     in_canvas: windows::WebWindows,
     prewarm_shaders: Vec<crate::ShaderSpec>,
+    quit_consent: lifecycle::WebQuitConsent,
     _memory: memory::Registration,
 }
 
@@ -490,9 +491,39 @@ impl Running {
     }
 
     fn run_quit_flush(&mut self) {
-        self.app.run_on_quit();
+        let reason = self.quit_consent.quit_reason();
+        self.app.run_on_quit_with_reason(reason);
         if let Some(&confirm) = self.app.rt_mut().host.confirm_leave.take_change() {
             self.lifecycle.set_confirm_leave(confirm);
+        }
+    }
+
+    pub(super) fn apply_handle_quit_consent(&mut self, consent: crate::app::HandleQuitConsent) -> bool {
+        self.quit_consent.apply_handle(consent, &mut *self.app)
+    }
+
+    pub(super) fn take_programmatic_quit(&mut self, after: crate::quit::After) -> bool {
+        self.quit_consent.step_programmatic(after, &mut *self.app)
+    }
+
+    pub(super) fn take_quit_or_consent(&mut self) -> bool {
+        let shell = self.app.rt_mut().shell_request.take();
+        let consent = self.app.rt_mut().take_quit_consent();
+        if let Some(shell) = shell {
+            return match shell.after() {
+                Some(after) => self.quit_consent.step_programmatic(after, &mut *self.app),
+                None => true,
+            };
+        }
+        match consent {
+            Some(crate::el::tx::QuitConsentTx::Request { after, reason }) => {
+                self.quit_consent.request_quit(reason, after, &mut *self.app)
+            }
+            Some(crate::el::tx::QuitConsentTx::Cancel) => {
+                self.quit_consent.cancel();
+                false
+            }
+            None => false,
         }
     }
 
@@ -511,6 +542,7 @@ impl Running {
     }
 
     fn teardown_handles(mut self, mark_invisible: bool) {
+        self.quit_consent.reset();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();
         self.shutdown_retained_present();

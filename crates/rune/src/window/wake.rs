@@ -268,6 +268,8 @@ pub(crate) trait AnyHost {
     fn release_wayland_surface(&mut self) {}
     /// The close about to come ends the app (`Host::close`).
     fn closing_ends_app(&mut self) {}
+    /// Finishes a last-main-window close after `App::on_quit_request` allowed it.
+    fn close_after_quit_consent(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Ends a tracking pop-up menu and answers waiting ones `None`, before the host drops or
     /// the loop exits.
     fn cancel_menus(&mut self) {}

@@ -1,22 +1,25 @@
 //! The app quitting, as one signal whatever starts it: `Tx::quit` or `AppHandle::quit` from any
-//! window, the last window closing, macOS Quit (⌘Q, the Dock, logout and shutdown, which AppKit
-//! asks the app delegate about with `applicationShouldTerminate:`), and a Windows logoff or
-//! shutdown (`WM_QUERYENDSESSION`, then `WM_ENDSESSION`). Every open window's `App::on_quit`
-//! (and that of the last main window whose close ended the app) runs once when it starts, before
-//! any remaining window closes for it, and [`quitting`] holds from then
-//! on, so a window's `on_close` can tell the app ending from the user closing that one window.
+//! window, `Tx::request_quit*` or `AppHandle::request_quit*`, the last window closing, macOS Quit
+//! (⌘Q, the Dock, logout and shutdown, which AppKit asks the app delegate about with
+//! `applicationShouldTerminate:`), and a Windows logoff or shutdown (`WM_QUERYENDSESSION`, then
+//! `WM_ENDSESSION`). Every open window's `App::on_quit` (and that of the last main window whose
+//! close ended the app) runs once when it starts, before any remaining window closes for it, and
+//! [`quitting`] holds from then on, so a window's `on_close` can tell the app ending from the
+//! user closing that one window.
 //!
 //! One machine ([`State`], [`step`]) holds where the quit is: running, quitting (the windows'
 //! hooks owed, then run, whether the app starts again after, `Tx::relaunch`, and why,
-//! [`QuitReason`]), closed for a session end, done. The hooks run in the event loop (`Windows`,
-//! which carries out the effects). Windows sends its session messages to a window and waits for
-//! the answer, and may end the process once every `WM_ENDSESSION` has returned, so the session
-//! window (`win32`) wakes the loop and runs it until the hooks have run before it answers; when
-//! it comes while a loop handler runs (a modal loop inside one), it can only end that loop and
-//! let the hooks run once the handler returns.
+//! [`QuitReason`]), closed for a session end, done. A second explicit machine
+//! ([`request::QuitConsentState`]) coordinates cross-platform `App::on_quit_request` consent,
+//! multi-window deferral, pending relaunch/handoff latches, and macOS `NSTerminateLater` replies.
+//! The hooks run in the event loop (`Windows`, which carries out the effects). Windows sends its
+//! session messages to a window and waits for the answer, and may end the process once every
+//! `WM_ENDSESSION` has returned, so the session window (`win32`) wakes the loop and runs it until
+//! the hooks have run before it answers; when it comes while a loop handler runs (a modal loop
+//! inside one), it can only end that loop and let the hooks run once the handler returns.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub(crate) mod cleanup;
 #[cfg(target_os = "macos")]
@@ -27,7 +30,6 @@ pub(crate) mod mac_ae;
 mod process;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod relaunch;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod request;
 #[cfg(target_os = "windows")]
 mod win32;
@@ -56,9 +58,18 @@ pub(crate) use process::{
 pub enum QuitReason {
     /// Interactive user quit or app-initiated exit: ⌘Q, Dock Quit, the Quit menu item, closing
     /// the last main window, [`Tx::quit`](crate::Tx::quit),
-    /// [`AppHandle::quit`](crate::AppHandle::quit), [`Tx::relaunch`](crate::Tx::relaunch), or
-    /// [`AppHandle::relaunch`](crate::AppHandle::relaunch).
+    /// [`Tx::request_quit`](crate::Tx::request_quit),
+    /// [`AppHandle::quit`](crate::AppHandle::quit),
+    /// [`AppHandle::request_quit`](crate::AppHandle::request_quit),
+    /// [`Tx::relaunch`](crate::Tx::relaunch),
+    /// [`Tx::request_relaunch`](crate::Tx::request_relaunch),
+    /// [`AppHandle::relaunch`](crate::AppHandle::relaunch), or
+    /// [`AppHandle::request_relaunch`](crate::AppHandle::request_relaunch).
     User,
+    /// An in-app software update is preparing to install and restart the application (for example
+    /// via [`AppHandle::request_quit_then`](crate::AppHandle::request_quit_then) or
+    /// [`Tx::request_quit_with_reason`](crate::Tx::request_quit_with_reason)).
+    Update,
     /// The operating system is ending the login session, restarting, or shutting down (macOS
     /// logout, restart, or shutdown Apple Event; Windows `WM_QUERYENDSESSION` /
     /// `WM_ENDSESSION`).
@@ -74,13 +85,17 @@ impl QuitReason {
         matches!(self, Self::SessionEnd)
     }
 
-    /// Combines an already-captured reason with a follow-up `Start` or duplicate OS quit request:
-    /// concrete reasons (`SessionEnd`, `User`) are never downgraded to `Unknown`, and
-    /// `SessionEnd` outranks `User`.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Returns `true` when the quit was initiated to install and apply an application update.
+    pub const fn is_update(self) -> bool {
+        matches!(self, Self::Update)
+    }
+
+    /// Combines an already-captured reason with a follow-up `Start` or duplicate quit request:
+    /// priority is `SessionEnd > Update > User > Unknown`.
     pub(crate) const fn merge(self, next: Self) -> Self {
         match (self, next) {
             (Self::SessionEnd, _) | (_, Self::SessionEnd) => Self::SessionEnd,
+            (Self::Update, _) | (_, Self::Update) => Self::Update,
             (Self::User, _) | (_, Self::User) => Self::User,
             (Self::Unknown, Self::Unknown) => Self::Unknown,
         }
@@ -231,7 +246,6 @@ pub(crate) fn send(event: Event) -> Vec<Effect> {
     let (next, effects) = step(*state, event);
     if *state == State::Running && matches!(next, State::Quitting { .. }) {
         crate::marks::mark("quit.start");
-        #[cfg(not(target_arch = "wasm32"))]
         process::watch_quit();
     }
     *state = next;
@@ -265,8 +279,8 @@ pub fn quitting() -> bool {
 /// [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason) (while
 /// [`quitting`] is still `false`), and throughout [`App::on_quit`](crate::App::on_quit) and
 /// [`App::on_close`](crate::App::on_close) once a quit starts. Resets to `None` if a quit
-/// request is deferred or if Windows cancels a session shutdown (`WM_ENDSESSION` with
-/// `wParam == 0`).
+/// request is deferred, while waiting for an update handoff to call `quit()`, or if Windows
+/// cancels a session shutdown (`WM_ENDSESSION` with `wParam == 0`).
 pub fn quit_reason() -> Option<QuitReason> {
     match SCOPED_QUIT.get() {
         ScopedQuit::Request(reason) | ScopedQuit::Quitting(reason) => Some(reason),
@@ -290,20 +304,21 @@ pub fn session_ending() -> bool {
 }
 
 /// Hooks the system's quit requests into the loop: `send` delivers a quit (`true` when the
-/// session ends now and the windows must close) to `Windows`, and `request` wakes the loop on
-/// macOS when `applicationShouldTerminate:` defers to registered `App::on_quit_request` hooks.
-/// Once per process, on the UI thread.
+/// session ends now and the windows must close) to `Windows`, and `request` wakes the loop with
+/// `WakeEvent::QuitRequest` on macOS, Windows, and Linux for cross-platform `App::on_quit_request`
+/// consent. Once per process, on the UI thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn install(
     send: impl Fn(bool) -> bool + 'static,
-    request: impl Fn() -> bool + 'static,
+    request: impl Fn() -> bool + Send + Sync + 'static,
 ) {
+    request::set_wake(Arc::new(request));
     #[cfg(target_os = "windows")]
-    { let _ = request; win32::install(send); }
+    win32::install(send);
     #[cfg(target_os = "macos")]
-    { let _ = send; mac::install(request); }
+    { let _ = send; mac::install(); }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (send, request);
+    let _ = send;
 }
 
 /// Updates whether any live non-finished host currently has `App::on_quit_request` registered.
@@ -314,6 +329,13 @@ pub(crate) fn set_has_quit_request_hooks(any: bool) {
     if any {
         mac::warn_if_foreign_delegate();
     }
+}
+
+/// Returns `true` when at least one live non-finished host currently registers
+/// `App::on_quit_request` / `App::on_quit_request_with_reason`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_quit_request_hooks() -> bool {
+    request::has_request_hooks()
 }
 
 /// Syncs live `App::on_quit_request` / `App::on_quit_cleanup` hook presence and live main-host
@@ -328,78 +350,244 @@ pub(crate) fn sync_hooks(has_request: bool, has_cleanup: bool, live_main_hosts: 
     }
 }
 
-/// Returns the captured [`QuitReason`] when an OS quit request is currently waiting for hosts'
+/// Returns `(reason, action, mac)` when a quit consent request is currently waiting for hosts'
 /// `on_quit_request` hooks to decide, or `None` otherwise.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn quit_request_asking_reason() -> Option<QuitReason> {
-    request::asking_reason()
+pub(crate) fn quit_request_asking() -> Option<(QuitReason, request::ConsentAction, request::MacReply)> {
+    request::asking()
 }
 
-/// Records the hooks' combined decision (`true` = allow quit, `false` = defer) for an in-flight
-/// macOS `NSTerminateLater` quit request and schedules the single common-mode reply.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn finish_quit_request(allow: bool) {
-    #[cfg(target_os = "macos")]
-    mac::finish_quit_request(allow);
-    #[cfg(not(target_os = "macos"))]
-    let _ = allow;
-}
-
-/// Starts a programmatic quit or relaunch (`Tx::quit`, `AppHandle::quit`, `Tx::relaunch`,
-/// `AppHandle::relaunch`), preserving any pending OS quit request's reason (such as a macOS
-/// session end) or defaulting to [`QuitReason::User`]. Returns `true` when a pending macOS
-/// `NSTerminateLater` reply was upgraded to YES and will end the app, so the caller should skip
-/// a redundant `event_loop.exit()`.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn start_programmatic_quit(after: After) -> bool {
-    let reason = request::pending_reason().unwrap_or(QuitReason::User);
-    let _ = send(Event::Start { ending: false, after, reason });
-    programmatic_quit()
-}
-
-/// Requests a programmatic quit or relaunch from a single host or overlay.
+/// Requests a consent-gated quit or relaunch (`Tx::request_quit*`, `Tx::request_relaunch*`,
+/// `AppHandle::request_quit`, `AppHandle::request_relaunch`).
 ///
-/// Returns `true` when the caller should exit the event loop synchronously right now (zero
-/// cleanup hooks or `QuitReason::SessionEnd`, and no pending macOS `NSTerminateLater` reply
-/// suppressing exit). Returns `false` when the quit either was deferred to `Windows` for an
-/// active/pending interactive cleanup phase or upgraded a pending macOS terminate reply.
+/// Returns `Some((reason, after))` when no `on_quit_request` hooks are registered and the caller
+/// should proceed to exit/relaunch immediately; returns `None` when `WakeEvent::QuitRequest` was
+/// queued to consult hosts, a prior `Handoff` was approved, or the app is already quitting.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_app_quit(reason: QuitReason, after: After) -> Option<(QuitReason, After)> {
+    let effects = request::send(request::ConsentEvent::AppQuitRequested {
+        has_hooks: request::has_request_hooks(),
+        quitting: quitting(),
+        reason,
+        action: request::ConsentAction::from_after(after),
+    });
+    let (execute, wake, schedule_mac, suppress_exit) = request::drain_effects(effects);
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+    request::wake_or_fail(wake);
+    if suppress_exit {
+        if let Some((merged_reason, action)) = execute {
+            let _ = send(Event::Start {
+                ending: false,
+                after: action.after(),
+                reason: merged_reason,
+            });
+        }
+        return None;
+    }
+    execute.map(|(merged_reason, action)| (merged_reason, action.after()))
+}
+
+/// Requests a consent-gated update handoff (`AppHandle::request_quit_then`): asks all live hosts'
+/// `on_quit_request` hooks (or approves immediately when no hooks exist) and invokes
+/// `on_decision(true)` once all hosts allow while keeping windows live until the updater calls
+/// `quit()`, or `on_decision(false)` on cancellation, OS session end, or superseding request.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_quit_then(
+    reason: QuitReason,
+    on_decision: Box<dyn FnOnce(bool) + Send>,
+) {
+    let token = request::register_callback(on_decision);
+    let effects = request::send(request::ConsentEvent::AppQuitRequested {
+        has_hooks: request::has_request_hooks(),
+        quitting: quitting(),
+        reason,
+        action: request::ConsentAction::Handoff { token },
+    });
+    let (_, wake, schedule_mac, _) = request::drain_effects(effects);
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+    request::wake_or_fail(wake);
+}
+
+/// Routes an approved last-main-window `CloseRequested` through `QuitConsentState`
+/// (`ConsentAction::CloseLastWindow { slot }`) before hiding or destroying the native window.
+/// Returns `true` when consent is now pending via `WakeEvent::QuitRequest`, or `false` when the
+/// caller should close the window immediately.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_last_window_close(slot: usize) -> bool {
+    let effects = request::send(request::ConsentEvent::AppQuitRequested {
+        has_hooks: request::has_request_hooks(),
+        quitting: quitting(),
+        reason: QuitReason::User,
+        action: request::ConsentAction::CloseLastWindow { slot },
+    });
+    let (execute, wake, schedule_mac, _) = request::drain_effects(effects);
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+    if wake {
+        if request::wake_loop() {
+            return true;
+        }
+        let fail_effects = request::send(request::ConsentEvent::WakeFailed);
+        let _ = request::drain_effects(fail_effects);
+        return false;
+    }
+    execute.is_none()
+}
+
+/// Cancels a pending deferred quit or approved handoff (`Tx::cancel_quit`, `AppHandle::cancel_quit`),
+/// stepping `QuitConsentState` back to `Idle` and invoking any pending handoff callback with `false`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cancel_quit() {
+    let effects = request::send(request::ConsentEvent::CancelQuit);
+    let (_, _, schedule_mac, _) = request::drain_effects(effects);
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+}
+
+/// Records the hosts' combined decision (`true` = all allowed, `false` = a host deferred) for an
+/// active `Asking` consent round. Schedules an AppKit reply iff `MacReply::Open`, invokes any
+/// approved `Handoff` callback outside locks, and returns `Some((reason, action))` when a
+/// non-AppKit exit/relaunch/last-window-close should execute now.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finish_quit_request(allow: bool) -> Option<(QuitReason, request::ConsentAction)> {
+    let effects = request::send(request::ConsentEvent::Decided { allow });
+    let (execute, _, schedule_mac, _) = request::drain_effects(effects);
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+    execute
+}
+
+/// Notifies the quit-consent machine that an OS session end arrived (Windows `WM_QUERYENDSESSION`
+/// / `WM_ENDSESSION`, etc.), cancelling any pending handoff callback with `false`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn on_os_session_end() {
+    let effects = request::send(request::ConsentEvent::OsSessionEnd);
+    let (_, _, schedule_mac, _) = request::drain_effects(effects);
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+}
+
+/// Resets quit-consent state on event-loop exit, firing `false` for any unresolved handoff token.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reset_quit_request() {
+    let schedule_mac = request::reset();
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+}
+
+/// Requests an unconditional programmatic quit or relaunch (`Tx::quit`, `AppHandle::quit`,
+/// `Tx::relaunch`, `AppHandle::relaunch`) from a single host or overlay.
+///
+/// Preserves any pending `ConsentAction::Handoff` (resuming consent through remaining dirty
+/// windows and firing `on_decision(true)` once all allow, keeping windows live until the updater
+/// calls `quit()`), upgrades `After::Exit` to `After::Relaunch` when `Deferred` held a pending
+/// relaunch, and carries any `HandoffApproved` `QuitReason` (such as `QuitReason::Update`) into
+/// `Event::Start`.
+///
+/// Returns `true` when the caller should exit the event loop synchronously right now.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn request_programmatic_quit(after: After) -> bool {
-    let reason = request::pending_reason()
-        .or_else(|| state().reason())
-        .unwrap_or(QuitReason::User);
+    request_programmatic_quit_with_reason(after, QuitReason::User)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_programmatic_quit_with_reason(after: After, default_reason: QuitReason) -> bool {
     if cleanup::is_active() {
+        let reason = request::pending_reason()
+            .or_else(|| state().reason())
+            .unwrap_or(default_reason);
         let _ = send(Event::Start { ending: false, after, reason });
         if after == After::Relaunch {
             cleanup::queue_pending_quit(after, reason, false);
         }
         return false;
     }
-    if cleanup::has_hooks() && !reason.is_session_end() {
-        cleanup::queue_pending_quit(after, reason, false);
+    // Preserve interactive `on_quit_cleanup` when a hook inside macOS `Asking { mac: Open }`
+    // calls `tx.quit()` / `tx.relaunch()`: let `Windows::quit_request` start cleanup and reply
+    // `NO` to AppKit so cleanup finishes in default run-loop mode.
+    if let Some((ask_reason, ask_action, request::MacReply::Open)) = request::asking()
+        && ask_action.token().is_none()
+        && cleanup::has_hooks()
+        && !ask_reason.is_session_end()
+    {
+        let merged_after = ask_action.merge_resume(after).after();
+        cleanup::queue_pending_quit(merged_after, ask_reason, false);
         return false;
     }
-    !start_programmatic_quit(after)
+    let (outcome, schedule_mac) = request::on_programmatic_quit(after);
+    #[cfg(target_os = "macos")]
+    if schedule_mac {
+        mac::schedule_reply();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = schedule_mac;
+    if outcome.deferred_to_handoff {
+        return false;
+    }
+    let reason = outcome
+        .reason
+        .or_else(|| state().reason())
+        .unwrap_or(default_reason);
+    let effective_after = outcome.after;
+    if cleanup::has_hooks() && !reason.is_session_end() {
+        cleanup::queue_pending_quit(effective_after, reason, false);
+        return false;
+    }
+    let _ = send(Event::Start { ending: false, after: effective_after, reason });
+    !outcome.suppress_exit
 }
 
 /// Notifies the quit-request machine that a programmatic quit/relaunch or last-window exit is
-/// starting. Returns `true` when a pending macOS `NSTerminateLater` reply was upgraded to YES
-/// and will end the app, so the caller should skip a redundant `event_loop.exit()`.
+/// ending the event loop now. Returns `true` when a pending macOS `NSTerminateLater` reply was
+/// upgraded to YES and will end the app, so the caller should skip a redundant
+/// `event_loop.exit()`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn programmatic_quit() -> bool {
+    let (outcome, schedule_mac) = request::on_programmatic_quit(After::Exit);
     #[cfg(target_os = "macos")]
-    { mac::programmatic_quit() }
+    if schedule_mac {
+        mac::schedule_reply();
+    }
     #[cfg(not(target_os = "macos"))]
-    { false }
+    let _ = schedule_mac;
+    outcome.suppress_exit
 }
 
 /// Whether the event loop is inside one of its handlers, on the UI thread: a session message
 /// that arrives then (from a modal loop the handler runs) can't run the windows' hooks, and on
 /// macOS a queued `replyToApplicationShouldTerminate:` waits until the outermost handler returns.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum Loop {
     Idle,
     Handling,
