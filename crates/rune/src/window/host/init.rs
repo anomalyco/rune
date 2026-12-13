@@ -629,7 +629,7 @@ impl Host {
             ends_app: false,
             closed_for_quit_cleanup: false,
             turn: any_host::Turn::Between,
-            a11y_turn: events::A11yTurnState::default(),
+            a11y_turn: super::events::A11yTurnState::default(),
             _incoming: incoming,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]

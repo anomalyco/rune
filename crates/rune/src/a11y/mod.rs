@@ -585,22 +585,21 @@ impl Adapter {
     /// deactivation lease / debounced root WinEvent), so `Host::wake_deadline` flushes even when
     /// redraws stop arriving.
     pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> {
-        let min_opt = |a: Option<crate::time::Instant>, b: Option<crate::time::Instant>| match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (x, y) => x.or(y),
-        };
-        let mut due = self.throttle.deadline();
+        let throttle = self.throttle.deadline();
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         {
-            due = min_opt(due, self.inner.idle_deadline());
-        }
-        #[cfg(all(feature = "accessibility", target_os = "windows"))]
-        {
-            due = min_opt(due, self.inner.pending_win_event_deadline());
+            let min_opt = |a: Option<crate::time::Instant>, b: Option<crate::time::Instant>| match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            let due = min_opt(throttle, self.inner.idle_deadline());
+            #[cfg(target_os = "windows")]
+            return min_opt(due, self.inner.pending_win_event_deadline());
+            #[cfg(target_os = "macos")]
+            return due;
         }
         #[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos"))))]
-        let _ = min_opt;
-        due
+        throttle
     }
 
     /// Sends the tree's changes since the last update, pacing non-urgent updates during active
@@ -628,13 +627,16 @@ impl Adapter {
             self.throttle.record_sync_finished(finished_at);
         } else {
             #[cfg(all(feature = "accessibility", target_os = "windows"))]
-            if !rt.a11y_motion_active() {
+            if rt.a11y_motion_active() {
+                self.inner.defer_pending_events_for_motion();
+            } else {
                 self.inner.flush_pending_events(now);
             }
         }
     }
 
     fn sync_immediate(&mut self, rt: &mut crate::runtime::RuntimeCore) {
+        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         let now = crate::time::now();
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         if self.inner.try_deactivate_idle(now) {
@@ -651,7 +653,9 @@ impl Adapter {
             self.last_sync_dur = crate::time::now().saturating_duration_since(dispatch_start);
         } else {
             #[cfg(all(feature = "accessibility", target_os = "windows"))]
-            if !rt.a11y_motion_active() {
+            if rt.a11y_motion_active() {
+                self.inner.defer_pending_events_for_motion();
+            } else {
                 self.inner.flush_pending_events(now);
             }
         }

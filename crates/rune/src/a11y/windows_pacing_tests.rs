@@ -52,7 +52,16 @@ fn root_winevents_debounce_at_rest_and_arm_flush_deadline() {
     assert!(fired.is_empty(), "root WinEvents inside 250 ms debounce window must wait");
     assert_eq!(state.get().flush_due, Some(t0 + ROOT_WINEVENT_INTERVAL));
 
-    // Once the debounce window elapses, one coalesced flush emits both events and clears deadline.
+    // Resuming motion while a rest-debounce deadline is armed clears `flush_due` without dropping
+    // latched pending flags, preventing any overdue deadline spin mid-motion.
+    notify_events(changes(false, false), true, t_burst + Duration::from_millis(40), &state, |e| {
+        fired.push(e)
+    });
+    assert!(fired.is_empty());
+    assert_eq!(state.get().flush_due, None);
+    assert!(state.get().pending_reorder && state.get().pending_moved);
+
+    // Once motion settles and the debounce window elapses, one coalesced flush emits both events.
     let t_due = t0 + ROOT_WINEVENT_INTERVAL;
     notify_events(changes(false, false), false, t_due, &state, |e| fired.push(e));
     assert_eq!(fired, vec![EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE]);
@@ -71,7 +80,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         run.set_bounds(rect);
         let len = text.len();
         run.set_character_lengths(vec![1u8; len]);
-        run.set_character_positions((0..len).map(|i| i as f32 * 8.0).collect());
+        run.set_character_positions((0..len).map(|i| i as f32 * 8.0).collect::<Vec<_>>());
         run.set_character_widths(vec![8.0; len]);
         run
     };

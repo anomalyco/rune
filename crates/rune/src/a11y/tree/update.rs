@@ -257,9 +257,12 @@ pub(in crate::a11y) fn update_with_revision(
         (TreeUpdate { nodes: out, tree: full.then(tree_info), tree_id: TreeId::ROOT, focus }, revision)
     };
     host.clear_a11y_commit_why();
-    if !focus_only && !scrolled_only && let Some(tree) = host.a11y_mut() {
-        tree.shrink_if_oversized();
-        tree.sync_gauge();
+    if !focus_only && !scrolled_only {
+        let idle = !host.view().animating() && !host.view().motion_active();
+        if let Some(tree) = host.a11y_mut() {
+            tree.shrink_if_oversized(idle);
+            tree.sync_gauge();
+        }
     }
     #[cfg(test)]
     check_sent(host.view());

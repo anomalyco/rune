@@ -183,13 +183,14 @@ impl A11yTree {
     }
 
     /// Reclaims oversized `A11yTree` and `WalkCache` buffers with 2x capacity hysteresis
-    /// (shrinking down to ~1.25x live length whenever capacity exceeds `max(len * 2, 512)`) and
-    /// releases oversized transient per-walk scratch buffers after swap.
-    pub(super) fn shrink_if_oversized(&mut self) {
+    /// (shrinking down to ~1.25x live length whenever capacity exceeds `max(len * 2, 512)`), and
+    /// releases oversized transient per-walk scratch buffers when `idle` (avoiding reallocation
+    /// churn during active animation walks).
+    pub(super) fn shrink_if_oversized(&mut self, idle: bool) {
         let sent_thresh = self.sent.len().saturating_mul(2).max(512);
         if self.sent.capacity() > sent_thresh || self.cache.is_oversized() {
             self.shrink_buffers();
-        } else {
+        } else if idle {
             self.cache.release_oversized_scratch();
         }
     }

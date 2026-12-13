@@ -190,10 +190,7 @@ pub(super) fn scrolled(
     #[cfg(test)]
     let built_key_index = rels.is_built();
     let revision = host.next_semantic_revision();
-    let (focus, drawn_sig) = {
-        let view = host.view();
-        (focus_now(view), super::stamp::drawn_geometry_sig(view))
-    };
+    let focus = focus_now(host.view());
     let tree = host.a11y_mut()?;
     tree.scrollers = scrollers;
     tree.sticky_nodes = sticky_nodes;
@@ -202,7 +199,6 @@ pub(super) fn scrolled(
     #[cfg(test)]
     { tree.last_scroll_built_key_index = built_key_index; }
     tree.stamp = Some(stamp);
-    tree.drawn_sig = drawn_sig;
     tree.changes = Changes { structure, moved };
     tree.revision = revision;
     Some((TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus }, revision))

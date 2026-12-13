@@ -37,16 +37,17 @@ impl A11yTurnState {
     }
 
     /// Whether `Host::a11y_turn` should sync this turn. Skips `FrameOutcome::Unchanged`-only turns
-    /// unless an explicit `WakeEvent::A11y`, a due `sync_deadline`, or deferred Linux adapter
-    /// creation requires it.
+    /// unless an explicit `WakeEvent::A11y`, a due `sync_deadline`, an urgent semantic-only change
+    /// (`a11y_urgent`), or deferred Linux adapter creation requires it.
     #[inline]
     pub(super) fn should_run(
         self,
         sync_deadline: Option<crate::time::Instant>,
         now: crate::time::Instant,
         a11y_owed: bool,
+        a11y_urgent: bool,
     ) -> bool {
-        if a11y_owed || self.drawn || self.a11y_wake {
+        if a11y_owed || self.drawn || self.a11y_wake || a11y_urgent {
             return true;
         }
         if sync_deadline.is_some_and(|due| due <= now) {
@@ -87,7 +88,12 @@ impl Host {
             .win
             .as_ref()
             .and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline));
-        if !turn.should_run(sync_deadline, crate::time::now(), a11y_owed) {
+        let a11y_urgent = turn.unchanged_only
+            && !turn.drawn
+            && !turn.a11y_wake
+            && !a11y_owed
+            && self.app.rt().a11y_urgent();
+        if !turn.should_run(sync_deadline, crate::time::now(), a11y_owed, a11y_urgent) {
             return;
         }
         let _stages = turn.drawn.then(|| {
@@ -134,32 +140,36 @@ mod tests {
         turn.note_unchanged();
 
         assert!(
-            !turn.should_run(None, now, false),
-            "FrameOutcome::Unchanged with no wake or deadline must skip a11y_turn",
+            !turn.should_run(None, now, false, false),
+            "FrameOutcome::Unchanged with no wake, urgent change, or deadline must skip a11y_turn",
         );
         assert!(
-            !turn.should_run(Some(now + Duration::from_millis(40)), now, false),
+            !turn.should_run(Some(now + Duration::from_millis(40)), now, false, false),
             "future sync_deadline must not wake an Unchanged turn early",
         );
         assert!(
-            turn.should_run(Some(now), now, false),
+            turn.should_run(None, now, false, true),
+            "urgent semantic-only change (focus/live text/range) must run even on an Unchanged turn",
+        );
+        assert!(
+            turn.should_run(Some(now), now, false, false),
             "due sync_deadline must flush even on an Unchanged turn",
         );
         assert!(
-            turn.should_run(None, now, true),
+            turn.should_run(None, now, true, false),
             "deferred adapter creation must still run",
         );
 
         let mut wake_turn = turn;
         wake_turn.note_wake();
         assert!(
-            wake_turn.should_run(None, now, false),
+            wake_turn.should_run(None, now, false, false),
             "explicit WakeEvent::A11y must run even on an Unchanged turn",
         );
 
         let mut drawn_turn = turn;
         drawn_turn.note_drawn(Some(7));
-        assert!(drawn_turn.should_run(None, now, false));
+        assert!(drawn_turn.should_run(None, now, false, false));
         assert!(drawn_turn.drawn);
         assert_eq!(drawn_turn.drawn_seq, Some(7));
     }

@@ -262,6 +262,7 @@ impl ExportRing {
         dur: std::time::Duration,
         new_work: Option<std::time::Duration>,
         breached: bool,
+        trigger_hit: bool,
     ) -> Option<(ExportFrame, Option<&'static str>)> {
         let stage_idx = crate::stages::stage_index(stage)?;
         let count = self.items.len();
@@ -274,7 +275,7 @@ impl ExportRing {
             if seq.is_none_or(|s| self.items[idx].seq == s) {
                 self.items[idx].add_stage_us(stage_idx, add_us);
                 if let Some(work) = new_work {
-                    self.items[idx].set_work_and_breach(work, breached);
+                    self.items[idx].set_work_and_breach(work, breached, trigger_hit);
                 }
                 let frame = self.items[idx];
                 let top_sys = frame.top_system_from(&self.top_systems);

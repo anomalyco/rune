@@ -837,4 +837,26 @@ fn post_frame_a11y_accounts_in_frame_work_max_ms_and_breach() {
     assert_eq!(export.frames[0].work_us(), Some(56_500));
     assert!(export.frames[0].is_breach());
     assert_eq!(export.frames[0].stage_us(a11y_idx), 55_000);
+
+    // Armed trigger freezes on an A11y-induced breach and sets EXPORT_FLAG_TRIGGER_HIT.
+    let mut armed = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    armed.set_visible(true);
+    armed.set_export_recording(true);
+    armed.control(Control::Arm, t(base, 0));
+    armed.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    assert_eq!(armed.snapshot(t(base, 1_100)).capture(), Capture::ArmedTrigger);
+    armed.observe_stage_parts(t(base, 2_000), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    armed.observe_stage_parts(t(base, 12_000), FrameStage::A11y, StageBoundary::End, Some(1));
+    assert_eq!(armed.snapshot(t(base, 13_000)).capture(), Capture::Frozen);
+    let armed_export = armed.capture_export_at(t(base, 13_000), crate::ExportMeta::default(), None, "active");
+    assert_ne!(
+        armed_export.frames[0].flags & crate::export_ring::EXPORT_FLAG_TRIGGER_HIT,
+        0,
+        "A11y-induced armed trigger breach must set EXPORT_FLAG_TRIGGER_HIT",
+    );
 }

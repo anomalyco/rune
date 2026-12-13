@@ -187,6 +187,8 @@ impl WindowMonitor {
             updated_sample = Some(*sample);
         }
 
+        let trigger_hit = newly_breached && self.capture == super::CaptureState::ArmedTrigger;
+
         let backfilled_export = self.export_ring.active_mut().and_then(|ring| {
             ring.backfill_stage(
                 matched_seq,
@@ -194,6 +196,7 @@ impl WindowMonitor {
                 dur,
                 new_work,
                 now_breached,
+                trigger_hit,
             )
         });
 
@@ -235,7 +238,7 @@ impl WindowMonitor {
                         frame.add_stage_us(idx, us);
                     }
                     if let Some(w) = new_work {
-                        frame.set_work_and_breach(w, now_breached);
+                        frame.set_work_and_breach(w, now_breached, trigger_hit);
                     }
                 }
             } else if let Some(sample) = updated_sample
@@ -253,10 +256,7 @@ impl WindowMonitor {
                 });
             }
 
-            if newly_breached
-                && self.capture == super::CaptureState::ArmedTrigger
-                && let Some(sample) = updated_sample
-            {
+            if trigger_hit && let Some(sample) = updated_sample {
                 self.enter_frozen(sample.at);
                 self.sync_gate();
             }

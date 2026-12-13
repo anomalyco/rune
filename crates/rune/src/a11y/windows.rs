@@ -537,6 +537,17 @@ impl Adapter {
         self.notify(super::tree::Changes::default(), false, now);
     }
 
+    /// Clears any rest-debounce timer while motion is active without dropping latched
+    /// `pending_reorder` / `pending_moved` flags, so `Host::wake_deadline` never spins on an
+    /// overdue root WinEvent deadline mid-motion.
+    pub(super) fn defer_pending_events_for_motion(&self) {
+        let mut s = self.win_events.get();
+        if s.flush_due.is_some() {
+            s.flush_due = None;
+            self.win_events.set(s);
+        }
+    }
+
     pub(super) fn pending_win_event_deadline(&self) -> Option<crate::time::Instant> {
         self.win_events.get().flush_due
     }
