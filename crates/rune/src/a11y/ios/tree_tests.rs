@@ -525,8 +525,8 @@ fn actionable_or_focused_child_labels_and_list_items_do_not_double_read() {
     let mut focused_lbl = rect_node(Role::Label, None, vec![], false);
     focused_lbl.set_value("Focused body");
 
-    let mut gen = rect_node(Role::GenericContainer, None, vec![gen_lbl_id], false);
-    gen.add_action(Action::Focus);
+    let mut generic_node = rect_node(Role::GenericContainer, None, vec![gen_lbl_id], false);
+    generic_node.add_action(Action::Focus);
 
     let mut state = IosTreeState::default();
     let _ = state.apply_update(&TreeUpdate {
@@ -547,7 +547,7 @@ fn actionable_or_focused_child_labels_and_list_items_do_not_double_read() {
             (outer_li_id, rect_node(Role::ListItem, Some("Outer"), vec![inner_li_id], false)),
             (inner_li_id, rect_node(Role::ListItem, Some("Inner"), vec![], true)),
             (wrap_para_id, rect_node(Role::Paragraph, Some("Wrap"), vec![gen_id], false)),
-            (gen_id, gen),
+            (gen_id, generic_node),
             (gen_lbl_id, rect_node(Role::Label, Some("Inside group"), vec![], false)),
         ],
         tree: Some(TreeInfo::new(root)),
