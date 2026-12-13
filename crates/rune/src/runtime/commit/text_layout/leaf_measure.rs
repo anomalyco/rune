@@ -154,15 +154,18 @@ fn compute_layout_inner(
             }
             // `known` is the border box; `avail` is already the content box (known or styled
             // size, clamped, less padding and border), which is what `lay_out_text` wraps at.
-            let w = if spec.wrap {
+            // `MinContent` passes `Some(0.0)` without `FIT_SLACK` so `TextSystem` recognizes the
+            // min-content probe and re-breaks it in place for the subsequent `Definite` pass.
+            let (w, min_content) = if spec.wrap {
                 match avail.width {
-                    AvailableSpace::Definite(w) => Some(w.max(0.0)),
-                    AvailableSpace::MinContent => Some(0.0),
-                    AvailableSpace::MaxContent => None,
+                    AvailableSpace::Definite(w) => (Some(w.max(0.0)), false),
+                    AvailableSpace::MinContent => (Some(0.0), true),
+                    AvailableSpace::MaxContent => (None, false),
                 }
             } else {
-                None
+                (None, false)
             };
+            let wrap_px = w.map(|w| if min_content { 0.0 } else { w * scale + FIT_SLACK });
             let is_masked_secure = mask_unmasked_secure
                 && types::TreeState::node_is_secure_in(nodes, i)
                 && nodes[i].has_unmasked_text_if_secure()
@@ -215,7 +218,7 @@ fn compute_layout_inner(
                 input.content = &ph.content;
                 input.inline_boxes = &ph.inline_boxes;
                 input.shape_key = ph.shape.filter(|s| s.0 == scale.to_bits()).map(|s| s.1);
-                TextLayout::Single(text.layout_live_spec(&input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start))
+                TextLayout::Single(text.layout_live_spec(&input, scale, wrap_px, parley::Alignment::Start))
             } else if spec.cold.live.is_some()
                 && !spec.wrap
                 && nodes[i].elided.is_none()
@@ -229,7 +232,7 @@ fn compute_layout_inner(
                 if clamped_wrap {
                     TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, true))
                 } else {
-                    TextLayout::Single(text.layout_live_spec(&spec.as_text_input(scale, false), scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start))
+                    TextLayout::Single(text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap_px, parley::Alignment::Start))
                 }
             } else if !is_input && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
                 let cols = spec.cold.text_columns;
@@ -278,12 +281,12 @@ fn compute_layout_inner(
                 } else {
                     let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
                     text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
-                        .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout()))
+                        .unwrap_or_else(|| text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout()))
                 }
             } else if clamped_wrap {
                 TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, false))
             } else {
-                text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout())
+                text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout())
             };
             let l = laid.view();
             // Spaces hanging past a wrapped line's end take no room, as in CSS.
@@ -408,3 +411,7 @@ pub(super) fn placeholder_height(
         h
     }
 }
+
+#[cfg(test)]
+#[path = "leaf_measure_tests.rs"]
+mod tests;

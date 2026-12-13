@@ -203,3 +203,71 @@ fn paragraph_layout_id_is_monotonic_cached_when_unchanged_and_bumped_on_fill_or_
     assert!(!filled.waiting());
     assert!(filled.id() > waiting.id(), "fill_paragraphs must stamp a fresh ParagraphLayoutId");
 }
+
+#[test]
+fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometry() {
+    const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let make = |content: &str| TextInput {
+        by_paragraph: true,
+        by_line: true,
+        ..TextInput::plain(content, &[], style)
+    };
+    let unwrap_pl = |tl: &TextLayout| match tl {
+        TextLayout::Paragraphs(p) => p.clone(),
+        _ => panic!("expected ParagraphLayout"),
+    };
+
+    // <= LAZY_MIN (8 lines): shapes eagerly.
+    let small_doc: String = (0..8)
+        .map(|i| format!("let small_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let small_pl = unwrap_pl(&ts.layout_text(&make(&small_doc), false, 1.0, Some(480.0), Alignment::Start, None));
+    assert!(!small_pl.waiting(), "8-line by_line block stays eager at LAZY_MIN = 8");
+    assert_eq!(small_pl.paragraphs.len(), 8);
+
+    // > LAZY_MIN (16 lines): defers ALL 16 eligible ASCII lines with 0 eager line shapes.
+    let doc16: String = (0..16)
+        .map(|i| format!("let line_{i:02} = compute({i});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Prime AsciiLine once so we can verify commit shapes 0 lines for the 16-line block.
+    let _ = ts.ascii_line_with(style, 1.0, false, &[]);
+    let shaped_before = ts.shaped;
+    let lazy_pl = unwrap_pl(&ts.layout_text(&make(&doc16), false, 1.0, Some(480.0), Alignment::Start, None));
+    assert!(lazy_pl.waiting(), "16-line mono by_line block must defer on commit");
+    assert_eq!(
+        lazy_pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
+        0,
+        "by_line commit must shape 0 eager lines",
+    );
+    assert_eq!(ts.shaped, shaped_before, "offscreen by_line commit must perform 0 Parley shapes");
+
+    // Filling every waiting line preserves exact Taffy height and width with zero movement.
+    let (filled, moved) = ts
+        .fill_paragraphs(&lazy_pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill all waiting lines");
+    assert!(!moved, "AsciiLine dimensions must match shaped lines with zero height shift");
+    assert!(!filled.waiting());
+    assert_eq!(filled.paragraphs.len(), 16);
+    assert_eq!(filled.height, lazy_pl.height);
+    assert!((filled.width - lazy_pl.width).abs() <= 0.5);
+
+    // Mixed non-ASCII line inside a 20-line by_line block shapes only the non-ASCII line eagerly.
+    let mut mixed_lines: Vec<String> = (0..20).map(|i| format!("let row_{i:02} = {i};")).collect();
+    mixed_lines[10] = "let emoji = \"λ café\";".to_owned();
+    let mixed_doc = mixed_lines.join("\n");
+    let shaped_before_mixed = ts.shaped;
+    let mixed_pl = unwrap_pl(&ts.layout_text(&make(&mixed_doc), false, 1.0, Some(480.0), Alignment::Start, None));
+    assert!(mixed_pl.waiting());
+    assert_eq!(
+        mixed_pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
+        1,
+        "only the non-ASCII line shapes eagerly while the 19 ASCII lines stay deferred",
+    );
+    assert_eq!(ts.shaped, shaped_before_mixed + 1);
+}

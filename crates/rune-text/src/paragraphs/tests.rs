@@ -745,7 +745,6 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
     let indent_px = line_break::indent_px(indent_pt, scale);
     let mut indented_paras = pl0.paragraphs.clone();
     indented_paras[0].set_shaped(false);
-    indented_paras[0].set_run(false);
     let indented_waiting = ParagraphLayout {
         id: types::ParagraphLayoutId::next(),
         paragraphs: indented_paras,

@@ -45,7 +45,6 @@ impl TextSystem {
             has_indented_blocks || !scratch.pills.is_empty() || !scratch.padded_boxes.is_empty();
         let plain_single = align == Alignment::Start
             && !fit
-            && !pretty
             && !indented
             && inline_boxes.is_empty()
             && spec.line_layouts.is_empty()

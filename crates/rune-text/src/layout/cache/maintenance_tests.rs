@@ -387,15 +387,15 @@ fn parley_layout_recycle_pool_accounts_gauge_and_clears_on_trim_and_rest() {
     assert_eq!(l2.width().to_bits(), reference.width().to_bits());
     assert_eq!(l2.height().to_bits(), reference.height().to_bits());
 
-    // Advance commit so both `s1` and `s2` are prior-commit entries, then supersede both to fill
-    // the 2-slot recycle pool and verify `trim_unused` and `rest` clear it.
+    // Advance commit so both `s1` and `s2` are prior-commit entries, then supersede both to
+    // populate the recycle pool and verify `trim_unused` / `trim_after_view_close` / `rest` clear it.
     drop(l2);
     text.end_commit();
     let shape2 = crate::shape_key(&s2, &[], style, 1.0, false, &[]);
     text.supersede(shape1);
     text.supersede(shape2);
     text.end_commit();
-    assert_eq!(text.layouts.recycled_count(), 2, "recycle pool caps at 2 slots");
+    assert_eq!(text.layouts.recycled_count(), 2, "both superseded layouts recycle into LayoutPool");
     assert!(text.layouts.recycled_gauge_bytes() > 0);
 
     text.trim_unused();
@@ -521,7 +521,7 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
 
     // 2. Disproportionate buffer rejection (cap > 4 * est.max(4096)) and retained capacity carryover.
     let mut ts = TextSystem::default();
-    let big = "Long streaming paragraph content ".repeat(100); // ~3,300 B -> ~133 KB est
+    let big = "Long streaming paragraph content ".repeat(60); // ~1,980 B -> ~80 KB est
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
     drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
     ts.end_commit();
@@ -549,4 +549,209 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
         "cached entry must carry forward the recycled buffer's retained capacity estimate",
     );
     drop(med_layout);
+}
+
+#[test]
+fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secret() {
+    use super::super::pool::{RECYCLE_POOL_MAX_BYTES, RECYCLE_POOL_MAX_SLOTS};
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Supersede 12 distinct small layouts (> old 2-slot cap): all 12 fit inside the byte-bounded pool.
+    let mut shapes = Vec::new();
+    for i in 0..12 {
+        let s = format!("Pooled streaming label {i:02} with ordinary text");
+        shapes.push(crate::shape_key(&s, &[], style, 1.0, false, &[]));
+        drop(text.layout_rich(&s, &[], style, 1.0, Some(300.0)));
+    }
+    text.end_commit();
+    for &sk in &shapes {
+        text.supersede(sk);
+    }
+    text.end_commit();
+
+    assert_eq!(
+        text.layouts.recycled_count(),
+        12,
+        "byte-bounded LayoutPool must retain more than 2 small buffers",
+    );
+    let pooled_before_secret = text.layouts.recycled_gauge_bytes();
+    assert!(pooled_before_secret > 0 && pooled_before_secret <= RECYCLE_POOL_MAX_BYTES);
+
+    // Keep::Secret must neither consume from nor push into LayoutPool.
+    let secret_spec = crate::TextInput::plain("s3cr3t-passphrase-never-pooled", &[], style);
+    drop(text.layout_input(
+        &secret_spec,
+        1.0,
+        Some(300.0),
+        parley::Alignment::Start,
+        crate::Keep::Secret,
+    ));
+    assert_eq!(
+        text.layouts.recycled_count(),
+        12,
+        "Keep::Secret must bypass LayoutPool",
+    );
+    assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+
+    // Overflowing RECYCLE_POOL_MAX_BYTES with medium layouts must stay strictly within both caps.
+    let body = "overflow pool payload ".repeat(24);
+    let mut overflow_shapes = Vec::new();
+    for i in 0..(RECYCLE_POOL_MAX_SLOTS + 16) {
+        let s = format!("pool_ov_{i:03} {body}");
+        overflow_shapes.push(crate::shape_key(&s, &[], style, 1.0, false, &[]));
+        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
+    }
+    text.end_commit();
+    for &sk in &overflow_shapes {
+        text.supersede(sk);
+    }
+    text.end_commit();
+    assert!(
+        text.layouts.recycled_count() <= RECYCLE_POOL_MAX_SLOTS,
+        "recycled slots {} exceeded cap {}",
+        text.layouts.recycled_count(),
+        RECYCLE_POOL_MAX_SLOTS,
+    );
+    assert!(
+        text.layouts.recycled_gauge_bytes() <= RECYCLE_POOL_MAX_BYTES,
+        "recycled bytes {} exceeded cap {}",
+        text.layouts.recycled_gauge_bytes(),
+        RECYCLE_POOL_MAX_BYTES,
+    );
+}
+
+#[test]
+fn evicted_paragraph_layouts_recycle_inner_parley_buffers_without_double_counting() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0).mono();
+    // 6 lines (<= LAZY_MIN = 8) shape eagerly into 6 owned inner `Rc<Layout<Ink>>` buffers.
+    let doc = (0..6)
+        .map(|i| format!("let line_{i} = compute_value({i});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut spec = crate::TextInput::plain(&doc, &[], style);
+    spec.by_paragraph = true;
+    spec.by_line = true;
+
+    let tl = text.layout_text(&spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let shape = tl.content_key().expect("ParagraphLayout content key");
+    let crate::TextLayout::Paragraphs(pl) = tl else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(pl.paragraphs.len(), 6);
+    assert!(pl.paragraphs.iter().all(|p| p.is_shaped()));
+    drop(pl);
+    text.end_commit();
+    assert_eq!(text.paragraphs.len(), 1);
+    assert_eq!(text.layouts.recycled_count(), 0);
+
+    // Supersede the paragraph layout and end commit: its 6 inner `Layout<Ink>` buffers recycle.
+    text.supersede(shape);
+    text.end_commit();
+    assert_eq!(text.paragraphs.len(), 0);
+    assert_eq!(text.paragraphs.total_bytes(), 0);
+    assert_eq!(text.paragraphs.gauge_bytes(), text.paragraphs.map_bytes());
+    assert_eq!(
+        text.layouts.recycled_count(),
+        6,
+        "evicted single-owner ParagraphLayout must recycle its shaped inner Layout<Ink> buffers",
+    );
+    assert!(text.layouts.recycled_gauge_bytes() > 0);
+
+    // A subsequent layout of matching size consumes one recycled inner buffer from the pool.
+    let _reused = text.layout_rich("let next_line = compute_value(9);", &[], style, 1.0, Some(480.0));
+    assert_eq!(
+        text.layouts.recycled_count(),
+        5,
+        "new layout must reuse recycled ParagraphLayout inner buffer",
+    );
+}
+
+#[test]
+fn shared_stale_budget_lets_paragraphs_exceed_old_silo_and_slru_resists_one_shot_scans() {
+    use super::super::{Cache, Entry, STALE_BYTES, evict_to};
+
+    // 1. Unit-level 2-segment SLRU scan resistance + protected overflow demotion.
+    let mut cache: Cache<u32> = Cache::default();
+    let unit_cost = Entry::new(0u32, 0, 200, 0).cost as usize;
+    // Budget holds ~10 entries plus map_bytes: 80% protected cap (~8), >= 20% probationary (~2).
+    let entry_cap = 10 * unit_cost;
+    for k in 0..5u64 {
+        let mut e = Entry::new(k as u32, 0, 200, k);
+        e.touch(1); // Re-hit in commit 1 -> promoted to protected segment (50% of budget).
+        cache.insert(k, e);
+    }
+    // One-shot scan: 15 distinct probationary entries across commits 2..17 (never re-hit).
+    for i in 0..15u64 {
+        let k = 100 + i;
+        cache.insert(k, Entry::new(k as u32, 2 + i as u32, 200, k));
+    }
+    let budget = entry_cap + cache.map_bytes();
+    evict_to(&mut cache, 20, budget);
+
+    for k in 0..5u64 {
+        assert!(
+            cache.contains_key(&k),
+            "promoted warm key {k} must survive one-shot scan under SLRU",
+        );
+        assert!(cache.get(&k).unwrap().is_promoted());
+    }
+    // Newest scan entries fill the remaining 50% while oldest scan entries evict.
+    assert!(cache.contains_key(&114), "newest probationary scan entry survives");
+    assert!(!cache.contains_key(&100), "oldest probationary scan entry evicts first");
+    assert!(cache.heap_bytes() <= budget, "heap {} exceeded budget {budget}", cache.heap_bytes());
+
+    // Protected overflow (> 80% cap): oldest protected entries demote into probationary so new
+    // probationary entries still get their >= 20% foothold.
+    let mut ov: Cache<u32> = Cache::default();
+    for k in 0..10u64 {
+        let mut e = Entry::new(k as u32, 0, 200, k);
+        e.touch(1 + k as u32); // 10 promoted entries (ages 20..11 at g=21), exceeds 80% cap (8).
+        ov.insert(k, e);
+    }
+    // 2 fresh probationary entries at age 1.
+    ov.insert(50, Entry::new(50, 20, 200, 50));
+    ov.insert(51, Entry::new(51, 20, 200, 51));
+    let ov_budget = 10 * unit_cost + ov.map_bytes();
+    evict_to(&mut ov, 21, ov_budget);
+    assert!(ov.contains_key(&50) && ov.contains_key(&51), "fresh probationary entries keep >=20% window");
+    assert!(ov.contains_key(&9), "newest promoted entry stays protected");
+    assert!(!ov.contains_key(&0), "oldest promoted entry overflows protected cap and evicts");
+    assert!(ov.heap_bytes() <= ov_budget);
+
+    // 2. End-to-end TextSystem: paragraphs share STALE_BYTES (no 512 KiB silo thrash!).
+    let mut text = TextSystem::default();
+    let mut scratch = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0);
+    let g = text.generation;
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let (target_entries, old_silo) = (45u64, 512usize << 10); // ~935 KiB > old 512 KiB silo
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    let (target_entries, old_silo) = (8u64, 96usize << 10); // ~166 KiB > old 96 KiB silo
+    for i in 0..target_entries {
+        let s = format!("para {i}\nline two");
+        let mut spec = crate::TextInput::plain(&s, &[], style);
+        spec.by_paragraph = true;
+        let crate::TextLayout::Paragraphs(p) =
+            scratch.layout_text(&spec, true, 1.0, Some(240.0), parley::Alignment::Start, None)
+        else {
+            unreachable!();
+        };
+        text.paragraphs.insert(i + 1, Entry::new(p, g, 500, 0));
+    }
+    drop(scratch);
+    text.end_commit();
+    text.end_commit();
+    assert_eq!(
+        text.paragraphs.len(),
+        target_entries as usize,
+        "paragraphs must share STALE_BYTES instead of thrashing at old silo cap",
+    );
+    assert!(
+        text.paragraphs.heap_bytes() > old_silo && text.paragraphs.heap_bytes() <= STALE_BYTES,
+        "paragraphs heap {} must exceed old silo {old_silo} while staying <= STALE_BYTES ({STALE_BYTES})",
+        text.paragraphs.heap_bytes(),
+    );
 }
