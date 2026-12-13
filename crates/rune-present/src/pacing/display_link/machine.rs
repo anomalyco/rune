@@ -254,10 +254,11 @@ pub fn step_urgent(state: &mut UrgentAdmission, event: UrgentEvent) -> Effects<U
 /// Minimum display refresh rate (Hz) expected to deliver ProMotion high-refresh cadence
 /// (`119.0 Hz` covers 120 Hz ProMotion and 119.88 Hz 2x NTSC panels while excluding 60/75/90/100 Hz).
 pub const PROMOTION_WATCHDOG_MIN_SCREEN_HZ: f64 = 119.0;
-/// `CADisplayLink` tick period threshold (`>= 15 ms`, i.e. `<= 66.7 Hz`) classified as degraded
-/// when expecting 120 Hz ProMotion.
+/// Measured inter-callback period threshold (`>= 15 ms`, i.e. `<= 66.7 Hz`) classified as
+/// degraded when expecting 120 Hz ProMotion (even if nominal `CADisplayLink.duration` still
+/// reports `8.33 ms`).
 pub const PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS: u64 = 15_000_000;
-/// `CADisplayLink` tick period threshold (`< 11 ms`, i.e. `> 90.9 Hz`) classified as healthy
+/// Measured inter-callback period threshold (`< 11 ms`, i.e. `> 90.9 Hz`) classified as healthy
 /// ProMotion cadence that resets both consecutive degraded ticks and display-epoch rebuild budget.
 pub const PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS: u64 = 11_000_000;
 /// Consecutive degraded ticks required before requesting a `CADisplayLink` rebuild
@@ -299,9 +300,10 @@ pub enum PromotionWatchdog {
 /// Inputs to [`step_promotion_watchdog`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PromotionWatchdogEvent {
-    /// One `CADisplayLink` tick observed on the main thread.
+    /// One `CADisplayLink` callback interval measured on the main thread (`actual_period_ns` is
+    /// the measured inter-callback delta, not nominal `CADisplayLink.duration`).
     Tick {
-        ca_period_ns: u64,
+        actual_period_ns: u64,
         now_ns: u64,
         link_state: LinkState,
         focused: bool,
@@ -334,7 +336,7 @@ pub fn step_promotion_watchdog(
             PromotionWatchdogEffect::None
         }
         PromotionWatchdogEvent::Tick {
-            ca_period_ns,
+            actual_period_ns,
             now_ns,
             link_state,
             focused,
@@ -343,11 +345,11 @@ pub fn step_promotion_watchdog(
             has_active_cap,
             screen_max_hz,
         } => {
-            if ca_period_ns == 0 {
+            if actual_period_ns == 0 {
                 return PromotionWatchdogEffect::None;
             }
             if link_state == LinkState::Active
-                && ca_period_ns < PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS
+                && actual_period_ns < PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS
             {
                 *state = PromotionWatchdog::Idle;
                 return PromotionWatchdogEffect::None;
@@ -359,7 +361,7 @@ pub fn step_promotion_watchdog(
                 && !has_active_cap
                 && screen_max_hz
                     .is_some_and(|hz| hz.is_finite() && hz >= PROMOTION_WATCHDOG_MIN_SCREEN_HZ);
-            if !eligible || ca_period_ns < PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS {
+            if !eligible || actual_period_ns < PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS {
                 if let PromotionWatchdog::Observing {
                     rebuilds_on_display,
                     ..

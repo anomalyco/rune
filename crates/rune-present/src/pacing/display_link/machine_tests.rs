@@ -123,9 +123,9 @@ fn promotion_vote_eligibility_tracks_active_state_only() {
     assert!(LinkState::Active.active());
 }
 
-fn watchdog_tick(ca_period_ns: u64, now_ns: u64) -> PromotionWatchdogEvent {
+fn watchdog_tick(actual_period_ns: u64, now_ns: u64) -> PromotionWatchdogEvent {
     PromotionWatchdogEvent::Tick {
-        ca_period_ns,
+        actual_period_ns,
         now_ns,
         link_state: LinkState::Active,
         focused: true,
@@ -270,7 +270,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
     const P60_NS: u64 = 16_666_667;
     let ineligible_cases = [
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Stopped,
             focused: true,
@@ -280,7 +280,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Coasting { ticks_left: 5 },
             focused: true,
@@ -290,7 +290,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: false,
@@ -300,7 +300,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -310,7 +310,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -320,7 +320,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -330,7 +330,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -340,7 +340,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -350,7 +350,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(120.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -360,7 +360,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(60.0),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -370,7 +370,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: Some(118.9),
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: P60_NS,
+            actual_period_ns: P60_NS,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -380,7 +380,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             screen_max_hz: None,
         },
         PromotionWatchdogEvent::Tick {
-            ca_period_ns: 0,
+            actual_period_ns: 0,
             now_ns: 1_000_000_000,
             link_state: LinkState::Active,
             focused: true,
@@ -412,7 +412,7 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
         step_promotion_watchdog(
             &mut wd,
             PromotionWatchdogEvent::Tick {
-                ca_period_ns: P60_NS,
+                actual_period_ns: P60_NS,
                 now_ns: 2_000_000_000,
                 link_state: LinkState::Active,
                 focused: false,
@@ -431,4 +431,51 @@ fn promotion_watchdog_ignores_throttled_unfocused_capped_inactive_and_sub_119hz_
             rebuilds_on_display: 1,
         },
     );
+}
+
+#[test]
+fn promotion_watchdog_triggers_on_degraded_actual_cadence_even_when_nominal_duration_is_120hz() {
+    const P60_NS: u64 = 16_666_667;
+    let nominal_120 = Duration::from_nanos(1_000_000_000 / 120);
+    let mut core = super::super::DisplayLinkCore::new(nominal_120);
+    let _ = core.start();
+    core.set_focused(true);
+    let now_inst = rune_core::time::now();
+    // Nominal hardware period still reports 120 Hz (~8.33 ms), matching macOS ProMotion wedges
+    // where `CADisplayLink.duration` stays 8.33 ms while callbacks arrive at 16.67 ms (60 Hz).
+    assert!(core.hw_period().as_nanos() < u128::from(PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS));
+
+    let mut wd = PromotionWatchdog::Idle;
+    let mut now_ns = 1_000_000_000u64;
+    for _ in 1..PROMOTION_WATCHDOG_DEGRADED_TICKS {
+        let effect = step_promotion_watchdog(
+            &mut wd,
+            PromotionWatchdogEvent::Tick {
+                actual_period_ns: P60_NS,
+                now_ns,
+                link_state: core.state(),
+                focused: core.focused(),
+                capped: core.capped(),
+                thermal: core.thermal(),
+                has_active_cap: core.cap_period_at(now_inst).is_some(),
+                screen_max_hz: Some(120.0),
+            },
+        );
+        assert_eq!(effect, PromotionWatchdogEffect::None);
+        now_ns += P60_NS;
+    }
+    let effect = step_promotion_watchdog(
+        &mut wd,
+        PromotionWatchdogEvent::Tick {
+            actual_period_ns: P60_NS,
+            now_ns,
+            link_state: core.state(),
+            focused: core.focused(),
+            capped: core.capped(),
+            thermal: core.thermal(),
+            has_active_cap: core.cap_period_at(now_inst).is_some(),
+            screen_max_hz: Some(120.0),
+        },
+    );
+    assert_eq!(effect, PromotionWatchdogEffect::RebuildLink);
 }

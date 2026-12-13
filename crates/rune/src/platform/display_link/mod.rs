@@ -65,9 +65,14 @@ pub(crate) struct DisplayLink {
     /// Saved rollback for the most recent `next_frame_with_retry` claim so an unchanged quiet
     /// `DisplayTick` can release the vsync slot without advancing `last_target` or losing the tick.
     last_claim: Option<(ClaimRollback, Option<(u64, u64)>)>,
+    /// True only once the host explicitly configures/updates window focus (`with_focused` or
+    /// `set_focused`), keeping unfocused non-activating overlays out of watchdog rebuilds.
+    focus_tracked: bool,
     watchdog: PromotionWatchdog,
     watchdog_origin: Instant,
-    last_watchdog_seq: u64,
+    /// Previous `(callback_seq, target_or_fired_secs)` sample used to measure actual inter-callback
+    /// cadence; cleared on pause, stop, detach, and rebuild so resume gaps are never counted.
+    prev_watchdog_tick: Option<(u64, f64)>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -202,9 +207,10 @@ impl DisplayLink {
             screen_max_hz: None,
             last_power_check: None,
             last_claim: None,
+            focus_tracked: false,
             watchdog: PromotionWatchdog::Idle,
             watchdog_origin: crate::time::now(),
-            last_watchdog_seq: 0,
+            prev_watchdog_tick: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -233,11 +239,13 @@ impl DisplayLink {
             backend.detach();
         }
         self.callback.reset();
+        self.prev_watchdog_tick = None;
         self.wake_signal.set_hw_running(false);
     }
 
     fn reset_core_for_rebuild(&mut self) {
         self.last_claim = None;
+        self.prev_watchdog_tick = None;
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
@@ -288,7 +296,7 @@ impl DisplayLink {
         if reset_watchdog {
             self.reset_watchdog();
         }
-        self.last_watchdog_seq = 0;
+        self.prev_watchdog_tick = None;
         let _ = self.wake_signal.take_stale();
         let was_active = self.core.paced();
         let mut create_restart = None;
@@ -420,12 +428,14 @@ impl DisplayLink {
     }
 
     pub(crate) fn with_focused(mut self, focused: bool) -> Self {
+        self.focus_tracked = true;
         self.core.set_focused(focused);
         self
     }
 
     pub(crate) fn set_focused(&mut self, focused: bool) {
-        let was_focused = self.core.focused();
+        let was_focused = self.focus_tracked && self.core.focused();
+        self.focus_tracked = true;
         self.core.set_focused(focused);
         let now = crate::time::now();
         if focused {

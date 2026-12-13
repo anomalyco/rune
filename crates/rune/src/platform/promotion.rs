@@ -106,6 +106,35 @@ pub(crate) fn ca_period_ns(timestamp: f64, target_timestamp: f64, duration: f64)
     u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
 }
 
+/// Measures the average inter-callback period in nanoseconds between two `CACurrentMediaTime`
+/// timestamps (`targetTimestamp` or callback fire time) across `callbacks` `CADisplayLink`
+/// invocations (`>= 1`).
+///
+/// Dividing by `callbacks` prevents main-thread coalescing (for example, 2 healthy 120 Hz ticks
+/// coalesced during a 16 ms render) from masquerading as a 60 Hz wedge, while catching
+/// `NSDisplayLink1` wedging at 60 Hz even when nominal `CADisplayLink.duration` still reports
+/// `8.33 ms` (`120 Hz`).
+pub(crate) fn ca_actual_period_ns(
+    prev_secs: f64,
+    curr_secs: f64,
+    callbacks: u64,
+) -> Option<u64> {
+    if callbacks == 0
+        || !prev_secs.is_finite()
+        || !curr_secs.is_finite()
+        || prev_secs <= 0.0
+        || curr_secs <= prev_secs
+    {
+        return None;
+    }
+    let delta = (curr_secs - prev_secs) / callbacks as f64;
+    if !delta.is_finite() || delta <= 0.0 || delta > 1.0 {
+        return None;
+    }
+    let period = Duration::try_from_secs_f64(delta).ok()?;
+    u64::try_from(period.as_nanos()).ok().filter(|&ns| ns > 0)
+}
+
 /// Resolves the upcoming presentation timestamp in `CACurrentMediaTime` seconds (`CFTimeInterval`)
 /// from a `CADisplayLink` callback, preferring `target_timestamp`, falling back to
 /// `timestamp + duration`, and finally `media_now + fallback_period_ns`.
