@@ -8,9 +8,11 @@
 //! screen readers never starve). Pure `GROWTH | REVEAL` streaming and back-to-back unprompted
 //! background/poll commits (`CommitWhy::POLL | CommitWhy::RETAINED` without `CommitWhy::INPUT`
 //! or layout reset) are paced to [`SYNC_INTERVAL`] (80 ms, adaptive up to
-//! [`MAX_ADAPTIVE_INTERVAL`]). Urgent semantic changes (activation, held announcement, live-text
-//! edit, focus/proxy-focus move, modal/`a11y_modal` toggle, live-region update, focused input
-//! edit, caret-browse selection, `Tx::announce`) always flush immediately (0 ms).
+//! [`MAX_ADAPTIVE_INTERVAL`]). Urgent semantic changes (activation, held announcement, discrete
+//! semantic user input commits with `CommitWhy::INPUT`, live-text edit, focus/proxy-focus move,
+//! modal/`a11y_modal` toggle, live-region update, focused input edit, caret-browse selection,
+//! `Tx::announce`) always flush immediately (0 ms), while geometry-only drag/hover input commits
+//! stay deferred during active motion.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use std::time::Duration;

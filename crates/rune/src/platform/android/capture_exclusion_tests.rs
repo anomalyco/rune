@@ -88,15 +88,16 @@ fn initial_exclude_from_capture_applies_before_first_frame_and_defaults_false() 
     spec_stack.set_initial(vec![plain_spec("vault").exclude_from_capture(true).into()]);
     assert!(spec_stack.exclude_from_capture());
 
-    // on_created calling WindowHandle::set_exclude_from_capture(true) applies on startup pump.
+    // on_created calling WindowHandle::set_exclude_from_capture(true) applies during set_initial's
+    // startup pump before the first frame.
     let (mut created_stack, _) = make_stack();
     let spec = plain_spec("created").on_created(|handle| handle.set_exclude_from_capture(true));
     created_stack.set_initial(vec![spec.into()]);
-    assert!(created_stack.pump());
     assert!(
         created_stack.exclude_from_capture(),
         "WindowHandle::set_exclude_from_capture(true) in on_created must apply before first frame",
     );
+    assert!(!created_stack.pump());
 }
 
 #[test]
@@ -357,8 +358,8 @@ fn kotlin_and_jni_bridge_wire_flag_secure_and_surface_view_set_secure() {
 
     // Rust JNI bridge resolves setExcludeFromCapture(Z)V and syncs in native_init + dispatch_with_target.
     assert!(
-        jni_src.contains("get_method(c\"setExcludeFromCapture\", c\"(Z)V\")"),
-        "host/jni.rs must bind RuneView.setExcludeFromCapture(Z)V",
+        host_mod_src.contains("get_method(c\"setExcludeFromCapture\", c\"(Z)V\")"),
+        "host/mod.rs must bind RuneView.setExcludeFromCapture(Z)V",
     );
     assert!(
         jni_src.contains("host.take_exclude_from_capture_sync(env)"),

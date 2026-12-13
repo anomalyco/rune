@@ -723,7 +723,7 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
             .child(
                 el().key("tag-btn")
                     .role("button")
-                    .label(format!("Tag {}", s.tag))
+                    .label(format!("Tag {} ({})", s.tag, s.clicks))
                     .size(120.0, 30.0)
                     .focusable(true)
                     .on_press(|s: &mut MotionApp| s.clicks += 1),
@@ -829,6 +829,30 @@ fn spring_live_size_and_window_motion_pace_non_urgent_commits_while_keeping_urge
         "non-urgent commit during active spring animation must stay deferred"
     );
     assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+
+    // 2b. User pointer input (CommitWhy::INPUT) during active spring animation flushes at 0 ms,
+    //     while the next geometry-only spring tick stays deferred in State::Defer.
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 2);
+    assert!(rt.core().a11y_motion_active());
+    assert!(crate::a11y::tree::dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    let t_input = t0 + Duration::from_millis(20);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_input).is_some(),
+        "CommitWhy::INPUT button press must flush at 0 ms during active spring animation"
+    );
+    assert_eq!(throttle, State::Defer { cap_due: t_input + MOTION_MAX_DEFER });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().a11y_motion_active());
+    assert!(!crate::a11y::tree::dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_input + Duration::from_millis(2))
+            .is_none(),
+        "geometry-only spring tick after CommitWhy::INPUT must remain deferred"
+    );
 
     // 3. Urgent accessibility events flush at 0 ms even during active spring animation:
     //    focus move, editable-field typing & caret/selection move, live-text update, live-region

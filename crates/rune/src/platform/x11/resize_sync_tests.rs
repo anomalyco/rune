@@ -301,7 +301,7 @@ fn vendored_winit_x11_resize_sync_wiring_and_patch_parity() {
     // Rune's X11 present paths (GPU window, CPU-first Linux window, X11 overlay) must ack right
     // after presenting.
     for path in [
-        "crates/rune/src/window/host/render.rs",
+        "crates/rune/src/window/host/render/submit.rs",
         "crates/rune/src/window/linux/cpu_frame.rs",
         "crates/rune/src/overlay/frame.rs",
     ] {
@@ -414,11 +414,12 @@ fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
         "prepare_surface_for_acquire must reconcile pending X11 resizes when live geometry reverted",
     );
 
-    let frame_rs = read("crates/rune/src/window/host/draw/frame.rs");
+    let quiet_rs = read("crates/rune/src/window/host/draw/quiet.rs");
     assert!(
-        frame_rs.contains("l.has_pending_surface_resize()"),
-        "WindowFrame::is_unchanged must refuse to skip while an X11 resize is staged",
+        quiet_rs.contains("l.has_pending_surface_resize()"),
+        "WindowFrame::check_unchanged must refuse to skip while an X11 resize is staged",
     );
+    let frame_rs = read("crates/rune/src/window/host/draw/frame.rs");
     assert!(
         frame_rs.contains("self.prepare_surface_for_acquire()"),
         "WindowFrame::acquire must call prepare_surface_for_acquire before acquiring a drawable",
