@@ -40,18 +40,24 @@ impl Renderer {
 
     /// Builds what this frame's backdrop blur records need, batches independent sibling blurs
     /// within each pass, packs their pyramid tiles, and writes their dynamic uniforms.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_backdrop_blur(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         instances: &[Instance],
         (vw, vh): (u32, u32),
+        byte_source: bool,
+        unsubmitted_flush: bool,
     ) {
+        self.layers.encode_tracker.prune_finished();
         if let Some(b) = &mut self.backdrop_blur {
             b.records.clear();
             b.batches.clear();
             b.batch_members.clear();
             b.batch_regions.clear();
+            b.prepared_prefix_sig = None;
+            b.prev_unsubmitted_flush = unsubmitted_flush;
         }
         let any = vw > 0
             && vh > 0
@@ -130,6 +136,8 @@ impl Renderer {
                 ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
             });
         let Some(blur) = &mut self.backdrop_blur else { return };
+        blur.prev_unsubmitted_flush = unsubmitted_flush;
+        blur.prepared_prefix_sig = None;
         if !blur.white_uploaded {
             staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
             blur.white_uploaded = true;
@@ -253,6 +261,10 @@ impl Renderer {
         blur.inputs = inputs;
         blur.surface_positions = surface_positions;
         staging.write_buffer(&blur.uniforms, 0, &blur.levels);
+        let prefix_sig = self.compute_backdrop_prefix_sig(instances, (vw, vh), byte_source);
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.prepared_prefix_sig = prefix_sig;
+        }
     }
 
     /// Draws the backdrop blur record at `at`: if its batch has not been encoded in this pass yet,
@@ -312,18 +324,29 @@ impl Renderer {
             (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));
         }
         if x1 <= x0 || y1 <= y0 { return; }
+        let mut reuse_cached = false;
         if let Some(epoch) = pass.cached_blur_epoch() {
-            if target.is_some() || !blur.record_matches_pyramid(record, format, epoch) {
+            if target.is_none() && blur.record_matches_pyramid(record, format, epoch) {
+                reuse_cached = true;
+            } else if !pass.is_owned() {
                 if crate::gpu_log_enabled() {
                     log_draw_epoch_mismatch(at, format, target.is_some(), epoch, blur);
                 }
                 return;
             }
-        } else if pass.blur_batch() != Some(record.batch) {
+        }
+        if !reuse_cached && pass.blur_batch() != Some(record.batch) {
             let batch_end = blur.batches[record.batch as usize].end as usize;
             let start = record.batch_pos as usize;
             let members = &blur.batch_members[start..batch_end];
             let regions = &blur.batch_regions[start..batch_end];
+            let clear_bits = if target.is_none() { pass.root_clear_bits() } else { None };
+            let prefix_sig = if target.is_none() && clear_bits.is_some() {
+                blur.prepared_prefix_sig
+            } else {
+                None
+            };
+            let ctx = self.live_descriptor_ctx();
             let mut encoded = false;
             if pass
                 .split_raw(
@@ -334,7 +357,16 @@ impl Renderer {
                     target.is_some(),
                     Some(regions),
                     |encoder, backdrop| {
-                        encoded = blur.encode_batch(encoder, backdrop.format, target.is_some(), members);
+                        encoded = blur.encode_batch(
+                            encoder,
+                            &self.layers.encode_tracker,
+                            backdrop.format,
+                            target.is_some(),
+                            members,
+                            clear_bits,
+                            prefix_sig,
+                            ctx,
+                        );
                     },
                 )
                 .is_none()

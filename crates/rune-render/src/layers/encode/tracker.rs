@@ -121,7 +121,7 @@ impl TargetEncodeSync {
     }
 
     #[inline]
-    pub(in crate::layers) fn on_record(&self, seq: u64) {
+    pub(crate) fn on_record(&self, seq: u64) {
         self.unsubmitted.fetch_add(1, Ordering::AcqRel);
         self.confirmed_seq.store(0, Ordering::Release);
         self.latest_seq.store(seq, Ordering::Release);

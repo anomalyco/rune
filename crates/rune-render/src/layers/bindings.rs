@@ -148,6 +148,18 @@ impl PageBindings {
         &self.image_versions
     }
 
+    /// Monotonic content version for image atlas `page` (`0` when absent/unbound).
+    #[inline]
+    pub fn image_content_version(&self, page: usize) -> u64 {
+        self.image_content_versions.get(page).copied().unwrap_or(0)
+    }
+
+    /// Monotonic bind/structural version for image atlas `page` (`0` when absent/unbound).
+    #[inline]
+    pub fn image_bind_version(&self, page: usize) -> u64 {
+        self.image_versions.get(page).copied().unwrap_or(0)
+    }
+
     /// Whether `tag` (`ElementShaderTexture::content_tag`) has actually been uploaded to GPU
     /// atlas `page`. Returns `false` for reused or newly placed slots before `upload_images`.
     #[inline]

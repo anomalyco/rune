@@ -370,6 +370,24 @@ impl Renderer {
         DescriptorCtx::from_renderer(self, staging)
     }
 
+    /// Lock-free descriptor validity context sampled from `&self` during draw/encode.
+    #[inline]
+    pub(crate) fn live_descriptor_ctx(&self) -> DescriptorCtx {
+        let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+        match &self.host_hooks {
+            Some(hooks) => DescriptorCtx {
+                lost_gen,
+                error_gen: hooks.error_gen(),
+                device_lost: hooks.is_lost(),
+            },
+            None => DescriptorCtx {
+                lost_gen,
+                error_gen: 0,
+                device_lost: true,
+            },
+        }
+    }
+
     /// Builds and stages the composite quad descriptor for layer `index` (`Cached` or `Render`).
     #[inline]
     pub fn write_layer_quad(
