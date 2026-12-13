@@ -7,6 +7,7 @@ use crate::canvas::model::Kind;
 
 fn node_piece(key: &str, at: [f32; 2], size: [f32; 2]) -> Piece {
     Piece {
+        route: None,
         far: None,
         key: key.to_owned(),
         kind: Some(Kind::Node),
@@ -134,4 +135,40 @@ fn a_detour_keeps_its_dashes_on_their_side_of_the_cut_and_its_heads_on_the_ports
     assert_eq!(point(4), [150.0, 5.0]);
     assert_eq!(point(5), [10.0, 5.0]);
     assert_eq!(point(6), [40.0, 35.0]);
+}
+
+#[test]
+fn dashed_turn_keeps_both_heads_and_the_chip_in_paint_order() {
+    use super::turn::{Pose, Presenter};
+
+    let layout = |dir: &str| {
+        let src = format!("flowchart {dir}\n  A <-.->|go| B\n");
+        let scene = crate::scene(&src, &crate::DiagramStyle::neutral(true), None).unwrap();
+        let part = |key: &str| scene.pieces.iter().find(|p| p.key == key).unwrap();
+        let edge = part("e:A>B");
+        let nodes = [part("n:A"), part("n:B")];
+        let frames = nodes.map(|p| [p.at[0] - edge.at[0], p.at[1] - edge.at[1], p.size[0], p.size[1]]);
+        let i = scene.label_keys.iter().position(|(key, _)| key == "e:A>B.t0").unwrap();
+        let l = &scene.labels[i];
+        let tag = [l.at[0] - edge.at[0] - 1.0, l.at[1] - edge.at[1], l.size[0] + 2.0, l.size[1]];
+        let (p, pose) = Presenter::new(edge, nodes, frames, Some(tag)).unwrap();
+        (p, pose, edge.shape.clone(), frames, tag)
+    };
+    let (_, a, _, _, _) = layout("LR");
+    let (p, b, shape, mut frames, tag) = layout("TD");
+    // The two ports and chip have moved independently of the destination diagram.
+    frames[0][0] -= 50.0;
+    frames[1][0] += 50.0;
+    let mut out = Shape::new();
+    assert!(p.draw(&Pose::mix(&a, &b, 0.5), &shape, &mut out, frames, 1.0, Some((tag, tag))));
+    let (dashes, heads) = out.ops.split_at(out.ops.len() - 3);
+    assert!(dashes.len() >= 4);
+    assert!(dashes.iter().all(|op| matches!(op, Op::Stroke { cap: LineCap::Butt, .. })));
+    let [Op::Fill { points: end, .. }, Op::Fill { points: start, .. }, chip] = heads else { panic!("lost heads") };
+    for (tip, [x, y, w, h]) in [(end[0], frames[1]), (start[0], frames[0])] {
+        assert!((x..=x + w).contains(&tip[0]) && (y..=y + h).contains(&tip[1]));
+    }
+    let Op::Fill { points, .. } = chip else { panic!("lost label") };
+    assert!(points.iter().all(|p| p[0] >= tag[0] - 5.0 && p[0] <= tag[0] + tag[2] + 5.0));
+    assert_all_points_finite(&out);
 }

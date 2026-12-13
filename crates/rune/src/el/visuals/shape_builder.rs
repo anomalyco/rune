@@ -116,21 +116,79 @@ impl std::fmt::Debug for ShapeBuilder {
     }
 }
 
+/// A keyed shape's two poses. Only the in-flight source survives a rebuild.
+/// Progress and velocity belong to the scene's ordinary spring track.
+pub(crate) trait ShapeMorph: std::any::Any {
+    fn spring(&self) -> crate::Spring;
+    fn active(&self) -> bool;
+    fn sample(&self, t: Option<f32>) -> bool;
+    /// None: same goal; Some: initial progress and velocity multiplier for a new goal.
+    fn retarget(&self, old: &dyn ShapeMorph, t: f32) -> Option<(f32, f32)>;
+}
+
+struct Morph<T, const N: usize> {
+    goal: Rc<T>,
+    from: RefCell<Option<Rc<T>>>,
+    mix: fn(&T, &T, f32) -> T,
+    progress: Cell<f32>,
+    spring: crate::Spring,
+}
+
+impl<T: 'static + PartialEq, const N: usize> ShapeMorph for Morph<T, N> {
+    fn spring(&self) -> crate::Spring { self.spring }
+
+    fn active(&self) -> bool { self.from.borrow().is_some() }
+
+    fn sample(&self, t: Option<f32>) -> bool {
+        // A bouncing spring may pass through 1 before it settles.
+        let landed = t.is_none() && self.from.borrow_mut().take().is_some();
+        let progress = t.unwrap_or(1.0);
+        self.progress.replace(progress) != progress || landed
+    }
+
+    fn retarget(&self, old: &dyn ShapeMorph, t: f32) -> Option<(f32, f32)> {
+        let Some(old) = (old as &dyn std::any::Any).downcast_ref::<Self>() else {
+            return Some((1.0, 0.0));
+        };
+        if std::ptr::eq(self, old) { return None; }
+        let from = old.from.borrow();
+        if self.goal == old.goal {
+            self.from.replace(from.clone());
+            return None;
+        }
+        // A reversal traverses exactly the same curve backwards, including its velocity.
+        if from.as_ref() == Some(&self.goal) {
+            self.from.replace(Some(old.goal.clone()));
+            return Some((1.0 - t, -1.0));
+        }
+        let start = match from.as_ref() {
+            Some(a) => Rc::new((old.mix)(a, &old.goal, t)),
+            None => old.goal.clone(),
+        };
+        self.from.replace(Some(start));
+        Some((0.0, 0.0))
+    }
+}
+
 /// Erase the anchor count at the runtime boundary; keep the frames inline and typed
 /// inside each link. Sampling a frame does not allocate.
 pub(crate) trait ShapeLink {
-    fn update(&self, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>);
+    fn morph(&self) -> Option<&dyn ShapeMorph>;
+    fn update(&self, t: Option<f32>, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>);
     fn retained_bytes(&self) -> usize;
 }
 
 struct Anchors<const N: usize> {
+    morph: Option<Rc<dyn ShapeMorph>>,
     keys: [String; N],
     frames: Rc<Cell<Option<[[f32; 4]; N]>>>,
     rev: Rc<Cell<u64>>,
 }
 
 impl<const N: usize> ShapeLink for Anchors<N> {
-    fn update(&self, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>) {
+    fn morph(&self) -> Option<&dyn ShapeMorph> { self.morph.as_deref() }
+
+    fn update(&self, t: Option<f32>, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>) {
         let mut sample = || {
             let mut rects = [[0.0; 4]; N];
             for (rect, key) in rects.iter_mut().zip(&self.keys) {
@@ -139,7 +197,8 @@ impl<const N: usize> ShapeLink for Anchors<N> {
             Some(rects)
         };
         let frames = sample();
-        if self.frames.replace(frames) != frames {
+        let moving = self.morph().is_some_and(|m| m.active() && m.sample(t));
+        if self.frames.replace(frames) != frames || moving {
             self.rev.set(self.rev.get().wrapping_add(1));
         }
     }
@@ -155,12 +214,39 @@ impl ShapeBuilder {
         keys: [String; N],
         build: impl Fn(Option<[[f32; 4]; N]>, Shape) -> Shape + 'static,
     ) -> Self {
+        Self::linked(keys, None, build)
+    }
+
+    fn linked<const N: usize>(
+        keys: [String; N],
+        morph: Option<Rc<dyn ShapeMorph>>,
+        build: impl Fn(Option<[[f32; 4]; N]>, Shape) -> Shape + 'static,
+    ) -> Self {
         let rev = Rc::new(Cell::new(0));
         let frames = Rc::new(Cell::new(None));
         let sample = frames.clone();
         let mut out = Self::new_rev(rev.clone(), move |_, _, shape| build(sample.get(), shape));
-        out.link = Some(Box::new(Anchors { keys, frames, rev }));
+        out.link = Some(Box::new(Anchors { keys, frames, rev, morph }));
         out
+    }
+
+    pub(crate) fn between_morph<const N: usize, T: 'static + PartialEq>(
+        keys: [String; N],
+        goal: T,
+        spring: crate::Spring,
+        mix: fn(&T, &T, f32) -> T,
+        build: impl Fn(Option<[[f32; 4]; N]>, &T, Shape) -> Shape + 'static,
+    ) -> Self {
+        let pose = Rc::new(Morph::<T, N> {
+            goal: Rc::new(goal), from: RefCell::new(None), mix, progress: Cell::new(1.0), spring,
+        });
+        Self::linked(keys, Some(pose.clone()), move |frames, shape| {
+            let from = pose.from.borrow();
+            match from.as_ref() {
+                None => build(frames, &pose.goal, shape),
+                Some(a) => build(frames, &mix(a, &pose.goal, pose.progress.get()), shape),
+            }
+        })
     }
 
     fn from_source(source: ShapeSource) -> Self {

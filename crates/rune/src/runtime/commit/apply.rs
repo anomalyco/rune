@@ -297,6 +297,9 @@ impl RuntimeCore {
             let enters_at_once = cut_for_enter || hidden_snap || instant_child_enter;
             let reflow = nodes[i].vis.reflow_motion && !tx.commit.lands() && !first
                 && !concealing && !hidden_snap && !self.reduced_motion && !nodes[i].instant_changes();
+            let turn = nodes[i].vis.reflow_turn.as_deref().filter(|axes| {
+                reflow && old.and_then(|o| self.tree.nodes[o].vis.reflow_turn.as_deref()).is_some_and(|prev| prev != *axes)
+            }).copied();
             let lands = instant || nodes[i].instant_changes() || hidden_snap;
             let layout_instant = lands || row_like || tx.relayout || is_virtual
                 || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
@@ -404,9 +407,10 @@ impl RuntimeCore {
                     LayoutAnim::INSTANT
                 } else if reflow && !tx.relayout && !follows_window {
                     let anim = frame_motion.unwrap_or(anim_l);
-                    // A growing card's visible bottom already follows the growth
-                    // track. Don't let a second spring chase its hidden height.
-                    if nodes[i].vis.growth_card.is_some() && old.is_some_and(|o| {
+                    if let Some([[x, y], _]) = turn {
+                        LayoutAnim::axes(x, y)
+                    // A growing card's visible bottom follows the growth track.
+                    } else if nodes[i].vis.growth_card.is_some() && old.is_some_and(|o| {
                         self.paint.drawn.get(o).is_some_and(|r| r[3] <= scene_rect.h * self.paint.drawn_scale_at(o) + 0.5)
                     }) {
                         LayoutAnim::axes(anim, Anim::INSTANT)
@@ -563,6 +567,9 @@ impl RuntimeCore {
             if old.is_some_and(|o| !self.tree.nodes[o].is_moved_stub() && self.tree.nodes[o].vis.origin != nodes[i].vis.origin) { exits::cancel_origin_springs(&mut self.scene, id); }
             let rest_base_quiet = (lands && !riding) || hidden_snap || !was_present || was_exiting;
             let transform_quiet = rest_base_quiet && (!reflow || !was_present || was_exiting);
+            if nodes[i].vis.cold.get().is_some_and(|c| c.shape_builder.is_some()) {
+                self.retarget_shape(&nodes[i], old, transform_quiet);
+            }
             let rest_quiet = rest_base_quiet || self.reduced_motion;
             let shift = nodes[i].vis.offset;
             if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
@@ -598,7 +605,11 @@ impl RuntimeCore {
                         if slid.is_empty() { slid.resize(nodes.len(), false); }
                         slid[i] = true;
                     }
-                    self.scene.animate(id, prop::OFFSET, to, nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
+                    if let Some([_, axes]) = turn {
+                        self.scene.animate_offset_axes(id, to, axes);
+                    } else {
+                        self.scene.animate(id, prop::OFFSET, to, nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
+                    }
                 } else if reorder_jump != 0.0 {
                     self.slide_reordered(id, reorder_jump, to, anim_l);
                     if slid.is_empty() { slid.resize(nodes.len(), false); }

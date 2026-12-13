@@ -1,0 +1,1 @@
+- Streaming Mermaid connectors slide around node outlines when a diagram turns to fit. Arrowheads, shafts and label gaps follow the same spring, including when the turn reverses.

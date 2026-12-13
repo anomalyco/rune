@@ -62,6 +62,7 @@ fn sample_scene() -> Scene {
         },
     );
     Scene {
+        turned: false,
         title: Some("Flow Title".to_owned()),
         title_size: Some([84.5, 20.0]),
         size: [120.0, 64.0],
@@ -69,6 +70,7 @@ fn sample_scene() -> Scene {
         scale: 0.75,
         pieces: vec![
             Piece {
+                route: None,
                 far: None,
                 key: "n:A".to_owned(),
                 kind: Some(Kind::Node),
@@ -78,6 +80,7 @@ fn sample_scene() -> Scene {
                 analytic: false,
             },
             Piece {
+                route: None,
                 far: None,
                 key: "n:B".to_owned(),
                 kind: Some(Kind::Frame),

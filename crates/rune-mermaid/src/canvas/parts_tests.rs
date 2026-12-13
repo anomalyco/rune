@@ -354,3 +354,80 @@ fn labelled_connector_draws_across_the_gap_only_after_the_near_run() {
     }
     assert!(saw_partial && reached_end);
 }
+
+/// The first labelled edge changes from eleven painted line segments to two.
+/// Check the submitted instances, including every frame of interrupted turns.
+#[test]
+fn painted_port_slides_at_120_hz() {
+    fn green(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+        let mut paint = DiagramStyle::neutral(true);
+        paint.max_width = if s.1 { 320.0 } else { 920.0 };
+        paint.line = rune::Color::srgb(0x00ff00);
+        col().key("stack").w_full().growth(rune::GrowthSpec::default())
+            .child(col().key("reply").w_full().streaming(true)
+                .children(render_streaming(&s.0, &paint, Hover::Off, paint.text)))
+    }
+
+    let mut rt = Runtime::new((LOOP.to_owned(), false), green, (960.0, 900.0), Env::new(true, 1.0));
+    let (mut mix, mut velocity, mut goal) = (0.0, 0.0, 0.0);
+    let spring = rune::Spring::new(0.24, 0.0);
+    for k in 0..=255 {
+        if let Some(narrow) = match k { 1 | 151 | 164 => Some(true), 76 | 157 | 173 => Some(false), _ => None } {
+            goal = if narrow { 1.0 } else { 0.0 };
+            rt.update(|s, tx| { tx.instant(); s.1 = narrow; });
+        } else if k == 5 || k == 161 {
+            // Equivalent rerenders must not restart the in-flight spring.
+            rt.update(|s, tx| { tx.instant(); s.0.push('\n'); });
+        }
+        let dt = if k == 0 { 0.0 } else { 1.0 / 120.0 };
+        rt.frame(dt);
+        (mix, velocity) = spring.sample(mix, velocity, goal, dt as f32);
+        let mut green = rt.instances.iter().filter(|i| i.fill[1] > 0.9 && i.fill[0] < 0.1);
+        let mut lines = Vec::new();
+        let head = green.find(|i| {
+            if i.params[1] == rune::render::KIND_SEGMENT { lines.push(i.radii); }
+            i.params[1] == rune::render::KIND_TRIANGLE
+        }).unwrap();
+        let tip = [head.radii[0], head.radii[1]];
+        let pts = [tip, [head.radii[2], head.radii[3]], [head.uv[0], head.uv[1]]];
+        let rect = |key| find(&rt, key).unwrap().rect;
+        let [x, y, w, h] = rect("n:B");
+        let [l, t, width, height] = rect("e:A>B.t0");
+        let [ex, ey, ew, eh] = rect("e:A>B");
+        let shaft = *lines.last().unwrap();
+
+        // An independent quarter perimeter: left midpoint, circular corner, top midpoint.
+        let radius = crate::style::FLOWCHART_RECT_RADIUS;
+        let inset = 1.5 + radius;
+        let side = h * 0.5 - inset;
+        let arc = radius * std::f32::consts::FRAC_PI_2;
+        let travel = mix * (side + arc + w * 0.5 - inset);
+        let angle = (travel - side).clamp(0.0, arc) / radius;
+        let px = x + inset - radius * angle.cos() + (travel - side - arc).max(0.0);
+        let py = y + h * 0.5 - travel.min(side) - radius * angle.sin();
+        let error = |p: [f32; 2], a: f32, b: f32| {
+            let miss = (p[0] - a).hypot(p[1] - b);
+            assert!(miss <= 0.5, "frame {k}: {p:?} vs [{a}, {b}], residual {miss}");
+        };
+        error(tip, px, py);
+        let (sin, cos) = (mix * std::f32::consts::FRAC_PI_2).sin_cos();
+        error([(pts[1][0] + pts[2][0]) * 0.5, (pts[1][1] + pts[2][1]) * 0.5], px - 8.5 * cos, py - 8.5 * sin);
+        error([shaft[2], shaft[3]], px - 4.9 * cos, py - 4.9 * sin);
+
+        let along = (shaft[2] - shaft[0]) * cos + (shaft[3] - shaft[1]) * sin;
+        let across = (shaft[3] - shaft[1]) * cos - (shaft[2] - shaft[0]) * sin;
+        assert!(along > 0.0 && across.abs() < 0.5, "frame {k}: shaft missed its tangent");
+
+        let mut breaks = lines.windows(2).filter(|pair| (pair[0][2] - pair[1][0]).hypot(pair[0][3] - pair[1][1]) > 0.01);
+        let cut = breaks.next().expect("missing label gap");
+        assert!(breaks.next().is_none(), "frame {k}: broken shaft");
+        let dx = (mix - 0.5).max(0.0) * (width + 10.0);
+        let dy = mix.min(0.5) * (height + 6.0);
+        error([cut[0][2], cut[0][3]], l - 5.0 + dx, t + height * 0.5 - dy);
+        error([cut[1][0], cut[1][1]], l + width + 5.0 - dx, t + height * 0.5 + dy);
+        for [u, v] in pts.into_iter().chain(lines.iter().flat_map(|&[a,b,c,d]| [[a,b], [c,d]])) {
+            assert!((ex..=ex + ew).contains(&u) && (ey..=ey + eh).contains(&v), "frame {k}: culled ink");
+            assert!(u <= l || u >= l + width || v <= t || v >= t + height, "frame {k}: ink covers text");
+        }
+    }
+}

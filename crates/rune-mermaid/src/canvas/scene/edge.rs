@@ -5,6 +5,8 @@ use rune::{El, Shape, shape::Op};
 
 use super::Piece;
 
+mod turn;
+
 fn strip_turned(key: &str) -> (&str, bool) {
     if let Some(base) = key.strip_suffix("|v") {
         return (base, true);
@@ -18,7 +20,7 @@ fn strip_turned(key: &str) -> (&str, bool) {
     (key, false)
 }
 
-fn resolve_ends<'a>(edge_key: &str, nodes: &HashMap<&str, &'a Piece>) -> Option<[&'a Piece; 2]> {
+pub(super) fn resolve_ends<'a>(edge_key: &str, nodes: &HashMap<&str, &'a Piece>) -> Option<[&'a Piece; 2]> {
     // Names::new gives parallel edges a `~N` suffix, Canvas::part_key adds `|v` on turned
     // horizontal flowcharts, and pieces() adds `~N` to extra runs. Prefer a literal destination
     // id before stripping trailing numeric `~N` suffixes so a node id containing `~` still resolves.
@@ -64,28 +66,76 @@ pub(super) fn linked(
     let ports = [from, to].map(|n| [
         n.at[0] - edge.at[0], n.at[1] - edge.at[1], n.size[0], n.size[1],
     ]);
+    let text = label.zip(edge.far.clone()).map(|(tag, far)| {
+        // One point of slack on both sides, as in Scene::diagram_el.
+        ([tag.at[0] - edge.at[0] - 1.0, tag.at[1] - edge.at[1], tag.size[0] + 2.0, tag.size[1]], far)
+    });
+    let keys = [from.key.clone(), to.key.clone()];
+    let presenter = turn::Presenter::new(edge, [from, to], ports, text.as_ref().map(|t| t.0));
+    // The canvas must include either corner of each node and the full detour,
+    // even when the label is already in its new lane but the nodes are not.
+    let (el, origin) = if presenter.is_some() {
+        let mut lo = [0.0_f32; 2];
+        let mut hi = edge.size;
+        for i in 0..2 {
+            let mid = |p: Rect| p[i] + p[i + 2] * 0.5;
+            let lane = text.as_ref().map_or(0.0, |(tag, _)| {
+                (mid(*tag) - (mid(ports[0]) + mid(ports[1])) * 0.5).abs()
+            });
+            for p in ports {
+                lo[i] = lo[i].min(p[i] - 12.0);
+                hi[i] = hi[i].max(p[i] + p[i + 2] + 12.0);
+            }
+            lo[i] -= lane;
+            hi[i] += lane;
+        }
+        // The sibling frames already subtract the canvas origin. Rounding the
+        // opposite translation again would move all the ink on a reversal.
+        let canvas = el.pixel_snap(false)
+            .offset((edge.at[0] + lo[0]) * scale, (edge.at[1] + lo[1]) * scale)
+            .size((hi[0] - lo[0]) * scale, (hi[1] - lo[1]) * scale);
+        (canvas, lo)
+    } else {
+        (el, [0.0; 2])
+    };
     let mut shape = edge.shape.clone();
     shape.view_box = None;
-    let keys = [from.key.clone(), to.key.clone()];
-    let Some((tag, far)) = label.zip(edge.far.clone()) else {
-        return el.shape_between(keys, move |frames, mut out| {
-            out.clone_from(&shape);
-            let frames = frames.unwrap_or_else(|| ports.map(|r| r.map(|v| v * scale)));
-            project(&mut out.ops, ports, frames);
+    let fallback = move |[x, y, w, h]: Rect| [(x - origin[0]) * scale, (y - origin[1]) * scale, w * scale, h * scale];
+    let Some((text, far)) = text else {
+        return bind(el, keys, presenter, move |frames, pose, mut out| {
+            let frames = frames.unwrap_or_else(|| ports.map(fallback));
+            let fit = frames[1][3] / ports[1][3].max(1e-5);
+            if !pose.is_some_and(|(p, s)| p.draw(s, &shape, &mut out, frames, fit, None)) {
+                out.clone_from(&shape);
+                project(&mut out.ops, ports, frames);
+            }
             out
         });
     };
-    // Same one-point slack on each side as the text in Scene::diagram_el.
-    let text = [tag.at[0] - edge.at[0] - 1.0, tag.at[1] - edge.at[1], tag.size[0] + 2.0, tag.size[1]];
     let [a, b] = keys;
-    let keys = [a, b, format!("{}.t0", edge.key)];
     let targets = [ports[0], ports[1], text];
-    el.shape_between(keys, move |frames, mut out| {
-        out.clone_from(&shape);
-        let frames = frames.unwrap_or_else(|| targets.map(|r| r.map(|v| v * scale)));
-        project_route(&mut out.ops, targets, frames, far.clone());
+    bind(el, [a, b, format!("{}.t0", edge.key)], presenter, move |frames, pose, mut out| {
+        let frames = frames.unwrap_or_else(|| targets.map(fallback));
+        let [a, b, label] = frames;
+        let fit = label[2] / text[2];
+        if !pose.is_some_and(|(p, s)| p.draw(s, &shape, &mut out, [a, b], fit, Some((text, label)))) {
+            out.clone_from(&shape);
+            project_route(&mut out.ops, targets, frames, far.clone());
+        }
         out
     })
+}
+
+fn bind<const N: usize>(
+    el: El,
+    keys: [String; N],
+    presenter: Option<(turn::Presenter, turn::Pose)>,
+    draw: impl Fn(Option<[Rect; N]>, Option<(&turn::Presenter, &turn::Pose)>, Shape) -> Shape + 'static,
+) -> El {
+    match presenter {
+        Some((p, goal)) => el.shape_between_morph(keys, goal, super::FIT, turn::Pose::mix, move |f, s, o| draw(f, Some((&p, s)), o)),
+        None => el.shape_between(keys, move |f, o| draw(f, None, o)),
+    }
 }
 
 fn project_route(ops: &mut [Op], [from, to, tag]: [Rect; 3], [a, b, label]: [Rect; 3], far: std::ops::Range<usize>) {

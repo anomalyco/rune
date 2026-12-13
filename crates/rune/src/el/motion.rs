@@ -307,6 +307,14 @@ impl El {
         self.animate_layout().animated_changes().frame_motion(anim)
     }
 
+    /// When these axis pairs change, use them for the next reflow of the frame
+    /// and offset respectively. Ordinary updates keep the fitted spring.
+    #[doc(hidden)]
+    pub fn reflow_turn(mut self, frame: [Spring; 2], offset: [Spring; 2]) -> Self {
+        self.vis.cold_mut().reflow_turn = Some(Box::new([frame, offset]));
+        self
+    }
+
     fn set_motion(&mut self, s: Spring, authored_instant: bool) {
         self.cold_mut().motion = Some(s);
         if authored_instant || self.vis.instant_motion {

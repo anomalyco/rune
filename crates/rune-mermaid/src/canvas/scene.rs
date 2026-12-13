@@ -8,10 +8,7 @@ use crate::DiagramStyle;
 
 mod edge;
 
-fn fitted(e: El, streaming: bool) -> El {
-    const FIT: rune::Spring = rune::Spring::new(0.24, 0.0);
-    if streaming { e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT) } else { e }
-}
+const FIT: rune::Spring = rune::Spring::new(0.24, 0.0);
 
 type Marks<'a> = Option<&'a dyn Fn(&str) -> Vec<TextHighlight>>;
 
@@ -162,14 +159,24 @@ impl Scene {
         // Fit destinations before springing them. Multiplying a springing canvas size by a
         // second, shrinking scale spring makes edges overshoot and reverse between updates.
         let scale = self.scale;
+        // A straight interpolation puts the label over both ports halfway through
+        // a right-angle turn. Open the new ranks before closing the old ones.
+        let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
+            .filter(|p| streaming && p.kind == Some(Kind::Node))
+            .map(|p| (p.key.as_str(), p)).collect();
+        let open = rune::Spring::new(0.14, 0.0);
+        let close = rune::Spring::new(0.40, 0.0);
+        let rank = if self.turned { [close, open] } else { [open, close] };
+        let fitted = |e: El, frame| {
+            if !streaming { return e; }
+            let e = e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT);
+            if nodes.is_empty() { e } else { e.reflow_turn(frame, rank) }
+        };
         let mut body = el()
             .key("fit")
             .absolute(0.0, 0.0)
             .size(self.size[0], self.size[1])
             .transition(Transition::none());
-        let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
-            .filter(|p| streaming && p.kind == Some(Kind::Node))
-            .map(|p| (p.key.as_str(), p)).collect();
         let tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
             .filter(|((_, kind), _)| streaming && *kind == Some(Kind::Edge))
             .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, label)))
@@ -183,7 +190,7 @@ impl Scene {
             if streaming && p.kind == Some(Kind::Node) {
                 piece = piece.paint_order(1);
             }
-            body = body.child(fitted(piece, streaming).a11y_hidden());
+            body = body.child(fitted(piece, rank).a11y_hidden());
         }
         let label = |l: &Label, color: Color| {
             // A point of slack so rounding never breaks a measured line.
@@ -202,9 +209,20 @@ impl Scene {
         // Labels and hover groups are placed by offset, as pieces are ([`Piece::el`]).
         for (l, (key, kind)) in self.labels.iter().zip(&self.label_keys) {
             let (enter, delay) = kind.map_or((Transition::opacity(), 0.0), |k| k.label_enter());
+            // A bypass runs across ranks. Carry its cross-axis displacement on
+            // the lane spring, separately from the rank position, so parallel
+            // labels don't collapse onto each other as the diagram turns.
+            let mut lane = [0.0; 2];
+            if streaming && *kind == Some(Kind::Edge)
+                && let Some([a, b]) = key.strip_suffix(".t0").and_then(|k| edge::resolve_ends(k, &nodes))
+            {
+                let i = usize::from(!self.turned);
+                let mid = |n: &Piece| n.at[i] + n.size[i] * 0.5;
+                lane[i] = l.at[i] + l.size[i] * 0.5 - (mid(a) + mid(b)) * 0.5;
+            }
             let mut t = marked(label(l, l.color), key, marks)
-                .absolute(0.0, 0.0)
-                .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
+                .absolute(lane[0] * scale, lane[1] * scale)
+                .offset((l.at[0] - 1.0 - lane[0]) * scale, (l.at[1] - lane[1]) * scale)
                 .origin(0.0, 0.0)
                 .scale(scale)
                 .key(key.clone())
@@ -232,7 +250,7 @@ impl Scene {
                 }
                 t = t.paint_order(1);
             }
-            body = body.child(fitted(t, streaming));
+            body = body.child(fitted(t, [rank[1], rank[0]]));
         }
         // Over the labels, so a lit label's backing covers the one it lights. Unlit until
         // hovered, so they never animate in and their drawing moves at once. One a streaming

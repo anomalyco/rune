@@ -8,7 +8,7 @@ use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
     MAX_LABELS, MAX_OPS, MAX_PATH_COMMANDS, MAX_PIECES, MAX_POINTS_PER_OP, MAX_STEADY_LAYOUTS,
     MAX_STEADY_NODES, MAX_STEADY_RANK, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS,
-    MAX_WIRE_BYTES, SceneWireResponse, StyleRequest, WIRE_MAGIC, WIRE_MAGIC_V2, WireError,
+    MAX_WIRE_BYTES, SceneWireResponse, StyleRequest, WIRE_MAGIC, WIRE_MAGIC_V2, WIRE_MAGIC_V3, WireError,
 };
 use crate::canvas::model::{Code, Hover, Kind, Label, LabelKey, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
@@ -28,7 +28,7 @@ impl<'a> Reader<'a> {
         if bytes.len() < 5 {
             return Err(WireError::Truncated);
         }
-        if bytes[..4] != WIRE_MAGIC && !(expected_kind == KIND_SCENE_RES && bytes[..4] == WIRE_MAGIC_V2) {
+        if bytes[..4] != WIRE_MAGIC && !(expected_kind == KIND_SCENE_RES && (bytes[..4] == WIRE_MAGIC_V2 || bytes[..4] == WIRE_MAGIC_V3)) {
             return Err(WireError::BadMagic);
         }
         if bytes[4] != expected_kind {
@@ -417,6 +417,7 @@ impl<'a> Reader<'a> {
         let lit = self.read_color()?;
         let pill = self.read_color()?;
         let ops_offset = self.read_pt()?;
+        let turned = self.bytes.starts_with(&WIRE_MAGIC_V3) && self.read_bool()?;
 
         let mut total_ops = 0usize;
         let mut total_pts = 0usize;
@@ -431,7 +432,7 @@ impl<'a> Reader<'a> {
             let psize = self.read_size()?;
             let analytic = self.read_bool()?;
             let shape = self.read_shape(&mut total_ops, &mut total_pts, &mut total_cmds)?;
-            let far = if self.bytes.starts_with(&WIRE_MAGIC_V2) && kind == Some(Kind::Edge) && self.read_bool()? {
+            let far = if !self.bytes.starts_with(&WIRE_MAGIC) && kind == Some(Kind::Edge) && self.read_bool()? {
                 let end_cap = shape.ops.len().checked_sub(1).ok_or(WireError::InvalidLabelIndex)?;
                 let start = self.read_count(end_cap)?;
                 let end = self.read_count(end_cap)?;
@@ -440,7 +441,22 @@ impl<'a> Reader<'a> {
             } else {
                 None
             };
+            let route = if self.bytes.starts_with(&WIRE_MAGIC_V3) && kind == Some(Kind::Edge) && self.read_bool()? {
+                let start = self.read_count(shape.ops.len())?;
+                let end = self.read_count(shape.ops.len())?;
+                if start > end || far.as_ref().is_some_and(|r| r.start > start || r.end != end) {
+                    return Err(WireError::InvalidLabelIndex);
+                }
+                Some(crate::canvas::model::RouteInk {
+                    tips: [(self.read_pt()?, self.read_pt()?), (self.read_pt()?, self.read_pt()?)],
+                    end_head: start..end,
+                    joins: [self.read_pt()?, self.read_pt()?, self.read_pt()?, self.read_pt()?],
+                }.into())
+            } else {
+                None
+            };
             pieces.push(Piece {
+                route,
                 far,
                 key,
                 kind,
@@ -568,6 +584,7 @@ impl<'a> Reader<'a> {
         }
 
         Ok(Scene {
+            turned,
             title,
             title_size,
             size,
