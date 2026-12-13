@@ -10,6 +10,15 @@ impl Renderer {
         }
     }
 
+    /// Whether root-pass occlusion culling may skip a `Kind::BackdropBlur` at `at`.
+    #[inline]
+    pub(crate) fn root_blur_occluded(&self, at: u32, cull_root_blurs: bool) -> bool {
+        cull_root_blurs
+            && !self.layer_has_shader(None)
+            && self.layer_blend(None) != Blend::PlusLighter
+            && self.uploads.occlusion.is_occluded_within(at, self.count)
+    }
+
     pub fn has_backdrop_blur(&self) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
     }
@@ -49,6 +58,7 @@ impl Renderer {
         (vw, vh): (u32, u32),
         byte_source: bool,
         unsubmitted_flush: bool,
+        cull_root_blurs: bool,
     ) {
         self.layers.encode_tracker.prune_finished();
         if let Some(b) = &mut self.backdrop_blur {
@@ -63,16 +73,21 @@ impl Renderer {
             && vh > 0
             && self.effects.iter().any(|(at, i)| {
                 i.kind() == Some(Kind::BackdropBlur)
-                    && self.effect_target(*at).is_some()
+                    && self.effect_target(*at).is_some_and(|(target, _)| {
+                        !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
+                    })
                     && plan_region(i, (vw, vh)).is_some()
             });
         if !any {
-            if let Some(blur) = &mut self.backdrop_blur
-                && blur.pyramid.is_some()
-                && blur.pyramid_retention.step(pass::BackdropRetentionEvent::Unused)
-                    == pass::BackdropRetentionEffect::Release
-            {
-                blur.drop_pyramid();
+            if let Some(blur) = &mut self.backdrop_blur {
+                if blur.pyramid.is_some()
+                    && blur.pyramid_retention.step(pass::BackdropRetentionEvent::Unused)
+                        == pass::BackdropRetentionEffect::Release
+                {
+                    blur.drop_pyramid();
+                } else {
+                    blur.sync_cpu_gauge();
+                }
             }
             return;
         }
@@ -84,6 +99,7 @@ impl Renderer {
         for (at, i) in &self.effects {
             if i.kind() != Some(Kind::BackdropBlur) { continue; }
             let Some((target, _)) = self.effect_target(*at) else { continue };
+            if target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
             let Some(plan) = plan_region(i, (vw, vh)) else { continue };
             let batchable = match target {
                 None => true,
@@ -152,6 +168,7 @@ impl Renderer {
         if inputs.is_empty() {
             blur.inputs = inputs;
             blur.surface_positions = surface_positions;
+            blur.sync_cpu_gauge();
             return;
         }
         let groups = plan::plan_batches(
@@ -179,6 +196,7 @@ impl Renderer {
         let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
             blur.inputs = inputs;
             blur.surface_positions = surface_positions;
+            blur.sync_cpu_gauge();
             return;
         };
         blur.records.resize(
@@ -271,13 +289,15 @@ impl Renderer {
         if let Some(blur) = &mut self.backdrop_blur {
             blur.prepared_prefix_sig = prefix_sig;
             blur.prepared_image_gen = image_gen;
+            blur.sync_cpu_gauge();
         }
     }
 
     /// Draws the backdrop blur record at `at`: if its batch has not been encoded in this pass yet,
     /// splits the pass once to copy and blur the remaining members of its batch, then composites
     /// this record inside its rounded rect and clip. Draws nothing (the element shows only its
-    /// fill) when the pass can't be split or the record wasn't prepared.
+    /// fill) when the pass can't be split, the record is fully occluded in this pass, or the record
+    /// wasn't prepared.
     pub fn draw_backdrop_blur(
         &self,
         pass: &mut ActivePass<'_, '_>,
@@ -285,7 +305,15 @@ impl Renderer {
         at: u32,
         instance: &Instance,
         target: Option<usize>,
+        cull_end: u32,
     ) {
+        if target.is_none()
+            && !self.layer_has_shader(None)
+            && self.layer_blend(None) != Blend::PlusLighter
+            && self.uploads.occlusion.is_occluded_within(at, cull_end)
+        {
+            return;
+        }
         let Some(blur) = &self.backdrop_blur else {
             if crate::gpu_log_enabled()
                 && self.effect_target(at).is_some()

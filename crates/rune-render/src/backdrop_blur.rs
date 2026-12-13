@@ -21,6 +21,11 @@ pub use plan::{LayerStep, Plan, level_scissor, plan_region};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use plan::{levels, pyramid_target_size, target_capacity};
 
+/// Rust-heap breakdown gauge tracking CPU-side [`BackdropBlur`] vectors (records, batches,
+/// packed inputs, uniform staging bytes, and filter scratch).
+pub static BACKDROP_BLUR_CPU_GAUGE: procwatch::Gauge =
+    procwatch::Gauge::heap("rune.render.backdrop_blur_cpu");
+
 /// Initial uniform-slot capacity for backdrop blurs in a frame. Frames with more blurred
 /// elements grow the buffer so every blurred element blurs, matching CSS `backdrop-filter`.
 pub const MAX_BACKDROP_BLURS: usize = 4;
@@ -182,7 +187,7 @@ pub struct Pyramid {
     /// Backing multi-mip textures kept so `wasm32` destroys them immediately when rebuilt/dropped.
     pub _down_texture: rune_staging::OwnedTexture,
     pub _up_texture: rune_staging::OwnedTexture,
-    /// Frozen at build: `MIPS` views per chain, so each is one exact-size allocation.
+    /// Frozen at build: `MIPS` down views and `(MIPS - 1).max(1)` up views.
     pub down: Box<[wgpu::TextureView]>,
     pub up: Box<[wgpu::TextureView]>,
     /// The down pass into level m + 1 reads level m.
@@ -231,6 +236,7 @@ pub struct BackdropBlur {
     pub prev_unsubmitted_flush: bool,
     /// Lazily allocated colour-matrix composite pipelines and uniforms (none on plain blurs).
     pub filter: Option<filter::BackdropFilterGpu>,
+    pub cpu_gauge: procwatch::Lease,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_passes: std::sync::atomic::AtomicU64,
 }
@@ -289,6 +295,7 @@ impl BackdropBlur {
             prepared_image_gen: 0,
             prev_unsubmitted_flush: false,
             filter: None,
+            cpu_gauge: procwatch::Lease::empty(&BACKDROP_BLUR_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
         }
@@ -335,6 +342,7 @@ impl BackdropBlur {
         self.prepared_prefix_sig = None;
         self.prepared_image_gen = 0;
         self.prev_unsubmitted_flush = false;
+        self.sync_cpu_gauge();
     }
 
     /// Drops the cached source bind group for `format` when its pooled backdrop texture is freed,
@@ -385,7 +393,36 @@ impl BackdropBlur {
     /// drops; the next blurred frame makes them again.
     pub fn give_back(&mut self) {
         self.drop_pyramid();
-        self.first.clear();
+        self.first = Vec::new();
+        self.sync_cpu_gauge();
+    }
+
+    /// Estimated retained Rust-heap capacity of CPU-side vectors on this `BackdropBlur`.
+    pub fn cpu_heap_bytes(&self) -> usize {
+        let filter_bytes = self.filter.as_ref().map_or(0, |f| {
+            f.composites.capacity()
+                * std::mem::size_of::<(wgpu::TextureFormat, filter::FilterPipelines)>()
+                + f.scratch.capacity()
+        });
+        self.warmed.composites.capacity()
+            * std::mem::size_of::<(wgpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)>()
+            + self.first.capacity() * std::mem::size_of::<(wgpu::TextureFormat, wgpu::BindGroup)>()
+            + self.records.capacity() * std::mem::size_of::<Record>()
+            + self.batches.capacity() * std::mem::size_of::<Batch>()
+            + self.batch_members.capacity() * std::mem::size_of::<u32>()
+            + self.batch_regions.capacity() * std::mem::size_of::<[f32; 4]>()
+            + self.inputs.capacity() * std::mem::size_of::<plan::PreparedInput>()
+            + self.surface_positions.capacity() * std::mem::size_of::<u32>()
+            + self.levels.capacity()
+            + filter_bytes
+    }
+
+    /// Syncs the `rune.render.backdrop_blur_cpu` heap lease when `procwatch::gauges_enabled()`.
+    pub fn sync_cpu_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = self.cpu_heap_bytes();
+            self.cpu_gauge.set(bytes);
+        }
     }
 
     /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
@@ -405,7 +442,9 @@ impl BackdropBlur {
     fn gpu_parts(&self) -> (u64, u32, u64, u64, u32) {
         let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
         let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
-            (super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp).saturating_mul(2), 2)
+            let down = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp);
+            let up = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.up.len() as u32, 1, bpp);
+            (down.saturating_add(up), 2)
         });
         let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
         (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size().saturating_add(filter_bytes), filter_allocs)
@@ -481,8 +520,7 @@ impl BackdropBlur {
     #[cold]
     #[inline(never)]
     fn rebuild_pyramid_cold(&mut self, device: &wgpu::Device, size: [u32; 2]) {
-        let mips = MIPS;
-        let chain = |label| {
+        let chain = |label, mips: u32| {
             let t = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -498,7 +536,10 @@ impl BackdropBlur {
                 .collect::<Box<[_]>>();
             (t, views)
         };
-        let ((_down_texture, down), (_up_texture, up)) = (chain("backdrop blur down"), chain("backdrop blur up"));
+        let ((_down_texture, down), (_up_texture, up)) = (
+            chain("backdrop blur down", MIPS),
+            chain("backdrop blur up", (MIPS - 1).max(1)),
+        );
         let m = down.len();
         let down_binds = (1..m).map(|k| self.level_bind(device, &down[k - 1], &self.dummy)).collect();
         let up_binds = (0..m.saturating_sub(1))

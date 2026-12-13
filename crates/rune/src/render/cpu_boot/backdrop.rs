@@ -7,7 +7,7 @@
 
 use std::sync::Mutex;
 
-use super::raster::{Exec, f16};
+use super::raster::{Exec, f16_bits_to_f32x4, f32x4_to_f16_bits};
 use super::shade::{Clip, sd_rounded};
 use crate::render::Instance;
 use crate::render::backdrop_blur::level_scissor;
@@ -26,19 +26,22 @@ pub(super) fn bounds(i: &Instance, viewport: (u32, u32)) -> [i32; 4] {
     [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
 }
 
-/// Maximum retained backing capacity per individual blur buffer (`cache` or pyramid `Level`):
-/// keeps normal modal/panel blurs zero-alloc while preventing oversized full-screen blurs from
-/// pinning tens of MiB across active frames or hidden surfaces.
-const MAX_RETAINED_BLUR_BUF_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RETAINED_BLUR_TEXELS: usize =
-    MAX_RETAINED_BLUR_BUF_BYTES / std::mem::size_of::<[f32; 4]>();
+/// Rust-heap breakdown gauge tracking retained CPU backdrop-blur pyramid and axis scratch.
+pub(crate) static CPU_BLUR_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.cpu_blur");
 
-/// A level: `w × h` texels of premultiplied RGBA, as `Rgba16Float` keeps them.
+/// Maximum retained backing capacity per individual packed `Rgba16Float` pyramid `Level` (`1 MiB`,
+/// `131,072` `[u16; 4]` texels): keeps normal modal/panel blurs zero-alloc while releasing
+/// oversized full-panel intermediates immediately at `end_frame()`.
+const MAX_RETAINED_BLUR_BUF_BYTES: usize = 1024 * 1024;
+const MAX_RETAINED_BLUR_TEXELS: usize =
+    MAX_RETAINED_BLUR_BUF_BYTES / std::mem::size_of::<[u16; 4]>();
+
+/// A level: `w × h` texels of premultiplied RGBA packed as IEEE-754 binary16 (`8 B/texel`).
 #[derive(Default)]
 struct Level {
     w: u32,
     h: u32,
-    px: Vec<[f32; 4]>,
+    px: Vec<[u16; 4]>,
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
@@ -53,7 +56,7 @@ impl Level {
         self.h = h;
         let len = (w as usize).saturating_mul(h as usize);
         self.px.clear();
-        self.px.resize(len, [0.0; 4]);
+        self.px.resize(len, [0; 4]);
         self.peak_px = self.peak_px.max(len);
     }
 
@@ -82,14 +85,18 @@ impl Level {
         }
     }
 
-    #[cfg(test)]
     fn retained_bytes(&self) -> usize {
-        self.px.capacity() * std::mem::size_of::<[f32; 4]>()
+        self.px.capacity() * std::mem::size_of::<[u16; 4]>()
+    }
+
+    #[inline]
+    fn texel(&self, x: u32, y: u32) -> [f32; 4] {
+        f16_bits_to_f32x4(self.px[(y * self.w + x) as usize])
     }
 
     /// A linear-filtered sample at `uv`, clamped to the edge, as the pyramid's sampler takes it.
     fn sample(&self, uv: [f32; 2]) -> [f32; 4] {
-        bilinear(uv, self.w, self.h, |x, y| self.px[(y * self.w + x) as usize])
+        bilinear(uv, self.w, self.h, |x, y| self.texel(x, y))
     }
 }
 
@@ -129,7 +136,7 @@ fn bilinear(uv: [f32; 2], w: u32, h: u32, texel: impl Fn(u32, u32) -> [f32; 4]) 
 
 /// Runs `row(y, texels)` for rows `y0..y1` of `out`, in disjoint horizontal bands on `exec`'s
 /// threads.
-fn rows(exec: &dyn Exec, out: &mut Level, y0: u32, y1: u32, row: &(dyn Fn(u32, &mut [[f32; 4]]) + Sync)) {
+fn rows(exec: &dyn Exec, out: &mut Level, y0: u32, y1: u32, row: &(dyn Fn(u32, &mut [[u16; 4]]) + Sync)) {
     if y1 <= y0 || out.w == 0 { return; }
     let w = out.w as usize;
     let slice = &mut out.px[y0 as usize * w..y1 as usize * w];
@@ -166,17 +173,19 @@ pub(super) struct Blurred {
     place: [f32; 4],
 }
 
-/// One retained backdrop-blur output slot in [`BlurScratch`].
+/// Single O(1) retained backdrop-blur output slot in [`BlurScratch`], tagged with the instance
+/// index whose phase it serves.
 #[derive(Default)]
 pub(super) struct BlurredSlot {
     valid: bool,
+    instance: u32,
     blurred: Blurred,
 }
 
 impl BlurredSlot {
     #[inline]
-    pub(super) fn get(&self) -> Option<&Blurred> {
-        self.valid.then_some(&self.blurred)
+    pub(super) fn valid_for(&self, instance: u32) -> Option<&Blurred> {
+        (self.valid && self.instance == instance).then_some(&self.blurred)
     }
 }
 
@@ -215,7 +224,6 @@ impl UpAxes {
         self.peak_ys = 0;
     }
 
-    #[cfg(test)]
     fn retained_bytes(&self) -> usize {
         (self.xs.capacity() + self.ys.capacity()) * std::mem::size_of::<([Axis; 3], Axis)>()
     }
@@ -261,8 +269,8 @@ fn run_up_pass(
     axes.peak_ys = axes.peak_ys.max(axes.ys.len());
     let xs = &axes.xs;
     let ys = &axes.ys;
-    let coarse_texel = |x: u32, y: u32| src.px[(y * src.w + x) as usize];
-    let fine_texel = |x: u32, y: u32| fine.px[(y * fine.w + x) as usize];
+    let coarse_texel = |x: u32, y: u32| src.texel(x, y);
+    let fine_texel = |x: u32, y: u32| fine.texel(x, y);
     rows(exec, out, sy0, sy1, &|ty, row| {
         let ay = &ys[(ty - sy0) as usize];
         for (tx, ax) in (sx0..sx1).zip(xs) {
@@ -284,38 +292,27 @@ fn run_up_pass(
             let c = c.map(|v| v / shader_consts::BACKDROP_UP_DIVISOR);
             let f = tap(&ax.1, &ay.1, fine_texel);
             row[tx as usize] =
-                std::array::from_fn(|ch| f16(f[ch] * (1.0 - weight) + c[ch] * weight));
+                f32x4_to_f16_bits(std::array::from_fn(|ch| f[ch] * (1.0 - weight) + c[ch] * weight));
         }
     });
 }
 
-/// Reusable backdrop-blur pyramid, pixel-cache, axis-tap, and output-slot buffers retained on
+/// Reusable O(1) backdrop-blur pyramid, axis-tap, and single output-slot buffers retained on
 /// [`CpuPainter`](super::CpuPainter) across dirty blur frames and released on trim/rest.
-#[derive(Default)]
 pub(super) struct BlurScratch {
-    results: Vec<BlurredSlot>,
-    cache: Vec<[f32; 4]>,
+    current: BlurredSlot,
     down: Vec<Level>,
     up_a: Level,
     up_b: Level,
     down_xs: Vec<[Axis; 5]>,
     down_ys: Vec<[Axis; 5]>,
     up_axes: UpAxes,
+    gauge: procwatch::Lease,
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
     )]
     used_since_trim: bool,
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-        allow(dead_code)
-    )]
-    peak_results: usize,
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
-        allow(dead_code)
-    )]
-    peak_cache: usize,
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
@@ -333,37 +330,56 @@ pub(super) struct BlurScratch {
     peak_down_ys: usize,
 }
 
-impl BlurScratch {
-    /// Marks all retained blur result slots invalid for the start of a new raster call without
-    /// releasing their capacity or marking the scratch active.
-    pub(super) fn begin_frame(&mut self) {
-        for slot in &mut self.results {
-            slot.valid = false;
+impl Default for BlurScratch {
+    fn default() -> Self {
+        Self {
+            current: BlurredSlot::default(),
+            down: Vec::new(),
+            up_a: Level::default(),
+            up_b: Level::default(),
+            down_xs: Vec::new(),
+            down_ys: Vec::new(),
+            up_axes: UpAxes::default(),
+            gauge: procwatch::Lease::empty(&CPU_BLUR_GAUGE),
+            used_since_trim: false,
+            peak_down_levels: 0,
+            peak_down_xs: 0,
+            peak_down_ys: 0,
         }
+    }
+}
+
+impl BlurScratch {
+    /// Marks the retained blur output slot invalid for the start of a new raster call without
+    /// releasing its capacity or marking the scratch active.
+    pub(super) fn begin_frame(&mut self) {
+        self.current.valid = false;
+    }
+
+    /// Invalidates the current output slot when a blur phase has no dirty tiles to composite.
+    #[inline]
+    pub(super) fn clear_current(&mut self) {
+        self.current.valid = false;
     }
 
     #[inline]
-    pub(super) fn results(&self) -> &[BlurredSlot] {
-        &self.results
+    pub(super) fn current(&self) -> &BlurredSlot {
+        &self.current
     }
 
-    /// Blurs the window's pixels under `rec` into `self.results[slot_idx]`: `window(x, y)` reads
-    /// premultiplied pixel `(x, y)` as the target holds it (including negative wide-gamut and
-    /// `> 1.0` extended-range float channels).
+    /// Blurs the window's pixels under `rec` into the single O(1) slot tagged with `instance`:
+    /// `window(x, y)` reads premultiplied pixel `(x, y)` directly inside the multi-threaded
+    /// downsample pass (zero full-region pixel cache copy).
     pub(super) fn compute(
         &mut self,
-        slot_idx: usize,
+        instance: u32,
         rec: &Record,
         viewport: (u32, u32),
         exec: &dyn Exec,
         window: impl Fn(u32, u32) -> [f32; 4] + Sync,
     ) {
         self.used_since_trim = true;
-        let needed_slots = slot_idx + 1;
-        self.peak_results = self.peak_results.max(needed_slots);
-        if self.results.len() < needed_slots {
-            self.results.resize_with(needed_slots, BlurredSlot::default);
-        }
+        self.current.valid = false;
 
         let [pw, ph] = rec.size;
         let extent = [pw as f32 * 2.0, ph as f32 * 2.0];
@@ -388,26 +404,6 @@ impl BlurScratch {
             rec.origin[0] / v[0],
             rec.origin[1] / v[1],
         ];
-        // The region's pixels as floats, once: the first pass reads each a few dozen times. A
-        // bilinear read at the region's edge reaches one pixel past it.
-        let (cx0, cy0) = (
-            (rec.region[0].floor() as u32).saturating_sub(1),
-            (rec.region[1].floor() as u32).saturating_sub(1),
-        );
-        let (cx1, cy1) = (
-            ((rec.region[2].ceil() as u32) + 1).min(viewport.0),
-            ((rec.region[3].ceil() as u32) + 1).min(viewport.1),
-        );
-        let cw = cx1.saturating_sub(cx0);
-        let ch = cy1.saturating_sub(cy0);
-        self.cache.clear();
-        self.cache.reserve((cw as usize).saturating_mul(ch as usize));
-        for y in cy0..cy1 {
-            for x in cx0..cx1 {
-                self.cache.push(window(x, y));
-            }
-        }
-        self.peak_cache = self.peak_cache.max(self.cache.len());
 
         if rec.levels > 0 {
             let down_count = rec.levels + 1;
@@ -426,7 +422,7 @@ impl BlurScratch {
             let (sx0, sy0, sx1, sy1) = scissor(m);
             if m == 0 {
                 let out = if rec.levels == 0 {
-                    &mut self.results[slot_idx].blurred.up
+                    &mut self.current.blurred.up
                 } else {
                     &mut self.down[0]
                 };
@@ -456,27 +452,18 @@ impl BlurScratch {
                 }));
                 self.peak_down_xs = self.peak_down_xs.max(self.down_xs.len());
                 self.peak_down_ys = self.peak_down_ys.max(self.down_ys.len());
-                let cache = &self.cache;
-                let cached_window = |x: u32, y: u32| {
-                    if x >= cx0 && x < cx1 && y >= cy0 && y < cy1 {
-                        cache[((y - cy0) * cw + (x - cx0)) as usize]
-                    } else {
-                        window(x, y)
-                    }
-                };
                 let xs = &self.down_xs;
                 let ys = &self.down_ys;
                 rows(exec, out, sy0, sy1, &|ty, row| {
                     let ay = &ys[(ty - sy0) as usize];
                     for (tx, ax) in (sx0..sx1).zip(xs) {
-                        row[tx as usize] = down13(|o| {
+                        row[tx as usize] = f32x4_to_f16_bits(down13(|o| {
                             tap(
                                 &ax[(o[0] + 2.0) as usize],
                                 &ay[(o[1] + 2.0) as usize],
-                                cached_window,
+                                &window,
                             )
-                        })
-                        .map(f16);
+                        }));
                     }
                 });
             } else {
@@ -499,23 +486,22 @@ impl BlurScratch {
                 self.peak_down_ys = self.peak_down_ys.max(self.down_ys.len());
                 let xs = &self.down_xs;
                 let ys = &self.down_ys;
-                let texel = |x: u32, y: u32| src.px[(y * src.w + x) as usize];
+                let texel = |x: u32, y: u32| src.texel(x, y);
                 rows(exec, out, sy0, sy1, &|ty, row| {
                     let ay = &ys[(ty - sy0) as usize];
                     for (tx, ax) in (sx0..sx1).zip(xs) {
-                        row[tx as usize] = down13(|o| {
+                        row[tx as usize] = f32x4_to_f16_bits(down13(|o| {
                             tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], texel)
-                        })
-                        .map(f16);
+                        }));
                     }
                 });
             }
         }
 
         if rec.levels == 0 {
-            let slot = &mut self.results[slot_idx];
-            slot.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
-            slot.valid = true;
+            self.current.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
+            self.current.instance = instance;
+            self.current.valid = true;
             self.release_oversized_intermediates();
             return;
         }
@@ -540,7 +526,7 @@ impl BlurScratch {
                 } else {
                     &self.up_b
                 };
-                let out = &mut self.results[slot_idx].blurred.up;
+                let out = &mut self.current.blurred.up;
                 run_up_pass(exec, src, fine, out, &mut self.up_axes, geom);
             } else if !has_coarse {
                 has_coarse = true;
@@ -561,19 +547,15 @@ impl BlurScratch {
                 run_up_pass(exec, &self.up_b, fine, &mut self.up_a, &mut self.up_axes, geom);
             }
         }
-        let slot = &mut self.results[slot_idx];
-        slot.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
-        slot.valid = true;
+        self.current.blurred.place = [rec.origin[0], rec.origin[1], extent[0], extent[1]];
+        self.current.instance = instance;
+        self.current.valid = true;
         self.release_oversized_intermediates();
     }
 
-    /// Drops intermediate blur buffers (`cache`, `down`, `up_a`, `up_b`) whose backing exceeds
+    /// Drops intermediate blur buffers (`down`, `up_a`, `up_b`) whose backing exceeds
     /// [`MAX_RETAINED_BLUR_BUF_BYTES`] immediately after a blur finishes.
     fn release_oversized_intermediates(&mut self) {
-        if self.cache.capacity() > MAX_RETAINED_BLUR_TEXELS {
-            super::clear_and_release(&mut self.cache);
-            self.peak_cache = 0;
-        }
         for lvl in &mut self.down {
             lvl.release_if_oversized();
         }
@@ -581,15 +563,14 @@ impl BlurScratch {
         self.up_b.release_if_oversized();
     }
 
-    /// Finishes a raster call after all blur phases have composited, releasing any output slot
-    /// whose backing exceeds [`MAX_RETAINED_BLUR_BUF_BYTES`].
+    /// Finishes a raster call after all blur phases have composited, releasing the output slot
+    /// when its backing exceeds [`MAX_RETAINED_BLUR_BUF_BYTES`] and syncing `CPU_BLUR_GAUGE`.
     pub(super) fn end_frame(&mut self) {
-        for slot in &mut self.results {
-            if slot.blurred.up.px.capacity() > MAX_RETAINED_BLUR_TEXELS {
-                slot.valid = false;
-                slot.blurred.up.release();
-            }
+        if self.current.blurred.up.px.capacity() > MAX_RETAINED_BLUR_TEXELS {
+            self.current.valid = false;
+            self.current.blurred.up.release();
         }
+        self.sync_gauge();
     }
 
     /// Periodic soft trim during active drawing: drops all blur buffers when no blur ran since
@@ -604,18 +585,8 @@ impl BlurScratch {
             return;
         }
         self.used_since_trim = false;
-        let peak_results = self.peak_results;
-        self.peak_results = 0;
-        self.results.truncate(peak_results);
-        if self.results.capacity() > peak_results.saturating_mul(2) {
-            self.results.shrink_to(peak_results);
-        }
-        for slot in &mut self.results {
-            slot.valid = false;
-            slot.blurred.up.trim_unused();
-        }
-        super::shrink_hysteresis(&mut self.cache, self.peak_cache);
-        self.peak_cache = 0;
+        self.current.valid = false;
+        self.current.blurred.up.trim_unused();
         let peak_down = self.peak_down_levels;
         self.peak_down_levels = 0;
         self.down.truncate(peak_down);
@@ -632,15 +603,13 @@ impl BlurScratch {
         self.peak_down_xs = 0;
         self.peak_down_ys = 0;
         self.up_axes.trim_unused();
+        self.sync_gauge();
     }
 
     /// Releases every retained blur buffer to zero capacity on window rest or buffer forget.
     pub(super) fn release_all(&mut self) {
-        for slot in &mut self.results {
-            slot.blurred.up.release();
-        }
-        super::clear_and_release(&mut self.results);
-        super::clear_and_release(&mut self.cache);
+        self.current.valid = false;
+        self.current.blurred.up.release();
         for lvl in &mut self.down {
             lvl.release();
         }
@@ -651,26 +620,28 @@ impl BlurScratch {
         super::clear_and_release(&mut self.down_ys);
         self.up_axes.release_all();
         self.used_since_trim = false;
-        self.peak_results = 0;
-        self.peak_cache = 0;
         self.peak_down_levels = 0;
         self.peak_down_xs = 0;
         self.peak_down_ys = 0;
+        self.sync_gauge();
     }
 
-    #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
-        let results_px: usize = self.results.iter().map(|s| s.blurred.up.retained_bytes()).sum();
         let down_px: usize = self.down.iter().map(Level::retained_bytes).sum();
-        self.results.capacity() * std::mem::size_of::<BlurredSlot>()
-            + results_px
-            + self.cache.capacity() * std::mem::size_of::<[f32; 4]>()
+        self.current.blurred.up.retained_bytes()
             + self.down.capacity() * std::mem::size_of::<Level>()
             + down_px
             + self.up_a.retained_bytes()
             + self.up_b.retained_bytes()
             + (self.down_xs.capacity() + self.down_ys.capacity()) * std::mem::size_of::<[Axis; 5]>()
             + self.up_axes.retained_bytes()
+    }
+
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = self.retained_bytes();
+            self.gauge.set(bytes);
+        }
     }
 }
 

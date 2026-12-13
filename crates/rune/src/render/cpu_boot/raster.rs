@@ -25,7 +25,9 @@ use segments::{Occluder, Segment, centres, row_segments};
 use surface::Surface;
 
 pub(super) use exec::{Exec, Spawn};
-pub(super) use fp16::{f16, f16x4};
+#[cfg(test)]
+pub(super) use fp16::{f16, f32_to_f16_bits_rtz};
+pub(super) use fp16::{f16_bits_to_f32x4, f16x4, f32x4_to_f16_bits};
 pub(super) use glyph::LCD_MEAN_ENTRIES;
 #[cfg(test)]
 pub(super) use glyph::lcd_mean_exact;
@@ -102,7 +104,7 @@ pub(super) fn run_with_cache(
         };
         let phase_tiles: &[u32] = if phase == 0 { tiles } else { &blur_tiles };
         let next = AtomicUsize::new(0);
-        let done = blur.results();
+        let done = blur.current();
         let sum_span_px = AtomicU64::new(0);
         let sum_shaded_px = AtomicU64::new(0);
         let sum_glyph_px = AtomicU64::new(0);
@@ -209,10 +211,12 @@ pub(super) fn run_with_cache(
             });
             let began = crate::time::now();
             if shown {
-                blur.compute(phase, rec, scene.size, wide, |x, y| {
+                blur.compute(*n, rec, scene.size, wide, |x, y| {
                     let at = y as usize * stride + x as usize * 4;
                     [px[at + 2] as f32 / 255.0, px[at + 1] as f32 / 255.0, px[at] as f32 / 255.0, px[at + 3] as f32 / 255.0]
                 });
+            } else {
+                blur.clear_current();
             }
             report.blur_ns += super::ns(began.elapsed());
         }
@@ -249,8 +253,8 @@ struct Painter<'p, 's> {
     /// Scratch for `segments`, kept between instances.
     breaks: Vec<u32>,
     segs: Vec<Segment>,
-    /// The blurs of the frame's backdrop blur records painted so far, in order.
-    blurred: &'p [backdrop::BlurredSlot],
+    /// The current phase's backdrop blur result (O(1) slot, valid only for its tagged instance).
+    blurred: &'p backdrop::BlurredSlot,
     /// Each turned layer's upright contents, by plan (`turn::prerender`).
     turned: &'p [Option<turn::Turned>],
     /// Retained offscreen bitmaps for `El::cache()` layers (`cache::LayerCache`).
@@ -489,8 +493,7 @@ impl Painter<'_, '_> {
 
     /// A `KIND_BACKDROP_BLUR`'s composite, from the blur painted before it.
     fn backdrop(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
-        let Some(at) = self.bins.blurs.iter().position(|(n, _)| *n == self.n) else { return };
-        let Some(b) = self.blurred.get(at).and_then(backdrop::BlurredSlot::get) else { return };
+        let Some(b) = self.blurred.valid_for(self.n) else { return };
         let filter = (i.params[2] == crate::render::BACKDROP_FILTER_PARAM)
             .then(|| self.scene.backdrop_filter_at(self.n))
             .flatten();

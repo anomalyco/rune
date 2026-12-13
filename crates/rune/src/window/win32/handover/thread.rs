@@ -64,7 +64,7 @@ fn prepare_warp_hwnd(
     vsync: bool,
     frame_latency: u32,
     features: wgpu::Features,
-    latest: &Mutex<Vec<crate::render::Instance>>,
+    latest: &Mutex<super::WarmInstances>,
 ) -> PrepareOutcome {
     let hwnd_instance = Gpu::wgpu_dx12_hwnd_instance();
     let make_surface = |instance: &wgpu::Instance| create_hwnd_surface(instance, hwnd);
@@ -111,15 +111,15 @@ fn prepare_warp_hwnd(
     };
     let effective_srgb = effective_srgb_blend_for_config(&config, srgb);
     let target_format = crate::window::blend_target(config.format, effective_srgb);
-    let instances = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
-    warm_frame(&gpu, &mut renderer, target_format, effective_srgb, (config.width, config.height), &instances);
+    let warmed = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
+    warm_frame_prepared(&gpu, &mut renderer, target_format, effective_srgb, (config.width, config.height), &warmed);
     crate::marks::mark("gpu.window.warmed");
     PrepareOutcome::Ready(Box::new(Prepared { gpu, renderer, surface, config, handover: None }))
 }
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, wide_color_blend: crate::WideColorBlend, vsync: bool, frame_latency: u32, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool, direct_warp_hwnd: bool) -> PrepareOutcome {
+pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, wide_color_blend: crate::WideColorBlend, vsync: bool, frame_latency: u32, features: wgpu::Features, latest: &Mutex<super::WarmInstances>, defer_software: bool, direct_warp_hwnd: bool) -> PrepareOutcome {
     let swapchain_kind = Gpu::dx12_swapchain_kind();
     let env_override = wgpu::Dx12SwapchainKind::from_env();
     let policy = crate::gpu::pick::env_policy();
@@ -240,8 +240,8 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
     };
     let effective_srgb = effective_srgb_blend_for_config(&config, srgb);
     let target_format = crate::window::blend_target(config.format, effective_srgb);
-    let instances = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
-    warm_frame(&gpu, &mut renderer, target_format, effective_srgb, (config.width, config.height), &instances);
+    let warmed = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
+    warm_frame_prepared(&gpu, &mut renderer, target_format, effective_srgb, (config.width, config.height), &warmed);
     crate::marks::mark("gpu.window.warmed");
     PrepareOutcome::Ready(Box::new(Prepared { gpu, renderer, surface, config, handover }))
 }

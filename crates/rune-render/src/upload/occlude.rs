@@ -12,7 +12,7 @@ mod geometry;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use geometry::occluder_opaque_box;
 pub use geometry::{candidate_bounds, occluder_opaque_box_max_area};
-use geometry::{blur_source_reach, find_occluder, insert_occluder, rects_overlap};
+use geometry::{blur_composite_bounds, blur_source_reach, find_occluder, insert_occluder, rects_overlap};
 
 /// Sentinel stored in `Occlusion::occluded_by` when an instance is visible (not occluded).
 pub const VISIBLE: u32 = u32::MAX;
@@ -370,6 +370,13 @@ impl Occlusion {
         self.occluded_by.capacity()
     }
 
+    /// Returns `true` when instance `index` is fully occluded by an opaque rect at painter index
+    /// `< cull_end` in the current pass.
+    #[inline]
+    pub fn is_occluded_within(&self, index: u32, cull_end: u32) -> bool {
+        self.occluded_by.get(index as usize).is_some_and(|&occ| occ < cull_end)
+    }
+
     /// Visits maximal contiguous visible sub-ranges of `span` when drawing a pass that runs
     /// through `cull_end` (exclusive), preserving exact painter order. An instance occluded by
     /// `k >= cull_end` stays visible so partial `draw_range` / `prepare_lists` calls never drop
@@ -474,6 +481,17 @@ impl Occlusion {
             }
             Some(Kind::BackdropBlur) => {
                 if st.occ_len == 0 {
+                    return false;
+                }
+                if let Some(bounds) = blur_composite_bounds(inst)
+                    && let Some(occ_index) =
+                        find_occluder(&st.occluders[..st.occ_len], &st.blurs[..st.blur_len], bounds)
+                {
+                    if self.occluded_by.is_empty() {
+                        self.occluded_by.resize(instances.len(), VISIBLE);
+                    }
+                    self.occluded_by[i] = occ_index;
+                    self.culled_count += 1;
                     return false;
                 }
                 let Some(reach) = blur_source_reach(inst) else {

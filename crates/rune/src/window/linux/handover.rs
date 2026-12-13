@@ -38,7 +38,7 @@ use crate::window::CpuFirst;
 use crate::window::WakeEvent;
 use crate::window::host::Host;
 use crate::window::surface::Win;
-use crate::window::warm_frame::{warm_frame, warm_instances};
+use crate::window::warm_frame::{WarmInstances, warm_frame_prepared, warm_instances};
 
 /// Where a window's frames go. Windows that need the GPU from their first frame (a translucent
 /// window, a second window) are `Gpu` from the start; a visible translucent window whose
@@ -81,7 +81,7 @@ pub(in crate::window) enum GpuJob {
 /// the window's size in device pixels.
 #[derive(Default)]
 pub(in crate::window) struct Latest {
-    pub(super) instances: Vec<Instance>,
+    pub(super) instances: WarmInstances,
     pub(super) size: (u32, u32),
 }
 
@@ -447,7 +447,7 @@ impl Host {
                 (_, true) => wgpu::TextureFormat::Bgra8Unorm,
                 (_, false) => wgpu::TextureFormat::Bgra8UnormSrgb,
             };
-            warm_frame(gpu, renderer, format, srgb, size, &instances);
+            warm_frame_prepared(gpu, renderer, format, srgb, size, &instances);
             crate::marks::mark("gpu.window.warmed");
         };
         let started = crate::render::warm_gpu_then(
