@@ -152,11 +152,15 @@ impl Browser {
             let Some(r) = &mut *running else { return };
             match &mut r.draw {
                 Draw::HandingOver(h) => {
-                    let super::draw::HandingOver { side, seq, state, .. } = &mut **h;
-                    let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
-                    let effects = state.step(seq, HandoverEvent::ChecksSettled {
-                        still_checking: side.renderer.checking_gpu(),
-                    });
+                    let super::draw::HandingOver { side, seq, state, baseline_error_gen, .. } = &mut **h;
+                    let effects = if side.gpu.error_gen() != *baseline_error_gen {
+                        state.step(seq, HandoverEvent::GpuError)
+                    } else {
+                        let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
+                        state.step(seq, HandoverEvent::ChecksSettled {
+                            still_checking: side.renderer.checking_gpu(),
+                        })
+                    };
                     (effects, false)
                 }
                 Draw::Gpu(side) => {
@@ -192,10 +196,14 @@ impl Browser {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
             let Draw::HandingOver(h) = &mut r.draw else { return };
-            let super::draw::HandingOver { side, seq, state, barrier, .. } = &mut **h;
+            let super::draw::HandingOver { side, seq, state, baseline_error_gen, barrier, .. } = &mut **h;
             *barrier = None;
-            let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
-            state.step(seq, HandoverEvent::Built { checking_gpu: side.renderer.checking_gpu() })
+            if side.gpu.error_gen() != *baseline_error_gen {
+                state.step(seq, HandoverEvent::GpuError)
+            } else {
+                let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
+                state.step(seq, HandoverEvent::Built { checking_gpu: side.renderer.checking_gpu() })
+            }
         };
         self.apply_handover_effects(effects);
     }
@@ -244,7 +252,12 @@ impl Browser {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
             let Draw::HandingOver(h) = &mut r.draw else { return };
-            let super::draw::HandingOver { seq, state, .. } = &mut **h;
+            let super::draw::HandingOver { side, seq, state, baseline_error_gen, .. } = &mut **h;
+            let event = if side.gpu.error_gen() != *baseline_error_gen {
+                web_math::handover_machine::HandoverEvent::GpuError
+            } else {
+                event
+            };
             state.step(seq, event)
         };
         self.apply_handover_effects(effects);
@@ -259,6 +272,7 @@ impl Browser {
             match effect {
                 HandoverEffect::RequestRedraw => self.request_primary_redraw(),
                 HandoverEffect::FailTimeout => self.fail_handover_timeout(),
+                HandoverEffect::FailGpuError => self.fail_handover_gpu_error(),
                 HandoverEffect::SyncGpuRenderer
                 | HandoverEffect::PrecheckFeatures
                 | HandoverEffect::DrawGpuFrame
@@ -307,6 +321,40 @@ impl Browser {
         );
     }
 
+    /// Destroys the GPU device and falls back to the CPU canvas when an uncaptured GPU error fires
+    /// during CPU-to-GPU hand-over (preventing a flip onto a broken or blank swapchain).
+    pub(super) fn fail_handover_gpu_error(&mut self) {
+        let outcome = self.fall_back_to_cpu_canvas(
+            None,
+            |_| web_math::draw_mode::WebDrawEvent::HandoverFailed,
+            Some("rune: the GPU reported an error during hand-over; the page draws on the CPU"),
+            Some("web.handover.failed"),
+        );
+        if !matches!(outcome, CpuCanvasFallback::Switched) {
+            return;
+        }
+        let (upgrade_redraw, window_key) = self.running.borrow_mut().as_mut().map_or((false, None), |r| {
+            let upgrade = r.draw.cpu_mut().is_some_and(|cpu| {
+                cpu.set_boot_cap(false);
+                web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
+            });
+            (upgrade, Some(r.window_key.clone()))
+        });
+        if upgrade_redraw {
+            self.request_primary_redraw();
+        }
+        self.cancel_webgpu_recovery();
+        let reason = "uncaptured GPU error during hand-over";
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+            window_key.as_deref(),
+            format!("the page draws on the CPU ({reason})"),
+        );
+        let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, reason);
+    }
+
     fn requested_features(&self) -> wgpu::Features {
         match &self.app {
             Some(app) => app.compositor_features,
@@ -327,9 +375,10 @@ impl Browser {
             .or_else(|| self.app.as_ref().map(|a| a.srgb_blend))
             .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
+        let transparent = self.transparent;
         let (pending, proxy, shared) = (self.pending.clone(), self.proxy.clone(), self.shared.clone());
         wasm_bindgen_futures::spawn_local(async move {
-            let result = gpu::gpu(canvas, features, &shared.quitting, reject_software).await;
+            let result = gpu::gpu(canvas, features, &shared.quitting, reject_software, srgb_blend, transparent).await;
             deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, true).await;
         });
     }
@@ -433,6 +482,7 @@ impl Browser {
             .or_else(|| self.app.as_ref().map(|a| a.srgb_blend))
             .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
+        let transparent = self.transparent;
         let (pending, webgpu_err, proxy, shared) = (
             self.pending.clone(),
             self.webgpu_err.clone(),
@@ -440,7 +490,7 @@ impl Browser {
             self.shared.clone(),
         );
         wasm_bindgen_futures::spawn_local(async move {
-            match gpu::try_webgpu(&canvas, features, reject_software).await {
+            match gpu::try_webgpu(&canvas, features, reject_software, srgb_blend, transparent).await {
                 Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, pending, proxy, shared, true).await,
                 Err(err) => {
                     if shared.quitting.load(Ordering::Acquire) { return; }

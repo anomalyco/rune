@@ -31,7 +31,7 @@ const ALL_MODES: [WebDrawMode; 13] = [
     WebDrawMode::Moving,
 ];
 
-const ALL_EVENTS: [WebDrawEvent; 19] = [
+const ALL_EVENTS: [WebDrawEvent; 20] = [
     WebDrawEvent::WebGlLostPause,
     WebDrawEvent::WebGlLostFallback { has_cpu_canvas: true },
     WebDrawEvent::WebGlLostFallback { has_cpu_canvas: false },
@@ -44,6 +44,7 @@ const ALL_EVENTS: [WebDrawEvent; 19] = [
     WebDrawEvent::PendingGpuReady { restoring: true },
     WebDrawEvent::HandoverCompleted,
     WebDrawEvent::HandoverTimedOut,
+    WebDrawEvent::HandoverFailed,
     WebDrawEvent::WebGpuLostPause,
     WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: true },
     WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: false },
@@ -214,8 +215,8 @@ impl DevDraw {
                 }
                 _ => Vec::new(),
             },
-            // handover.rs fail_handover_timeout
-            WebDrawEvent::HandoverTimedOut => match *self {
+            // handover.rs fail_handover_timeout / fail_handover_gpu_error
+            WebDrawEvent::HandoverTimedOut | WebDrawEvent::HandoverFailed => match *self {
                 Self::HandingOver => {
                     *self = Self::Cpu { failed: true };
                     vec![DevEffect::EnterCpuFailed { clear_last_presented: false }]
@@ -580,6 +581,15 @@ fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
         [WebDrawEffect::EnterCpu { reason: CpuReason::HandoverTimedOut, clear_last_presented: false }],
     );
     assert_eq!(mode, WebDrawMode::Cpu(CpuReason::HandoverTimedOut));
+
+    // Hand-over GPU error enters InitFailed without clearing last_presented (and ignores non-HandingOver states).
+    let mut mode = WebDrawMode::HandingOver;
+    assert_eq!(
+        mode.step(WebDrawEvent::HandoverFailed).into_iter().collect::<Vec<_>>(),
+        [WebDrawEffect::EnterCpu { reason: CpuReason::InitFailed, clear_last_presented: false }],
+    );
+    assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
+    assert!(mode.step(WebDrawEvent::HandoverFailed).is_empty());
 
     // WebGPU loss under Recover enters WebGpuRecovering, then exhaustion upgrades it to WebGpuExhausted.
     let mut mode = WebDrawMode::Gpu;

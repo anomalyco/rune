@@ -42,7 +42,7 @@ pub(crate) enum HandoverState {
     ReadyToFlip,
     /// Hand-over completed: GPU canvas is visible and CPU canvas is removed.
     Done,
-    /// Hand-over timed out waiting for the GPU frame: GPU destroyed and page stays on CPU.
+    /// Hand-over timed out or hit an uncaptured GPU error: GPU destroyed and page stays on CPU.
     Failed,
 }
 
@@ -78,6 +78,8 @@ pub(crate) enum HandoverEvent {
     GpuDone { attempt: Attempt },
     /// Timeout check at `now` (from the `FINISH_LIMIT` timer or frame entry).
     Tick { now: Instant },
+    /// An uncaptured GPU error fired during hand-over (`error_gen` advanced past baseline).
+    GpuError,
 }
 
 /// Side effects the web host performs for a [`HandoverState`] transition.
@@ -104,6 +106,8 @@ pub(crate) enum HandoverEffect {
     Complete,
     /// Destroy the GPU device and stay on the CPU canvas (`web.handover.failed`).
     FailTimeout,
+    /// Destroy the GPU device and stay on the CPU canvas after an uncaptured GPU error.
+    FailGpuError,
 }
 
 impl HandoverState {
@@ -180,6 +184,16 @@ impl HandoverState {
             (Self::WaitingDone { deadline, .. }, HandoverEvent::Tick { now }) if now >= deadline => {
                 *self = Self::Failed;
                 Effects::one(HandoverEffect::FailTimeout)
+            }
+            (
+                Self::Building { .. }
+                | Self::WaitingChecks
+                | Self::WaitingDone { .. }
+                | Self::ReadyToFlip,
+                HandoverEvent::GpuError,
+            ) => {
+                *self = Self::Failed;
+                Effects::one(HandoverEffect::FailGpuError)
             }
             _ => Effects::none(),
         }

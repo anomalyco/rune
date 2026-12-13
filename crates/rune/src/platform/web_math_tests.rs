@@ -981,3 +981,19 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
 
     TEST_VAULT.with(|slot| *slot.borrow_mut() = None);
 }
+
+#[test]
+fn webgpu_canvas_profile_overrides_format_and_usage_on_webgpu_only() {
+    use wgpu::{Backend, TextureFormat, TextureUsages};
+    let caps = [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm];
+    let default_p = WebGpuCanvasProfile::default();
+    let alt_no_copy = WebGpuCanvasProfile { format_override: Some(TextureFormat::Rgba8Unorm), allow_copy_usage: false };
+    assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &caps, Backend::BrowserWebGpu, default_p), TextureFormat::Bgra8Unorm);
+    assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &caps, Backend::BrowserWebGpu, alt_no_copy), TextureFormat::Rgba8Unorm);
+    assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &[TextureFormat::Bgra8Unorm], Backend::BrowserWebGpu, alt_no_copy), TextureFormat::Bgra8Unorm);
+    assert_eq!(resolve_preferred_surface_format(TextureFormat::Bgra8Unorm, &caps, Backend::Gl, alt_no_copy), TextureFormat::Bgra8Unorm);
+    let with_copy_src = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
+    assert_eq!(surface_usage_with_profile(TextureUsages::RENDER_ATTACHMENT, Backend::BrowserWebGpu, default_p), with_copy_src | TextureUsages::COPY_DST);
+    assert_eq!(surface_usage_with_profile(with_copy_src, Backend::BrowserWebGpu, alt_no_copy), TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(surface_usage_with_profile(with_copy_src, Backend::Gl, alt_no_copy), with_copy_src);
+}

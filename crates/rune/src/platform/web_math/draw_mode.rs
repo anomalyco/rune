@@ -104,6 +104,8 @@ pub(crate) enum WebDrawEvent {
     HandoverCompleted,
     /// `HandoverState` timed out after `FINISH_LIMIT` (`fail_handover_timeout`).
     HandoverTimedOut,
+    /// `HandoverState` hit an uncaptured GPU error before flipping (`fail_handover_gpu_error`).
+    HandoverFailed,
     /// WebGPU device lost under `GpuLossPolicy::Recover` with `ScheduleRetry` and
     /// `LossAction::PauseForRestore`.
     WebGpuLostPause,
@@ -265,6 +267,13 @@ impl WebDrawMode {
                 *self = Self::Cpu(CpuReason::HandoverTimedOut);
                 Effects::one(WebDrawEffect::EnterCpu {
                     reason: CpuReason::HandoverTimedOut,
+                    clear_last_presented: false,
+                })
+            }
+            (Self::HandingOver, WebDrawEvent::HandoverFailed) => {
+                *self = Self::Cpu(CpuReason::InitFailed);
+                Effects::one(WebDrawEffect::EnterCpu {
+                    reason: CpuReason::InitFailed,
                     clear_last_presented: false,
                 })
             }

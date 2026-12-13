@@ -424,3 +424,43 @@ fn begin_step_syncs_gpu_renderer_only_on_ready_to_flip_and_defers_if_checking() 
     );
     assert_eq!(flip, HandoverState::WaitingChecks);
 }
+
+#[test]
+fn gpu_error_fails_closed_from_every_active_handover_state_and_blocks_complete() {
+    let mut seq = Seq::default();
+    let t0 = crate::time::now();
+    let attempt = seq.next();
+    let active_states = [
+        HandoverState::Building { built: false },
+        HandoverState::Building { built: true },
+        HandoverState::WaitingChecks,
+        HandoverState::WaitingDone { attempt, deadline: t0 + FINISH_LIMIT },
+        HandoverState::ReadyToFlip,
+    ];
+    for mut state in active_states {
+        assert_eq!(
+            effects(state.step(&mut seq, HandoverEvent::GpuError)),
+            vec![HandoverEffect::FailGpuError],
+        );
+        assert_eq!(state, HandoverState::Failed);
+        // Subsequent handover events (especially GpuDone / GpuSubmitted) must never fire Complete.
+        for follow_up in [
+            HandoverEvent::Built { checking_gpu: false },
+            HandoverEvent::ChecksSettled { still_checking: false },
+            HandoverEvent::BeginStep { checking_gpu: false },
+            HandoverEvent::PrepareFrame { checking_gpu: false },
+            HandoverEvent::Prechecked { checking_gpu: false },
+            HandoverEvent::GpuDone { attempt },
+            HandoverEvent::GpuSubmitted { checking_gpu: false, now: t0 + Duration::from_millis(16) },
+            HandoverEvent::Tick { now: t0 + FINISH_LIMIT + Duration::from_secs(1) },
+            HandoverEvent::GpuError,
+        ] {
+            assert_eq!(effects(state.step(&mut seq, follow_up)), vec![]);
+            assert_eq!(state, HandoverState::Failed);
+        }
+    }
+    // Done ignores late GpuError.
+    let mut done = HandoverState::Done;
+    assert_eq!(effects(done.step(&mut seq, HandoverEvent::GpuError)), vec![]);
+    assert_eq!(done, HandoverState::Done);
+}

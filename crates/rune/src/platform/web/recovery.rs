@@ -265,22 +265,23 @@ impl Browser {
             }
         };
         let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else { return };
-        let (features, canvas_now) = {
+        let (features, size, srgb_blend) = {
             let running = self.running.borrow();
             let Some(r) = &*running else { return };
             if !r.draw.mode().can_recover_webgpu() {
                 return;
             }
-            (r.app.compositor_features(), Some((r.size, r.app.rt().srgb_blend())))
+            (r.app.compositor_features(), r.size, r.app.rt().srgb_blend())
         };
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
+        let transparent = self.transparent;
         let (pending, proxy, shared) = (
             self.pending_webgpu_recovery.clone(),
             self.proxy.clone(),
             self.shared.clone(),
         );
         wasm_bindgen_futures::spawn_local(async move {
-            let result = gpu::try_webgpu(&canvas, features, reject_software).await;
+            let result = gpu::try_webgpu(&canvas, features, reject_software, srgb_blend, transparent).await;
             if shared.quitting.load(Ordering::Acquire) {
                 if let Ok((gpu, _)) = result { gpu.device.destroy(); }
                 return;
@@ -288,8 +289,7 @@ impl Browser {
             let ready = match result {
                 Err(err) => Err(err),
                 Ok((gpu, surface)) => {
-                    let renderer = if let Some((size, srgb)) = canvas_now
-                        && let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb, false)
+                    let renderer = if let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend, transparent)
                     {
                         let warmed = pipelines::warm(&gpu.device, format).await;
                         if warmed.is_some() {

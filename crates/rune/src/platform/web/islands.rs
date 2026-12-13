@@ -43,6 +43,7 @@ fn share_webgpu_canvas(
         shared.device.clone(),
         shared.queue.clone(),
     );
+    gpu.set_web_canvas_profile(shared.web_canvas_profile());
     Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
 }
 
@@ -52,12 +53,14 @@ pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<super::Sha
     if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
         return None;
     }
-    Some(super::SharedWebGpu::new(crate::render::Gpu::from_device(
+    let cloned = crate::render::Gpu::from_device(
         gpu.instance.clone(),
         gpu.adapter.clone(),
         gpu.device.clone(),
         gpu.queue.clone(),
-    )))
+    );
+    cloned.set_web_canvas_profile(gpu.web_canvas_profile());
+    Some(super::SharedWebGpu::new(cloned))
 }
 
 struct IslandSlot {

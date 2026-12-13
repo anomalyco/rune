@@ -133,17 +133,18 @@ impl IslandManager {
                     *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
                     shared_gpu_device = true;
                 } else {
-                    let (gpu_slot, gpu_proxy, features, srgb_blend, shared_core, control) = (
+                    let (gpu_slot, gpu_proxy, features, srgb_blend, transparent, shared_core, control) = (
                         pending_gpu.clone(),
                         proxy.clone(),
                         pending.compositor_features,
                         pending.srgb_blend,
+                        pending.transparent,
                         pending.shared.clone(),
                         pending.control.clone(),
                     );
                     let gpu_canvas = canvas.clone();
                     wasm_bindgen_futures::spawn_local(async move {
-                        let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false).await {
+                        let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false, srgb_blend, transparent).await {
                             Ok((gpu, surface)) => {
                                 let backend = gpu.adapter.get_info().backend;
                                 let renderer = if backend == wgpu::Backend::BrowserWebGpu

@@ -33,7 +33,7 @@ impl<'a> WebFrameHost<'a> {
             touch: web_math::present::WebFrameTouch::Untouched,
             frame_decision: web_math::present::WebFrameDecision::Full,
             pose_plan: None, encoded_present_frame_id: None, pose_only_drawn: false,
-            drawn: false, flip_synced_gpu: false, handover_completed: false, retry_handover: false,
+            drawn: false, flip_synced_gpu: false, handover_completed: false, handover_gpu_error: false, retry_handover: false,
             cpu_needs_gpu_at: None, fatal_error: None, should_end: false, try_gpu_came: false,
         }
     }
@@ -64,6 +64,7 @@ struct WebFrameHost<'a> {
     drawn: bool,
     flip_synced_gpu: bool,
     handover_completed: bool,
+    handover_gpu_error: bool,
     retry_handover: bool,
     cpu_needs_gpu_at: Option<Instant>,
     fatal_error: Option<String>,
@@ -478,15 +479,17 @@ impl FrameHost for WebFrameHost<'_> {
                 if cpu.capture_pending_subtrees(self.r.app.rt_mut()) { self.r.frame_touch.mark_full(); }
             }
             (Draw::HandingOver(h), PreparedWeb::HandingOver { gpu, flipping }) => {
-                let HandingOver { cpu, side, seq, state, barrier } = &mut **h;
-                if let Some(prepared_gpu) = gpu {
+                let HandingOver { cpu, side, seq, state, baseline_error_gen, barrier } = &mut **h;
+                let mut gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
+                if !gpu_failed && let Some(prepared_gpu) = gpu {
                     let window = self.window;
                     let submitted = if flipping {
                         gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
                     } else {
                         gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || {})
                     };
-                    if submitted.present_ok {
+                    gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
+                    if !gpu_failed && submitted.present_ok {
                         let mut copy = submitted.copy;
                         let checking_gpu = side.renderer.checking_gpu();
                         let effects = state.step(seq, HandoverEvent::GpuSubmitted {
@@ -513,7 +516,7 @@ impl FrameHost for WebFrameHost<'_> {
                                 _ => {}
                             }
                         }
-                    } else {
+                    } else if !gpu_failed {
                         // GPU submit/present failed (e.g. device lost mid-submit): never remove
                         // the visible CPU canvas; roll back any flip GPU sync and retry cleanly.
                         if flipping {
@@ -521,6 +524,15 @@ impl FrameHost for WebFrameHost<'_> {
                             paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                         }
                         self.retry_handover = true;
+                    }
+                }
+                if gpu_failed {
+                    if state.step(seq, HandoverEvent::GpuError).into_iter().any(|e| e == HandoverEffect::FailGpuError) {
+                        self.handover_gpu_error = true;
+                    }
+                    if flipping {
+                        let (size, has_comp) = (self.r.size, self.r.app.has_compositor());
+                        paint_handover_cpu(&mut self.flip_synced_gpu, cpu, &mut *self.r.app, &mut self.r.in_canvas, size, has_comp, &mut self.drawn, &mut self.r.cpu_blocked_on_gpu);
                     }
                 }
             }
@@ -731,7 +743,7 @@ impl Browser {
         if self.terminal.failed() { return; }
         self.maybe_restore_webgl();
         self.poll_handover_timeout();
-        let Some((fatal_error, should_end, try_gpu_came, handover_completed, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document)) = ({
+        let Some((fatal_error, should_end, try_gpu_came, handover_completed, handover_gpu_error, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document)) = ({
             let mut running = self.running.borrow_mut();
             let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
             run_with_island_recovery(r, window, crate::PanicPhase::View, |r| {
@@ -744,7 +756,7 @@ impl Browser {
                 let _ = host_step::run(&mut host);
                 host.frame_scope.end();
                 host.r.frame_reports.end_attempt(saved);
-                (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_completed, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
+                (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_completed, host.handover_gpu_error, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
             })
         }) else { return };
         if let Some(msg) = fatal_error {
@@ -760,7 +772,9 @@ impl Browser {
             self.end(event_loop);
             return;
         }
-        if handover_completed {
+        if handover_gpu_error {
+            self.fail_handover_gpu_error();
+        } else if handover_completed {
             self.arm_lose_gpu_harness();
         }
         if self.start.is_cpu_first() {
