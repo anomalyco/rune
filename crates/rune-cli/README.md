@@ -26,6 +26,20 @@ cargo install --path crates/rune-cli
 - `rune doctor` — inspects `rustc`, `cargo`, platform prerequisites (Windows GNU `dlltool`, Linux runtime `libxkbcommon.so.0`/`libwayland-client.so.0` via `dlopen`), `dx` `0.7.10` status, and the current project's config and pins.
 - `rune android build` / `rune android run` — cross-platform Android APK packager and device runner for Windows, macOS, and Linux (no Bash, Python, or `zip` binary required). Reads defaults from `[package.metadata.rune.android]` and `rune.toml` `[android]`, resolves Rune's Kotlin host (`dev.rune.*`) from the app's pinned `rune` dependency via `cargo metadata` (overridable with `--rune-kotlin-dir`), compiles optional `res/` via `aapt2 compile --dir` and custom Kotlin/Java sources, verifies `.so` exports and `DT_NEEDED` symbols natively in Rust, strips DWARF debug sections from a staged `.so` copy via NDK `llvm-strip --strip-debug` by default while keeping the unstripped `target/` `.so` for host symbolication (opt out with `--keep-debug-symbols` / `keep_debug_symbols`, independent of `--compact`, and emitting a `[profile.dev]` hint when an unstripped `.so` exceeds 250 MiB), packs multiple ABIs into one universal APK by default (or per-ABI outputs with `--split-per-abi`), aligns with `zipalign -P 16 4`, and signs with deterministic debug or release credentials. Uncompressed 16 KiB-aligned `.so` + `d8` remains the default (including under `--release`) so Android can `mmap` native libraries directly from the APK with lower installed storage; opt into smaller download artifacts with `--compress-native-libs` (`compress_native_libs`, level-9 deflate for `.so` and `classes*.dex`, staging `android:extractNativeLibs="true"` if omitted and failing if explicitly `"false"`—smaller APK download at the cost of install-time extraction), `--minify` (`minify`, R8 from `build-tools/lib/d8.jar` with `aapt2 link --proguard`, shipped `crates/rune/android/proguard-rules.pro`, and repeatable `--proguard-rules <file>` / `proguard_rules`, falling back to `d8` with a warning if R8/`java` is unavailable), or `--compact` (`compact`) to enable both.
 
+- `rune --list` — lists built-in commands with short descriptions alongside any installed external `rune-<name>` commands discovered on `PATH`.
+
+## External subcommands
+
+Like Cargo, `rune` dispatches unknown subcommand names to external `rune-<name>` executables found on explicit `PATH` entries, `$CARGO_HOME/bin`, or `~/.cargo/bin` (for example, `rune ui add dialog --dry-run` runs `rune-ui add dialog --dry-run`). Built-in commands always win and cannot be shadowed, empty `PATH` segments are ignored so the current working directory is never probed implicitly, and `rune --help` / `rune --list` display installed external commands. Running `rune help <name>` delegates to `rune-<name> --help`.
+
+When spawning an external subcommand, `rune` forwards trailing arguments verbatim, inherits stdio, propagates the child exit code verbatim, guards against recursive dispatch with `RUNE_EXTERNAL_DEPTH` (capped at 16), and exports:
+
+- `RUNE_CLI` — path to the invoking `rune` executable (when available)
+- `RUNE_CLI_VERSION` — `rune-cli` package version
+- `RUNE_CLI_REV` — Rune commit revision the CLI was built from (omitted if empty)
+- `RUNE_PINNED_REV` — enclosing workspace's pinned upstream Rune rev from `.rune-pin.json` or an unambiguous `Cargo.toml` pin (best-effort offline; omitted outside a Rune workspace)
+- `RUNE_WORKSPACE_ROOT` — enclosing Rune workspace root directory (best-effort offline; omitted outside a Rune workspace)
+
 ## Project configuration
 
 Defaults can be placed in `rune.toml`:

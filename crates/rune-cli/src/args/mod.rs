@@ -13,7 +13,11 @@ use crate::CliError;
 use capture::parse_capture;
 use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay};
 pub(crate) use flags::{parse_bool_flag, split_flag, value_or_next};
-pub use help::help_text;
+pub use crate::external::ExternalArgs;
+pub use help::{
+    help_text, is_builtin_topic, render_help, render_help_with_dirs, render_list,
+    render_list_with_dirs,
+};
 
 #[cold]
 #[inline(never)]
@@ -183,11 +187,22 @@ pub enum Command {
     Android(AndroidCommand),
     Help(Option<String>),
     Version,
+    List,
+    External(ExternalArgs),
 }
 
 /// Parses command-line arguments (including `argv[0]`).
 /// When invoked as a Cargo subcommand (`cargo rune ...`), strips the leading `"rune"` token.
 pub fn parse(argv: &[String]) -> Result<Command, CliError> {
+    parse_impl(argv, None)
+}
+
+/// Parses command-line arguments using explicit external-command search directories.
+pub fn parse_with_dirs(argv: &[String], dirs: &[PathBuf]) -> Result<Command, CliError> {
+    parse_impl(argv, Some(dirs))
+}
+
+fn parse_impl(argv: &[String], explicit_dirs: Option<&[PathBuf]>) -> Result<Command, CliError> {
     let mut slice = argv.get(1..).unwrap_or(&[]);
     if let Some(exe) = argv.first() {
         let stem = std::path::Path::new(exe)
@@ -207,6 +222,13 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "-h" | "--help" => Ok(Command::Help(None)),
         "help" => Ok(Command::Help(slice.get(1).cloned())),
         "-V" | "--version" | "version" => Ok(Command::Version),
+        "--list" => match slice.get(1).map(String::as_str) {
+            None => Ok(Command::List),
+            Some("-h" | "--help") => Ok(Command::Help(None)),
+            Some(extra) => Err(usage_fmt(format_args!(
+                "unexpected argument for `rune --list`: {extra}"
+            ))),
+        },
         "new" => parse_new(&slice[1..]),
         "dev" => parse_dev(&slice[1..]),
         "check" => parse_check(&slice[1..]),
@@ -217,8 +239,26 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "replay" => parse_replay(&slice[1..]),
         "inspect" => crate::inspect::parse_inspect(&slice[1..]),
         "android" => crate::android::parse_android(&slice[1..]),
-        other => Err(usage_fmt(format_args!(
-            "unknown command '{other}'. Run `rune --help` to see available commands."
-        ))),
+        other => {
+            if crate::external::is_valid_external_name(other) {
+                let program = match explicit_dirs {
+                    Some(dirs) => crate::external::find_in_dirs(other, dirs),
+                    None => {
+                        let dirs = crate::external::search_dirs();
+                        crate::external::find_in_dirs(other, &dirs)
+                    }
+                };
+                if let Some(program) = program {
+                    return Ok(Command::External(ExternalArgs {
+                        name: other.to_string(),
+                        program,
+                        args: slice[1..].to_vec(),
+                    }));
+                }
+            }
+            Err(usage_fmt(format_args!(
+                "unknown command '{other}'. Run `rune --help` to see available commands."
+            )))
+        }
     }
 }
