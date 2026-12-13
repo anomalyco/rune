@@ -336,26 +336,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Single flat crossed virtual list for incremental copy (`JobMode::VirtualSpan`), returning
-    /// `None` when multiple sibling lists or a nested virtual list is crossed (so incremental copy
-    /// delegates cleanly to multi-list `collect_virtual_selection`).
-    pub(super) fn is_cross_row_virtual(&self, h: EndRef, f: EndRef) -> Option<(String, usize, usize)> {
-        let (first, last) = if self.tree_order(h) <= self.tree_order(f) { (h, f) } else { (f, h) };
-        let (first_ord, last_ord) = (self.tree_order(first), self.tree_order(last));
-        let crossed = self.top_level_crossed_virtuals(&first_ord, &last_ord);
-        if crossed.len() != 1 {
-            return None;
-        }
-        let (list_path, ln, r0, r1) = crossed.into_iter().next()?;
-        let has_nested = self.commit.virtuals.keys().any(|other| {
-            other != &list_path
-                && self.selection_live(other).is_some_and(|on| self.tree.is_descendant(on, ln))
-        });
-        if has_nested {
-            return None;
-        }
-        Some((list_path, r0, r1))
-    }
 
     /// Hashes all selectable group content strictly between `h` and `f`, handling mounted siblings
     /// and any number of crossed sibling or nested virtual lists.

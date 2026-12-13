@@ -194,7 +194,7 @@ fn shared_viewport_tail_unpins_sets_passed_and_unmounts_past_overscan() {
         ..Default::default()
     };
     v.set_estimate(20.0);
-    v.set_overscan(crate::el::clamp_virtual_overscan(1.0, 0.5));
+    v.set_overscan(clamp_virtual_overscan(1.0, 0.5));
     v.set_keys((0..50).map(|i| format!("r{i}")).collect(), 0, None);
     assert_eq!(v.extent(), 1000.0);
 
@@ -217,16 +217,25 @@ fn shared_viewport_tail_unpins_sets_passed_and_unmounts_past_overscan() {
     assert!(v.passed());
     v.select(off_near, pin_near, None);
     assert!(!v.range.is_empty() && v.range.end == 50);
+    assert!(!v.needs_window(off_near, pin_near), "still inside overscan: no eviction yet");
     assert!(!v.viewport_uncovered(off_near, pin_near));
 
     // Once trailing content pushes the viewport past overscan (1000 + 350 - 100 = 1250, lo = 1150 > 1000),
-    // the table unmounts completely instead of pinning its own trailing rows forever.
+    // needs_window() requests eviction even before locate() flips `passed`, and select() unmounts all rows.
     v.tail = 350.0;
+    let (off_pre, pin_pre) = v.at(0.0, true);
+    assert_eq!((off_pre, pin_pre), (1250.0, false));
+    assert!(
+        v.needs_window(off_pre, pin_pre),
+        "needs_window must request eviction while rows remain mounted past overscan"
+    );
     let (off_far, pin_far) = v.locate(0.0, true);
     assert_eq!((off_far, pin_far), (1250.0, false));
     assert!(v.passed());
+    assert!(v.needs_window(off_far, pin_far));
     v.select(off_far, pin_far, None);
     assert!(v.range.is_empty(), "scrolled past overscan must unmount all rows: {:?}", v.range);
+    assert!(!v.needs_window(off_far, pin_far), "evicted empty window must not keep requesting remounts");
     assert!(!v.viewport_uncovered(off_far, pin_far));
     assert_eq!(v.unfilled(off_far, pin_far), 0);
     assert!(v.visible_rows_with_inset(0.0, true, 0.0, 0.0).overlapping.is_empty());

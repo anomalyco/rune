@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use super::EndRef;
 use crate::{
-    Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, TextStyle,
-    VirtualDocumentCopyRange, col, row, text,
+    Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, SelectionCopyBudget,
+    SelectionCopyStep, TextStyle, VirtualDocumentCopyRange, col, row, text,
 };
 
 fn font() -> TextStyle {
@@ -423,4 +423,186 @@ fn document_copy_resolves_common_enclosing_virtual_list_for_nested_and_outer_end
     command(&mut rt, 'c');
     assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("DOC:blocks:b1..b20"));
     assert!(copied.borrow().is_some());
+}
+
+#[test]
+fn multi_list_incremental_copy_steps_budgeted_and_honors_caller_caps() {
+    const TABLE_ROWS: usize = 20;
+    struct State;
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        let f = font();
+        let make_table = |key: &'static str, tag: &'static str| {
+            col().key(format!("{key}_x")).w(360.0).scroll_x().child(
+                col()
+                    .key(key)
+                    .w(420.0)
+                    .growth(GrowthSpec::default())
+                    .virtual_overscan(0.0, 0.0)
+                    .virtual_rows(
+                        TABLE_ROWS,
+                        24.0,
+                        move |_: &State, i| Cow::Owned(format!("{tag}{i}")),
+                        move |_: &State, i| {
+                            row().w(420.0).h(24.0).children([
+                                text(format!("{tag}L-{i:02}")).key("c0").w(210.0).font(f).selectable(true),
+                                text(format!("{tag}R-{i:02}")).key("c1").w(210.0).font(f).selectable(true),
+                            ])
+                        },
+                    ),
+            )
+        };
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .w(360.0)
+                .h(180.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col().key("doc").w_full().selection_group(true).children([
+                        text("Intro").key("p0").h(24.0).font(f).selectable(true),
+                        make_table("tbl_a", "A"),
+                        text("Mid").key("p1").h(24.0).font(f).selectable(true),
+                        make_table("tbl_b", "B"),
+                    ]),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(State, view, (360.0, 180.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_y("vp", 460.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.select_all_text("doc"));
+    rt.frame(1.0 / 60.0);
+
+    let expected = rt.selected_text().expect("selected text");
+
+    // 1. Step-by-step budget yields multiple Pending steps across both tables before completing.
+    let mut job = rt.begin_selection_copy().expect("multi-list incremental copy job");
+    let mut pending_steps = 0usize;
+    let mut prev_rows = 0usize;
+    let completed = loop {
+        match rt.step_selection_copy(&mut job, SelectionCopyBudget::rows(5)) {
+            SelectionCopyStep::Pending(p) => {
+                pending_steps += 1;
+                assert_eq!(p.total_rows, TABLE_ROWS * 2);
+                assert!(p.rows_processed >= prev_rows);
+                prev_rows = p.rows_processed;
+            }
+            SelectionCopyStep::Complete(res) => break res,
+            SelectionCopyStep::Invalidated(why) => panic!("unexpected invalidation: {why:?}"),
+        }
+    };
+    assert!(pending_steps >= 4, "multi-list copy must advance incrementally, got {pending_steps} pending steps");
+    assert_eq!(completed.text(), expected.as_str());
+    assert!(!completed.truncated());
+
+    // 2. Caller unbuilt-row cap stops early with row_limit_reached().
+    let mut row_capped = rt
+        .begin_selection_copy()
+        .expect("row-capped job")
+        .with_max_unbuilt_rows(4);
+    let row_res = loop {
+        match rt.step_selection_copy(&mut row_capped, SelectionCopyBudget::rows(2)) {
+            SelectionCopyStep::Pending(_) => {}
+            SelectionCopyStep::Complete(res) => break res,
+            SelectionCopyStep::Invalidated(why) => panic!("unexpected invalidation: {why:?}"),
+        }
+    };
+    assert!(row_res.truncated() && row_res.row_limit_reached() && !row_res.byte_limit_reached());
+    assert!(row_res.text().len() < expected.len());
+
+    // 3. Caller byte cap stops early with byte_limit_reached().
+    let mut byte_capped = rt
+        .begin_selection_copy()
+        .expect("byte-capped job")
+        .with_max_bytes(48);
+    let byte_res = loop {
+        match rt.step_selection_copy(&mut byte_capped, SelectionCopyBudget::rows(4)) {
+            SelectionCopyStep::Pending(_) => {}
+            SelectionCopyStep::Complete(res) => break res,
+            SelectionCopyStep::Invalidated(why) => panic!("unexpected invalidation: {why:?}"),
+        }
+    };
+    assert!(byte_res.truncated() && byte_res.byte_limit_reached());
+    assert!(byte_res.text().len() <= 48);
+}
+
+#[test]
+fn nested_row_source_pin_survives_remount() {
+    struct State;
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        let f = font();
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .w(400.0)
+                .h(140.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("outer")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .selection_group(true)
+                        .virtual_overscan(0.0, 0.0)
+                        .virtual_rows(
+                            30,
+                            30.0,
+                            |_: &State, i| Cow::Owned(format!("o{i}")),
+                            move |_: &State, i| {
+                                if i == 0 {
+                                    col().w_full().child(
+                                        col()
+                                            .key("nested_tbl")
+                                            .w_full()
+                                            .growth(GrowthSpec::default())
+                                            .virtual_overscan(0.0, 0.0)
+                                            .virtual_rows(
+                                                3,
+                                                20.0,
+                                                |_: &State, r| Cow::Owned(format!("n{r}")),
+                                                move |_: &State, r| {
+                                                    text(format!("nested-0-{r}"))
+                                                        .h(20.0)
+                                                        .font(f)
+                                                        .selectable(true)
+                                                },
+                                            ),
+                                    )
+                                } else {
+                                    text(format!("outer-{i}")).h(30.0).font(f).selectable(true)
+                                }
+                            },
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(State, view, (400.0, 140.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_y("vp", 360.0));
+    settle(&mut rt);
+
+    // Pin row 0's nested RowSource via Cmd+A while scrolled away.
+    rt.update(|_, tx| tx.select_all_text("outer"));
+    rt.frame(1.0 / 60.0);
+    let before = rt.selected_text().expect("selected text before remount");
+    assert!(before.starts_with("nested-0-0\nnested-0-1\nnested-0-2"));
+
+    // Scroll via wheel to exercise `remount::apply_plan` pin re-collection on the Remount path.
+    let rebuilds_before = rt.stats.rebuilds;
+    let remounts_before = rt.stats.remounts;
+    for _ in 0..4 {
+        rt.wheel(200.0, 70.0, -90.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert_eq!(rt.stats.rebuilds, rebuilds_before, "wheel scroll must stay on CommitKind::Remount");
+    assert!(rt.stats.remounts > remounts_before, "wheel scroll must execute remount");
+
+    let after = rt.selected_text().expect("nested RowSource pin must survive remount");
+    assert_eq!(after, before);
 }

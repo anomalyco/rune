@@ -144,7 +144,7 @@ impl<'a> AxisScrollCtx<'a> {
     #[inline]
     pub(super) fn effective_axes(self) -> Option<crate::el::ScrollAxes> {
         match (self.x.is_some(), self.y.is_some()) {
-            (true, true) => Some(crate::el::ScrollAxes::XY),
+            (true, true) => Some(crate::el::ScrollAxes::Both),
             (false, true) => Some(crate::el::ScrollAxes::Y),
             (true, false) => Some(crate::el::ScrollAxes::X),
             (false, false) => None,
