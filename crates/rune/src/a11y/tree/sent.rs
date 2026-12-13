@@ -83,6 +83,11 @@ impl SentRare {
     }
 }
 
+#[inline]
+fn children_have_sub_nodes(children: &[AkId]) -> bool {
+    children.iter().any(|&c| super::split_id(c).1 != 0)
+}
+
 /// Compact per-node metadata stored in [`super::A11yTree::sent`].
 pub(super) struct Sent {
     pub(super) print: u64,
@@ -93,15 +98,49 @@ pub(super) struct Sent {
     pub(super) pass: u32,
     role: Role,
     has_bounds: bool,
+    has_content_hash: bool,
+    has_sub_nodes: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Sent>() <= 88);
 
 impl Sent {
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(super) fn from_node(print: u64, pass: u32, live_sig: Option<u64>, node: &AkNode) -> Self {
-        Self::from_node_hashed(print, pass, live_sig, node, hash_node(node))
+        Self::from_node_lazy(print, pass, live_sig, node, true)
+    }
+
+    #[inline]
+    pub(super) fn from_node_lazy(
+        print: u64,
+        pass: u32,
+        live_sig: Option<u64>,
+        node: &AkNode,
+        compute_hash: bool,
+    ) -> Self {
+        let (has_bounds, bounds) = match node.bounds() {
+            Some(b) => (true, b),
+            None => (false, AkRect::default()),
+        };
+        let node_children = node.children();
+        let mut sent = Self {
+            print,
+            content_hash: [0, 0],
+            children: node_children.into(),
+            bounds,
+            rare: SentRare::from_node(live_sig, node),
+            pass,
+            role: node.role(),
+            has_bounds,
+            has_content_hash: false,
+            has_sub_nodes: children_have_sub_nodes(node_children),
+        };
+        if compute_hash {
+            sent.ensure_hashed(node);
+        }
+        sent
     }
 
     #[inline]
@@ -116,21 +155,41 @@ impl Sent {
             Some(b) => (true, b),
             None => (false, AkRect::default()),
         };
+        let node_children = node.children();
         Self {
             print,
             content_hash,
-            children: node.children().into(),
+            children: node_children.into(),
             bounds,
             rare: SentRare::from_node(live_sig, node),
             pass,
             role: node.role(),
             has_bounds,
+            has_content_hash: true,
+            has_sub_nodes: children_have_sub_nodes(node_children),
         }
     }
 
     #[inline]
     pub(super) fn update_from_node(&mut self, print: u64, pass: u32, node: &AkNode) {
-        self.update_from_node_hashed(print, pass, node, hash_node(node));
+        self.update_from_node_lazy(print, pass, node, true);
+    }
+
+    #[inline]
+    pub(super) fn update_from_node_lazy(
+        &mut self,
+        print: u64,
+        pass: u32,
+        node: &AkNode,
+        compute_hash: bool,
+    ) {
+        self.update_common(print, pass, node);
+        self.has_content_hash = false;
+        if compute_hash {
+            self.ensure_hashed(node);
+        } else {
+            self.content_hash = [0, 0];
+        }
     }
 
     #[inline]
@@ -141,13 +200,21 @@ impl Sent {
         node: &AkNode,
         content_hash: [u64; 2],
     ) {
+        self.update_common(print, pass, node);
+        self.content_hash = content_hash;
+        self.has_content_hash = true;
+    }
+
+    #[inline]
+    fn update_common(&mut self, print: u64, pass: u32, node: &AkNode) {
         let live_sig = self.live_sig();
         self.print = print;
         self.pass = pass;
-        self.content_hash = content_hash;
         self.role = node.role();
-        if self.children.as_ref() != node.children() {
-            self.children = node.children().into();
+        let node_children = node.children();
+        if self.children.as_ref() != node_children {
+            self.children = node_children.into();
+            self.has_sub_nodes = children_have_sub_nodes(node_children);
         }
         match node.bounds() {
             Some(b) => {
@@ -167,6 +234,25 @@ impl Sent {
         } else {
             self.rare = Some(Box::new(next_rare));
         }
+    }
+
+    #[inline]
+    pub(super) fn ensure_hashed(&mut self, node: &AkNode) -> [u64; 2] {
+        if !self.has_content_hash {
+            self.content_hash = hash_node(node);
+            self.has_content_hash = true;
+        }
+        self.content_hash
+    }
+
+    #[inline]
+    pub(super) fn matches_hash(&self, hash: [u64; 2]) -> bool {
+        self.has_content_hash && self.content_hash == hash
+    }
+
+    #[inline]
+    pub(super) fn has_sub_nodes(&self) -> bool {
+        self.has_sub_nodes
     }
 
     #[inline]
@@ -270,8 +356,14 @@ impl Sent {
 
     #[cfg(test)]
     #[inline]
+    pub(super) fn has_content_hash(&self) -> bool {
+        self.has_content_hash
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(super) fn matches_node(&self, node: &AkNode) -> bool {
-        self.content_hash == hash_node(node)
+        self.matches_hash(hash_node(node))
     }
 
     #[cfg(test)]

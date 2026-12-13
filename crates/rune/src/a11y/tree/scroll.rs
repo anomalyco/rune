@@ -81,10 +81,13 @@ pub(super) fn scrolled(
             old.apply_scroll_extras(&mut built);
             let new_hash = sent::hash_node(&built);
             let next_print = old.print.wrapping_add(1);
-            if old.content_hash != new_hash {
+            if !old.matches_hash(new_hash) {
                 moved = true;
                 let old_pass = old.pass;
+                let before = old.heap_bytes();
                 old.update_from_node_hashed(next_print, old_pass, &built, new_hash);
+                let after = old.heap_bytes();
+                tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
                 changed.push((id, built));
             } else {
                 // Its fingerprint no longer matches what was sent: the next walk rebuilds it.
@@ -139,7 +142,10 @@ pub(super) fn scrolled(
                     old.apply_scroll_extras(&mut built);
                     let next_print = old.print.wrapping_add(1);
                     let old_pass = old.pass;
+                    let before = old.heap_bytes();
                     old.update_from_node(next_print, old_pass, &built);
+                    let after = old.heap_bytes();
+                    tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
                     changed.push((id, built));
                     moved = true;
                 }
@@ -165,7 +171,7 @@ pub(super) fn scrolled(
         let new_kids: &[AkId] = built.first().map_or(&[][..], |(_, b)| b.children());
         for old_kid in old_kids {
             if !new_kids.contains(&old_kid) {
-                tree.sent.remove(&old_kid.0);
+                tree.sent_remove(old_kid.0);
                 structure = true;
             }
         }
@@ -174,10 +180,13 @@ pub(super) fn scrolled(
             let built_hash = sent::hash_node(&built_node);
             match tree.sent.get_mut(&id.0) {
                 Some(old) => {
-                    if old.content_hash != built_hash {
+                    if !old.matches_hash(built_hash) {
                         structure |= old.children() != built_node.children();
                         moved |= old.bounds() != built_node.bounds();
+                        let before = old.heap_bytes();
                         old.update_from_node_hashed(box_print, pass, &built_node, built_hash);
+                        let after = old.heap_bytes();
+                        tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
                         changed.push((id, built_node));
                     } else {
                         old.print = box_print;
@@ -186,7 +195,7 @@ pub(super) fn scrolled(
                 }
                 None => {
                     structure = true;
-                    tree.sent.insert(id.0, Sent::from_node_hashed(box_print, pass, None, &built_node, built_hash));
+                    tree.sent_insert(id.0, Sent::from_node_hashed(box_print, pass, None, &built_node, built_hash));
                     changed.push((id, built_node));
                 }
             }
@@ -287,7 +296,10 @@ fn sync_sticky_text(
             }
             let next_print = old.print.wrapping_add(1);
             let old_pass = old.pass;
+            let before = old.heap_bytes();
             old.update_from_node(next_print, old_pass, &parent);
+            let after = old.heap_bytes();
+            tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
             if let Some((_, existing)) = changed.iter_mut().find(|(k, _)| *k == id) {
                 *existing = parent;
             } else {
@@ -299,7 +311,7 @@ fn sync_sticky_text(
     let mut any_sub_changed = false;
     for old_k in old_sub_ids {
         if built_ids.binary_search(&old_k).is_err() {
-            tree.sent.remove(&old_k);
+            tree.sent_remove(old_k);
             *structure = true;
             any_sub_changed = true;
         }
@@ -308,10 +320,13 @@ fn sync_sticky_text(
         let sub_hash = sent::hash_node(&sub_node);
         match tree.sent.get_mut(&sub_id.0) {
             Some(old) => {
-                if old.content_hash != sub_hash {
+                if !old.matches_hash(sub_hash) {
                     *structure |= old.children() != sub_node.children();
                     *moved |= old.bounds() != sub_node.bounds() || old.transform() != sub_node.transform();
+                    let before = old.heap_bytes();
                     old.update_from_node_hashed(parent_print, pass, &sub_node, sub_hash);
+                    let after = old.heap_bytes();
+                    tree.sent_heap_bytes = tree.sent_heap_bytes - before + after;
                     changed.push((sub_id, sub_node));
                     any_sub_changed = true;
                 } else {
@@ -321,11 +336,14 @@ fn sync_sticky_text(
             }
             None => {
                 *structure = true;
-                tree.sent.insert(sub_id.0, Sent::from_node_hashed(parent_print, pass, None, &sub_node, sub_hash));
+                tree.sent_insert(sub_id.0, Sent::from_node_hashed(parent_print, pass, None, &sub_node, sub_hash));
                 changed.push((sub_id, sub_node));
                 any_sub_changed = true;
             }
         }
+    }
+    if any_sub_changed || parent_changed {
+        tree.sub_prints.remove(&id.0);
     }
     if any_sub_changed && !parent_changed && let Some(old) = tree.sent.get_mut(&id.0) {
         old.print = old.print.wrapping_add(1);
@@ -351,7 +369,23 @@ pub(super) const fn is_transform_container_role(role: Role) -> bool {
             | Role::AlertDialog
             | Role::List
             | Role::ListBox
+            | Role::ListItem
             | Role::Tree
+            | Role::TreeItem
+            | Role::Row
+            | Role::RowGroup
+            | Role::Cell
+            | Role::GridCell
+            | Role::Blockquote
+            | Role::Note
+            | Role::Comment
+            | Role::Details
+            | Role::Figure
+            | Role::Paragraph
+            | Role::Header
+            | Role::Footer
+            | Role::SectionHeader
+            | Role::SectionFooter
             | Role::TabPanel
             | Role::Log
             | Role::Feed
@@ -424,7 +458,9 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
 }
 
 pub(super) fn scroll_shift(view: SemanticView<'_>, i: usize) -> Option<[f64; 2]> {
-    let st = view.scroll_state(view.nodes()[i].id)?;
+    let n = &view.nodes()[i];
+    n.scroll.as_ref()?;
+    let st = view.scroll_state(n.id)?;
     Some(view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]))
 }
 
@@ -434,7 +470,7 @@ pub(super) fn scroll_shift(view: SemanticView<'_>, i: usize) -> Option<[f64; 2]>
 pub(super) fn enter(view: SemanticView<'_>, p: usize, p_role: Option<Role>, w: &mut Walk) {
     let pn = &view.nodes()[p];
     let is_tf = p_role.is_some_and(|r| is_transform_container(view, p, r, w));
-    if !view.allowed(p) || view.subtree_exiting(p) {
+    if !view.allowed(p) || (view.has_exiting() && view.subtree_exiting(p)) {
         w.delegated_a11y = false;
     } else if !pn.a11y.disabled && pn.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) {
         w.delegated_a11y = true;
