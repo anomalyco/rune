@@ -820,3 +820,87 @@ fn gpu_resources_dropped_detects_shrunk_bytes_or_counts_and_ignores_steady_snaps
     shrunk_buffer.kinds[GpuResourceKind::StagingBuffers.index()].bytes = 256 * 1024;
     assert!(gpu_resources_dropped(&base, &shrunk_buffer));
 }
+
+#[test]
+fn give_back_false_retires_dropped_backdrop_blur_textures_without_retained_damage() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::el()
+            .w_full()
+            .h_full()
+            .fill(crate::Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
+            .child(
+                crate::el()
+                    .absolute(8.0, 8.0)
+                    .size(48.0, 48.0)
+                    .backdrop_blur(8.0)
+                    .fill(crate::Color { r: 0.2, g: 0.4, b: 0.8, a: 0.4 }),
+            )
+    }
+    let Some(mut busy) = BusyGpu::try_new() else { return };
+    let size = (64u32, 64u32);
+    let mut rt = Runtime::new((), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let target = busy.gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("retire-idle-backdrop-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let mut overlapped = false;
+    for &planned in busy.attempts() {
+        busy.drain();
+        let mut renderer = Renderer::new(&busy.gpu.device, OFFSCREEN_FORMAT);
+        let clear = rt.clear_color();
+        {
+            let core = rt.core_mut();
+            renderer.prepare_ui(&busy.gpu.device, &busy.gpu.queue, &mut core.text.atlas, &core.instances, size);
+        }
+        let mut enc = busy.gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target_view, clear);
+        renderer.submit(&busy.gpu.queue, enc);
+        assert!(!renderer.has_retained_damage(), "test exercises resource-drop retirement without retained damage");
+        assert!(!renderer.core.backdrops.is_empty());
+        assert!(renderer.core.backdrop_blur.as_ref().is_some_and(|b| b.pyramid.is_some()));
+
+        let mut retire = Retire::default();
+        let started = crate::time::now();
+        let (chunks, done) = busy.submit_busy(planned);
+        retire.give_back(&busy.gpu, &mut renderer, rt.core_mut(), false, crate::time::now(), ResidencyDetail::Owners);
+        assert!(!busy.gpu.is_lost());
+        assert!(renderer.core.backdrops.is_empty(), "give_back(false) must release backdrop copies");
+        assert!(
+            renderer.core.backdrop_blur.as_ref().is_some_and(|b| b.pyramid.is_none()),
+            "give_back(false) must release blur pyramid textures",
+        );
+        if !done.load(Ordering::Acquire) {
+            assert!(
+                retire.deadline().is_some(),
+                "give_back(false) dropping backdrop/pyramid textures while GPU is busy must arm deferred Retire",
+            );
+            let wait = crate::time::now();
+            while let Some(due) = retire.deadline() {
+                assert!(wait.elapsed() < Duration::from_secs(5), "deferred backdrop retirement did not finish");
+                std::thread::sleep(Duration::from_millis(2));
+                retire.poll_due(due);
+            }
+            assert!(done.load(Ordering::Acquire), "in-flight backdrop work retired via poll_due");
+            overlapped = true;
+            break;
+        }
+        if !busy.async_window {
+            busy.drain();
+            assert_eq!(retire.deadline(), None);
+            break;
+        }
+        busy.per_chunk = busy.per_chunk.min(started.elapsed() / chunks.max(1));
+    }
+    if !overlapped {
+        assert!(!busy.async_window, "give_back(false) with dropped backdrop textures must retire without blocking");
+    }
+}

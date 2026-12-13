@@ -96,7 +96,8 @@ impl FxRenderer {
         let [vw, vh] = self.viewport;
         let region = [(p.bounds[0] - margin).max(0.0), (p.bounds[1] - margin).max(0.0), (p.bounds[2] + margin).min(vw as f32), (p.bounds[3] + margin).min(vh as f32)];
         // Tell the lens shader the pyramid is ready (xf.x), and how much of it to use (xf.y).
-        let xf = [1.0f32, (p.blur_px / 3.0).min(1.0), 0.0, 0.0];
+        // Write only xf.xy (8 bytes) so xf.z (`preserve_backdrop_alpha`) stays intact.
+        let xf = [1.0f32, (p.blur_px / 3.0).min(1.0)];
         let off = p.instance as usize * INST_SIZE + std::mem::offset_of!(InstRaw, xf);
         staging.write_buffer(self.insts.buffer(), off as u64, bytemuck::cast_slice(&xf));
         staging.flush(encoder);

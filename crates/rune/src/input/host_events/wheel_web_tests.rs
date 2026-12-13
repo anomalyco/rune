@@ -439,7 +439,9 @@ fn latched_precise_trackpad_run_never_triggers_scroll_x_wheel() {
     let trackpad = web_px_input(0.0, 12.0, Some(0.0), Some(-36.0), 1.0, Mods::default(), false);
     assert!(trackpad.precise && !trackpad.notch && trackpad.ticks.is_none());
     assert_eq!(web_wheel(rt.core_mut(), trackpad, false, false), (true, None));
-    rt.frame(DT);
+    // Advance past WHEEL_IDLE (0.1 s) so the next delta is offered to `on_wheel` again while
+    // staying strictly within RUN_IDLE (0.5 s) so `WheelLock::DeltaKind::Precise` remains latched.
+    rt.frame(0.15);
     assert_eq!(rt.state.events, [(true, false, None)]);
     assert_eq!(scroll_offset(&rt, "strip").1, 0.0);
 

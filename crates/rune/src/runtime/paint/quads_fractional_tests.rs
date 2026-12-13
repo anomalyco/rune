@@ -516,6 +516,8 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
         uncached.paint.text_quads.set_limits(0, 0);
 
         for r in [&mut cached, &mut uncached] {
+            r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+            r.set_wheel_glide(false);
             for _ in 0..10 {
                 if !r.frame(1.0 / 120.0) {
                     break;
@@ -572,6 +574,10 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
     // 72-line block (> 64): stays on vis_lines keying and still matches uncached bit-for-bit.
     let mut cached72 = Runtime::new(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8));
     let mut uncached72 = Runtime::new(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8));
+    for r in [&mut cached72, &mut uncached72] {
+        r.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        r.set_wheel_glide(false);
+    }
     uncached72.paint.text_quads.set_limits(0, 0);
     cached72.frame(0.0);
     uncached72.frame(0.0);

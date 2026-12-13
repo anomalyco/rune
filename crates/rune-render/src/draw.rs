@@ -182,7 +182,7 @@ impl Renderer {
             self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled);
             cursor = *at + 1;
             if instance.kind() == Some(Kind::BackdropBlur) {
-                self.draw_backdrop_blur(pass, format, *at, instance, target);
+                self.draw_backdrop_blur(pass, format, *at, instance, target, range.end);
                 continue;
             }
             let (origin, size) = self.target_frame(target);

@@ -722,3 +722,82 @@ fn text_field_on_edit_opt_edits_some_and_drops_none() {
     assert_eq!(rt.state.fallback.text, "snap");
     assert!(!rt.state.fallback.focused);
 }
+
+#[test]
+fn text_field_and_edit_acts_forward_multi_caret_click_and_default_off() {
+    struct State {
+        default_off: TextEdit,
+        primary: TextEdit,
+        alt_acts: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut acts = EditActs::new();
+        acts.edit(|s: &mut State| &mut s.alt_acts);
+        acts.multi_caret_click(rune::MultiCaretClick::Alt);
+        col()
+            .size(320.0, 140.0)
+            .gap(6.0)
+            .child(
+                TextField::input(&s.default_off, style())
+                    .key("off")
+                    .on_edit(|s: &mut State| &mut s.default_off)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.primary, style())
+                    .key("primary")
+                    .multi_caret_click(true)
+                    .on_edit(|s: &mut State| &mut s.primary)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.alt_acts, style())
+                    .key("alt")
+                    .with_edits(acts)
+                    .build()
+                    .size(280.0, 32.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            default_off: TextEdit::new("alpha beta gamma"),
+            primary: TextEdit::new("alpha beta gamma"),
+            alt_acts: TextEdit::new("alpha beta gamma"),
+        },
+        view,
+        (320.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_key_platform(rune::KeyPlatform::Linux);
+    rt.frame(0.0);
+
+    let click = |rt: &mut Runtime<State>, key: &str, dx: f32, mods: Mods| {
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let (x, y) = (r[0] + dx, r[1] + r[3] * 0.5);
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1.0);
+    };
+    let ctrl = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    click(&mut rt, "off", 2.0, Mods::default());
+    click(&mut rt, "off", 70.0, ctrl);
+    assert_eq!(rt.state.default_off.carets().len(), 1, "TextField defaults to MultiCaretClick::Off");
+
+    click(&mut rt, "primary", 2.0, Mods::default());
+    click(&mut rt, "primary", 70.0, ctrl);
+    assert_eq!(rt.state.primary.carets().len(), 2, "TextField::multi_caret_click(true) enables Primary");
+
+    click(&mut rt, "alt", 2.0, Mods::default());
+    click(&mut rt, "alt", 70.0, ctrl);
+    assert_eq!(rt.state.alt_acts.carets().len(), 1, "Alt mode ignores Ctrl+click");
+    click(&mut rt, "alt", 2.0, alt);
+    assert_eq!(rt.state.alt_acts.carets().len(), 2, "EditActs::multi_caret_click(Alt) enables Alt+click");
+}

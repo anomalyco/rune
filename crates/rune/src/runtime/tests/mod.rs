@@ -58,6 +58,7 @@ mod max_len;
 mod minmax_flex_basis;
 mod motion_loops_brightness;
 mod multi_caret;
+mod multi_caret_click;
 mod no_motion;
 mod nowrap_paragraph;
 mod on_any_press;

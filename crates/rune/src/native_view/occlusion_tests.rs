@@ -3,7 +3,10 @@
 //! higher `paint_order` / `.raise()` elements, `Presented` invalidation, cutout geometry,
 //! rounded-corner hit testing, and overlapping boolean subtraction.
 
-use crate::{Align, Color, Cx, El, Env, NativeView, Occluder, Runtime, Side, el};
+use crate::{
+    Align, BlendMode, Color, Cx, El, Env, NativeView, NativeViewPlacement, Occluder, Runtime, Side,
+    el,
+};
 
 use super::cutout::{
     ClipCutout, ClipMask, MAX_SUBTRACT_RECTS, MaskPlan, clip_cutouts_from_draw, plan_mask,
@@ -529,4 +532,315 @@ fn subtract_rects_enforces_strict_1024_rect_cap_without_uncovering_holes() {
             }
         }
     }
+}
+
+#[test]
+fn native_view_under_degrades_by_target_and_handles_modal_isolation_and_hole_punch() {
+    use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
+    use crate::render::KIND_LAYER;
+
+    // 1. Public API degrades gracefully to `Above` where `!NativeView::under_supported()`.
+    let api_slot = NativeView::new();
+    let mut rt_api = Runtime::new(
+        api_slot.clone(),
+        |s, _| el().size(120.0, 80.0).native_view_under(s),
+        (120.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_api.frame(0.0);
+    assert_eq!(rt_api.native_views().len(), 1);
+    let expected_api_placement = if NativeView::under_supported() {
+        NativeViewPlacement::Under
+    } else {
+        NativeViewPlacement::Above
+    };
+    assert_eq!(rt_api.native_views()[0].placement, expected_api_placement);
+
+    // 2. Behind an active modal: `Under` stays emitted with `inert: true` while `Above` is omitted.
+    struct ModalState {
+        under: NativeView,
+        above: NativeView,
+        modal_open: bool,
+    }
+    let mut rt_modal = Runtime::new(
+        ModalState {
+            under: NativeView::new(),
+            above: NativeView::new(),
+            modal_open: true,
+        },
+        |s, _| {
+            let mut root = el()
+                .size(200.0, 140.0)
+                .child(
+                    el().key("under")
+                        .absolute(10.0, 10.0)
+                        .size(80.0, 60.0)
+                        .native_view_with_placement(&s.under, NativeViewPlacement::Under),
+                )
+                .child(
+                    el().key("above")
+                        .absolute(100.0, 10.0)
+                        .size(80.0, 60.0)
+                        .native_view_with_placement(&s.above, NativeViewPlacement::Above),
+                );
+            if s.modal_open {
+                root = root.child(
+                    el().key("modal")
+                        .modal(true, |_: &mut ModalState| {})
+                        .absolute(40.0, 20.0)
+                        .size(120.0, 90.0)
+                        .fill(rgb(0.2, 0.2, 0.25)),
+                );
+            }
+            root
+        },
+        (200.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt_modal.frame(0.0);
+    assert_eq!(rt_modal.native_views().len(), 1);
+    assert_eq!(rt_modal.native_views()[0].view_id, rt_modal.state.under.id());
+    assert_eq!(rt_modal.native_views()[0].placement, NativeViewPlacement::Under);
+    assert!(rt_modal.native_views()[0].inert, "modal must keep under-host visible but inert");
+
+    // 3. Inside an isolated layer (rotated / faded group / cached): omit under-host draw and punch.
+    let iso_slot = NativeView::new();
+    let mut rt_iso = Runtime::new(
+        iso_slot.clone(),
+        |s, _| {
+            el().size(160.0, 120.0).fill(rgb(0.8, 0.2, 0.1)).child(
+                el().key("rot")
+                    .absolute(20.0, 20.0)
+                    .size(80.0, 60.0)
+                    .rotate(0.4)
+                    .child(
+                        el().key("under")
+                            .size(80.0, 60.0)
+                            .native_view_with_placement(s, NativeViewPlacement::Under),
+                    ),
+            )
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_iso.frame(0.0);
+    assert!(
+        rt_iso.native_views().is_empty(),
+        "isolated/turned under-host must be omitted instead of flipping above"
+    );
+    assert!(
+        !rt_iso
+            .instances
+            .iter()
+            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+        "isolated under-host must not emit a DstOut hole punch"
+    );
+
+    // 4. Root-pass under-host punches opaque ancestor fill to alpha == 0 while border & child draw over.
+    let punch_slot = NativeView::new();
+    let mut rt_punch = Runtime::new(
+        punch_slot,
+        |s, _| {
+            el().size(80.0, 64.0).fill(rgb(0.9, 0.1, 0.1)).child(
+                el().key("under")
+                    .absolute(16.0, 12.0)
+                    .size(48.0, 40.0)
+                    .border(2.0, rgb(0.1, 0.9, 0.2))
+                    .native_view_with_placement(s, NativeViewPlacement::Under)
+                    .child(
+                        el().key("badge")
+                            .absolute(32.0, 24.0)
+                            .size(10.0, 10.0)
+                            .fill(rgb(0.1, 0.2, 0.95)),
+                    ),
+            )
+        },
+        (80.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt_punch.set_srgb_blend(true);
+    rt_punch.frame(0.0);
+    assert_eq!(rt_punch.native_views().len(), 1);
+    assert_eq!(rt_punch.native_views()[0].placement, NativeViewPlacement::Under);
+
+    let (w, h) = (80u32, 64u32);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let scene = CpuScene::new(
+        &rt_punch.instances,
+        &rt_punch.text.atlas,
+        &rt_punch.images,
+        (w, h),
+        rt_punch.clear_color_for([w as f32, h as f32]),
+    );
+    assert_eq!(scene.needs_gpu(), None);
+    cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot paint");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let at = ((y * w + x) * 4) as usize;
+        [bgra[at + 2], bgra[at + 1], bgra[at], bgra[at + 3]]
+    };
+    // Outside hole: ancestor opaque red fill stays intact.
+    assert_eq!(px(4, 4)[3], 255);
+    assert!(px(4, 4)[0] > 200);
+    // Inside punched hole (away from border and child): premultiplied (0, 0, 0, 0).
+    assert_eq!(px(28, 22), [0, 0, 0, 0], "root-pass under-host must punch opaque fill to alpha 0");
+    // On the host's own border: green border draws over the punched hole.
+    assert_eq!(px(17, 22)[3], 255);
+    assert!(px(17, 22)[1] > 180);
+    // On the child badge inside the host: blue child draws over the punched hole.
+    assert_eq!(px(52, 40)[3], 255);
+    assert!(px(52, 40)[2] > 200);
+}
+
+#[test]
+fn duplicate_under_native_view_slots_only_punch_the_winning_last_placement() {
+    use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
+    use crate::render::KIND_LAYER;
+
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        slot.clone(),
+        |s, _| {
+            el().size(96.0, 48.0)
+                .fill(rgb(0.9, 0.1, 0.1))
+                .child(
+                    el().key("first")
+                        .absolute(8.0, 8.0)
+                        .size(28.0, 28.0)
+                        .native_view_with_placement(s, NativeViewPlacement::Under),
+                )
+                .child(
+                    el().key("second")
+                        .absolute(56.0, 8.0)
+                        .size(28.0, 28.0)
+                        .native_view_with_placement(s, NativeViewPlacement::Under),
+                )
+        },
+        (96.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+
+    let punch_layers = rt
+        .instances
+        .iter()
+        .filter(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut)
+        .count();
+    assert_eq!(punch_layers, 1, "duplicate Under slot must emit exactly one DstOut hole punch");
+
+    let (w, h) = (96u32, 48u32);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let scene = CpuScene::new(
+        &rt.instances,
+        &rt.text.atlas,
+        &rt.images,
+        (w, h),
+        rt.clear_color_for([w as f32, h as f32]),
+    );
+    cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot paint");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let at = ((y * w + x) * 4) as usize;
+        [bgra[at + 2], bgra[at + 1], bgra[at], bgra[at + 3]]
+    };
+    // Earlier duplicate placement at [8..36, 8..36] must NOT punch a hole: opaque red stays intact.
+    assert_eq!(px(20, 20)[3], 255, "superseded Under slot must not leave a transparent hole");
+    assert!(px(20, 20)[0] > 200);
+    // Winning last placement at [56..84, 8..36] punches cleanly to (0, 0, 0, 0).
+    assert_eq!(px(70, 20), [0, 0, 0, 0], "winning Under slot must punch to alpha 0");
+
+    // An earlier Under slot overridden by a later Above slot must neutralize its hole punch too.
+    let mut rt_override = Runtime::new(
+        slot,
+        |s, _| {
+            el().size(96.0, 48.0)
+                .fill(rgb(0.9, 0.1, 0.1))
+                .child(
+                    el().key("under_first")
+                        .absolute(8.0, 8.0)
+                        .size(28.0, 28.0)
+                        .native_view_with_placement(s, NativeViewPlacement::Under),
+                )
+                .child(
+                    el().key("above_winner")
+                        .absolute(56.0, 8.0)
+                        .size(28.0, 28.0)
+                        .native_view_with_placement(s, NativeViewPlacement::Above),
+                )
+        },
+        (96.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    rt_override.frame(0.0);
+    assert!(
+        !rt_override
+            .instances
+            .iter()
+            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+        "Above winner must neutralize an earlier Under punch for the same NativeView slot"
+    );
+}
+
+#[test]
+fn under_host_descendant_controls_produce_hit_test_cutouts_while_above_excludes_them() {
+    struct DualSlots {
+        under: NativeView,
+        above: NativeView,
+    }
+    let mut rt = Runtime::new(
+        DualSlots { under: NativeView::new(), above: NativeView::new() },
+        |s, _| {
+            el().size(240.0, 120.0)
+                .child(
+                    el().key("under_host")
+                        .absolute(10.0, 10.0)
+                        .size(100.0, 80.0)
+                        .native_view_with_placement(&s.under, NativeViewPlacement::Under)
+                        .child(
+                            el().key("under_btn")
+                                .absolute(12.0, 14.0)
+                                .size(48.0, 24.0)
+                                .radius(6.0)
+                                .fill(rgb(0.2, 0.4, 0.9)),
+                        ),
+                )
+                .child(
+                    el().key("above_host")
+                        .absolute(120.0, 10.0)
+                        .size(100.0, 80.0)
+                        .native_view_with_placement(&s.above, NativeViewPlacement::Above)
+                        .child(
+                            el().key("above_btn")
+                                .absolute(12.0, 14.0)
+                                .size(48.0, 24.0)
+                                .fill(rgb(0.2, 0.4, 0.9)),
+                        ),
+                )
+        },
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.native_views().len(), 2);
+
+    let under_draw = rt
+        .native_views()
+        .iter()
+        .find(|d| d.placement == NativeViewPlacement::Under)
+        .expect("under draw");
+    assert_eq!(
+        under_draw.occluders.len(),
+        1,
+        "child button painted over an Under host must generate a hit-test cutout"
+    );
+    assert_rect_f32(under_draw.occluders[0].rect, [22.0, 24.0, 48.0, 24.0], "under child cutout");
+
+    let above_draw = rt
+        .native_views()
+        .iter()
+        .find(|d| d.placement == NativeViewPlacement::Above)
+        .expect("above draw");
+    assert!(
+        above_draw.occluders.is_empty(),
+        "Above host must continue excluding descendants from occluders"
+    );
 }

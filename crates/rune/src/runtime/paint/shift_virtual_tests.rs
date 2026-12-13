@@ -549,6 +549,8 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
     for scale in [1.0_f32, 1.5] {
         let mut rt = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
+        rt.set_wheel_glide(false);
+        fresh.set_wheel_glide(false);
         settle(&mut rt);
         settle(&mut fresh);
         rt.paint.keep.force_copy = true;
@@ -679,6 +681,7 @@ fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh
             let mut fresh = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
             strict.set_paint_keep_strict(true);
             for r in [&mut strict, &mut rt, &mut fresh] {
+                r.set_wheel_glide(false);
                 settle(r);
                 r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, start_y));
                 settle(r);

@@ -539,6 +539,7 @@ impl Host {
             launch_drawables,
             hidden_drawable: crate::window::HiddenDrawable::Full,
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+            metal_alpha: crate::window::MetalAlpha::Opaque,
             slot_wake,
             mode: crate::window::macos::SurfaceMode::Gpu,
             a11y_start,

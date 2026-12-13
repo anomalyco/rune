@@ -82,7 +82,7 @@ fn slide_fps_schedules_quiet_timer_wakes_and_releases_display_link() {
         let commits = rt.stats.commits;
         let mut wakes = 0usize;
         while let Some(due) = rt.wake_deadline() {
-            if due > 1.0 + 1e-9 {
+            if due > 1.0 + 1e-6 {
                 break;
             }
             assert!(!rt.frame(due - rt.clock));

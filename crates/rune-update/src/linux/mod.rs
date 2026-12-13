@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{DeltaBase, UpdateEngine};
@@ -73,7 +73,8 @@ pub struct Linux {
     launched_extracted: bool,
     last_candidate: Mutex<Option<FeedCandidate>>,
     staged: Mutex<Option<Staged>>,
-    fallback_version: Mutex<Option<String>>,
+    last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
+    last_stage_allows_fallback: AtomicBool,
     helper_exe_override: Option<PathBuf>,
 }
 
@@ -119,7 +120,8 @@ impl Linux {
             launched_extracted,
             last_candidate: Mutex::new(None),
             staged: Mutex::new(None),
-            fallback_version: Mutex::new(None),
+            last_install_failure: Mutex::new(None),
+            last_stage_allows_fallback: AtomicBool::new(true),
             helper_exe_override: None,
         })
     }
@@ -152,18 +154,15 @@ impl Linux {
     pub fn install_kind(&self) -> &InstallKind {
         &self.kind
     }
-
     pub fn updates_dir(&self) -> &Path {
         &self.updates
     }
-
     fn is_in_place(&self) -> bool {
         matches!(
             self.kind,
             InstallKind::AppImageInPlace { .. } | InstallKind::UnpackedInPlace { .. }
         )
     }
-
     fn installed_exe_path(&self) -> Option<PathBuf> {
         match &self.kind {
             InstallKind::AppImageInPlace { path, .. } => Some(path.clone()),
@@ -171,18 +170,6 @@ impl Linux {
                 Some(root.join("bin").join(&self.cfg.package_name))
             }
             InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => None,
-        }
-    }
-
-    fn record_fallback(&self, version: &str) {
-        if let Ok(mut slot) = self.fallback_version.lock() {
-            *slot = Some(version.to_owned());
-        }
-    }
-
-    fn clear_fallback(&self) {
-        if let Ok(mut slot) = self.fallback_version.lock() {
-            *slot = None;
         }
     }
 
@@ -230,7 +217,6 @@ impl Linux {
             uid,
         ) {
             receipt::PersistedLookup::ExactMatch(adopted) => {
-                self.clear_fallback();
                 if let Some(prev) = self.staged.lock().ok().and_then(|mut s| s.replace(adopted)) {
                     fs::remove_dir_all(prev.dir).ok();
                 }
@@ -250,35 +236,6 @@ impl Linux {
                 persisted_ready_dir: None,
             },
         }
-    }
-
-    fn prepare_stage_root(
-        &self,
-        dest: &Path,
-        expected_parent: (u64, u64),
-        is_unpacked: bool,
-        uid: u32,
-        version: &str,
-    ) -> Result<PathBuf, String> {
-        let check = if is_unpacked {
-            unpacked::check_writable(dest, &self.cfg)
-        } else {
-            appimage::check_writable(dest)
-        };
-        let fail = |e: String| {
-            self.record_fallback(version);
-            e
-        };
-        match check {
-            Ok(id) if id == expected_parent => {}
-            Ok(_) => return Err(fail("target parent directory changed since launch".into())),
-            Err(e) => return Err(fail(e)),
-        }
-        let dest_parent = dest
-            .parent()
-            .ok_or_else(|| fail("install target has no parent directory".into()))?;
-        receipt::choose_stage_root(&self.updates, dest_parent, expected_parent, uid, &self.cfg)
-            .map_err(fail)
     }
 
     fn stage_in_place(
@@ -301,13 +258,18 @@ impl Linux {
                 } => (preferred_base, persisted_ready_dir),
             };
         let is_unpacked = kind == StagedKind::Unpacked;
-        let stage_root =
-            self.prepare_stage_root(dest, expected_parent, is_unpacked, uid, &cand.offer.version)?;
+        let stage_root = env::prepare_stage_root(
+            &self.updates,
+            &self.cfg,
+            dest,
+            expected_parent,
+            is_unpacked,
+            uid,
+        )?;
         let allow_any = cfg!(debug_assertions) && crate::feed::is_loopback_http(&payload.url);
 
         let res = if is_unpacked {
             if payload.format != PayloadFormat::TarZst {
-                self.record_fallback(&cand.offer.version);
                 return Err(format!(
                     "release {} does not publish {}",
                     cand.offer.version, self.target_key
@@ -318,8 +280,6 @@ impl Linux {
                 version: ver.as_str(),
                 root: path.as_path(),
             });
-            // Keep `.AppImage` in `cand.fallback` strictly for external download fallback, never
-            // as a `.tar.zst` archive replacement during in-place unpacked staging.
             let mut stage_cand = cand.clone();
             if stage_cand
                 .fallback
@@ -344,9 +304,14 @@ impl Linux {
                         delta_opt,
                         report,
                     )
-                    .map_err(UpdateError::io)
                 })
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    self.last_stage_allows_fallback.store(
+                        crate::platform::stage_error_allows_fallback(&e),
+                        Ordering::Release,
+                    );
+                    e.to_string()
+                })
         } else {
             let target_mode = appimage::sanitize_exec_mode(
                 fs::symlink_metadata(dest)
@@ -369,7 +334,7 @@ impl Linux {
                     report,
                 )
             };
-            let mut out: Option<Result<Staged, String>> = None;
+            let mut out: Option<Result<Staged, UpdateError>> = None;
             if let Some((base_sha, base_ver, base_path)) = &preferred_base
                 && let Some(patch) = payload.select_delta(Some(base_sha), base_ver)
                 && let Ok(staged) = try_one(Some((patch, base_path)))
@@ -387,9 +352,15 @@ impl Linux {
             {
                 out = Some(Ok(staged));
             }
-            out.unwrap_or_else(|| try_one(None))
+            out.unwrap_or_else(|| try_one(None)).map_err(|e| {
+                self.last_stage_allows_fallback.store(
+                    crate::platform::stage_error_allows_fallback(&e),
+                    Ordering::Release,
+                );
+                e.to_string()
+            })
         };
-        self.finalize_stage_result(res, &stage_root, persisted_ready_dir, &cand.offer.version)
+        self.finalize_stage_result(res, &stage_root, persisted_ready_dir)
     }
 
     fn resolve_external_url(&self, cand: Option<&FeedCandidate>) -> Option<String> {
@@ -404,43 +375,51 @@ impl Linux {
             .external_download_url_for(cand, slug, prefer_fallback)
     }
 
+    /// Resolves **strictly** the canonical external installer URL (AppImage / `.deb` / `.rpm`)
+    /// without ever falling back to an in-app `.tar.zst` archive URL.
+    fn canonical_installer_url(&self) -> Option<String> {
+        let (primary, legacy) = match self.kind {
+            InstallKind::UnpackedInPlace { .. } | InstallKind::AppImageInPlace { .. } => (
+                self.appimage_fallback_key.as_str(),
+                self.legacy_appimage_fallback_key.as_str(),
+            ),
+            InstallKind::AppImageExternal | InstallKind::Deb | InstallKind::Rpm => {
+                (self.target_key.as_str(), self.legacy_target_key.as_str())
+            }
+        };
+        self.engine
+            .external_installer_url_strict(primary)
+            .or_else(|| self.engine.external_installer_url_strict(legacy))
+    }
+
     fn finalize_stage_result(
         &self,
         res: Result<Staged, String>,
         stage_root: &Path,
         persisted_ready_dir: Option<PathBuf>,
-        version: &str,
     ) -> Result<(), String> {
-        match res {
-            Ok(staged) => {
-                let keep_dir = staged.dir.clone();
-                self.clear_fallback();
-                let prev = self
-                    .staged
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.replace(staged));
-                if let Some(prev) = prev
-                    && prev.dir != keep_dir
-                {
-                    fs::remove_dir_all(prev.dir).ok();
-                }
-                if let Some(old_dir) = persisted_ready_dir
-                    && old_dir != keep_dir
-                {
-                    fs::remove_dir_all(old_dir).ok();
-                }
-                receipt::sweep_old_stages(&self.updates, &self.updates);
-                if stage_root != self.updates.as_path() {
-                    receipt::sweep_old_stages(stage_root, &self.updates);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.record_fallback(version);
-                Err(e)
-            }
+        let staged = res?;
+        let keep_dir = staged.dir.clone();
+        let prev = self
+            .staged
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(staged));
+        if let Some(prev) = prev
+            && prev.dir != keep_dir
+        {
+            fs::remove_dir_all(prev.dir).ok();
         }
+        if let Some(old_dir) = persisted_ready_dir
+            && old_dir != keep_dir
+        {
+            fs::remove_dir_all(old_dir).ok();
+        }
+        receipt::sweep_old_stages(&self.updates, &self.updates);
+        if stage_root != self.updates.as_path() {
+            receipt::sweep_old_stages(stage_root, &self.updates);
+        }
+        Ok(())
     }
 
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
@@ -464,7 +443,8 @@ impl Linux {
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
 
         let uid = dirfd::effective_uid();
-        let invalidate = |reason: String| -> Result<(), String> {
+        use crate::store::ApplyFailureKind;
+        let invalidate = |kind: ApplyFailureKind, reason: String| -> Result<(), String> {
             self.hooks.on_log(
                 true,
                 &format!(
@@ -472,54 +452,56 @@ impl Linux {
                     staged.dir.display()
                 ),
             );
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind,
+                    message: reason.clone(),
+                });
+            }
             receipt::clear_staged_receipt(&self.updates);
             fs::remove_dir_all(&staged.dir).ok();
             if let Ok(mut slot) = self.staged.lock() {
                 *slot = None;
             }
-            if relaunch {
-                self.record_fallback(&staged.version);
-            }
             Err(reason)
         };
 
-        let current_parent = if unpacked_bin_name.is_some() {
-            match unpacked::check_writable(dest, &self.cfg) {
-                Ok(id) if id == expected_parent => id,
-                Ok(_) => return invalidate("install parent directory changed since launch".into()),
-                Err(e) => return invalidate(e),
-            }
+        let (check_res, moved_msg) = if unpacked_bin_name.is_some() {
+            (
+                unpacked::check_writable(dest, &self.cfg),
+                "install parent directory changed since launch",
+            )
         } else {
-            match appimage::check_writable(dest) {
-                Ok(id) if id == expected_parent => id,
-                Ok(_) => {
-                    return invalidate("AppImage parent directory changed since launch".into());
-                }
-                Err(e) => return invalidate(e),
-            }
+            (
+                appimage::check_writable(dest),
+                "AppImage parent directory changed since launch",
+            )
+        };
+        let current_parent = match check_res {
+            Ok(id) if id == expected_parent => id,
+            Ok(_) => return invalidate(ApplyFailureKind::MechanismBlocked, moved_msg.into()),
+            Err(e) => return invalidate(ApplyFailureKind::MechanismBlocked, e),
         };
 
-        if let Some(bin_name) = unpacked_bin_name {
+        let verify_res = if let Some(bin_name) = unpacked_bin_name {
             let subdir = staged
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(unpacked::UNPACKED_SUBDIR);
-            if let Err(e) =
-                receipt::verify_ready_unpacked(&staged.dir, subdir, bin_name, staged.meta, uid)
-            {
-                return invalidate(e);
-            }
+            receipt::verify_ready_unpacked(&staged.dir, subdir, bin_name, staged.meta, uid)
         } else {
             let payload_name = staged
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(PAYLOAD_NAME);
-            if let Err(e) = receipt::verify_ready_meta(&staged.dir, payload_name, staged.meta, uid)
-            {
-                return invalidate(e);
-            }
+            receipt::verify_ready_meta(&staged.dir, payload_name, staged.meta, uid)
+        };
+        if let Err(e) = verify_res {
+            return invalidate(ApplyFailureKind::VerificationFailed, e);
         }
         rune_core::marks::mark("update.handoff.verified");
 
@@ -535,7 +517,7 @@ impl Linux {
             .as_deref()
             .unwrap_or_else(|| Path::new("/proc/self/exe"));
 
-        if let Err(e) = spawn::spawn_supervisor_with_exe(
+        spawn::spawn_supervisor_with_exe(
             helper_exe,
             std::process::id(),
             dest,
@@ -551,12 +533,7 @@ impl Linux {
             unpacked_bin_name,
             &args,
             &self.cfg,
-        ) {
-            if relaunch {
-                self.record_fallback(&staged.version);
-            }
-            return Err(e);
-        }
+        )?;
 
         if let Ok(mut slot) = self.staged.lock() {
             *slot = None;
@@ -631,13 +608,19 @@ impl Platform for Linux {
         if !self.is_in_place() {
             return Ok(Some(external()));
         }
-        let failed_same = self
-            .fallback_version
-            .lock()
-            .ok()
-            .is_some_and(|slot| slot.as_deref() == Some(cand.offer.version.as_str()));
-        if failed_same {
-            return Ok(Some(external()));
+        if self.installed_exe_path().is_some_and(|p| p.is_file())
+            && self
+                .engine
+                .store()
+                .load()
+                .ok()
+                .is_some_and(|d| d.is_mechanism_blocked(&cand.offer.version))
+            && let Some(installer_url) = self.canonical_installer_url()
+        {
+            return Ok(Some(Target::External {
+                version: cand.offer.version,
+                url: installer_url,
+            }));
         }
 
         let (label, path, parent_id, check_res) = match &self.kind {
@@ -680,6 +663,8 @@ impl Platform for Linux {
     }
 
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        self.last_stage_allows_fallback
+            .store(true, Ordering::Release);
         let cand = self
             .last_candidate
             .lock()
@@ -721,51 +706,81 @@ impl Platform for Linux {
     fn relaunches(&self) -> bool {
         false
     }
-
     fn supports_install_on_quit(&self) -> bool {
         self.is_in_place()
     }
-
     fn installs_on_quit(&self) -> bool {
         self.is_in_place() && self.cfg.updater.install_on_quit
     }
-
     fn install_on_quit(&self) {
         if self.is_in_place() {
             self.hand_off(false).ok();
         }
     }
-
     fn auto_install(&self) -> bool {
         self.cfg.updater.auto_install_on_ready
     }
-
     fn external(&self) -> bool {
         true
     }
-
     fn external_install(&self, url: &str) -> Result<(), String> {
         detect::open_external_url(url, self.hooks.as_ref())
     }
-
     fn external_install_system(&self, url: &str) -> Result<(), String> {
         detect::open_external_url_system(url)
     }
-
     fn fallback_download_url(&self) -> Option<String> {
-        if !self.is_in_place() {
-            return None;
-        }
-        let cand = self.last_candidate.lock().ok()?.clone();
-        self.resolve_external_url(cand.as_ref())
+        self.is_in_place()
+            .then(|| self.canonical_installer_url())
+            .flatten()
     }
-
     fn has_staged(&self) -> bool {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
     }
-
+    fn is_install_intact(&self) -> bool {
+        self.installed_exe_path().is_some_and(|p| p.is_file())
+    }
     fn take_last_error(&self) -> Option<String> {
-        receipt::take_apply_failure(&self.updates)
+        self.take_last_apply_failure().map(|f| f.message)
+    }
+    fn peek_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        if let Some(local) = self
+            .last_install_failure
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+        {
+            return Some(local);
+        }
+        receipt::peek_apply_failure_info(&self.updates)
+    }
+    fn clear_last_apply_failure(&self) {
+        if let Ok(mut s) = self.last_install_failure.lock() {
+            *s = None;
+        }
+        receipt::clear_apply_failure(&self.updates);
+    }
+    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        let f = self.peek_last_apply_failure();
+        self.clear_last_apply_failure();
+        f
+    }
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        if let Ok(g) = self.last_candidate.lock()
+            && let Some(ref c) = *g
+        {
+            let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
+            return Some((c.offer.version.clone(), sha));
+        }
+        let g = self.staged.lock().ok()?;
+        let s = g.as_ref()?;
+        Some((s.version.clone(), Some(s.sha256.clone())))
+    }
+    fn staged_digest(&self) -> Option<String> {
+        self.staged.lock().ok()?.as_ref().map(|s| s.sha256.clone())
+    }
+    fn stage_allows_external_fallback(&self) -> bool {
+        self.last_stage_allows_fallback.load(Ordering::Acquire)
     }
 }
 

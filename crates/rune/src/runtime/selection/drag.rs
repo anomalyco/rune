@@ -239,8 +239,9 @@ impl RuntimeCore {
         direct: bool,
         clicks: u8,
         shift: bool,
+        additive: bool,
     ) -> bool {
-        if shift || clicks != 1 {
+        if shift || additive || clicks != 1 {
             return false;
         }
         self.fill_text_near_node(ji);
@@ -534,6 +535,7 @@ impl RuntimeCore {
         }
         if !self.edit.input_click.captured()
             && !self.kbd.held_mods.shift
+            && !self.is_additive_multi_caret_down(i, false)
             && self.point_in_input_selection(i, x, y).is_some()
         {
             return Some(crate::el::Cursor::Default);

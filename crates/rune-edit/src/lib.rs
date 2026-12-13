@@ -69,6 +69,8 @@ pub use model::{
 };
 pub use multi_caret::Caret;
 #[doc(hidden)]
+pub use multi_caret::SavedCaret;
+#[doc(hidden)]
 pub use replace::{next_char, prev_backspace, prev_char};
 pub use secret::{SecretInput, SecretString, SecretVisibility};
 #[doc(hidden)]

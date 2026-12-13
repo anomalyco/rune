@@ -134,7 +134,9 @@ impl MotionState {
             }
         };
         let shown = st.shown();
-        let arrival = if snapped
+        // Zero explicitly lands the whole prefix, including any fade kept across an unmount.
+        let arrival = if fade == 0.0
+            || snapped
             || (!was_present && virtual_mount)
             || content.len() < shown
             || !content.is_char_boundary(shown)

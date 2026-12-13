@@ -574,18 +574,29 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DirtyState {
-    /// Activation, held announcement, focus/proxy-focus move, modal/menu toggle, focused input
-    /// value/selection edit, caret-browse selection edit, live-text edit, live-region update, or
-    /// `Tx::announce` — flushes immediately (0 ms) even during active motion.
+    /// Activation, held announcement, discrete semantic user input commit (`CommitWhy::INPUT`
+    /// outside active pointer/app drag when node topology, roles, visibility, or labels/text
+    /// changed), focus/proxy-focus move, modal/menu toggle, focused input value/selection edit,
+    /// caret-browse selection edit, live-text edit, live-region update, or `Tx::announce` —
+    /// flushes immediately (0 ms) even during active motion.
     pub(crate) urgent_semantic_dirty: bool,
     /// Layout, motion, scroll, or bounds change — held in `throttle::State::Defer` during
     /// active motion until motion settles (bounded by `throttle::MOTION_MAX_DEFER`).
     pub(crate) geometry_dirty: bool,
 }
 
-/// `O(1)` dirty classification separating urgent semantic mutations from geometry/motion updates.
+/// Dirty classification separating urgent semantic mutations from geometry/motion updates.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn dirty_state(view: SemanticView<'_>) -> DirtyState {
+    dirty_state_for_turn(view, false)
+}
+
+/// Dirty classification for a paced desktop turn, where `dragging` indicates active pointer
+/// capture or app/external drag so geometry-only drag frames (such as pane-resize drags carrying
+/// `CommitWhy::INPUT`) stay deferred in `throttle::State::Defer` unless an urgent AT state
+/// changed.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn dirty_state_for_turn(view: SemanticView<'_>, dragging: bool) -> DirtyState {
     let Some(tree) = view.a11y() else { return DirtyState::default() };
     let nodes = view.nodes();
     if view.drawn().len() != nodes.len() || nodes.is_empty() {
@@ -597,7 +608,11 @@ pub(crate) fn dirty_state(view: SemanticView<'_>) -> DirtyState {
     let Some(last) = tree.stamp.as_ref() else {
         return DirtyState { urgent_semantic_dirty: true, geometry_dirty: false };
     };
-    if urgent_non_commit(view, last) {
+    let discrete_input_semantic = !dragging
+        && last.commits != view.commits()
+        && (view.a11y_commit_why() & CommitWhy::INPUT) != 0
+        && last.semantic_content != stamp::semantic_content_hash(view);
+    if urgent_non_commit(view, last) || discrete_input_semantic {
         return DirtyState { urgent_semantic_dirty: true, geometry_dirty: false };
     }
     let vp = view.viewport();
@@ -610,14 +625,10 @@ pub(crate) fn dirty_state(view: SemanticView<'_>) -> DirtyState {
     DirtyState { urgent_semantic_dirty: false, geometry_dirty }
 }
 
-/// `O(1)` check for changes that must flush immediately to desktop AccessKit even while
-/// scroll, drag, or streaming text-growth motion is active: activation, held announcement,
-/// non-streaming commit (or any input commit), live-text change, focus or link-focus move,
-/// modal toggle, caret-browse selection change, `Tx::announce`, or `El::a11y_focused` /
-/// `El::a11y_modal` / live-region change.
+/// `O(1)` urgency check reusing an already-computed [`DirtyState`] so paced desktop syncs avoid
+/// scanning dirty state twice.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
-    let dirty = dirty_state(view);
+pub(super) fn urgent_from_dirty(view: SemanticView<'_>, dirty: DirtyState) -> bool {
     if dirty.urgent_semantic_dirty {
         return true;
     }
@@ -628,6 +639,16 @@ pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
         return false;
     };
     last.commits != view.commits() && !is_streaming_commit(view)
+}
+
+/// `O(1)` check for changes that must flush immediately to desktop AccessKit even while
+/// scroll, drag, or streaming text-growth motion is active: activation, held announcement,
+/// non-streaming commit (or any input commit), live-text change, focus or link-focus move,
+/// modal toggle, caret-browse selection change, `Tx::announce`, or `El::a11y_focused` /
+/// `El::a11y_modal` / live-region change.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
+    urgent_from_dirty(view, dirty_state(view))
 }
 
 /// Whether live region `id` is temporarily muted after returning unchanged from behind a modal.

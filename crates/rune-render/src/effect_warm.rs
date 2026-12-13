@@ -689,6 +689,42 @@ impl Renderer {
             self.layers.blur_atlas.pipelines = Some(ba);
         }
     }
+
+    /// Warms only backdrop-blur (and optionally colour-matrix filter) pipelines into the device
+    /// pipeline cache without allocating `Backdrop` copy or `Pyramid` textures, for handover
+    /// `warm_frame`.
+    #[doc(hidden)]
+    pub fn warm_backdrop_blur_pipelines(&mut self, device: &wgpu::Device, include_filter: bool) {
+        let layer_fmt = self.layer_format();
+        let mut blur = backdrop_blur::WarmedBackdropBlur::new(
+            device,
+            &self.bind_layout,
+            self.uber_key,
+            layer_fmt,
+        );
+        blur.ensure_composite(device, self.format);
+        if layer_fmt != self.format {
+            blur.ensure_composite(device, layer_fmt);
+        }
+        for (fmt, _) in &self.extra {
+            blur.ensure_composite(device, *fmt);
+        }
+        blur.drop_shader_module();
+        if include_filter {
+            let mut formats = Vec::with_capacity(2 + self.extra.len());
+            formats.push(self.format);
+            formats.push(layer_fmt);
+            for (fmt, _) in &self.extra {
+                formats.push(*fmt);
+            }
+            backdrop_blur::filter::BackdropFilterGpu::warm_pipelines(
+                device,
+                &self.bind_layout,
+                self.uber_key,
+                &formats,
+            );
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

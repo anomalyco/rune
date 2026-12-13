@@ -24,12 +24,14 @@ impl MacPlatform {
         zip_path: &Path,
     ) -> Result<(), String> {
         bundle::check_replaceable(&self.bundle.path, &self.config.app_name)?;
-        let staged = self.stage_in_dir(version, sha256, |_dir, unpacked| {
-            bundle::unpack_zip(zip_path, unpacked)?;
-            let app = bundle::find_app_bundle(unpacked)?;
-            self.verify_full_with_version(&app, version, self.check_gatekeeper())?;
-            Ok(app)
-        })?;
+        let staged = self
+            .stage_in_dir(version, sha256, |_dir, unpacked| {
+                bundle::unpack_zip(zip_path, unpacked).map_err(UpdateError::io)?;
+                let app = bundle::find_app_bundle(unpacked).map_err(UpdateError::verification)?;
+                self.verify_full_with_version(&app, version, self.check_gatekeeper())?;
+                Ok(app)
+            })
+            .map_err(|e| e.to_string())?;
         self.install_staged_slot(staged);
         Ok(())
     }
@@ -138,6 +140,12 @@ impl MacPlatform {
                 .map(|()| fb.checksum.to_hex())
         };
 
+        let is_quarantined_sha = |sha: &str| {
+            self.store
+                .load()
+                .ok()
+                .is_some_and(|d| d.is_quarantined(&cand.offer.version, Some(sha)))
+        };
         if let Ok(slot) = self.staged.lock()
             && let Some(st) = slot.as_ref()
             && st.version == cand.offer.version
@@ -145,6 +153,7 @@ impl MacPlatform {
         {
             let primary_hit = st.sha256.eq_ignore_ascii_case(&target_sha);
             let fallback_hit = !primary_hit
+                && !is_quarantined_sha(&st.sha256)
                 && verified_fallback_sha().is_some_and(|fb| st.sha256.eq_ignore_ascii_case(&fb));
             if primary_hit || fallback_hit {
                 return Ok(());
@@ -155,6 +164,7 @@ impl MacPlatform {
         }
         if let Some(fb_sha) = verified_fallback_sha()
             && fb_sha.len() == 64
+            && !is_quarantined_sha(&fb_sha)
             && self.adopt_persisted_stage(&cand.offer.version, &fb_sha)?
         {
             return Ok(());
@@ -174,10 +184,15 @@ impl MacPlatform {
                 delta_base,
                 |used_payload, delta| {
                     self.stage_one_payload(engine, cand, used_payload, delta, report)
-                        .map_err(UpdateError::verification)
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                self.last_stage_allows_fallback.store(
+                    crate::platform::stage_error_allows_fallback(&e),
+                    Ordering::Release,
+                );
+                e.to_string()
+            })?;
         self.install_staged_slot(staged);
         Ok(())
     }
@@ -204,7 +219,7 @@ impl MacPlatform {
         used_payload: &Payload,
         delta: Option<(&DeltaPatch, &Path)>,
         report: Report<'_>,
-    ) -> Result<Staged, String> {
+    ) -> Result<Staged, UpdateError> {
         let used_sha = used_payload.checksum.to_hex();
         self.stage_in_dir(&cand.offer.version, &used_sha, |dir, unpacked| {
             let _ = dir;
@@ -215,19 +230,25 @@ impl MacPlatform {
                         .bundle
                         .path
                         .file_name()
-                        .ok_or_else(|| "running app bundle has no name".to_owned())?;
+                        .ok_or_else(|| UpdateError::io("running app bundle has no name"))?;
                     let app = unpacked.join(app_name);
                     let clone_hook: crate::delta::CloneFileFn<'_> =
                         &super::clone::try_clone_regular_file;
-                    engine
-                        .stream_and_apply_delta(base_root, patch, &app, Some(clone_hook), report)
-                        .map_err(|e| e.to_string())?;
+                    engine.stream_and_apply_delta(
+                        base_root,
+                        patch,
+                        &app,
+                        Some(clone_hook),
+                        report,
+                    )?;
                     app
                 }
                 #[cfg(not(feature = "delta"))]
                 {
                     let _ = (patch, base_root);
-                    return Err("delta patching is disabled in this build".to_owned());
+                    return Err(UpdateError::unsupported(
+                        "delta patching is disabled in this build",
+                    ));
                 }
             } else {
                 #[cfg(feature = "tar-zst")]
@@ -237,27 +258,28 @@ impl MacPlatform {
                         portable_names: false,
                         ..crate::tar_zst::Policy::default()
                     };
-                    engine
-                        .stream_or_unpack_archive(
-                            used_payload,
-                            unpacked,
-                            policy,
-                            |zip_path, out| {
-                                bundle::unpack_zip(zip_path, out).map_err(UpdateError::verification)
-                            },
-                            report,
-                        )
-                        .map_err(|e| e.to_string())?;
+                    engine.stream_or_unpack_archive(
+                        used_payload,
+                        unpacked,
+                        policy,
+                        |zip_path, out| bundle::unpack_zip(zip_path, out).map_err(UpdateError::io),
+                        report,
+                    )?;
                 }
                 #[cfg(not(feature = "tar-zst"))]
                 {
                     use crate::model::{PayloadFormat, StagePhase};
 
                     if used_payload.format != PayloadFormat::Zip {
-                        return Err("tar.zst unpacking is disabled in this build".to_owned());
+                        return Err(UpdateError::unsupported(
+                            "tar.zst unpacking is disabled in this build",
+                        ));
                     }
-                    let archive = engine
-                        .download_verified_payload(used_payload, dir, "update.zip", |ph| {
+                    let archive = engine.download_verified_payload(
+                        used_payload,
+                        dir,
+                        "update.zip",
+                        |ph| {
                             if let StagePhase::Downloading { downloaded, total } = ph {
                                 report(
                                     StageStep::Downloading { delta: false },
@@ -265,14 +287,14 @@ impl MacPlatform {
                                     total.unwrap_or(used_payload.size),
                                 );
                             }
-                        })
-                        .map_err(|e| e.to_string())?;
+                        },
+                    )?;
                     report(StageStep::Unpacking, 0, 0);
-                    let res = bundle::unpack_zip(&archive, unpacked);
+                    let res = bundle::unpack_zip(&archive, unpacked).map_err(UpdateError::io);
                     std::fs::remove_file(&archive).ok();
                     res?;
                 }
-                bundle::find_app_bundle(unpacked)?
+                bundle::find_app_bundle(unpacked).map_err(UpdateError::verification)?
             };
             report(StageStep::Verifying, 0, 0);
             self.verify_full_with_version(&app, &cand.offer.version, self.check_gatekeeper())?;
@@ -284,45 +306,52 @@ impl MacPlatform {
         &self,
         version: &str,
         sha256: &str,
-        build: impl FnOnce(&Path, &Path) -> Result<PathBuf, String>,
-    ) -> Result<Staged, String> {
+        build: impl FnOnce(&Path, &Path) -> Result<PathBuf, UpdateError>,
+    ) -> Result<Staged, UpdateError> {
         let root = self.stage_root();
-        std::fs::create_dir_all(&root).map_err(|e| format!("could not create update dir: {e}"))?;
+        std::fs::create_dir_all(&root)
+            .map_err(|e| UpdateError::io(format!("could not create update dir: {e}")))?;
         let pid = std::process::id();
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = root.join(format!("stage-{pid}-{seq}"));
         std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("could not create stage dir: {e}"))?;
-        receipt::ensure_private_dir(&dir)?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| UpdateError::io(format!("could not create stage dir: {e}")))?;
+        receipt::ensure_private_dir(&dir).map_err(UpdateError::io)?;
         let ready_name = format!("ready-{sha256}-{pid}-{seq}");
         let ready_dir = root.join(&ready_name);
         let mut promoted = false;
-        let result = (|| {
+        let result = (|| -> Result<Staged, UpdateError> {
             let unpacked = dir.join("unpacked");
             std::fs::create_dir_all(&unpacked)
-                .map_err(|e| format!("could not create unpack dir: {e}"))?;
+                .map_err(|e| UpdateError::io(format!("could not create unpack dir: {e}")))?;
             let app = build(&dir, &unpacked)?;
             if self.config.prewarm {
                 bundle::warm_staged_bundle(&app, &self.exe_rel, &self.config.extra_warm_binaries);
             }
             let app_rel = app
                 .strip_prefix(&dir)
-                .map_err(|_| "staged app bundle escaped stage directory".to_owned())?
+                .map_err(|_| {
+                    UpdateError::verification("staged app bundle escaped stage directory")
+                })?
                 .to_path_buf();
             if std::fs::symlink_metadata(&ready_dir).is_ok() {
-                return Err(format!(
+                return Err(UpdateError::io(format!(
                     "could not promote staged bundle: {} already exists",
                     ready_dir.display()
-                ));
+                )));
             }
             std::fs::rename(&dir, &ready_dir)
-                .map_err(|e| format!("could not promote staged bundle: {e}"))?;
+                .map_err(|e| UpdateError::io(format!("could not promote staged bundle: {e}")))?;
             promoted = true;
-            receipt::ensure_private_dir(&ready_dir)?;
+            receipt::ensure_private_dir(&ready_dir).map_err(UpdateError::io)?;
             let ready_app = ready_dir.join(app_rel);
             let meta = receipt::staged_meta(&ready_app, &ready_app.join(&self.exe_rel))
                 .ok_or_else(|| {
-                    format!("could not inspect staged bundle {}", ready_app.display())
+                    UpdateError::io(format!(
+                        "could not inspect staged bundle {}",
+                        ready_app.display()
+                    ))
                 })?;
             receipt::write_staged_receipt(
                 &self.updates_dir,
@@ -331,7 +360,8 @@ impl MacPlatform {
                 meta,
                 version,
                 sha256,
-            )?;
+            )
+            .map_err(UpdateError::io)?;
             Ok(Staged {
                 version: version.to_owned(),
                 dir: ready_dir.clone(),

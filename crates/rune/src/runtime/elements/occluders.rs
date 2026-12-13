@@ -281,6 +281,18 @@ impl RuntimeCore {
         target_idx: usize,
         target_vis: [f32; 4],
     ) -> Vec<Occluder> {
+        self.drawn_above_node_with_descendants(target_idx, target_vis, false)
+    }
+
+    /// Like [`Self::drawn_above_node`], optionally including descendants of `target_idx` that
+    /// paint on top of it (needed for [`crate::NativeViewPlacement::Under`] hosts so child Rune
+    /// controls painted over the native view generate hit-test cutouts).
+    pub(in crate::runtime) fn drawn_above_node_with_descendants(
+        &self,
+        target_idx: usize,
+        target_vis: [f32; 4],
+        include_descendants: bool,
+    ) -> Vec<Occluder> {
         let vp = [0.0, 0.0, self.viewport.0.max(0.0), self.viewport.1.max(0.0)];
         if !vp[2].is_finite() || !vp[3].is_finite() || vp[2] <= 0.0 || vp[3] <= 0.0 {
             return Vec::new();
@@ -304,7 +316,10 @@ impl RuntimeCore {
 
         for k in (target_pos + 1)..count {
             let i = at(k);
-            if i >= n_nodes || self.tree.is_descendant(i, target_idx) || self.subtree_unmounted(i) {
+            if i >= n_nodes
+                || (!include_descendants && self.tree.is_descendant(i, target_idx))
+                || self.subtree_unmounted(i)
+            {
                 continue;
             }
             let Some((occ, cull_radii)) = self.node_occluder(i, vp) else {

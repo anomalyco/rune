@@ -472,9 +472,45 @@ fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
     assert!(components.contains("<main id=\"status\" aria-live=\"polite\">"));
 
     let handler = include_str!("../web/handler.rs");
-    assert!(!handler.contains("touch-action:none"));
-    assert!(handler.contains("touch-action:pinch-zoom"));
-    assert!(handler.contains("touch-action:pan-y pinch-zoom"));
+    let doc_start = handler
+        .find("if self.document {")
+        .expect("handler.rs must branch on self.document");
+    let embedded_start = doc_start
+        + handler[doc_start..]
+            .find("} else if self.embedded {")
+            .expect("handler.rs must branch on self.embedded");
+    let click_through_start = embedded_start
+        + handler[embedded_start..]
+            .find("} else if self.click_through_empty {")
+            .expect("handler.rs must branch on self.click_through_empty");
+    let fullscreen_start = click_through_start
+        + handler[click_through_start..]
+            .find("} else {")
+            .expect("handler.rs must have non-document full-viewport branch");
+    let fullscreen_end = fullscreen_start
+        + handler[fullscreen_start..]
+            .find("let asked = cpu_first_asked();")
+            .expect("end of canvas style branches in handler.rs");
+
+    let doc_branch = &handler[doc_start..embedded_start];
+    let click_through_branch = &handler[click_through_start..fullscreen_start];
+    let fullscreen_branch = &handler[fullscreen_start..fullscreen_end];
+
+    assert!(
+        doc_branch.contains("touch-action:pan-y pinch-zoom")
+            && !doc_branch.contains("touch-action:none"),
+        "document canvas branch must allow pan-y pinch-zoom and never set touch-action:none",
+    );
+    assert!(
+        click_through_branch.contains("touch-action:none")
+            && !click_through_branch.contains("touch-action:pan-y pinch-zoom"),
+        "click-through canvas branch must set touch-action:none",
+    );
+    assert!(
+        fullscreen_branch.contains("touch-action:none")
+            && !fullscreen_branch.contains("touch-action:pan-y pinch-zoom"),
+        "non-document full-viewport canvas branch must set touch-action:none",
+    );
 }
 
 #[test]

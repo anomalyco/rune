@@ -250,7 +250,7 @@ pub(super) fn visible_safe_bounds(
     (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
     (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
     (old_fade_origin, old_paint_fade_origin): ([f32; 4], [f32; 4]),
-    (clip_changed, fade_origin_changed, check_axes): (bool, bool, u8),
+    (clip_changed, fade_origin_changed, check_edges): (bool, bool, u8),
     (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y): (f32, f32, f32, f32, f32, f32),
 ) -> bool {
     let mut new_safe = intersect(intersect(pinh_clip, vis_clip), vp);
@@ -272,31 +272,34 @@ pub(super) fn visible_safe_bounds(
     if let Some((mask, radii)) = pcold.rounded {
         let e = radii.map(crate::render::corner_extent);
         for safe in [&mut old_safe, &mut new_safe] {
-            if ddx != 0.0 || (check_axes & 1) != 0 {
+            if ddx != 0.0 || (check_edges & 0b0101) != 0 {
                 safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
                 safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
             }
-            if ddy != 0.0 || (check_axes & 2) != 0 {
+            if ddy != 0.0 || (check_edges & 0b1010) != 0 {
                 safe[1] = safe[1].max(mask[1] + e[0].max(e[1]));
                 safe[3] = safe[3].min(mask[3] - e[2].max(e[3]));
             }
         }
     }
     let pad = 3.0;
-    for (axis, moved, dpx, sh) in [
-        (1usize, ddy != 0.0 || (check_axes & 2) != 0, ddy_px, shift_y),
-        (0, ddx != 0.0 || (check_axes & 1) != 0, ddx_px, shift_x),
+    for (axis, axis_moved, dpx, sh) in [
+        (1usize, ddy != 0.0, ddy_px, shift_y),
+        (0, ddx != 0.0, ddx_px, shift_x),
     ] {
-        if moved {
-            let (old_lo, old_hi) = (old_safe[axis] + pad, old_safe[axis + 2] - pad);
-            let (new_lo, new_hi) = (new_safe[axis] + pad, new_safe[axis + 2] - pad);
-            if sr.bounds[axis] < old_lo
-                || sr.bounds[axis + 2] > old_hi
-                || sr.bounds[axis] + dpx.min(sh) < new_lo
-                || sr.bounds[axis + 2] + dpx.max(sh) > new_hi
-            {
-                return false;
-            }
+        let lo_moved = axis_moved || (check_edges & (1 << axis)) != 0;
+        let hi_moved = axis_moved || (check_edges & (1 << (axis + 2))) != 0;
+        if lo_moved
+            && (sr.bounds[axis] < old_safe[axis] + pad
+                || sr.bounds[axis] + dpx.min(sh) < new_safe[axis] + pad)
+        {
+            return false;
+        }
+        if hi_moved
+            && (sr.bounds[axis + 2] > old_safe[axis + 2] - pad
+                || sr.bounds[axis + 2] + dpx.max(sh) > new_safe[axis + 2] - pad)
+        {
+            return false;
         }
     }
     true

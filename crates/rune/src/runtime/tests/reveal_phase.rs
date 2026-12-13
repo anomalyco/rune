@@ -17,6 +17,8 @@ use super::*;
 use crate::el::col;
 use crate::{TextStyle, text};
 
+mod reset_tests;
+
 /// The gated walk's depth: every sequence up to this many letters.
 const LENGTH: usize = 5;
 /// The ignored deep run's depth: the same walk, one letter further.
@@ -129,7 +131,7 @@ struct DevReveal {
 
 impl Dev {
     /// `commit/apply.rs`'s reveal block, as it was (with prefix-hash rewrite detection and
-    /// per-word fade duration continuity).
+    /// per-word fade duration continuity and explicit zero-duration resets).
     fn commit(&mut self, content: &str, was_present: bool, instant: bool, now: f64, facts: Facts) {
         use crate::runtime::motion::reveal_phase::FadingUnit;
         // Dev's `if spec.reveal >= 0.0`: a text with its reveal off keeps whatever it had, its
@@ -149,7 +151,7 @@ impl Dev {
             }
         });
         prune_words_per_fade(&mut st.words, now);
-        if instant || content.len() < st.len || !content.is_char_boundary(st.len) || !content.starts_with(&st.prefix) {
+        if instant || fade == 0.0 || content.len() < st.len || !content.is_char_boundary(st.len) || !content.starts_with(&st.prefix) {
             st.len = content.len();
             st.prefix.clear();
             st.prefix.push_str(content);
@@ -756,9 +758,13 @@ fn a_reveal_turned_off_mid_fade_keeps_what_arrives_for_later() {
 #[test]
 fn a_reveal_of_zero_shows_future_words_whole() {
     let mut w = Driven::new(Stream::streamed("a b"));
+    w.set(|s| s.content.push_str(" c")).unwrap();
+    w.tick(0.01).unwrap();
+    assert!(w.rt.motion.reveal_fading(w.id().unwrap()));
     w.set(|s| s.reveal = 0.0).unwrap();
     w.set(|s| s.content = "a b c d".to_owned()).unwrap();
-    w.set(|s| s.content = "a b c d e".to_owned()).unwrap();
+    w.set(|s| { s.reveal = FADE; s.content.push_str(" e"); }).unwrap();
+    assert_eq!(w.rt.motion.reveal_fade(w.id().unwrap()).unwrap().first_fading_byte(), Some(8));
     w.tick(0.1).unwrap();
 }
 
