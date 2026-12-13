@@ -627,9 +627,13 @@ impl WindowMonitor {
         self.sync_gauge();
     }
 
-    fn sync_gate(&self) {
-        self.gate
-            .set_enabled(self.visibility == Visibility::Visible && !self.capture.is_frozen());
+    pub(crate) fn sync_gate(&self) {
+        let trace_active = self
+            .trace
+            .as_deref()
+            .is_some_and(crate::chrome_trace::ChromeTraceRecorder::is_recording);
+        let active = self.visibility == Visibility::Visible || trace_active;
+        self.gate.set_enabled(active && !self.capture.is_frozen());
     }
 
     #[cfg(test)]

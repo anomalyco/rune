@@ -325,9 +325,11 @@ impl AndroidSurface {
                     queue.present(frame);
                 });
             }
-            let stamped = frame_reports.stamp();
-            *encoded = stamped;
-            *present_returned = stamped;
+            // `queue.present(frame)` runs asynchronously on `PresentWorker`, so only `encoded`
+            // is stamped on handoff; `present_returned` stays `None` rather than fabricating a
+            // completion timestamp before presentation runs.
+            *encoded = frame_reports.stamp();
+            *present_returned = None;
         } else {
             self.last_submit_nanos.store(0, Ordering::Release);
             {
@@ -738,8 +740,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
                 self.renderer,
                 &self.surface.gpu,
                 self.surface.surface.as_ref().map(|a| &a.config),
-                self.compositor.is_some(),
-                self.surface.alpha.is_some(),
+                self.damage.last_report(),
             );
         }
 

@@ -343,6 +343,7 @@ fn window_monitor_opt_in_trace_recording_integrates_with_live_frame_observations
     assert!(mon.borrow().is_trace_ring_allocated());
     assert!(mon.borrow().retained_bytes() > baseline_bytes);
 
+    // Frame 1: drawn with nested Runtime + Encode stages.
     {
         let mut scope = obs.enter_frame(&mut reports);
         let saved = scope.saved_attempt();
@@ -352,11 +353,20 @@ fn window_monitor_opt_in_trace_recording_integrates_with_live_frame_observations
         }
         scope.end();
         let now = rune::time::now();
+        reports.drawn(Some(now), None, now, 0.7);
+        reports.end_attempt(saved);
+    }
+    // Frame 2: async GPU completion for frame 1 arrives and correlates to frame 1's timestamp.
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        scope.end();
         reports.deliver_gpu_time(CompletedGpuTime {
             seq: 1,
             gpu_us: 900,
         });
-        reports.drawn(Some(now), None, now, 0.7);
+        let now = rune::time::now();
+        reports.drawn(Some(now), None, now, 0.3);
         reports.end_attempt(saved);
     }
 
@@ -392,4 +402,136 @@ fn window_monitor_opt_in_trace_recording_integrates_with_live_frame_observations
     mon.borrow_mut().release_trace_ring();
     assert!(!mon.borrow().is_trace_recording());
     assert!(!mon.borrow().is_trace_ring_allocated());
+}
+
+#[test]
+fn hidden_window_monitor_engages_and_releases_producer_gate_for_trace_recording() {
+    let mon = Rc::new(RefCell::new(
+        WindowMonitor::new(MonitorConfig::default()).unwrap(),
+    ));
+    let gate = mon.borrow().gate();
+    assert!(!gate.enabled(), "hidden monitor with trace off must keep gate disabled");
+
+    // Zero-capacity trace must not engage the producer gate.
+    mon.borrow_mut().set_trace_recording_with_capacity(true, 0);
+    assert!(!mon.borrow().is_trace_recording());
+    assert!(!gate.enabled());
+
+    let mon_obs = Rc::clone(&mon);
+    let obs = HostObservability::new(
+        WindowObservability {
+            on_frame_observation: Some(ObservationRegistration {
+                gate: gate.clone(),
+                hook: Box::new(move |ev| mon_obs.borrow_mut().observe(ev)),
+            }),
+            ..Default::default()
+        },
+        Some("main"),
+    );
+    let mut reports = FrameReports::with_observability(
+        None,
+        obs.wants_stages(),
+        obs.observation_slot(),
+        Some("main"),
+    );
+
+    // Enabling trace recording while hidden engages the producer gate and captures live frames.
+    mon.borrow_mut().set_trace_recording_with_capacity(true, 64);
+    assert!(mon.borrow().is_trace_recording());
+    assert!(gate.enabled(), "active trace recording must engage producer gate while hidden");
+
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        {
+            let _rt = StageGuard::enter(FrameStage::Runtime);
+        }
+        scope.end();
+        let now = rune::time::now();
+        reports.drawn(Some(now), None, now, 0.5);
+        reports.end_attempt(saved);
+    }
+    assert!(mon.borrow().trace_event_count() >= 3);
+
+    // Stopping trace recording while hidden releases the producer gate while retaining the trace.
+    mon.borrow_mut().set_trace_recording(false);
+    assert!(!gate.enabled(), "stopping trace recording while hidden must release gate");
+    assert!(mon.borrow().trace_event_count() >= 3);
+
+    // Re-enabling then releasing the trace ring also releases the gate.
+    mon.borrow_mut().set_trace_recording_with_capacity(true, 64);
+    assert!(gate.enabled());
+    mon.borrow_mut().release_trace_ring();
+    assert!(!gate.enabled());
+
+    // When overlay is visible, stopping trace recording keeps gate active; hiding overlay while
+    // trace is still recording keeps gate active; Freeze disables and Resume restores gate.
+    mon.borrow_mut().set_visible(true);
+    mon.borrow_mut().set_trace_recording_with_capacity(true, 64);
+    assert!(gate.enabled());
+    mon.borrow_mut().set_trace_recording(false);
+    assert!(gate.enabled(), "visible overlay keeps gate enabled after trace stops");
+    mon.borrow_mut().set_trace_recording_with_capacity(true, 64);
+    mon.borrow_mut().set_visible(false);
+    assert!(gate.enabled(), "active trace keeps gate enabled after overlay hides");
+
+    let now = rune::time::now();
+    mon.borrow_mut().control(Control::Freeze, now);
+    assert!(!gate.enabled(), "freezing monitor disables gate even while trace is set");
+    mon.borrow_mut().control(Control::Resume, now);
+    assert!(gate.enabled(), "resuming monitor re-engages gate while trace is still active");
+}
+
+#[test]
+fn unmatched_gpu_time_is_dropped_and_counted_never_fabricated() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(32);
+    rec.set_recording(true);
+
+    // Unmatched GpuTime before any encoded frame.
+    rec.observe(FrameObservation::GpuTime(CompletedGpuTime {
+        seq: 42,
+        gpu_us: 1_200,
+    }));
+    // Encode frame 0, then feed an unmatched GpuTime for unrelated frame 99.
+    rec.record_encoded_parts(
+        t(base, 5_000_000),
+        0,
+        FrameOutcome::Drawn,
+        None,
+        Some(0.5),
+        Some(0.3),
+        Some(60.0),
+        None,
+        None,
+        None,
+    );
+    rec.observe(FrameObservation::GpuTime(CompletedGpuTime {
+        seq: 99,
+        gpu_us: 888,
+    }));
+
+    assert_eq!(rec.unmatched_gpu_times(), 2);
+    assert_eq!(rec.len(), 1, "only frame 0 encoded marker must be recorded");
+
+    let export = rec.snapshot();
+    assert_eq!(export.unmatched_gpu_times(), 2);
+    let root = JsonParser::parse(&export.to_json_string()).expect("valid JSON");
+    assert_eq!(root.get("metadata").get("unmatchedGpuTimes").as_f64(), 2.0);
+
+    let gpu_events: Vec<&Json> = root
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "X" && e.get("cat").as_str() == "gpu")
+        .collect();
+    assert!(gpu_events.is_empty(), "unmatched GPU samples must never be fabricated onto unrelated frames");
+    assert!(
+        !root
+            .get("traceEvents")
+            .as_arr()
+            .iter()
+            .any(|e| e.get("tid").as_f64() == 2.0),
+        "no GPU track metadata should be emitted when zero GPU bars exist"
+    );
 }

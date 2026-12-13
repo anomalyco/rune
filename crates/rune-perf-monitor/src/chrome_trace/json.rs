@@ -42,6 +42,8 @@ pub(super) fn write_chrome_trace_json(
 
     out.write_all(b"],\"displayTimeUnit\":\"ms\",\"metadata\":{\"droppedEvents\":")?;
     write_u64(out, export.dropped_events)?;
+    out.write_all(b",\"unmatchedGpuTimes\":")?;
+    write_u64(out, export.unmatched_gpu_times)?;
     out.write_all(b",\"capacity\":")?;
     write_u64(out, export.capacity as u64)?;
     if let Some(gpu) = export.gpu_meta.as_deref() {

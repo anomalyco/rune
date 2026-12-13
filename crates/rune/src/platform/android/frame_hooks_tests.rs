@@ -423,3 +423,30 @@ fn android_gpu_telemetry_correlates_gpu_times_and_deduplicates_gpu_meta() {
         "cleared pending GPU times must not be delivered"
     );
 }
+
+#[test]
+fn embed_damage_report_preserves_partial_scroll_blit_and_whole_reasons() {
+    use crate::platform::embed_frame::{EmbedDamageReport, resolve_embed_damage_report};
+    use crate::render::KeptDraw;
+
+    assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::Partial)),
+        EmbedDamageReport { damage_pct: 18, whole_why: None }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::Whole)),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("kept behind") }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Err("backdrop blur")),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("backdrop blur") }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(false, 100, Some("first frame"), Ok(KeptDraw::Whole)),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("first frame") }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(false, 100, Some("scroll blit"), Ok(KeptDraw::Whole)),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("scroll blit") }
+    );
+}

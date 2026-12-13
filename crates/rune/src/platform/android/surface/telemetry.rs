@@ -223,19 +223,16 @@ impl AndroidGpuTelemetry {
         renderer: &crate::render::Renderer,
         gpu: &crate::render::Gpu,
         config: Option<&wgpu::SurfaceConfiguration>,
-        has_compositor: bool,
-        has_alpha: bool,
+        damage: crate::platform::embed_frame::EmbedDamageReport,
     ) {
         let draw_stats = renderer.take_frame_draw_stats();
-        let whole_why = if has_compositor {
-            Some("compositor")
-        } else if has_alpha {
-            Some("alpha")
-        } else {
-            Some("whole")
-        };
         let telemetry = slot.get_or_insert_with(|| Box::new(Self::new()));
-        telemetry.record_frame_stats(draw_stats.draw_calls, draw_stats.render_passes, 100, whole_why);
+        telemetry.record_frame_stats(
+            draw_stats.draw_calls,
+            draw_stats.render_passes,
+            damage.damage_pct,
+            damage.whole_why,
+        );
         if let Some(config) = config {
             let key: GpuMetaKey = (
                 gpu.device_key().as_u64(),

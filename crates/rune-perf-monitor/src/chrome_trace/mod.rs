@@ -209,6 +209,7 @@ pub struct ChromeTraceRecorder {
     recent_encoded_next: usize,
     gpu_meta: Option<Box<rune::GpuMeta>>,
     dropped_unallocated: u64,
+    unmatched_gpu_times: u64,
 }
 
 impl ChromeTraceRecorder {
@@ -233,6 +234,7 @@ impl ChromeTraceRecorder {
             recent_encoded_next: 0,
             gpu_meta: None,
             dropped_unallocated: 0,
+            unmatched_gpu_times: 0,
         }
     }
 
@@ -247,10 +249,14 @@ impl ChromeTraceRecorder {
     /// new events while retaining already-captured events for [`Self::snapshot`]; call
     /// [`Self::release`] to drop the heap buffer.
     pub fn set_recording(&mut self, active: bool) {
-        self.recording = active;
-        if active {
-            if self.ring.is_none() && self.capacity > 0 {
+        let enable = active && self.capacity > 0;
+        self.recording = enable;
+        if enable {
+            if self.ring.is_none() {
                 self.ring = TraceRing::try_new(self.capacity);
+                if self.ring.is_none() {
+                    self.recording = false;
+                }
             }
         } else {
             self.open_len = 0;
@@ -294,6 +300,13 @@ impl ChromeTraceRecorder {
             .saturating_add(self.ring.as_ref().map_or(0, |r| r.dropped))
     }
 
+    /// Total asynchronous `GpuTime` samples dropped because no matching encoded frame timestamp
+    /// was retained to anchor them accurately.
+    #[inline]
+    pub fn unmatched_gpu_times(&self) -> u64 {
+        self.unmatched_gpu_times
+    }
+
     /// Approximate Rust-heap bytes currently retained by this recorder.
     pub fn retained_bytes(&self) -> usize {
         let ring_bytes = self.ring.as_ref().map_or(0, TraceRing::retained_bytes);
@@ -319,6 +332,7 @@ impl ChromeTraceRecorder {
         self.recent_encoded = [None; RECENT_ENCODED_CAP];
         self.recent_encoded_next = 0;
         self.dropped_unallocated = 0;
+        self.unmatched_gpu_times = 0;
     }
 
     /// Stops recording and releases all heap storage held by the event ring and cached GPU meta.
@@ -359,7 +373,10 @@ impl ChromeTraceRecorder {
                 );
             }
             FrameObservation::GpuTime(gt) => {
-                let anchor_ns = self.lookup_encoded_ts(gt.seq).unwrap_or(self.last_ts_ns);
+                let Some(anchor_ns) = self.lookup_encoded_ts(gt.seq) else {
+                    self.unmatched_gpu_times = self.unmatched_gpu_times.saturating_add(1);
+                    return;
+                };
                 self.push_event(
                     anchor_ns,
                     TraceEventKind::GpuFrame {
@@ -408,6 +425,7 @@ impl ChromeTraceRecorder {
             thread_name: "UI",
             capacity: self.capacity,
             dropped_events: self.dropped_events(),
+            unmatched_gpu_times: self.unmatched_gpu_times,
             gpu_meta,
             events: events.into_boxed_slice(),
         }
@@ -580,6 +598,7 @@ pub struct ChromeTraceExport {
     pub(crate) thread_name: &'static str,
     pub(crate) capacity: usize,
     pub(crate) dropped_events: u64,
+    pub(crate) unmatched_gpu_times: u64,
     pub(crate) gpu_meta: Option<Box<rune::GpuMeta>>,
     pub(crate) events: Box<[TraceEvent]>,
 }
@@ -605,6 +624,12 @@ impl ChromeTraceExport {
     /// Number of events evicted or dropped before this snapshot was taken.
     pub fn dropped_events(&self) -> u64 {
         self.dropped_events
+    }
+
+    /// Number of unmatched asynchronous `GpuTime` samples dropped because no encoded frame
+    /// timestamp was available to anchor them.
+    pub fn unmatched_gpu_times(&self) -> u64 {
+        self.unmatched_gpu_times
     }
 
     /// Configured ring capacity of the source recorder.
@@ -656,6 +681,7 @@ impl WindowMonitor {
         } else if let Some(trace) = self.trace.as_deref_mut() {
             trace.set_recording(false);
         }
+        self.sync_gate();
         self.sync_gauge();
     }
 
@@ -679,6 +705,7 @@ impl WindowMonitor {
     /// Stops Chrome Trace recording and drops the trace ring heap buffer.
     pub fn release_trace_ring(&mut self) {
         self.trace = None;
+        self.sync_gate();
         self.sync_gauge();
     }
 
@@ -692,6 +719,7 @@ impl WindowMonitor {
                 thread_name: "UI",
                 capacity: 0,
                 dropped_events: 0,
+                unmatched_gpu_times: 0,
                 gpu_meta: self.gpu_meta().cloned().map(Box::new),
                 events: Box::default(),
             },
