@@ -539,6 +539,13 @@ fn diff_handlers_rare(
         }
         && a.gestures.as_ref().map(|g| &g.buttons) == gestures.as_ref().map(|g| &g.buttons)
         && a.app_drag.as_ref().map(|d| &d.preview) == app_drag.as_ref().map(|d| &d.preview)
+        && match (&a.long_press, long_press) {
+            (Some(la), Some(lb)) => {
+                la.delay.map(f64::to_bits) == lb.delay.map(f64::to_bits)
+                    && la.pointer_kinds == lb.pointer_kinds
+            }
+            _ => true,
+        }
         && match (&a.app_drop, app_drop) {
             (None, None) => true,
             (Some(da), Some(db)) => da.drops.same_shape(&db.drops),

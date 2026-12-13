@@ -221,7 +221,7 @@ pub(crate) struct HandlersRare {
     pub claims_drag_axis: Option<bool>,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
-    /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` (boxed so elements without one pay 8 bytes).
+    /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` / `El::long_press_pointer_kinds` (boxed so elements without one pay 8 bytes).
     pub long_press: Option<Box<LongPressSpec>>,
     /// `El::system_context_menu` (boxed so elements without one pay 8 bytes).
     pub system_context_menu: Option<Box<SystemContextMenuSpec>>,
@@ -320,13 +320,29 @@ impl EdgeDrags {
 }
 
 /// First-class long-press configuration and callbacks (`El::on_long_press`,
-/// `El::on_long_press_drag`, `El::long_press_delay`), boxed inside `Cold<HandlersRare>`.
-#[derive(Clone, Default)]
+/// `El::on_long_press_drag`, `El::long_press_delay`, `El::long_press_pointer_kinds`), boxed
+/// inside `Cold<HandlersRare>`.
+#[derive(Clone)]
 pub(crate) struct LongPressSpec {
     pub on_press: Option<PointerFn>,
     pub on_drag: Option<DragFn>,
     /// Positive finite hold duration override in seconds; `None` uses `Runtime::touch_long_press()`.
     pub delay: Option<f64>,
+    /// Bitmask of [`crate::PointerKind`] inputs permitted to arm this long-press handler.
+    /// Defaults to [`Self::ALL_POINTER_KINDS`] (`Mouse | Touch | Pen`).
+    pub pointer_kinds: u8,
+}
+
+impl Default for LongPressSpec {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            on_press: None,
+            on_drag: None,
+            delay: None,
+            pointer_kinds: Self::ALL_POINTER_KINDS,
+        }
+    }
 }
 
 /// Opt-in native system context menu configuration (`El::system_context_menu`), boxed inside
@@ -345,9 +361,45 @@ impl SystemContextMenuSpec {
 }
 
 impl LongPressSpec {
+    pub(crate) const KIND_MOUSE: u8 = 1 << 0;
+    pub(crate) const KIND_TOUCH: u8 = 1 << 1;
+    pub(crate) const KIND_PEN: u8 = 1 << 2;
+    pub(crate) const ALL_POINTER_KINDS: u8 =
+        Self::KIND_MOUSE | Self::KIND_TOUCH | Self::KIND_PEN;
+
+    #[inline]
+    pub(crate) const fn pointer_kind_bit(kind: crate::PointerKind) -> u8 {
+        match kind {
+            crate::PointerKind::Mouse => Self::KIND_MOUSE,
+            crate::PointerKind::Touch => Self::KIND_TOUCH,
+            crate::PointerKind::Pen => Self::KIND_PEN,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pointer_kinds_mask(
+        kinds: impl IntoIterator<Item = crate::PointerKind>,
+    ) -> u8 {
+        kinds
+            .into_iter()
+            .fold(0u8, |mask, kind| mask | Self::pointer_kind_bit(kind))
+    }
+
+    #[inline]
+    pub(crate) const fn allows_pointer_kind(&self, kind: crate::PointerKind) -> bool {
+        (self.pointer_kinds & Self::pointer_kind_bit(kind)) != 0
+    }
+
     #[inline]
     pub(crate) fn has_handler(&self) -> bool {
         self.on_press.is_some() || self.on_drag.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_default_empty(&self) -> bool {
+        !self.has_handler()
+            && self.delay.is_none()
+            && self.pointer_kinds == Self::ALL_POINTER_KINDS
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -361,13 +413,17 @@ impl LongPressSpec {
             (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
             _ => false,
         };
-        same_press && same_drag && self.delay.map(f64::to_bits) == other.delay.map(f64::to_bits)
+        same_press
+            && same_drag
+            && self.delay.map(f64::to_bits) == other.delay.map(f64::to_bits)
+            && self.pointer_kinds == other.pointer_kinds
     }
 
     pub(crate) fn same_shape(&self, other: &Self) -> bool {
         self.on_press.is_some() == other.on_press.is_some()
             && self.on_drag.is_some() == other.on_drag.is_some()
             && self.delay.map(f64::to_bits) == other.delay.map(f64::to_bits)
+            && self.pointer_kinds == other.pointer_kinds
     }
 }
 

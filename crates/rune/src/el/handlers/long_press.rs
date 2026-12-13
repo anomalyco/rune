@@ -1,6 +1,6 @@
 //! First-class long-press gesture setters on [`El`]: [`El::on_long_press`],
-//! [`El::on_long_press_handler`], [`El::long_press_delay`], [`El::on_long_press_drag`], and
-//! [`El::on_long_press_drag_handler`].
+//! [`El::on_long_press_handler`], [`El::long_press_delay`], [`El::long_press_pointer_kinds`],
+//! [`El::on_long_press_drag`], and [`El::on_long_press_drag_handler`].
 
 use std::time::Duration;
 
@@ -51,13 +51,65 @@ impl El {
     pub fn long_press_delay(mut self, delay: Duration) -> Self {
         let secs = delay.as_secs_f64();
         let sanitized = (secs.is_finite() && secs > 0.0).then_some(secs);
-        if let Some(spec) = self.handlers.long_press.as_deref_mut() {
-            spec.delay = sanitized;
-        } else if sanitized.is_some() {
+        let mut updated = false;
+        if let Some(rare) = self
+            .handlers
+            .get_mut_if_some()
+            .and_then(|h| h.rare.get_mut_if_some())
+        {
+            if let Some(spec) = rare.long_press.as_deref_mut() {
+                spec.delay = sanitized;
+                updated = true;
+            }
+            if updated && rare.long_press.as_deref().is_some_and(LongPressSpec::is_default_empty) {
+                rare.long_press = None;
+            }
+        }
+        if !updated && sanitized.is_some() {
             self.handlers.long_press = Some(Box::new(LongPressSpec {
-                on_press: None,
-                on_drag: None,
                 delay: sanitized,
+                ..LongPressSpec::default()
+            }));
+        }
+        self
+    }
+
+    /// Restricts which [`PointerKind`] inputs may arm [`El::on_long_press`] and
+    /// [`El::on_long_press_drag`] on this element.
+    ///
+    /// Defaults to all pointer kinds (`[PointerKind::Mouse, PointerKind::Touch, PointerKind::Pen]`).
+    /// Order-independent with [`El::on_long_press`], [`El::on_long_press_handler`],
+    /// [`El::on_long_press_drag`], [`El::on_long_press_drag_handler`], and
+    /// [`El::long_press_delay`]. Passing an empty iterator prevents any pointer kind from arming
+    /// long press on this element.
+    ///
+    /// When a pointer press hits an enabled element with a long-press handler whose allowed kinds
+    /// exclude that pointer's [`PointerKind`] (for example a `[PointerKind::Touch]` image link
+    /// held with a mouse or pen), long-press resolution stops at that element without arming or
+    /// bubbling to ancestor long-press handlers, keeping the press an ordinary click or drag.
+    pub fn long_press_pointer_kinds(
+        mut self,
+        kinds: impl IntoIterator<Item = PointerKind>,
+    ) -> Self {
+        let mask = LongPressSpec::pointer_kinds_mask(kinds);
+        let mut updated = false;
+        if let Some(rare) = self
+            .handlers
+            .get_mut_if_some()
+            .and_then(|h| h.rare.get_mut_if_some())
+        {
+            if let Some(spec) = rare.long_press.as_deref_mut() {
+                spec.pointer_kinds = mask;
+                updated = true;
+            }
+            if updated && rare.long_press.as_deref().is_some_and(LongPressSpec::is_default_empty) {
+                rare.long_press = None;
+            }
+        }
+        if !updated && mask != LongPressSpec::ALL_POINTER_KINDS {
+            self.handlers.long_press = Some(Box::new(LongPressSpec {
+                pointer_kinds: mask,
+                ..LongPressSpec::default()
             }));
         }
         self
