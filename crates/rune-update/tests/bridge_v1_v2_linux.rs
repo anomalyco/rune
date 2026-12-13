@@ -715,27 +715,25 @@ fn linux_external_open_desktop_v2_v1_forbidden_prefixes_and_env_merge() {
         let want = "refusing unsafe or reserved install prefix";
         assert!(e1.contains(want) && e2.contains(want), "{e1} | {e2}");
     }
-    for p in [
+    let no_create = [
         xdg.data_home.join("app"),
         custom.join("nested"),
         custom.join("new_leaf"),
-    ] {
-        assert!(!p.exists(), "must not create {}", p.display());
-    }
-
-    let (ed, ec, ac) = (sb.join("ed"), sb.join("ec"), sb.join("ac"));
+    ];
+    assert!(no_create.iter().all(|p| !p.exists()));
+    let (ed, ec, links) = (sb.join("ed"), sb.join("ec"), sb.join("links"));
+    let ac = links.join("ac");
     fs::create_dir_all(ec.join("sub")).unwrap();
+    fs::create_dir_all(&links).unwrap();
     std::os::unix::fs::symlink(ec.join("sub"), &ac).unwrap();
     let get_env = |k: &str| match k {
         "XDG_DATA_HOME" => Some(ed.clone().into_os_string()),
         "XDG_CONFIG_HOME" => Some(ac.join("..").into_os_string()),
         _ => None,
     };
-    for p in [ed.join("app"), ec.join("app")] {
-        assert!(install_cli::is_forbidden_prefix_with_env(
-            &p, &cfg, None, get_env
-        ));
-    }
+    let is_forb =
+        |p: &std::path::Path| install_cli::is_forbidden_prefix_with_env(p, &cfg, None, get_env);
+    assert!(is_forb(&ed.join("app")) && is_forb(&ec.join("x")) && !is_forb(&sb.join("clean_ok")));
     fs::remove_dir_all(&sb).ok();
 }
 
