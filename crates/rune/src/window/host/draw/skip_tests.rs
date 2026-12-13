@@ -791,3 +791,202 @@ mod resting_app_wake_tests {
         assert_eq!((rect_of(&host)[2], rect_of(&host)[3]), (20.0, 10.0), "resized image must relayout before first present");
     }
 }
+
+#[test]
+fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mutation() {
+    use std::time::Duration;
+
+    use crate::present::{
+        PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
+    };
+    use crate::window::WakeGate;
+    use crate::window::host::app::WindowApp;
+    use crate::window::surface::{FrameDecision, LoopGate, TouchKind};
+    use crate::{App, AppSpec, Color, Cx, El, GesturePhase, ScrollSpec, Tx, WheelEvent, col};
+
+    struct PrepollState {
+        polls: u32,
+        mutate_next: bool,
+        immediate_wake_next: bool,
+        tick: u32,
+    }
+
+    fn prepoll_view(s: &PrepollState, _: &mut Cx<PrepollState>) -> El {
+        let rows = (0..32usize).map(|i| {
+            el().key(format!("r-{i}")).size(180.0, 28.0).fill(if (i + s.tick as usize) % 2 == 0 {
+                Color { r: 0.16, g: 0.21, b: 0.29, a: 1.0 }
+            } else {
+                Color { r: 0.20, g: 0.27, b: 0.36, a: 1.0 }
+            })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(88))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 960.0), 0.0));
+        el().w_full().h_full().fill(Color { r: 0.07, g: 0.09, b: 0.12, a: 1.0 }).child(
+            col()
+                .key("scroll-list")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll(ScrollSpec::default())
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    fn prepoll_fn(s: &mut PrepollState, _: f64, tx: &mut Tx) -> bool {
+        s.polls += 1;
+        if s.immediate_wake_next {
+            s.immediate_wake_next = false;
+            tx.wake_after(Duration::ZERO);
+            return false;
+        }
+        tx.wake_after(Duration::from_millis(50));
+        if s.mutate_next {
+            s.mutate_next = false;
+            s.tick += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    let spec = AppSpec::new(
+        "PosePrepoll",
+        (240.0, 190.0),
+        || PrepollState { polls: 0, mutate_next: false, immediate_wake_next: false, tick: 0 },
+        prepoll_view,
+    );
+    let mut app = TypedWindowApp::from_app(App::new(spec), Arc::new(|| {}));
+    app.rt.set_system_reduced_motion(false);
+    app.rt.poll = Some(prepoll_fn);
+    let _ = app.rt.frame(0.0);
+    for _ in 0..8 {
+        if !app.rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let _ = app
+        .rt
+        .present_arm_pose_headless([240, 190])
+        .expect("retained scrollport must arm PoseOnly");
+
+    // 1. Due non-mutating `poll_wake_deadline()` pre-polls and stays on `FrameDecision::PoseOnly`
+    //    with zero disarm and zero `UnrelatedDirtyOrCommit` rejection.
+    app.rt.core_mut().clock += 0.06;
+    app.rt.wheel_event(
+        WheelEvent::new(0.0, -24.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    assert_eq!(
+        app.rt.core().can_pose_only_frame(),
+        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
+        "raw preflight must see due poll deadline before host pre-poll"
+    );
+    let polls_before = app.rt.state.polls;
+    let rej_before = app
+        .rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit);
+    let app_woken = WakeGate::new();
+    let res = super::quiet::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate::default(),
+        TouchKind::WheelOnly,
+        false,
+        true,
+        false,
+    );
+    assert!(res.pre_polled);
+    assert_eq!(res.decision, FrameDecision::PoseOnly);
+    assert_eq!(res.runtime_pose, Ok(()));
+    assert_eq!(app.rt.state.polls, polls_before + 1);
+    assert!(app.rt().paint.present.as_deref().unwrap().armed_pose_layer().is_some());
+    assert_eq!(
+        app.rt
+            .present_pose_telemetry()
+            .rejection_count(PoseRejectReason::UnrelatedDirtyOrCommit),
+        rej_before
+    );
+
+    // 2. Pure `app_wake_pending` (zero Shared updates) on `WheelOnly` pre-polls and stays `PoseOnly`.
+    let waker = app_woken.waker(|| true);
+    waker();
+    assert!(app_woken.is_pending());
+    let res_wake = super::quiet::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate { app_wake_pending: true, ..LoopGate::default() },
+        TouchKind::WheelOnly,
+        false,
+        true,
+        false,
+    );
+    assert!(res_wake.pre_polled);
+    assert!(!res_wake.app_wake_pending);
+    assert!(!app_woken.is_pending());
+    assert_eq!(res_wake.decision, FrameDecision::PoseOnly);
+
+    // 2b. `TouchKind::Other` (e.g. a completed click / host event with no pending commit or button
+    //     held) MUST fail closed to `FrameDecision::Full` and never bypass redraw into `PoseOnly`.
+    app.rt.pointer_move(100.0, 101.0);
+    let res_other = super::quiet::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate::default(),
+        TouchKind::Other,
+        false,
+        true,
+        false,
+    );
+    assert!(!res_other.pre_polled);
+    assert_eq!(res_other.decision, FrameDecision::Full);
+
+    // 3. A due mutating poll cleanly falls back to `FrameDecision::Full` and arms `TimerWake::Asked`
+    //    so the ensuing `Full` frame does not double-poll.
+    app.rt.state.mutate_next = true;
+    app.rt.core_mut().clock += 0.06;
+    let polls_before_mut = app.rt.state.polls;
+    let res_mut = super::quiet::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate::default(),
+        TouchKind::WheelOnly,
+        false,
+        true,
+        false,
+    );
+    assert!(res_mut.pre_polled);
+    assert_eq!(res_mut.decision, FrameDecision::Full);
+    assert_eq!(res_mut.runtime_pose, Err(PoseRejectReason::UnrelatedDirtyOrCommit));
+    assert_eq!(app.rt.state.polls, polls_before_mut + 1);
+    let _ = app.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        app.rt.state.polls,
+        polls_before_mut + 1,
+        "Full fallback after mutating pre-poll must not double-poll"
+    );
+
+    // 4. Timer-only pre-poll requesting `wake_after(Duration::ZERO)` (`needs_full == true` even
+    //    when returning `false` with `app_wake_pending == false`) MUST force `FrameDecision::Full`.
+    let _ = app.rt.present_arm_pose_headless([240, 190]).expect("re-arm PoseOnly");
+    app.rt.core_mut().clock += 0.06;
+    app.rt.wheel_event(
+        WheelEvent::new(0.0, -16.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true),
+    );
+    app.rt.state.immediate_wake_next = true;
+    let res_zero = super::quiet::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate::default(),
+        TouchKind::WheelOnly,
+        false,
+        true,
+        false,
+    );
+    assert!(res_zero.pre_polled);
+    assert_eq!(res_zero.decision, FrameDecision::Full);
+    assert_eq!(res_zero.runtime_pose, Err(PoseRejectReason::UnrelatedDirtyOrCommit));
+    app.rt.present_shutdown();
+}
