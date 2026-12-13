@@ -200,10 +200,60 @@ pub(crate) fn canonical_tag(tag: &str) -> Box<str> {
 /// Raw and likely-subtag-maximized components of a BCP 47 tag for [`crate::negotiate`].
 pub(crate) struct MaximizedTag {
     pub(crate) raw_language: Box<str>,
+    pub(crate) raw_script: Option<Box<str>>,
     pub(crate) raw_region: Option<Box<str>>,
+    pub(crate) variants: Box<[Box<str>]>,
     pub(crate) max_language: Box<str>,
     pub(crate) max_script: Option<Box<str>>,
     pub(crate) max_region: Option<Box<str>>,
+}
+
+fn is_script_subtag(subtag: &str) -> bool {
+    subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_region_subtag(subtag: &str) -> bool {
+    (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_variant_subtag(subtag: &str) -> bool {
+    match subtag.len() {
+        5..=8 => subtag.bytes().all(|b| b.is_ascii_alphanumeric()),
+        4 => {
+            subtag.as_bytes()[0].is_ascii_digit()
+                && subtag.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
+/// Extracts canonical (ASCII-lowercase, sorted, deduplicated) RFC 5646 variant subtags from an
+/// `Intl.Locale.prototype.baseName` string (`language[-script][-region][-variant]*`).
+fn extract_variants_from_base_name(base_name: &str) -> Box<[Box<str>]> {
+    let mut parts = base_name.split('-');
+    if parts.next().is_none() {
+        return Box::default();
+    }
+    let mut parts = parts.peekable();
+    if parts.peek().is_some_and(|s| is_script_subtag(s)) {
+        parts.next();
+    }
+    if parts.peek().is_some_and(|s| is_region_subtag(s)) {
+        parts.next();
+    }
+    let mut variants: Vec<Box<str>> = Vec::new();
+    for subtag in parts {
+        if is_variant_subtag(subtag) {
+            variants.push(subtag.to_ascii_lowercase().into_boxed_str());
+        }
+    }
+    if variants.is_empty() {
+        return Box::default();
+    }
+    variants.sort_unstable();
+    variants.dedup();
+    variants.into_boxed_slice()
 }
 
 /// Parses `tag` with `new Intl.Locale(tag)` and expands likely subtags with `.maximize()`.
@@ -215,9 +265,12 @@ pub(crate) fn parse_maximized_tag(tag: &str) -> Option<MaximizedTag> {
     let normalized = normalize_tag_sep(tag);
     if let Ok(raw) = Intl::Locale::new(&normalized) {
         let max = raw.maximize();
+        let base_name = String::from(raw.base_name());
         return Some(MaximizedTag {
             raw_language: String::from(raw.language()).into_boxed_str(),
+            raw_script: raw.script().map(|s| String::from(s).into_boxed_str()),
             raw_region: raw.region().map(|s| String::from(s).into_boxed_str()),
+            variants: extract_variants_from_base_name(&base_name),
             max_language: String::from(max.language()).into_boxed_str(),
             max_script: max.script().map(|s| String::from(s).into_boxed_str()),
             max_region: max.region().map(|s| String::from(s).into_boxed_str()),
@@ -239,6 +292,7 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
     let language = lang.to_ascii_lowercase().into_boxed_str();
     let mut script: Option<Box<str>> = None;
     let mut region: Option<Box<str>> = None;
+    let mut variants: Vec<Box<str>> = Vec::new();
     let mut in_extension = false;
     let mut in_private_use = false;
     let mut expecting_ext_subtag = false;
@@ -262,25 +316,36 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
         }
         if script.is_none()
             && region.is_none()
-            && subtag.len() == 4
-            && subtag.bytes().all(|b| b.is_ascii_alphabetic())
+            && variants.is_empty()
+            && is_script_subtag(subtag)
         {
             let mut s = subtag.to_ascii_lowercase();
             s[..1].make_ascii_uppercase();
             script = Some(s.into_boxed_str());
-        } else if region.is_none()
-            && ((subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit())))
-        {
+        } else if region.is_none() && variants.is_empty() && is_region_subtag(subtag) {
             region = Some(subtag.to_ascii_uppercase().into_boxed_str());
+        } else if is_variant_subtag(subtag) {
+            let lower = subtag.to_ascii_lowercase().into_boxed_str();
+            if variants.contains(&lower) {
+                return None;
+            }
+            variants.push(lower);
+        } else {
+            return None;
         }
     }
     if expecting_ext_subtag {
         return None;
     }
+    variants.sort_unstable();
+    let variants = if variants.is_empty() {
+        Box::default()
+    } else {
+        variants.into_boxed_slice()
+    };
 
     let (max_script, max_region) = if &*language == "zh" {
-        let inferred_script = script.or_else(|| {
+        let inferred_script = script.clone().or_else(|| {
             Some(Box::from(match region.as_deref() {
                 Some("TW" | "HK" | "MO") => "Hant",
                 _ => "Hans",
@@ -294,12 +359,14 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
         });
         (inferred_script, inferred_region)
     } else {
-        (script, region.clone())
+        (script.clone(), region.clone())
     };
 
     Some(MaximizedTag {
         raw_language: language.clone(),
+        raw_script: script,
         raw_region: region,
+        variants,
         max_language: language,
         max_script,
         max_region,

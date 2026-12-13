@@ -99,3 +99,65 @@ fn negotiate_preserves_preferred_order_and_ignores_invalid_tags() {
     assert_eq!(negotiate(std::iter::empty::<&str>(), &["en"]), None);
     assert_eq!(negotiate(["en"], &[]), None);
 }
+
+#[test]
+fn negotiate_prefers_exact_variant_and_avoids_shadowing_base_locale() {
+    // Regression cases from #6961: exact variant match is independent of catalog order
+    assert_eq!(negotiate(["ca-ES-valencia"], &["ca-ES", "ca-ES-valencia"]), Some(1));
+    assert_eq!(negotiate(["ca-ES-valencia"], &["ca-ES-valencia", "ca-ES"]), Some(0));
+
+    // Base locale is not shadowed by an earlier variant catalog
+    assert_eq!(negotiate(["ca-ES"], &["ca-ES-valencia", "ca-ES"]), Some(1));
+    assert_eq!(negotiate(["ca"], &["ca-ES-valencia", "ca-ES"]), Some(1));
+
+    // Likely-subtag variant matching works without an explicit region subtag
+    assert_eq!(negotiate(["ca-valencia"], &["ca-ES", "ca-ES-valencia"]), Some(1));
+    assert_eq!(negotiate(["ca-ES-valencia"], &["ca-ES", "ca-valencia"]), Some(1));
+}
+
+#[test]
+fn negotiate_falls_back_from_missing_variant_and_ranks_region_vs_variant() {
+    // Variant falls back to explicit region before bare language when absent
+    assert_eq!(negotiate(["ca-ES-valencia"], &["ca", "ca-ES"]), Some(1));
+    assert_eq!(negotiate(["ca-ES-valencia"], &["en", "ca"]), Some(1));
+
+    // Same-region base beats cross-region variant, while cross-region variant beats cross-region base
+    assert_eq!(negotiate(["de-AT-1996"], &["de-AT", "de-CH-1996"]), Some(0));
+    assert_eq!(negotiate(["de-AT-1996"], &["de-CH-1996", "de-AT"]), Some(1));
+    assert_eq!(negotiate(["ca-AD-valencia"], &["ca-ES", "ca-ES-valencia"]), Some(1));
+
+    // Norwegian cross-tag fallback prefers matching variant before variant-insensitive fallback
+    assert_eq!(negotiate(["nn-NO-fonipa"], &["nb-NO", "nb-NO-fonipa"]), Some(1));
+    assert_eq!(negotiate(["nn-NO-fonipa"], &["en", "nb-NO"]), Some(1));
+}
+
+#[test]
+fn negotiate_normalizes_variant_case_order_extensions_and_keeps_preference_priority() {
+    // Case, underscores, Unicode extensions, and canonical multi-variant ordering
+    assert_eq!(negotiate(["ca_es_VALENCIA"], &["ca-ES", "ca-ES-valencia"]), Some(1));
+    assert_eq!(
+        negotiate(["ca-ES-valencia-u-nu-latn"], &["ca-ES", "ca-ES-valencia"]),
+        Some(1)
+    );
+    assert_eq!(
+        negotiate(["ca-ES-valencia"], &["ca-ES", "ca-ES-valencia-u-nu-latn"]),
+        Some(1)
+    );
+    assert_eq!(
+        negotiate(["sl-rozaj-biske-1994"], &["sl-SI", "sl-SI-1994-biske-rozaj"]),
+        Some(1)
+    );
+    assert_eq!(
+        negotiate(["sl-SI-rozaj-biske-1994"], &["sl-SI", "sl-SI-1994-biske-rozaj"]),
+        Some(1)
+    );
+
+    // Duplicate variant subtag is invalid and skipped in favor of later preferred tags
+    assert_eq!(
+        negotiate(["ca-ES-valencia-valencia", "ca-ES"], &["ca-ES-valencia", "ca-ES"]),
+        Some(1)
+    );
+
+    // Earlier preferred language still wins via variant fallback before a later preferred language
+    assert_eq!(negotiate(["ca-ES-valencia", "es-ES"], &["es-ES", "ca-ES"]), Some(1));
+}
