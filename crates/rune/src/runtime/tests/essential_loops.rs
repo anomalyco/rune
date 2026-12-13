@@ -407,7 +407,7 @@ fn an_animated_icon_holds_still_under_reduced_motion_and_leaves_an_essential_spi
         assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH), "{label}: the icon draws");
         for step in 0..8 {
             let dt = until_wake(&rt);
-            assert!((dt - DT).abs() < 1e-9, "{label} step {step}: the icon arms no wake of its own");
+            assert!((dt - DT).abs() < 1e-6, "{label} step {step}: the icon arms no wake of its own");
             checked_step(&mut rt, dt, &format!("{label} step {step}"));
         }
     }

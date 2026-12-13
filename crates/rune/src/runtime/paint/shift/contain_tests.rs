@@ -225,8 +225,8 @@ fn paint_contained_clip_expansion_exposing_clipped_child_repaints_without_droppi
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let interior = col()
             .key("interior-pane")
-            .absolute(20.0, 20.0)
-            .size(120.0, 140.0)
+            .absolute(52.0, 20.0)
+            .size(90.0, 140.0)
             .fill(rgb(0.16, 0.20, 0.26))
             .paint_contained([0.375, 0.25])
             .child(text("Interior").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE));

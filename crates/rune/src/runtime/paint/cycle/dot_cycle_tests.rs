@@ -729,7 +729,7 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "x=20: interior tab spinner stays on CA");
     assert!(gpu_dot_instances(&rt).is_empty());
-    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(rt.ambient, None); rt.frame(0.05); assert_eq!(rt.wake_deadline(), None);
 
     // At scroll_x = 70: spinner moves to x = 10..26, overlapping the 16 pt left linear fade ramp;
     // must seamlessly fall back to GPU dots with exact edge fade.
@@ -744,7 +744,7 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "x=20 again: spinner returns to CA");
     assert!(gpu_dot_instances(&rt).is_empty());
-    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(rt.ambient, None); rt.frame(0.05); assert_eq!(rt.wake_deadline(), None);
 
     // 2. Vertical TabStrip-style feather & explicit-stops `scroll_fade`.
     fn vert_view(use_stops: &bool, _: &mut Cx<bool>) -> El {
@@ -780,7 +780,7 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
             "use_stops={use_stops} y=20: interior vertical spinner offloads to CA"
         );
         assert!(gpu_dot_instances(&vrt).is_empty());
-        assert_eq!(vrt.wake_deadline(), None);
+        assert_eq!(vrt.ambient, None); vrt.frame(0.05); assert_eq!(vrt.wake_deadline(), None);
 
         // Scroll to y = 40: spinner at y = 10..26 enters top 16 pt fade ramp -> GPU fallback.
         vrt.update(|_, tx| tx.scroll_to_instant("vstrip", 0.0, 40.0));

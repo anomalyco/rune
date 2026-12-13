@@ -439,6 +439,7 @@ fn content_local_descendant_clips_and_fades_admit_pose_only_while_outer_fades_re
             row()
                 .key(format!("card-{i}"))
                 .size(180.0, 36.0)
+                .px(12.0)
                 .fill(CARD_A)
                 .radius(8.0)
                 .clip_rounded(8.0)

@@ -13,6 +13,18 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
     Color { r, g, b, a: 1.0 }
 }
 
+fn make_pair<S: 'static>(
+    a: S, b: S, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32), scale: f32,
+) -> (Runtime<S>, Runtime<S>) {
+    let (mut cached, mut uncached) = (Runtime::new(a, view, size, Env::new(true, scale)), Runtime::new(b, view, size, Env::new(true, scale)));
+    for rt in [&mut cached, &mut uncached] {
+        rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+        rt.set_wheel_glide(false);
+    }
+    uncached.paint.text_quads.set_limits(0, 0);
+    (cached, uncached)
+}
+
 fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
     bytemuck::cast_slice::<Instance, u8>(&rt.instances).to_vec()
 }
@@ -158,38 +170,28 @@ fn settled_prefix_paragraphs_hit_quads_while_tail_fades_and_miss_on_ink_or_layou
     }
 
     fn view(s: &StreamState, _: &mut Cx<StreamState>) -> El {
-        col().w(s.width).h(320.0).child(
-            rich(s.content.clone(), s.spans.clone())
-                .key("code")
-                .w_full()
-                .wrap()
-                .by_line()
-                .font(TextStyle {
-                    family: Family::Mono,
-                    ..TextStyle::new(13.0, 400.0)
-                })
-                .reveal(0.16),
+        col().w_full().h_full().child(
+            col().w(s.width).h(320.0).child(
+                rich(s.content.clone(), s.spans.clone())
+                    .key("code")
+                    .w_full()
+                    .wrap()
+                    .by_line()
+                    .font(TextStyle { family: Family::Mono, ..TextStyle::new(13.0, 400.0) })
+                    .reveal(0.16),
+            ),
         )
     }
 
     let initial = StreamState {
         content: "fn alpha() -> u32 {\n    let x = 42;".to_owned(),
         spans: vec![
-            Span {
-                color: Some(rgb(0.85, 0.45, 0.25)),
-                ..Span::new(0, 2)
-            },
-            Span {
-                color: Some(rgb(0.35, 0.75, 0.95)),
-                ..Span::new(3, 8)
-            },
+            Span { color: Some(rgb(0.85, 0.45, 0.25)), ..Span::new(0, 2) },
+            Span { color: Some(rgb(0.35, 0.75, 0.95)), ..Span::new(3, 8) },
         ],
         width: 320.0,
     };
-
-    let mut cached = Runtime::new(initial.clone(), view, (360.0, 340.0), Env::new(true, 2.0));
-    let mut uncached = Runtime::new(initial, view, (360.0, 340.0), Env::new(true, 2.0));
-    uncached.paint.text_quads.set_limits(0, 0);
+    let (mut cached, mut uncached) = make_pair(initial.clone(), initial, view, (360.0, 340.0), 2.0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -301,9 +303,7 @@ fn exact_end_equals_first_boundary_and_continuing_grapheme_match_uncached() {
     let seed = Doc {
         text: "alpha\nbeta".to_owned(),
     };
-    let mut cached = Runtime::new(seed.clone(), view, (320.0, 260.0), Env::new(true, 2.0));
-    let mut uncached = Runtime::new(seed, view, (320.0, 260.0), Env::new(true, 2.0));
-    uncached.paint.text_quads.set_limits(0, 0);
+    let (mut cached, mut uncached) = make_pair(seed.clone(), seed, view, (320.0, 260.0), 2.0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -387,9 +387,9 @@ beta"),
     );
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
-    // Settle again, then append only a combining mark onto paragraph 1 plus a new fading paragraph 2
-    // (`"\u{0303}\ndelta"`): paragraph 1 reshapes (`LayoutId` changes), so it misses stale quads once,
-    // matches uncached bit-for-bit, and hits on the following mid-fade tick.
+    // Settle again, then append only a combining mark onto paragraph 2 ("gamma") plus a new fading
+    // paragraph 3 (`"\u{0303}\ndelta"`): paragraphs 0 & 1 stay unchanged and hit, while paragraph 2
+    // reshapes (`LayoutId` changes), misses once, and hits alongside 0 & 1 on the next fading tick.
     for _ in 0..40 {
         cached.frame(1.0 / 60.0);
         uncached.frame(1.0 / 60.0);
@@ -403,8 +403,8 @@ beta"),
     uncached.frame(1.0 / 120.0);
     assert_eq!(
         cached.paint.quads_copied(),
-        copies_reshape + 1,
-        "unchanged paragraph 0 hits while reshaped paragraph 1 misses stale quads"
+        copies_reshape + 2,
+        "unchanged paragraphs 0..=1 hit while reshaped paragraph 2 misses stale quads"
     );
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
@@ -415,8 +415,8 @@ beta"),
     uncached.frame(1.0 / 120.0);
     assert_eq!(
         cached.paint.quads_copied(),
-        copies_reshape_next + 2,
-        "newly cached reshaped paragraph 1 hits on subsequent fading frames"
+        copies_reshape_next + 3,
+        "newly cached reshaped paragraph 2 hits alongside 0..=1 on subsequent fading frames"
     );
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 }
@@ -446,9 +446,7 @@ fn rtl_bidi_ligatures_and_reshaped_tail_match_uncached_bit_for_bit() {
         body: "لا مرحبا rust_42 بالعالم\nfirst workflow flag office\nل".to_owned(),
     };
     for scale in [1.0, 2.0] {
-        let mut cached = Runtime::new(start.clone(), view, (360.0, 280.0), Env::new(true, scale));
-        let mut uncached = Runtime::new(start.clone(), view, (360.0, 280.0), Env::new(true, scale));
-        uncached.paint.text_quads.set_limits(0, 0);
+        let (mut cached, mut uncached) = make_pair(start.clone(), start.clone(), view, (360.0, 280.0), scale);
 
         cached.frame(0.0);
         uncached.frame(0.0);
@@ -520,23 +518,13 @@ fn fractional_scroll_clip_and_fade_during_reveal_match_uncached() {
         .map(|i| format!("Line {i:02}: settled streaming output inside clipped scrollport"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut cached = Runtime::new(
-        ScrollDoc {
-            content: settled_lines.clone(),
-        },
+    let (mut cached, mut uncached) = make_pair(
+        ScrollDoc { content: settled_lines.clone() },
+        ScrollDoc { content: settled_lines },
         view,
         (320.0, 160.0),
-        Env::new(true, 1.5),
+        1.5,
     );
-    let mut uncached = Runtime::new(
-        ScrollDoc {
-            content: settled_lines,
-        },
-        view,
-        (320.0, 160.0),
-        Env::new(true, 1.5),
-    );
-    uncached.paint.text_quads.set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -614,11 +602,9 @@ fn color_glyph_miss_in_settled_paragraph_matches_uncached_while_plain_sibling_hi
     let init = EmojiDoc {
         text: "ready X done\nplain settled sibling".to_owned(),
     };
-    let mut cached = Runtime::new(init.clone(), view, (320.0, 240.0), Env::new(true, 2.0));
-    let mut uncached = Runtime::new(init, view, (320.0, 240.0), Env::new(true, 2.0));
+    let (mut cached, mut uncached) = make_pair(init.clone(), init, view, (320.0, 240.0), 2.0);
     cached.add_font(colr_font.clone());
     uncached.add_font(colr_font);
-    uncached.paint.text_quads.set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -721,9 +707,7 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
             text: "first settled line\nsecond settled line".to_owned(),
             inked,
         };
-        let mut cached = Runtime::new(init.clone(), sel_view, (320.0, 220.0), Env::new(true, 2.0));
-        let mut uncached = Runtime::new(init, sel_view, (320.0, 220.0), Env::new(true, 2.0));
-        uncached.paint.text_quads.set_limits(0, 0);
+        let (mut cached, mut uncached) = make_pair(init.clone(), init, sel_view, (320.0, 220.0), 2.0);
         cached.frame(0.0);
         uncached.frame(0.0);
 
@@ -769,19 +753,7 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
     let mut edit = TextEdit::new("settled input line\nsecond line");
     edit.focused = true;
     edit.set_caret(edit.text.len());
-    let mut fc = Runtime::new(
-        FieldDoc { edit: edit.clone() },
-        field_view,
-        (320.0, 200.0),
-        Env::new(true, 2.0),
-    );
-    let mut fu = Runtime::new(
-        FieldDoc { edit },
-        field_view,
-        (320.0, 200.0),
-        Env::new(true, 2.0),
-    );
-    fu.paint.text_quads.set_limits(0, 0);
+    let (mut fc, mut fu) = make_pair(FieldDoc { edit: edit.clone() }, FieldDoc { edit }, field_view, (320.0, 200.0), 2.0);
     fc.frame(0.0);
     fu.frame(0.0);
     for rt in [&mut fc, &mut fu] {
@@ -886,9 +858,7 @@ second line"[..24],
             text: "first settled line\nsecond settled line".to_owned(),
             variant,
         };
-        let mut cc = Runtime::new(init.clone(), case_view, (300.0, 240.0), Env::new(true, 2.0));
-        let mut cu = Runtime::new(init, case_view, (300.0, 240.0), Env::new(true, 2.0));
-        cu.paint.text_quads.set_limits(0, 0);
+        let (mut cc, mut cu) = make_pair(init.clone(), init, case_view, (300.0, 240.0), 2.0);
         cc.frame(0.0);
         cu.frame(0.0);
 

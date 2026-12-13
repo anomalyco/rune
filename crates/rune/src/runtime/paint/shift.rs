@@ -434,10 +434,10 @@ pub(super) fn plan(
         old_entering_cold.fade_origin,
         old_entering_cold.paint_fade_origin,
     );
-    let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
-    let clip_changed = clip_axes != 0;
-    let fade_axes = super::reclip::fade_origin_changed_axes(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
-    let fade_origin_changed = fade_axes != 0;
+    let clip_edges = super::reclip::changed_edges(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
+    let clip_changed = clip_edges != 0;
+    let fade_edges = super::reclip::fade_origin_changed_edges(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
+    let fade_origin_changed = fade_edges != 0;
     if (clip_changed || fade_origin_changed) && super::reclip::blocked_by_sticky(rt, i) { return None; }
     let ddx = pinh.dx - sr.origin[0];
     let ddy = pinh.dy - sr.origin[1];
@@ -604,7 +604,7 @@ pub(super) fn plan(
             (old_outer_clip, old_outer_paint_clip),
             (pinh_clip, vis_clip),
             (old_fade_origin, old_paint_fade_origin),
-            (clip_changed, fade_origin_changed, clip_axes | fade_axes),
+            (clip_changed, fade_origin_changed, clip_edges | fade_edges),
             (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
         ) {
             return None;

@@ -209,6 +209,7 @@ fn shift_reuses_clip_radius_corners_nested_and_dirty_child_bit_exact() {
     let mut rt = Runtime::new(State { tint_row: false }, view, (420.0, 420.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(State { tint_row: false }, view, (420.0, 420.0), Env::new(true, 1.0));
     for r in [&mut rt, &mut fresh] {
+        r.set_wheel_glide(false);
         r.frame(0.0);
         r.update(|_, tx| tx.scroll_to_y("vp", 48.0));
         for _ in 0..90 { r.frame(1.0 / 120.0); }
@@ -289,6 +290,8 @@ fn shift_reclip_with_inner_layer_preserves_no_clip() {
     let w_fresh = Live::new(360.0f32);
     let mut rt = Runtime::new(State { w: w_rt.clone() }, view, (420.0, 420.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(State { w: w_fresh.clone() }, view, (420.0, 420.0), Env::new(true, 1.0));
+    rt.set_wheel_glide(false);
+    fresh.set_wheel_glide(false);
     rt.frame(0.0);
     fresh.frame(0.0);
     rt.paint.keep.force_copy = true;
@@ -568,6 +571,7 @@ fn shift_refuses_stationary_outer_group_rect_with_overflowing_group_hidden_child
         let mut fresh = Runtime::new((), view, (300.0, 200.0), Env::new(true, scale));
         strict.set_paint_keep_strict(true);
         for r in [&mut strict, &mut copy, &mut fresh] {
+            r.set_wheel_glide(false);
             r.frame(0.0);
         }
         copy.paint.keep.force_copy = true;
