@@ -210,9 +210,13 @@ impl RuntimeCore {
         self.commit.take_commit_why()
     }
 
-    #[inline]
-    pub(crate) fn clear_commit_why(&mut self) {
+    /// Reset once per recorded frame, across all its timer and settle passes.
+    pub(crate) fn begin_motion_gate_frame(&mut self) {
         self.commit.clear_commit_why();
+        for st in self.scroll.scrolls.values_mut() {
+            st.frame_keep_y = 0.0;
+            st.frame_scroll_motion = st.user_direct;
+        }
     }
 
     #[inline]

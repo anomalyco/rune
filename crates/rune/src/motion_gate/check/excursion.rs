@@ -76,7 +76,7 @@ pub(crate) fn max_track_excursion(rec: &Recording, t: &Track) -> Option<(f32, us
     if fs.len() < 3 {
         return None;
     }
-    let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
+    let hz = super::safe_hz(rec.hz);
     let win = (WINDOW_S * hz).round().max(2.0) as usize;
     let faint = rule("faint");
     let visible = |j: usize| {

@@ -288,25 +288,9 @@ impl RuntimeCore {
     }
 
     /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    #[inline]
     pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
-        let mut out = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
-                continue;
-            }
-            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
-            let offset_y = match st.drawn {
-                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
-                other => other.y() as f32,
-            };
-            out.push(crate::motion_gate::check::ScrollSample {
-                path: n.path.to_string(),
-                offset_y,
-                max_y: st.max as f32,
-                pinned: st.pinned(),
-            });
-        }
-        out
+        self.rich_scroll_samples()
     }
 
     pub fn elements(&self) -> Vec<ElementInfo> {

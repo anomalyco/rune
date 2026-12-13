@@ -455,3 +455,119 @@ fn scroll_bar_in_growth_row_keeps_thumb_in_track_across_commits() {
         );
     }
 }
+
+#[test]
+fn motion_gate_thumb_and_viewport_phase_pass_for_native_clear_border_and_xy_scrollbars() {
+    use rune::motion_gate::{Run, ViewportWitness, check_json};
+    use rune::{Cx, Env, Runtime, ScrollSpec, WheelEvent};
+
+    fn native_1d_view(rows: &usize, _: &mut Cx<usize>) -> El {
+        let style = ScrollBarStyle::native(
+            Color::srgba_u8(255, 255, 255, 140),
+            Color::srgba_u8(255, 255, 255, 220),
+        )
+        .inside()
+        .always_visible();
+        let mut list = col().w_full();
+        for idx in 0..*rows {
+            list = list.child(el().key(format!("r-{idx}")).w_full().h(36.0));
+        }
+        col()
+            .key("vp")
+            .w(240.0)
+            .h(180.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+            .scroll_bar_styled(style)
+    }
+
+    for scale in [1.0_f32, 2.0] {
+        let rt = Runtime::new(24usize, native_1d_view, (240.0, 180.0), Env::new(true, scale));
+        let mut run = Run::new(rt, 120.0);
+        run.idle(0.2);
+        run.step();
+        run.watch_viewport(ViewportWitness::new("vp"));
+        run.act("wheel", |rt| {
+            rt.wheel_event(WheelEvent::new(0.0, -48.0).notch(true).at(120.0, 90.0));
+        });
+        run.step_n(20);
+        run.act("scroll-to", |rt| {
+            rt.update(|_, tx| tx.scroll_to("vp", 0.0, 260.0));
+        });
+        run.play(0.4);
+        run.drain(0);
+
+        assert_eq!(run.rec.scroll_tracks[0][0].thumb_spec, Some((32.0, 0.0, 2.0)));
+        let findings = run.finish();
+        let phase_errs: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.kind, "thumb-phase" | "viewport-phase" | "wake-after-drain"))
+            .collect();
+        assert!(
+            phase_errs.is_empty(),
+            "scale={scale}: ScrollBarStyle::native() must never false-positive thumb-phase or viewport-phase: {phase_errs:?}"
+        );
+        let replayed = check_json(&run.rec.to_json()).expect("replay ScrollBarStyle::native JSON");
+        assert_eq!(findings.len(), replayed.len());
+    }
+
+    // 2-axis `scroll_bars_xy`: pulsing the horizontal bar while the vertical bar stays hidden
+    // must never probe `"scroll-bar-x"`'s horizontal `"thumb"` as the vertical thumb.
+    fn xy_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .key("canvas")
+            .size(220.0, 160.0)
+            .scroll_xy()
+            .child(el().size(900.0, 900.0))
+            .scroll_bars_xy(&k)
+    }
+
+    let rt_xy = Runtime::new((), xy_view, (220.0, 160.0), Env::new(true, 2.0));
+    let mut run_xy = Run::new(rt_xy, 120.0);
+    run_xy.idle(0.2);
+    run_xy.step();
+    run_xy.watch_viewport(ViewportWitness::new("canvas"));
+    run_xy.act("wheel-x", |rt| {
+        rt.wheel_event(WheelEvent::new(-60.0, 0.0).precise(true).at(110.0, 80.0));
+    });
+    run_xy.step_n(12);
+    assert!(
+        run_xy.rec.scroll_tracks.iter().flatten().all(|s| s.painted_thumb.is_none()),
+        "horizontal-only scroll pulse must not probe horizontal thumb as vertical painted_thumb"
+    );
+    let xy_errs: Vec<_> = run_xy
+        .finish()
+        .into_iter()
+        .filter(|f| matches!(f.kind, "thumb-phase" | "viewport-phase"))
+        .collect();
+    assert!(xy_errs.is_empty(), "2-axis horizontal pulse must not trigger thumb-phase: {xy_errs:?}");
+}
+
+#[test]
+fn native_xy_thumb_uses_the_vertical_styles_clear_border_minimum_and_scale() {
+    use rune::motion_gate::{Run, ViewportWitness};
+
+    fn view(_: &(), _: &mut rune::Cx<()>) -> El {
+        let style = ScrollBarStyle::native(Color::WHITE, Color::WHITE).inside().always_visible();
+        col()
+            .key("canvas")
+            .size(220.0, 160.0)
+            .scroll_xy()
+            .child(el().size(900.0, 2000.0))
+            .scroll_bars_xy_styled(style.min_thumb(40.0).device_pixels(2.0), style.horizontal())
+    }
+
+    let rt = rune::Runtime::new((), view, (220.0, 160.0), rune::Env::new(true, 2.0));
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.2);
+    run.watch_viewport(ViewportWitness::new("canvas"));
+    run.step();
+    run.act("scroll", |rt| rt.update(|_, tx| tx.scroll_to("canvas", 0.0, 420.0)));
+    run.step_n(4);
+    let sample = &run.rec.scroll_tracks[0][0];
+    assert_eq!(sample.thumb_spec, Some((40.0, 2.0, 2.0)));
+    assert!(sample.painted_thumb.is_some());
+    let findings = run.finish();
+    assert!(!findings.iter().any(|f| f.kind == "thumb-phase"), "{findings:?}");
+}
