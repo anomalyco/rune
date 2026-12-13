@@ -422,6 +422,10 @@ struct Running {
     window_handle: crate::WindowHandle,
     /// True when this `Running` owns destroying its GPU device on close (false for shared WebGPU).
     owns_gpu_device: bool,
+    /// True when this `Running` shares its WebGPU device with sibling islands on the same host.
+    shares_gpu_device: bool,
+    /// Set once a device/context loss arrives so lost renderers never republish stale GPU bytes.
+    gpu_device_lost: bool,
     /// `App::on_ready`, which runs once that first frame is presented, as a window's does.
     on_ready: Option<crate::app::OnWindow>,
     /// `App::on_frame_encoded`'s reports: each drawn frame, numbered.

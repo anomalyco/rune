@@ -135,7 +135,7 @@ impl Browser {
                 let lost_epoch = side.gpu.device_key().as_u64();
                 side.gpu.device.destroy();
                 drop(side);
-                r.clear_gpu_residency(Some(lost_epoch));
+                r.mark_gpu_device_lost(Some(lost_epoch));
                 r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu();
@@ -256,7 +256,7 @@ impl Browser {
             r.shutdown_retained_present();
             let lost_epoch = r.draw.gpu().map(|s| s.gpu.device_key().as_u64());
             r.draw.enter_terminal_failed();
-            r.clear_gpu_residency(lost_epoch);
+            r.mark_gpu_device_lost(lost_epoch);
             r.app.release_compositor_gpu();
             r.in_canvas.release_gpu();
             r.app.rt_mut().reset_shader_statuses();

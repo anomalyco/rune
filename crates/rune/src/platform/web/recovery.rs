@@ -94,7 +94,7 @@ impl Browser {
         let lost_epoch = side.gpu.device_key().as_u64();
         side.gpu.device.destroy();
         drop(side);
-        r.clear_gpu_residency(Some(lost_epoch));
+        r.mark_gpu_device_lost(Some(lost_epoch));
         r.sync_gpu_panic_state();
         r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
@@ -207,7 +207,7 @@ impl Browser {
                         let lost_epoch = side.gpu.device_key().as_u64();
                         side.gpu.device.destroy();
                         drop(side);
-                        r.clear_gpu_residency(Some(lost_epoch));
+                        r.mark_gpu_device_lost(Some(lost_epoch));
                         r.note_retained_present_device_lost();
                         r.app.release_compositor_gpu();
                         r.in_canvas.release_gpu();
@@ -371,11 +371,17 @@ impl Browser {
             match side {
                 Ok(side) => {
                     use web_math::draw_mode::{WebDrawEffect, WebDrawEvent};
+                    let shares_device = self
+                        .shared_webgpu
+                        .as_ref()
+                        .is_some_and(|shared| side.gpu.device == shared.device);
                     r.last_presented = None;
                     let mut mode = r.draw.mode();
                     match mode.step(WebDrawEvent::WebGpuRecovered).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
                             r.draw = Draw::Gpu(side);
+                            r.gpu_device_lost = false;
+                            r.shares_gpu_device = shares_device;
                             r.sync_gpu_panic_state();
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
@@ -396,6 +402,8 @@ impl Browser {
                                 unreachable!("checked above")
                             };
                             r.draw = Draw::handing_over(cpu, side, Some(barrier));
+                            r.gpu_device_lost = false;
+                            r.shares_gpu_device = shares_device;
                             r.sync_gpu_panic_state();
                             if restored { crate::marks::mark("web.gpu.restored"); }
                             crate::marks::mark("web.gpu.ready");

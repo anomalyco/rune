@@ -18,6 +18,7 @@ use super::Running;
 struct MemoryEntry {
     running: Weak<RefCell<Option<Running>>>,
     include_shared: bool,
+    ever_inspected: bool,
     last_published: Option<IslandMemory>,
 }
 
@@ -51,6 +52,7 @@ impl Registration {
                         MemoryEntry {
                             running: Weak::clone(&running),
                             include_shared: true,
+                            ever_inspected: false,
                             last_published: None,
                         },
                     );
@@ -61,6 +63,7 @@ impl Registration {
                         MemoryEntry {
                             running,
                             include_shared: false,
+                            ever_inspected: false,
                             last_published: None,
                         },
                     );
@@ -102,10 +105,19 @@ pub(super) fn clear_all() {
 fn sample_entry(primary: bool, id: u64) -> Option<IslandMemory> {
     let (weak, include_shared, fallback) = MEMORY_REGISTRY
         .try_with(|cell| {
-            let reg = cell.borrow();
-            let map = if primary { &reg.primary } else { &reg.islands };
-            map.get(&id)
-                .map(|e| (Weak::clone(&e.running), e.include_shared, e.last_published))
+            let mut reg = cell.try_borrow_mut().ok()?;
+            let map = if primary {
+                &mut reg.primary
+            } else {
+                &mut reg.islands
+            };
+            let entry = map.get_mut(&id)?;
+            entry.ever_inspected = true;
+            Some((
+                Weak::clone(&entry.running),
+                entry.include_shared,
+                entry.last_published,
+            ))
         })
         .ok()??;
     let rc = weak.upgrade()?;
@@ -117,7 +129,11 @@ fn sample_entry(primary: bool, id: u64) -> Option<IslandMemory> {
     drop(guard);
     let _ = MEMORY_REGISTRY.try_with(|cell| {
         if let Ok(mut reg) = cell.try_borrow_mut() {
-            let map = if primary { &mut reg.primary } else { &mut reg.islands };
+            let map = if primary {
+                &mut reg.primary
+            } else {
+                &mut reg.islands
+            };
             if let Some(entry) = map.get_mut(&id) {
                 entry.last_published = Some(sampled);
             }
@@ -137,17 +153,43 @@ pub(crate) fn sample_island_memory(island_id: u64) -> Option<IslandMemory> {
 }
 
 impl Running {
+    /// Returns the active GPU side only while its device has not been lost.
+    #[inline]
+    fn live_gpu(&self) -> Option<&super::gpu::GpuSide> {
+        if self.gpu_device_lost {
+            return None;
+        }
+        self.draw.gpu().filter(|side| !side.gpu.is_lost())
+    }
+
+    fn has_memory_inspector(&self) -> bool {
+        let primary_id = self._memory.primary_id;
+        let island_id = self._memory.island_id;
+        if primary_id.is_none() && island_id.is_none() {
+            return false;
+        }
+        MEMORY_REGISTRY
+            .try_with(|cell| {
+                let Ok(reg) = cell.try_borrow() else {
+                    return false;
+                };
+                primary_id
+                    .is_some_and(|pid| reg.primary.get(&pid).is_some_and(|e| e.ever_inspected))
+                    || island_id
+                        .is_some_and(|iid| reg.islands.get(&iid).is_some_and(|e| e.ever_inspected))
+            })
+            .unwrap_or(false)
+    }
+
     /// Samples this web canvas's live GPU, surface, CPU runtime, and sharing footprint.
     pub(super) fn sample_memory(&mut self, include_shared: bool) -> IslandMemory {
-        let (gpu, configured_surface, device_shared) = match self.draw.gpu() {
+        let (gpu, configured_surface, device_shared) = match self.live_gpu() {
             Some(side) => {
                 let wid = self.app.rt().residency_window_id();
                 let usage = side.renderer.gpu_resource_usage_for(wid);
                 let surface = (!super::gpu::is_unconfigured(side))
                     .then(|| SurfaceConfigSummary::from_config(&side.config));
-                let device_shared =
-                    side.backend == wgpu::Backend::BrowserWebGpu && !self.owns_gpu_device;
-                (Some(usage), surface, device_shared)
+                (Some(usage), surface, self.shares_gpu_device)
             }
             None => (None, None, false),
         };
@@ -219,7 +261,7 @@ impl Running {
         if !crate::render::residency_tracking_enabled() {
             return;
         }
-        let published = if let Some(side) = self.draw.gpu() {
+        let published = if let Some(side) = self.live_gpu() {
             let rt = self.app.rt();
             let wid = rt.residency_window_id();
             if let Some(sample) = crate::render::residency::publish_frame_residency_if_enabled(
@@ -241,33 +283,55 @@ impl Running {
         } else {
             false
         };
-        if published {
+        if published && self.has_memory_inspector() {
             self.update_cached_memory_snapshot();
         }
     }
 
-    /// Publishes fresh GPU and CPU residency snapshots on rest, active trim, and cold trim.
+    /// Refreshes GPU and CPU snapshots on rest, active trim, and cold trim only when residency
+    /// tracking or memory inspection has been opted into (zero cost when uncalled).
     pub(in crate::platform::web) fn publish_gpu_snapshots(&mut self) {
-        if let Some(side) = self.draw.gpu() {
-            let rt = self.app.rt();
-            let wid = rt.residency_window_id();
-            let sample = side.renderer.residency_sample(
-                wid,
-                Some(&rt.text.atlas),
-                Some(&rt.images),
-                self.window_handle.residency_detail(),
-            );
-            let usage = side.renderer.gpu_resource_usage_for(wid);
-            rt.set_gpu_residency(Some(sample.residency()));
-            rt.set_gpu_resource_usage(Some(usage));
-            self.window_handle
-                .sync_gpu_snapshots(Some(sample), Some(usage));
-            crate::render::residency::publish_window_residency(sample.residency());
-        } else {
-            self.window_handle
-                .sync_runtime_residency(self.app.rt(), None);
+        let track_residency = crate::render::residency_tracking_enabled()
+            || self.app.rt().gpu_resource_usage().is_some()
+            || self.window_handle.residency().is_some();
+        let inspect_memory = self.has_memory_inspector();
+        if !track_residency && !inspect_memory {
+            return;
         }
-        self.update_cached_memory_snapshot();
+        if track_residency {
+            if let Some(side) = self.live_gpu() {
+                let rt = self.app.rt();
+                let wid = rt.residency_window_id();
+                let sample = side.renderer.residency_sample(
+                    wid,
+                    Some(&rt.text.atlas),
+                    Some(&rt.images),
+                    self.window_handle.residency_detail(),
+                );
+                let usage = side.renderer.gpu_resource_usage_for(wid);
+                rt.set_gpu_residency(Some(sample.residency()));
+                rt.set_gpu_resource_usage(Some(usage));
+                self.window_handle
+                    .sync_gpu_snapshots(Some(sample), Some(usage));
+                crate::render::residency::publish_window_residency(sample.residency());
+            } else {
+                let rt = self.app.rt();
+                rt.set_gpu_residency(None);
+                rt.set_gpu_resource_usage(None);
+                self.window_handle.sync_runtime_residency(rt, None);
+            }
+        }
+        if inspect_memory {
+            self.update_cached_memory_snapshot();
+        }
+    }
+
+    /// Marks this canvas's GPU device lost so no later sample or trim republishes stale GPU bytes,
+    /// then clears all cached GPU residency and surface snapshots.
+    pub(in crate::platform::web) fn mark_gpu_device_lost(&mut self, lost_epoch: Option<u64>) {
+        self.gpu_device_lost = true;
+        self.shares_gpu_device = false;
+        self.clear_gpu_residency(lost_epoch);
     }
 
     /// Clears cached GPU residency snapshots on GPU loss, CPU fallback, or canvas teardown.
@@ -288,7 +352,9 @@ impl Running {
     /// [`crate::Tx::read_gpu_resources`] callbacks against this canvas's live GPU renderer.
     pub(in crate::platform::web) fn apply_gpu_resource_requests(&mut self, window: &Window) {
         if self.app.rt().take_release_damage_copy()
+            && !self.gpu_device_lost
             && let Some(side) = self.draw.gpu_mut()
+            && !side.gpu.is_lost()
         {
             side.renderer.release_damage_copy();
         }
@@ -297,8 +363,7 @@ impl Running {
         }
         let wid = self.app.rt().residency_window_id();
         let usage = self
-            .draw
-            .gpu()
+            .live_gpu()
             .map(|side| side.renderer.gpu_resource_usage_for(wid));
         self.app.rt().set_gpu_resource_usage(usage);
         self.window_handle.set_gpu_resource_usage(usage);

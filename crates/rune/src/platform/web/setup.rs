@@ -324,6 +324,7 @@ impl Browser {
         let queued_shared = app.take_queued_web_islands();
         let mut started_webgl = false;
         let mut owns_gpu_device = true;
+        let mut shares_gpu_device = false;
         let initial_suspended = window.canvas().as_ref().is_some_and(|c| {
             web_math::initial_web_suspended(health::canvas_hidden_or_detached(c), css, fit_height)
         });
@@ -356,7 +357,11 @@ impl Browser {
                         if self.shared_webgpu.is_none() {
                             self.shared_webgpu = Some(shared);
                         }
-                        owns_gpu_device = false;
+                        shares_gpu_device = self
+                            .shared_webgpu
+                            .as_ref()
+                            .is_some_and(|s| side.gpu.device == s.device);
+                        owns_gpu_device = !shares_gpu_device;
                     }
                     app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                     Draw::Gpu(side)
@@ -516,6 +521,8 @@ impl Browser {
             window_key: "main".into(),
             window_handle,
             owns_gpu_device,
+            shares_gpu_device,
+            gpu_device_lost: false,
             band: None,
             size: physical,
             on_ready,

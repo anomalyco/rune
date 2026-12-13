@@ -359,7 +359,11 @@ fn runtime_memory_estimate_grows_with_rows_and_tracks_shared_vs_isolated_fonts()
         |_, _| el(),
         (300.0, 200.0),
         Env::new(true, 1.0),
-        crate::text::TextSystem::empty(),
+        crate::text::TextSystem::with_config(
+            crate::text::FontConfig::new()
+                .bundled_fonts(false)
+                .system_fonts(false),
+        ),
     );
     isolated_rt.frame(0.0);
     let (_, isolated_shared, isolated_shared_bytes) = isolated_rt.core_mut().memory_estimate();

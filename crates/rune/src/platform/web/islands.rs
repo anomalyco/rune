@@ -73,6 +73,7 @@ struct IslandSlot {
     resize_redraw: frame::ResizeRedraw,
     start: super::Start,
     adopted_gpu: bool,
+    shared_gpu_device: bool,
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
