@@ -63,6 +63,7 @@ pub struct SharedState {
     pub base_size: Option<Size>,
     pub visibility: Visibility,
     pub has_focus: bool,
+    pub pending_focus: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
 }
@@ -121,6 +122,7 @@ impl SharedState {
             resize_increments: None,
             base_size: None,
             has_focus: false,
+            pending_focus: window_attributes.visible && window_attributes.active,
             cursor_hittest: None,
         })
     }
@@ -1018,13 +1020,24 @@ impl UnownedWindow {
                 .xcb_connection()
                 .unmap_window(self.xwindow)
                 .expect_then_ignore_error("Failed to unmap window"),
-            Visibility::Yes => (),
+            Visibility::Yes => {
+                let pending_focus = std::mem::take(&mut shared_state.pending_focus);
+                drop(shared_state);
+                if pending_focus {
+                    self.request_x11_focus();
+                }
+            },
             Visibility::YesWait => {
                 shared_state.visibility = Visibility::Yes;
+                let fullscreen = shared_state.desired_fullscreen.take();
+                let pending_focus = std::mem::take(&mut shared_state.pending_focus);
+                drop(shared_state);
 
-                if let Some(fullscreen) = shared_state.desired_fullscreen.take() {
-                    drop(shared_state);
+                if let Some(fullscreen) = fullscreen {
                     self.set_fullscreen(fullscreen);
+                }
+                if pending_focus {
+                    self.request_x11_focus();
                 }
             },
         }
@@ -1333,6 +1346,7 @@ impl UnownedWindow {
                 .expect_then_ignore_error("Failed to call `xcb_unmap_window`");
             self.xconn.flush_requests().expect("Failed to call XUnmapWindow");
             shared_state.visibility = Visibility::No;
+            shared_state.pending_focus = false;
         }
     }
 
@@ -1935,24 +1949,9 @@ impl UnownedWindow {
     #[inline]
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
 
-    #[inline]
-    pub fn focus_window(&self) {
+    pub(crate) fn request_x11_focus(&self) {
         let atoms = self.xconn.atoms();
-        let state_atom = atoms[WM_STATE];
-        let state_type_atom = atoms[CARD32];
-        let is_minimized = if let Ok(state) =
-            self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
-        {
-            state.contains(&super::ICONIC_STATE)
-        } else {
-            false
-        };
-        let is_visible = match self.shared_state_lock().visibility {
-            Visibility::Yes => true,
-            Visibility::YesWait | Visibility::No => false,
-        };
-
-        if is_visible && !is_minimized {
+        if util::hint_is_supported(atoms[_NET_ACTIVE_WINDOW]) {
             self.xconn
                 .send_client_msg(
                     self.xwindow,
@@ -1965,12 +1964,58 @@ impl UnownedWindow {
                     [1, x11rb::CURRENT_TIME, 0, 0, 0],
                 )
                 .expect_then_ignore_error("Failed to send client message");
-            if let Err(e) = self.xconn.flush_requests() {
-                tracing::error!(
-                    "`flush` returned an error when focusing the window. Error was: {}",
-                    e
-                );
+        } else {
+            self.xconn
+                .xcb_connection()
+                .set_input_focus(
+                    xproto::InputFocus::POINTER_ROOT,
+                    self.xwindow,
+                    x11rb::CURRENT_TIME,
+                )
+                .expect_then_ignore_error("Failed to set input focus");
+        }
+        if let Err(e) = self.xconn.flush_requests() {
+            tracing::error!(
+                "`flush` returned an error when focusing the window. Error was: {}",
+                e
+            );
+        }
+    }
+
+    #[inline]
+    pub fn focus_window(&self) {
+        let visibility = {
+            let mut shared_state = self.shared_state_lock();
+            match shared_state.visibility {
+                Visibility::YesWait => {
+                    shared_state.pending_focus = true;
+                    return;
+                },
+                Visibility::Yes => {
+                    shared_state.pending_focus = false;
+                    Visibility::Yes
+                },
+                Visibility::No => Visibility::No,
             }
+        };
+
+        if visibility != Visibility::Yes {
+            return;
+        }
+
+        let atoms = self.xconn.atoms();
+        let state_atom = atoms[WM_STATE];
+        let state_type_atom = atoms[CARD32];
+        let is_minimized = if let Ok(state) =
+            self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
+        {
+            state.contains(&super::ICONIC_STATE)
+        } else {
+            false
+        };
+
+        if !is_minimized {
+            self.request_x11_focus();
         }
     }
 

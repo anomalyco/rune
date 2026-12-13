@@ -525,9 +525,11 @@ impl Host {
             self.cancel_wayland_activation();
             self.flush_wayland_external_links(None);
         }
-        // Clear held physical keys so a key pressed on the old window cannot stick, without
-        // disturbing in-view element keyboard focus (`kbd.focus`).
+        // Clear held physical keys and tracked native focus so a key pressed on the old window
+        // cannot stick and the replacement window's initial pre-focus blur cannot close it,
+        // without disturbing in-view element keyboard focus (`kbd.focus`).
         self.app.keys_lost();
+        self.app.rt_mut().reset_window_focus();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
         }

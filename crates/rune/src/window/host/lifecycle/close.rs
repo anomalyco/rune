@@ -136,6 +136,7 @@ impl Host {
             self.app.user_presence_cancel();
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.cancel_window_after_presented();
+            self.app.rt_mut().reset_window_focus();
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -357,6 +358,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
         self.app.keys_lost();
+        self.app.rt_mut().reset_window_focus();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
