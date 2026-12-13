@@ -572,17 +572,6 @@ impl Glides {
         });
     }
 
-    /// Whether axis `[x, y]` of `id`'s rigid glide is currently running under held growth tracking
-    /// (`hold_corr`, e.g. pinned tail or anchored fold tracking rather than user scrolling).
-    #[inline]
-    pub(in crate::runtime) fn rigid_axis_held(&self, id: NodeId) -> [bool; 2] {
-        self.rigid_tracks.get(&id).map_or([false; 2], |tr| {
-            [
-                matches!(tr.phase[0], RigidPhase::Moving { held: true, .. }),
-                matches!(tr.phase[1], RigidPhase::Moving { held: true, .. }),
-            ]
-        })
-    }
 
     /// Evaluates the next fast-scroll snap state for axis `axis` of `id` without mutating
     /// `RigidTrack`, returning `(snap_active, state_changed)` so `cycle/scroll.rs` stays

@@ -528,17 +528,12 @@ pub(super) fn plan(
     let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
     let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
         || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
-    let outline_glides = if pcold.in_scroll && !rt.enclosing_scroll_held_growth(i) {
-        rt.draws_scroll_outline_glides()
-    } else {
-        rt.text.draws_outline_glides()
-    };
     if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!outline_glides || !next_gliding || !next_subpx || !corr_on_grid)
+        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || !corr_on_grid)
     {
         return None;
     }
-    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && outline_glides {
+    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && rt.text.draws_outline_glides() {
         return None;
     }
 

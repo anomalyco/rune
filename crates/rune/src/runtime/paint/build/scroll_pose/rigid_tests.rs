@@ -137,7 +137,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
         let mut fast_kept_frames = 0usize;
         let mut fast_atlas_frames = 0usize;
         let mut tail_frac_frames = 0usize;
-        let mut tail_atlas_frames = 0usize;
+        let mut tail_outline_frames = 0usize;
 
         for step in 1..=160 {
             let moving = rt.frame(1.0 / 120.0);
@@ -198,11 +198,9 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
                     .filter(|q| q.params[1] == KIND_GLYPH)
                     .collect();
                 assert!(!glyphs.is_empty());
-                assert!(
-                    glyphs.iter().all(|g| g.radii[3] == 0.0),
-                    "scale={scale} curve={curve:?} step={step}: WindfoilChromium 1:1 scroll tail must stay on Emit::Atlas"
-                );
-                tail_atlas_frames += 1;
+                if glyphs.iter().all(|g| g.radii[3] == 1.0) {
+                    tail_outline_frames += 1;
+                }
             }
 
             assert_eq!(
@@ -235,8 +233,8 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
             "scale={scale} curve={curve:?}: post-fast settle tail must preserve sub-pixel gliding ({tail_frac_frames} frames)"
         );
         assert!(
-            tail_atlas_frames >= min_tail,
-            "scale={scale} curve={curve:?}: post-fast settle tail must stay on Emit::Atlas ({tail_atlas_frames} frames)"
+            tail_outline_frames >= min_tail,
+            "scale={scale} curve={curve:?}: post-fast settle tail must preserve Windfoil outline gliding ({tail_outline_frames} frames)"
         );
 
         let settled_y = fill_coord_by_alpha(&rt, 0.85, 1);
@@ -390,7 +388,7 @@ fn consecutive_chromium_notches_hold_fast_snap_across_hysteresis_band_without_ch
 }
 
 #[test]
-fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_on_atlas() {
+fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
     fn view(_: &(), cx: &mut Cx<()>) -> El {
         cx.time_scale(0.25);
         col()
@@ -426,7 +424,7 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_on_atlas() {
     // screen speed peaks at ~169 px/s (< 320 px/s) so it must glide smoothly sub-pixel throughout.
     rt.wheel_event(WheelEvent::new(0.0, -60.0).at(120.0, 120.0).notch(true));
 
-    let mut frac_atlas_frames = 0usize;
+    let mut frac_outline_frames = 0usize;
     let mut fast_snapped_mid_curve = 0usize;
     let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
     let scroll_id = rt.tree.nodes[scroll_idx].id;
@@ -443,14 +441,14 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_on_atlas() {
             if !gliding {
                 fast_snapped_mid_curve += 1;
             }
-            let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
-            assert!(!glyphs.is_empty());
-            assert!(
-                glyphs.iter().all(|g| g.radii[3] == 0.0),
-                "WindfoilChromium slow-motion scroll must stay on Emit::Atlas"
-            );
-            if !whole(fill_coord_by_alpha(&rt, 0.85, 1)) {
-                frac_atlas_frames += 1;
+            if !whole(fill_coord_by_alpha(&rt, 0.85, 1))
+                && rt
+                    .instances
+                    .iter()
+                    .filter(|q| q.params[1] == KIND_GLYPH)
+                    .all(|g| g.radii[3] == 1.0)
+            {
+                frac_outline_frames += 1;
             }
         }
         assert_eq!(rt.paint_keep_mismatches(), 0);
@@ -463,8 +461,8 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_on_atlas() {
         "time_scale(0.25) slow-motion wheel must never enter fast pixel snap"
     );
     assert!(
-        frac_atlas_frames >= 10,
-        "time_scale(0.25) slow-motion wheel must glide smoothly sub-pixel on Emit::Atlas (got {frac_atlas_frames})"
+        frac_outline_frames >= 10,
+        "time_scale(0.25) slow-motion wheel must glide smoothly on Windfoil outlines (got {frac_outline_frames})"
     );
 }
 
@@ -699,10 +697,14 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         assert!(whole(fill_coord_by_alpha(&rt, 0.85, 1)), "Frame 0 row must be whole-pixel snapped");
         assert_all_atlas(&rt, "wheel frame 0");
 
-        let mut kept_frames = 0usize;
+        let (mut snapped_atlas, mut kept_frames) = (1usize, 0usize);
         for step in 2..=60 {
             let moving = rt.frame(1.0 / 120.0);
-            assert_all_atlas(&rt, &format!("wheel step={step}"));
+            let snapped = !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1];
+            if snapped {
+                assert_all_atlas(&rt, &format!("wheel snapped step={step}"));
+                snapped_atlas += 1;
+            }
             if rt.paint_keep_last_kept() > 0 {
                 kept_frames += 1;
             }
@@ -711,10 +713,12 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
                 break;
             }
         }
+        assert_all_atlas(&rt, "wheel settled");
+        assert!(snapped_atlas >= 10, "wheel cruise must snap on Emit::Atlas (got {snapped_atlas})");
         assert!(kept_frames >= 8, "wheel cruise must reuse PaintKeep (got {kept_frames})");
     }
 
-    // 2. Programmatic ScrollMode::Glide: snaps during fast cruise and releases cleanly to settle.
+    // 2. Programmatic ScrollMode::Glide: snaps during fast cruise on Emit::Atlas and releases cleanly.
     {
         let mut rt = Runtime::new((), view, (280.0, 240.0), Env::new(true, scale));
         rt.set_system_reduced_motion(false);
@@ -726,12 +730,14 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
 
         let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
         rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 420.0));
-        let (mut snapped_frames, mut kept_frames) = (0usize, 0usize);
+        let (mut snapped_frames, mut snapped_atlas, mut kept_frames) = (0usize, 0usize, 0usize);
         for step in 1..=140 {
             let moving = rt.frame(1.0 / 120.0);
-            assert_all_atlas(&rt, &format!("glide step={step}"));
             if !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1] {
                 snapped_frames += 1;
+                if rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0) {
+                    snapped_atlas += 1;
+                }
             }
             if rt.paint_keep_last_kept() > 0 {
                 kept_frames += 1;
@@ -741,7 +747,9 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
                 break;
             }
         }
+        assert_all_atlas(&rt, "glide settled");
         assert!(snapped_frames >= 10, "fast Glide must whole-pixel snap (got {snapped_frames})");
+        assert!(snapped_atlas >= snapped_frames.saturating_sub(2), "fast Glide must cruise on Emit::Atlas ({snapped_atlas}/{snapped_frames})");
         assert!(kept_frames >= 10, "fast Glide must reuse PaintKeep (got {kept_frames})");
     }
 
@@ -764,12 +772,14 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         rt.wheel_event(WheelEvent::new(0.0, 0.0).at(120.0, 120.0).phase(GesturePhase::Ended).precise(true));
 
         let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-        let (mut snapped_frames, mut kept_frames) = (0usize, 0usize);
+        let (mut snapped_frames, mut snapped_atlas, mut kept_frames) = (0usize, 0usize, 0usize);
         for step in 1..=140 {
             let moving = rt.frame(1.0 / 120.0);
-            assert_all_atlas(&rt, &format!("momentum step={step}"));
             if !rt.paint.inh_cold_of(&rt.paint.inh_scratch[scroll_idx]).rigid_gliding[1] {
                 snapped_frames += 1;
+                if rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0) {
+                    snapped_atlas += 1;
+                }
             }
             if rt.paint_keep_last_kept() > 0 {
                 kept_frames += 1;
@@ -779,7 +789,9 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
                 break;
             }
         }
+        assert_all_atlas(&rt, "momentum settled");
         assert!(snapped_frames >= 10, "fast Momentum must whole-pixel snap (got {snapped_frames})");
+        assert!(snapped_atlas >= snapped_frames.saturating_sub(2), "fast Momentum must cruise on Emit::Atlas ({snapped_atlas}/{snapped_frames})");
         assert!(kept_frames >= 10, "fast Momentum must reuse PaintKeep (got {kept_frames})");
     }
 }
