@@ -205,10 +205,7 @@ impl ImageAtlas {
             slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
             slot.last_frame = self.frame;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             self.mark_page_dirty(page_idx);
             updated.push((id, generation));
         }
