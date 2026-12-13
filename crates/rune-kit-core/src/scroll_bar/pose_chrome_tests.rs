@@ -638,6 +638,115 @@ fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_a
     assert_eq!(bar_opacity(&rt), 0.0, "bar must complete fade-out to 0.0 after 200 ms CSS_FADE");
 }
 
+#[test]
+fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
+    use std::time::Duration;
+
+    use rune::present::ScrollChromeDriver;
+    use rune::{Anim, AnimExt, Curve, Easing, Spring};
+
+    let k = Kit::neutral(true);
+    let native = ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside();
+
+    // Zero-delay instant curves stay certified for instant native PoseOnly; delayed or timed curves
+    // reject fail-closed unless on a scroll_view pill.
+    assert!(native.fade(Spring::NONE, Curve::tween(0.0, Easing::Linear)).is_certified_vertical_native());
+    assert!(native.fade(Curve::tween(-0.1, Easing::EASE), Anim::INSTANT).is_certified_vertical_native());
+    assert!(!native.fade(Anim::INSTANT.delay(0.1), Anim::INSTANT).is_certified_vertical_native());
+    assert!(!native.fade(Curve::tween(0.2, Easing::EASE), Anim::INSTANT).is_certified_vertical_native());
+    assert!(!native.hold(Duration::from_millis(300)).is_certified_vertical_native());
+    assert!(
+        ScrollBarStyle::scroll_view(&k)
+            .hold(Duration::from_millis(300))
+            .fade(Curve::tween(0.05, Easing::Linear), Curve::tween(0.10, Easing::Linear))
+            .is_certified_vertical_native()
+    );
+
+    // 1. Native vertical PoseOnly + min_thumb_ratio(0.35): effective min_thumb matches full-frame
+    //    bar geometry and vertical_thumb_metrics.
+    let (vp_w, vp_h) = (280.0f32, 200.0f32);
+    let target_px = [280u32, 200u32];
+    let ratio_style = native.always_visible().min_thumb_ratio(0.35);
+    let mut rt = Runtime::new(
+        NativeHtmlState::new(ratio_style, Direction::Ltr, true),
+        native_html_view,
+        (vp_w, vp_h),
+        Env::new(true, 1.0),
+    );
+    rt.check_live_only(false);
+    let _ = rt.frame(0.0);
+
+    let track_len = find_rect(&rt, "scroll-bar")[3];
+    let expected_min_thumb = (track_len * 0.35).max(32.0);
+    let expected_drawn_h = expected_min_thumb - 4.0; // NATIVE_TRACK clear border = 2.0 on each end
+    assert!(
+        (find_rect(&rt, "thumb")[3] - expected_drawn_h).abs() < 1e-3,
+        "ratio thumb height matches expected {expected_drawn_h}"
+    );
+    let metrics = super::pose_chrome::driver(kept("#0/html-scroller-scroll-area"), false)
+        .vertical_thumb_metrics(0.0)
+        .expect("vertical_thumb_metrics");
+    assert!((metrics.0 - expected_min_thumb).abs() < 1e-3, "vertical_thumb_metrics uses min_thumb_for(track_len)");
+
+    let mut ref_rt = Runtime::new(
+        NativeHtmlState::new(ratio_style, Direction::Ltr, false),
+        native_html_view,
+        (vp_w, vp_h),
+        Env::new(true, 1.0),
+    );
+    ref_rt.check_live_only(false);
+    let _ = ref_rt.frame(0.0);
+
+    let arm = rt.present_arm_pose_headless(target_px).expect("ratio native bar arms PoseOnly");
+    assert_eq!(arm.chrome_count, 1);
+    let wheel = WheelEvent::new(0.0, -180.0).at(110.0, 95.0).phase(GesturePhase::Began).precise(true).notch(false);
+    rt.wheel_event(wheel);
+    let _ = rt.present_step_pose_headless(target_px).expect("ratio bar steps PoseOnly");
+    ref_rt.wheel_event(wheel);
+    let _ = ref_rt.frame(1.0 / 60.0);
+    let (pose_thumb, ref_thumb) = (find_rect(&rt, "thumb"), find_rect(&ref_rt, "thumb"));
+    for i in 0..4 {
+        assert!((pose_thumb[i] - ref_thumb[i]).abs() < 1e-3, "thumb[{i}] diverged: {pose_thumb:?} vs {ref_thumb:?}");
+    }
+
+    // 2. Custom hold (300 ms) + fade on ScrollBarStyle::scroll_view advances PoseOnly hold_until by
+    //    300 ms (not hardcoded 800 ms) and completes fade-out cleanly.
+    let custom_sv = ScrollBarStyle::scroll_view(&k)
+        .hold(Duration::from_millis(300))
+        .fade(Curve::tween(0.05, Easing::Linear), Curve::tween(0.10, Easing::Linear));
+    let mut sv_rt = Runtime::new(
+        NativeHtmlState::new(custom_sv, Direction::Ltr, true),
+        native_html_view,
+        (vp_w, vp_h),
+        Env::new(true, 1.0),
+    );
+    sv_rt.check_live_only(false);
+    let _ = sv_rt.frame(0.0);
+    sv_rt.pointer_move(110.0, 95.0);
+    for _ in 0..8 {
+        let _ = sv_rt.frame(1.0 / 60.0);
+    }
+    let _ = sv_rt.present_arm_pose_headless(target_px).expect("settled custom scroll_view arms PoseOnly");
+    sv_rt.wheel_event(
+        WheelEvent::new(0.0, -90.0).at(110.0, 95.0).phase(GesturePhase::Began).precise(true).notch(false),
+    );
+    let _ = sv_rt.present_step_pose_headless(target_px).expect("custom scroll_view steps PoseOnly");
+    let step_clock = 8.0 / 60.0;
+    sv_rt.pointer_move(2.0, 2.0);
+    let _ = sv_rt.frame(0.10);
+    let wake = sv_rt.wake_deadline().expect("custom 300 ms hold wake scheduled");
+    assert!(
+        (wake - (step_clock + 0.30)).abs() < 0.05,
+        "wake deadline {wake} must target custom 300 ms hold ({})",
+        step_clock + 0.30
+    );
+    for _ in 0..24 {
+        let _ = sv_rt.frame(1.0 / 60.0);
+    }
+    let op = sv_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("scroll-bar")).unwrap().opacity;
+    assert_eq!(op, 0.0, "custom scroll_view bar fades to 0.0 after 300 ms hold + 100 ms leave");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_parity {
     use rune::present::{POSE_CHROME_QUAD_BYTES, POSE_PROJECTION_UNIFORM_BYTES};

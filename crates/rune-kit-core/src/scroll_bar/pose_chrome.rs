@@ -13,8 +13,8 @@ use std::rc::Rc;
 use rune::present::{ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativeChromeSpec};
 
 use super::bar::{Bar, track_len_with};
-use super::style::{ScrollBarStyle, ShowMode};
-use super::visibility::{BarState, FADE_TAIL, Glide, Phase};
+use super::style::{ScrollBarStyle, ShowMode, is_instant_anim};
+use super::visibility::{BarState, Glide, Phase};
 
 impl ScrollBarStyle {
     /// Returns `true` when this style belongs to the certified declarative vertical subset
@@ -22,8 +22,8 @@ impl ScrollBarStyle {
     /// have settled.
     pub(super) fn is_certified_vertical_native(&self) -> bool {
         let instant_native = self.track.hold.is_zero()
-            && self.track.enter == rune::Anim::INSTANT
-            && self.track.leave == rune::Anim::INSTANT
+            && is_instant_anim(self.track.enter)
+            && is_instant_anim(self.track.leave)
             && self.track.tint == rune::Spring::NONE;
         let scroll_view_pill = matches!(self.track.show, ShowMode::Overlay | ShowMode::Always)
             && self.track.thumb_only
@@ -88,7 +88,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             return None;
         }
         let at = self.bar.pos.get();
-        let (_, shows) = track_len_with(at, &style.track, 0.0);
+        let (track_len, shows) = track_len_with(at, &style.track, 0.0);
         let thumb_width = if self.bar.wide() { style.hover_width } else { style.width };
         let settled_thumb = || {
             (self.bar.thumb.get()[2] - thumb_width).abs() <= 1e-3
@@ -108,8 +108,8 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             {
                 false
             }
-            BarState::Overlay { phase: Phase::Pulsing { until }, glide: Glide::Idle }
-                if shows && self.overlay && now < until - FADE_TAIL =>
+            BarState::Overlay { phase: Phase::Pulsing { hold_until, .. }, glide: Glide::Idle }
+                if shows && self.overlay && now < hold_until =>
             {
                 let delay = f64::from(style.reveal_hit_delay());
                 if !style.track.gutter && !self.bar.hit_gate.get().is_ready(delay, now) {
@@ -153,7 +153,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                 top_offset: style.track.top,
                 end_offset: style.track.end,
                 inset: style.track.inset,
-                min_thumb: style.track.min_thumb,
+                min_thumb: style.track.min_thumb_for(track_len),
                 clear_border: style.track.border,
                 device_pixels: style.track.pixels,
                 gutter: style.track.gutter,
@@ -168,7 +168,8 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
 
     fn vertical_thumb_metrics(&self, _now: f64) -> Option<(f32, f32, f32)> {
         let style = self.bar.style.get()?;
-        Some((style.track.min_thumb, style.track.pixels, style.track.border))
+        let (track_len, _) = track_len_with(self.bar.pos.get(), &style.track, self.bar.corner.get());
+        Some((style.track.min_thumb_for(track_len), style.track.pixels, style.track.border))
     }
 
     fn commit_pose_scroll(

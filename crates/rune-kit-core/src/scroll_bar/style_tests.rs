@@ -71,6 +71,7 @@ fn presets_keep_new_fields_unset_by_default() {
     ] {
         assert_eq!(style.thumb_press, None);
         assert_eq!(style.track_border, None);
+        assert_eq!(style.track.min_thumb_ratio, 0.0);
     }
     let w = ScrollBarStyle::windows(&k);
     let arrows = w.arrows.expect("windows preset has end arrows");
@@ -486,4 +487,102 @@ fn windows11_contrast_themes_maintain_high_contrast_ratios() {
         assert!(wcag(a.hover, a.ink_hover) >= 4.5, "{name}: arrow hover ink on hover fill");
         assert!(wcag(a.press, a.ink_press.unwrap()) >= 4.5, "{name}: arrow press ink on press fill");
     }
+}
+
+#[test]
+fn hold_fade_and_min_thumb_ratio_builders_sanitize_and_resolve_timings() {
+    use std::time::Duration;
+
+    use rune::{Anim, AnimExt, Curve, Decay, Easing, Spring, SpringPair};
+
+    let k = Kit::neutral(true);
+    let base = ScrollBarStyle::from_kit(&k);
+    assert_eq!(base.track.hold, HOLD);
+    assert_eq!(base.track.fade_tail(), FADE_TAIL);
+    assert_eq!(base.reveal_hit_delay(), REVEAL_HIT_DELAY);
+
+    // Custom hold duration, including zero.
+    assert_eq!(base.hold(Duration::from_millis(1200)).track.hold, Duration::from_millis(1200));
+    assert_eq!(base.hold(Duration::ZERO).track.hold, Duration::ZERO);
+
+    // `.fade(...)` accepts Anim, Curve, Spring, and SpringPair (`Into<Anim>`).
+    let pair = SpringPair::new(Spring::new(0.10, 0.0), Spring::new(0.20, 0.0));
+    let from_pair = base.fade(pair, Curve::tween(0.20, Easing::EASE));
+    assert_eq!(from_pair.track.enter, Anim::from(pair));
+    assert_eq!(from_pair.track.leave, Anim::from(Curve::tween(0.20, Easing::EASE)));
+
+    // `Track::fade_tail()` across instant, tween, spring, decay, and delayed animations.
+    for instant in [
+        Anim::INSTANT,
+        Anim::from(Spring::NONE),
+        Anim::new(Curve::Spring(Spring::NONE)),
+        Anim::new(Curve::tween(0.0, Easing::Linear)),
+        Anim::new(Curve::tween(-0.25, Easing::EASE)),
+        Anim::new(Curve::tween(f32::NAN, Easing::Linear)),
+    ] {
+        let s = base.fade(instant, instant);
+        assert_eq!(s.track.fade_tail(), 0.0, "instant leave has zero fade_tail: {instant:?}");
+        assert_eq!(s.reveal_hit_delay(), 0.0, "instant enter has zero reveal_hit_delay: {instant:?}");
+    }
+
+    assert!((base.fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE)).track.fade_tail() - 0.20).abs() < 1e-6);
+    assert!(
+        (base.fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE).delay(0.10)).track.fade_tail() - 0.30).abs() < 1e-6
+    );
+    assert!((base.fade(Anim::INSTANT, Anim::INSTANT.delay(0.15)).track.fade_tail() - 0.15).abs() < 1e-6);
+    assert!(
+        (base.fade(Anim::INSTANT, Anim::new(Curve::Spring(Spring::NONE)).delay(0.15)).track.fade_tail() - 0.15).abs()
+            < 1e-6
+    );
+    assert_eq!(base.fade(Anim::INSTANT, Spring::new(0.14, 0.0)).track.fade_tail(), FADE_TAIL);
+    assert_eq!(base.fade(Anim::INSTANT, Spring::new(0.28, 0.0)).track.fade_tail(), FADE_TAIL);
+    assert!((base.fade(Anim::INSTANT, Spring::new(0.50, 0.0)).track.fade_tail() - 0.625).abs() < 1e-6);
+    assert!((base.fade(Anim::INSTANT, Curve::Decay(Decay { rate: 4.0 })).track.fade_tail() - 1.0).abs() < 1e-6);
+    assert!(
+        (base.fade(Anim::INSTANT, Curve::Decay(Decay { rate: 0.0 })).track.fade_tail() - 4.0 / f64::from(1e-3_f32))
+            .abs()
+            < 1e-3
+    );
+
+    // `reveal_hit_delay()` caps at REVEAL_HIT_DELAY and tracks shorter enter curves + delays.
+    assert!((base.fade(Curve::tween(0.06, Easing::Linear), Anim::INSTANT).reveal_hit_delay() - 0.06).abs() < 1e-6);
+    assert_eq!(base.fade(Curve::tween(0.25, Easing::EASE), Anim::INSTANT).reveal_hit_delay(), REVEAL_HIT_DELAY);
+    assert!((base.fade(Anim::INSTANT.delay(0.05), Anim::INSTANT).reveal_hit_delay() - 0.05).abs() < 1e-6);
+    assert_eq!(base.fade(Anim::INSTANT.delay(0.30), Anim::INSTANT).reveal_hit_delay(), REVEAL_HIT_DELAY);
+    assert!(
+        (base.fade(Curve::tween(0.04, Easing::Linear).delay(0.05), Anim::INSTANT).reveal_hit_delay() - 0.09).abs()
+            < 1e-6
+    );
+    assert!((base.fade(Spring::new(0.08, 0.0), Anim::INSTANT).reveal_hit_delay() - 0.08).abs() < 1e-6);
+
+    // `min_thumb_ratio(...)` sanitizes non-finite values to 0.0, clamps finite values to 0.0..=1.0,
+    // and composes with `min_thumb(...)` via max.
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(base.min_thumb_ratio(invalid).track.min_thumb_ratio, 0.0);
+    }
+    assert_eq!(base.min_thumb_ratio(-0.5).track.min_thumb_ratio, 0.0);
+    assert_eq!(base.min_thumb_ratio(1.5).track.min_thumb_ratio, 1.0);
+    let ratio_style = base.min_thumb(20.0).min_thumb_ratio(0.25);
+    assert_eq!(ratio_style.track.min_thumb_for(40.0), 20.0, "min_thumb wins on short tracks");
+    assert_eq!(ratio_style.track.min_thumb_for(200.0), 50.0, "min_thumb_ratio wins on long tracks");
+    assert_eq!(ratio_style.track.min_thumb_for(-10.0), 20.0, "negative track_len clamps to 0");
+
+    // End-to-end runtime thumb length and drag mapping under min_thumb_ratio.
+    let live_style = ScrollBarStyle::from_kit(&k).always_visible().min_thumb(20.0).min_thumb_ratio(0.5);
+    let mut rt = rune::Runtime::new(live_style, v_ltr_view, (200.0, 100.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    // Viewport 100 pt, inset 2 pt -> track_len = 96 pt -> min_thumb_for(96) = 48 pt.
+    let tr = rect(&rt, "thumb");
+    assert!((tr[3] - 48.0).abs() < 1e-3, "thumb height should equal 50% of 96 pt track: {tr:?}");
+    let (tx, ty) = (tr[0] + tr[2] * 0.5, tr[1] + tr[3] * 0.5);
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_move(tx, ty + 48.0);
+    frames(&mut rt, 2);
+    rt.pointer_up(tx, ty + 48.0);
+    frames(&mut rt, 2);
+    let es = rt.elements();
+    let vp = es.iter().position(|e| e.key.as_deref() == Some("scroll")).expect("scroll");
+    let scrolled = es.iter().find(|c| c.parent == Some(vp)).expect("scroller child").scrolled[1];
+    assert!((scrolled - 300.0).abs() < 0.5, "full drag along ratio-sized thumb reaches max scroll (300): {scrolled}");
 }
