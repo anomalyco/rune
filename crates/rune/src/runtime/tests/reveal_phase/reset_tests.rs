@@ -12,21 +12,27 @@ fn stream() -> Runtime<Option<Stream>> {
 }
 
 fn record_reset(remount: bool) -> Recording {
-    let mut run = Run::new(stream(), 120.0);
-    run.step();
-    let id = run.rt.tree.nodes.iter().find(|n| n.path == "root/p/t").unwrap().id;
-    run.act("append", |rt| rt.update(|s, _| *s = Some(Stream::streamed("old words pending"))));
-    run.step();
-    let alpha = run.rt.motion.reveal_fade(id).unwrap().alpha(4, run.rt.scene.store().node_time(id));
+    let mut rt = stream();
+    rt.frame(0.0);
+    let id = rt.tree.nodes.iter().find(|n| n.path == "root/p/t").unwrap().id;
+    rt.update(|s, _| *s = Some(Stream::streamed("old words pending")));
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    let alpha = rt.motion.reveal_fade(id).unwrap().alpha(4, rt.scene.store().node_time(id));
     assert!(alpha > 0.0 && alpha < 1.0);
 
+    // The instant navigation away is setup. The first frame of the returning
+    // page must already show the entire prefix, even with a retained fade.
     if remount {
-        run.act("leave", |rt| rt.update(|s, tx| {
+        rt.update(|s, tx| {
             *s = None;
             tx.instant();
-        }));
-        assert!(run.rt.motion.reveal_fading(id));
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.tree.nodes.iter().any(|n| n.id == id));
     }
+    let mut run = Run::new(rt, 120.0);
+    assert!(run.rt.motion.reveal_fading(id));
     let history = if remount { "old words pending offline" } else { "old words pending" };
     run.act("show history", |rt| rt.update(|s, _| {
         *s = Some(Stream { reveal: 0.0, ..Stream::streamed(history) });
