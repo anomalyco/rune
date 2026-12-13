@@ -20,9 +20,10 @@ pub(crate) enum SelectBudget<'a> {
     /// Mount the full target window (overscan plus any pixel-capped pinned-row floor).
     None,
     /// Unpinned scroll budget: pace proactive offscreen overscan refill to
-    /// `INDEXED_PACED_BUDGET` per side while the viewport is already covered, and burst up to
-    /// `INDEXED_BUDGET` per side whenever the viewport reaches unmounted rows; pinned lists stay
-    /// unbudgeted on normal non-deferred commits.
+    /// `INDEXED_PACED_BUDGET` per side only while already settled with ample buffer, and burst up
+    /// to `INDEXED_BUDGET` per side whenever the viewport is uncovered, buffer falls below the
+    /// floor, or an active [`OverscanFill`] run is still completing; pinned lists stay unbudgeted
+    /// on normal non-deferred commits.
     Scroll(&'a HashSet<String>),
     /// Freshly mounted, restored, or replaced bottom-pinned pass (including `!lands` tab switches
     /// and early fresh-window retries): mount 100% of visible rows plus `PINNED_FIRST_GUARD` above
@@ -185,7 +186,6 @@ impl VirtualList {
         if pinned {
             full_start = self.pinned_window_start(full_start, full_end);
         }
-        const PACED_TAIL_ROWS: usize = 6;
         let continuing_fill = self.overscan_fill != OverscanFill::Settled;
         let mut scroll_fill = false;
         let (mut start, mut end) = match budget {
@@ -205,11 +205,8 @@ impl VirtualList {
                         && (offset - (pad + self.row_end(cur.start.min(rows)))) < buffer_floor)
                         || (cur.end < full_end
                             && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor));
-                let heavy_tail = continuing_fill
-                    && (cur.start.saturating_sub(full_start) > PACED_TAIL_ROWS
-                        || full_end.saturating_sub(cur.end) > PACED_TAIL_ROWS);
                 scroll_fill = uncovered || low_buffer;
-                let cap = if scroll_fill || heavy_tail { INDEXED_BUDGET } else { INDEXED_PACED_BUDGET };
+                let cap = if scroll_fill || continuing_fill { INDEXED_BUDGET } else { INDEXED_PACED_BUDGET };
                 let budget_px = vp * f64::from(cap.min(self.overscan_vp()));
                 self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
             }

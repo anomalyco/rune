@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 #[cfg(debug_assertions)]
-use crate::{Color, LiveText, Shape, TextEdit, TextStyle, Tracked, col, el, text_input};
+use crate::{Color, GrowthSpec, LiveText, Shape, TextEdit, TextStyle, Tracked, col, el, text_input};
 use crate::{Cx, El, Env, Runtime, Tx, memo, text};
 
 use super::MemoVerifyMode;
@@ -426,7 +426,7 @@ fn valid_memos_with_fresh_closures_nested_memos_tracked_live_and_empty_have_zero
                     ])
                 }),
                 // Virtual rows with fresh key/build closures and unchanged count.
-                col().key("vlist").size(160.0, 80.0).virtual_rows(
+                col().key("vlist").size(160.0, 80.0).growth(GrowthSpec::default()).virtual_rows(
                     row_count,
                     24.0,
                     |s: &State, i| Cow::Borrowed(s.rows[i]),
