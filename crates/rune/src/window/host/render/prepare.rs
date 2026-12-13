@@ -184,6 +184,7 @@ pub(in crate::window::host) fn prepare_window_render(
                 renderer.set_damage_copy_target(damage::copy_ring_target(
                     l.surface.as_ref(),
                     swap,
+                    l.config.present_mode,
                     false,
                 ));
                 l.damage.note_whole(size, clear, swap, atlas, fade_stops);
@@ -200,6 +201,7 @@ pub(in crate::window::host) fn prepare_window_render(
                 renderer.set_damage_copy_target(damage::copy_ring_target(
                     l.surface.as_ref(),
                     swap,
+                    l.config.present_mode,
                     whole.is_none() && corners == 0.0 && !compositor_active,
                 ));
                 let loop_ok = !suppressed_unfocused
