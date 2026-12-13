@@ -12,7 +12,7 @@ const STYLE_HASH_MASK: usize = STYLE_HASH_SLOTS - 1;
 const EMPTY_SLOT: u8 = u8::MAX;
 
 /// Maximum nested pure in-place `Kind::Layer` scopes admitted into `24 B` compact glyph packing.
-const MAX_INLINE_LAYER_DEPTH: usize = 32;
+pub(super) const MAX_INLINE_LAYER_DEPTH: usize = 32;
 
 const _: () = {
     assert!(STYLE_HASH_SLOTS.is_power_of_two());
@@ -47,7 +47,7 @@ impl InlineScopeSnap {
 /// `layers/plan/decide.rs`, e.g. scrolled timeline / viewport / retained-layer outer clip scopes),
 /// so glyphs inside it can safely use the `24 B` compact glyph pipeline.
 #[inline]
-fn layer_is_compact_inline(inst: &Instance) -> bool {
+pub(super) fn layer_is_compact_inline(inst: &Instance) -> bool {
     inst.params[3] == 0.0
         && inst.fill[3].clamp(0.0, 1.0) == 1.0
         && inst.layer_blend() == crate::Blend::SourceOver

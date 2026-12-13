@@ -261,21 +261,23 @@ fn non_overlapping_glyph_clusters_30_to_50_pct_stay_partial_below_most() {
     let atlas = GlyphAtlas::default();
     let total_area = (size.0 as f32) * (size.1 as f32);
 
-    // Build a ~42% viewport scrolled text panel (`x=40..1120, y=140..760` -> ~670k px^2 = 41.8%,
-    // above the old 27% cliff and below 60% MOST) plus a tiny chrome spinner in the far top-right
-    // (`x=1480..1540, y=20..44`) so their naive single-box union exceeds 60% MOST.
+    // Build a ~42.8% viewport scrolled text panel (`x=39..1045, y=139..819` -> 684k px^2 = 42.8%,
+    // above the old 27% cliff and below 60% MOST) with realistic contiguous text spacing
+    // (`dx=12 px` -> 2 px quad gap, `dy_row=20 px` -> 4 px quad gap, well under diff's 16 px
+    // `near` merge threshold so all panel buckets merge into 1 rect) plus a tiny chrome spinner in
+    // the far top-right (`x=1479..1525, y=23..39`) whose naive union spans ~73.9% > MOST.
     let build = |dy: f32, spin_tag: f32| -> Vec<Instance> {
-        let mut out = Vec::with_capacity(1400);
+        let mut out = Vec::with_capacity(2900);
         // Far top-right chrome spinner (small glyph cluster).
         for k in 0..4 {
             out.push(mk_glyph(1480.0 + k as f32 * 12.0, 24.0, spin_tag + k as f32));
         }
         // Static left/bottom/right margins stay untouched outside the two dirty clusters.
-        for row in 0..38usize {
-            let y = 144.0 + row as f32 * 16.0 + dy;
-            for col in 0..34usize {
-                let x = 44.0 + col as f32 * 31.5;
-                out.push(mk_glyph(x, y, 100.0 + (row * 34 + col) as f32 + dy));
+        for row in 0..34usize {
+            let y = 140.0 + row as f32 * 20.0 + dy;
+            for col in 0..84usize {
+                let x = 40.0 + col as f32 * 12.0;
+                out.push(mk_glyph(x, y, 100.0 + (row * 84 + col) as f32 + dy));
             }
         }
         out
@@ -311,12 +313,12 @@ fn non_overlapping_glyph_clusters_30_to_50_pct_stay_partial_below_most() {
 
     // Exceeding MOST (> 60%) still escalates cleanly to Area::Many.
     let build_over_most = |dy: f32| -> Vec<Instance> {
-        let mut out = Vec::with_capacity(2000);
+        let mut out = Vec::with_capacity(5400);
         for row in 0..48usize {
             let y = 20.0 + row as f32 * 19.0 + dy;
-            for col in 0..38usize {
-                let x = 20.0 + col as f32 * 36.0;
-                out.push(mk_glyph(x, y, 500.0 + (row * 38 + col) as f32 + dy));
+            for col in 0..110usize {
+                let x = 20.0 + col as f32 * 12.0;
+                out.push(mk_glyph(x, y, 500.0 + (row * 110 + col) as f32 + dy));
             }
         }
         out

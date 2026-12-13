@@ -10,9 +10,10 @@ use bytemuck::Zeroable as _;
 
 use super::gpu::diff_and_sync_glyph_shadow;
 use super::{
-    COMPACT_MAX_STYLES, CompactGlyphInstance, CompactGlyphPlan, MIN_COMPACT_GLYPH_RUN,
+    COMPACT_MAX_STYLES, CompactGlyphInstance, CompactGlyphPlan, DrawSegment, MIN_COMPACT_GLYPH_RUN,
     WIDE_COALESCE_MAX_SKIPPED, WIDE_COALESCE_MIN_HOLES, WIDE_COALESCE_MIN_SPAN,
-    affects_compact_plan, can_bypass_compact_for_shadow_spans, should_coalesce_wide_span,
+    affects_compact_plan, can_bypass_compact_for_shadow_spans, for_each_draw_segment,
+    has_compact_glyph_candidate, has_compact_lcd_candidate, should_coalesce_wide_span,
     span_overlaps_ranges,
 };
 use crate::upload::block_hash::diff_shadow_with;
@@ -878,4 +879,63 @@ fn in_place_scissor_kind_layer_compacts_glyphs_and_rolls_back_blend_children() {
     assert_eq!(retained_blend, 0, "inherited inline layer rollback must repack from scratch");
     assert_eq!(plan.runs.len(), 1, "only root run survives when enclosing inline layer isolates");
     assert_eq!(plan.runs[0].wide_range(), 0..10);
+}
+
+#[test]
+fn inline_only_glyph_scene_without_root_glyphs_activates_compact_and_lcd() {
+    let clip = [0.0, 40.0, 400.0, 600.0];
+    let inline_begin =
+        Instance::begin_layer([0.0, 40.0, 400.0, 560.0], clip, LayerSpec::default());
+
+    // Pure inline-layer gray glyph scene with ZERO root-depth glyphs.
+    let mut gray_only = vec![rect_inst(0.0, 0.0, [0.1; 4]), inline_begin];
+    for i in 0..12 {
+        gray_only.push(gray_glyph(i as f32 * 8.0, 60.0, 0, [0.95; 4]));
+    }
+    gray_only.push(layer_end());
+
+    assert!(has_compact_glyph_candidate(&gray_only));
+    assert!(!has_compact_lcd_candidate(&gray_only));
+    let mut plan = CompactGlyphPlan::default();
+    plan.pack(&gray_only);
+    assert_eq!(plan.runs.len(), 1);
+    assert_eq!(plan.runs[0].wide_range(), 2..14);
+    let mut segs = Vec::new();
+    for_each_draw_segment(2..14, &plan.runs, |s| segs.push(s));
+    assert_eq!(
+        segs,
+        vec![DrawSegment::Compact {
+            wide: 2..14,
+            compact: 0..12,
+            style_block: 0,
+            is_lcd: false,
+            unfaded: true,
+        }]
+    );
+
+    // Pure inline-layer LCD glyph scene with ZERO root-depth glyphs activates LCD pre-check too.
+    let mut lcd_only = vec![inline_begin];
+    for i in 0..10 {
+        lcd_only.push(lcd_glyph(i as f32 * 8.0, 60.0));
+    }
+    lcd_only.push(layer_end());
+    assert!(has_compact_glyph_candidate(&lcd_only));
+    assert!(has_compact_lcd_candidate(&lcd_only));
+    plan.pack_with_lcd(&lcd_only, true);
+    assert_eq!(plan.runs.len(), 1);
+    assert!(plan.runs[0].is_lcd);
+    assert_eq!(plan.runs[0].wide_range(), 1..11);
+
+    // A non-normal BlendMode direct child inside the only inline scope disqualifies activation.
+    let mut with_blend = gray_only.clone();
+    let end_idx = with_blend.len() - 1;
+    with_blend.insert(
+        end_idx,
+        Instance::begin_layer([0.0, 40.0, 100.0, 40.0], clip, LayerSpec::default())
+            .with_blend_mode(rune_core::BlendMode::Multiply),
+    );
+    with_blend.insert(end_idx + 1, layer_end());
+    assert!(!has_compact_glyph_candidate(&with_blend));
+    plan.pack(&with_blend);
+    assert!(plan.is_empty());
 }
