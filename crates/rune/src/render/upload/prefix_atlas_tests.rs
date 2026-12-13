@@ -65,6 +65,7 @@ fn append_view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
 
 #[test]
 fn desktop_gpu_page0_starts_at_1024_rows_and_secondary_page_starts_at_256_rows() {
+    let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else {
         return;
     };
@@ -100,6 +101,7 @@ fn desktop_gpu_page0_starts_at_1024_rows_and_secondary_page_starts_at_256_rows()
 
 #[test]
 fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_reject() {
+    let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
@@ -340,6 +342,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
 
 #[test]
 fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
+    let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
@@ -474,6 +477,7 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
 #[test]
 fn between_custom_layer_draws_certifies_and_admits_depth_zero_clean_span() {
     use crate::el;
+    let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
 
     let Some(gpu) = Gpu::test_headless() else {
         return;
@@ -649,6 +653,7 @@ fn visible_append_view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
 
 #[test]
 fn unchanged_build_between_drawn_frames_preserves_upload_prefix_without_stream_mismatch() {
+    let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };

@@ -388,7 +388,8 @@ impl Renderer {
     }
 
     /// Uploads pending `<= 64 px` block-compressed tails into a fixed-size shared compressed
-    /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7).
+    /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7). Returns `true`
+    /// when a `with_gpu_only(true)` slot triggered an async reload and needs a retry on a future frame.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_block_tail_page(
         &mut self,
@@ -400,7 +401,7 @@ impl Renderer {
         srgb: bool,
         is_new_append: bool,
         dropped_or_replaced: &mut bool,
-    ) {
+    ) -> bool {
         let mut replaced = false;
         if self.uploads.block_images.keys[index].is_some()
             || self.uploads.block_images.page_kinds[index].is_some()
@@ -460,8 +461,11 @@ impl Renderer {
                 self.layers.bump_image_version(index);
             }
         }
+        let force_full = recreated
+            || images.pages[index].shared_tail_ref().is_some()
+            || images.pages[index].needs_upload_retry();
         let texture = &self.images[index].as_ref().unwrap().0;
-        let uploaded = images.drain_block_tail_uploads(index, recreated, native_ok, |x, y, w, h, bytes| {
+        let uploaded = images.drain_block_tail_uploads(index, force_full, native_ok, |x, y, w, h, bytes| {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::upload::worker::note_texture_write();
             let (bytes_per_row, rows_per_image) = if native_ok {
@@ -490,6 +494,7 @@ impl Renderer {
             self.layers.invalidate_caches_for_image_page(index);
             self.layers.bump_image_page_content(index);
         }
+        images.pages[index].needs_upload_retry()
     }
 }
 

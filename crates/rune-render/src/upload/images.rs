@@ -206,6 +206,7 @@ impl Renderer {
                 }
                 continue;
             }
+            let foreign_shared_tail = shared_tail.is_some();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(shared) = shared_tail
                 && self.adopt_shared_tail_page(
@@ -223,7 +224,7 @@ impl Renderer {
             #[cfg(target_arch = "wasm32")]
             let _ = shared_tail;
             if let Some(rune_image::TailPageMeta::Block { format, srgb, .. }) = tail_meta {
-                self.upload_block_tail_page(
+                let retry = self.upload_block_tail_page(
                     device,
                     queue,
                     images,
@@ -233,6 +234,9 @@ impl Renderer {
                     is_new_append,
                     &mut dropped_or_replaced,
                 );
+                if retry {
+                    next_retry.push(index);
+                }
                 continue;
             }
             if self.uploads.block_images.keys[index].is_some()
@@ -243,7 +247,9 @@ impl Renderer {
             let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
                 t.width() != width || t.height() != height || t.format() != wgpu::TextureFormat::Rgba8UnormSrgb
             });
-            let mut force_full = recreated;
+            let mut force_full = recreated
+                || foreign_shared_tail
+                || images.pages[index].needs_upload_retry();
             if recreated {
                 self.uploads.block_images.page_rings[index] = None;
                 let prev = self.images[index].take();
@@ -296,6 +302,9 @@ impl Renderer {
                 });
                 wrote
             };
+            if images.pages[index].needs_upload_retry() {
+                next_retry.push(index);
+            }
             if recreated || uploaded {
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);

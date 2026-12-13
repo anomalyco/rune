@@ -484,6 +484,7 @@ impl ImageAtlas {
         }
         if had_missing_gpu_only {
             self.pages[index].gpu_uploaded = false;
+            self.pages[index].full_upload = true;
         } else if need_full || !pending.is_empty() {
             self.pages[index].gpu_uploaded = true;
         }

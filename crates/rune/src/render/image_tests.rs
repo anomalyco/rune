@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use crate::pixels::Pixels;
+use crate::pixels::{ImageAtlas, Pixels};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::text::Atlas;
 use crate::{Cx, El, Env, Runtime, el};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,6 +19,7 @@ fn renderer_for(gpu: &Gpu, format: wgpu::TextureFormat) -> Renderer {
 #[cfg(feature = "media")] #[test]
 fn gpu_pages_interleave_with_video() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
+    let _lock = image_lock();
     type State = ([Pixels; 3], NativeSurface);
     fn view(s: &State, _: &mut Cx<State>) -> El {
         el().size(8.0, 8.0).pixels(&s.0[0]).child(
@@ -61,6 +63,7 @@ fn gpu_pages_interleave_with_video() {
 #[test]
 fn gpu_emoji_in_text_draws_in_colour() {
     use crate::{Color, TextStyle, text};
+    let _lock = image_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         el().size(80.0, 24.0).fill(Color::BLACK).child(text("Hi 🎉").font(TextStyle::new(16.0, 400.0)).color(Color::WHITE))
     }
@@ -196,6 +199,7 @@ fn gpu_static_mips_alpha_clip_and_page_order_match_pixels() {
 
 #[test]
 fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
+    let _lock = image_lock();
     fn view(px: &Pixels, _: &mut Cx<Pixels>) -> El {
         el().size(4.0, 4.0).pixels(px)
     }
@@ -230,9 +234,8 @@ fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
 
 #[test]
 fn gpu_shared_page_eviction_rest_shrink_and_reupload_draw_exact_pixels() {
-    use crate::pixels::ImageAtlas;
     use crate::render::{Instance, KIND_IMAGE, NO_CLIP};
-    use crate::text::Atlas;
+    let _lock = image_lock();
 
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
@@ -290,6 +293,7 @@ fn gpu_shared_page_eviction_rest_shrink_and_reupload_draw_exact_pixels() {
 
 #[test]
 fn gpu_pixels_fit_letterboxes_and_fill_crops() {
+    let _lock = image_lock();
     type State = (Pixels, crate::SurfaceFit);
     fn view(s: &State, _: &mut Cx<State>) -> El { el().size(4.0, 4.0).pixels_fit(&s.0, s.1) }
     // Four columns, red green blue white, two rows tall.
@@ -328,6 +332,7 @@ fn gpu_pixels_fit_letterboxes_and_fill_crops() {
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 #[test]
 fn clear_for_park_drops_image_textures_and_reuploads_cleanly() {
+    let _lock = image_lock();
     fn view(px: &Pixels, _: &mut Cx<Pixels>) -> El { el().size(4.0, 4.0).pixels(px) }
     let px = Pixels::new();
     px.set(4, 4, [240, 30, 80, 255].repeat(16));
@@ -356,9 +361,8 @@ fn clear_for_park_drops_image_textures_and_reuploads_cleanly() {
 
 #[test]
 fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
-    use crate::pixels::ImageAtlas;
     use crate::render::{Instance, KIND_IMAGE, NO_CLIP};
-    use crate::text::Atlas;
+    let _lock = image_lock();
 
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
@@ -440,12 +444,11 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
 
 #[test]
 fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
-    use crate::pixels::ImageAtlas;
     use crate::render::{
         Instance, KIND_IMAGE, NO_CLIP,
         cpu_boot::{Pixels as BootPixels, Scene, Target, drift, paint},
     };
-    use crate::text::Atlas;
+    let _lock = image_lock();
 
     let (w, h) = (32u32, 32u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -750,6 +753,7 @@ fn gpu_pixels_wrap_and_tile_modes_and_atlas_isolation() {
     use crate::el::row;
     use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
     use crate::{ImageFilter, PixelsWrap};
+    let _lock = image_lock();
 
     // 4x4 asymmetric tile: distinct (R, G) per texel, blue = 40.
     let tile = Pixels::new();
