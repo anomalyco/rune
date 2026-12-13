@@ -62,6 +62,36 @@ fn scroll_pixel_snap_env() -> Option<bool> {
     })
 }
 
+/// Physical device-pixel speed (px/s) at or above which a fallback (non-`PoseOnly`) `WheelEase`
+/// snaps rigid scroll translations to whole physical pixels (`round(raw)`).
+///
+/// At `>= 240 px/s` (`>= 4.0 px/frame` at 60 Hz, `>= 2.0 px/frame` at 120 Hz, `>= 1.5 px/frame`
+/// at 160 Hz, `>= 1.0 px/frame` at 240 Hz), whole-pixel stepping never produces a 0 px frozen
+/// frame and motion blur masks sub-pixel glyph placement, while keeping `rigid_gliding == false`
+/// and `rigid_corr == 0.0` restores `PaintKeep` shift-reuse (`Emit::Atlas`) instead of
+/// re-emitting Windfoil outlines across the viewport every frame. Below this speed (slow settle
+/// tails and fine wheel ticks), continuous sub-pixel `RigidGlide` and Windfoil outlines run as
+/// usual.
+pub(super) const FAST_WHEEL_SNAP_PX_PER_SEC: f64 = 240.0;
+
+/// Whether an active fallback `WheelEase` axis moving at `velocity_pt_per_sec` (points/s) and
+/// display scale `s` should snap to whole physical pixels on this frame.
+///
+/// Honors an explicit `RUNE_SCROLL_PIXEL_SNAP=0` (`Some(false)`) override so A/B testing can
+/// force continuous sub-pixel wheel glides at any speed.
+#[inline]
+pub(super) fn should_snap_fast_wheel_axis(
+    velocity_pt_per_sec: f64,
+    s: f32,
+    env_override: Option<bool>,
+) -> bool {
+    if env_override == Some(false) || !s.is_finite() || s <= 0.0 {
+        return false;
+    }
+    let speed_px = velocity_pt_per_sec.abs() * f64::from(s);
+    speed_px.is_finite() && speed_px >= FAST_WHEEL_SNAP_PX_PER_SEC
+}
+
 #[inline]
 fn should_snap_scroll_to_pixels(s: f32, outline_gliding: bool) -> bool {
     scroll_pixel_snap_for(
@@ -252,18 +282,45 @@ impl RuntimeCore {
                 } else {
                     None
                 };
+                let env_override = scroll_pixel_snap_env();
+                let touch_y = self
+                    .pointer
+                    .touch_scroll()
+                    .is_some_and(|ts| ts.id() == id && !ts.horizontal());
+                let fast_wheel_y = n.scroll.is_some()
+                    && !hold_corr_y
+                    && !touch_y
+                    && st.slack.height() == 0.0
+                    && matches!(
+                        st.mode,
+                        scroll_mode::ScrollMode::Wheel { curve, .. }
+                            if should_snap_fast_wheel_axis(curve.velocity(), s, env_override)
+                    );
                 let touch_x = self
                     .pointer
                     .touch_scroll()
                     .is_some_and(|ts| ts.id() == id && ts.horizontal());
                 let x_driven =
                     n.scroll_axes.x() && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
+                let fast_wheel_x = n.scroll_axes.x()
+                    && !touch_x
+                    && matches!(
+                        st.x.motion,
+                        XMotion::Wheel(curve)
+                            if should_snap_fast_wheel_axis(curve.velocity(), s, env_override)
+                    );
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
+                if fast_wheel_x {
+                    self.paint.pixel_snap.snap_rigid_x(id);
+                }
+                if fast_wheel_y {
+                    self.paint.pixel_snap.snap_rigid_y(id);
+                }
                 let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
                     id,
                     raw,
-                    [x_driven, y_driven],
-                    [false, direct_y],
+                    [x_driven && !fast_wheel_x, y_driven && !fast_wheel_y],
+                    [false, direct_y && !fast_wheel_y],
                     [false, reflow_only_y],
                     [false, hold_corr_y],
                     [None, target_raw_y],
@@ -313,3 +370,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "rigid_tests.rs"]
+mod tests;
