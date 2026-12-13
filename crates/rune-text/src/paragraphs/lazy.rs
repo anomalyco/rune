@@ -74,10 +74,10 @@ impl AsciiLine {
         max_width.is_none_or(|m| w * 1.03 + 2.0 <= m).then_some((self.height, w))
     }
 
-    /// Whether `max_width` is a measure of the narrowest the text can be (Taffy's min-content
-    /// size, under a line's height wide): no line it breaks there is shown.
+    /// Whether `max_width` is a genuine min-content probe (`Some(0.0)`): no line it breaks there
+    /// is shown. Positive definite widths that cannot prove a single-line fit must break eagerly.
     pub(super) fn narrow(&self, max_width: Option<f32>) -> bool {
-        max_width.is_some_and(|m| m < self.height)
+        max_width == Some(0.0)
     }
 
     /// `words` broken at their narrowest, estimated: a line per space-separated word, as wide as
@@ -295,7 +295,8 @@ impl TextSystem {
         let built = Rc::new(laid.with_filled(paragraphs, width, full_width, y as f32, self.shaped_epoch, left.then_some(lazy.clone())));
         let g = self.generation;
         let cost = built.cache_cost();
-        self.paragraphs.insert(lazy.cache_key, Entry::new(built.clone(), g, cost, built.whole));
+        let promoted = self.paragraphs.get(&lazy.cache_key).is_some_and(Entry::is_promoted);
+        self.paragraphs.insert(lazy.cache_key, Entry::new(built.clone(), g, cost, built.whole).with_promoted(promoted));
         if self.last_paragraphs.as_ref().is_some_and(|l| std::ptr::eq(&**l, laid)) { self.last_paragraphs = Some(built.clone()); }
         Some((built, moved))
     }

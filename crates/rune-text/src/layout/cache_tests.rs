@@ -261,17 +261,17 @@ fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
 
 #[test]
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
-    use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
+    use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES};
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert_eq!(
-        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
-        (5 << 20, 512 << 10, 256 << 10, 256 << 10),
+        (STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (5 << 20, 256 << 10, 256 << 10),
     );
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert_eq!(
-        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
-        (384 << 10, 96 << 10, 96 << 10, 96 << 10),
+        (STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (384 << 10, 96 << 10, 96 << 10),
     );
 
     let mut text = TextSystem::default();
@@ -320,17 +320,10 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     text.end_commit();
     text.end_commit();
 
+    let shared_heap = text.layouts.heap_bytes() + text.paragraphs.heap_bytes();
     assert!(
-        text.layouts.heap_bytes() <= STALE_BYTES
-            && text.layouts.heap_bytes() > STALE_BYTES * 9 / 10,
-        "layouts heap_bytes outside stale budget: {}",
-        text.layouts.heap_bytes(),
-    );
-    assert!(
-        text.paragraphs.heap_bytes() <= STALE_PARAGRAPH_BYTES
-            && text.paragraphs.heap_bytes() > STALE_PARAGRAPH_BYTES * 8 / 10,
-        "paragraphs heap_bytes outside stale budget: {}",
-        text.paragraphs.heap_bytes(),
+        shared_heap <= STALE_BYTES && shared_heap > STALE_BYTES * 9 / 10,
+        "shared layouts + paragraphs heap_bytes outside STALE_BYTES budget: {shared_heap}",
     );
     assert!(
         text.elisions.heap_bytes() <= STALE_ELISION_BYTES

@@ -8,13 +8,13 @@ use super::LAYOUT_CX_RESETS;
 use super::LayoutCxScratch;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::evict::{
-    COLD_TRIM_ELISION_BYTES, COLD_TRIM_PARAGRAPH_BYTES, COLD_TRIM_RUN_BYTES, COLD_TRIM_STALE_BYTES,
-    TRIM_MAX_AGE_COMMITS, evict_stale_to,
+    COLD_TRIM_ELISION_BYTES, COLD_TRIM_RUN_BYTES, COLD_TRIM_STALE_BYTES, TRIM_MAX_AGE_COMMITS,
+    evict_stale_to,
 };
 use super::{
     Cache, CachedElision, Entry, LayoutCxScratchEffect, LayoutCxScratchEvent, PREPARED_MASK,
-    SHAPES_RETAIN_DEBT, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES,
-    evict_to, evict_to_recycling, retain_shapes,
+    SHAPES_RETAIN_DEBT, STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, evict_shared_slru,
+    evict_to, retain_shapes,
 };
 use crate::layout::shaper_gauge;
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
@@ -61,33 +61,42 @@ impl TextSystem {
         self.line_scan = None;
     }
 
-    /// commits, and older ones, most recently used first, within each cache's stale byte budget
-    /// (`STALE_BYTES`, `STALE_PARAGRAPH_BYTES`, `STALE_ELISION_BYTES`, `STALE_RUN_BYTES`).
+    /// commits, and older ones via 2-segment scan-resistant SLRU within the shared
+    /// `layouts + paragraphs` budget (`STALE_BYTES`) and secondary budgets
+    /// (`STALE_ELISION_BYTES`, `STALE_RUN_BYTES`).
     pub fn end_commit(&mut self) {
         let g = self.generation;
+        // Release per-commit paragraph cross-width helper before eviction so evicted
+        // `ParagraphLayout`s have `Rc::strong_count == 1` and recycle their inner `Layout<Ink>`s.
+        self.last_paragraphs = None;
+        self.last_diff = None;
+        self.line_scan = None;
         if !self.superseded.is_empty() {
             let gone = &self.superseded;
             self.layouts
-                .retain_recycling(&mut self.shapes, &mut self.layout_ids, |_, e| {
+                .retain_evicting(&mut self.shapes, &mut self.layout_ids, true, |_, e| {
                     e.used == g || !gone.contains(&e.shape)
                 });
             self.elisions
                 .retain(|_, e| e.used == g || !gone.contains(&e.shape));
-            self.paragraphs
-                .retain(|_, e| e.used == g || !gone.contains(&e.shape));
+            self.paragraphs.retain_evicting(
+                &mut self.layouts,
+                &mut self.layout_ids,
+                true,
+                |_, e| e.used == g || !gone.contains(&e.shape),
+            );
             self.superseded.clear();
         }
-        evict_to_recycling(
+        evict_shared_slru(
             &mut self.layouts,
+            &mut self.paragraphs,
             &mut self.shapes,
             &mut self.layout_ids,
             g,
             STALE_BYTES,
+            None,
+            true,
         );
-        evict_to(&mut self.paragraphs, g, STALE_PARAGRAPH_BYTES);
-        self.last_paragraphs = None;
-        self.last_diff = None;
-        self.line_scan = None;
         // Individual streaming evictions remove their own `shapes` entry in O(1); amortise the
         // full `retain_shapes` repointing sweep behind `SHAPES_RETAIN_DEBT`.
         if self.shapes.evict_debt() >= SHAPES_RETAIN_DEBT {
@@ -220,35 +229,32 @@ impl TextSystem {
                 }
                 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 TrimMode::ActiveSoft | TrimMode::ColdTrim => {
-                    let (layout_budget, para_budget, elision_budget, run_budget) =
+                    let (shared_budget, elision_budget, run_budget, recycle) =
                         if mode == TrimMode::ColdTrim {
                             (
                                 COLD_TRIM_STALE_BYTES,
-                                COLD_TRIM_PARAGRAPH_BYTES,
                                 COLD_TRIM_ELISION_BYTES,
                                 COLD_TRIM_RUN_BYTES,
+                                false,
                             )
                         } else {
                             (
                                 STALE_BYTES,
-                                STALE_PARAGRAPH_BYTES,
                                 STALE_ELISION_BYTES,
                                 STALE_RUN_BYTES,
+                                true,
                             )
                         };
-                    evict_stale_to(
+                    self.last_paragraphs = None;
+                    evict_shared_slru(
                         &mut self.layouts,
-                        g,
-                        layout_budget,
-                        TRIM_MAX_AGE_COMMITS,
-                        |e| e.used == g || Rc::strong_count(&e.value) > 1,
-                    );
-                    evict_stale_to(
                         &mut self.paragraphs,
+                        &mut self.shapes,
+                        &mut self.layout_ids,
                         g,
-                        para_budget,
-                        TRIM_MAX_AGE_COMMITS,
-                        |e| e.used == g || Rc::strong_count(&e.value) > 1,
+                        shared_budget,
+                        Some(TRIM_MAX_AGE_COMMITS),
+                        recycle,
                     );
                     evict_stale_to(
                         &mut self.elisions,
@@ -458,7 +464,7 @@ impl TextSystem {
     pub fn get_elision(&mut self, key: u64) -> Option<CachedElision> {
         let g = self.generation;
         let e = self.elisions.get_mut(&key)?;
-        e.used = g;
+        e.touch(g);
         Some(e.value.clone())
     }
 
@@ -501,22 +507,22 @@ impl TextSystem {
         let g = self.generation;
         for (_, e) in self.layouts.iter_mut() {
             if Rc::strong_count(&e.value) > 1 {
-                e.used = g;
+                e.touch(g);
             }
         }
         for (_, e) in self.paragraphs.iter_mut() {
             if Rc::strong_count(&e.value) > 1 {
-                e.used = g;
+                e.touch(g);
             }
         }
         for (_, e) in self.elisions.iter_mut() {
             if Rc::strong_count(&e.value.layout) > 1 {
-                e.used = g;
+                e.touch(g);
             }
         }
         for (_, e) in self.runs.iter_mut() {
             if Rc::strong_count(&e.value) > 1 {
-                e.used = g;
+                e.touch(g);
             }
         }
     }
