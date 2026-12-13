@@ -775,7 +775,8 @@ fn cull_scratch_length_change_retains_certified_prefix_without_full_rebuild() {
         insts.push(rect_inst([280.0 + (k % 16) as f32 * 24.0, 620.0 + (k / 16) as f32 * 18.0, 20.0, 14.0]));
     }
     insts.push(Instance::end_layer());
-    for inst in &mut insts[320..insts.len() - 1] {
+    let shift_end = insts.len() - 1;
+    for inst in &mut insts[320..shift_end] {
         inst.rect[1] -= 18.0;
     }
     scratch.set_pending_verified_prefix(200, 201, id_of(&insts), 320);
