@@ -354,7 +354,7 @@ const CHILD_MODE_ENV: &str = "RUNE_TRY_RUN_CHILD_MODE";
 fn child_app_run_exit_codes() {
     let Some(mode) = std::env::var_os(CHILD_MODE_ENV) else { return };
     let _turn = crate::tooling::headless_run::test_turn();
-    match mode.to_string_lossy().as_ref() {
+    crate::tooling::with_process_exit_allowed(|| match mode.to_string_lossy().as_ref() {
         "help" => scene_app(None).args(["--help".into()]).run(),
         "bad-flag" => scene_app(None).args(["--size".into(), "bad".into()]).run(),
         "bad-scene" => {
@@ -370,7 +370,7 @@ fn child_app_run_exit_codes() {
             )));
         }
         other => panic!("unknown child mode: {other}"),
-    }
+    });
 }
 
 #[test]
@@ -379,7 +379,6 @@ fn app_run_preserves_exit_codes_in_child_process() {
     let run_mode = |mode: &str| {
         std::process::Command::new(&exe)
             .args(["app::try_run_tests::child_app_run_exit_codes", "--exact", "--nocapture"])
-            .env("RUNE_TEST_ALLOW_PROCESS_EXIT", "1")
             .env(CHILD_MODE_ENV, mode)
             .output()
             .expect("spawn child test")

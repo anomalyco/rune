@@ -140,7 +140,6 @@ mod tests {
         for (gesture, dur) in [("scroll", "601"), ("resize", "601"), ("drag", "601"), ("drag", "-5")] {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
                 .args(["--exact", "tooling::eased_input::tests::a_gesture_over_ten_minutes_ends_the_run", "--ignored", "--test-threads=1", "--nocapture"])
-                .env("RUNE_TEST_ALLOW_PROCESS_EXIT", "1")
                 .env(GESTURE_ENV, gesture)
                 .env(GESTURE_DUR_ENV, dur)
                 .output()
@@ -158,14 +157,16 @@ mod tests {
         let dur: f64 = crate::env::var(GESTURE_DUR_ENV).and_then(|s| s.parse().ok()).unwrap_or(601.0);
         let e = json!({ "dur": dur, "dx": 40.0, "dy": 120.0, "dw": 40.0, "dh": 120.0 });
         let mut out = Vec::new();
-        if gesture == "scroll" {
-            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0), None).unwrap_or_else(|why| super::super::args::die(&why));
-        } else if gesture == "resize" {
-            resize(&mut out, &e, 0.0, None).unwrap_or_else(|why| super::super::args::die(&why));
-        } else {
-            out = super::super::script::try_parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]))
-                .unwrap_or_else(|why| super::super::args::die(&why));
-        }
+        super::super::args::with_process_exit_allowed(|| {
+            if gesture == "scroll" {
+                swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0), None).unwrap_or_else(|why| super::super::args::die(&why));
+            } else if gesture == "resize" {
+                resize(&mut out, &e, 0.0, None).unwrap_or_else(|why| super::super::args::die(&why));
+            } else {
+                out = super::super::script::try_parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]))
+                    .unwrap_or_else(|why| super::super::args::die(&why));
+            }
+        });
         println!("a {gesture} with a {dur} s dur pushed {} events", out.len());
     }
 }

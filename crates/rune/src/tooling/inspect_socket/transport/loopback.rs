@@ -584,17 +584,27 @@ mod native {
         serve_stream(&mut stream, &mut writer, stopped, req_tx, wake, global_inflight);
 
         // Half-close writes so the peer observes a clean FIN after any terminal reply (e.g.
-        // -32600 on an oversized line), then drain a bounded tail of unread bytes so closing
-        // the socket does not emit TCP RST on macOS/BSD and discard the reply in flight.
-        let _ = writer.shutdown(std::net::Shutdown::Write);
-        stream.set_read_timeout(Some(Duration::from_millis(20))).ok();
-        let deadline = crate::time::now() + Duration::from_millis(50);
-        let mut sink = [0u8; 4096];
-        let mut drained = 0usize;
-        while drained < 256 * 1024 && crate::time::now() < deadline {
-            match stream.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => drained = drained.saturating_add(n),
+        // -32600 on an oversized line), then drain a strictly bounded tail of unread bytes so
+        // closing the socket does not emit TCP RST on macOS/BSD and discard the reply in flight.
+        if writer.shutdown(std::net::Shutdown::Write).is_ok() {
+            const MAX_DRAIN_BYTES: usize = 256 * 1024;
+            const MAX_DRAIN_TIME: Duration = Duration::from_millis(50);
+            let deadline = crate::time::now() + MAX_DRAIN_TIME;
+            let mut sink = [0u8; 4096];
+            let mut remaining_bytes = MAX_DRAIN_BYTES;
+            while remaining_bytes > 0 {
+                let remaining_dur = deadline.saturating_duration_since(crate::time::now());
+                if remaining_dur.is_zero() {
+                    break;
+                }
+                if stream.set_read_timeout(Some(remaining_dur)).is_err() {
+                    break;
+                }
+                let to_read = remaining_bytes.min(sink.len());
+                match stream.read(&mut sink[..to_read]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => remaining_bytes = remaining_bytes.saturating_sub(n),
+                }
             }
         }
     }
