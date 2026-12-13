@@ -194,7 +194,12 @@ pub(super) fn blur_source_reach(inst: &Instance) -> Option<[f32; 4]> {
 /// `Kind::BackdropBlur` composite may write (`(rect ± 1 px) ∩ (clip ± 1 px)`), or `None` if
 /// `inst` has non-finite geometry or cannot be safely culled.
 pub(super) fn blur_composite_bounds(inst: &Instance) -> Option<[f32; 4]> {
-    if !all_finite(inst.rect) || !all_finite(inst.clip) || inst.rect[2] < 0.0 || inst.rect[3] < 0.0 {
+    if !inst.params[0].is_finite()
+        || !all_finite(inst.rect)
+        || !all_finite(inst.clip)
+        || inst.rect[2] < 0.0
+        || inst.rect[3] < 0.0
+    {
         return None;
     }
     let x0 = (inst.rect[0] - 1.0).max(inst.clip[0] - 1.0);
@@ -245,7 +250,7 @@ pub(super) fn find_occluder(occluders: &[Occluder], blurs: &[BlurGuard], bounds:
             continue;
         }
         let blocked = !blurs.is_empty()
-            && blurs.iter().any(|b| b.index < o.index && rects_overlap(bounds, b.reach));
+            && blurs.iter().any(|b| b.index < o.index && o.index < b.covered_by && rects_overlap(bounds, b.reach));
         if !blocked {
             return Some(o.index);
         }
@@ -281,7 +286,7 @@ pub(super) fn insert_occluder(
         // intervening blur over its area so disjoint occluders keep their slots.
         let redundant = occluders[..*occ_len].iter().any(|o| {
             rect_contains(o.opaque, candidate.opaque)
-                && !blurs.iter().any(|b| b.index < o.index && rects_overlap(candidate.opaque, b.reach))
+                && !blurs.iter().any(|b| b.index < o.index && o.index < b.covered_by && rects_overlap(candidate.opaque, b.reach))
         });
         if redundant {
             return;

@@ -272,33 +272,18 @@ impl BackdropBlur {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        BackdropBlur {
-            warmed,
-            _dummy_texture,
-            dummy,
-            white,
-            white_view,
-            white_uploaded: false,
-            uniforms,
-            capacity,
-            pyramid: None,
-            pyramid_retention: pass::BackdropRetention::Active,
-            first: Vec::new(),
-            records: Vec::new(),
-            batches: Vec::new(),
-            batch_members: Vec::new(),
-            batch_regions: Vec::new(),
-            inputs: Vec::new(),
-            surface_positions: Vec::new(),
-            levels: Vec::new(),
-            prepared_prefix_sig: None,
-            prepared_image_gen: 0,
-            prev_unsubmitted_flush: false,
-            filter: None,
+        let mut out = BackdropBlur {
+            warmed, _dummy_texture, dummy, white, white_view, white_uploaded: false, uniforms, capacity,
+            pyramid: None, pyramid_retention: pass::BackdropRetention::Active,
+            first: Vec::new(), records: Vec::new(), batches: Vec::new(), batch_members: Vec::new(),
+            batch_regions: Vec::new(), inputs: Vec::new(), surface_positions: Vec::new(), levels: Vec::new(),
+            prepared_prefix_sig: None, prepared_image_gen: 0, prev_unsubmitted_flush: false, filter: None,
             cpu_gauge: procwatch::Lease::empty(&BACKDROP_BLUR_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
-        }
+        };
+        out.sync_cpu_gauge();
+        out
     }
 
     pub fn new(device: &wgpu::Device, uber: &wgpu::BindGroupLayout, uber_key: super::pipelines::cache::UberKey, format: wgpu::TextureFormat) -> Self {
@@ -461,13 +446,16 @@ impl BackdropBlur {
         let bind = self.level_bind(device, view, &self.dummy);
         match self.first.iter_mut().find(|(f, _)| *f == format) {
             Some(slot) => slot.1 = bind,
-            None => self.first.push((format, bind)),
+            None => { self.first.push((format, bind)); self.sync_cpu_gauge(); }
         }
     }
 
     pub fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let before = self.warmed.composites.capacity() + self.filter.as_ref().map_or(0, |f| f.composites.capacity());
         self.warmed.ensure_composite(device, format);
         if let Some(f) = &mut self.filter { f.ensure_composite(device, format); }
+        let after = self.warmed.composites.capacity() + self.filter.as_ref().map_or(0, |f| f.composites.capacity());
+        if after != before { self.sync_cpu_gauge(); }
     }
 
     /// Grows the level uniform buffer when a frame holds more than `self.capacity` blur records,

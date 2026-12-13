@@ -711,19 +711,18 @@ impl Renderer {
         }
         blur.drop_shader_module();
         if include_filter {
-            let mut filter = backdrop_blur::filter::BackdropFilterGpu::new(
+            let mut formats = Vec::with_capacity(2 + self.extra.len());
+            formats.push(self.format);
+            formats.push(layer_fmt);
+            for (fmt, _) in &self.extra {
+                formats.push(*fmt);
+            }
+            backdrop_blur::filter::BackdropFilterGpu::warm_pipelines(
                 device,
                 &self.bind_layout,
                 self.uber_key,
+                &formats,
             );
-            filter.ensure_composite(device, self.format);
-            if layer_fmt != self.format {
-                filter.ensure_composite(device, layer_fmt);
-            }
-            for (fmt, _) in &self.extra {
-                filter.ensure_composite(device, *fmt);
-            }
-            filter.drop_shader_module();
         }
     }
 }

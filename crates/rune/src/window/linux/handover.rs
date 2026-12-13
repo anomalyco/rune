@@ -32,7 +32,7 @@ use std::time::Duration;
 use super::cpu_frame::{Cpu, RetiredCpu};
 use crate::gpu::fallback::Policy;
 use crate::machine::Effects;
-use crate::render::{Gpu, Instance, Renderer};
+use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
 use crate::window::CpuFirst;
 use crate::window::WakeEvent;
