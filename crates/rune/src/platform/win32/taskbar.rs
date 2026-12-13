@@ -27,6 +27,58 @@ use crate::taskbar::windows::{OverlayBadgeKind, overlay_payload, rasterize_badge
 use crate::taskbar::{Taskbar, TaskbarProgress};
 
 const SUBCLASS: usize = 0x5255_4e54;
+/// Maximum number of cached `(OverlayBadgeKind, size)` overlay icons before evicting old handles.
+const MAX_CACHED_ICONS: usize = 64;
+
+/// Owning wrapper for a Win32 `HICON` allocated via `CreateIconIndirect`, calling `DestroyIcon`
+/// deterministically on drop so cached overlay icons never leak USER/GDI handles.
+struct OwnedIcon(isize);
+
+impl OwnedIcon {
+    fn hicon(&self) -> HICON {
+        HICON(self.0 as *mut _)
+    }
+}
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: `self.0` is a non-null `HICON` created by `CreateIconIndirect` and owned
+            // exclusively by this wrapper; `ITaskbarList3::SetOverlayIcon` copies the icon data
+            // synchronously, so destroying the handle once here on eviction or drop is safe.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(
+                    self.0 as windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+                );
+            }
+        }
+    }
+}
+
+/// Bounded per-worker cache of rendered taskbar overlay icons. Dropping or evicting entries runs
+/// [`OwnedIcon::drop`] so every created `HICON` is destroyed deterministically.
+#[derive(Default)]
+struct IconCache {
+    icons: FxHashMap<(OverlayBadgeKind, i32), OwnedIcon>,
+}
+
+impl IconCache {
+    fn get_or_draw(&mut self, kind: OverlayBadgeKind, size: i32) -> HICON {
+        if let Some(icon) = self.icons.get(&(kind, size)) {
+            return icon.hicon();
+        }
+        // An icon GDI couldn't make shows no badge, and is tried again the next time it's asked for.
+        let Some(icon) = draw_badge(kind, size) else {
+            return HICON::default();
+        };
+        if self.icons.len() >= MAX_CACHED_ICONS {
+            self.icons.clear();
+        }
+        let handle = icon.hicon();
+        self.icons.insert((kind, size), icon);
+        handle
+    }
+}
 
 /// One state for the worker to show: the window, what it showed, what it shows now, and whether
 /// `before` resets the taskbar button baseline (new window or `TaskbarButtonCreated`).
@@ -82,7 +134,7 @@ fn run(from: Receiver<Job>) {
     let Some(list) = list() else { return };
     eprintln!("rune: taskbar: the shell's object in {} µs off the UI thread", started.elapsed().as_micros());
     const MAX_BATCH: usize = 64;
-    let mut icons: FxHashMap<(OverlayBadgeKind, i32), isize> = FxHashMap::default();
+    let mut icons = IconCache::default();
     let mut batch: Vec<Job> = Vec::new();
     while let Ok(first) = from.recv() {
         batch.clear();
@@ -156,7 +208,7 @@ fn list() -> Option<ITaskbarList3> {
 
 fn apply(
     list: &ITaskbarList3,
-    icons: &mut FxHashMap<(OverlayBadgeKind, i32), isize>,
+    icons: &mut IconCache,
     hwnd: HWND,
     before: &Taskbar,
     state: &Taskbar,
@@ -176,10 +228,7 @@ fn apply(
         }
         if before.badge != state.badge {
             let (kind, description) = overlay_payload(state);
-            let icon = kind.map_or_else(
-                HICON::default,
-                |kind| HICON(badge_icon(icons, hwnd, kind) as *mut _),
-            );
+            let icon = kind.map_or_else(HICON::default, |kind| badge_icon(icons, hwnd, kind));
             const EMPTY_WIDE: &[u16] = &[0];
             let wide_buf = (!description.is_empty())
                 .then(|| description.encode_utf16().chain([0]).collect::<Vec<u16>>());
@@ -213,26 +262,18 @@ unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, 
 }
 
 /// The overlay icon for `kind` at the taskbar's small-icon size for `hwnd`'s scale.
-fn badge_icon(
-    icons: &mut FxHashMap<(OverlayBadgeKind, i32), isize>,
-    hwnd: HWND,
-    kind: OverlayBadgeKind,
-) -> isize {
+fn badge_icon(icons: &mut IconCache, hwnd: HWND, kind: OverlayBadgeKind) -> HICON {
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
     // SAFETY: reads the window's scale and a system metric.
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd.0).max(96)) }.max(16);
-    if let Some(&icon) = icons.get(&(kind, size)) { return icon; }
-    // An icon GDI couldn't make shows no badge, and is tried again the next time it's asked for.
-    let Some(icon) = draw_badge(kind, size) else { return 0 };
-    icons.insert((kind, size), icon);
-    icon
+    icons.get_or_draw(kind, size)
 }
 
 /// A `size` square icon: the red disc, plus white anti-aliased digits for [`OverlayBadgeKind::Count`]
 /// (`10` reads `"9+"`) or an unnumbered red disc for [`OverlayBadgeKind::Dot`]. None when GDI
 /// can't make one (out of GDI objects or memory).
-fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<isize> {
+fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
     if size <= 0 {
@@ -289,6 +330,46 @@ fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<isize> {
         DeleteObject(mask);
         DeleteObject(color);
         DeleteDC(dc);
-        (!icon.is_null()).then_some(icon as isize)
+        (!icon.is_null()).then(|| OwnedIcon(icon as isize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IconCache, MAX_CACHED_ICONS, draw_badge};
+    use crate::taskbar::windows::OverlayBadgeKind;
+
+    #[test]
+    fn owned_icon_and_cache_reuse_and_evict_deterministically() {
+        assert!(draw_badge(OverlayBadgeKind::Dot, 0).is_none());
+        assert!(draw_badge(OverlayBadgeKind::Count(1), -1).is_none());
+
+        let dot = draw_badge(OverlayBadgeKind::Dot, 16).expect("dot HICON");
+        assert!(!dot.hicon().0.is_null());
+        let count = draw_badge(OverlayBadgeKind::Count(3), 16).expect("count HICON");
+        assert!(!count.hicon().0.is_null());
+        let overflow = draw_badge(OverlayBadgeKind::Count(10), 24).expect("9+ HICON");
+        assert!(!overflow.hicon().0.is_null());
+        drop(dot);
+        drop(count);
+        drop(overflow);
+
+        let mut cache = IconCache::default();
+        let h_dot = cache.get_or_draw(OverlayBadgeKind::Dot, 16);
+        assert!(!h_dot.0.is_null());
+        assert_eq!(cache.get_or_draw(OverlayBadgeKind::Dot, 16).0, h_dot.0);
+
+        let h_count = cache.get_or_draw(OverlayBadgeKind::Count(1), 16);
+        assert!(!h_count.0.is_null());
+        assert_ne!(h_count.0, h_dot.0);
+        assert_eq!(cache.icons.len(), 2);
+
+        // Filling past MAX_CACHED_ICONS evicts and drops prior OwnedIcon handles cleanly.
+        for size in 17..(17 + MAX_CACHED_ICONS as i32) {
+            let h = cache.get_or_draw(OverlayBadgeKind::Dot, size);
+            assert!(!h.0.is_null());
+        }
+        assert!(cache.icons.len() <= MAX_CACHED_ICONS);
+        assert_eq!(cache.icons.len(), 2);
     }
 }
