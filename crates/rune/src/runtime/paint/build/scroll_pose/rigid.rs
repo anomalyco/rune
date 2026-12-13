@@ -163,7 +163,7 @@ impl RuntimeCore {
     /// `give_way` converging to `st.laid()`, where `SnapPhase` holds constant), `RigidGlide`
     /// aligns `corr` to the resting target pixel grid during early motion; pinned viewports keep
     /// `from_corr` locked while `SnapPhase` absorbs the pinned reflow so `rc == from_corr` at rest.
-    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState, inherited_y: bool) -> (bool, bool, bool, bool) {
+    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState, stuck_y: bool) -> (bool, bool, bool, bool) {
         let n = &self.tree.nodes[i];
         let id = n.id;
         let stack_moving = self.viewport_growth_moving(i);
@@ -198,14 +198,13 @@ impl RuntimeCore {
             && !user_hand_y
             && stack_moving
             && growth_tracks_scroll;
-        let y_driven = scroll_driven
+        let y_driven = scroll_driven || stuck_y
             || (n.scroll.is_some() && (st.pinned() || hold_target_y) && stack_moving);
         let target_y_end = hold_corr_y && hold_target_y && !st.pinned();
         let reflow_only_y = !y_driven
             && !hand_y
             && !user_hand_y
-            && !(stack_moving && growth_tracks_scroll)
-            && (inherited_y || self.scene.store().active_len() == 0);
+            && !(stack_moving && growth_tracks_scroll);
         (y_driven, reflow_only_y, hold_corr_y, target_y_end)
     }
 
@@ -245,7 +244,7 @@ impl RuntimeCore {
         pcold: &InhCold,
         next_cold: &mut InhCold,
         next_rigid: [f32; 2],
-        scroll_drawn_y: Option<f64>,
+        (drawn_y, stuck_y): (Option<f64>, bool),
         s: f32,
     ) {
         let n = &self.tree.nodes[i];
@@ -292,15 +291,29 @@ impl RuntimeCore {
                     }
                 }
             } else {
-                // At scroll zero an idle viewport's raw Y delta belongs to its gliding
-                // ancestor. An unrelated scene animation must not start a second glide:
-                // when it ends, that track would ease toward a still-moving pixel grid.
-                let inherited_y = pcold.rigid_gliding[1] && scroll_drawn_y == Some(0.0);
                 let (y_driven, reflow_only_y, hold_corr_y, target_y_end) =
-                    self.scroll_rigid_motion_y(i, st, inherited_y);
+                    self.scroll_rigid_motion_y(i, st, stuck_y);
+                // An idle child sees its ancestor's translation in raw. Drop even an
+                // unfinished local settle so it cannot chase the moving pixel grid.
+                if reflow_only_y {
+                    if pcold.rigid_gliding[1] {
+                        self.paint.pixel_snap.inherit_rigid_y(id);
+                        if pcold.rigid_corr[1] != 0.0 && drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0) {
+                            let owners = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
+                                .map(|p| &self.tree.nodes[p])
+                                .filter(|p| p.scroll.is_some() || p.growth.is_some())
+                                .map(|p| p.id);
+                            if let Some(c) = self.paint.pixel_snap.inherited_settle_y(owners, raw[1]) {
+                                next_cold.rigid_corr[1] = c;
+                            }
+                        }
+                    } else if self.enclosing_scroll_snapped_y(i) {
+                        self.paint.pixel_snap.snap_rigid_y(id);
+                    }
+                }
                 let direct_y = n.scroll.is_some() && st.user_hand_moving();
                 let target_raw_y = if target_y_end
-                    && let Some(drawn_now) = scroll_drawn_y
+                    && let Some(drawn_now) = drawn_y
                 {
                     let target_offset = self
                         .viewport_fold_hold_target_y(i, st)

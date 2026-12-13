@@ -18,6 +18,12 @@ const RIGID_RELEASE_PX: f32 = 1.0;
 /// Sub-pixel threshold (device px) below which motion/residual is treated as settled.
 pub(in crate::runtime) const RIGID_EPS: f32 = 1.0 / 256.0;
 
+#[inline]
+fn settle_corr(from: f32, to: f32, x: f32) -> f32 {
+    let smooth = x * x * (3.0 - 2.0 * x);
+    from + (to - from) * smooth
+}
+
 /// Maximum real-time gap (seconds) between consecutive direct trackpad/wheel pan samples before
 /// smoothed direct velocity resets to 0 (absorbs 60 Hz trackpad cadence on 120/240 Hz displays
 /// without carrying stale speed across sparse isolated scroll steps).
@@ -434,8 +440,7 @@ impl Glides {
                     }
                     RigidPhase::Settling { from_corr, since } => {
                         let x = ((t - since) / RIGID_SETTLE).clamp(0.0, 1.0) as f32;
-                        let smooth = x * x * (3.0 - 2.0 * x);
-                        let c = from_corr + (rc - from_corr) * smooth;
+                        let c = settle_corr(from_corr, rc, x);
                         if x >= 1.0 || (rc - c).abs() < RIGID_EPS {
                             tr.phase[a] = RigidPhase::Rest;
                             tr.corr[a] = rc;
@@ -484,6 +489,26 @@ impl Glides {
                 }
             }
         }
+    }
+
+    /// Yield Y to an enclosing glide without announcing a snap or disturbing X.
+    /// The following reflow-only step records the current raw Y and its rest correction.
+    #[inline]
+    pub(in crate::runtime) fn inherit_rigid_y(&mut self, id: NodeId) {
+        if let Some(tr) = self.rigid_tracks.get_mut(&id) {
+            tr.phase[1] = RigidPhase::Rest;
+            tr.clear_direct_pan_axis(1);
+        }
+    }
+
+    /// A fractional local scroll may land on a different pixel. Follow the nearest
+    /// active owner's settle clock, but aim at the combined translation's rest pixel.
+    pub(in crate::runtime) fn inherited_settle_y(&self, owners: impl Iterator<Item = NodeId>, raw: f32) -> Option<f32> {
+        let owner = owners.filter_map(|id| self.rigid_tracks.get(&id))
+            .find(|tr| tr.seen == self.frame && tr.phase[1] != RigidPhase::Rest)?;
+        let RigidPhase::Settling { from_corr, since } = owner.phase[1] else { return None };
+        let x = ((self.t - since) / RIGID_SETTLE).clamp(0.0, 1.0) as f32;
+        Some(settle_corr(from_corr, round(raw) - raw, x))
     }
 
     /// Immediately lands axis `axis` (`0` = X, `1` = Y) of `id`'s rigid glide at rest with zero

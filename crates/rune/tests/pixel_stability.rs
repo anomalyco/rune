@@ -284,11 +284,11 @@ fn shorter_folding_column_beside_taller_sibling_stays_pixel_locked() {
 fn idle_nested_scroll_follows_pinned_fold() {
     // The two lines ride the same pinned scroll. Only the second sits in an idle
     // scrollport. An unrelated fade ends while the fold is still moving.
-    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+    fn view((open, pad): &(bool, f32), _: &mut Cx<(bool, f32)>) -> El {
         let line = || col().size(180.0, 28.0).clip_soft(0.0).child(text("Shell command").color(Color::WHITE));
         let pair = row().key("pair").w_full().h(40.0).child(line()).child(
             col().key("inner").size(180.0, 40.0).scroll(ScrollSpec { stick_bottom: false })
-                .child(col().w_full().child(line()).child(el().h(80.0))),
+                .child(col().w_full().pt(*pad).child(line()).child(el().h(80.0))),
         );
         let fold = col().key("fold").instant_changes().w_full().fold_glide(rune::Spring::new(0.55, 0.0))
             .child(el().instant_changes().w_full().h(if *open { 152.0 } else { 32.0 }));
@@ -301,14 +301,19 @@ fn idle_nested_scroll_follows_pinned_fold() {
         )
     }
 
-    for scale in [1.25, 1.5, 2.0] {
-        let mut rt = Runtime::new(false, view, (400.0, 360.0), Env::new(true, scale));
+    for (scale, pad) in [(1.25, 0.0), (1.5, 0.0), (2.0, 0.0), (2.0, 12.0)] {
+        let mut rt = Runtime::new((false, pad), view, (400.0, 360.0), Env::new(true, scale));
         rt.text.set_font_smoothing(rune::text::FontSmoothing::On);
         rt.set_paint_keep_strict(true);
         rt.frame(0.0);
+        if pad > 0.0 {
+            rt.update(move |_, tx| tx.scroll_to_instant("inner", 0.0, pad));
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.scroll_offset_f64("inner"), Some((0.0, f64::from(pad))));
         let mut fractional = false;
         for (open, frames) in [(true, 145), (false, 145), (true, 20), (false, 145)] {
-            rt.update(move |s, _| *s = open);
+            rt.update(move |s, _| s.0 = open);
             for f in 0..frames {
                 rt.frame(1.0 / 120.0);
                 assert_eq!(rt.paint_keep_mismatches(), 0);
@@ -321,9 +326,84 @@ fn idle_nested_scroll_follows_pinned_fold() {
                     fractional |= i.clip[1].fract() != 0.0;
                 }
                 assert!(!lines[0].is_empty());
-                assert_eq!(lines[0], lines[1], "scale={scale} open={open} frame={f}");
+                assert_eq!(lines[0], lines[1], "scale={scale} pad={pad} open={open} frame={f}");
             }
         }
         assert!(fractional, "expected a subpixel scroll at {scale}x");
+    }
+}
+
+#[test]
+fn outer_scroll_takes_over_settling_inner_y_only() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let content = col().size(420.0, 420.0).pt(150.0).pl(80.0)
+            .child(el().size(16.0, 16.0).fill(Color::WHITE));
+        let inner = col().key("inner").size(200.0, 200.0).scroll_xy().child(content);
+        col().key("outer").size(360.0, 300.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().child(inner).child(el().h(500.0)))
+    }
+    // Both inner axes land on half pixels. Interrupt their 80 ms settle
+    // with an outer pan, an instant notch, or a fast wheel ease.
+    for (glide, notch) in [(false, false), (false, true), (true, true)] {
+        let mut rt = Runtime::new((), view, (360.0, 300.0), Env::new(true, 2.0));
+        rt.set_paint_keep_strict(true);
+        rt.set_wheel_glide(glide);
+        rt.set_wheel_curve(rune::WheelCurve::Chromium);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to("inner", 13.25, 13.25));
+        let dt = 1.0 / 120.0;
+        for _ in 0..180 {
+            rt.frame(dt);
+            if rt.scroll_offset_f64("inner") == Some((13.25, 13.25)) { break; }
+        }
+        for _ in 0..3 { rt.frame(dt); }
+        let [x0, y0, ..] = rect_for_fill(&rt);
+        assert!(x0.fract() != 0.0 && y0.fract() != 0.0);
+        if notch {
+            rt.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(300.0, 160.0).notch(true));
+        } else {
+            rt.wheel(300.0, 160.0, -2.125);
+        }
+        let mut last = y0;
+        for f in 0..16 {
+            rt.frame(dt);
+            let [x, y, ..] = rect_for_fill(&rt);
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            assert_eq!(rt.scroll_offset_f64("inner"), Some((13.25, 13.25)));
+            if f == 0 { assert!(x > x0 && x < x0.ceil(), "X settle interrupted: {x0} -> {x}"); }
+            if notch {
+                // Chromium accelerates through the fast-snap threshold on the third tick.
+                if !glide || f >= 2 { assert_eq!(y.fract(), 0.0, "glide={glide} frame={f} y={y}"); }
+            } else {
+                // 300 - (13.25 + 2.125) * 2 = 269.25 px, settling to 269, not 269.5.
+                if f == 0 { assert_eq!(y, 269.25); }
+                assert!(y <= last && y >= 269.0, "frame={f} y={last} -> {y}");
+            }
+            last = y;
+        }
+        assert!(last < y0 - 4.0);
+    }
+}
+
+#[test]
+fn pinned_viewport_tracks_presented_bottom() {
+    fn view(tall: &bool, _: &mut Cx<bool>) -> El {
+        let rows = col().w_full().child(el().h(500.0)).child(el().size(24.0, 18.0).fill(Color::WHITE));
+        col().size(300.0, 300.0).child(
+            col().key("pin").w_full().h(if *tall { 240.0 } else { 160.0 })
+                .reflow_motion(rune::Curve::linear(0.25)).scroll(ScrollSpec::stick_bottom()).child(rows),
+        )
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 300.0), Env::new(true, 2.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|s, _| *s = true);
+    for f in 0..42 {
+        rt.frame(1.0 / 120.0);
+        let [_, y, _, h] = rect_for_fill(&rt);
+        // No wheel or growth stack: only the pinned viewport's animated height moves the row.
+        let bottom = 320.0 + 160.0 * ((f + 1) as f32 / 30.0).min(1.0);
+        assert!((y + h - bottom).abs() < 0.02, "frame={f} bottom={bottom} row={}", y + h);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
     }
 }
