@@ -32,7 +32,7 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true,
+            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true, present_mode: None,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None,
             renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
@@ -171,22 +171,7 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`App::wide_color_depth`](crate::App::wide_color_depth). Defaults to
         /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16).
         wide_color_depth(depth: crate::WideColorDepth) => wide_color_depth;
-        /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
-        /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on iOS, Android, and the web.
-        ///
-        /// When `false` on desktop, selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then
-        /// `Mailbox`, then `Fifo` per surface capabilities; on macOS, disables
-        /// `CAMetalLayer.displaySyncEnabled` while `CVDisplayLink` continues to pace submissions).
-        /// Tearing is allowed with vsync disabled, so vsync stays `true` by default.
-        ///
-        /// ```no_run
-        /// use rune::{OverlayOptions, OverlaySpec, el};
-        ///
-        /// let _overlay = OverlaySpec::new("hud", (480.0, 120.0), |_: &(), _| el())
-        ///     .options(OverlayOptions::default())
-        ///     .vsync(false);
-        /// ```
-        vsync(enabled: bool) => vsync;
+
         /// Controls when this key-taking native overlay drains queued keyboard input
         /// ([`KeyboardDispatch`](crate::KeyboardDispatch)), like
         /// [`App::keyboard_dispatch`](crate::App::keyboard_dispatch).
@@ -647,6 +632,40 @@ impl<T: 'static> OverlaySpec<T> {
     /// compiled pipeline immediately. Ignored on `wasm32`.
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
         self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
+        self
+    }
+
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
+    /// `true`), like [`App::vsync`](crate::App::vsync). Clears any earlier
+    /// [`Self::present_mode`] override. Ignored on iOS, Android, and the web.
+    ///
+    /// When `false` on desktop, selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then
+    /// `Mailbox`, then `Fifo` per surface capabilities; on macOS, disables
+    /// `CAMetalLayer.displaySyncEnabled` while `CVDisplayLink` continues to pace submissions).
+    /// Tearing is allowed with vsync disabled, so vsync stays `true` by default.
+    ///
+    /// ```no_run
+    /// use rune::{OverlayOptions, OverlaySpec, el};
+    ///
+    /// let _overlay = OverlaySpec::new("hud", (480.0, 120.0), |_: &(), _| el())
+    ///     .options(OverlayOptions::default())
+    ///     .vsync(false);
+    /// ```
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = enabled;
+        self.present_mode = None;
+        self
+    }
+
+    /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) for this overlay,
+    /// like [`App::present_mode`](crate::App::present_mode) (unset by default). Updates
+    /// [`Self::vsync`] to stay consistent.
+    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        self.present_mode = Some(mode);
+        self.vsync = !matches!(
+            mode,
+            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+        );
         self
     }
 }

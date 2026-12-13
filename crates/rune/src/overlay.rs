@@ -491,6 +491,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wide_color_depth: crate::WideColorDepth,
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
+    /// `OverlaySpec::present_mode`, read when the surface is made.
+    pub(in crate::overlay) present_mode: Option<wgpu::PresentMode>,
     /// `OverlaySpec::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.
