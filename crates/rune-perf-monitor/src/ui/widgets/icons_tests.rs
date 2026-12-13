@@ -1,6 +1,6 @@
 use rune::Color;
 
-use super::{ChevronDir, chevron_shape};
+use super::{ChevronDir, chevron_rtl_pair_shape, chevron_shape};
 
 #[test]
 fn chevron_shape_emits_distinct_cardinal_polylines_with_matching_bounds() {
@@ -22,4 +22,10 @@ fn chevron_shape_emits_distinct_cardinal_polylines_with_matching_bounds() {
             assert_ne!(a, b, "directions {i} and {j} must be distinct");
         }
     }
+
+    let pair_lr = chevron_rtl_pair_shape(16.0, color, ChevronDir::Left, ChevronDir::Right);
+    let pair_rl = chevron_rtl_pair_shape(16.0, color, ChevronDir::Right, ChevronDir::Left);
+    assert_eq!(pair_lr.ops.len(), 2);
+    assert_eq!(pair_rl.ops.len(), 2);
+    assert_ne!(pair_lr, pair_rl);
 }

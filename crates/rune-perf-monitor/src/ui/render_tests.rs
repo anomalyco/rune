@@ -689,13 +689,13 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
     rt.state.rtl = false;
     rt.invalidate();
     rt.frame(0.0);
-    // Verify toggle chevrons use direct directional polylines with zero pose rotation and zero
-    // turned offscreen GPU layers across LTR/RTL and RightTape/RightFull layouts.
-    for (rtl, layout) in [
-        (false, PerfLayout::RightTape),
-        (false, PerfLayout::RightFull),
-        (true, PerfLayout::RightTape),
-        (true, PerfLayout::RightFull),
+    // Verify toggle chevrons point inward/outward in LTR and mirror in RTL using direct
+    // directional polylines with zero pose rotation and zero turned offscreen GPU layers.
+    for (rtl, layout, expect_right) in [
+        (false, PerfLayout::RightTape, false),
+        (false, PerfLayout::RightFull, true),
+        (true, PerfLayout::RightTape, true),
+        (true, PerfLayout::RightFull, false),
     ] {
         let mut p = PerfPanelState::default()
             .with_origin(base)
@@ -715,25 +715,27 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
             Env::new(true, 1.0),
         );
         dir_rt.frame(0.0);
-        let rot = dir_rt
-            .presented_pose("perf-right-toggle-glyph")
-            .expect("right toggle glyph pose")
-            .rotation();
+        let rot = dir_rt.presented_pose("perf-right-toggle-glyph").expect("toggle pose").rotation();
+        assert!(rot.abs() < 1e-3, "rtl={rtl} {layout:?}: unexpected rotation {rot}");
+        let turned = dir_rt.instances().iter().filter(|i| {
+            i.kind() == Some(rune::render::Kind::Layer) && i.layer_transform().is_some()
+        }).count();
+        assert_eq!(turned, 0, "rtl={rtl} {layout:?}: chevron must not allocate a turned GPU layer");
+        let elems = dir_rt.elements();
+        let [gx, gy, gw, gh] = elem_by_key(&elems, "perf-right-toggle-glyph").target;
+        let in_box = |x: f32, y: f32| x >= gx && x <= gx + gw && y >= gy && y <= gy + gh;
+        let segs: Vec<_> = dir_rt.instances().iter().filter(|i| {
+            i.kind() == Some(rune::render::Kind::Segment)
+                && in_box(i.radii[0], i.radii[1])
+                && in_box(i.radii[2], i.radii[3])
+        }).collect();
+        assert_eq!(segs.len(), 2, "rtl={rtl} {layout:?}: expected 2 visible chevron segments");
+        let apex_dx = segs[0].radii[2] - segs[0].radii[0];
         assert!(
-            rot.abs() < 1e-3,
-            "rtl={rtl} layout={layout:?}: directional chevron must not rotate, got {rot}"
-        );
-        let turned_layers = dir_rt
-            .instances()
-            .iter()
-            .filter(|i| i.kind() == Some(rune::render::Kind::Layer) && i.layer_transform().is_some())
-            .count();
-        assert_eq!(
-            turned_layers, 0,
-            "rtl={rtl} layout={layout:?}: toggle chevron must not allocate a turned GPU layer"
+            if expect_right { apex_dx > 1.0 } else { apex_dx < -1.0 },
+            "rtl={rtl} {layout:?}: expect_right={expect_right}, got apex_dx={apex_dx}"
         );
         if layout == PerfLayout::RightTape && !rtl {
-            let elems = dir_rt.elements();
             assert!(
                 (elem_by_key(&elems, "perf-right-card").radius - CARD_CORNER_RADIUS).abs() < 1e-3
             );

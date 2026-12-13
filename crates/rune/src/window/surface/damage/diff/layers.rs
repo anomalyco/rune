@@ -319,8 +319,21 @@ pub(super) fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, st
     }
 }
 
+#[inline]
+fn layer_is_spatial(inst: &Instance) -> bool {
+    !inst.rect.iter().all(|v| v.is_finite())
+        || !inst.clip.iter().all(|v| v.is_finite())
+        || !inst.params[2].is_finite()
+        || layer_blur::sigma(inst.params[2]) > 0.0
+        || inst.layer_transform().is_some()
+        || inst.params[3] == LAYER_MOTION_BLUR_PARAM
+        || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+}
+
 /// Adds the clipped bounds of every instance inside each changed `Kind::Layer` scope in
-/// `full[start..start + hashes.len()]`. Returns `false` if a changed layer is unclosed.
+/// `full[start..start + hashes.len()]`, and expands any changed child (layer or leaf) enclosed
+/// inside an unchanged spatial ancestor layer through that ancestor's full transformed and padded
+/// scope. Returns `false` if a changed/enclosing layer is unclosed or non-finite.
 pub(super) fn expand_changed_layers(
     full: &[Instance],
     start: usize,
@@ -330,18 +343,55 @@ pub(super) fn expand_changed_layers(
     clip_stack: &mut Vec<[u32; 4]>,
     each: &mut Vec<[u32; 4]>,
 ) -> bool {
+    // Track open `(layer_idx, is_spatial)` ancestors starting from any unclosed layers in
+    // `full[..start]` so changed children inside an unchanged spatial parent expand through it.
+    let mut open_layers: Vec<(usize, bool)> = Vec::new();
+    for (k, inst) in full[..start].iter().enumerate() {
+        match inst.kind() {
+            Some(Kind::Layer) => open_layers.push((k, layer_is_spatial(inst))),
+            Some(Kind::LayerEnd) => {
+                if open_layers.pop().is_none() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
     let mut i = 0;
     while i < hashes.len() {
         let idx = start + i;
-        if full[idx].kind() == Some(Kind::Layer) && counts[&hashes[i]].0 != 0 {
-            let Some(end_idx) = push_layer_scope_bounds(full, idx, size, clip_stack, each) else {
+        let inst = &full[idx];
+        let changed = counts[&hashes[i]].0 != 0;
+        let spatial_anc = open_layers.iter().position(|&(_, sp)| sp);
+        if changed && let Some(anc_pos) = spatial_anc {
+            let anc_idx = open_layers[anc_pos].0;
+            let Some(end_idx) = push_layer_scope_bounds(full, anc_idx, size, clip_stack, each) else {
                 return false;
             };
-            // Everything inside `idx..=end_idx` (including any nested changed layers) is
-            // already covered; jump past it so each instance is scanned at most once.
+            open_layers.truncate(anc_pos);
             i = (end_idx + 1).saturating_sub(start);
-        } else {
-            i += 1;
+            continue;
+        }
+        match inst.kind() {
+            Some(Kind::Layer) if changed => {
+                let Some(end_idx) = push_layer_scope_bounds(full, idx, size, clip_stack, each) else {
+                    return false;
+                };
+                // Everything inside `idx..=end_idx` (including any nested changed layers) is
+                // already covered; jump past it so each instance is scanned at most once.
+                i = (end_idx + 1).saturating_sub(start);
+            }
+            Some(Kind::Layer) => {
+                open_layers.push((idx, layer_is_spatial(inst)));
+                i += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                open_layers.pop();
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
     true

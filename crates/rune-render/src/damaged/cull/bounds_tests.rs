@@ -85,3 +85,35 @@ fn units_expand_blurred_motion_blurred_and_drop_shadow_layers_with_loop_patch_pa
     let ds_u = units(&ds_insts, size).expect("drop shadow units");
     assert!(ds_u[0].1[0] <= 9 && ds_u[0].1[1] <= 9 && ds_u[0].1[2] >= 151 && ds_u[0].1[3] >= 121, "drop shadow clip bounds expected: {:?}", ds_u[0].1);
 }
+
+#[test]
+fn nested_off_viewport_child_rotated_into_viewport_by_parent_is_not_culled() {
+    let size = (320u32, 160u32);
+    // Child blurred layer sits completely off-viewport at [-40..-20, 20..40] with sigma = 4.0
+    // (+12 px blur -> [-52..-8, 8..52]). Outer parent rotates 180 deg around (60, 30), mapping
+    // [-52..-8, 8..52] into the viewport at [128..172, 8..52] (+1 px -> [127..173, 7..53]).
+    let insts = [
+        Instance::begin_layer([0.0, 0.0, 0.0, 0.0], NO_CLIP, LayerSpec::default())
+            .turned(std::f32::consts::PI, [60.0, 30.0]),
+        Instance::begin_layer(
+            [-40.0, 20.0, 20.0, 20.0],
+            NO_CLIP,
+            LayerSpec { blur: 4.0, ..Default::default() },
+        ),
+        rect_inst([-40.0, 20.0, 20.0, 20.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+
+    let u = units(&insts, size).expect("nested off-viewport units");
+    assert_eq!(u.len(), 1);
+    let b = u[0].1;
+    assert!(
+        b[0] <= 127 && b[1] <= 7 && b[2] >= 173 && b[3] >= 53,
+        "off-viewport blurred child rotated into viewport must not be dropped: {b:?}",
+    );
+
+    let (_, runs, has_layer) = cull_runs(&insts, &u, &[[130, 12, 165, 48]], &[]);
+    assert!(has_layer, "rotated off-viewport child intersecting damage rect must set layers_reached");
+    assert_eq!(runs.as_slice(), &[vec![0..5]]);
+}

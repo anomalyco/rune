@@ -558,12 +558,23 @@ pub fn check_hazards_for_rects(
     Ok(())
 }
 
-/// Whether a `DisjointOnly` layer hazard is a self-compositing spatial `Render`/`Cached`
-/// layer (`turn`, `free`, or `blur`) with no destination-sampling or external-reach effect pass
-/// such as `ScrollFadeBlur` (which always records `effect_sig != (0, 0)`).
+/// Whether a `DisjointOnly` layer hazard is an eligible self-compositing spatial layer
+/// (`Disposition::Render`, `Disposition::Cached`, or verified self-compositing
+/// `Disposition::BlurAtlas` — all of which encode their offscreen pass before the scissored main
+/// pass and composite without sampling the destination). Explicitly checks `LayerContentSig`
+/// (`Rendered` / `Cached`), finite blur sigma, and `effect_sig == (0, 0)` so destination-sampling
+/// `ScrollFadeBlur` and external-reach effect passes (`drop_shadow`, `motion_blur`) stay strictly
+/// `DisjointOnly`.
 #[inline]
 fn is_self_compositing_spatial(l: &LayerHazard) -> bool {
+    let eligible_content = matches!(
+        l.content,
+        LayerContentSig::Rendered { .. } | LayerContentSig::Cached { .. }
+    );
+    let finite_blur = f32::from_bits(l.blur_bits).is_finite();
     l.partial_mode == LayerPartialMode::DisjointOnly
+        && eligible_content
+        && finite_blur
         && l.effect_sig == (0, 0)
         && (l.turn_bits.is_some() || l.free || l.blur_bits != 0)
 }

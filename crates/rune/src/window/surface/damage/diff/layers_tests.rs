@@ -53,30 +53,68 @@ fn expand_changed_layers_covers_rotated_local_and_screen_bounds() {
 }
 
 #[test]
-fn expand_changed_layers_covers_blurred_and_nested_spatial_bounds_and_rejects_nan() {
+fn expand_changed_layers_covers_nested_spatial_layers_unchanged_ancestor_and_rejects_nan() {
     let size = (320u32, 160u32);
-    // Blurred layer [40..80, 40..80], sigma = 6.0 -> +3*sigma (18) + 1 px = [21, 21, 99, 99].
-    let blurred = vec![
-        Instance::begin_layer([40.0, 40.0, 40.0, 40.0], NO_CLIP, LayerSpec { blur: 6.0, ..Default::default() }),
-        rect_inst([40.0, 40.0, 40.0, 40.0]),
+    // Outer rotated layer (180 deg around (120, 80)) wrapping an inner blurred layer
+    // [20..50, 60..90] with sigma = 4.0 (+12 px blur -> [8..62, 48..102]).
+    // Rotating [8..62, 48..102] 180 deg around (120, 80) yields [178..232, 58..112]
+    // (+1 px pad -> [177..233, 57..113]).
+    let nested = vec![
+        Instance::begin_layer([20.0, 60.0, 30.0, 30.0], NO_CLIP, LayerSpec::default())
+            .turned(std::f32::consts::PI, [120.0, 80.0]),
+        Instance::begin_layer(
+            [20.0, 60.0, 30.0, 30.0],
+            NO_CLIP,
+            LayerSpec { blur: 4.0, ..Default::default() },
+        ),
+        rect_inst([20.0, 60.0, 30.0, 30.0]),
+        Instance::end_layer(),
         Instance::end_layer(),
     ];
-    let hashes: Vec<u64> = blurred.iter().map(hash).collect();
+    let hashes: Vec<u64> = nested.iter().map(hash).collect();
+
+    // Case 1: outer rotated layer is UNCHANGED (`count == 0`, even in prefix `start = 1`),
+    // while inner blurred child layer changed (`count == 1`). Must expand through the outer
+    // rotated ancestor so both local and transformed screen bounds are covered.
     let mut counts = Counts::default();
     for (idx, &h) in hashes.iter().enumerate() {
-        counts.insert(h, (1, idx));
+        counts.insert(h, (if idx == 1 { 1 } else { 0 }, idx));
     }
     let mut clip_stack = Vec::new();
     let mut each = Vec::new();
-    assert!(expand_changed_layers(&blurred, 0, &hashes, &counts, size, &mut clip_stack, &mut each));
+    assert!(expand_changed_layers(
+        &nested,
+        1,
+        &hashes[1..],
+        &counts,
+        size,
+        &mut clip_stack,
+        &mut each,
+    ));
     assert!(
-        cover_check(&each, [21, 21, 99, 99]),
-        "blurred +3*sigma bounds must be covered: {each:?}",
+        cover_check(&each, [7, 47, 63, 103]),
+        "nested blurred local bounds must be covered: {each:?}",
+    );
+    assert!(
+        cover_check(&each, [177, 57, 233, 113]),
+        "nested blurred child transformed through unchanged rotated parent must be covered: {each:?}",
     );
 
-    // Non-finite blur parameter fails closed (`false`), prompting whole-frame fallback.
-    let mut bad = blurred;
-    bad[0].params[2] = f32::NAN;
+    // Case 2: unchanged outer rotated parent in middle slice (`start = 0`), changed leaf rect (`idx = 2`).
+    counts.clear();
+    for (idx, &h) in hashes.iter().enumerate() {
+        counts.insert(h, (if idx == 2 { 1 } else { 0 }, idx));
+    }
+    each.clear();
+    assert!(expand_changed_layers(&nested, 0, &hashes, &counts, size, &mut clip_stack, &mut each));
+    assert!(
+        cover_check(&each, [177, 57, 233, 113]),
+        "changed leaf inside unchanged rotated+blurred ancestors must cover screen bounds: {each:?}",
+    );
+
+    // Case 3: non-finite blur parameter fails closed (`false`), prompting whole-frame fallback.
+    let mut bad = nested;
+    bad[1].params[2] = f32::NAN;
     let bad_hashes: Vec<u64> = bad.iter().map(hash).collect();
     let mut bad_counts = Counts::default();
     for (idx, &h) in bad_hashes.iter().enumerate() {

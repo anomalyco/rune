@@ -37,8 +37,25 @@ pub fn unit_bounds(i: &Instance, w: i32, h: i32) -> [i32; 4] {
 }
 
 #[inline]
+fn union_f32_edges(a: Option<[f32; 4]>, b: [f32; 4]) -> Option<[f32; 4]> {
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return a;
+    }
+    Some(match a {
+        Some(prev) => [prev[0].min(b[0]), prev[1].min(b[1]), prev[2].max(b[2]), prev[3].max(b[3])],
+        None => b,
+    })
+}
+
+#[inline]
+fn intersect_f32_edges(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+#[inline]
 fn clamp_edges_to_i32(edges: [f32; 4], pad: f32, w: i32, h: i32) -> [i32; 4] {
-    if !edges.iter().all(|v| v.is_finite()) || edges[2] <= edges[0] || edges[3] <= edges[1] {
+    if w <= 0 || h <= 0 || !edges.iter().all(|v| v.is_finite()) || edges[2] <= edges[0] || edges[3] <= edges[1] {
         return [0; 4];
     }
     let (wf, hf) = (w as f32, h as f32);
@@ -50,6 +67,32 @@ fn clamp_edges_to_i32(edges: [f32; 4], pad: f32, w: i32, h: i32) -> [i32; 4] {
         return [0; 4];
     }
     [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
+}
+
+/// Unclamped device-pixel floating-point bounds of a non-layer instance (intersected with its own
+/// `clip` in float space when `clip != NO_CLIP`, never clamped to the window viewport so ancestors
+/// that transform off-viewport children into the viewport never lose them). Returns `Err(())` on
+/// non-finite geometry or clip inputs so callers fail closed to the full viewport.
+#[inline]
+fn inst_unclamped_edges(inst: &Instance) -> Result<Option<[f32; 4]>, ()> {
+    if !inst.clip.iter().all(|v| v.is_finite()) {
+        return Err(());
+    }
+    let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() else {
+        return Ok(None);
+    };
+    let raw = [x0, y0, x1, y1];
+    if !raw.iter().all(|v| v.is_finite()) {
+        return Err(());
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(None);
+    }
+    if inst.clip != NO_CLIP {
+        Ok(intersect_f32_edges(raw, inst.clip))
+    } else {
+        Ok(Some(raw))
+    }
 }
 
 /// Whether `inst` carries spatial spread or a composite transform (`blur`, `turn`/`affine`/
@@ -65,60 +108,89 @@ fn layer_has_spatial_spread(inst: &Instance) -> bool {
         || inst.params[3] == crate::LAYER_DROP_SHADOW_PARAM
 }
 
-/// Expands local-space pixel bounds `scope_b` of a `Kind::Layer` scope `inst` by any spatial
-/// blur/shadow/motion-blur pad and composite `layer_transform().forward_bounds(...)`, unioning
-/// both local and screen-space bounds so scissored partial redraws never cull a transformed,
-/// blurred, or shadowed composite quad whose screen rect intersects the damage rects.
-fn expand_layer_screen_bounds(inst: &Instance, scope_b: [i32; 4], w: i32, h: i32) -> [i32; 4] {
-    if w <= 0 || h <= 0 {
-        return [0; 4];
-    }
-    let full = [0, 0, w, h];
-    if !inst.rect.iter().all(|v| v.is_finite())
-        || !inst.clip.iter().all(|v| v.is_finite())
-        || !inst.params[2].is_finite()
-    {
-        return full;
-    }
-    let sigma = crate::layer_blur::sigma(inst.params[2]);
-    let turn = inst.layer_transform();
-    let is_motion_blur = inst.params[3] == crate::LAYER_MOTION_BLUR_PARAM;
-    let is_drop_shadow = inst.params[3] == crate::LAYER_DROP_SHADOW_PARAM;
-    if sigma == 0.0 && turn.is_none() && !is_motion_blur && !is_drop_shadow {
-        return scope_b;
-    }
-    // Drop-shadow offsets live outside `Instance`; fail closed to the layer's clip or full viewport.
-    if is_drop_shadow {
-        if inst.clip == NO_CLIP {
-            return full;
-        }
-        return rect_union(scope_b, clamp_edges_to_i32(inst.clip, 1.0, w, h));
-    }
-    if let Some(lt) = turn
-        && !lt.is_finite()
-    {
-        return full;
-    }
-    let mut edges = if inst.rect[2] > 0.0 && inst.rect[3] > 0.0 {
-        Some([
+#[derive(Clone, Copy)]
+struct LayerUnitFrame {
+    idx: usize,
+    local_b: [i32; 4],
+    float_edges: Option<[f32; 4]>,
+    has_spatial: bool,
+    full_viewport: bool,
+}
+
+impl LayerUnitFrame {
+    #[inline]
+    fn open(idx: usize, inst: &Instance, w: i32, h: i32) -> Self {
+        let finite = inst.rect.iter().all(|v| v.is_finite())
+            && inst.clip.iter().all(|v| v.is_finite())
+            && inst.params[2].is_finite();
+        let float_edges = (finite && inst.rect[2] > 0.0 && inst.rect[3] > 0.0).then_some([
             inst.rect[0],
             inst.rect[1],
             inst.rect[0] + inst.rect[2],
             inst.rect[1] + inst.rect[3],
-        ])
-    } else {
-        None
-    };
-    if !rect_empty(&scope_b) {
-        let sb = [scope_b[0] as f32, scope_b[1] as f32, scope_b[2] as f32, scope_b[3] as f32];
-        edges = Some(match edges {
-            Some(e) => [e[0].min(sb[0]), e[1].min(sb[1]), e[2].max(sb[2]), e[3].max(sb[3])],
-            None => sb,
-        });
+        ]);
+        Self {
+            idx,
+            local_b: inst.pixel_bounds(w, h),
+            float_edges,
+            has_spatial: false,
+            full_viewport: !finite,
+        }
     }
-    let Some(mut raw) = edges else {
-        return scope_b;
+}
+
+/// Transforms `frame`'s accumulated unclamped float bounds through `layer`'s blur/motion-blur/
+/// drop-shadow spread, `layer_transform().forward_bounds(...)`, and `layer.clip` in unclamped
+/// float space (without viewport clamping, so an enclosing parent can still transform off-viewport
+/// geometry back into the viewport). Returns `(out_edges, any_spatial, full_viewport)`.
+fn project_layer_frame(layer: &Instance, frame: LayerUnitFrame) -> (Option<[f32; 4]>, bool, bool) {
+    let mut full_vp = frame.full_viewport;
+    let sigma = if layer.params[2].is_finite() {
+        crate::layer_blur::sigma(layer.params[2])
+    } else {
+        full_vp = true;
+        0.0
     };
+    let turn = layer.layer_transform();
+    let is_motion_blur = layer.params[3] == crate::LAYER_MOTION_BLUR_PARAM;
+    let is_drop_shadow = layer.params[3] == crate::LAYER_DROP_SHADOW_PARAM;
+    let any_spatial = frame.has_spatial || sigma > 0.0 || turn.is_some() || is_motion_blur || is_drop_shadow;
+    if full_vp {
+        return (None, any_spatial, true);
+    }
+    if !any_spatial {
+        let mut edges = frame.float_edges;
+        if layer.clip != NO_CLIP
+            && let Some(e) = edges
+        {
+            edges = intersect_f32_edges(e, layer.clip);
+        }
+        return (edges, false, false);
+    }
+    // Drop-shadow offsets live outside `Instance`; fail closed to the layer's clip or full viewport.
+    if is_drop_shadow {
+        if layer.clip == NO_CLIP {
+            return (None, true, true);
+        }
+        let clip_padded = [
+            layer.clip[0] - 1.0,
+            layer.clip[1] - 1.0,
+            layer.clip[2] + 1.0,
+            layer.clip[3] + 1.0,
+        ];
+        return (union_f32_edges(frame.float_edges, clip_padded), true, false);
+    }
+    if let Some(lt) = turn
+        && !lt.is_finite()
+    {
+        return (None, true, true);
+    }
+    let Some(mut raw) = frame.float_edges else {
+        return (None, true, false);
+    };
+    if !raw.iter().all(|v| v.is_finite()) {
+        return (None, true, true);
+    }
     let pad = (if sigma > 0.0 { (3.0 * sigma).ceil() } else { 0.0 })
         + if is_motion_blur { crate::MAX_MOTION_BLUR_RADIUS } else { 0.0 };
     if pad > 0.0 {
@@ -128,32 +200,34 @@ fn expand_layer_screen_bounds(inst: &Instance, scope_b: [i32; 4], w: i32, h: i32
         Some(lt) => {
             let tb = lt.forward_bounds(raw);
             if !tb.iter().all(|v| v.is_finite()) {
-                return full;
+                return (None, true, true);
             }
             tb
         }
         None => raw,
     };
-    let mut screen_b = clamp_edges_to_i32(transformed, 1.0, w, h);
-    if inst.clip != NO_CLIP && !rect_empty(&screen_b) {
-        let clip_b = clamp_edges_to_i32(inst.clip, 1.0, w, h);
-        screen_b = [
-            screen_b[0].max(clip_b[0]),
-            screen_b[1].max(clip_b[1]),
-            screen_b[2].min(clip_b[2]),
-            screen_b[3].min(clip_b[3]),
-        ];
-        if rect_empty(&screen_b) {
-            screen_b = [0; 4];
-        }
-    }
-    rect_union(scope_b, screen_b)
+    let out_edges = if layer.clip != NO_CLIP {
+        intersect_f32_edges(
+            transformed,
+            [
+                layer.clip[0] - 1.0,
+                layer.clip[1] - 1.0,
+                layer.clip[2] + 1.0,
+                layer.clip[3] + 1.0,
+            ],
+        )
+    } else {
+        Some(transformed)
+    };
+    (out_edges, true, false)
 }
 
 /// Computes `(end_exclusive, bounds)` for the balanced `Kind::Layer .. Kind::LayerEnd` scope
-/// starting at `instances[start]`, expanding every nested spatial layer by its blur/shadow pad and
-/// `layer_transform().forward_bounds(...)`. Returns `None` if `instances[start]` is not
-/// `Kind::Layer` or the scope is unclosed. Zero heap allocations for nesting depth `<= 64`.
+/// starting at `instances[start]`, propagating unclamped floating-point bounds through every
+/// nested spatial layer's blur/shadow pad and `layer_transform().forward_bounds(...)` and applying
+/// window viewport clamping only at the outermost collapsed unit. Returns `None` if
+/// `instances[start]` is not `Kind::Layer` or the scope is unclosed. Zero heap allocations for
+/// nesting depth `<= 64`.
 pub(super) fn collapsed_layer_scope_bounds(
     instances: &[Instance],
     start: usize,
@@ -164,17 +238,24 @@ pub(super) fn collapsed_layer_scope_bounds(
     if first.kind() != Some(Kind::Layer) {
         return None;
     }
-    let mut inline = [(0usize, [0i32; 4]); 64];
-    inline[0] = (start, first.pixel_bounds(w, h));
+    let empty_frame = LayerUnitFrame {
+        idx: 0,
+        local_b: [0; 4],
+        float_edges: None,
+        has_spatial: false,
+        full_viewport: false,
+    };
+    let mut inline = [empty_frame; 64];
+    inline[0] = LayerUnitFrame::open(start, first, w, h);
     let mut len = 1usize;
-    let mut overflow: Vec<(usize, [i32; 4])> = Vec::new();
+    let mut overflow: Vec<LayerUnitFrame> = Vec::new();
     let mut n = start;
     while len > 0 || !overflow.is_empty() {
         n += 1;
         let i = instances.get(n)?;
         match i.kind() {
             Some(Kind::Layer) => {
-                let entry = (n, i.pixel_bounds(w, h));
+                let entry = LayerUnitFrame::open(n, i, w, h);
                 if overflow.is_empty() && len < inline.len() {
                     inline[len] = entry;
                     len += 1;
@@ -183,35 +264,55 @@ pub(super) fn collapsed_layer_scope_bounds(
                 }
             }
             Some(Kind::LayerEnd) => {
-                let (layer_idx, child_b) = if let Some(entry) = overflow.pop() {
+                let frame = if let Some(entry) = overflow.pop() {
                     entry
                 } else {
                     len -= 1;
                     inline[len]
                 };
-                let expanded = expand_layer_screen_bounds(&instances[layer_idx], child_b, w, h);
+                let (out_edges, any_spatial, full_vp) =
+                    project_layer_frame(&instances[frame.idx], frame);
                 if let Some(parent) = overflow.last_mut() {
-                    parent.1 = rect_union(parent.1, expanded);
+                    parent.local_b = rect_union(parent.local_b, frame.local_b);
+                    parent.has_spatial |= any_spatial;
+                    parent.full_viewport |= full_vp;
+                    if let Some(e) = out_edges {
+                        parent.float_edges = union_f32_edges(parent.float_edges, e);
+                    }
                 } else if len > 0 {
-                    inline[len - 1].1 = rect_union(inline[len - 1].1, expanded);
+                    let parent = &mut inline[len - 1];
+                    parent.local_b = rect_union(parent.local_b, frame.local_b);
+                    parent.has_spatial |= any_spatial;
+                    parent.full_viewport |= full_vp;
+                    if let Some(e) = out_edges {
+                        parent.float_edges = union_f32_edges(parent.float_edges, e);
+                    }
                 } else {
-                    return Some((n + 1, expanded));
-                }
-            }
-            Some(Kind::Effect | Kind::BackdropBlur) => {
-                let eb = effect_pixel_bounds(i, w, h);
-                if let Some(top) = overflow.last_mut() {
-                    top.1 = rect_union(top.1, eb);
-                } else {
-                    inline[len - 1].1 = rect_union(inline[len - 1].1, eb);
+                    if w <= 0 || h <= 0 {
+                        return Some((n + 1, [0; 4]));
+                    }
+                    if full_vp {
+                        return Some((n + 1, [0, 0, w, h]));
+                    }
+                    if !any_spatial {
+                        return Some((n + 1, frame.local_b));
+                    }
+                    let screen_b = out_edges.map_or([0; 4], |e| clamp_edges_to_i32(e, 1.0, w, h));
+                    return Some((n + 1, rect_union(frame.local_b, screen_b)));
                 }
             }
             _ => {
-                let pb = i.pixel_bounds(w, h);
-                if let Some(top) = overflow.last_mut() {
-                    top.1 = rect_union(top.1, pb);
+                let ub = unit_bounds(i, w, h);
+                let top = if let Some(parent) = overflow.last_mut() {
+                    parent
                 } else {
-                    inline[len - 1].1 = rect_union(inline[len - 1].1, pb);
+                    &mut inline[len - 1]
+                };
+                top.local_b = rect_union(top.local_b, ub);
+                match inst_unclamped_edges(i) {
+                    Ok(Some(e)) => top.float_edges = union_f32_edges(top.float_edges, e),
+                    Ok(None) => {}
+                    Err(()) => top.full_viewport = true,
                 }
             }
         }
@@ -235,20 +336,34 @@ pub fn patched_bounds(instances: &[Instance], at: usize, w: i32, h: i32) -> [i32
     let mut b = if let Some((_, scoped)) = collapsed_layer_scope_bounds(instances, at, w, h) {
         scoped
     } else {
-        let mut fallback = inst.pixel_bounds(w, h);
+        let mut frame = LayerUnitFrame::open(at, inst, w, h);
         let mut depth = 1u32;
         let mut n = at;
         while depth > 0 {
             n += 1;
             let Some(i) = instances.get(n) else { break };
-            fallback = rect_union(fallback, unit_bounds(i, w, h));
+            frame.local_b = rect_union(frame.local_b, unit_bounds(i, w, h));
+            match inst_unclamped_edges(i) {
+                Ok(Some(e)) => frame.float_edges = union_f32_edges(frame.float_edges, e),
+                Ok(None) => {}
+                Err(()) => frame.full_viewport = true,
+            }
             match i.kind() {
                 Some(Kind::Layer) => depth += 1,
                 Some(Kind::LayerEnd) => depth -= 1,
                 _ => {}
             }
         }
-        expand_layer_screen_bounds(inst, fallback, w, h)
+        let (out_edges, any_spatial, full_vp) = project_layer_frame(inst, frame);
+        if w <= 0 || h <= 0 {
+            [0; 4]
+        } else if full_vp {
+            [0, 0, w, h]
+        } else if !any_spatial {
+            frame.local_b
+        } else {
+            rect_union(frame.local_b, out_edges.map_or([0; 4], |e| clamp_edges_to_i32(e, 1.0, w, h)))
+        }
     };
     if !layer_has_spatial_spread(inst) && inst.clip != NO_CLIP && !rect_empty(&b) {
         let c = inst.clip;

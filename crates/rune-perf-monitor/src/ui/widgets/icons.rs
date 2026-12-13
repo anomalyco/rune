@@ -11,17 +11,51 @@ pub(super) enum ChevronDir {
     Right,
 }
 
+fn chevron_pts(size: f32, dir: ChevronDir, dx: f32) -> Vec<[f32; 2]> {
+    let s = size / 16.0;
+    match dir {
+        ChevronDir::Up => vec![
+            [dx + 4.5 * s, 9.5 * s],
+            [dx + 8.0 * s, 6.5 * s],
+            [dx + 11.5 * s, 9.5 * s],
+        ],
+        ChevronDir::Down => vec![
+            [dx + 4.5 * s, 6.5 * s],
+            [dx + 8.0 * s, 9.5 * s],
+            [dx + 11.5 * s, 6.5 * s],
+        ],
+        ChevronDir::Left => vec![
+            [dx + 9.5 * s, 4.5 * s],
+            [dx + 6.5 * s, 8.0 * s],
+            [dx + 9.5 * s, 11.5 * s],
+        ],
+        ChevronDir::Right => vec![
+            [dx + 6.5 * s, 4.5 * s],
+            [dx + 9.5 * s, 8.0 * s],
+            [dx + 6.5 * s, 11.5 * s],
+        ],
+    }
+}
+
 /// Pure-vector symmetric chevron drawn via [`Shape`] in the requested cardinal direction
 /// (no SVG/resvg or rotated GPU layer required).
 pub(super) fn chevron_shape(size: f32, color: Color, dir: ChevronDir) -> Shape {
-    let s = size / 16.0;
-    let pts = match dir {
-        ChevronDir::Up => vec![[4.5 * s, 9.5 * s], [8.0 * s, 6.5 * s], [11.5 * s, 9.5 * s]],
-        ChevronDir::Down => vec![[4.5 * s, 6.5 * s], [8.0 * s, 9.5 * s], [11.5 * s, 6.5 * s]],
-        ChevronDir::Left => vec![[9.5 * s, 4.5 * s], [6.5 * s, 8.0 * s], [9.5 * s, 11.5 * s]],
-        ChevronDir::Right => vec![[6.5 * s, 4.5 * s], [9.5 * s, 8.0 * s], [6.5 * s, 11.5 * s]],
-    };
-    Shape::new().stroke_with(pts, false, 1.15, LineCap::Round, color)
+    Shape::new().stroke_with(chevron_pts(size, dir, 0.0), false, 1.15, LineCap::Round, color)
+}
+
+/// Side-by-side LTR/RTL horizontal chevron strip (`2 * size × size`): `[0..size]` holds `ltr_dir`
+/// and `[size..2 * size]` holds `rtl_dir`. Placed at `absolute(0.0, 0.0)` inside a `size × size`
+/// `.clip_soft(0.0)` box, Rune's `Flow::Rtl` layout mirrors the strip to `x = -size`, exposing
+/// `rtl_dir` in RTL and `ltr_dir` in LTR with zero rotated GPU layers.
+pub(super) fn chevron_rtl_pair_shape(
+    size: f32,
+    color: Color,
+    ltr_dir: ChevronDir,
+    rtl_dir: ChevronDir,
+) -> Shape {
+    Shape::new()
+        .stroke_with(chevron_pts(size, ltr_dir, 0.0), false, 1.15, LineCap::Round, color)
+        .stroke_with(chevron_pts(size, rtl_dir, size), false, 1.15, LineCap::Round, color)
 }
 
 pub(super) fn close_shape(size: f32, color: Color) -> Shape {

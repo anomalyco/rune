@@ -9,8 +9,8 @@ use std::rc::Rc;
 mod icons;
 
 use icons::{
-    ChevronDir, bolt_shape, chevron_shape, close_shape, copy_shape, dock_bottom_shape,
-    dock_right_shape, download_shape, pause_shape, play_shape, reset_shape,
+    ChevronDir, bolt_shape, chevron_rtl_pair_shape, chevron_shape, close_shape, copy_shape,
+    dock_bottom_shape, dock_right_shape, download_shape, pause_shape, play_shape, reset_shape,
 };
 use rune::{Color, Direction, El, Shape, Side, Tx, col, el, row, text};
 
@@ -446,19 +446,36 @@ fn toggle_and_close_buttons<S: 'static>(
         let compact = layout.is_compact();
         let horizontal = layout.is_right();
         let next_layout = layout.toggle_compact();
-        // Directional pure-vector chevron: bottom points up (expand) <-> down (collapse);
-        // right points left (expand inward) <-> right (collapse outward), avoiding `.rotate`
-        // so the toggle glyph allocates zero offscreen GPU layers and adds no damage hazard.
-        let dir = match (horizontal, compact) {
-            (false, true) => ChevronDir::Up,
-            (false, false) => ChevronDir::Down,
-            (true, true) => ChevronDir::Left,
-            (true, false) => ChevronDir::Right,
+        // Directional pure-vector chevron with zero `.rotate(...)` GPU layers:
+        // - Bottom edge points up (expand) <-> down (collapse).
+        // - Right edge points left (expand inward) <-> right (collapse outward) in LTR and
+        //   mirrors automatically in RTL via a 2×-wide clipped strip (`Flow::Rtl` shifts
+        //   `absolute(0, 0)` to `x = -icon_size`, exposing the mirrored half under `.clip_soft(0)`).
+        let chev_glyph = if horizontal {
+            let (ltr_dir, rtl_dir) = if compact {
+                (ChevronDir::Left, ChevronDir::Right)
+            } else {
+                (ChevronDir::Right, ChevronDir::Left)
+            };
+            el().key([edge_key, "-toggle-glyph"].concat())
+                .size(icon_size, icon_size)
+                .clip_soft(0.0)
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(icon_size * 2.0, icon_size)
+                        .shape(chevron_rtl_pair_shape(
+                            icon_size,
+                            ctx.theme.icon_weak,
+                            ltr_dir,
+                            rtl_dir,
+                        )),
+                )
+        } else {
+            let dir = if compact { ChevronDir::Up } else { ChevronDir::Down };
+            el().key([edge_key, "-toggle-glyph"].concat())
+                .size(icon_size, icon_size)
+                .shape(chevron_shape(icon_size, ctx.theme.icon_weak, dir))
         };
-        let chev_glyph = el()
-            .key([edge_key, "-toggle-glyph"].concat())
-            .size(icon_size, icon_size)
-            .shape(chevron_shape(icon_size, ctx.theme.icon_weak, dir));
         Some(
             icon_button(
                 &[edge_key, "-toggle"].concat(),
