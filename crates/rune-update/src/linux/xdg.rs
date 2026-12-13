@@ -60,6 +60,16 @@ impl XdgPaths {
             local_bin: root.join(".local/bin"),
         }
     }
+
+    /// Computes the default unpacked install prefix strictly from these paths (never reading
+    /// process `$HOME` or `$XDG_DATA_HOME`).
+    pub fn default_install_prefix(&self, package_name: &str) -> PathBuf {
+        if self.data_home != self.home.join(".local/share") {
+            self.data_home.join(format!("{package_name}-app"))
+        } else {
+            self.home.join(".local/lib").join(package_name)
+        }
+    }
 }
 
 /// Outcome of refreshing XDG `.desktop` and hicolor icons for an unpacked install.

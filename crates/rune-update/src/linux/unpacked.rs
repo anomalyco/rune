@@ -105,6 +105,14 @@ pub fn has_user_data_sentinels(dir: &Path, cfg: &LinuxUpdateConfig) -> bool {
 
 /// Returns `true` when `prefix` is a reserved system, home, or XDG user-data directory.
 pub fn is_forbidden_prefix(prefix: &Path, cfg: &LinuxUpdateConfig) -> bool {
+    is_forbidden_prefix_in(prefix, cfg, None)
+}
+
+fn is_forbidden_prefix_in(
+    prefix: &Path,
+    cfg: &LinuxUpdateConfig,
+    xdg_paths: Option<&xdg::XdgPaths>,
+) -> bool {
     if !prefix.is_absolute()
         || xdg::has_control_chars(prefix)
         || prefix
@@ -116,12 +124,18 @@ pub fn is_forbidden_prefix(prefix: &Path, cfg: &LinuxUpdateConfig) -> bool {
     {
         return true;
     }
-    if let Some(home) = rune_core::env::var_os("HOME").map(PathBuf::from)
+    let home = xdg_paths
+        .map(|p| p.home.clone())
+        .or_else(|| rune_core::env::var_os("HOME").map(PathBuf::from));
+    if let Some(home) = home
         && (prefix == home || prefix == home.join(".local/share").join(&cfg.updater.app_slug))
     {
         return true;
     }
-    if let Some(data_home) = xdg::xdg_data_home()
+    let data_home = xdg_paths
+        .map(|p| p.data_home.clone())
+        .or_else(xdg::xdg_data_home);
+    if let Some(data_home) = data_home
         && (prefix == data_home || prefix == data_home.join(&cfg.updater.app_slug))
     {
         return true;
@@ -132,6 +146,7 @@ pub fn is_forbidden_prefix(prefix: &Path, cfg: &LinuxUpdateConfig) -> bool {
 fn resolve_prefix(
     prefix_override: Option<&Path>,
     cfg: &LinuxUpdateConfig,
+    xdg_paths: Option<&xdg::XdgPaths>,
 ) -> Result<PathBuf, String> {
     let prefix = match prefix_override {
         Some(p) if xdg::has_control_chars(p) => {
@@ -141,10 +156,13 @@ fn resolve_prefix(
         Some(p) => std::env::current_dir()
             .map_err(|e| format!("could not resolve working directory: {e}"))?
             .join(p),
-        None => xdg::default_prefix(cfg)
-            .ok_or_else(|| "could not resolve default install prefix".to_owned())?,
+        None => match xdg_paths {
+            Some(paths) => paths.default_install_prefix(&cfg.package_name),
+            None => xdg::default_prefix(cfg)
+                .ok_or_else(|| "could not resolve default install prefix".to_owned())?,
+        },
     };
-    if is_forbidden_prefix(&prefix, cfg) {
+    if is_forbidden_prefix_in(&prefix, cfg, xdg_paths) {
         return Err(format!(
             "refusing unsafe or reserved install prefix {}",
             prefix.display()
@@ -443,7 +461,7 @@ pub fn install_linux_in(
     register_xdg: bool,
     xdg_paths: Option<&xdg::XdgPaths>,
 ) -> Result<PathBuf, String> {
-    let prefix = resolve_prefix(prefix_override, cfg)?;
+    let prefix = resolve_prefix(prefix_override, cfg, xdg_paths)?;
     let parent = prefix
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -702,7 +720,7 @@ pub fn uninstall_linux_in(
     prefix_override: Option<&Path>,
     xdg_paths: Option<&xdg::XdgPaths>,
 ) -> Result<(), String> {
-    let prefix = resolve_prefix(prefix_override, cfg)?;
+    let prefix = resolve_prefix(prefix_override, cfg, xdg_paths)?;
     if has_user_data_sentinels(&prefix, cfg) {
         return Err(format!(
             "refusing to uninstall {}: directory contains user/server data",

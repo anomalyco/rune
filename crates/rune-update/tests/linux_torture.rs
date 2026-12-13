@@ -592,14 +592,8 @@ fn linux_ficlone_latch_fallback_and_ready_delta_chaining() {
     let before = receipt::stat_staged_payload(&ready, "update.AppImage").unwrap();
     let before_nlink = fs::symlink_metadata(&base_img).unwrap().nlink();
 
-    let (ephem, v2_dir, out_dir) = (
-        sb.join("delta-base"),
-        sb.join("v2-src"),
-        sb.join("delta-out"),
-    );
-    for d in [&ephem, &v2_dir, &out_dir] {
-        fs::create_dir_all(d).unwrap();
-    }
+    let ephem = sb.join("delta-base");
+    mk_dir(&ephem, 0o700);
     let dl_cloner = LinuxCloner::new();
     dl_cloner
         .copy_path_or_reflink(
@@ -608,36 +602,29 @@ fn linux_ficlone_latch_fallback_and_ready_delta_chaining() {
             Some(0o600),
         )
         .unwrap();
-    let mut v2_bytes = payload.clone();
-    v2_bytes[4096..4112].copy_from_slice(b"RUNE-DELTA-PATCH");
-    fs::write(v2_dir.join(delta::APPIMAGE_DELTA_ENTRY), &v2_bytes).unwrap();
-    let patch_file = sb.join("app.rnpatch");
-    rune_update::delta::create_patch(
-        &ephem,
-        &v2_dir,
-        &patch_file,
-        &rune_update::delta::DiffOptions::default(),
-    )
-    .unwrap();
-    let hook: rune_update::delta::CloneFileFn<'_> =
-        &|s, d, m| dl_cloner.try_clone_for_delta(s, d, m);
-    let pf = fs::File::open(&patch_file).unwrap();
-    rune_update::delta::apply_patch_reader_with(
-        &ephem,
-        pf,
-        &out_dir,
-        None,
-        None,
-        rune_update::delta::ApplyHooks {
+    #[cfg(feature = "diff")]
+    {
+        use rune_update::delta as d;
+        let [v2_dir, out_dir] = ["v2-src", "delta-out"].map(|n| sb.join(n));
+        mk_dir(&v2_dir, 0o700);
+        mk_dir(&out_dir, 0o700);
+        let mut v2_bytes = payload.clone();
+        v2_bytes[4096..4112].copy_from_slice(b"RUNE-DELTA-PATCH");
+        fs::write(v2_dir.join(delta::APPIMAGE_DELTA_ENTRY), &v2_bytes).unwrap();
+        let pf = sb.join("app.rnpatch");
+        d::create_patch(&ephem, &v2_dir, &pf, &d::DiffOptions::default()).unwrap();
+        let hook: d::CloneFileFn<'_> = &|s, dst, m| dl_cloner.try_clone_for_delta(s, dst, m);
+        let hooks = d::ApplyHooks {
             clone_file: Some(hook),
             on_progress: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        fs::read(out_dir.join(delta::APPIMAGE_DELTA_ENTRY)).unwrap(),
-        v2_bytes
-    );
+        };
+        let f = fs::File::open(&pf).unwrap();
+        d::apply_patch_reader_with(&ephem, f, &out_dir, None, None, hooks).unwrap();
+        assert_eq!(
+            fs::read(out_dir.join(delta::APPIMAGE_DELTA_ENTRY)).unwrap(),
+            v2_bytes
+        );
+    }
     assert_eq!(
         before,
         receipt::stat_staged_payload(&ready, "update.AppImage").unwrap()
@@ -720,9 +707,9 @@ fn linux_install_uninstall_cli_data_guard_xdg_escaping_and_timeout() {
     );
     assert!(unpacked::uninstall_linux_in(&cfg, Some(&data_dir), Some(&xdg)).is_err());
 
-    let prefix = sb.join("prefix-inst");
+    let prefix = xdg.default_install_prefix(&cfg.package_name);
     assert_eq!(
-        unpacked::install_linux_in(&cfg, Some(&prefix), Some(&pb), true, Some(&xdg)).unwrap(),
+        unpacked::install_linux_in(&cfg, None, Some(&pb), true, Some(&xdg)).unwrap(),
         prefix
     );
     assert!(
@@ -760,7 +747,7 @@ fn linux_install_uninstall_cli_data_guard_xdg_escaping_and_timeout() {
     )
     .unwrap();
     assert!(now().saturating_duration_since(t0) < Duration::from_secs(2));
-    unpacked::uninstall_linux_in(&cfg, Some(&prefix), Some(&xdg)).unwrap();
+    unpacked::uninstall_linux_in(&cfg, None, Some(&xdg)).unwrap();
     assert!(!prefix.exists() && !desktop.exists() && !xdg.local_bin.join("rune-cli-test").exists());
     fs::remove_dir_all(&sb).ok();
 }
