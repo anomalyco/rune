@@ -99,6 +99,11 @@ gates its own motion inside `cargo test`, on its real view and state, with `rune
   the older `(kind, element, cell, why)` tuples.
 - Headless `rune` records the same checks with `RUNE_MOTION_GATE=<path>` (`run.sh` writes
   `<name>.gate.txt` per scenario), and an app stepping its own runtime can use `Sampler`.
+  `MOTION_GATE_BUDGET_MS=8.333` reports each run's active post-setup misses. This is elapsed UI
+  time through encode, before trace and gate analysis, not a display presentation measurement.
+  `MOTION_GATE_DRAIN=5520:240` requires 240 quiet ticks starting at frame 5520 (zero-based).
+  A pending wake or a recording that ends too early fails the drain. Both settings and timings
+  travel in the replay file.
 
 The app keeps its scenarios, its circumstance matrix (cell names like `send/pinned/long/wide`)
 and its allowlist; Rune keeps the checker and the runner. The module docs show a whole test.

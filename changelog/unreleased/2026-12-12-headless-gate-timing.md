@@ -1,0 +1,1 @@
+- Headless motion recordings keep frame times and every commit reason, even with the frame profiler on. Set `MOTION_GATE_BUDGET_MS` to check active frames and `MOTION_GATE_DRAIN=start:ticks` to catch work after the scene settles.
