@@ -113,6 +113,7 @@ pub(crate) struct Document {
     pub(crate) path: Option<PathBuf>,
     pub(crate) body: TextEdit,
     pub(crate) dirty: bool,
+    pub(crate) revision: u64,
 }
 
 impl Document {
@@ -123,6 +124,7 @@ impl Document {
             path: None,
             body: TextEdit::new(body),
             dirty: false,
+            revision: 0,
         }
     }
 }
@@ -140,6 +142,8 @@ pub(crate) struct Workspace {
     pub(crate) secondary_placement: Option<WindowPlacement>,
     pub(crate) prefs: Arc<Mutex<Prefs>>,
     pub(crate) drafts_dir: PathBuf,
+    pub(crate) next_save_op_id: u64,
+    pub(crate) pending_save: Option<crate::persistence::PendingSave>,
     pub(crate) updater: crate::update_demo::UpdateDemo,
     pub(crate) app_handle: Option<AppHandle<Workspace>>,
     pub(crate) main_window: Option<WindowHandle>,
@@ -152,25 +156,51 @@ impl Workspace {
         main_placement: Option<WindowPlacement>,
         secondary_placement: Option<WindowPlacement>,
     ) -> Self {
+        let persistent = prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_persistent();
+        let drafts_dir = if persistent {
+            crate::persistence::persistent_drafts_dir()
+        } else {
+            std::env::temp_dir().join(format!("rune-electron-port-scene-{}", std::process::id()))
+        };
+        let mut ws = Self::with_drafts_dir(prefs, main_placement, secondary_placement, drafts_dir);
+        if !persistent {
+            ws.docs.truncate(3);
+            ws.next_doc_num = 4;
+        }
+        ws
+    }
+
+    pub(crate) fn with_drafts_dir(
+        prefs: Arc<Mutex<Prefs>>,
+        main_placement: Option<WindowPlacement>,
+        secondary_placement: Option<WindowPlacement>,
+        drafts_dir: PathBuf,
+    ) -> Self {
+        let mut docs = vec![
+            Document::new(
+                "welcome",
+                "Migration checklist",
+                "Both windows read and mutate this Workspace directly without ipcMain or ipcRenderer.\n\nTry editing text, right-clicking a row in the list, or opening a deep link.",
+            ),
+            Document::new(
+                "ipc-notes",
+                "Single-process state",
+                "UI handlers mutate &mut Workspace on the UI thread.\nBackground tasks run on rune::task::spawn and push results back with AppHandle::update.",
+            ),
+            Document::new(
+                "packaging",
+                "Bundles & OS APIs",
+                "Window placement, menus, tray icons, file dialogs, and unsaved-close guards run from `cargo run`.\nNotifications on macOS and custom URL schemes need a platform bundle or registration.",
+            ),
+        ];
+        let mut next_doc_num = 4;
+        crate::persistence::load_saved_drafts(&drafts_dir, &mut docs, &mut next_doc_num);
         Self {
-            docs: vec![
-                Document::new(
-                    "welcome",
-                    "Migration checklist",
-                    "Both windows read and mutate this Workspace directly without ipcMain or ipcRenderer.\n\nTry editing text, right-clicking a row in the list, or opening a deep link.",
-                ),
-                Document::new(
-                    "ipc-notes",
-                    "Single-process state",
-                    "UI handlers mutate &mut Workspace on the UI thread.\nBackground tasks run on rune::task::spawn and push results back with AppHandle::update.",
-                ),
-                Document::new(
-                    "packaging",
-                    "Bundles & OS APIs",
-                    "Window placement, menus, tray icons, file dialogs, and unsaved-close guards run from `cargo run`.\nNotifications on macOS and custom URL schemes need a platform bundle or registration.",
-                ),
-            ],
-            next_doc_num: 4,
+            docs,
+            next_doc_num,
             main_doc: 0,
             secondary_doc: 1,
             prompt: UnsavedPrompt::None,
@@ -180,8 +210,9 @@ impl Workspace {
             main_placement,
             secondary_placement,
             prefs,
-            drafts_dir: std::env::temp_dir()
-                .join(format!("rune-electron-port-drafts-{}", std::process::id())),
+            drafts_dir,
+            next_save_op_id: 0,
+            pending_save: None,
             updater: crate::update_demo::UpdateDemo::new(),
             app_handle: None,
             main_window: None,
@@ -301,6 +332,7 @@ impl Workspace {
     pub(crate) fn toggle_dirty(&mut self, idx: usize, slot: WindowSlot, tx: &mut Tx) {
         if let Some(doc) = self.docs.get_mut(idx) {
             doc.dirty = !doc.dirty;
+            doc.revision = doc.revision.wrapping_add(1);
             let state = if doc.dirty { "unsaved" } else { "saved" };
             self.status = format!("Marked \"{}\" {state}", doc.title);
             self.sync_window_chrome(slot, tx);
@@ -309,206 +341,11 @@ impl Workspace {
 
     pub(crate) fn mark_current_edited(&mut self, slot: WindowSlot, tx: &mut Tx) {
         let doc = self.active_doc_mut(slot);
+        doc.revision = doc.revision.wrapping_add(1);
         if !doc.dirty {
             doc.dirty = true;
             self.status = format!("Edited \"{}\"", doc.title);
             self.sync_window_chrome(slot, tx);
-        }
-    }
-
-    fn dirty_write_plan(&self, indices: &[usize]) -> Vec<(usize, String, PathBuf, String, bool)> {
-        indices
-            .iter()
-            .filter_map(|&idx| {
-                let doc = self.docs.get(idx)?;
-                if !doc.dirty {
-                    return None;
-                }
-                let (path, create_parent) = match &doc.path {
-                    Some(existing) => (existing.clone(), false),
-                    None => (self.drafts_dir.join(format!("{}.md", doc.id)), true),
-                };
-                Some((
-                    idx,
-                    doc.title.clone(),
-                    path,
-                    doc.body.text.clone(),
-                    create_parent,
-                ))
-            })
-            .collect()
-    }
-
-    pub(crate) fn save_active(&mut self, slot: WindowSlot, tx: &mut Tx) -> bool {
-        let idx = self.active_index(slot);
-        let plan = self.dirty_write_plan(&[idx]);
-        if plan.is_empty() {
-            let title = self.docs[idx].title.clone();
-            self.status = format!("Saved \"{title}\"");
-            self.sync_window_chrome(slot, tx);
-            return true;
-        }
-        if let Some(handle) = self.app_handle.clone() {
-            let title = self.docs[idx].title.clone();
-            self.status = format!("Saving \"{title}\"…");
-            if let Err(err) = rune::task::spawn("electron-port save doc", move || {
-                let res = persist_doc_writes(plan);
-                handle.update(move |s: &mut Workspace, tx: &mut Tx| match res {
-                    Ok(saved) => {
-                        for (i, path) in saved {
-                            if let Some(d) = s.docs.get_mut(i) {
-                                d.path = Some(path);
-                                d.dirty = false;
-                            }
-                        }
-                        s.status = format!("Saved \"{title}\"");
-                        s.sync_window_chrome(slot, tx);
-                    }
-                    Err((failed_title, write_err)) => {
-                        s.status = format!("Save failed for \"{failed_title}\": {write_err}");
-                    }
-                });
-            }) {
-                self.status = format!("Save task failed: {err}");
-                return false;
-            }
-            return true;
-        }
-        match persist_doc_writes(plan) {
-            Ok(saved) => {
-                for (i, path) in saved {
-                    if let Some(d) = self.docs.get_mut(i) {
-                        d.path = Some(path);
-                        d.dirty = false;
-                    }
-                }
-                let title = self.docs[idx].title.clone();
-                self.status = format!("Saved \"{title}\"");
-                self.sync_window_chrome(slot, tx);
-                true
-            }
-            Err((failed_title, write_err)) => {
-                self.status = format!("Save failed for \"{failed_title}\": {write_err}");
-                false
-            }
-        }
-    }
-
-    pub(crate) fn save_active_and_close(&mut self, slot: WindowSlot, tx: &mut Tx) {
-        let idx = self.active_index(slot);
-        let plan = self.dirty_write_plan(&[idx]);
-        if plan.is_empty() {
-            self.prompt = UnsavedPrompt::None;
-            tx.close_window();
-            return;
-        }
-        if let Some(handle) = self.app_handle.clone() {
-            let title = self.docs[idx].title.clone();
-            self.status = format!("Saving \"{title}\" before closing…");
-            if let Err(err) = rune::task::spawn("electron-port save-close", move || {
-                let res = persist_doc_writes(plan);
-                handle.update(move |s: &mut Workspace, tx: &mut Tx| match res {
-                    Ok(saved) => {
-                        for (i, path) in saved {
-                            if let Some(d) = s.docs.get_mut(i) {
-                                d.path = Some(path);
-                                d.dirty = false;
-                            }
-                        }
-                        s.prompt = UnsavedPrompt::None;
-                        s.status = format!("Saved \"{title}\"");
-                        s.sync_window_chrome(slot, tx);
-                        tx.close_window();
-                    }
-                    Err((failed_title, write_err)) => {
-                        s.status = format!("Save failed for \"{failed_title}\": {write_err}");
-                    }
-                });
-            }) {
-                self.status = format!("Save task failed: {err}");
-            }
-            return;
-        }
-        if self.save_active(slot, tx) {
-            self.prompt = UnsavedPrompt::None;
-            tx.close_window();
-        }
-    }
-
-    pub(crate) fn save_all(&mut self, tx: &mut Tx) -> Result<(), String> {
-        let all: Vec<usize> = (0..self.docs.len()).collect();
-        let plan = self.dirty_write_plan(&all);
-        match persist_doc_writes(plan) {
-            Ok(saved) => {
-                for (i, path) in saved {
-                    if let Some(d) = self.docs.get_mut(i) {
-                        d.path = Some(path);
-                        d.dirty = false;
-                    }
-                }
-                self.prompt = UnsavedPrompt::None;
-                self.status = "Saved all documents".into();
-                self.sync_window_chrome(WindowSlot::from_key(tx.window_key()), tx);
-                Ok(())
-            }
-            Err((failed_title, write_err)) => {
-                let msg = format!("Save failed for \"{failed_title}\": {write_err}");
-                self.status = msg.clone();
-                Err(msg)
-            }
-        }
-    }
-
-    pub(crate) fn save_all_and_quit(&mut self, tx: &mut Tx) {
-        let all: Vec<usize> = (0..self.docs.len()).collect();
-        let plan = self.dirty_write_plan(&all);
-        if plan.is_empty() {
-            self.prompt = UnsavedPrompt::None;
-            tx.quit();
-            return;
-        }
-        if let Some(handle) = self.app_handle.clone() {
-            self.status = "Saving documents before quitting…".into();
-            if let Err(err) = rune::task::spawn("electron-port save-all-quit", move || {
-                let res = persist_doc_writes(plan);
-                handle.update(move |s: &mut Workspace, tx: &mut Tx| match res {
-                    Ok(saved) => {
-                        for (i, path) in saved {
-                            if let Some(d) = s.docs.get_mut(i) {
-                                d.path = Some(path);
-                                d.dirty = false;
-                            }
-                        }
-                        s.prompt = UnsavedPrompt::None;
-                        s.status = "Saved all documents".into();
-                        s.sync_window_chrome(WindowSlot::from_key(tx.window_key()), tx);
-                        tx.quit();
-                    }
-                    Err((failed_title, write_err)) => {
-                        s.prompt = UnsavedPrompt::None;
-                        tx.cancel_quit();
-                        s.updater.on_quit_cancelled();
-                        s.status = format!(
-                            "Save failed for \"{failed_title}\": {write_err} — quit cancelled"
-                        );
-                    }
-                });
-            }) {
-                self.prompt = UnsavedPrompt::None;
-                tx.cancel_quit();
-                self.updater.on_quit_cancelled();
-                self.status = format!("Save task failed: {err} — quit cancelled");
-            }
-            return;
-        }
-        match self.save_all(tx) {
-            Ok(()) => tx.quit(),
-            Err(err) => {
-                self.prompt = UnsavedPrompt::None;
-                tx.cancel_quit();
-                self.updater.on_quit_cancelled();
-                self.status = format!("{err} — quit cancelled");
-            }
         }
     }
 
@@ -538,6 +375,7 @@ impl Workspace {
             self.prompt,
             UnsavedPrompt::Quit | UnsavedPrompt::UpdateRestart
         );
+        self.pending_save = None;
         self.prompt = UnsavedPrompt::None;
         if was_quit {
             tx.cancel_quit();
@@ -716,20 +554,6 @@ impl Workspace {
     }
 }
 
-fn persist_doc_writes(
-    writes: Vec<(usize, String, PathBuf, String, bool)>,
-) -> Result<Vec<(usize, PathBuf)>, (String, String)> {
-    let mut saved = Vec::with_capacity(writes.len());
-    for (idx, title, path, contents, create_parent) in writes {
-        if create_parent && let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| (title.clone(), e.to_string()))?;
-        }
-        std::fs::write(&path, contents).map_err(|e| (title.clone(), e.to_string()))?;
-        saved.push((idx, path));
-    }
-    Ok(saved)
-}
-
 /// Parses `electronport://open/<id>` into `<id>`, ignoring query strings and fragments.
 pub(crate) fn parse_deep_link(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -763,7 +587,7 @@ fn slug_from_name(name: &str, fallback_num: usize) -> String {
     }
 }
 
-fn title_from_slug(slug: &str) -> String {
+pub(crate) fn title_from_slug(slug: &str) -> String {
     let mut out = String::with_capacity(slug.len());
     for word in slug.split(['-', '_']).filter(|s| !s.is_empty()) {
         if !out.is_empty() {

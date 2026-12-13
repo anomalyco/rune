@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 mod desktop;
+mod loopback_feed;
+mod persistence;
 mod state;
 #[cfg(test)]
 mod tests;

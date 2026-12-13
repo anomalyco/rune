@@ -223,19 +223,38 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
         let slot = WindowSlot::from_key(tx.window_key());
         match result {
             Ok(Some(path)) => {
-                let contents = s.active_doc(slot).body.text.clone();
-                let doc = s.active_doc_mut(slot);
-                doc.path = Some(path.clone());
-                doc.dirty = false;
+                let doc = s.active_doc(slot);
+                let doc_id = doc.id.clone();
                 let title = doc.title.clone();
-                s.sync_window_chrome(slot, tx);
+                let revision = doc.revision;
+                let contents = doc.body.text.clone();
                 let Some(handle) = s.app_handle.clone() else {
+                    if let Err(write_err) = std::fs::write(&path, contents) {
+                        s.status = format!("Save failed: {write_err}");
+                    } else if let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id) {
+                        target.path = Some(path.clone());
+                        if target.revision == revision {
+                            target.dirty = false;
+                        }
+                        s.status = format!("Saved \"{title}\" to {}", path.display());
+                        s.sync_window_chrome(slot, tx);
+                    }
                     return;
                 };
+                s.status = format!("Saving \"{title}\"…");
                 if let Err(err) = rune::task::spawn("electron-port save file", move || {
                     let outcome = std::fs::write(&path, contents);
-                    handle.update(move |s: &mut Workspace, _: &mut Tx| match outcome {
-                        Ok(()) => s.status = format!("Saved \"{title}\" to {}", path.display()),
+                    handle.update(move |s: &mut Workspace, tx: &mut Tx| match outcome {
+                        Ok(()) => {
+                            if let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id) {
+                                target.path = Some(path.clone());
+                                if target.revision == revision {
+                                    target.dirty = false;
+                                }
+                            }
+                            s.status = format!("Saved \"{title}\" to {}", path.display());
+                            s.sync_window_chrome(slot, tx);
+                        }
                         Err(write_err) => s.status = format!("Save failed: {write_err}"),
                     });
                 }) {

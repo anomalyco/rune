@@ -198,3 +198,144 @@ fn save_all_persists_real_bytes_and_fails_closed_on_write_error() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn async_save_preserves_newer_edits_and_cancels_quit() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-race-test-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc_path = dir.join("race.md");
+
+    let mut ws = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        dir.join("drafts"),
+    );
+    ws.docs[0].path = Some(doc_path.clone());
+    ws.docs[0].body.replace_text("Revision 1 text".to_owned());
+    ws.docs[0].dirty = true;
+    ws.docs[0].revision = 1;
+
+    let mut rt = Runtime::new(ws, view, (760.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Snapshot write job at revision 1 as if spawned onto a background thread.
+    let jobs = rt.state.dirty_write_jobs(&[0]);
+    let op_id = rt
+        .state
+        .begin_pending_save(crate::persistence::SaveIntent::Quit, &jobs);
+    let saved = crate::persistence::persist_doc_writes(jobs);
+
+    // User types newer edits while the background save is in flight.
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.docs[0]
+            .body
+            .replace_text("Revision 2 newer edit".to_owned());
+        s.mark_current_edited(WindowSlot::Main, tx);
+    });
+    assert_eq!(rt.state.docs[0].revision, 2);
+    assert!(rt.state.docs[0].dirty);
+
+    // Background save for revision 1 completes: must NOT clear dirty or quit!
+    let mut proceeded = true;
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        proceeded = s.apply_save_completion(op_id, crate::persistence::SaveIntent::Quit, saved, tx);
+    });
+    assert!(!proceeded, "stale revision save must not proceed to quit");
+    assert!(rt.state.docs[0].dirty, "newer edit must remain dirty");
+    assert!(rt.state.status.contains("Newer edits arrived"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn untitled_draft_persists_and_reloads_on_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-draft-reload-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    let drafts = dir.join("drafts");
+
+    let ws = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        drafts.clone(),
+    );
+    let mut rt = Runtime::new(ws, view, (760.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Create a new untitled draft, edit it, and save via Save & Quit.
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.new_doc(WindowSlot::Main, tx);
+        s.active_doc_mut(WindowSlot::Main)
+            .body
+            .replace_text("Durable untitled draft body".to_owned());
+        s.mark_current_edited(WindowSlot::Main, tx);
+        s.save_all_and_quit(tx);
+    });
+    assert_eq!(rt.state.unsaved_count(), 0);
+
+    // Simulate app relaunch pointing at the same persistent drafts directory.
+    let reloaded = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        drafts,
+    );
+    let draft = reloaded
+        .docs
+        .iter()
+        .find(|d| d.id == "draft-4")
+        .expect("saved untitled draft must reload on startup");
+    assert_eq!(draft.body.text, "Durable untitled draft body");
+    assert!(!draft.dirty);
+    assert!(draft.path.as_ref().is_some_and(|p| p.is_file()));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn failed_install_answer_surfaces_error_and_allows_retry() {
+    let mut rt = Runtime::new(
+        Workspace::default_for_scene(),
+        view,
+        (760.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    rt.state.updater.set_scene_awaiting_quit();
+    rt.frame(0.0);
+
+    let mut surfaced = None;
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        surfaced = s.updater.handle_install_answer(
+            Err("staged update artifact SHA-256 verification failed".to_owned()),
+            tx,
+        );
+        if let Some(ref msg) = surfaced {
+            s.status = msg.clone();
+        }
+    });
+    rt.frame(0.1);
+    assert!(
+        surfaced
+            .as_deref()
+            .is_some_and(|m| m.contains("SHA-256 verification failed"))
+    );
+    assert!(
+        matches!(
+            rt.state.updater.state,
+            crate::update_demo::UpdateDemoState::Error(_)
+        ),
+        "failed install must move updater into Error state"
+    );
+    assert!(
+        rt.find("btn-update-check").is_some(),
+        "Error banner must expose Retry Check button for fresh retry"
+    );
+}
