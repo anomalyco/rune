@@ -220,3 +220,47 @@ fn auto_install_on_ready_prompts_quit_consent_at_most_once_per_version() {
         );
     }
 }
+
+#[test]
+fn queued_persist_ready_drains_on_shutdown() {
+    let mut cfg = UpdaterConfig::new("demo", "1.0.0");
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+
+    let store = Arc::new(MemoryUpdateStore::default());
+    let plat = Arc::new(StubPlatform {
+        installed_on_quit: Arc::new(AtomicBool::new(false)),
+        relaunch_called: Arc::new(AtomicBool::new(false)),
+    });
+    let mut svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat)),
+        Some(store.clone()),
+        None,
+        None,
+        None,
+    );
+
+    poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
+    let _ = svc.check();
+    poll_until(&mut svc, |s| {
+        s.snapshot().state == View::Ready("2.0.0".to_owned())
+    });
+    // Immediately mark stopped via quitting() and drop service while PersistReady may still be in flight.
+    let _ = svc.quitting();
+    drop(svc);
+
+    let mut persisted = None;
+    for _ in 0..200 {
+        persisted = store.read_ready();
+        if persisted.as_deref() == Some("2.0.0") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        persisted.as_deref(),
+        Some("2.0.0"),
+        "queued PersistReady must drain cleanly on shutdown"
+    );
+}

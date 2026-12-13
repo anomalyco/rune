@@ -848,4 +848,31 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
         seen_buckets.len() > 1,
         "fresh installs must not all enroll into bucket 0"
     );
+
+    // Corrupt FileUpdateStore MUST propagate Err and never be overwritten with empty defaults.
+    let corrupt_dir = temp_dir("corrupt-store");
+    let corrupt_path = corrupt_dir.join("state.json");
+    std::fs::write(&corrupt_path, b"{not-valid-json").unwrap();
+    let corrupt_store = Arc::new(FileUpdateStore::new(&corrupt_path));
+    assert!(corrupt_store.write_ready("9.9.9").is_err());
+    let mut corrupt_cfg = UpdaterConfig::new("corrupt-demo", "1.0.0");
+    corrupt_cfg.trust.signature_mode = SignatureMode::Disabled;
+    let corrupt_engine = UpdateEngine::new(
+        corrupt_cfg,
+        Arc::new(AnomalyFeed::new(
+            srv.url("/release"),
+            "opencode",
+            "desktop-rune",
+            "dev",
+        )),
+        Arc::new(UreqTransport::new()),
+        corrupt_store,
+    );
+    assert!(corrupt_engine.check_feed(linux_platform(), &[]).is_err());
+    assert_eq!(
+        std::fs::read(&corrupt_path).unwrap(),
+        b"{not-valid-json",
+        "corrupt store file must never be silently overwritten on load failure"
+    );
+    std::fs::remove_dir_all(&corrupt_dir).ok();
 }

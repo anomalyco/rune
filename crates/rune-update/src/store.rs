@@ -50,13 +50,13 @@ pub trait UpdateStore: Send + Sync {
     }
 
     fn write_ready(&self, version: &str) -> Result<(), UpdateError> {
-        let mut data = self.load().unwrap_or_default();
+        let mut data = self.load()?;
         data.ready_version = Some(version.to_owned());
         self.save(&data)
     }
 
     fn clear_ready(&self) -> Result<(), UpdateError> {
-        let mut data = self.load().unwrap_or_default();
+        let mut data = self.load()?;
         data.ready_version = None;
         self.save(&data)
     }

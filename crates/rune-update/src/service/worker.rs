@@ -93,8 +93,23 @@ impl Worker {
     }
 
     pub(super) fn handle(&self, job: Job, slot: &mut Option<Arc<dyn Platform>>) -> ControlFlow<()> {
-        if self.is_stopped() {
-            return ControlFlow::Break(());
+        // Always drain already-queued persistence jobs even during shutdown so pending store
+        // writes are never dropped; skip network/staging/check work once stopped.
+        match job {
+            Job::PersistReady(version) => {
+                if let Err(err) = self.store.write_ready(&version) {
+                    eprintln!("updater: failed to persist ready version: {err}");
+                }
+                return ControlFlow::Continue(());
+            }
+            Job::PersistClear => {
+                if let Err(err) = self.store.clear_ready() {
+                    eprintln!("updater: failed to clear persisted ready version: {err}");
+                }
+                return ControlFlow::Continue(());
+            }
+            _ if self.is_stopped() => return ControlFlow::Continue(()),
+            _ => {}
         }
         match job {
             Job::Init(make) => {
@@ -102,7 +117,13 @@ impl Worker {
                     self.send(Message::Event(Event::Unavailable));
                     return ControlFlow::Break(());
                 };
-                let persisted = self.store.read_ready();
+                let persisted = match self.store.load() {
+                    Ok(data) => data.ready_version.filter(|v| !v.is_empty()),
+                    Err(err) => {
+                        eprintln!("updater: failed to load persisted state: {err}");
+                        None
+                    }
+                };
                 let last_error = platform.take_last_error();
                 if !self.send(Message::Started(
                     platform.clone(),
@@ -202,18 +223,7 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::PersistReady(version) => {
-                if let Err(err) = self.store.write_ready(&version) {
-                    eprintln!("updater: failed to persist ready version: {err}");
-                }
-                ControlFlow::Continue(())
-            }
-            Job::PersistClear => {
-                if let Err(err) = self.store.clear_ready() {
-                    eprintln!("updater: failed to clear persisted ready version: {err}");
-                }
-                ControlFlow::Continue(())
-            }
+            Job::PersistReady(_) | Job::PersistClear => ControlFlow::Continue(()),
         }
     }
 

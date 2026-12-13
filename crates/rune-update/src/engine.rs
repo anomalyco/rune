@@ -49,16 +49,16 @@ impl UpdateEngine {
 
     /// Returns the installation's persisted rollout bucket (`0..100`), deriving and persisting a
     /// uniform bucket on first run so fresh installs never default to `0` (100% canary enrollment).
-    fn get_or_init_rollout_bucket(&self, store_data: &mut StoreData) -> u8 {
+    fn get_or_init_rollout_bucket(&self, store_data: &mut StoreData) -> Result<u8, UpdateError> {
         if let Some(bucket) = store_data.rollout_bucket
             && bucket < 100
         {
-            return bucket;
+            return Ok(bucket);
         }
         let bucket = derive_rollout_bucket(&self.config.app_slug, &self.config.bundle_id);
         store_data.rollout_bucket = Some(bucket);
-        self.store.save(store_data).ok();
-        bucket
+        self.store.save(store_data)?;
+        Ok(bucket)
     }
 
     /// Queries the configured [`Feed`] and validates any returned payload against
@@ -68,8 +68,8 @@ impl UpdateEngine {
         platform: TargetPlatform,
         preferred_targets: &[&str],
     ) -> Result<FeedOutcome, UpdateError> {
-        let mut store_data = self.store.load().unwrap_or_default();
-        let rollout_bucket = self.get_or_init_rollout_bucket(&mut store_data);
+        let mut store_data = self.store.load()?;
+        let rollout_bucket = self.get_or_init_rollout_bucket(&mut store_data)?;
         let installed_sha256 = store_data
             .installed_release
             .as_ref()
@@ -120,7 +120,7 @@ impl UpdateEngine {
                 .verify_target(meta, payload.signature.as_deref(), prev_seq)?;
 
         if let Some(seq_state) = next_seq {
-            let mut data = self.store.load().unwrap_or_default();
+            let mut data = self.store.load()?;
             data.last_sequence = Some(seq_state);
             self.store.save(&data)?;
         }
