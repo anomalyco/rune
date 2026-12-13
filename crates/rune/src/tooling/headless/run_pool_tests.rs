@@ -779,7 +779,10 @@ fn headless_script_snap_skips_intermediate_rasterization_and_until_idle_renders_
                     .w_full()
                     .h_full()
                     .fill(if *flipped { GREEN } else { RED })
-                    .on_press(|flipped: &mut bool| *flipped = true)
+                    .on_press(|flipped: &mut bool, tx: &mut Tx| {
+                        *flipped = true;
+                        tx.instant();
+                    })
             },
         ))
         .cpu_first(crate::CpuFirst::Only)
