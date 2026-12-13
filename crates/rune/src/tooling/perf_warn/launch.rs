@@ -181,6 +181,9 @@ static IMAGE_START_MONOTONIC_NS: std::sync::atomic::AtomicU64 =
 
 #[cfg(target_os = "macos")]
 pub(super) fn macos_image_start_ns() -> (Option<u64>, Option<u64>) {
+    // Keep a live reference to the `__DATA,__mod_init_func` entry so `ld64 -dead_strip`
+    // retains the CGU and constructor when linking downstream binaries from `librune.rlib`.
+    std::hint::black_box(&RECORD_MACOS_IMAGE_START);
     let rt = IMAGE_START_REALTIME_NS.load(std::sync::atomic::Ordering::Acquire);
     let mono = IMAGE_START_MONOTONIC_NS.load(std::sync::atomic::Ordering::Acquire);
     ((rt != IMAGE_START_UNSET).then_some(rt), (mono != IMAGE_START_UNSET).then_some(mono))
@@ -262,14 +265,25 @@ pub(super) fn macos_process_age(
         return image_age;
     };
 
-    if let Some(img_rt) = image_start_realtime_ns {
-        let pre_init_ns = img_rt.saturating_sub(proc_start);
-        if pre_init_ns >= MAX_DIRECT_PRE_INIT_NS {
-            return image_age;
-        }
-        if let Some(mono_age) = image_age_mono {
+    match (image_start_realtime_ns, image_age_mono) {
+        (Some(img_rt), Some(mono_age)) => {
+            let pre_init_ns = img_rt.saturating_sub(proc_start);
+            if pre_init_ns >= MAX_DIRECT_PRE_INIT_NS {
+                return Some(mono_age);
+            }
             return Some(Duration::from_nanos(pre_init_ns).saturating_add(mono_age));
         }
+        // Realtime capture failed in the initializer, so we cannot verify that `proc_start`
+        // came from a direct launch; prefer monotonic image age over inherited `p_starttime`
+        // so pre-`exec` launcher time is never re-introduced.
+        (None, Some(mono_age)) => return Some(mono_age),
+        (Some(img_rt), None) => {
+            let pre_init_ns = img_rt.saturating_sub(proc_start);
+            if pre_init_ns >= MAX_DIRECT_PRE_INIT_NS {
+                return image_age_rt;
+            }
+        }
+        (None, None) => {}
     }
 
     now_realtime_ns
@@ -352,7 +366,7 @@ fn system_process_age() -> Option<std::time::Duration> {
         let proc_start_rt = macos_current_proc_start_ns();
         let (img_rt, img_mono) = macos_image_start_ns();
         let now_mono = read_clock_ns(libc::CLOCK_MONOTONIC);
-        let now_rt = if img_rt.is_some() && img_mono.is_some() && now_mono.is_some() {
+        let now_rt = if img_mono.is_some() && now_mono.is_some() {
             None
         } else {
             read_clock_ns(libc::CLOCK_REALTIME)

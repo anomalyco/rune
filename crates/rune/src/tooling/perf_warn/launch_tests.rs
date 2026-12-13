@@ -20,8 +20,11 @@ fn macos_process_age_excludes_inherited_pre_execve_time() {
     )
     .expect("age from image entry");
     assert_eq!(age, Duration::from_micros(1_500));
-    let setup_ms = age.as_secs_f64() * 1000.0;
-    assert_eq!(launch::report(setup_ms, 0.0, 1.0, setup_ms + 247.0), None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let setup_ms = age.as_secs_f64() * 1000.0;
+        assert_eq!(launch::report(setup_ms, 0.0, 1.0, setup_ms + 247.0), None);
+    }
 
     // Real slow setup inside `main` after `exec` is still reported accurately.
     let slow_age = launch::macos_process_age(
@@ -33,6 +36,7 @@ fn macos_process_age_excludes_inherited_pre_execve_time() {
     )
     .expect("age includes slow main setup");
     assert_eq!(slow_age, Duration::from_millis(250));
+    #[cfg(not(target_arch = "wasm32"))]
     assert!(
         launch::report(250.0, 0.0, 1.0, 400.0)
             .expect("slow main warns")
@@ -179,6 +183,17 @@ fn macos_process_age_handles_missing_proc_boundary_and_edge_inputs() {
         None,
     );
     assert_eq!(rt_fallback_after_exec, Some(Duration::from_millis(5)));
+
+    // When realtime capture fails in `__mod_init_func`, prefer monotonic image age over inherited
+    // `pbi_start` so pre-`exec` launcher time is never re-introduced.
+    let mono_preferred_without_init_rt = launch::macos_process_age(
+        Some(proc_start),
+        Some(proc_start + 2_004_000_000),
+        Some(img_mono + 4_000_000),
+        None,
+        Some(img_mono),
+    );
+    assert_eq!(mono_preferred_without_init_rt, Some(Duration::from_millis(4)));
 }
 
 #[cfg(target_os = "macos")]
