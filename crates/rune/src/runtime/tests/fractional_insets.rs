@@ -5,7 +5,7 @@
 use super::Runtime;
 use crate::el::{col, el};
 use crate::{Cx, El, Env, memo};
-use rune_taffy::prelude::{LengthPercentageAuto, Position, Rect, TaffyAuto, auto, length, percent};
+use rune_taffy::prelude::{LengthPercentageAuto, Position, Rect, auto, length, percent};
 
 fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
     rt.elements()

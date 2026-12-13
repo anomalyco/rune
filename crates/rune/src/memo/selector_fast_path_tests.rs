@@ -388,8 +388,7 @@ fn cached_and_deferred_reads_use_inline_fast_path_and_cutoff() {
     });
     cache = guard.finish().0;
     tree.expand_memo();
-    tree.children[0]
-        .cold
+    tree.cold
         .virtual_rows
         .as_ref()
         .unwrap()

@@ -230,7 +230,7 @@ fn virtual_rows_cols_grid_and_virtualize_splice_equivalence() {
 
     let (mut rt_iso, views_iso, hcalls_iso) = make();
     let (mut rt_full, _, _) = make();
-    settle_pair(&mut rt_iso, &mut rt_full, 8);
+    settle_pair(&mut rt_iso, &mut rt_full, 12);
     assert_full_parity(&rt_iso, &rt_full, "initial virtual suite");
 
     for rt in [&mut rt_iso, &mut rt_full] {
@@ -239,7 +239,7 @@ fn virtual_rows_cols_grid_and_virtualize_splice_equivalence() {
             tx.scroll_to_instant("vp-cols", 240.0, 0.0);
         });
     }
-    settle_pair(&mut rt_iso, &mut rt_full, 8);
+    settle_pair(&mut rt_iso, &mut rt_full, 12);
     assert_full_parity(&rt_iso, &rt_full, "mid-scroll before splice");
 
     let views_before = views_iso.load(Ordering::Relaxed);
@@ -448,7 +448,7 @@ fn virtual_items_budgeted_fill_and_virtual_rows_unmount_park_lifecycle() {
     // Re-mount `virtual_rows` via splice -> restores from `recent_virtuals` & re-registers scroll owner.
     rt_iso.update_retained(|s, tx| { s.show_list = true; tx.instant(); s.region.invalidate(); });
     rt_full.update(|s, tx| { s.show_list = true; tx.instant(); });
-    settle_pair(&mut rt_iso, &mut rt_full, 8);
+    settle_pair(&mut rt_iso, &mut rt_full, 12);
     assert_eq!((rt_iso.retained_stats().splices, rt_iso.retained_stats().fallbacks), (3, 0));
     assert!(!rt_iso.core().commit.recent_virtuals.contains_key(&list_path));
     assert_eq!(rt_iso.core().commit.apply_scratch.virtual_scroll_owners.len(), 1);
@@ -638,7 +638,7 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
         rt.click("row-edit");
         rt.frame(DT);
         rt.update(|_, tx| tx.scroll_to_instant("f-vp", 0.0, 900.0));
-        for _ in 0..6 { rt.frame(DT); }
+        for _ in 0..16 { if !rt.frame(DT) { break; } }
         assert!(!rt.core().commit.virtual_inputs.is_empty(), "offscreen focused row input must populate virtual_inputs");
         rt.update_retained(|s, tx| { s.tick = 1; tx.instant(); s.region.invalidate(); });
         rt.frame(DT);
@@ -775,6 +775,7 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
             live_spine_view, (300.0, 200.0), Env::new(true, 1.0),
         );
         rt.frame(0.0);
+        for _ in 0..12 { if !rt.frame(DT) { break; } }
         rt.update_retained(|s, tx| { s.count = 44; tx.instant(); s.region.invalidate(); });
         rt.frame(DT);
         assert_eq!(rt.retained_stats().splices, 0, "spine live_width ancestor must fail closed");

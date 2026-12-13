@@ -216,11 +216,14 @@ impl RuntimeCore {
         scratch.prev_summary = next_summary;
         scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
         self.commit.apply_scratch = scratch;
-        self.commit.memo.commit_flattened(
+        let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
+            .then_some(&self.edit.selectable.frozen_texts);
+        self.commit.memo.commit_flattened_with_frozen(
             &self.tree.nodes,
             present_len,
             memo_flattened,
             memo_reused,
+            frozen_texts,
         );
         let park_now_s = self.memo_cold_clock();
         self.commit

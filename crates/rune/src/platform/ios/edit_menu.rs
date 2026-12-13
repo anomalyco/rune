@@ -228,6 +228,7 @@ impl EditMenuContent {
         }
     }
 
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) fn from_popup_menu(menu: &PopupMenu, can_select_all: bool) -> Self {
         match EditMenuPlan::from_popup_menu(menu, can_select_all) {
             Some(plan) => Self::Popup(Arc::new(plan)),

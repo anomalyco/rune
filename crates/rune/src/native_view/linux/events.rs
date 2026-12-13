@@ -55,6 +55,7 @@ impl X11EventRouter {
     }
 
     /// Removes `(clip_win, container_win)` from routing once destroyed.
+    #[cfg_attr(not(x11), allow(dead_code))]
     pub(crate) fn unregister_slot(&mut self, clip_win: u32, container_win: u32) {
         self.owners.remove(&clip_win);
         self.owners.remove(&container_win);

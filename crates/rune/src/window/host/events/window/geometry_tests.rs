@@ -116,7 +116,7 @@ fn sync_resize_guard_enables_and_restores_transactions_without_leaking_on_idle_o
     // Normal zoom frame step: enables transaction before draw, blocks re-entry, restores async
     // presentation immediately on drop.
     {
-        let mut guard = SyncResizeGuard::enter(&mut host).expect("first entry succeeds");
+        let guard = SyncResizeGuard::enter(&mut host).expect("first entry succeeds");
         assert!(guard.host.layer_tx, "presentsWithTransaction enabled during synchronous resize draw");
         assert!(guard.host.flag.written());
         assert!(guard.host.in_sync_resize_draw);
@@ -180,7 +180,7 @@ fn sync_resize_guard_preserves_transactions_needed_by_other_owners() {
     // on for the material rather than turning them off underneath it.
     let mut host = FakeSyncHost::new();
     {
-        let mut guard = SyncResizeGuard::enter(&mut host).expect("guard enters");
+        let guard = SyncResizeGuard::enter(&mut host).expect("guard enters");
         assert!(guard.host.layer_tx);
         let change = guard.host.flag.materials(true);
         assert_eq!(change, None, "already transactional during sync resize draw");
@@ -287,7 +287,7 @@ fn sync_resize_guard_clears_flag_even_when_surface_is_lost_mid_draw() {
         layer_writes: Vec::new(),
     };
     {
-        let mut guard = SyncResizeGuard::enter(&mut loss_host).expect("enter with surface");
+        let guard = SyncResizeGuard::enter(&mut loss_host).expect("enter with surface");
         assert!(guard.host.flag.written());
         assert_eq!(guard.host.layer_writes, vec![true]);
         // Simulate mid-draw surface teardown / failed recovery.
@@ -311,7 +311,7 @@ fn sync_resize_guard_clears_flag_even_when_surface_is_lost_mid_draw() {
     };
     assert_eq!(shared_host.flag.materials(true), Some(true));
     {
-        let mut guard = SyncResizeGuard::enter(&mut shared_host).expect("enter with materials");
+        let guard = SyncResizeGuard::enter(&mut shared_host).expect("enter with materials");
         assert!(guard.host.flag.written());
         guard.host.has_surface = false;
     }

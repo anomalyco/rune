@@ -1,0 +1,241 @@
+//! Clipboard write, interactive paste, and general clipboard read request forwarders on
+//! [`Runtime`].
+
+use super::*;
+
+#[allow(dead_code)]
+impl<S: 'static> Runtime<S> {
+    /// Takes and clears the pending clipboard write requested by a focused field or handler
+    /// (`Tx::copy`, `Tx::copy_then`, `Tx::copy_rich`, `Tx::copy_formats`, `Tx::copy_image`, or
+    /// `Tx::copy_secret`), leaving `copy_request` empty.
+    ///
+    /// Custom and headless hosts without a built-in clipboard backend should drain this request
+    /// after each [`Self::frame`] or [`Self::update`]. When
+    /// [`ClipboardWrite::id`](crate::ClipboardWrite::id) returns `Some(id)`, settle its callback
+    /// with [`Self::complete_copy`] once the host finishes or rejects the write; native
+    /// desktop/web hosts and [`Self::use_clipboard`] drain and settle writes automatically.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::default());
+    /// rt.update(|_, tx| tx.copy("hello"));
+    /// assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
+    /// assert!(rt.take_copy_request().is_none());
+    /// ```
+    #[inline(always)]
+    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> {
+        self.core_mut().take_copy_request()
+    }
+
+    /// Resolves a callback-bearing [`ClipboardWrite`](crate::ClipboardWrite) drained from
+    /// [`Self::take_copy_request`], queueing its [`Tx::copy_then`](crate::Tx::copy_then),
+    /// [`Tx::copy_rich_then`](crate::Tx::copy_rich_then),
+    /// [`Tx::copy_formats_then`](crate::Tx::copy_formats_then), or
+    /// [`Tx::copy_image_then`](crate::Tx::copy_image_then) callback (and their `*_erased`
+    /// variants) for the next [`Self::frame`].
+    ///
+    /// Pass `Ok(())` when the host clipboard accepted the write, or `Err(CopyError)` (for example
+    /// [`CopyError::Failed`](crate::CopyError::Failed) when OSC 52 or the host backend is
+    /// unavailable, or [`CopyError::Superseded`](crate::CopyError::Superseded) when a newer write
+    /// replaced it). Unknown, already-settled, superseded, or not-yet-taken `id`s are safely
+    /// ignored and return `false`. Returns `true` when a pending callback was queued for the next
+    /// [`Self::frame`].
+    ///
+    /// ```
+    /// use rune::{CopyError, Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     Vec::<Result<(), CopyError>>::new(),
+    ///     |_: &Vec<Result<(), CopyError>>, _| el(),
+    ///     (40.0, 40.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| {
+    ///     tx.copy_then("hello", |s: &mut Vec<Result<(), CopyError>>, res, _| s.push(res));
+    /// });
+    /// let write = rt.take_copy_request().unwrap();
+    /// assert_eq!(write.content().text(), "hello");
+    /// assert!(rt.complete_copy(write.id().unwrap(), Ok(())));
+    /// assert!(!rt.complete_copy(write.id().unwrap(), Ok(())));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, vec![Ok(())]);
+    /// ```
+    #[inline(always)]
+    pub fn complete_copy(&mut self, id: u64, result: Result<(), crate::CopyError>) -> bool {
+        self.core_mut().complete_copy(id, result)
+    }
+
+    /// Takes and clears outbound interactive clipboard paste requests queued by `Cmd/Ctrl+V`,
+    /// `Shift+Insert` (off macOS), platform edit-menu paste, or
+    /// [`Tx::request_paste`](crate::Tx::request_paste), in FIFO order.
+    ///
+    /// Custom and headless hosts without a built-in clipboard backend should drain these requests
+    /// after each [`Self::frame`] or [`Self::update`] and answer each one with
+    /// [`Self::complete_paste`]; native desktop/web hosts and [`Self::use_clipboard`] drain them
+    /// automatically.
+    ///
+    /// ```
+    /// use rune::{ClipboardContent, Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     String::new(),
+    ///     |_: &String, _| el().on_paste(|s: &mut String, text, _| *s = text.to_owned()),
+    ///     (40.0, 40.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.request_paste());
+    /// let reqs = rt.take_paste_requests();
+    /// assert_eq!(reqs.len(), 1);
+    /// assert!(rt.take_paste_requests().is_empty());
+    /// assert!(rt.complete_paste(reqs[0].id, Some(ClipboardContent::new("hello"))));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, "hello");
+    /// ```
+    #[inline(always)]
+    pub fn take_paste_requests(&mut self) -> Vec<PasteRequest> {
+        self.core_mut().take_paste_requests()
+    }
+
+    /// Resolves an outbound [`PasteRequest`] drained from [`Self::take_paste_requests`],
+    /// delivering `content` (when `Some`) and flushing any buffered keyboard or IME input in FIFO
+    /// order ahead of later queued actions.
+    ///
+    /// Passing `None` cancels the wait immediately (for example when the clipboard is empty or
+    /// access is denied) and releases the keystroke ordering barrier without waiting for the
+    /// timeout. Any HTML in `content` is sanitised as external clipboard data, matching
+    /// [`Self::paste_content`]. Unknown, cancelled, evicted, or duplicate `id`s are safely
+    /// ignored. Returns `true` when any paste or buffered input was queued for the next
+    /// [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_paste(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool {
+        self.core_mut().complete_paste(id, content)
+    }
+
+    /// Whether any interactive paste request is still waiting for a clipboard reply behind the
+    /// keystroke ordering barrier.
+    ///
+    /// While `true`, [`Self::wake_deadline`] and [`Self::next_wake`] include the pending paste's
+    /// logical-clock timeout so custom hosts wake to release buffered keystrokes if a reply never
+    /// arrives.
+    #[inline(always)]
+    pub fn has_pending_paste(&self) -> bool {
+        self.core().has_pending_paste()
+    }
+
+    /// Takes and clears outbound general clipboard and Linux primary-selection read requests
+    /// queued by [`Tx::read_clipboard`](crate::Tx::read_clipboard),
+    /// [`Tx::clipboard_formats`](crate::Tx::clipboard_formats),
+    /// [`Tx::read_clipboard_format`](crate::Tx::read_clipboard_format),
+    /// [`Tx::read_primary_selection`](crate::Tx::read_primary_selection),
+    /// [`Tx::read_primary_selection_format`](crate::Tx::read_primary_selection_format), and their
+    /// `*_erased` variants, in FIFO order.
+    ///
+    /// Custom and headless hosts without a built-in clipboard backend should drain these requests
+    /// after each [`Self::frame`] or [`Self::update`] and settle each `id` with the matching
+    /// `complete_*` method (or [`Self::complete_clipboard_read_empty`] when unavailable or
+    /// denied); native desktop/web hosts and [`Self::use_clipboard`] drain and settle them
+    /// automatically.
+    ///
+    /// ```
+    /// use rune::{ClipboardContent, ClipboardReadKind, Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     String::new(),
+    ///     |_: &String, _| el(),
+    ///     (40.0, 40.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| {
+    ///     tx.read_clipboard(|s: &mut String, content, _| *s = content.text().to_owned());
+    /// });
+    /// let reqs = rt.take_clipboard_read_requests();
+    /// assert_eq!(reqs.len(), 1);
+    /// assert_eq!(reqs[0].kind, ClipboardReadKind::Content);
+    /// assert!(rt.take_clipboard_read_requests().is_empty());
+    /// assert!(rt.complete_clipboard_read(reqs[0].id, ClipboardContent::new("hello")));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, "hello");
+    /// ```
+    #[inline(always)]
+    pub fn take_clipboard_read_requests(&mut self) -> Vec<crate::ClipboardReadRequest> {
+        self.core_mut().take_clipboard_read_requests()
+    }
+
+    /// Resolves a drained
+    /// [`ClipboardReadKind::Content`](crate::ClipboardReadKind::Content) request from
+    /// [`Self::take_clipboard_read_requests`], queueing its
+    /// [`Tx::read_clipboard`](crate::Tx::read_clipboard) or
+    /// [`Tx::read_clipboard_erased`](crate::Tx::read_clipboard_erased) callback for the next
+    /// [`Self::frame`].
+    ///
+    /// Any HTML in `content` is sanitised as untrusted external clipboard data via
+    /// [`ClipboardContent::untrusted`](crate::ClipboardContent::untrusted). Unknown, wrong-kind,
+    /// untaken, or duplicate `id`s are safely ignored and return `false`. Returns `true` when a
+    /// pending callback was queued for the next [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_clipboard_read(&mut self, id: u64, content: crate::ClipboardContent) -> bool {
+        self.core_mut().complete_clipboard_read(id, content)
+    }
+
+    /// Resolves a drained
+    /// [`ClipboardReadKind::Formats`](crate::ClipboardReadKind::Formats) request from
+    /// [`Self::take_clipboard_read_requests`], queueing its
+    /// [`Tx::clipboard_formats`](crate::Tx::clipboard_formats) or
+    /// [`Tx::clipboard_formats_erased`](crate::Tx::clipboard_formats_erased) callback for the
+    /// next [`Self::frame`].
+    ///
+    /// Unknown, wrong-kind, untaken, or duplicate `id`s are safely ignored and return `false`.
+    /// Returns `true` when a pending callback was queued for the next [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_clipboard_formats(&mut self, id: u64, formats: Vec<String>) -> bool {
+        self.core_mut().complete_clipboard_formats(id, formats)
+    }
+
+    /// Resolves a drained
+    /// [`ClipboardReadKind::Format`](crate::ClipboardReadKind::Format) or
+    /// [`ClipboardReadKind::PrimarySelectionFormat`](crate::ClipboardReadKind::PrimarySelectionFormat)
+    /// request from [`Self::take_clipboard_read_requests`], queueing its
+    /// [`Tx::read_clipboard_format`](crate::Tx::read_clipboard_format) or
+    /// [`Tx::read_primary_selection_format`](crate::Tx::read_primary_selection_format) callback
+    /// (and their `*_erased` variants) for the next [`Self::frame`].
+    ///
+    /// Pass `None` when the requested MIME type is unavailable or denied. Unknown, wrong-kind,
+    /// untaken, or duplicate `id`s are safely ignored and return `false`. Returns `true` when a
+    /// pending callback was queued for the next [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_clipboard_format_read(&mut self, id: u64, data: Option<Vec<u8>>) -> bool {
+        self.core_mut().complete_clipboard_format_read(id, data)
+    }
+
+    /// Resolves a drained
+    /// [`ClipboardReadKind::PrimarySelection`](crate::ClipboardReadKind::PrimarySelection)
+    /// request from [`Self::take_clipboard_read_requests`], queueing its
+    /// [`Tx::read_primary_selection`](crate::Tx::read_primary_selection) or
+    /// [`Tx::read_primary_selection_erased`](crate::Tx::read_primary_selection_erased) callback
+    /// for the next [`Self::frame`].
+    ///
+    /// Pass `None` when the primary selection is empty or unsupported on the host platform.
+    /// Unknown, wrong-kind, untaken, or duplicate `id`s are safely ignored and return `false`.
+    /// Returns `true` when a pending callback was queued for the next [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_primary_selection_read(&mut self, id: u64, text: Option<String>) -> bool {
+        self.core_mut().complete_primary_selection_read(id, text)
+    }
+
+    /// Resolves any drained [`ClipboardReadRequest`](crate::ClipboardReadRequest) by `id` with
+    /// its empty/unavailable value (`ClipboardContent::default()` for `Content`, `Vec::new()` for
+    /// `Formats`, and `None` for `Format`, `PrimarySelection`, and `PrimarySelectionFormat`).
+    ///
+    /// Useful for custom hosts whose clipboard backend cannot serve a read kind (for example
+    /// primary selection on non-Linux hosts or a denied permission prompt). Unknown, untaken, or
+    /// already-settled `id`s are safely ignored and return `false`. Returns `true` when a pending
+    /// callback was queued for the next [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_clipboard_read_empty(&mut self, id: u64) -> bool {
+        self.core_mut().complete_clipboard_read_empty(id)
+    }
+}

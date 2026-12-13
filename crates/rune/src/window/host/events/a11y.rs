@@ -81,8 +81,18 @@ impl Host {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.win.as_mut() else { return };
         let Some(adapter) = w.a11y.as_mut() else { return };
-        if !adapter.receive_core(self.app.rt_mut(), self.geometry.title) { return; }
-        if self.life.shown() && (self.life.covered() || w.minimized()) {
+        let was_screen_reader = self.app.rt().host.system_screen_reader;
+        let screen_reader = crate::a11y::system_screen_reader_active();
+        self.app.rt_mut().set_system_screen_reader(screen_reader);
+        let queued = adapter.receive_core(self.app.rt_mut(), self.geometry.title);
+        let covered = self.life.shown() && (self.life.covered() || w.minimized());
+        let sr_covered_dirty = !was_screen_reader
+            && screen_reader
+            && covered
+            && self.app.rt().a11y_active()
+            && self.app.rt().needs_commit();
+        if !queued && !sr_covered_dirty { return; }
+        if covered {
             self.covered_frame();
             self.shell(event_loop);
         } else {
@@ -137,6 +147,9 @@ impl Host {
         let _a11y = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y);
         #[cfg(target_os = "linux")]
         self.a11y_after_frame();
+        if self.app.rt().a11y_active() || a11y_owed || turn.a11y_wake {
+            self.app.rt_mut().set_system_screen_reader(crate::a11y::system_screen_reader_active());
+        }
         let Some(adapter) = self.win.as_mut().and_then(|w| w.a11y.as_mut()) else { return };
         adapter.sync_core(self.app.rt_mut());
     }

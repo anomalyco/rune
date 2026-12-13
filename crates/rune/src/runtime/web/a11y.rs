@@ -17,6 +17,7 @@ mod sync;
 mod text;
 mod tree;
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) use sync::CopyRevision;
 pub(crate) use text::clean_slice;
 

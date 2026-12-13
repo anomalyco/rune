@@ -90,6 +90,8 @@ impl OverlayCore {
             live.reset_damage();
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            #[cfg(target_os = "windows")]
+            live.compositor_pace.stop();
         }
         app.set_live_visible(false);
         self.backoff_step(crate::window::BackoffEvent::Lapsed);

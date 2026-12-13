@@ -110,6 +110,13 @@ impl TextEdit {
         self.affinity = parley::Affinity::Downstream;
     }
 
+    pub(super) fn set_with_affinity(&mut self, (i, side): (usize, parley::Affinity), extend: bool) {
+        self.set(i, extend);
+        if self.focus == i {
+            self.affinity = side;
+        }
+    }
+
     /// Moves the caret to `i` (on `side` of it, from a visual step), or collapses a selection to
     /// the end the arrow points at (`right`).
     pub(super) fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
@@ -120,8 +127,7 @@ impl TextEdit {
             self.focus = to;
             self.affinity = parley::Affinity::Downstream;
         } else {
-            self.set(i, extend);
-            if self.focus == i { self.affinity = side; }
+            self.set_with_affinity((i, side), extend);
         }
         self.typing = Typing::Inherited;
     }
@@ -201,7 +207,13 @@ impl TextEdit {
                     }
                     let (a, b) = self.range();
                     let end = if a == b { self.line_edge(layout, true) } else { b };
-                    let to = if end > a { end } else if a < self.text.len() { next_char(&self.text, a) } else { a };
+                    let to = if end > a {
+                        end
+                    } else if a < self.text.len() && self.text.as_bytes()[a] == b'\n' {
+                        next_char(&self.text, a)
+                    } else {
+                        a
+                    };
                     if to > a { self.replace((a, to), "", EditKind::DeleteRun); }
                     return out;
                 }
@@ -369,12 +381,13 @@ impl TextEdit {
             }
             Key::Left | Key::Right => {
                 let right = ev.key == Key::Right;
-                if !line && let Some(to) = self.visual_step_on(layout, right, word, platform) {
+                if line {
+                    let to = self.line_edge_with_affinity(layout, right);
+                    self.move_h(to, m.shift, right, layout);
+                } else if let Some(to) = self.visual_step_on(layout, right, word, platform) {
                     self.move_h(to, m.shift, right, layout);
                 } else {
-                    let i = if line {
-                        self.line_edge(layout, right)
-                    } else if word {
+                    let i = if word {
                         if right { self.next_word_on(self.focus, platform) } else { self.prev_word(self.focus) }
                     } else if right {
                         self.next_visible_char(self.focus)
@@ -388,8 +401,8 @@ impl TextEdit {
             // visual line edges (keeping Cmd+Home/End and Ctrl+Home/End on the text's ends).
             // Elsewhere they go to the line's edge, and with Ctrl to the text's ends.
             Key::Home | Key::End => {
-                let i = self.home_end_target(layout, ev.key == Key::End, m, macos);
-                self.set(i, m.shift);
+                let to = self.home_end_target_with_affinity(layout, ev.key == Key::End, m, macos);
+                self.set_with_affinity(to, m.shift);
             }
             Key::Up | Key::Down => {
                 let down = ev.key == Key::Down;

@@ -168,11 +168,26 @@ impl Host {
                         &w.window,
                     )
                 });
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                let fallback_draw = self
+                    .win
+                    .as_mut()
+                    .is_some_and(Win::poll_compositor_clock_fallback);
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 let fallback_draw = false;
                 if fallback_draw || self.win.as_ref().is_some_and(Win::paced) {
+                    #[cfg(target_os = "windows")]
+                    let dm_keep_polling = self.flush_direct_manipulation();
                     self.redraw_display_tick();
                     self.shell(event_loop);
+                    #[cfg(target_os = "windows")]
+                    if dm_keep_polling
+                        && let Some(w) = &self.win
+                        && !w.waits_for_slot()
+                        && !w.paced()
+                    {
+                        w.request_redraw();
+                    }
                 } else {
                     #[cfg(target_os = "macos")]
                     if let Some(w) = &mut self.win {

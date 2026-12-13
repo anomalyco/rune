@@ -33,7 +33,7 @@ impl UnderlineIndex {
         for (idx, d) in out.iter().enumerate() {
             #[cfg(test)]
             count_link_ul_out_visit();
-            if d.radius == 0.0
+            if d.is_line()
                 && let (Some(cy), Some(cx)) = (deco_cell(d.rect[1]), deco_cell(d.rect[0]))
             {
                 buckets.entry((cy, cx)).or_default().push(idx);
@@ -99,7 +99,7 @@ fn apply_bg_matches(
         return None;
     }
     let idx = out.len();
-    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, ring_sides: None, corners: None, pattern: None, byte, line_index });
+    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, ring_sides: None, corners: None, pattern: None, byte, line_index, kind: crate::text::PaintedDecoKind::SpanBackground });
     Some(idx)
 }
 
@@ -112,7 +112,7 @@ pub(super) fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: Lin
     for (idx, d) in out.iter().enumerate() {
         #[cfg(test)]
         count_link_bg_out_visit();
-        if d.radius > 0.0
+        if d.is_span_bg()
             && d.rect[0] >= rx0 - 1.5
             && d.rect[0] + d.rect[2] <= rx1 + 1.5
             && d.rect[1] < y1
@@ -151,7 +151,7 @@ impl BgIndex {
         for (idx, d) in out.iter().enumerate() {
             #[cfg(test)]
             count_link_bg_out_visit();
-            if d.radius > 0.0 {
+            if d.is_span_bg() {
                 this.insert(idx, d);
             }
         }

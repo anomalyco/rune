@@ -433,3 +433,318 @@ fn uncovering_a_window_preserves_scrolled_up_stick_bottom_position() {
     assert_eq!(rt.scroll_at_bottom("scroll"), Some(true), "an already-pinned viewport still lands at the bottom on uncover");
     assert!(!rt.animating, "uncovering lands growth without leftover motion");
 }
+
+/// With an active OS screen reader (`system_screen_reader == true`), a covered window refreshes
+/// its accessibility tree after the 1.0 s covered coalescing interval without drawing, and then
+/// disarms cleanly with no trailing wake deadline.
+#[test]
+fn a_covered_window_with_screen_reader_refreshes_tree_after_interval_without_drawing() {
+    let mut rt = Runtime::new(Chat::default(), view, (200.0, 50.0), Env { system_dark: true, scale: 1.0 });
+    rt.poll = Some(|chat, _, _| {
+        chat.polls += 1;
+        let unread = chat.read < chat.messages;
+        chat.read = chat.messages;
+        unread
+    });
+    let start = crate::time::now();
+    rt.wall_start = Some(start);
+    rt.frame(0.0);
+    rt.a11y_activate("Chat");
+    rt.set_system_screen_reader(true);
+    assert!(rt.a11y_update().is_some(), "initial tree sent");
+
+    rt.set_live_visible(false);
+    let (builds, commits) = (BUILDS.get(), rt.stats.commits);
+
+    // A poll-driven update while covered arms the 1.0 s deadline without rebuilding immediately.
+    rt.update(|chat, _| chat.messages += 1);
+    covered_step(&mut rt);
+    assert_eq!(BUILDS.get() - builds, 0, "first dirty covered wake defers until interval");
+    assert_eq!(rt.stats.commits, commits, "no commit before interval");
+    let due = rt.wake_deadline().expect("covered screen-reader refresh arms a 1.0 s deadline");
+    assert!(due >= rt.clock + 0.99 && due <= rt.clock + 1.01, "deadline is ~1.0 s ahead: due={due}, clock={}", rt.clock);
+
+    // Before the 1.0 s interval elapses, another covered wake still does zero builds.
+    rt.wall_start = Some(start - Duration::from_millis(400));
+    covered_step(&mut rt);
+    assert_eq!(BUILDS.get() - builds, 0, "still zero builds before 1.0 s");
+    assert_eq!(rt.wake_deadline(), Some(due), "deadline stays pinned");
+
+    // Once the 1.0 s interval elapses, covered_step builds once without drawing and updates the tree.
+    rt.wall_start = Some(start - Duration::from_secs_f64(due + 0.05));
+    covered_step(&mut rt);
+    assert_eq!(BUILDS.get() - builds, 1, "one non-drawing build runs at the 1.0 s deadline");
+    assert_eq!(rt.stats.commits, commits + 1, "one commit ran without drawing");
+    assert_eq!(shown_text(&rt).as_deref(), Some("1 1"));
+    assert_eq!(rt.wake_deadline(), None, "deadline disarms cleanly after catch-up (no spin)");
+    let update = rt.a11y_update().expect("covered screen-reader refresh emits TreeUpdate");
+    assert!(
+        update.nodes.iter().any(|(_, n)| n.value() == Some("1 1") || n.label() == Some("1 1")),
+        "a11y tree carries the poll-driven change while still covered"
+    );
+
+    // A follow-up clean wake does zero builds and arms no new deadline.
+    rt.wall_start = Some(start - Duration::from_secs_f64(due + 1.5));
+    covered_step(&mut rt);
+    assert_eq!(BUILDS.get() - builds, 1, "no spin builds once clean");
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+/// With an active OS screen reader and even a frozen animation in flight at cover time, a burst
+/// of rapid updates coalesces to one non-drawing build per 1.0 s interval and `update_paced`
+/// flushes the resulting `TreeUpdate` immediately instead of deferring into `throttle::State::Defer`.
+#[test]
+fn a_covered_window_with_screen_reader_coalesces_burst_to_one_build_per_interval() {
+    #[derive(Default)]
+    struct AnimatedChat {
+        x: f32,
+        messages: u32,
+    }
+    fn anim_view(s: &AnimatedChat, _: &mut Cx<AnimatedChat>) -> El {
+        BUILDS.set(BUILDS.get() + 1);
+        crate::col()
+            .child(el().key("mover").absolute(s.x, 0.0).size(10.0, 10.0))
+            .child(text(format!("msg={}", s.messages)).key("msg"))
+    }
+
+    let mut rt = Runtime::new(
+        AnimatedChat::default(),
+        anim_view,
+        (200.0, 80.0),
+        Env { system_dark: true, scale: 1.0 },
+    );
+    let start = crate::time::now();
+    rt.wall_start = Some(start);
+    rt.frame(0.0);
+
+    // Activate via AccessibilityLink so we exercise update_paced + throttle::State end-to-end.
+    let mut link = crate::AccessibilityLink::new();
+    let mut throttle = crate::a11y::throttle::State::default();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "AnimChat");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, start).is_some(), "initial tree sent");
+    rt.set_system_screen_reader(true);
+
+    // Start a spring animation and cover the window while it is still in flight (`rt.animating == true`).
+    rt.update(|s, tx| {
+        s.x = 80.0;
+        tx.motion(Spring::new(0.4, 0.0));
+    });
+    rt.frame(1.0 / 120.0);
+    rt.frame(0.05);
+    assert!(rt.animating, "animation must be in flight when covered");
+
+    // Put throttle into State::Defer while visible motion runs.
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, start + Duration::from_millis(60)).is_none(),
+        "visible motion defers non-urgent updates"
+    );
+    assert!(throttle.is_deferred(), "visible motion defers non-urgent updates");
+
+    rt.set_live_visible(false);
+    let (builds, commits) = (BUILDS.get(), rt.stats.commits);
+
+    // Burst of 20 rapid updates within 400 ms (< 1.0 s): zero builds, deadline pinned to first arm.
+    let mut pinned_due = None;
+    for k in 1..=20u64 {
+        rt.wall_start = Some(start - Duration::from_millis(100 + k * 20));
+        rt.update(|s, _| s.messages += 1);
+        covered_step(&mut rt);
+        let due = rt.wake_deadline().expect("covered burst keeps 1.0 s deadline armed");
+        match pinned_due {
+            None => pinned_due = Some(due),
+            Some(first) => assert_eq!(due, first, "burst must not push or reset the armed deadline"),
+        }
+    }
+    assert_eq!(BUILDS.get() - builds, 0, "20 rapid covered updates produce zero immediate builds");
+    assert_eq!(rt.stats.commits, commits, "zero commits during the burst");
+
+    // At due (>= 1.0 s), exactly one build runs and update_paced flushes immediately despite frozen motion.
+    let due = pinned_due.unwrap();
+    rt.wall_start = Some(start - Duration::from_secs_f64(due + 0.05));
+    covered_step(&mut rt);
+    assert_eq!(BUILDS.get() - builds, 1, "burst coalesces to exactly one build at 1.0 s");
+    assert_eq!(rt.stats.commits, commits + 1);
+    assert_eq!(rt.wake_deadline(), None, "no trailing deadline after flush");
+
+    let paced = link
+        .update_paced(rt.core_mut(), &mut throttle, start + Duration::from_millis(200))
+        .expect("frozen covered motion must not delay the 1 Hz covered TreeUpdate in throttle::State::Defer");
+    assert!(
+        paced.nodes.iter().any(|(_, n)| n.value() == Some("msg=20") || n.label() == Some("msg=20")),
+        "paced TreeUpdate carries the coalesced burst state"
+    );
+    assert!(!throttle.is_deferred(), "covered turn does not leave throttle stuck in Defer");
+}
+
+/// Immediate covered-window exceptions (`Tx::focus`, assistive action, uncover), as well as
+/// accessibility deactivation and screen-reader toggle-off, disarm any armed trailing 1.0 s deadline.
+#[test]
+fn a_covered_window_with_screen_reader_disarms_deadline_on_immediate_exceptions_and_uncover() {
+    #[derive(Default)]
+    struct ExApp {
+        messages: u32,
+        clicks: u32,
+        ask_focus: bool,
+    }
+    fn ex_view(s: &ExApp, _: &mut Cx<ExApp>) -> El {
+        BUILDS.set(BUILDS.get() + 1);
+        crate::col()
+            .child(text(format!("m={} c={}", s.messages, s.clicks)).key("status"))
+            .child(
+                el().key("btn")
+                    .size(40.0, 20.0)
+                    .focusable(true)
+                    .role("button")
+                    .label("Act")
+                    .on_press(|s: &mut ExApp| s.clicks += 1),
+            )
+            .child(el().key("target").size(40.0, 20.0).focusable(true).label("Target"))
+    }
+
+    let mut rt = Runtime::new(
+        ExApp::default(),
+        ex_view,
+        (200.0, 80.0),
+        Env { system_dark: true, scale: 1.0 },
+    );
+    rt.poll = Some(|s, _, tx| {
+        if s.ask_focus {
+            s.ask_focus = false;
+            tx.focus("target", true);
+            return true;
+        }
+        false
+    });
+    let start = crate::time::now();
+    rt.wall_start = Some(start);
+    rt.frame(0.0);
+    rt.a11y_activate("Ex");
+    rt.set_system_screen_reader(true);
+    assert!(rt.a11y_update().is_some());
+
+    // 1. Tx::focus disarms the trailing 1.0 s deadline.
+    rt.set_live_visible(false);
+    rt.update(|s, _| s.messages += 1);
+    covered_step(&mut rt);
+    assert!(rt.wake_deadline().is_some(), "armed after dirty covered wake");
+    let builds_before_focus = BUILDS.get();
+    rt.state.ask_focus = true;
+    covered_step(&mut rt);
+    assert_eq!(BUILDS.get() - builds_before_focus, 1, "Tx::focus builds immediately");
+    assert_eq!(rt.wake_deadline(), None, "Tx::focus disarms trailing 1.0 s deadline");
+
+    // 2. Assistive action disarms the trailing 1.0 s deadline.
+    rt.update(|s, _| s.messages += 1);
+    covered_step(&mut rt);
+    assert!(rt.wake_deadline().is_some(), "re-armed after next dirty covered wake");
+    let builds_before_act = BUILDS.get();
+    assert!(rt.accessibility_action("btn", accesskit::Action::Click, None));
+    covered_step(&mut rt);
+    assert_eq!(BUILDS.get() - builds_before_act, 1, "assistive action builds immediately");
+    assert_eq!(rt.state.clicks, 1);
+    assert_eq!(rt.wake_deadline(), None, "assistive action disarms trailing 1.0 s deadline");
+
+    // 3. Uncovering disarms the trailing 1.0 s deadline and never resurrects it on re-cover.
+    rt.update(|s, _| s.messages += 1);
+    covered_step(&mut rt);
+    let armed_due = rt.wake_deadline().expect("re-armed before uncover");
+    rt.set_live_visible(true);
+    assert!(
+        rt.wake_deadline().is_none_or(|d| d < armed_due),
+        "uncovering must immediately drop the trailing 1.0 s covered deadline"
+    );
+    rt.settle_all();
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.wake_deadline(), None, "clean after uncover frame");
+    rt.set_live_visible(false);
+    assert!(
+        rt.wake_deadline().is_none_or(|d| d < armed_due),
+        "re-covering clean window must not resurrect pre-uncover 1.0 s deadline"
+    );
+    covered_step(&mut rt);
+    assert_eq!(rt.wake_deadline(), None, "re-covered clean window has no deadline after visibility poll");
+
+    // 4. Screen-reader off and a11y_deactivate both disarm immediately.
+    rt.update(|s, _| s.messages += 1);
+    covered_step(&mut rt);
+    assert!(rt.wake_deadline().is_some());
+    rt.set_system_screen_reader(false);
+    assert_eq!(rt.wake_deadline(), None, "turning off screen reader disarms deadline");
+
+    rt.set_system_screen_reader(true);
+    rt.update(|s, _| s.messages += 1);
+    covered_step(&mut rt);
+    assert!(rt.wake_deadline().is_some());
+    rt.a11y_deactivate();
+    assert_eq!(rt.wake_deadline(), None, "deactivating a11y disarms deadline");
+}
+
+/// Hiding an armed covered window (so subsequent wakes route through `hidden_wake` rather than
+/// `covered_wake`) resets the covered screen-reader pacer immediately so `poll_wake_deadline`
+/// never spins on a stale covered deadline.
+#[test]
+fn hiding_an_armed_covered_window_disarms_screen_reader_deadline_without_spin() {
+    let mut rt = Runtime::new(Chat::default(), view, (200.0, 50.0), Env { system_dark: true, scale: 1.0 });
+    let start = crate::time::now();
+    rt.wall_start = Some(start);
+    rt.frame(0.0);
+    rt.a11y_activate("Chat");
+    rt.set_system_screen_reader(true);
+    assert!(rt.a11y_update().is_some());
+
+    rt.set_live_visible(false);
+    rt.update(|chat, _| chat.messages += 1);
+    covered_step(&mut rt);
+    let due = rt.wake_deadline().expect("dirty covered wake arms 1.0 s screen-reader deadline");
+
+    // Window becomes hidden and its due timer runs `hidden_wake` instead of `covered_wake`:
+    // the armed covered deadline must disarm immediately (no spin) without rebuilding the view.
+    let builds = BUILDS.get();
+    rt.wall_start = Some(start - Duration::from_secs_f64(due + 0.05));
+    let _ = rt.hidden_wake();
+    assert_eq!(BUILDS.get() - builds, 0, "hidden_wake does not build a hidden view");
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "hidden_wake disarms covered_a11y so hidden windows never spin on poll_wake_deadline"
+    );
+}
+
+/// `set_live_visible(true)` itself resets `covered_a11y`, so uncovering and immediately
+/// re-covering before any frame commit or accessibility sync cannot resurrect a stale deadline.
+#[test]
+fn uncover_then_immediate_recover_before_commit_does_not_resurrect_stale_deadline() {
+    let mut rt = Runtime::new(Chat::default(), view, (200.0, 50.0), Env { system_dark: true, scale: 1.0 });
+    let start = crate::time::now();
+    rt.wall_start = Some(start);
+    rt.frame(0.0);
+    rt.a11y_activate("Chat");
+    rt.set_system_screen_reader(true);
+    assert!(rt.a11y_update().is_some());
+
+    // Arm a covered deadline at t ~ 0.0 s -> due ~ 1.0 s.
+    rt.set_live_visible(false);
+    rt.update(|chat, _| chat.messages += 1);
+    covered_step(&mut rt);
+    let first_due = rt.wake_deadline().expect("dirty covered wake arms 1.0 s deadline");
+
+    // Uncover and immediately re-cover at t ~ 0.4 s WITHOUT drawing, committing, or running a11y_turn.
+    rt.wall_start = Some(start - Duration::from_millis(400));
+    rt.set_live_visible(true);
+    assert_eq!(rt.wake_deadline(), None, "set_live_visible(true) drops covered deadline at once");
+    rt.set_live_visible(false);
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "re-covering before commit must not resurrect the pre-uncover covered deadline"
+    );
+
+    // Next dirty covered wake at t ~ 0.4 s arms a fresh deadline ~1.0 s from now (> first_due).
+    covered_step(&mut rt);
+    let fresh_due = rt.wake_deadline().expect("new covered wake arms a fresh 1.0 s deadline");
+    assert!(
+        fresh_due > first_due + 0.3,
+        "re-armed deadline must count from re-cover (first_due={first_due}, fresh_due={fresh_due})"
+    );
+}

@@ -578,6 +578,11 @@ impl El {
         /// # let _ = pill;
         /// ```
         [vis_cold(flight_in_place)] matched_in_place() => true;
+        /// Start the destination's fill at `color` instead of transparent when this keyed element
+        /// is the source of [`Tx::launch`](crate::Tx::launch) or [`Tx::launch_gated`](crate::Tx::launch_gated).
+        /// The flight's spring takes it to the destination's own fill, including its alpha.
+        /// A fully transparent destination stays clear: its children may own the visible surface.
+        [vis_cold(launch_fill)] launch_fill(color: Color) => Some(color);
         /// When an animated commit changes this element's width (a side panel springing open
         /// beside a column of text), it and everything in it take the layout they land at in
         /// that frame, so text wraps once rather than on every frame of the travel, and the whole

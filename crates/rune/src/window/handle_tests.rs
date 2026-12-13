@@ -744,9 +744,18 @@ fn windows_destroyed_hwnd_guards_stay_wired() {
         .nth(1)
         .and_then(|s| s.split("pub(crate) fn native_window").next())
         .expect("locate WindowHandle::window");
+    let live_window_fn = handle_src
+        .split("pub(super) fn live_window(&self)")
+        .nth(1)
+        .and_then(|s| s.split("pub(crate) fn query_minimized").next())
+        .expect("locate NativeWindow::live_window");
     assert!(
-        window_fn.contains("crate::platform::win32::is_live_window"),
-        "WindowHandle::window must filter destroyed Win32 HWNDs via is_live_window",
+        window_fn.contains("self.native.live_window()"),
+        "WindowHandle::window must delegate to NativeWindow::live_window",
+    );
+    assert!(
+        live_window_fn.contains("crate::platform::win32::is_live_window"),
+        "NativeWindow::live_window must filter destroyed Win32 HWNDs via is_live_window",
     );
 
     let placement_src = std::fs::read_to_string(root.join("placement.rs")).expect("read placement.rs");

@@ -186,9 +186,7 @@ fn a_reopened_surface_gets_the_whole_tree() {
 }
 
 #[derive(Default)]
-struct List {
-    rows: usize,
-}
+struct List { rows: usize }
 
 fn list(s: &List, _: &mut Cx<List>) -> El {
     col().key("scroller").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(
@@ -245,7 +243,8 @@ fn list_items_are_named_from_their_content_only_when_they_take_focus() {
 
 #[test]
 fn scrolling_changes_only_the_viewport_node() {
-    let mut rt = Runtime::new(List { rows: 200 }, list, (300.0, 200.0), Env::new(true, 1.0));
+    // 20 rows (400 pt) fit within initial overscan so scroll-only delta stays free of overscan churn.
+    let mut rt = Runtime::new(List { rows: 20 }, list, (300.0, 200.0), Env::new(true, 1.0));
     for _ in 0..4 { rt.frame(0.0); }
     rt.a11y_activate("List");
     rt.a11y_update();

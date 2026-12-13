@@ -1,0 +1,1 @@
+- Internal: resolve remaining rustc and clippy warnings across `crates/rune/src/` (disjoint from `#6915`), including unused imports/muts/attributes/unsafe blocks, `A11yTree::sent_*` visibility, macOS `_dyld_get_image_header` FFI signature alignment, `dropping_copy_types`, clippy simplifications, and accurate cross-platform/test `#[cfg]` gating.

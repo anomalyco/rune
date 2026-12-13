@@ -692,9 +692,23 @@ fn rebased_accesskit_tree_keeps_distinct_one_pt_bounds_and_wide_transform_past_3
         .expect("scroller transform")
         .as_coeffs();
     assert_eq!(
-        feed_tf[5],
-        -(BASE_Y + 1.0),
-        "scroller transform must keep exact f64 -offset"
+        feed_tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, -(BASE_Y + 1.0)],
+        "scroller transform must be a pure translation with exact f64 -offset"
+    );
+    let rows_tf = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("rows"))
+        .expect("missing AccessKit rows container")
+        .1
+        .transform()
+        .expect("rows container transform")
+        .as_coeffs();
+    assert_eq!(
+        rows_tf,
+        [1.0, 0.0, 0.0, 1.0, 0.0, BASE_Y],
+        "rows container transform must be a pure translation with exact f64 BASE_Y origin"
     );
 
     let b1 = find_label("item-10001")
@@ -706,11 +720,20 @@ fn rebased_accesskit_tree_keeps_distinct_one_pt_bounds_and_wide_transform_past_3
     let b3 = find_label("item-10003")
         .bounds()
         .expect("item-10003 bounds");
-    assert_eq!(b1.y0, BASE_Y + 1.0);
-    assert_eq!(b2.y0, BASE_Y + 2.0);
-    assert_eq!(b3.y0, BASE_Y + 3.0);
+    assert_eq!((b1.y0, b2.y0, b3.y0), (1.0, 2.0, 3.0));
+    assert_eq!(rows_tf[5] + b1.y0, BASE_Y + 1.0);
+    assert_eq!(rows_tf[5] + b2.y0, BASE_Y + 2.0);
+    assert_eq!(rows_tf[5] + b3.y0, BASE_Y + 3.0);
     assert_eq!(b2.y0 - b1.y0, 1.0);
     assert_eq!(b3.y0 - b2.y0, 1.0);
+    assert_eq!(
+        (
+            feed_tf[5] + rows_tf[5] + b1.y0,
+            feed_tf[5] + rows_tf[5] + b2.y0,
+            feed_tf[5] + rows_tf[5] + b3.y0,
+        ),
+        (0.0, 1.0, 2.0),
+    );
 }
 
 #[test]

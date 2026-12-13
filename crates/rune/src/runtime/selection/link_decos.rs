@@ -94,7 +94,8 @@ impl LinkFx {
                         // Pill link: recolor its existing pill chip rect in place so its leading
                         // image/icon room and capsule radius stay intact.
                         if let Some(d) = out.iter_mut().find(|d| {
-                            d.rect[0] <= x0 + 1.5
+                            d.is_span_bg()
+                                && d.rect[0] <= x0 + 1.5
                                 && d.rect[0] + d.rect[2] >= x0 + w - 1.5
                                 && d.rect[1] < y1
                                 && y0 < d.rect[1] + d.rect[3]
@@ -105,7 +106,17 @@ impl LinkFx {
                         }
                     } else {
                         let pad = bg_pad * s;
-                        let rect = [x0 - pad, y0, w + 2.0 * pad, y1 - y0];
+                        let (pad_l, pad_r) = match l.as_ref() {
+                            Some(l) if pad > 0.0 => crate::text::wrapped_edge_pads(
+                                l,
+                                (a as usize).min(len),
+                                (b as usize).min(len),
+                                layout.is_rtl(),
+                                pad,
+                            ),
+                            _ => (pad, pad),
+                        };
+                        let rect = [x0 - pad_l, y0, w + pad_l + pad_r, y1 - y0];
                         if total_bg > 1 {
                             let idx = bg_index.get_or_insert_with(|| BgIndex::build(out, (y1 - y0).max(24.0 * s)));
                             idx.apply(out, rect, p, ring, has_rings, s, byte, line as u32);
@@ -131,7 +142,7 @@ impl LinkFx {
                         None => out.iter().position(|d| {
                             #[cfg(test)]
                             count_link_ul_out_visit();
-                            d.radius == 0.0
+                            d.is_line()
                                 && (d.rect[0] - x0).abs() < 1.5
                                 && (d.rect[2] - w).abs() < 1.5
                                 && (d.rect[1] - y).abs() < 1.5
@@ -141,7 +152,7 @@ impl LinkFx {
                         out[idx].color = c;
                     } else {
                         let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte, line_index: line as u32 });
+                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
                         if let Some(index) = ul_index.as_mut() {
                             index.insert(idx, &out[idx]);
                         }

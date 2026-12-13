@@ -121,6 +121,7 @@ pub(super) struct WaitingLaunch {
     from: [f32; 2],
     from_clip: Option<[f32; 4]>,
     source_rect: [f32; 4],
+    from_fill: Option<Color>,
     gate: Option<crate::Live<f32>>,
 }
 
@@ -156,6 +157,7 @@ enum LaunchEvent<'a> {
         from: [f32; 2],
         from_clip: Option<[f32; 4]>,
         source_rect: [f32; 4],
+        from_fill: Option<Color>,
         gate: Option<crate::Live<f32>>,
         tracing: bool,
     },
@@ -183,6 +185,7 @@ pub(super) enum LaunchEffect {
         from: [f32; 2],
         from_clip: Option<[f32; 4]>,
         source_rect: [f32; 4],
+        from_fill: Option<Color>,
         gate: Option<crate::Live<f32>>,
     },
 }
@@ -373,10 +376,11 @@ impl Launches {
         from: [f32; 2],
         from_clip: Option<[f32; 4]>,
         source_rect: [f32; 4],
+        from_fill: Option<Color>,
         gate: Option<crate::Live<f32>>,
         tracing: bool,
     ) {
-        self.step(LaunchEvent::Ask { source, target, from, from_clip, source_rect, gate, tracing });
+        self.step(LaunchEvent::Ask { source, target, from, from_clip, source_rect, from_fill, gate, tracing });
     }
 
     /// What this commit mounts, in the order they were asked for. Each launch waits for its
@@ -407,7 +411,7 @@ impl Launches {
     /// hands out, and whether any live gate released to `1.0`.
     fn step(&mut self, event: LaunchEvent) -> (Effects<LaunchEffect>, bool) {
         match event {
-            LaunchEvent::Ask { source, target, from, from_clip, source_rect, gate, tracing } => {
+            LaunchEvent::Ask { source, target, from, from_clip, source_rect, from_fill, gate, tracing } => {
                 if let Some(g) = &gate {
                     g.set(0.0);
                 }
@@ -422,6 +426,7 @@ impl Launches {
                         from,
                         from_clip,
                         source_rect,
+                        from_fill,
                         gate,
                     })),
                 });
@@ -439,6 +444,7 @@ impl Launches {
                             from: w.from,
                             from_clip: w.from_clip,
                             source_rect: w.source_rect,
+                            from_fill: w.from_fill,
                             gate: w.gate.clone(),
                         });
                     }

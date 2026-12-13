@@ -114,8 +114,10 @@ jpeg = ["rune-image/jpeg"]
 # Native GIF (still and animated) decoding (`image/gif`). Off on native targets, GIF bytes
 # resolve to `Image::error` naming `gif`. No effect on web, where the browser decodes GIF.
 gif = ["rune-image/gif"]
-# Native WebP (still and animated) decoding (`image/webp`). Off on native targets, WebP bytes
-# resolve to `Image::error` naming `webp`. No effect on web, where the browser decodes WebP.
+# WebP (still and animated) decoding and lossless encoding (`encode_webp_lossless`, `image/webp`).
+# Off on native targets, WebP decoding resolves to `Image::error` naming `webp`; off on any
+# target, `encode_webp_lossless` returns an `ImageError` naming `webp`. On web, the browser
+# decodes WebP regardless of this feature.
 webp = ["rune-image/webp"]
 # Native BMP decoding (`image/bmp`). Off on native targets, BMP bytes resolve to `Image::error`
 # naming `bmp`. No effect on web, where the browser decodes BMP.

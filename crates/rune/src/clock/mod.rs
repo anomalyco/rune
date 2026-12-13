@@ -204,12 +204,12 @@ pub(crate) const fn decode_android_clock_change(code: i32) -> Option<ClockChange
 }
 
 /// Coarse drift threshold (milliseconds) for browser foreground-resume wall-clock detection.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const WEB_CLOCK_DRIFT_THRESHOLD_MS: f64 = 2_000.0;
 
 /// Pure classifier for browser `visibilitychange` resume drift between `Date.now()` and
 /// `performance.now()` plus `Date.getTimezoneOffset()` changes.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_web_clock_drift(
     wall_delta_ms: f64,
     mono_delta_ms: f64,

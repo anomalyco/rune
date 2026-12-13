@@ -181,7 +181,7 @@ impl Worker {
                 clear_running_success && data.clear_failed_apply_if_succeeded(platform.version());
             if let Some((ver, digest, kind)) = failure
                 && !ver.is_empty()
-                && ver != platform.version()
+                && !data.is_failure_already_running(platform.version(), ver, digest)
             {
                 data.record_apply_failure(ver, digest, kind);
                 if kind == ApplyFailureKind::ReplacementCrashed
@@ -207,7 +207,10 @@ impl Worker {
             Err(err) => {
                 eprintln!("updater: failed to load/update persisted state: {err}");
                 let in_mem = failure
-                    .filter(|(v, _, _)| !v.is_empty() && *v != platform.version())
+                    .filter(|(v, d, _)| {
+                        !v.is_empty()
+                            && (*v != platform.version() || d.is_some_and(|s| !s.trim().is_empty()))
+                    })
                     .map(|(v, d, kind)| FailedApply {
                         version: v.to_owned(),
                         digest: d

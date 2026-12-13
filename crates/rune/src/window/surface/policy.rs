@@ -135,6 +135,72 @@ pub(crate) fn env_vsync_override() -> Option<bool> {
     parse_vsync_env(&raw)
 }
 
+/// Parses a `RUNE_WIN32_COMPOSITOR_CLOCK` value (`0`/`false`/`off`/`no` -> `Some(false)`,
+/// `1`/`true`/`on`/`yes` -> `Some(true)`, anything else -> `None`).
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub(crate) fn parse_compositor_clock_env(raw: &str) -> Option<bool> {
+    parse_vsync_env(raw)
+}
+
+/// Reads the opt-in Windows `RUNE_WIN32_COMPOSITOR_CLOCK` runtime override via
+/// [`rune_core::env::var`]. Defaults to `None` (off) on all platforms.
+pub(crate) fn env_win32_compositor_clock_override() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = rune_core::env::var("RUNE_WIN32_COMPOSITOR_CLOCK")?;
+        parse_compositor_clock_env(&raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Whether the current OS supports the Windows 11 `DCompositionWaitForCompositorClock` pacer.
+pub(crate) fn win32_compositor_clock_supported() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::win32::compositor_clock::is_supported()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Whether opt-in `RUNE_WIN32_COMPOSITOR_CLOCK=1` promotes default Windows 11 DX12 presentation
+/// (when `frame_latency >= 2` and `Mailbox` is advertised) from `AutoVsync` to `Mailbox`.
+#[inline]
+pub(crate) const fn win32_compositor_clock_default_mailbox(
+    env_compositor_clock: Option<bool>,
+    clock_supported: bool,
+    backend: wgpu::Backend,
+) -> bool {
+    matches!(env_compositor_clock, Some(true))
+        && clock_supported
+        && matches!(backend, wgpu::Backend::Dx12)
+}
+
+/// Whether a Windows DX12 surface configured with `present_mode` should engage the Win11
+/// compositor-clock pacer.
+///
+/// Engages when `backend == Dx12`, `present_mode == Mailbox`, `clock_supported == true`
+/// (Windows 11 build >= 22000 with `DCompositionWaitForCompositorClock`), and
+/// `RUNE_WIN32_COMPOSITOR_CLOCK` is not explicitly set to `0`/`false`/`off`/`no`.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+#[inline]
+pub(crate) const fn should_use_win32_compositor_pacer(
+    present_mode: wgpu::PresentMode,
+    backend: wgpu::Backend,
+    clock_supported: bool,
+    env_compositor_clock: Option<bool>,
+) -> bool {
+    matches!(present_mode, wgpu::PresentMode::Mailbox)
+        && matches!(backend, wgpu::Backend::Dx12)
+        && clock_supported
+        && !matches!(env_compositor_clock, Some(false))
+}
+
 /// Capability-safe resolution for an explicit [`wgpu::PresentMode`] request so
 /// `wgpu::Surface::configure` never panics on an unsupported mode.
 ///
@@ -187,6 +253,7 @@ fn default_vsync_present_mode(
     modes: &[wgpu::PresentMode],
     frame_callback_paced: bool,
     frame_latency: u32,
+    win32_compositor_clock_mailbox: bool,
 ) -> wgpu::PresentMode {
     if frame_callback_paced && frame_latency <= 1 {
         if modes.contains(&wgpu::PresentMode::Fifo) {
@@ -194,7 +261,10 @@ fn default_vsync_present_mode(
         } else {
             wgpu::PresentMode::AutoVsync
         }
-    } else if frame_callback_paced && modes.contains(&wgpu::PresentMode::Mailbox) {
+    } else if (frame_callback_paced
+        || (win32_compositor_clock_mailbox && frame_latency >= 2))
+        && modes.contains(&wgpu::PresentMode::Mailbox)
+    {
         wgpu::PresentMode::Mailbox
     } else {
         wgpu::PresentMode::AutoVsync
@@ -208,9 +278,54 @@ fn default_vsync_present_mode(
 /// 3. `requested_mode` (explicit builder `.present_mode(...)`; non-vsync modes ignored when
 ///    `!allow_no_vsync`)
 /// 4. `vsync` (builder `.vsync(bool)`; `false` honoured only when `allow_no_vsync`)
-///
-/// When all overrides are unset and `vsync` is `true`, preserves Rune's default hardware-vblank
-/// pacing unchanged.
+/// 5. `win32_compositor_clock_mailbox` (`RUNE_WIN32_COMPOSITOR_CLOCK=1` on Win11 DX12 when
+///    `frame_latency >= 2` and `Mailbox` is advertised)
+/// 6. Default `AutoVsync` (or Wayland frame-callback-paced `Mailbox`/`Fifo`)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_present_mode_with_compositor_clock(
+    modes: &[wgpu::PresentMode],
+    frame_callback_paced: bool,
+    vsync: bool,
+    requested_mode: Option<wgpu::PresentMode>,
+    env_present_mode: Option<wgpu::PresentMode>,
+    env_vsync: Option<bool>,
+    allow_no_vsync: bool,
+    frame_latency: u32,
+    win32_compositor_clock_mailbox: bool,
+) -> wgpu::PresentMode {
+    let win32_mailbox = allow_no_vsync && win32_compositor_clock_mailbox;
+    if allow_no_vsync {
+        if let Some(mode) = env_present_mode {
+            return resolve_explicit_present_mode(modes, mode);
+        }
+        if let Some(forced_vsync) = env_vsync {
+            return if !forced_vsync {
+                wgpu::PresentMode::AutoNoVsync
+            } else {
+                default_vsync_present_mode(modes, frame_callback_paced, frame_latency, false)
+            };
+        }
+    }
+    if let Some(mode) = requested_mode {
+        if allow_no_vsync || present_mode_implies_vsync(mode) {
+            return resolve_explicit_present_mode(modes, mode);
+        }
+        return default_vsync_present_mode(
+            modes,
+            frame_callback_paced,
+            frame_latency,
+            win32_mailbox,
+        );
+    }
+    if !vsync && allow_no_vsync {
+        wgpu::PresentMode::AutoNoVsync
+    } else {
+        default_vsync_present_mode(modes, frame_callback_paced, frame_latency, win32_mailbox)
+    }
+}
+
+/// Pure presentation-mode resolution with `win32_compositor_clock_mailbox == false`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_present_mode(
     modes: &[wgpu::PresentMode],
@@ -222,29 +337,17 @@ pub(crate) fn resolve_present_mode(
     allow_no_vsync: bool,
     frame_latency: u32,
 ) -> wgpu::PresentMode {
-    if allow_no_vsync {
-        if let Some(mode) = env_present_mode {
-            return resolve_explicit_present_mode(modes, mode);
-        }
-        if let Some(forced_vsync) = env_vsync {
-            return if !forced_vsync {
-                wgpu::PresentMode::AutoNoVsync
-            } else {
-                default_vsync_present_mode(modes, frame_callback_paced, frame_latency)
-            };
-        }
-    }
-    if let Some(mode) = requested_mode {
-        if allow_no_vsync || present_mode_implies_vsync(mode) {
-            return resolve_explicit_present_mode(modes, mode);
-        }
-        return default_vsync_present_mode(modes, frame_callback_paced, frame_latency);
-    }
-    if !vsync && allow_no_vsync {
-        wgpu::PresentMode::AutoNoVsync
-    } else {
-        default_vsync_present_mode(modes, frame_callback_paced, frame_latency)
-    }
+    resolve_present_mode_with_compositor_clock(
+        modes,
+        frame_callback_paced,
+        vsync,
+        requested_mode,
+        env_present_mode,
+        env_vsync,
+        allow_no_vsync,
+        frame_latency,
+        false,
+    )
 }
 
 /// Picks the swap-chain presentation mode from the surface's advertised `modes`, honouring an

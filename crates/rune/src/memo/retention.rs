@@ -372,19 +372,30 @@ impl MemoCache {
         if !self.ghost.is_empty() && self.ghost.contains(super::hash_of(&key)) {
             entry.promoted = true;
         }
-        if !procwatch::gauges_enabled() {
-            match key {
-                super::EntryKey::Named(id) => { self.entries.insert(id, entry); }
-                super::EntryKey::Digest(dk) => { self.digest_entries.insert(dk, entry); }
-            }
-            return;
-        }
-        let added = entry_cold_bytes(&entry);
-        let added_extra = entry.built.closure_extra_bytes;
+        let gauges_on = procwatch::gauges_enabled();
+        let (added, added_extra) = if gauges_on {
+            (entry_cold_bytes(&entry), entry.built.closure_extra_bytes)
+        } else {
+            (0, 0)
+        };
+        let new_built_id = entry.built.id;
         let prev = match key {
             super::EntryKey::Named(id) => self.entries.insert(id, entry),
             super::EntryKey::Digest(dk) => self.digest_entries.insert(dk, entry),
         };
+        if let Some(old) = prev.as_ref()
+            && old.built.id != new_built_id
+        {
+            let dead_id = old.built.id;
+            self.flattened.remove(&dead_id);
+            if !self.flattened_siblings.is_empty() {
+                self.flattened_siblings.retain(|k, _| k.built_id != dead_id);
+            }
+            self.parked.retain_built_ids(|id| id != dead_id);
+        }
+        if !gauges_on {
+            return;
+        }
         let mut live = self.gauges.live.bytes() as u64;
         let mut cold = self.gauges.cold.bytes() as u64;
         let mut live_c = self.gauges.live_closures;

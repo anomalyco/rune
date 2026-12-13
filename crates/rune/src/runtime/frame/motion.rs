@@ -101,14 +101,6 @@ impl RuntimeCore {
         self.motion.arm_loop_wake(due, at);
     }
 
-    /// Wakes for one frame at clock time `due` and draws nothing before it, as a delayed start
-    /// does: an instant scroll's hover hold asks for the frame it lets go on this way, so a
-    /// resting window draws no frame while the hold waits.
-    pub(in crate::runtime) fn wake_for_clock(&mut self, due: f64) {
-        let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
-        self.wake_for_motion(at);
-    }
-
     /// Wakes for the next frame of a tooltip fade on the independent runtime clock `due`, even
     /// when `time_scale == 0.0`, without inserting an unkeyed poll timer into `frame.wake_deadlines`.
     pub(in crate::runtime) fn wake_for_tooltip_fade(&mut self, due: f64) {

@@ -778,3 +778,128 @@ fn horizontal_tab_strip_reveal_clears_edge_fade_and_clamps_ends() {
     let over_r2 = rect(&rt, "t-tab2");
     assert!((over_r2[0] - over_r[0]).abs() <= 0.5, "oversized repeated reveal stays stable: first={over_r:?} second={over_r2:?}");
 }
+
+#[test]
+fn regular_tab_status_dot_scales_with_text_scale() {
+    fn view(scale: &f32, _: &mut rune::Cx<f32>) -> El {
+        let k = Kit::neutral(true).with_text_scale(*scale);
+        let strip = TabStrip::<f32>::new("strip", TabOrientation::Horizontal)
+            .viewport_width(Some(600.0))
+            .tabs([TabItem::new("attn", "Attention").status(Some(TabItemStatus::Attention))])
+            .build(&k);
+        col().size(600.0, 120.0).child(strip)
+    }
+
+    for (scale, expected_dot) in [(1.0_f32, 7.0_f32), (2.0_f32, 14.0_f32)] {
+        let mut rt = rune::Runtime::new(scale, view, (600.0, 120.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let els = rt.elements();
+        let mark = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("status-mark") && e.path.contains("/t-attn/"))
+            .unwrap_or_else(|| panic!("missing status-mark under t-attn at scale={scale}"));
+        let prefix = format!("{}/", mark.path);
+        let dot = els
+            .iter()
+            .find(|e| e.path.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing status dot under {} at scale={scale}", mark.path));
+        assert!(
+            (dot.rect[2] - expected_dot).abs() < 0.01 && (dot.rect[3] - expected_dot).abs() < 0.01,
+            "scale={scale}: expected {expected_dot}x{expected_dot} status dot, got {:?}",
+            dot.rect
+        );
+        assert!(
+            (dot.radius - expected_dot / 2.0).abs() < 0.01,
+            "scale={scale}: expected status dot radius {}, got {}",
+            expected_dot / 2.0,
+            dot.radius
+        );
+    }
+}
+
+#[test]
+fn icon_only_tab_badge_and_cutout_scale_with_text_scale() {
+    fn view(scale: &f32, _: &mut rune::Cx<f32>) -> El {
+        let k = Kit::neutral(true).with_text_scale(*scale);
+        let strip = TabStrip::<f32>::new("strip", TabOrientation::Horizontal)
+            .viewport_width(Some(600.0))
+            .tabs([TabItem::new("pin", "Pinned").pinned(true).status(Some(TabItemStatus::Attention))])
+            .build(&k);
+        col().size(600.0, 120.0).child(strip)
+    }
+
+    for (scale, expected_avatar, expected_badge, expected_inner, expected_outer) in [
+        (1.0_f32, 16.0_f32, 6.0_f32, 4.0_f32, 5.0_f32),
+        (2.0_f32, 32.0_f32, 12.0_f32, 8.0_f32, 10.0_f32),
+    ] {
+        let mut rt = rune::Runtime::new(scale, view, (600.0, 120.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let els = rt.elements();
+        let child = |key: &str| {
+            els.iter()
+                .find(|e| e.key.as_deref() == Some(key) && e.path.contains("/t-pin/"))
+                .unwrap_or_else(|| panic!("missing {key:?} under t-pin at scale={scale}"))
+        };
+        let avatar = child("avatar");
+        let mark = child("mark");
+        let badge = child("badge");
+
+        assert!(
+            (avatar.rect[2] - expected_avatar).abs() < 0.01 && (avatar.rect[3] - expected_avatar).abs() < 0.01,
+            "scale={scale}: expected {expected_avatar}x{expected_avatar} avatar, got {:?}",
+            avatar.rect
+        );
+        assert!(
+            (badge.rect[2] - expected_badge).abs() < 0.01 && (badge.rect[3] - expected_badge).abs() < 0.01,
+            "scale={scale}: expected {expected_badge}x{expected_badge} badge, got {:?}",
+            badge.rect
+        );
+        assert!(
+            (badge.radius - expected_badge / 2.0).abs() < 0.01,
+            "scale={scale}: expected badge radius {}, got {}",
+            expected_badge / 2.0,
+            badge.radius
+        );
+        let cx = badge.rect[0] + badge.rect[2] / 2.0 - avatar.rect[0];
+        let cy = badge.rect[1] + badge.rect[3] / 2.0 - avatar.rect[1];
+        assert!(
+            (cx - expected_avatar).abs() < 0.01 && cy.abs() < 0.01,
+            "scale={scale}: expected badge centered at ({expected_avatar}, 0.0) in avatar, got ({cx}, {cy})"
+        );
+
+        let cutout = rt
+            .instances
+            .iter()
+            .find(|i| {
+                i.params[1] == rune::render::KIND_LAYER
+                    && (i.rect[0] - mark.rect[0]).abs() < 0.5
+                    && (i.rect[1] - mark.rect[1]).abs() < 0.5
+                    && (i.rect[2] - mark.rect[2]).abs() < 0.5
+                    && (i.rect[3] - mark.rect[3]).abs() < 0.5
+                    && i.radii[2] > 0.0
+            })
+            .unwrap_or_else(|| panic!("missing cutout layer for icon-only tab mark at scale={scale}"));
+        assert!(
+            (cutout.radii[0] - (mark.rect[0] + expected_avatar)).abs() < 0.5
+                && (cutout.radii[1] - mark.rect[1]).abs() < 0.5,
+            "scale={scale}: expected cutout centered at ({}, {}), got ({}, {})",
+            mark.rect[0] + expected_avatar,
+            mark.rect[1],
+            cutout.radii[0],
+            cutout.radii[1]
+        );
+        assert!(
+            (cutout.radii[2] - expected_inner).abs() < 0.01
+                && (cutout.radii[3] - expected_outer).abs() < 0.01,
+            "scale={scale}: expected cutout radii ({expected_inner}, {expected_outer}), got ({}, {})",
+            cutout.radii[2],
+            cutout.radii[3]
+        );
+    }
+}

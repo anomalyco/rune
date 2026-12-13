@@ -396,9 +396,19 @@ fn active_scroll_pacing_flushes_queued_follow_up_announcement_immediately() {
     rt.touch(1, TouchPhase::Moved, 150.0, 110.0, 0.016);
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_scroll_active());
-    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t0)
+            .is_none(),
+        "entering active scroll defers geometry-only sync without Frame-0 stall"
+    );
+    assert_eq!(
+        throttle,
+        ThrottleState::Defer {
+            cap_due: t0 + super::throttle::MOTION_MAX_DEFER
+        }
+    );
 
-    // Queue Assertive + Polite in one frame during cooldown.
+    // Queue Assertive + Polite in one frame during active scroll deferral.
     assert!(!rt.update_if(|_, tx| {
         tx.announce("Network lost", LiveRegion::Assertive);
         tx.announce("Retrying", LiveRegion::Polite);

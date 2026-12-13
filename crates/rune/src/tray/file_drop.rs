@@ -60,7 +60,7 @@ pub(super) fn parse_local_file_url(raw: &str) -> Option<PathBuf> {
     }
     let raw_path = &rest[slash..];
     let path_end = raw_path.find(['?', '#']).unwrap_or(raw_path.len());
-    let bytes = raw_path[..path_end].as_bytes();
+    let bytes = &raw_path.as_bytes()[..path_end];
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

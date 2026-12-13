@@ -283,9 +283,6 @@ fn poll_and_stash_gpu_times(host: &mut Host, mode: TimerPollMode) {
     }
 }
 
-/// Releases any lazily allocated GPU timestamp ring on idle event-loop turns as soon as perf
-/// observation turns off (for example when the monitor closes or freezes without another GPU draw).
-#[inline]
 /// Syncs macOS `present_log` observation state and drains any completed `PresentedTime`
 /// samples on idle, quiet, or skipped turns so the last frame before rest is never stranded.
 #[inline]

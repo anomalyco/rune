@@ -157,6 +157,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()
+        && !l.compositor_forces_whole_present()
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
         // SAFETY: only names the rectangles the next present changed.
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
@@ -310,7 +311,10 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(target_os = "linux")]
     crate::window::linux::handover::handed(l, gpu, readback);
     #[cfg(target_os = "windows")]
-    l.native.slot.presented_surface(l.surface.as_ref());
+    {
+        l.native.slot.presented_surface(l.surface.as_ref());
+        l.native.compositor_pace.note_presented(crate::time::now());
+    }
     #[cfg(target_os = "windows")]
     if (host.frame_presented.wanted()
         || host.app.rt().has_pending_after_presented()

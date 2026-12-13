@@ -16,7 +16,7 @@ pub(crate) const MIN_ICON_PX: u32 = 24;
 /// Maximum rasterized icon side in device pixels.
 pub(crate) const MAX_ICON_PX: u32 = 256;
 /// UIKit `UIImageRenderingModeAlwaysTemplate` (`2`) so monochrome icons adopt the HUD's tint.
-#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) const UI_IMAGE_RENDERING_MODE_ALWAYS_TEMPLATE: isize = 2;
 
 /// Sanitizes a UIKit display scale factor for Large Content Viewer icon rasterization,

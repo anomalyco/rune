@@ -14,6 +14,7 @@ const _: fn() = || {
 
 impl Renderer {
     /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn from_warm(warm: WarmRenderer) -> Renderer {
         super::ensure_host_services();
         Renderer {

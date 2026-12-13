@@ -304,28 +304,63 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         frame::Turn::Draw => if !overlay.prewarm { overlay.core.backoff_step(crate::window::BackoffEvent::Lapsed); },
     }
-    // The swap chain still holds a frame the compositor hasn't shown: this one draws when it
-    // has room, built from what changed by then (`slot`). A lost GPU never signals its waitable
-    // object, so clear any wait and let `acquire` drop the dead surface.
+    let urgent = overlay.app.rt_mut().take_urgent_frame();
+    // Win11 compositor-clock pacing gates 1 present per vblank tick BEFORE checking `slot`
+    // so skipped wakes never touch the swap-chain semaphore, while `slot` bounds GPU queue depth.
+    // A lost GPU never signals its waitable object, so clear any wait and let `acquire` drop it.
     #[cfg(target_os = "windows")]
-    if overlay.core.slot_wake.is_some() && let Some(live) = overlay.core.surface.live_mut() {
+    let (win32_quiet_ok, win32_quiet_deferred) = if let Some(live) = overlay.core.surface.live_mut() {
         if overlay.core.gpu.as_ref().is_some_and(|gpu| gpu.is_lost()) {
+            live.compositor_pace.stop();
             live.slot.reset();
-        } else if live.slot.take_surface(&live.surface) == Take::Later {
-            // The registered wait asks for this frame (`WakeEvent::FrameSlot`): not a miss,
-            // and no timer of its own to turn the loop with (`waits_for_slot`).
-            return Gate::Skip;
+            (true, false)
+        } else {
+            if urgent && !overlay.prewarm {
+                live.compositor_pace.admit_once();
+            }
+            let gate_now = crate::time::now();
+            let usable = live.compositor_pace.is_enabled_and_usable();
+            let quiet_deferred = timer
+                && !overlay.prewarm
+                && overlay.core.quiet.presented().is_some()
+                && live.compositor_pace.defers_start(gate_now);
+            if !overlay.prewarm && !quiet_deferred && usable {
+                let hz = live
+                    .backing
+                    .window()
+                    .and_then(|w| w.current_monitor())
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| mhz as f64 / 1000.0);
+                let adm = live.compositor_pace.claim_frame(false, gate_now, hz);
+                if matches!(
+                    adm,
+                    rune_present::pacing::compositor_clock::CompositorAdmission::Wait(skip)
+                        if skip != rune_present::pacing::compositor_clock::CompositorSkip::Fallback
+                ) {
+                    return Gate::Skip;
+                }
+            }
+            if overlay.core.slot_wake.is_some()
+                && live.slot.take_surface(&live.surface) == Take::Later
+            {
+                live.compositor_pace.unclaim_frame();
+                // The registered wait asks for this frame (`WakeEvent::FrameSlot`): not a miss,
+                // and no timer of its own to turn the loop with (`waits_for_slot`).
+                return Gate::Skip;
+            }
+            (!usable || quiet_deferred, quiet_deferred)
         }
-    }
+    } else {
+        (true, false)
+    };
     #[cfg(target_os = "macos")]
     { overlay.presume = !overlay.prewarm && overlay.core.prime.presumes(); }
-    let urgent = overlay.app.rt_mut().take_urgent_frame();
     let (Some(live), Some(renderer)) = (overlay.core.surface.live_mut(), overlay.core.renderer.as_ref()) else {
         return Gate::Skip;
     };
     #[cfg(target_os = "macos")]
     if urgent && !overlay.prewarm && let Some(pacing) = live.pacing.as_mut() { pacing.admit_once(); }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = urgent;
     // Only a timer woke the resting overlay: build the frame first, and take neither a
     // drawable nor a display tick when it draws what's on screen. The link, stopped, would
@@ -339,6 +374,8 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             && crate::window::is_wide_color_config(&live.config));
     #[cfg(target_os = "macos")]
     let quiet = quiet && live.pacing.as_ref().is_none_or(|p| p.defers_start(crate::time::now()));
+    #[cfg(target_os = "windows")]
+    let quiet = quiet && win32_quiet_ok;
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let quiet = quiet && !live.materials.native();
     if quiet {
@@ -358,7 +395,22 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         overlay.target = target;
         overlay.paced = live.pacing.as_ref().is_some_and(|p| p.paced());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if win32_quiet_deferred && live.compositor_pace.is_enabled_and_usable() {
+            let hz = live
+                .backing
+                .window()
+                .and_then(|w| w.current_monitor())
+                .and_then(|m| m.refresh_rate_millihertz())
+                .map(|mhz| mhz as f64 / 1000.0);
+            live.compositor_pace
+                .begin_unpaced_or_resize_frame(crate::time::now(), hz);
+        }
+        live.settle();
+        overlay.paced = live.compositor_pace.paced();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         live.settle();
         overlay.paced = false;
@@ -429,7 +481,11 @@ fn is_unchanged(overlay: &mut OverlayFrame<'_>, info: &StepInfo) -> bool {
         let now = overlay.now.unwrap_or_else(crate::time::now);
         live.pacing.as_ref().map(|p| p.tick_after(now))
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let next_tick = live
+        .compositor_pace
+        .next_tick(overlay.now.unwrap_or_else(crate::time::now));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let next_tick = None;
     presented.unchanged_core(overlay.app.rt(), &live.config, info.animating, next_tick)
 }
@@ -438,7 +494,17 @@ fn is_unchanged(overlay: &mut OverlayFrame<'_>, info: &StepInfo) -> bool {
 #[inline]
 fn on_unchanged(overlay: &mut OverlayFrame<'_>, _info: &StepInfo) {
     overlay.app.rt_mut().restore_unchanged_upload_prefix();
+    #[cfg(target_os = "windows")]
+    if let Some(live) = overlay.core.surface.live_mut() {
+        live.compositor_pace.unclaim_frame();
+    }
     overlay.more = overlay.core.unchanged_frame(overlay.app);
+    #[cfg(target_os = "windows")]
+    if !overlay.more
+        && let Some(live) = overlay.core.surface.live_mut()
+    {
+        live.compositor_pace.coast_immediate();
+    }
 }
 
 
@@ -455,7 +521,22 @@ fn on_quiet_will_draw(overlay: &mut OverlayFrame<'_>) {
             live.settle();
             overlay.paced = live.pacing.as_ref().is_some_and(|p| p.paced());
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            if live.compositor_pace.is_enabled_and_usable() {
+                let hz = live
+                    .backing
+                    .window()
+                    .and_then(|w| w.current_monitor())
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| mhz as f64 / 1000.0);
+                live.compositor_pace
+                    .begin_unpaced_or_resize_frame(crate::time::now(), hz);
+            }
+            live.settle();
+            overlay.paced = live.compositor_pace.paced();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             live.settle();
             overlay.paced = false;

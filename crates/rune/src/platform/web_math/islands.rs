@@ -145,7 +145,7 @@ pub(crate) struct SharedIslandDefaults {
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) web_automation: bool,
     pub(crate) keep_awake: bool,
-    pub(crate) cpu_first: crate::CpuFirst,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) cpu_first: crate::CpuFirst,
 }
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
@@ -157,8 +157,8 @@ pub(crate) struct SharedIslandRuntime<S: 'static> {
     on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
-    on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
-    on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     hooks: Option<RuntimeHooks<S>>,
     shared: Option<Arc<Shared<S>>>,
     defaults: SharedIslandDefaults,
@@ -632,12 +632,13 @@ impl<S: 'static> SharedIslandRuntime<S> {
         let hook = self.on_quit_request?;
         Some(self.in_turn_scope(|rt| rt.run_on_quit_request_unscoped(hook, reason)))
     }
-    pub(crate) fn with_on_rest(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_rest = f; self }
-    pub(crate) fn with_on_active_trim(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_active_trim = f; self }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn with_on_rest(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_rest = f; self }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn with_on_active_trim(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_active_trim = f; self }
     pub(crate) fn with_redraw_key(mut self, f: Option<RedrawKey<S>>) -> Self { self.redraw_key = f; self }
-    pub(crate) fn run_on_rest(&mut self) -> bool { self.on_rest.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_rest` hook", f))) }
-    pub(crate) fn run_on_active_trim(&mut self) -> bool { self.on_active_trim.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_active_trim` hook", f))) }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn run_on_rest(&mut self) -> bool { self.on_rest.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_rest` hook", f))) }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn run_on_active_trim(&mut self) -> bool { self.on_active_trim.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_active_trim` hook", f))) }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn run_update_if_hook(&mut self, name: &'static str, f: fn(&mut S, &mut Tx) -> bool) -> bool {
         let mut mutated = false;
         let stale = {
@@ -783,9 +784,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn save_dev_state(&mut self) -> Option<Vec<u8>> {
         self.dev_state.as_ref()?;
-        if self.state.try_borrow_mut().is_none() {
-            return None;
-        }
+        self.state.try_borrow_mut()?;
         self.in_turn_scope(|rt| {
             let state = rt.state.try_borrow_mut()?;
             rt.dev_state.as_ref().map(|ds| ds.save(&*state))

@@ -32,7 +32,7 @@ pub(super) struct HostWaker {
     app_woken: WakeGate,
     pub(super) waker: Waker,
     live_proxy: EventLoopProxy<WakeEvent>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_proxy: EventLoopProxy<WakeEvent>,
 }
 
@@ -57,7 +57,7 @@ impl HostWaker {
         let _ = standard_menus;
         native_handle.bind(proxy.clone(), slot, extract_startup_token);
         let live_proxy = proxy.clone();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let frame_proxy = proxy.clone();
         let app_woken = WakeGate::new();
         let waker = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
@@ -65,7 +65,7 @@ impl HostWaker {
             app_woken,
             waker,
             live_proxy,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_proxy,
         };
         (prepared, native_handle, slot, gpu_pool, wayland)
@@ -393,7 +393,7 @@ impl Host {
                 app_woken,
                 waker,
                 live_proxy,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 frame_proxy,
             },
             shared,
@@ -715,7 +715,7 @@ impl Host {
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             #[cfg(target_os = "macos")]
             present_log,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
         }
     }

@@ -206,6 +206,8 @@ pub struct VisualRare {
     pub(crate) flight_fit: FlightFit,
     /// `El::matched_in_place`: a matched flight stays in its destination's paint order and layers.
     pub(crate) flight_in_place: bool,
+    /// Initial destination fill for launches from this keyed source.
+    pub(crate) launch_fill: Option<Color>,
     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
     pub(crate) hold_landing: bool,
     pub(crate) row_face: Option<&'static str>,
@@ -462,6 +464,7 @@ impl Empty for VisualRare {
         instant_motion: false,
         flight_fit: FlightFit::Cover,
         flight_in_place: false,
+        launch_fill: None,
         hold_landing: false,
         row_face: None,
         press_color: None,

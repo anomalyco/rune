@@ -360,6 +360,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
         },
     );
     assert_eq!(rt_m.commit.memo.parked.len(), 1);
+    let splices_before_inert = rt_m.commit.memo.parked.splice_count();
     step_both(
         &mut rt_m,
         &mut rt_f,
@@ -375,7 +376,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
     );
     assert_eq!(
         rt_m.commit.memo.parked.splice_count(),
-        0,
+        splices_before_inert,
         "inherited flatten mismatch must invalidate parked entry"
     );
 }

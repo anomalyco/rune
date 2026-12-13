@@ -571,13 +571,13 @@ impl<S: 'static> TypedPage<S> {
             && let Some(on_rest) = self.on_rest
         {
             invoked_hook = true;
-            stale |= rt.update_if(|s, tx| on_rest(s, tx));
+            stale |= rt.update_if(on_rest);
         }
         if action.invoke_memory_warning()
             && let Some(on_memory_warning) = self.on_memory_warning
         {
             invoked_hook = true;
-            stale |= rt.update_if(|s, tx| on_memory_warning(s, tx));
+            stale |= rt.update_if(on_memory_warning);
         }
         if invoked_hook {
             #[cfg(target_os = "android")]
@@ -602,6 +602,7 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {

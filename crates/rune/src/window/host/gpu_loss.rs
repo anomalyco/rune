@@ -373,6 +373,9 @@ impl Host {
             }
             w.native.slot.reset();
             w.native.dxgi_present.reset();
+            if let Some((gpu, _)) = self.gpu.as_ref() {
+                w.configure_compositor_pace(gpu.backend());
+            }
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]

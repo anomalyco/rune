@@ -1,7 +1,12 @@
 //! Tests for `Runtime::text_offset_at`, `Tx::text_offset_at`, and `Cx::field_selection_rects`.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
+use rune::text::{
+    CaretSide, CaretStop, FontConfig, LineEnd, MeasuredLine, MeasuredText,
+    TextMeasureRequest, TextMeasurer, TextSystem, VisualCluster,
+};
 use rune::{
     Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime, ScrollSpec, TextEdit, TextStyle,
     Transition, col, el, memo, text, text_input,
@@ -465,4 +470,216 @@ fn field_selection_rects_threshold_memo_invalidation_and_unrelated_field_isolati
     rt.key(KeyEvent { key: Key::Right, mods: Mods { shift: true, ..Mods::default() } });
     rt.frame(1.0 / 60.0);
     assert_eq!(MEMO_BUILDS.with_borrow(|n| *n), builds_on_b, "unrelated field b selection change must not rebuild memo watching a");
+}
+
+struct FixedGridMeasurer {
+    cell_w: f32,
+    line_h: f32,
+}
+
+impl TextMeasurer for FixedGridMeasurer {
+    fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+        let s = req.display;
+        let mut x = 0.0f32;
+        let mut clusters = Vec::new();
+        let mut carets = vec![CaretStop { byte: 0, side: CaretSide::Downstream, x: 0.0 }];
+        for (start, ch) in s.char_indices() {
+            let end = start + ch.len_utf8();
+            clusters.push(VisualCluster { bytes: start..end, x: x..(x + self.cell_w) });
+            x += self.cell_w;
+            carets.push(CaretStop { byte: end, side: CaretSide::Downstream, x });
+        }
+        Some(MeasuredText {
+            lines: vec![MeasuredLine {
+                bytes: 0..s.len(),
+                end: LineEnd::EndOfText,
+                top: 0.0,
+                height: self.line_h,
+                baseline: self.line_h * 0.8,
+                advance: x,
+                full_advance: x,
+                clusters,
+                carets,
+            }],
+        })
+    }
+}
+
+fn grid_text_system() -> TextSystem {
+    TextSystem::with_config(
+        FontConfig::new()
+            .system_fonts(false)
+            .measurer(Rc::new(FixedGridMeasurer { cell_w: 10.0, line_h: 20.0 })),
+    )
+}
+
+#[test]
+fn text_offset_at_ime_preedit_never_returns_mid_utf8_offset() {
+    struct S {
+        edit: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().w_full().h_full().child(
+            text_input(&s.edit, style)
+                .key("field")
+                .w(200.0)
+                .h(20.0)
+                .on_edit(|s: &mut S| &mut s.edit),
+        )
+    }
+
+    let mut edit = TextEdit::new("aéz");
+    edit.focused = true;
+    edit.set_caret(1);
+    let mut rt = Runtime::with_text(S { edit }, view, (240.0, 80.0), Env::new(true, 1.0), grid_text_system());
+    rt.frame(0.0);
+    rt.ime(Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.edit.preedit().map(|(p, _)| p), Some("x"));
+
+    let r = elem(&rt, "field").rect;
+    let y = r[1] + 10.0;
+    let cols = [0.0f32, 10.0, 20.0, 30.0, 40.0, 50.0];
+    let expected = [0usize, 1, 1, 3, 4, 4];
+    let got: Vec<usize> = cols
+        .iter()
+        .map(|&dx| {
+            let off = rt.text_offset_at("field", r[0] + dx, y).expect("offset during preedit");
+            assert!(
+                rt.state.edit.text.is_char_boundary(off),
+                "mid-UTF-8 model offset {off} at dx={dx}"
+            );
+            assert_eq!(rt.state.edit.text[..off].len(), off);
+            off
+        })
+        .collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn text_offset_at_and_tx_ime_preedit_replacing_multibyte_selection_and_transforms() {
+    // 1. Multi-byte preedit ("かん") replacing a non-empty multi-byte selection ("é" at 1..3 in "aéz").
+    {
+        struct S {
+            edit: TextEdit,
+            tx_offsets: Vec<Option<usize>>,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let style = TextStyle::new(14.0, 400.0).lh(20.0);
+            col().w_full().h_full().child(
+                text_input(&s.edit, style)
+                    .key("field")
+                    .w(200.0)
+                    .h(20.0)
+                    .on_edit(|s: &mut S| &mut s.edit),
+            )
+        }
+
+        let mut edit = TextEdit::new("aéz");
+        edit.focused = true;
+        edit.set_selection(1, 3);
+        let mut rt = Runtime::with_text(
+            S { edit, tx_offsets: Vec::new() },
+            view,
+            (240.0, 80.0),
+            Env::new(true, 1.0),
+            grid_text_system(),
+        );
+        rt.frame(0.0);
+        rt.ime(Ime::Preedit("かん".into(), Some((6, 6)), Vec::new()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.edit.preedit().map(|(p, _)| p), Some("かん"));
+
+        let r = elem(&rt, "field").rect;
+        let y = r[1] + 10.0;
+        let cols = [0.0f32, 10.0, 20.0, 30.0, 40.0, 50.0];
+        let expected = [0usize, 1, 3, 3, 4, 4];
+        let got: Vec<usize> = cols
+            .iter()
+            .map(|&dx| {
+                let off = rt.text_offset_at("field", r[0] + dx, y).expect("offset during selection preedit");
+                assert!(rt.state.edit.text.is_char_boundary(off), "non-boundary {off} at dx={dx}");
+                assert_eq!(rt.state.edit.text[..off].len(), off);
+                off
+            })
+            .collect();
+        assert_eq!(got, expected);
+
+        rt.update(|_, tx| {
+            for &dx in &cols {
+                tx.text_offset_at("field", r[0] + dx, y, |s: &mut S, at, _| {
+                    s.tx_offsets.push(at);
+                });
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.tx_offsets,
+            expected.into_iter().map(Some).collect::<Vec<_>>()
+        );
+    }
+
+    // 2. Multi-byte preedit ("かん") replacing "é" (3..5) alongside active conceal + replace_range.
+    {
+        struct S {
+            edit: TextEdit,
+            tx_offsets: Vec<Option<usize>>,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let style = TextStyle::new(14.0, 400.0).lh(20.0);
+            col().w_full().h_full().child(
+                text_input(&s.edit, style)
+                    .key("field")
+                    .w(200.0)
+                    .h(20.0)
+                    .conceal([0..2, 6..8])
+                    .replace_range(8..10, "→")
+                    .on_edit(|s: &mut S| &mut s.edit),
+            )
+        }
+
+        let mut edit = TextEdit::new("**aéz**->end");
+        edit.focused = true;
+        edit.set_selection(3, 5);
+        let mut rt = Runtime::with_text(
+            S { edit, tx_offsets: Vec::new() },
+            view,
+            (240.0, 80.0),
+            Env::new(true, 1.0),
+            grid_text_system(),
+        );
+        rt.frame(0.0);
+        rt.ime(Ime::Preedit("かん".into(), Some((6, 6)), Vec::new()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.edit.preedit().map(|(p, _)| p), Some("かん"));
+
+        let r = elem(&rt, "field").rect;
+        let y = r[1] + 10.0;
+        let cols = [0.0f32, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0];
+        let expected = [2usize, 3, 5, 5, 8, 10, 11, 12, 13, 13];
+        let got: Vec<usize> = cols
+            .iter()
+            .map(|&dx| {
+                let off = rt.text_offset_at("field", r[0] + dx, y).expect("offset with preedit and transforms");
+                assert!(rt.state.edit.text.is_char_boundary(off), "non-boundary {off} at dx={dx}");
+                assert_eq!(rt.state.edit.text[..off].len(), off);
+                off
+            })
+            .collect();
+        assert_eq!(got, expected);
+
+        rt.update(|_, tx| {
+            for &dx in &cols {
+                tx.text_offset_at("field", r[0] + dx, y, |s: &mut S, at, _| {
+                    s.tx_offsets.push(at);
+                });
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.tx_offsets,
+            expected.into_iter().map(Some).collect::<Vec<_>>()
+        );
+    }
 }

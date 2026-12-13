@@ -175,7 +175,7 @@ impl ShadowRow {
 fn shadow_row_for(y: f32, py: f32, half: [f32; 2], sigma: f32, radii: [f32; 4]) -> ShadowRow {
     let corner = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
     let (lo, hi) = (y - half[1], y + half[1]);
-    if lo > hi || !lo.is_finite() || !hi.is_finite() || !(sigma > 0.0) || !sigma.is_finite() {
+    if lo > hi || !lo.is_finite() || !hi.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
         return ShadowRow {
             y,
             py,

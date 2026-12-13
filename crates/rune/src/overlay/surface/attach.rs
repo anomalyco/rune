@@ -433,6 +433,20 @@ impl OverlayCore {
             native_views: crate::native_view::windows::NativeViews::default(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             handover,
+            #[cfg(target_os = "windows")]
+            compositor_pace: {
+                let hz = backing
+                    .window()
+                    .and_then(|w| w.current_monitor())
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| mhz as f64 / 1000.0);
+                crate::window::CompositorPace::for_surface(
+                    self.frame_wake.clone(),
+                    config.present_mode,
+                    gpu.backend(),
+                    hz,
+                )
+            },
             // A new swap chain holds none of ours, and its waitable object is its own.
             #[cfg(target_os = "windows")]
             slot: self.slot_wake.clone().map_or_else(Slot::default, Slot::with_wake),

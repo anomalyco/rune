@@ -224,10 +224,7 @@ impl RuntimeCore {
         /// non-secure `target` so delivery re-verifies target identity and non-secure eligibility.
         #[cfg(any(target_os = "android", test))]
         pub(crate) fn commit_content_paste(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content.untrusted(), PasteTarget::CommitContent(target));
-        pub(crate) fn read_result(id: u64, content: crate::ClipboardContent) => Action::ClipboardRead(id, content);
-        pub(crate) fn primary_read_result(id: u64, text: Option<String>) => Action::PrimarySelectionRead(id, text);
-        pub(crate) fn formats_result(id: u64, formats: Vec<String>) => Action::ClipboardFormats(id, formats);
-        pub(crate) fn format_read_result(id: u64, data: Option<Vec<u8>>) => Action::ClipboardFormatRead(id, data);
+
         /// Queues a `Tx::open_url_then` callback with what came of its open.
         pub(crate) fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
     }
@@ -261,6 +258,122 @@ impl RuntimeCore {
             return false;
         }
         self.copy_image_result(id, result.map_err(Into::into))
+    }
+
+    fn is_clipboard_read_untaken(&self, id: u64) -> bool {
+        self.edit
+            .clipboard_read_requests
+            .iter()
+            .any(|req| req.id == id)
+    }
+
+    /// Queues a `Tx::read_clipboard` / `Tx::read_clipboard_erased` callback with its reply,
+    /// marking it queued so unknown, wrong-kind, untaken, or duplicate `id`s are safe no-ops and
+    /// return `false`.
+    pub(crate) fn read_result(&mut self, id: u64, content: crate::ClipboardContent) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::ClipboardRead(id, content));
+        true
+    }
+
+    /// Queues a `Tx::read_primary_selection` / `Tx::read_primary_selection_erased` callback with
+    /// its reply, marking it queued so unknown, wrong-kind, untaken, or duplicate `id`s are safe
+    /// no-ops and return `false`.
+    pub(crate) fn primary_read_result(&mut self, id: u64, text: Option<String>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_primary_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::PrimarySelectionRead(id, text));
+        true
+    }
+
+    /// Queues a `Tx::clipboard_formats` / `Tx::clipboard_formats_erased` callback with its
+    /// reply, marking it queued so unknown, wrong-kind, untaken, or duplicate `id`s are safe
+    /// no-ops and return `false`.
+    pub(crate) fn formats_result(&mut self, id: u64, formats: Vec<String>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_formats_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::ClipboardFormats(id, formats));
+        true
+    }
+
+    /// Queues a `Tx::read_clipboard_format` or `Tx::read_primary_selection_format` (and their
+    /// `*_erased` variants) callback with its reply, marking it queued so unknown, wrong-kind,
+    /// untaken, or duplicate `id`s are safe no-ops and return `false`.
+    pub(crate) fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
+        true
+    }
+
+    /// Resolves a drained `ClipboardReadKind::Content` request, sanitising any HTML via
+    /// [`ClipboardContent::untrusted`](crate::ClipboardContent::untrusted).
+    pub(crate) fn complete_clipboard_read(
+        &mut self,
+        id: u64,
+        content: crate::ClipboardContent,
+    ) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_read_queued(id) {
+            return false;
+        }
+        self.frame
+            .queue
+            .push(Action::ClipboardRead(id, content.untrusted()));
+        true
+    }
+
+    /// Resolves a drained `ClipboardReadKind::Formats` request.
+    pub(crate) fn complete_clipboard_formats(&mut self, id: u64, formats: Vec<String>) -> bool {
+        self.formats_result(id, formats)
+    }
+
+    /// Resolves a drained `ClipboardReadKind::Format` or
+    /// `ClipboardReadKind::PrimarySelectionFormat` request.
+    pub(crate) fn complete_clipboard_format_read(
+        &mut self,
+        id: u64,
+        data: Option<Vec<u8>>,
+    ) -> bool {
+        self.format_read_result(id, data)
+    }
+
+    /// Resolves a drained `ClipboardReadKind::PrimarySelection` request.
+    pub(crate) fn complete_primary_selection_read(
+        &mut self,
+        id: u64,
+        text: Option<String>,
+    ) -> bool {
+        self.primary_read_result(id, text)
+    }
+
+    /// Resolves any drained [`ClipboardReadRequest`](crate::ClipboardReadRequest) by `id` with
+    /// its empty/unavailable value (`ClipboardContent::default()`, `Vec::new()`, or `None`).
+    pub(crate) fn complete_clipboard_read_empty(&mut self, id: u64) -> bool {
+        if self.is_clipboard_read_untaken(id) {
+            return false;
+        }
+        if self.edit.mark_clipboard_read_queued(id) {
+            self.frame
+                .queue
+                .push(Action::ClipboardRead(id, crate::ClipboardContent::default()));
+            true
+        } else if self.edit.mark_clipboard_formats_read_queued(id) {
+            self.frame.queue.push(Action::ClipboardFormats(id, Vec::new()));
+            true
+        } else if self.edit.mark_primary_read_queued(id) {
+            self.frame.queue.push(Action::PrimarySelectionRead(id, None));
+            true
+        } else if self.edit.mark_clipboard_format_read_queued(id) {
+            self.frame.queue.push(Action::ClipboardFormatRead(id, None));
+            true
+        } else {
+            false
+        }
     }
 
     pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
@@ -449,8 +562,8 @@ impl RuntimeCore {
     }
 
     /// Whether host-focus preservation (and Tab boundary exit) is active on this runtime.
+    #[cfg(test)]
     #[inline]
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn preserve_host_focus(&self) -> bool {
         self.kbd.preserve_host_focus
     }
