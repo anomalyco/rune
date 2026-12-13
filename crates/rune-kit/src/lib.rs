@@ -20,6 +20,7 @@ mod tests {
         assert_eq!(TypeId::of::<super::ButtonSkin>(), TypeId::of::<rune_kit_core::ButtonSkin>());
         assert_eq!(TypeId::of::<super::CodeEditor>(), TypeId::of::<rune_kit_core::CodeEditor>());
         assert_eq!(TypeId::of::<super::SortableHitPolicy>(), TypeId::of::<rune_kit_core::SortableHitPolicy>());
+        assert_eq!(TypeId::of::<super::MasterDetail>(), TypeId::of::<rune_kit_core::MasterDetail>());
         let themed: &'static super::Kit = rune_theme_opencode::kit(true);
         let skin = super::ButtonSkin::for_variant(themed, super::ButtonVariant::Contrast);
         let _btn = super::Button::new("Save").skin(skin).build(themed);

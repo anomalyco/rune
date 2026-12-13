@@ -4,23 +4,22 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Curve, Direction, Easing, El, Transition, col, el, row};
+use rune::{Curve, Direction, Easing, El, LayoutHandler, StateAccess, Transition, col, el, memo, row};
 use rune_headless::split_drag::DragDirection;
 
 use super::pane::{PaneMotion, PaneState, Peek, SidebarPeek};
 use super::toolbar::{Toolbar, toolbar_height};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
+mod narrow;
 mod page;
 mod slot;
+use narrow::{NarrowToggleCtx, available_main_width, resolve_effective_panes, shell_width_slot};
 pub use page::Page;
-use slot::{Contents, Dock, dock, pane};
-
-type Apply = Box<dyn FnOnce(El) -> El>;
-type GripBind = Box<dyn FnOnce(El, GripStep) -> El>;
-/// Delayed hover on an element: opens a peek on rest, or holds a peek open across its surfaces
-/// (the raised pane, the raised toggle, and the margin strip beside them).
-type Hover = Rc<dyn Fn(El, Duration, Duration, PeekHover) -> El>;
+use slot::{
+    Contents, Dock, ErasedPaneAccess, NarrowResizeCfg, bind_peek_hover, bind_shell_clears,
+    bind_sidebar_toggle, dock, erase_access,
+};
 
 #[derive(Clone, Copy)]
 enum PeekHover {
@@ -43,11 +42,8 @@ const DEFAULT_INSPECTOR_GRIP_LABEL: &str = "Resize inspector";
 
 struct Pane {
     state: PaneState,
+    access: ErasedPaneAccess,
     content: El,
-    grip: GripBind,
-    toggle: Option<Apply>,
-    clear: Option<Apply>,
-    hover: Option<Hover>,
 }
 
 /// Where the sidebar's toggle button sits and how it looks:
@@ -186,6 +182,7 @@ pub struct SplitView {
     grip_step: [f32; 2],
     sidebar_grip_label: Option<String>,
     inspector_grip_label: Option<String>,
+    main_min_width: Option<f32>,
 }
 
 impl SplitView {
@@ -209,17 +206,18 @@ impl SplitView {
             grip_step: [GRIP_STEP, GRIP_COARSE_STEP],
             sidebar_grip_label: None,
             inspector_grip_label: None,
+            main_min_width: None,
         }
     }
     /// The leading pane. `access` finds its state in the app's; the grip and the toggle button
     /// write to it. `content` is usually a built `Sidebar`.
     pub fn sidebar<S: 'static>(mut self, state: &PaneState, access: impl for<'a> Fn(&'a mut S) -> &'a mut PaneState + 'static, content: El) -> Self {
-        self.sidebar = Some(pane(*state, Rc::new(access), content, true, true));
+        self.sidebar = Some(Pane { state: *state, access: erase_access(access), content });
         self
     }
     /// The trailing pane, resized from its leading edge.
     pub fn inspector<S: 'static>(mut self, state: &PaneState, access: impl for<'a> Fn(&'a mut S) -> &'a mut PaneState + 'static, content: El) -> Self {
-        self.inspector = Some(pane(*state, Rc::new(access), content, false, false));
+        self.inspector = Some(Pane { state: *state, access: erase_access(access), content });
         self
     }
     /// The band above the main pane (and the inspector). Without one the band is empty and
@@ -336,6 +334,20 @@ impl SplitView {
         self.inspector_grip_label = (!inspector.trim().is_empty()).then_some(inspector);
         self
     }
+    /// Minimum width in points to reserve for the main pane before side panes step aside.
+    ///
+    /// When the shell is narrower than the docked panes plus `points`, `SplitView`
+    /// non-destructively suppresses the inspector first and then the sidebar while preserving each
+    /// [`PaneState::is_open`], so widening the viewport restores suppressed panes automatically.
+    ///
+    /// While narrow, pressing the sidebar toggle opens a floating peek overlay if
+    /// [`Self::sidebar_peek`] is configured, or docks the sidebar and collapses the inspector
+    /// otherwise; dragging a resize grip wider follows the same rule. Non-finite or non-positive
+    /// values disable automatic suppression.
+    pub fn main_min_width(mut self, points: f32) -> Self {
+        self.main_min_width = (points.is_finite() && points > 0.0).then_some(points);
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
@@ -343,10 +355,26 @@ impl SplitView {
         let side = k.icon_button_metrics(t.size).size;
         let frame = self.frame.unwrap_or(if self.flat { 0.0 } else { DEFAULT_FRAME_INSET });
         let top = if self.in_panel { frame } else { 0.0 };
-        let sidebar_state = self.sidebar.as_ref().map(|p| p.state);
-        let sidebar_open = sidebar_state.is_some_and(|s| s.is_open());
-        let inspector_state = self.inspector.as_ref().map(|p| p.state);
-        let inspector_open = inspector_state.is_some_and(|s| s.is_open());
+        let sb_pair = self.sidebar.as_ref().map(|p| (p.state, Rc::clone(&p.access)));
+        let in_pair = self.inspector.as_ref().map(|p| (p.state, Rc::clone(&p.access)));
+        let sidebar_state = sb_pair.as_ref().map(|(s, _)| *s);
+        let inspector_state = in_pair.as_ref().map(|(s, _)| *s);
+        let main_min = self.main_min_width;
+        let shell_w_slot = main_min.map(|_| shell_width_slot());
+        let sb_input = sidebar_state.map(|s| (s.is_open(), s.width(), s.is_narrow_docked() || s.is_resizing()));
+        let in_input = inspector_state.map(|s| (s.is_open(), s.width(), s.is_resizing()));
+        let effective = if let (Some(min_main), Some(w_slot)) = (main_min, shell_w_slot.as_ref()) {
+            let w_slot = Rc::clone(w_slot);
+            memo::layout_with("shell", move |r| {
+                w_slot.borrow_mut().0 = r[2];
+                resolve_effective_panes(Some(r[2]), Some(min_main), frame, sb_input, in_input)
+            })
+            .unwrap_or_else(|| resolve_effective_panes(None, Some(min_main), frame, sb_input, in_input))
+        } else {
+            resolve_effective_panes(None, None, frame, sb_input, in_input)
+        };
+        let sidebar_open = effective.sidebar_open;
+        let inspector_open = effective.inspector_open;
         let spring = self.motion.spring_for(k, sidebar_state.or(inspector_state).map_or(0.0, |s| s.width()));
         let lights = if self.inset > 0.0 { self.inset + t.past_lights } else { t.edge };
         let toggle = self.show_toggle && self.sidebar.is_some();
@@ -364,17 +392,12 @@ impl SplitView {
 
         let mut overlay = None;
         let mut zones = Vec::new();
-        let mut clears = Vec::new();
-        let sidebar = self.sidebar.map(|mut p| {
+        let sidebar = self.sidebar.map(|p| {
             let s = p.state;
-            let open = s.is_open();
-            let shown = peek.is_some() && s.is_peeking();
-            let floating = peek.is_some() && s.peek_phase() != Peek::None;
-            if let Some(c) = p.clear.take() {
-                clears.push(c);
-            }
-            let hover = p.hover.take();
-            if let Some(tg) = p.toggle.take().filter(|_| toggle) {
+            let open = sidebar_open;
+            let shown = peek.is_some() && !open && s.is_peeking();
+            let floating = peek.is_some() && s.peek_phase_for(open) != Peek::None;
+            if toggle {
                 let label = if open {
                     t.hide_label.unwrap_or(DEFAULT_HIDE_SIDEBAR)
                 } else {
@@ -396,14 +419,26 @@ impl SplitView {
                     button = button.child(dot.absolute(side - 5.0, -2.0).opacity(if open { 0.0 } else { 1.0 }).opacity_motion(fade));
                 }
                 let x = if open && t.in_header { s.width() - self.padding[1] - side } else { lights };
-                let mut b = tg(button).key("sidebar-toggle").absolute(x, top + (toolbar_height(k) - side) / 2.0).motion(spring);
-                if let (Some(pk), Some(h)) = (peek, &hover)
+                let toggle_ctx = NarrowToggleCtx {
+                    sidebar: Rc::clone(&p.access),
+                    inspector: in_pair.as_ref().map(|(_, a)| Rc::clone(a)),
+                    shell_w: shell_w_slot.clone(),
+                    main_min,
+                    frame,
+                    has_peek: peek.is_some(),
+                    sidebar_effective_open: open,
+                };
+                let mut b = bind_sidebar_toggle(button, toggle_ctx)
+                    .key("sidebar-toggle")
+                    .absolute(x, top + (toolbar_height(k) - side) / 2.0)
+                    .motion(spring);
+                if let Some(pk) = peek
                     && !open
                 {
                     b = if shown {
-                        h(b, Duration::ZERO, pk.grace, PeekHover::Hold(PaneState::PEEK_TOGGLE))
+                        bind_peek_hover(b, Rc::clone(&p.access), Duration::ZERO, pk.grace, PeekHover::Hold(PaneState::PEEK_TOGGLE))
                     } else {
-                        h(b, pk.toggle_delay, Duration::ZERO, PeekHover::Open(PaneState::PEEK_TOGGLE))
+                        bind_peek_hover(b, Rc::clone(&p.access), pk.toggle_delay, Duration::ZERO, PeekHover::Open(PaneState::PEEK_TOGGLE))
                     };
                 }
                 if floating {
@@ -411,18 +446,32 @@ impl SplitView {
                 }
                 overlay = Some(b);
             }
-            let mut pane_hold = None;
-            if let (Some(pk), Some(h)) = (peek, &hover) {
+            let mut pane_hold: Option<Box<dyn FnOnce(El) -> El>> = None;
+            if let Some(pk) = peek {
                 let instant = Transition::none();
                 if shown {
                     let hold = el().key("sidebar-peek-hold").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(s.width() + pk.margin);
-                    zones.push(h(hold.transition(instant), Duration::ZERO, pk.grace, PeekHover::Hold(PaneState::PEEK_HOLD)));
-                    let h = h.clone();
-                    pane_hold = Some(Box::new(move |e: El| h(e, Duration::ZERO, pk.grace, PeekHover::Hold(PaneState::PEEK_PANE))) as Apply);
+                    zones.push(bind_peek_hover(
+                        hold.transition(instant),
+                        Rc::clone(&p.access),
+                        Duration::ZERO,
+                        pk.grace,
+                        PeekHover::Hold(PaneState::PEEK_HOLD),
+                    ));
+                    let pane_acc = Rc::clone(&p.access);
+                    pane_hold = Some(Box::new(move |e: El| {
+                        bind_peek_hover(e, pane_acc, Duration::ZERO, pk.grace, PeekHover::Hold(PaneState::PEEK_PANE))
+                    }));
                 } else if !open && !s.is_resizing() {
                     let below = pk.below.unwrap_or(top + toolbar_height(k));
                     let edge = el().key("sidebar-peek-edge").pin(Some(0.0), Some(below), None, Some(0.0)).w(frame + pk.edge);
-                    zones.push(h(edge.transition(instant), pk.edge_delay, Duration::ZERO, PeekHover::Open(0)));
+                    zones.push(bind_peek_hover(
+                        edge.transition(instant),
+                        Rc::clone(&p.access),
+                        pk.edge_delay,
+                        Duration::ZERO,
+                        PeekHover::Open(0),
+                    ));
                 }
             }
             // The title bar row clears the traffic lights, and the toggle wherever it floats
@@ -445,7 +494,20 @@ impl SplitView {
             if toggle && t.in_header {
                 band = band.child(el().key("sidebar-spacer").grow(1.0).a11y_hidden()).child(el().key("sidebar-toggle-slot").w(side).ml(8.0).a11y_hidden());
             }
-            let content = Contents { pad: self.padding, slide: peek.is_some(), peek, band: Some(band), hold: pane_hold };
+            let content = Contents {
+                pad: self.padding,
+                slide: peek.is_some(),
+                peek,
+                band: Some(band),
+                hold: pane_hold,
+                effective_open: open,
+                narrow: NarrowResizeCfg {
+                    other: in_pair.as_ref().map(|(_, a)| Rc::clone(a)),
+                    shell_w: shell_w_slot.clone(),
+                    main_min,
+                    frame,
+                },
+            };
             dock(&d, "sidebar-pane", p, true, content)
         });
         let has_toolbar = self.toolbar.is_some();
@@ -483,11 +545,21 @@ impl SplitView {
             card = card.radius(k.radius.lg).border(1.0, c.border_muted).clip_rounded(k.radius.lg);
         }
         let mut below = row().key("main-row").w_full().grow(1.0).min_h(0.0).motion(spring).child(card);
-        if let Some(mut p) = self.inspector {
-            if let Some(c) = p.clear.take() {
-                clears.push(c);
-            }
-            let content = Contents { pad: [0.0; 2], slide: false, peek: None, band: None, hold: None };
+        if let Some(p) = self.inspector {
+            let content = Contents {
+                pad: [0.0; 2],
+                slide: false,
+                peek: None,
+                band: None,
+                hold: None,
+                effective_open: inspector_open,
+                narrow: NarrowResizeCfg {
+                    other: sb_pair.as_ref().map(|(_, a)| Rc::clone(a)),
+                    shell_w: shell_w_slot.clone(),
+                    main_min,
+                    frame,
+                },
+            };
             below = below.child(dock(&d, "inspector-pane", p, false, content));
         }
         let strip = self.in_panel.then(|| el().key("titlebar-strip").w_full().h(frame).window_drag());
@@ -500,10 +572,25 @@ impl SplitView {
         if let Some(o) = overlay {
             root = root.child(o);
         }
-        for clear in clears {
-            root = clear(root);
+        if let (Some(min_main), Some(w_slot)) = (main_min, shell_w_slot) {
+            let sb_clear = sb_pair.as_ref().map(|(_, a)| Rc::clone(a));
+            root = root.on_layout_handler(LayoutHandler::from_erased(
+                move |s: StateAccess<'_>, rect: [f32; 4], tx| {
+                    w_slot.borrow_mut().0 = rect[2];
+                    if let Some(sb_acc) = &sb_clear {
+                        let sb = sb_acc(s);
+                        if sb.is_open()
+                            && (sb.is_narrow_docked() || sb.is_peeking())
+                            && available_main_width(rect[2], frame, true, sb.width(), false, 0.0) >= min_main
+                        {
+                            sb.clear_narrow_overrides();
+                        }
+                    }
+                    tx.live_only();
+                },
+            ));
         }
-        root
+        bind_shell_clears(root, sb_pair, in_pair)
     }
 }
 

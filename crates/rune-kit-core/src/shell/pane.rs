@@ -35,6 +35,7 @@ pub struct PaneState {
 struct GripDrag {
     state: SplitDragState,
     open: bool,
+    collapsed_other: bool,
 }
 
 /// Where a closed sidebar's peek stands. Kept after it ends, so the view knows which way the
@@ -52,10 +53,15 @@ pub(super) enum Peek {
 }
 
 /// Open (`from_peek` when it docked from a peek, and so still floats over the content until it
-/// closes), or closed with its peek resting, shown, or sliding away.
+/// closes; `narrow_peek` and `narrow_dock` when `SplitView::main_min_width` suppresses the pane),
+/// or closed with its peek resting, shown, or sliding away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dock {
-    Open { from_peek: bool },
+    Open {
+        from_peek: bool,
+        narrow_peek: ClosedPeek,
+        narrow_dock: bool,
+    },
     Closed(ClosedPeek),
 }
 
@@ -81,7 +87,14 @@ impl PaneState {
 
     /// An open pane `width` points wide, which double-clicking its edge also returns to.
     pub fn new(width: f32) -> PaneState {
-        let mut p = PaneState { width, dock: Dock::Open { from_peek: false }, min: Self::MIN, max: Self::MAX, grip: Grip::Idle, asked: [width; 2] };
+        let mut p = PaneState {
+            width,
+            dock: Dock::Open { from_peek: false, narrow_peek: ClosedPeek::Rest, narrow_dock: false },
+            min: Self::MIN,
+            max: Self::MAX,
+            grip: Grip::Idle,
+            asked: [width; 2],
+        };
         p.clamp();
         p
     }
@@ -145,7 +158,11 @@ impl PaneState {
     /// Opening a peeking sidebar docks it where it floats; closing ends any peek.
     pub fn set_open(&mut self, open: bool) {
         self.dock = match (self.dock, open) {
-            (Dock::Closed(peek), true) => Dock::Open { from_peek: matches!(peek, ClosedPeek::Shown(_)) },
+            (Dock::Closed(peek), true) => Dock::Open {
+                from_peek: matches!(peek, ClosedPeek::Shown(_)),
+                narrow_peek: ClosedPeek::Rest,
+                narrow_dock: false,
+            },
             (Dock::Open { .. }, false) => Dock::Closed(ClosedPeek::Rest),
             (dock, _) => dock,
         };
@@ -154,16 +171,22 @@ impl PaneState {
         self.set_open(!self.is_open());
     }
 
-    /// Whether the closed sidebar floats over the content (a `SplitView` with
-    /// [`SidebarPeek`]).
+    /// Whether the sidebar currently floats over the content (a `SplitView` with
+    /// [`SidebarPeek`], either while closed or while suppressed by `SplitView::main_min_width`).
     pub fn is_peeking(&self) -> bool {
-        matches!(self.dock, Dock::Closed(ClosedPeek::Shown(_)))
+        matches!(
+            self.dock,
+            Dock::Closed(ClosedPeek::Shown(_))
+                | Dock::Open { narrow_peek: ClosedPeek::Shown(_), .. }
+        )
     }
     /// Slides a peeking sidebar away (Escape, say). Leaving it with the pointer, or the window
     /// losing focus, ends a peek too.
     pub fn end_peek(&mut self) {
-        if self.is_peeking() {
-            self.dock = Dock::Closed(ClosedPeek::Left);
+        match &mut self.dock {
+            Dock::Closed(p @ ClosedPeek::Shown(_)) => *p = ClosedPeek::Left,
+            Dock::Open { narrow_peek: p @ ClosedPeek::Shown(_), .. } => *p = ClosedPeek::Left,
+            _ => {}
         }
     }
     /// Shows the closed sidebar as a peek, over the content.
@@ -175,27 +198,76 @@ impl PaneState {
             self.dock = Dock::Closed(ClosedPeek::Shown(zone));
         }
     }
+    /// Shows the sidebar as a peek overlay, including when `is_open()` is preserved while
+    /// suppressed by `SplitView::main_min_width`.
+    pub(super) fn peek_suppressed_from(&mut self, zone: u8) {
+        match &mut self.dock {
+            Dock::Closed(p) => *p = ClosedPeek::Shown(zone),
+            Dock::Open { narrow_peek, narrow_dock, .. } => {
+                *narrow_dock = false;
+                *narrow_peek = ClosedPeek::Shown(zone);
+            }
+        }
+    }
     /// Updates whether `zone` holds the pointer while peeking. Returns true when the last held
     /// zone left and the peek ended.
     pub(super) fn peek_hover(&mut self, zone: u8, inside: bool) -> bool {
-        let Dock::Closed(ClosedPeek::Shown(mask)) = &mut self.dock else { return false };
+        let (mask, is_open) = match &mut self.dock {
+            Dock::Closed(ClosedPeek::Shown(mask)) => (mask, false),
+            Dock::Open { narrow_peek: ClosedPeek::Shown(mask), .. } => (mask, true),
+            _ => return false,
+        };
         if inside {
             *mask |= zone;
             return false;
         }
         *mask &= !zone;
         if *mask == 0 {
-            self.dock = Dock::Closed(ClosedPeek::Left);
+            if is_open {
+                if let Dock::Open { narrow_peek, .. } = &mut self.dock {
+                    *narrow_peek = ClosedPeek::Left;
+                }
+            } else {
+                self.dock = Dock::Closed(ClosedPeek::Left);
+            }
             return true;
         }
         false
     }
+    /// Resolved peek phase for the pane's current `effective_open` layout state.
+    pub(super) fn peek_phase_for(&self, effective_open: bool) -> Peek {
+        match (effective_open, self.dock) {
+            (true, Dock::Open { from_peek: true, .. }) => Peek::Docked,
+            (true, _) => Peek::None,
+            (false, Dock::Closed(ClosedPeek::Shown(_)))
+            | (false, Dock::Open { narrow_peek: ClosedPeek::Shown(_), .. }) => Peek::Shown,
+            (false, Dock::Closed(ClosedPeek::Left))
+            | (false, Dock::Open { narrow_peek: ClosedPeek::Left, .. }) => Peek::Left,
+            (false, _) => Peek::None,
+        }
+    }
+    #[cfg(test)]
     pub(super) fn peek_phase(&self) -> Peek {
-        match self.dock {
-            Dock::Open { from_peek: true } => Peek::Docked,
-            Dock::Open { from_peek: false } | Dock::Closed(ClosedPeek::Rest) => Peek::None,
-            Dock::Closed(ClosedPeek::Shown(_)) => Peek::Shown,
-            Dock::Closed(ClosedPeek::Left) => Peek::Left,
+        self.peek_phase_for(self.is_open())
+    }
+    /// Whether the user explicitly docked the sidebar while `SplitView::main_min_width` would
+    /// otherwise suppress it.
+    pub(super) fn is_narrow_docked(&self) -> bool {
+        matches!(self.dock, Dock::Open { narrow_dock: true, .. })
+    }
+    /// Docks the sidebar while narrow (used when toggling open without `SidebarPeek`).
+    pub(super) fn force_narrow_dock(&mut self) {
+        self.dock = Dock::Open {
+            from_peek: false,
+            narrow_peek: ClosedPeek::Rest,
+            narrow_dock: true,
+        };
+    }
+    /// Clears transient narrow-mode overrides once the viewport is wide enough to dock naturally.
+    pub(super) fn clear_narrow_overrides(&mut self) {
+        if let Dock::Open { narrow_peek, narrow_dock, .. } = &mut self.dock {
+            *narrow_peek = ClosedPeek::Rest;
+            *narrow_dock = false;
         }
     }
     /// Back to the width it was made with (double-clicking its edge).
@@ -220,7 +292,14 @@ impl PaneState {
         let mut state = SplitDragState::Idle;
         // Allow live values down to 0.0 so dragging below `min * 0.5` still triggers collapse.
         let _ = split_drag::step(&mut state, SplitDragEvent::press(0.0, self.width, 0.0, self.max), &SplitDragConfig::points());
-        self.grip.press(GripDrag { state, open: self.is_open() }, Some(at));
+        self.grip.press(GripDrag { state, open: self.is_open(), collapsed_other: false }, Some(at));
+    }
+    /// Records that this active grip drag auto-collapsed the opposite side pane so cancelling the
+    /// drag restores it.
+    pub(super) fn note_collapsed_other(&mut self) {
+        if let Grip::Held { data, .. } = &mut self.grip {
+            data.collapsed_other = true;
+        }
     }
     /// The drag on its edge moved to `at` with axis travel `dx` along `direction`.
     /// Returns true when the pane's visible state (`width` or `dock`) changed.
@@ -235,16 +314,19 @@ impl PaneState {
         }
         (self.width, self.dock) != before
     }
-    /// The drag on its edge ended; a cancelled one puts the pane back as it was.
-    pub(super) fn release_grip(&mut self, cancelled: bool) {
+    /// The drag on its edge ended; a cancelled one puts the pane back as it was. Returns `true`
+    /// when a cancelled drag had auto-collapsed the opposite pane and the caller should reopen it.
+    pub(super) fn release_grip(&mut self, cancelled: bool) -> bool {
         if let Some(mut held) = self.grip.release() {
             let event = if cancelled { SplitDragEvent::Cancel } else { SplitDragEvent::Release };
             let effects = split_drag::step(&mut held.state, event, &SplitDragConfig::points());
             if let Some(SplitDragEffect::Cancel { restore, .. }) = effects.effect {
                 self.set_width(restore);
                 self.set_open(held.open);
+                return held.collapsed_other;
             }
         }
+        false
     }
     /// The pointer moved to `at`: a drag that never hears it lost its release, and the pane
     /// stays where the drag left it. Returns true when a held grip was released.
@@ -568,5 +650,30 @@ mod tests {
         assert!(p.is_open() && p.width() == 160.0);
         p.release_grip(true);
         assert_eq!(p.width(), 240.0);
+    }
+
+    #[test]
+    fn suppressed_peek_and_narrow_dock_preserve_is_open() {
+        let mut p = PaneState::new(260.0);
+        assert!(p.is_open() && !p.is_peeking() && !p.is_narrow_docked());
+
+        // Peeking while suppressed keeps is_open() intact.
+        p.peek_suppressed_from(PaneState::PEEK_TOGGLE);
+        assert!(p.is_open());
+        assert!(p.is_peeking());
+        assert_eq!(p.peek_phase_for(false), Peek::Shown);
+        assert_eq!(p.peek_phase_for(true), Peek::None);
+
+        // Leaving the last hover zone ends the narrow peek without closing the pane.
+        assert!(p.peek_hover(PaneState::PEEK_TOGGLE, false));
+        assert!(p.is_open() && !p.is_peeking());
+        assert_eq!(p.peek_phase_for(false), Peek::Left);
+
+        // Force-docking while narrow sets narrow_dock and keeps is_open(); widening clears it.
+        p.force_narrow_dock();
+        assert!(p.is_open() && p.is_narrow_docked() && !p.is_peeking());
+        p.clear_narrow_overrides();
+        assert!(p.is_open() && !p.is_narrow_docked() && !p.is_peeking());
+        assert_eq!(p.peek_phase_for(false), Peek::None);
     }
 }
