@@ -74,7 +74,8 @@ impl RuntimeCore {
             {
                 return false;
             }
-            let can_lazy_arm = bridge.contents.len() == 1
+            let can_lazy_arm = !self.has_continuous_pose_blocker()
+                && bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && (self.viewport_allows_lazy_pose_arm(
                     viewport_id,
@@ -172,7 +173,9 @@ impl RuntimeCore {
         viewport_id: NodeId,
         target_y: Option<f64>,
     ) {
-        if !self.viewport_allows_passthrough_pose_prearm(viewport_id, target_y) {
+        if self.has_continuous_pose_blocker()
+            || !self.viewport_allows_passthrough_pose_prearm(viewport_id, target_y)
+        {
             return;
         }
         let Some(bridge) = self.paint.present.as_deref_mut() else {
@@ -322,8 +325,7 @@ impl RuntimeCore {
         if (self.motion.anim_sources() & !AnimSource::SCROLL) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.motion.rewind().is_some()
-            || !self.scroll.requests.is_empty()
+        if !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active()
             || self.autoscroll_cursor().is_some()
             || matches!(
@@ -639,7 +641,7 @@ impl RuntimeCore {
     /// Returns `true` when a persistent per-frame blocker is active that would immediately reject
     /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
     #[inline]
-    fn has_continuous_pose_blocker(&self) -> bool {
+    pub(crate) fn has_continuous_pose_blocker(&self) -> bool {
         self.reduced_motion
             || self.settled
             || self.time_scale <= 0.0
@@ -650,9 +652,11 @@ impl RuntimeCore {
             || !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_masks.is_empty()
+            || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.paint.layer_drop_shadows.is_empty()
             || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
+            || self.has_post_composite_overlays()
     }
 
     /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
