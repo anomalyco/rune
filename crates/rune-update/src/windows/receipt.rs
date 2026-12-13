@@ -127,16 +127,20 @@ pub fn clear_stage_if_dir(root: &Path, store: &dyn UpdateStore, only_if_dir: &st
     let Some(_lock) = acquire_stage_lock(root) else {
         return;
     };
-    if let Ok(mut data) = store.load()
-        && let Some(val) = data.staged_bundle.as_ref()
-        && let Ok(rel) = Release::deserialize(val)
-        && rel
-            .staged_dir_name(root)
-            .is_some_and(|dir| dir.eq_ignore_ascii_case(only_if_dir))
-    {
-        data.staged_bundle = None;
-        store.save(&data).ok();
-    }
+    store
+        .modify(&mut |data| {
+            let matches = data
+                .staged_bundle
+                .as_ref()
+                .and_then(|val| Release::deserialize(val).ok())
+                .and_then(|rel| rel.staged_dir_name(root))
+                .is_some_and(|dir| dir.eq_ignore_ascii_case(only_if_dir));
+            if matches {
+                data.staged_bundle = None;
+            }
+            matches
+        })
+        .ok();
     #[cfg(feature = "win-install")]
     crate::win_install::ready::clear_stage_receipt_unlocked(root, Some(only_if_dir));
 }
@@ -148,15 +152,16 @@ pub fn clear_stage(root: &Path, store: &dyn UpdateStore) {
         return;
     };
     let mut prev_dir: Option<String> = None;
-    if let Ok(mut data) = store.load() {
-        prev_dir = data
-            .staged_bundle
-            .as_ref()
-            .and_then(|v| Release::deserialize(v).ok())
-            .and_then(|r| r.staged_dir_name(root));
-        data.staged_bundle = None;
-        store.save(&data).ok();
-    }
+    store
+        .modify(&mut |data| {
+            prev_dir = data
+                .staged_bundle
+                .as_ref()
+                .and_then(|v| Release::deserialize(v).ok())
+                .and_then(|r| r.staged_dir_name(root));
+            data.staged_bundle.take().is_some()
+        })
+        .ok();
     #[cfg(feature = "win-install")]
     if let Some(dir) = prev_dir.as_deref() {
         crate::win_install::ready::clear_stage_receipt_unlocked(root, Some(dir));
@@ -189,13 +194,12 @@ pub fn stage(
         .map_err(|e| format!("could not serialize staged receipt: {e}"))?;
     let _lock = acquire_stage_lock(root)
         .ok_or_else(|| format!("could not acquire stage lock for {}", root.display()))?;
-    let mut data = store
-        .load()
-        .map_err(|e| format!("could not load updater store: {e}"))?;
-    data.staged_bundle = Some(value);
     store
-        .save(&data)
-        .map_err(|e| format!("could not save updater store: {e}"))?;
+        .modify(&mut |data| {
+            data.staged_bundle = Some(value.clone());
+            true
+        })
+        .map_err(|e| format!("could not update updater store: {e}"))?;
     #[cfg(feature = "win-install")]
     if let Some(dir_name) = dir.as_deref() {
         crate::win_install::ready::write_stage_receipt_unlocked(root, dir_name, version);
@@ -405,6 +409,7 @@ fn read_apply_failure_raw(
     updates: &Path,
     running_version: &str,
     installed_version: Option<&str>,
+    remove_files: bool,
 ) -> Option<ApplyFailure> {
     let candidates = [
         updates.join(APPLY_ERROR_FILE),
@@ -413,7 +418,9 @@ fn read_apply_failure_raw(
     let mut parsed: Option<ApplyFailure> = None;
     for path in &candidates {
         if let Ok(raw) = std::fs::read(path) {
-            std::fs::remove_file(path).ok();
+            if remove_files {
+                std::fs::remove_file(path).ok();
+            }
             if parsed.is_none()
                 && let Ok(f) = serde_json::from_slice::<ApplyFailure>(&raw)
             {
@@ -423,6 +430,7 @@ fn read_apply_failure_raw(
     }
     let f = parsed?;
     if f.version == running_version || installed_version == Some(f.version.as_str()) {
+        clear_apply_failure(updates);
         return None;
     }
     super::log(&format!(
@@ -430,6 +438,36 @@ fn read_apply_failure_raw(
         f.version, f.error
     ));
     Some(f)
+}
+
+fn format_failure_info(
+    f: ApplyFailure,
+    hooks: Option<&dyn crate::hooks::UpdateHooks>,
+) -> crate::platform::LastApplyFailure {
+    let clean = default_plain_error(&f.error);
+    let detail = format!("Failed to install update {}: {clean}", f.version);
+    let message = match hooks {
+        Some(h) => h.format_error(&detail),
+        None => detail,
+    };
+    crate::platform::LastApplyFailure {
+        version: f.version,
+        digest: f.digest.filter(|d| !d.is_empty()),
+        kind: f.kind,
+        message,
+    }
+}
+
+/// Non-destructively peeks a pending helper apply failure from `apply-error.json` or legacy
+/// `apply-failed.json`, clearing stale receipts only when `f.version` is already running/installed.
+pub fn peek_apply_failure_info(
+    updates: &Path,
+    running_version: &str,
+    installed_version: Option<&str>,
+    hooks: Option<&dyn crate::hooks::UpdateHooks>,
+) -> Option<crate::platform::LastApplyFailure> {
+    let f = read_apply_failure_raw(updates, running_version, installed_version, false)?;
+    Some(format_failure_info(f, hooks))
 }
 
 /// Consumes and returns a pending helper apply failure from `apply-error.json` or legacy
@@ -440,13 +478,11 @@ pub fn take_apply_failure(
     running_version: &str,
     installed_version: Option<&str>,
 ) -> Option<String> {
-    let f = read_apply_failure_raw(updates, running_version, installed_version)?;
+    let f = read_apply_failure_raw(updates, running_version, installed_version, true)?;
     let clean = default_plain_error(&f.error);
     Some(format!("Failed to install update {}: {clean}", f.version))
 }
 
-/// Like [`take_apply_failure`], routing the cleaned error message through
-/// [`crate::hooks::UpdateHooks::format_error`].
 /// Consumes structured failure metadata from `apply-error.json` or legacy `apply-failed.json`.
 pub fn take_apply_failure_info(
     updates: &Path,
@@ -454,19 +490,8 @@ pub fn take_apply_failure_info(
     installed_version: Option<&str>,
     hooks: Option<&dyn crate::hooks::UpdateHooks>,
 ) -> Option<crate::platform::LastApplyFailure> {
-    let f = read_apply_failure_raw(updates, running_version, installed_version)?;
-    let clean = default_plain_error(&f.error);
-    let detail = format!("Failed to install update {}: {clean}", f.version);
-    let message = match hooks {
-        Some(h) => h.format_error(&detail),
-        None => detail,
-    };
-    Some(crate::platform::LastApplyFailure {
-        version: f.version,
-        digest: f.digest.filter(|d| !d.is_empty()),
-        kind: f.kind,
-        message,
-    })
+    let f = read_apply_failure_raw(updates, running_version, installed_version, true)?;
+    Some(format_failure_info(f, hooks))
 }
 
 pub fn take_apply_failure_with(

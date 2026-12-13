@@ -28,6 +28,11 @@ mod durability_hooks_torture;
 ))]
 mod durability_hooks_torture_extra;
 #[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod durability_hooks_torture_p1;
+#[cfg(all(
     feature = "net",
     feature = "ed25519-sign",
     feature = "electron-yaml",

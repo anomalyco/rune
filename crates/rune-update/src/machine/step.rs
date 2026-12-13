@@ -396,6 +396,7 @@ fn waiter_cancelled(state: &State, w: Waiter) -> Transition {
 fn attempt_of(event: &Event) -> Option<Attempt> {
     match event {
         Event::CheckSucceeded(a, _)
+        | Event::CheckSucceededRebuild(a, _)
         | Event::CheckFailed(a, _)
         | Event::StageSucceeded(a)
         | Event::StageFailed(a, _)

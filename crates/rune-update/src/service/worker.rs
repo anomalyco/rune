@@ -12,11 +12,62 @@ use rune_core::Waker;
 use rune_core::time::{Instant, now};
 
 use crate::hooks::UpdateHooks;
-use crate::machine::{Attempt, Event, Target};
+use crate::machine::{Attempt, Event, Target, View};
 use crate::platform::{Platform, StageStep};
 use crate::store::{ApplyFailureKind, FailedApply, StoreData, UpdateStore};
 
-use super::{MakePlatform, Progress};
+/// Caller ticket returned by [`super::UpdaterService::check`] and [`super::UpdaterService::install`].
+pub type Ticket = u64;
+
+/// Factory creating the platform updater on the background worker thread (`None` when unsupported).
+pub type MakePlatform = Box<dyn FnOnce() -> Option<Arc<dyn Platform>> + Send>;
+
+/// Result reported by the host application's quit-consent flow (`App::on_quit_request`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitDecision {
+    /// All windows consented (or user clicked "Save & Quit"): proceed to `Effect::Restart`.
+    Approved,
+    /// User cancelled or OS session-end intervened: return cleanly to `Ready`.
+    Cancelled,
+    /// Host synchronously deferred without approving: return cleanly to `Ready`.
+    Deferred,
+}
+
+/// Host callback wired to `AppHandle::request_quit_then(QuitReason::Update, ...)` when the
+/// updater machine emits [`crate::machine::Effect::AskQuit`].
+pub type QuitRequester = Arc<dyn Fn(Attempt, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
+
+/// Staging progress published from the background worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub step: StageStep,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+impl Progress {
+    pub fn fraction(&self) -> Option<f64> {
+        (self.total > 0)
+            .then(|| (self.downloaded.min(self.total) as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
+}
+
+/// UI-facing snapshot of updater state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub state: View,
+    pub progress: Option<Progress>,
+    pub staging: Option<String>,
+    pub version: String,
+    pub channel: String,
+}
+
+/// Settled answer for a caller [`Ticket`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Checked(View),
+    Installed(Result<(), String>),
+}
 
 pub(super) enum Job {
     Init(MakePlatform),
@@ -139,10 +190,11 @@ impl Worker {
                     self.send(Message::Event(Event::Unavailable));
                     return ControlFlow::Break(());
                 };
-                let last_failure = platform.take_last_apply_failure();
+                // Peek without deleting the receipt so a failed store load/save preserves it on
+                // disk for the next launch while still enforcing quarantine immediately in memory.
+                let last_failure = platform.peek_last_apply_failure();
                 let mut loaded_snapshot: Option<StoreData> = None;
-                // Never overwrite persisted store state if `load()` returns an error.
-                if let Err(err) = self.store.modify(&mut |data| {
+                let persist_res = self.store.modify(&mut |data| {
                     let mut dirty = data.clear_failed_apply_if_succeeded(platform.version());
                     if let Some(ref failure) = last_failure
                         && !failure.version.is_empty()
@@ -162,12 +214,35 @@ impl Worker {
                     }
                     loaded_snapshot = Some(data.clone());
                     dirty
-                }) {
-                    eprintln!("updater: failed to load/update persisted state: {err}");
-                }
-                let (persisted, failed_apply) = match loaded_snapshot {
-                    Some(d) => (d.ready_version.filter(|v| !v.is_empty()), d.failed_apply),
-                    None => (None, None),
+                });
+                let (persisted, failed_apply) = match persist_res {
+                    Ok(_) => {
+                        if last_failure.is_some() {
+                            platform.clear_last_apply_failure();
+                        }
+                        match loaded_snapshot {
+                            Some(d) => (d.ready_version.filter(|v| !v.is_empty()), d.failed_apply),
+                            None => (None, None),
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("updater: failed to load/update persisted state: {err}");
+                        let in_mem = last_failure
+                            .as_ref()
+                            .filter(|f| !f.version.is_empty() && f.version != platform.version())
+                            .map(|f| FailedApply {
+                                version: f.version.clone(),
+                                digest: f
+                                    .digest
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned),
+                                count: 1,
+                                kind: f.kind,
+                            });
+                        (None, in_mem)
+                    }
                 };
                 let initial_staged_digest =
                     persisted.as_ref().and_then(|_| platform.staged_digest());

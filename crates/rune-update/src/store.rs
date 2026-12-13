@@ -3,11 +3,61 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static FILE_STORE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn canonical_lock_key(path: &Path) -> PathBuf {
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else if let Some(parent) = path.parent()
+        && let Some(name) = path.file_name()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        canon_parent.join(name)
+    } else {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut out = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn shared_file_store_lock(path: &Path) -> Arc<Mutex<()>> {
+    let key = canonical_lock_key(path);
+    let registry = FILE_STORE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -275,10 +325,9 @@ pub struct FileUpdateStore {
 
 impl FileUpdateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            lock: Arc::new(Mutex::new(())),
-        }
+        let path = path.into();
+        let lock = shared_file_store_lock(&path);
+        Self { path, lock }
     }
 
     pub fn path(&self) -> &Path {

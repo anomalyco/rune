@@ -754,16 +754,27 @@ impl Platform for Linux {
     fn take_last_error(&self) -> Option<String> {
         self.take_last_apply_failure().map(|f| f.message)
     }
-    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+    fn peek_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
         if let Some(local) = self
             .last_install_failure
             .lock()
             .ok()
-            .and_then(|mut s| s.take())
+            .and_then(|s| s.clone())
         {
             return Some(local);
         }
-        receipt::take_apply_failure_info(&self.updates)
+        receipt::peek_apply_failure_info(&self.updates)
+    }
+    fn clear_last_apply_failure(&self) {
+        if let Ok(mut s) = self.last_install_failure.lock() {
+            *s = None;
+        }
+        receipt::clear_apply_failure(&self.updates);
+    }
+    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        let f = self.peek_last_apply_failure();
+        self.clear_last_apply_failure();
+        f
     }
     fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
         if let Ok(g) = self.last_candidate.lock()

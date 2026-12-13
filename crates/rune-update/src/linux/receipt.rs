@@ -569,6 +569,17 @@ pub fn clear_apply_failure(updates: &Path) {
     fs::remove_file(updates.join(APPLY_ERROR_RECEIPT)).ok();
 }
 
+pub fn peek_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
+    let text = fs::read_to_string(updates.join(APPLY_ERROR_RECEIPT)).ok()?;
+    let r: ApplyFailure = serde_json::from_str(&text).ok()?;
+    Some(crate::platform::LastApplyFailure {
+        message: format!("Could not install {}: {}", r.version, r.message),
+        version: r.version,
+        digest: r.digest.filter(|d| !d.is_empty()),
+        kind: r.kind,
+    })
+}
+
 pub fn take_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
     let path = updates.join(APPLY_ERROR_RECEIPT);
     let text = fs::read_to_string(&path).ok()?;

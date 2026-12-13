@@ -97,6 +97,17 @@ pub trait Platform: Send + Sync + 'static {
         None
     }
 
+    /// Reads structured failure metadata from the most recent failed apply attempt WITHOUT
+    /// deleting any on-disk receipt. Call [`Self::clear_last_apply_failure`] strictly after
+    /// durable persistence succeeds.
+    fn peek_last_apply_failure(&self) -> Option<LastApplyFailure> {
+        self.take_last_apply_failure()
+    }
+
+    /// Removes any pending apply-failure receipt previously read via
+    /// [`Self::peek_last_apply_failure`].
+    fn clear_last_apply_failure(&self) {}
+
     /// Consumes structured failure metadata from the most recent failed apply attempt, defaulting
     /// to [`Self::take_last_error`] classified as [`crate::store::ApplyFailureKind::MechanismBlocked`].
     fn take_last_apply_failure(&self) -> Option<LastApplyFailure> {

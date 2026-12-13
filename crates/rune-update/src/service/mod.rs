@@ -17,7 +17,7 @@ use crate::config::UpdaterConfig;
 use crate::hooks::{DefaultHooks, HandoffKind, ProfileLease, UpdateHooks};
 use crate::machine::{self, Attempt, Effect, Event, Plan, State, View};
 use crate::model::BuildChannel;
-use crate::platform::{Platform, StageStep};
+use crate::platform::Platform;
 use crate::schedule::{
     AutoCheckEffect, AutoCheckEvent, AutoCheckState, StageBackoff, ready_refresh_interval,
 };
@@ -25,60 +25,10 @@ use crate::store::{FailedApply, MemoryUpdateStore, UpdateStore};
 
 mod worker;
 
+pub use self::worker::{
+    Answer, MakePlatform, Progress, QuitDecision, QuitRequester, Snapshot, Ticket,
+};
 use self::worker::{Job, Message, Published, Worker, wake_all};
-
-/// Caller ticket returned by [`UpdaterService::check`] and [`UpdaterService::install`].
-pub type Ticket = u64;
-
-/// Factory creating the platform updater on the background worker thread (`None` when unsupported).
-pub type MakePlatform = Box<dyn FnOnce() -> Option<Arc<dyn Platform>> + Send>;
-
-/// Result reported by the host application's quit-consent flow (`App::on_quit_request`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuitDecision {
-    /// All windows consented (or user clicked "Save & Quit"): proceed to `Effect::Restart`.
-    Approved,
-    /// User cancelled or OS session-end intervened: return cleanly to `Ready`.
-    Cancelled,
-    /// Host synchronously deferred without approving: return cleanly to `Ready`.
-    Deferred,
-}
-
-/// Host callback wired to `AppHandle::request_quit_then(QuitReason::Update, ...)` when the
-/// updater machine emits [`Effect::AskQuit`].
-pub type QuitRequester = Arc<dyn Fn(Attempt, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
-
-/// Staging progress published from the background worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Progress {
-    pub step: StageStep,
-    pub downloaded: u64,
-    pub total: u64,
-}
-
-impl Progress {
-    pub fn fraction(&self) -> Option<f64> {
-        (self.total > 0)
-            .then(|| (self.downloaded.min(self.total) as f64 / self.total as f64).clamp(0.0, 1.0))
-    }
-}
-
-/// UI-facing snapshot of updater state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Snapshot {
-    pub state: View,
-    pub progress: Option<Progress>,
-    pub staging: Option<String>,
-    pub version: String,
-    pub channel: String,
-}
-
-/// Settled answer for a caller [`Ticket`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Checked(View),
-    Installed(Result<(), String>),
-}
 
 fn is_ready_view(view: &View) -> bool {
     matches!(view, View::Ready(_) | View::DownloadRequired(_))
@@ -108,7 +58,7 @@ pub struct UpdaterService {
     build_channel: BuildChannel,
     auto_check_enabled: bool,
     auto_install_on_ready: bool,
-    auto_install_attempted_version: Option<String>,
+    auto_install_attempted: Option<(String, Option<String>)>,
     install_on_quit_opt_in: bool,
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
@@ -195,7 +145,7 @@ impl UpdaterService {
             build_channel: config.build_channel,
             auto_check_enabled: config.auto_check,
             auto_install_on_ready: config.auto_install_on_ready,
-            auto_install_attempted_version: None,
+            auto_install_attempted: None,
             install_on_quit_opt_in: config.install_on_quit,
             auto_check: AutoCheckState::default(),
             stage_backoff: StageBackoff::Ready,
@@ -270,12 +220,8 @@ impl UpdaterService {
         }
     }
 
-    fn is_checked_quarantined(&self, version: &str) -> bool {
-        let Some(ref failed) = self.failed_apply else {
-            return false;
-        };
-        let digest = self
-            .checked_digest
+    fn checked_digest_for(&self, version: &str) -> Option<String> {
+        self.checked_digest
             .as_ref()
             .filter(|(v, _)| v == version)
             .and_then(|(_, d)| d.clone())
@@ -285,16 +231,11 @@ impl UpdaterService {
                     .and_then(|p| p.pending_version_digest())
                     .filter(|(v, _)| v == version)
                     .and_then(|(_, d)| d)
-            });
-        failed.is_quarantined(version, digest.as_deref())
+            })
     }
 
-    fn is_staged_quarantined(&self, version: &str) -> bool {
-        let Some(ref failed) = self.failed_apply else {
-            return false;
-        };
-        let digest = self
-            .staged_digest
+    fn staged_digest_for(&self, version: &str) -> Option<String> {
+        self.staged_digest
             .as_ref()
             .filter(|(v, _)| v == version)
             .and_then(|(_, d)| d.clone())
@@ -304,8 +245,45 @@ impl UpdaterService {
                     .as_ref()
                     .filter(|(v, _)| v == version)
                     .and_then(|(_, d)| d.clone())
-            });
-        failed.is_quarantined(version, digest.as_deref())
+            })
+    }
+
+    fn is_checked_quarantined(&self, version: &str) -> bool {
+        self.failed_apply
+            .as_ref()
+            .is_some_and(|f| f.is_quarantined(version, self.checked_digest_for(version).as_deref()))
+    }
+
+    fn is_staged_quarantined(&self, version: &str) -> bool {
+        self.failed_apply
+            .as_ref()
+            .is_some_and(|f| f.is_quarantined(version, self.staged_digest_for(version).as_deref()))
+    }
+
+    /// Returns `true` when `state` is refreshing an already-staged `version` whose staged digest
+    /// differs from the newly checked candidate digest (same-version rebuild).
+    fn needs_same_version_restage(&self, version: &str) -> bool {
+        let refreshing_same = match &self.state {
+            State::Ready {
+                info,
+                refresh: Some(machine::Refresh::Checking { .. }),
+            } => info.version == version,
+            State::Installing {
+                info,
+                plan: Plan::Checking { .. },
+            } => info.version == version,
+            _ => false,
+        };
+        if refreshing_same
+            && let (Some(staged), Some(checked)) = (
+                self.staged_digest_for(version),
+                self.checked_digest_for(version),
+            )
+        {
+            !staged.eq_ignore_ascii_case(&checked)
+        } else {
+            false
+        }
     }
 
     pub fn check(&mut self) -> Ticket {
@@ -488,12 +466,14 @@ impl UpdaterService {
         if (self.auto_install_on_ready || self.platform.get().is_some_and(|p| p.auto_install()))
             && let View::Ready(ref ver) = self.snapshot.state
             && !self.is_staged_quarantined(ver)
-            && self.auto_install_attempted_version.as_deref() != Some(ver.as_str())
         {
-            self.auto_install_attempted_version = Some(ver.clone());
-            let t = self.ticket();
-            self.own.insert(t);
-            self.dispatch(Event::InstallRequested(t));
+            let staged_key = (ver.clone(), self.staged_digest_for(ver));
+            if self.auto_install_attempted.as_ref() != Some(&staged_key) {
+                self.auto_install_attempted = Some(staged_key);
+                let t = self.ticket();
+                self.own.insert(t);
+                self.dispatch(Event::InstallRequested(t));
+            }
         }
         self.revision != before
             || self.handoff_quit
@@ -627,15 +607,19 @@ impl UpdaterService {
                         .record_failure(version, err.clone(), now());
                 }
             }
-            Event::CheckSucceeded(attempt, Some(machine::Target::Restart(version)))
-                if self.scheduled_check_only(*attempt) =>
-            {
-                if self.is_checked_quarantined(version) {
-                    event = Event::CheckSucceeded(*attempt, None);
-                } else if let Some(reason) =
-                    self.stage_backoff.blocks(version, now()).map(str::to_owned)
-                {
-                    event = Event::CheckFailed(*attempt, reason);
+            Event::CheckSucceeded(attempt, Some(machine::Target::Restart(version))) => {
+                if self.scheduled_check_only(*attempt) {
+                    if self.is_checked_quarantined(version) {
+                        event = Event::CheckSucceeded(*attempt, None);
+                    } else if let Some(reason) =
+                        self.stage_backoff.blocks(version, now()).map(str::to_owned)
+                    {
+                        event = Event::CheckFailed(*attempt, reason);
+                    } else if self.needs_same_version_restage(version) {
+                        event = Event::CheckSucceededRebuild(*attempt, version.clone());
+                    }
+                } else if self.needs_same_version_restage(version) {
+                    event = Event::CheckSucceededRebuild(*attempt, version.clone());
                 }
             }
             _ => {}
