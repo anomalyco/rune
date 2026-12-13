@@ -181,10 +181,12 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
         island.on_frame_drawn.take().map(|f| f as crate::frame::encoded::OnFrameDrawn<S>);
+    let redraw_key = island.redraw_key.take();
     let shared_for_app = shared.clone();
     let spec_fonts = defaults.fonts;
     let start: StartFn = Box::new(move |_fonts, viewport, env, wake, live_wake| {
-        let sibling = SharedIslandRuntime::new_sibling(state, defaults, &island, viewport, env, live_wake);
+        let sibling = SharedIslandRuntime::new_sibling(state, defaults, &island, viewport, env, live_wake)
+            .with_redraw_key(redraw_key);
         let dummy_shared = Arc::new(crate::app::Shared::<()>::default());
         let menus = crate::native_menu::MenuGuard::attach(&dummy_shared, false);
         let shortcuts = crate::shortcuts::Guard::attach(&dummy_shared, wake, false, false);

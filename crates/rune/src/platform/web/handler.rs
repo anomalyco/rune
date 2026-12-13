@@ -335,7 +335,10 @@ impl ApplicationHandler<Wake> for Browser {
         }
         if self.window.is_none() {
             if matches!(event, Wake::Live) { self.islands.wake_live(); }
-            if matches!(event, Wake::GpuCheck) { self.islands.poll_gpu_checks(); }
+            if matches!(event, Wake::GpuCheck) {
+                self.islands.poll_gpu_checks();
+                if self.islands.should_exit_loop() { event_loop.exit(); }
+            }
             return;
         }
         self.maybe_restore_webgl();
@@ -350,7 +353,12 @@ impl ApplicationHandler<Wake> for Browser {
             Wake::WebGpuFailed => { self.webgpu_probe_failed(); return; }
             Wake::WebGpuRecover(attempt) => { self.on_webgpu_recover_due(attempt); return; }
             Wake::WebGpuRecovered(attempt) => { let _ = self.on_webgpu_recovered(event_loop, attempt); return; }
-            Wake::GpuCheck => { self.on_gpu_check(); self.islands.poll_gpu_checks(); return; }
+            Wake::GpuCheck => {
+                self.on_gpu_check();
+                self.islands.poll_gpu_checks();
+                if self.islands.should_exit_loop() { event_loop.exit(); }
+                return;
+            }
             Wake::HandoverBuilt => { self.on_handover_built(); return; }
             Wake::HandoverDone(attempt) => { self.on_handover_done(attempt); return; }
             Wake::HandoverTimeout(attempt) => { self.on_handover_timeout(attempt); return; }
