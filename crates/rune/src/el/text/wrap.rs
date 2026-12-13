@@ -92,8 +92,9 @@ impl El {
         /// [`El::truncate`] keeping the end: "…" replaces the start. Preserves any explicit
         /// [`El::min_w`] and leaves `min-height` untouched.
         [el(e)] truncate_head() => e.set_elide(Elide::Head);
-        /// Streaming word reveal (see [`TextSpec::reveal`]).
-        [text(t)] reveal(word_fade: f32) => t.reveal = word_fade.max(0.0);
+        /// Streaming word reveal (see [`TextSpec::reveal`]). Zero settles pending fades and
+        /// shows all current text. A negative duration opts out of tracking instead.
+        [text(t)] reveal(word_fade: f32) => t.reveal = reveal_duration(word_fade);
         /// Selects what streaming reveal ([`Self::reveal`]) schedules fade starts for:
         /// whitespace-delimited words (default) or Unicode extended grapheme clusters
         /// ([`RevealUnit::Grapheme`](crate::RevealUnit::Grapheme)). Order-independent with
@@ -104,7 +105,7 @@ impl El {
         /// marks and joined emoji intact and accelerating through long bursts. Shorthand for
         /// `.reveal(grapheme_fade).reveal_unit(RevealUnit::Grapheme)`.
         [text(t)] reveal_graphemes(grapheme_fade: f32) => {
-            t.reveal = grapheme_fade.max(0.0);
+            t.reveal = reveal_duration(grapheme_fade);
             t.reveal_unit = crate::el::RevealUnit::Grapheme;
         };
         /// A field whose text the app lays out and draws itself (its own font, wrapping or zoom, the
@@ -420,6 +421,10 @@ impl El {
         }
         self
     }
+}
+
+fn reveal_duration(seconds: f32) -> f32 {
+    if seconds > 0.0 { seconds } else if seconds == 0.0 { 0.0 } else { -1.0 }
 }
 
 pub(in crate::el::text) fn merge_no_wrap_ranges(list: &mut Vec<(u32, u32)>) {

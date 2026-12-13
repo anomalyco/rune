@@ -108,11 +108,9 @@ fn cold_launch_queue_buffers_and_flushes_in_order_before_first_frame() {
     }));
     stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
 
-    // Nothing ran until pump drains `Shared`, and pump runs before the first frame draw.
-    assert!(seen.lock().unwrap().is_empty());
+    // Startup `set_initial` pumps `Shared` and flushes buffered cold-launch URLs before the first
+    // frame draws.
     assert_eq!(view_calls.load(Ordering::SeqCst), 0);
-    let changed = stack.pump();
-    assert!(changed, "buffered cold-launch URLs should mark stack changed");
     assert_eq!(
         *seen.lock().unwrap(),
         vec![
@@ -176,8 +174,8 @@ fn single_delivery_skips_recreation_and_recents_history() {
 
     let mut stack = PageStack::new(Arc::new(|| {}));
     stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
-    assert!(stack.pump());
     assert_eq!(*seen.lock().unwrap(), vec!["myapp://callback?code=once".to_owned()]);
+    assert!(!stack.pump());
 }
 
 #[test]
@@ -362,8 +360,8 @@ fn settle_without_listener_drops_buffered_links_and_rejects_later_ones() {
     ));
     let mut stack = PageStack::new(Arc::new(|| {}));
     stack.set_initial(vec![WindowSpec::from_app("main", next).into()]);
-    assert!(stack.pump());
     assert_eq!(*seen.lock().unwrap(), vec!["myapp://fresh".to_owned()]);
+    assert!(!stack.pump());
 }
 
 #[test]
@@ -390,8 +388,8 @@ fn secondary_window_receives_buffered_cold_launch_and_listener_teardown_stops_ol
 
     let mut stack_a = PageStack::new(Arc::new(|| {}));
     stack_a.set_initial(vec![WindowSpec::from_app("auth", page_a).into()]);
-    assert!(stack_a.pump());
     assert_eq!(*seen_a.lock().unwrap(), vec!["myapp://auth?code=abc".to_owned()]);
+    assert!(!stack_a.pump());
 
     // Destroy activity A; attach activity B (same process). New links go only to B.
     drop(guard_a);
@@ -408,7 +406,7 @@ fn secondary_window_receives_buffered_cold_launch_and_listener_teardown_stops_ol
     ));
     let mut stack_b = PageStack::new(Arc::new(|| {}));
     stack_b.set_initial(vec![WindowSpec::from_app("main", page_b).into()]);
-    assert!(stack_b.pump());
     assert_eq!(seen_a.lock().unwrap().len(), 1);
     assert_eq!(*seen_b.lock().unwrap(), vec!["myapp://next".to_owned()]);
+    assert!(!stack_b.pump());
 }

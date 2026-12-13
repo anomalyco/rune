@@ -863,11 +863,10 @@ struct ShapeTickState {
 fn shape_tick_runtime(rewind: bool) -> (Runtime<ShapeTickState>, Rc<Cell<u64>>) {
     fn view(s: &ShapeTickState, _: &mut Cx<ShapeTickState>) -> El {
         let rev = Rc::clone(&s.rev);
-        col()
-            .size(160.0, 100.0)
-            .padding(8.0)
-            .gap(8.0)
-            .child(cycle_dot(1.0))
+        let dot = el().size(6.0, 6.0).fill(Color::WHITE).a11y_hidden().cycle(crate::Cycle {
+            period: 1.0, phase: 0.0, stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)], still: 0.5, fps: 15.0,
+        });
+        col().size(160.0, 100.0).padding(8.0).gap(8.0).child(dot)
             .child(el().key("bars").size(120.0, 24.0).shape_with_rev(Rc::clone(&rev), move |[_w, h], _, sh| {
                 let r = rev.get() as f32;
                 let sh = sh

@@ -6,7 +6,7 @@
 //! `extend`.
 use std::collections::VecDeque;
 
-use super::selectable::{Unit, extend};
+use super::selectable::Unit;
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,7 +22,7 @@ pub(in crate::runtime) struct Hit {
     /// The side of `caret` the press was on, where two runs of different direction meet.
     pub(in crate::runtime) side: parley::Affinity,
     cluster: usize,
-    display_cluster: usize,
+    pub(super) display_cluster: usize,
 }
 
 /// Whether the runtime's held press belongs to a text field.
@@ -38,12 +38,16 @@ enum Capture {
 #[derive(Default)]
 pub(in crate::runtime) struct InputClick {
     /// The run of non-Shift presses on inputs.
-    presses: press_run::PressRun,
+    pub(super) presses: press_run::PressRun,
     /// What the press that started the current selection selects by, and the unit range it
     /// began on, which a drag keeps whole. They outlive the press: drag steps it queued still
     /// read them after the release.
-    unit: Unit,
-    origin: (usize, usize),
+    pub(super) unit: Unit,
+    pub(super) origin: (usize, usize),
+    /// Existing carets snapshotted on an additive multi-caret press (`El::multi_caret_click`),
+    /// restored and merged on each drag move so dragging extends only the newly added caret and
+    /// dragging back off an earlier caret restores it losslessly.
+    pub(super) additive_base: Option<Vec<crate::edit::SavedCaret>>,
     capture: Capture,
     /// Queued press/drag steps paired with `Action::Focus` entries in `Runtime::queue`.
     steps: VecDeque<(String, Step)>,
@@ -62,6 +66,7 @@ impl InputClick {
 
     pub(in crate::runtime) fn clear(&mut self) {
         self.presses.clear();
+        self.additive_base = None;
         self.capture = Capture::Free;
         self.cancel_drag_steps();
     }
@@ -85,6 +90,7 @@ impl InputClick {
     /// The field stops following the press: queued drag steps do nothing, and the press keeps
     /// the pointer until it releases.
     pub(in crate::runtime) fn drop_drag(&mut self) {
+        self.additive_base = None;
         if let Capture::Held { dragging } = &mut self.capture { *dragging = None; }
         self.cancel_drag_steps();
     }
@@ -440,6 +446,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn input_pointer_cursor(&self, i: usize, x: f32, y: f32) -> bool {
         let Some(inp) = self.tree.nodes[i].input.as_deref() else { return false };
         let input_link = self.tree.nodes[i].text().is_some_and(|t| t.cold.on_link.is_some())
+            && !self.is_additive_multi_caret_down(i, false)
             && (!self.edit.input_click.captured()
                 || self.pointer.press_held().is_some_and(|h| !h.moved && h.link.is_some()))
             && self.link_at(i, x, y).is_some();
@@ -460,17 +467,18 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool, activation: Option<crate::PressActivation>) {
         let shift = self.kbd.held_mods.shift;
+        let additive = self.is_additive_multi_caret_down(ji, false);
         let clicks = self.record_input_clicks(ji, (x, y), shift, false);
-        if self.try_arm_text_drag(ji, (x, y), direct, clicks, shift) {
+        if self.try_arm_text_drag(ji, (x, y), direct, clicks, shift, additive) {
             self.edit.input_click.hold_for_text_drag();
             self.edit.caret_blink.activity();
-            let link = link.filter(|_| !shift && clicks == 1);
+            let link = link.filter(|_| !shift && !additive && clicks == 1);
             self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false, activation);
             return;
         }
         self.edit.text_drag.cancel();
         self.queue_input_focus_step_with(ji, (x, y), direct, false, clicks);
-        let link = link.filter(|_| !shift && clicks == 1);
+        let link = link.filter(|_| !shift && !additive && clicks == 1);
         self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false, activation);
     }
 
@@ -573,7 +581,7 @@ impl RuntimeCore {
             let h = hit(&inp.edit, flow, tx, ty, s, inp.single_line);
             let glyph = n
                 .text()
-                .and_then(|spec| input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), flow, h, tx, ty, s));
+                .and_then(|spec| super::additive::input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), flow, h, tx, ty, s));
             (Some(h.caret), glyph)
         } else {
             (None, None)
@@ -653,13 +661,22 @@ impl RuntimeCore {
         let layout = self.tree.nodes[i].text_layout().cloned();
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
+        let node_is_secure = self.tree.node_is_secure(i);
         match step {
             Step::Down { clicks, mods, touch, .. } => {
-                if access(app.states()).is_none() {
-                    self.edit.drop_input_drag();
-                    return false;
-                }
-                let shift = mods.shift;
+                let was_composing = match access(app.states()) {
+                    Some(e) => e.preedit().is_some(),
+                    None => {
+                        self.edit.drop_input_drag();
+                        return false;
+                    }
+                } || self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.edit.preedit().is_some());
+                let mode = self.tree.nodes[i]
+                    .input
+                    .as_deref()
+                    .map_or(crate::MultiCaretClick::Off, |inp| inp.multi_caret_click);
+                let platform = self.kbd.key_platform;
+                let trailing_space = self.trailing_space_on_double_click_for(i);
                 self.set_focus(app, Some(path), false);
                 if touch
                     && !self.is_node_read_only(i)
@@ -671,6 +688,7 @@ impl RuntimeCore {
                 // does, then puts the caret where it landed: the layout it hits already shows
                 // the composition in place.
                 self.finish_ime(app, one, true);
+                let mut drop_drag = false;
                 let changed_sel = {
                     let Some(e) = access(app.states()) else {
                         self.edit.drop_input_drag();
@@ -689,36 +707,24 @@ impl RuntimeCore {
                         let mut e = EditOverrideGuard::new(e, overrides);
                         if let (Some(l), Some([tx, ty])) = (layout, point) {
                             let h = hit(&e, l.view(), tx, ty, s, single);
-                            if shift {
-                                let anchor = e.anchor;
-                                self.edit.input_click.unit = Unit::Char;
-                                self.edit.input_click.origin = (anchor, anchor);
-                                e.set_selection(anchor, h.caret);
-                            } else {
-                                let unit = match clicks {
-                                    1 => Unit::Char,
-                                    2 => Unit::Word,
-                                    _ => Unit::Paragraph,
-                                };
-                                let origin = unit_at(&e, h, unit);
-                                // Not after a pill or replacement span: each is an atomic unit of its own.
-                                let is_atomic = e.pills().any(|(r, _)| (r.start, r.end) == origin)
-                                    || e.replacements().iter().any(|(r, _)| (r.start, r.end) == origin);
-                                let origin = if unit == Unit::Word && !is_atomic && self.trailing_space_on_double_click_for(i) {
-                                    super::selectable::with_trailing_space(&e.text, origin)
-                                } else {
-                                    origin
-                                };
-                                self.edit.input_click.unit = unit;
-                                self.edit.input_click.origin = origin;
-                                e.set_selection(origin.0, origin.1);
-                                // A caret put down where two runs meet stays on the side pressed.
-                                if origin == (h.caret, h.caret) { e.affinity = h.side; }
-                            }
+                            drop_drag = super::additive::apply_down_selection(
+                                &mut self.edit.input_click,
+                                &mut e,
+                                h,
+                                super::additive::DownSelectionArgs {
+                                    clicks, mods, touch, was_composing, node_is_secure,
+                                    mode, platform, trailing_space,
+                                },
+                            );
+                        } else {
+                            self.edit.input_click.additive_base = None;
                         }
                     }
                     e.carets() != before
                 };
+                if drop_drag {
+                    self.edit.drop_input_drag();
+                }
                 if changed_sel && let Some(selection_change) = selection_change {
                     selection_change(app.states(), one);
                 }
@@ -745,9 +751,7 @@ impl RuntimeCore {
                     {
                         let mut e = EditOverrideGuard::new(e, overrides);
                         let h = hit(&e, l.view(), tx, ty, s, single);
-                        let at = unit_at(&e, h, self.edit.input_click.unit);
-                        let (anchor, focus) = extend(self.edit.input_click.origin, at);
-                        e.set_selection(anchor, focus);
+                        super::additive::apply_drag_selection(&self.edit.input_click, &mut e, h, node_is_secure);
                     }
                     if e.carets() == before {
                         return false;
@@ -764,39 +768,6 @@ impl RuntimeCore {
             Step::Cancelled => false,
         }
     }
-}
-
-fn input_glyph_offset(
-    edit: &crate::edit::TextEdit,
-    display: &str,
-    flow: TextFlow<'_>,
-    h: Hit,
-    tx: f32,
-    ty: f32,
-    s: f32,
-) -> Option<usize> {
-    use unicode_segmentation::UnicodeSegmentation;
-    if edit.is_secure() || edit.text.is_empty() || display.is_empty() {
-        return None;
-    }
-    let da = h.display_cluster;
-    if da >= display.len() || !display.is_char_boundary(da) {
-        return None;
-    }
-    let rest = &display[da..];
-    if rest.starts_with(['\n', '\r']) {
-        return None;
-    }
-    let db = da + rest.graphemes(true).next()?.len();
-    let (px, py) = (tx * s, ty * s);
-    let inside = flow
-        .range_boxes(da, db, true)
-        .into_iter()
-        .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32);
-    if !inside {
-        return None;
-    }
-    Some(edit.replacement_at_display(da).map_or_else(|| edit.model_index(da), |r| r.start))
 }
 
 #[cfg(test)]

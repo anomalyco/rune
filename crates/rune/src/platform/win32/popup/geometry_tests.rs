@@ -60,7 +60,7 @@ fn popup_slides_and_clamps_exact_physical_pixels_at_150_percent_fractional_dpi()
     // Anchor near the right edge of the monitor so popup would overflow right.
     let parent_origin = (2300, 100);
     let anchor = PopupAnchorRect::new(100.0, 20.0, 60.0, 28.0);
-    let placement = PopupPlacement::below(anchor, (220.0, 150.0), 4.0);
+    let placement = PopupPlacement::below(anchor, (220.0, 150.0), 4.0).flip_x(false);
 
     let res = resolve_popup_geometry(&placement, parent_origin, work, 1.5, 8192);
     assert!(
@@ -112,7 +112,7 @@ fn tiny_monitor_resizes_popup_to_fit_work_area_and_respects_max_texture_dim() {
     let tiny = MonitorWorkArea::new(0, 0, 300, 200);
     let anchor = PopupAnchorRect::new(10.0, 10.0, 40.0, 20.0);
     let placement = PopupPlacement::below(anchor, (500.0, 400.0), 4.0)
-        .constraints(PopupConstraintAdjustment::DEFAULT);
+        .constraints(PopupConstraintAdjustment::ALL);
 
     let res = resolve_popup_geometry(&placement, (0, 0), tiny, 1.0, 256);
     assert!(res.resized_x);

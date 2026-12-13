@@ -3,7 +3,7 @@
 use winit::keyboard::{Key as WKey, NamedKey};
 
 use super::{
-    ImeOp, ImeStep, ImeStepInput, ImeSync, ime_core, ime_ops, ime_sync_step_with,
+    ImeOp, ImeStep, ImeStepInput, ImeSync, ime_area_window, ime_core, ime_ops, ime_sync_step_with,
     windows_hkl_is_cjk,
 };
 use crate::{Cx, El, Env, Ime, ImePurpose, Runtime, TextEdit, TextStyle, col, el, text_input};
@@ -134,17 +134,28 @@ fn ime_sync_keep_warm_parks_across_non_secure_hops_and_avoids_set_allowed_on_fir
     );
     assert!(ime.is_parked());
 
+    assert_eq!(rt.state.composer.text, "に");
+
     // 6. Pending dead key while Parked clears cleanly on returning to composer without toggling
     //    `SetAllowed(false) -> SetAllowed(true)`.
     let _ = ime.step_dead_key_parts(&WKey::Dead(Some('\'')), None, true, false);
     rt.pointer_down(cx, cy);
     rt.pointer_up(cx, cy);
     rt.frame(0.0);
+    // Independently read the runtime's post-commit caret area before stepping `ImeSync`:
+    // blurring in step 5 committed `"に"`, advancing caret X while keeping Y, width, and height.
+    let expected_area = ime_area_window(rt.core()).expect("runtime composer IME area");
+    assert!(expected_area[0] >= area[0], "committed preedit must not shift caret left");
+    assert_eq!(expected_area[1], area[1], "caret Y must remain on the same line");
+    assert_eq!(expected_area[2], area[2], "caret width must remain unchanged");
+    assert_eq!(expected_area[3], area[3], "caret height must remain unchanged");
     let was = ime.is_os_associated();
     let dk_step = ime_sync_step_with(rt.core_mut(), &mut ime, true, true);
+    assert_eq!(dk_step.set_allowed, None);
+    assert_eq!(dk_step.cursor_area, Some(expected_area));
     assert_eq!(
         ime_ops(was, dk_step).into_iter().collect::<Vec<_>>(),
-        vec![ImeOp::Cancel, ImeOp::SetCursorArea(area)],
+        vec![ImeOp::Cancel, ImeOp::SetCursorArea(expected_area)],
     );
     assert!(!ime.step_dead_key_parts(&WKey::Named(NamedKey::Escape), None, true, false));
 }

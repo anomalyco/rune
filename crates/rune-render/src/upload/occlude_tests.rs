@@ -286,3 +286,117 @@ fn single_instance_disabling_layer_records_flag_and_forces_full_rebuild_on_appen
     assert!(occ.is_empty(), "PlusLighter layer must clear appended glyph occlusion");
     assert_occ_matches_full(&occ, &frame2, &[], "1-instance PlusLighter followed by append");
 }
+
+fn backdrop_blur(x: f32, y: f32, w: f32, h: f32, sigma: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [sigma, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+#[test]
+fn fully_occluded_backdrop_blur_is_culled_and_skips_blur_guard() {
+    // 0: background glyph under both blur and modal
+    // 1: backdrop blur [40..160, 40..140] (bounds [39..161, 39..141])
+    // 2: opaque modal [0..300, 0..300] (opaque core [1..299, 1..299]) covering 1 and 0
+    let scene = vec![
+        glyph(60.0, 60.0),
+        backdrop_blur(40.0, 40.0, 120.0, 100.0, 8.0),
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),
+    ];
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&scene, &[]);
+    assert_eq!(occ.occluded_by(1), Some(2), "covered BackdropBlur must be culled by opaque modal");
+    assert_eq!(occ.occluded_by(0), Some(2), "culled BackdropBlur must not push BlurGuard blocking glyph 0");
+    assert!(occ.is_occluded_within(1, 3));
+    assert!(!occ.is_occluded_within(1, 2), "partial range stopping before occluder 2 keeps blur visible");
+    assert!(!occ.is_occluded_within(2, 3));
+
+    // Partial coverage (blur peeks past modal right edge) must NOT be culled and MUST push BlurGuard.
+    let partial = vec![
+        glyph(60.0, 60.0),
+        backdrop_blur(40.0, 40.0, 280.0, 100.0, 8.0),
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),
+    ];
+    let mut occ_partial = Occlusion::default();
+    occ_partial.rebuild_with_fences(&partial, &[]);
+    assert_eq!(occ_partial.occluded_by(1), None, "partially visible BackdropBlur must stay visible");
+    assert_eq!(occ_partial.occluded_by(0), None, "visible BackdropBlur must keep BlurGuard protecting glyph 0");
+    assert!(!occ_partial.is_occluded_within(1, 3));
+
+    // A covered earlier blur sampled by a later visible blur must NOT be culled.
+    let chained = vec![
+        backdrop_blur(40.0, 40.0, 100.0, 80.0, 8.0),   // 0: inside modal 2, sampled by visible blur 1
+        backdrop_blur(120.0, 40.0, 220.0, 80.0, 12.0), // 1: peeks past modal 2, reach overlaps 0
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),             // 2: covers 0, not 1
+    ];
+    let mut occ_chained = Occlusion::default();
+    occ_chained.rebuild_with_fences(&chained, &[]);
+    assert_eq!(occ_chained.occluded_by(1), None);
+    assert_eq!(occ_chained.occluded_by(0), None, "later visible blur reach must block culling earlier blur");
+
+    // Covered BackdropBlur inside a PlusLighter layer is cleared back to visible.
+    let additive = vec![
+        Instance::begin_layer(
+            [0.0, 0.0, 300.0, 300.0],
+            NO_CLIP,
+            LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+        ),
+        backdrop_blur(40.0, 40.0, 100.0, 80.0, 8.0),
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),
+        Instance::end_layer(),
+    ];
+    let mut occ_add = Occlusion::default();
+    occ_add.rebuild_with_fences(&additive, &[]);
+    assert!(occ_add.is_empty());
+    assert_eq!(occ_add.occluded_by(1), None);
+}
+
+#[test]
+fn covered_blur_guard_protects_partial_draw_range_while_full_frame_still_culls() {
+    // 0: background glyph inside both intermediate occluder 2 and blur 1's reach
+    // 1: backdrop blur [40..160, 40..140] (covered by modal 3, NOT covered by occluder 2)
+    // 2: intermediate opaque rect [50..130, 50..130] covering glyph 0, smaller than blur 1
+    // 3: fullscreen modal [0..300, 0..300] covering 0, 1, and 2
+    let scene = vec![
+        glyph(70.0, 70.0),
+        backdrop_blur(40.0, 40.0, 120.0, 100.0, 8.0),
+        rect(50.0, 50.0, 80.0, 80.0, 1.0),
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),
+    ];
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&scene, &[]);
+    // Blur 1 is occluded by modal 3; glyph 0 MUST be occluded by modal 3 (NOT by intermediate
+    // occluder 2!) so a partial draw_range(0..3) where blur 1 IS visible still paints glyph 0.
+    assert_eq!(occ.occluded_by(1), Some(3));
+    assert_eq!(occ.occluded_by(0), Some(3));
+    assert!(occ.is_occluded_within(0, 4), "full frame culls glyph 0 behind modal 3");
+    assert!(occ.is_occluded_within(1, 4), "full frame culls blur 1 behind modal 3");
+    assert!(!occ.is_occluded_within(1, 3), "partial range 0..3 keeps blur 1 visible");
+    assert!(!occ.is_occluded_within(0, 3), "partial range 0..3 must NOT cull glyph 0 behind visible blur 1");
+
+    // Same invariant when glyph 0 sits in blur 1's 3σ+2 halo OUTSIDE modal 3, covered only by
+    // intermediate occluder 2 (which is larger in area than modal 3):
+    // 0: glyph at (205, 70) — inside blur 1's halo (sigma=20 -> reach=63 -> x1=223)
+    // 1: blur [40..160, 40..140] with sigma=20 (reach x = -23..223)
+    // 2: intermediate occluder [180..420, 0..300] (covers glyph 0, does NOT cover blur 1!)
+    // 3: modal [0..190, 0..300] (covers blur 1, does NOT cover glyph 0!)
+    let halo_scene = vec![
+        glyph(205.0, 70.0),
+        backdrop_blur(40.0, 40.0, 120.0, 100.0, 20.0),
+        rect(180.0, 0.0, 240.0, 300.0, 1.0),
+        rect(0.0, 0.0, 190.0, 300.0, 1.0),
+    ];
+    let mut occ_halo = Occlusion::default();
+    occ_halo.rebuild_with_fences(&halo_scene, &[]);
+    assert_eq!(occ_halo.occluded_by(1), Some(3), "modal 3 covers blur 1");
+    assert_eq!(
+        occ_halo.occluded_by(0),
+        None,
+        "intermediate occluder 2 (< covered_by 3) must NOT cull halo glyph 0",
+    );
+    assert!(!occ_halo.is_occluded_within(0, 3));
+}

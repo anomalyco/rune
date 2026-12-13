@@ -1,0 +1,1 @@
+- Fixed `PaintKeep` outer-clip resize admission to check clip and soft-fade edges independently per side (unblocking flush-left subtrees during horizontal container resize), and reconciled stepped cycle, paced wake, `TextQuads`, `PaintKeep`, and retained `PoseOnly` tests.

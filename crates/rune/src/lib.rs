@@ -122,6 +122,7 @@ pub use edit::{
     Mods, ParagraphInfo, QuoteStyle, RichStyle, SecretInput, SecretString, SecretVisibility,
     TextEdit, TextReplacement, TextSubstitutions,
 };
+pub use el::MultiCaretClick;
 #[doc(hidden)]
 pub use el::PathBind;
 pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
@@ -288,7 +289,12 @@ pub use message_dialog::{
 pub use native_menu::{
     AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
 };
-pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
+pub use native_view::{
+    NativeView,
+    NativeViewDraw,
+    NativeViewId,
+    NativeViewPlacement,
+};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};

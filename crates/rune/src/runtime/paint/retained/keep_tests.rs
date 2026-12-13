@@ -362,8 +362,9 @@ fn by_id_lookahead_and_suffix_population_match_full_map_lookup() {
     );
 
     // Frame 3: remove 1 middle row -> 1-step `cursor + 1` lookahead skips `by_id`.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.ids.remove(12);
+        tx.instant();
     });
     let _ = rt.frame(3.0 / 60.0);
     assert!(
@@ -523,9 +524,10 @@ fn moving_keyed_subtree_into_out_of_and_between_retained_layers_stays_strict_exa
         let same_container = step == 0 || sequence[step - 1] == next_mode;
         let copy_mode = step % 2 == 1;
         rt.set_paint_keep_copies(copy_mode);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.mode = next_mode;
             s.tick += 1;
+            tx.instant();
         });
         let _ = rt.frame((step + 1) as f64 / 60.0);
         assert_eq!(rt.paint_keep_mismatches(), 0, "step {step} mode {next_mode}");

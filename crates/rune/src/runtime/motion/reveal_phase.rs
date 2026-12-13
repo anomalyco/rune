@@ -5,8 +5,8 @@
 //! A commit says what a text's content is now (`commit/apply.rs`), a frame tick says how far its
 //! clock has run (`motion/tracks.rs`), a clock change moves its word times
 //! (`motion/loop_clock.rs`), and the node leaving keeps the state for a return, dropping the
-//! oldest past `REVEALS_KEPT` (`commit/prune.rs`). The last of those is the only way a text
-//! forgets a fade it was in the middle of.
+//! oldest past `REVEALS_KEPT` (`commit/prune.rs`). A zero-duration reveal settles even a
+//! retained fade on the commit that requests it.
 use crate::machine::Effects;
 
 /// How a text arrived at one commit.
@@ -19,8 +19,8 @@ pub(in crate::runtime) enum Arrival {
     Landed,
     /// It is new while its entrance still plays: its words fade in from none.
     Entering,
-    /// Its content was replaced or cut (`Tx::instant`, a shorter text, a word boundary moved):
-    /// what faded is gone and the text shows from its start.
+    /// Its content was replaced, cut, or explicitly landed (`Tx::instant`, `El::reveal(0.0)`).
+    /// Drop pending fades and show the current text whole.
     Replaced,
 }
 

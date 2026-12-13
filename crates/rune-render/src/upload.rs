@@ -763,16 +763,10 @@ impl Renderer {
             }
             self.sync_resident_caches(&mut atlas.resident_caches);
             self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
-            self.prepare_backdrops(device, viewport);
+            let cull_root_blurs = is_ui && !self.layer_has_shader(None) && self.layer_blend(None) != Blend::PlusLighter;
+            self.prepare_backdrops(device, viewport, cull_root_blurs);
             // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
-            self.prepare_backdrop_blur(
-                device,
-                queue,
-                instances,
-                viewport,
-                byte_source,
-                unsubmitted_flush,
-            );
+            self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);
         }
         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {

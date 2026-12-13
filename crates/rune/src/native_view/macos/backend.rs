@@ -17,7 +17,7 @@ use winit::raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle, DisplayH
 
 use super::super::cutout::ClipMask;
 use super::super::focus::{FocusDir, FocusInbox};
-use super::super::{AppliedState, NativeViewId};
+use super::super::{AppliedState, NativeViewId, NativeViewPlacement};
 use super::focus::{
     enter_container, is_responder_inside_container, is_responder_inside_view, link_key_views,
 };
@@ -253,8 +253,10 @@ impl Backend {
         if clip_changed {
             clip.setFrame(cg_rect(next.clip_frame));
         }
+        let placement_changed = prev.is_none_or(|p| p.placement != next.placement);
         let cutouts_changed = prev.is_none_or(|p| p.cutouts != next.cutouts);
-        let mask_changed = cutouts_changed
+        let mask_changed = placement_changed
+            || cutouts_changed
             || (!next.cutouts.is_empty()
                 && prev.is_none_or(|p| {
                     p.clip_frame[2] != next.clip_frame[2]
@@ -263,15 +265,23 @@ impl Backend {
         if mask_changed {
             let mask = ClipMask::new(next.clip_frame[2], next.clip_frame[3], next.cutouts.clone());
             // SAFETY: main-thread `CALayer` mask update on our layer-backed `ClipView`.
+            // Under-hosted views rely on Rune's canvas compositing above them rather than a
+            // `CAShapeLayer` cutout mask, so clear `CALayer.mask` to `nil` while still updating
+            // `ClipView`'s hit-test mask for non-modal occluders.
             unsafe {
                 let clip_layer: *mut AnyObject = msg_send![&**clip, layer];
                 if let Some(layer) = clip_layer.as_ref() {
-                    super::super::apple_mask::apply_clip_mask(
-                        layer,
-                        next.clip_frame[2],
-                        next.clip_frame[3],
-                        &mask,
-                    );
+                    if next.placement == NativeViewPlacement::Under {
+                        let nil: *const AnyObject = ptr::null();
+                        let _: () = msg_send![layer, setMask: nil];
+                    } else {
+                        super::super::apple_mask::apply_clip_mask(
+                            layer,
+                            next.clip_frame[2],
+                            next.clip_frame[3],
+                            &mask,
+                        );
+                    }
                 }
             }
             *clip.ivars().mask.borrow_mut() = mask;

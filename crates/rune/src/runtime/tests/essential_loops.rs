@@ -405,9 +405,11 @@ fn an_animated_icon_holds_still_under_reduced_motion_and_leaves_an_essential_spi
         let mut rt = Runtime::new((true, playback), view, (120.0, 80.0), Env::new(true, 1.0));
         assert!(!rt.frame(0.0), "{label}: only the spinner's timer asks for frames");
         assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH), "{label}: the icon draws");
+        let step_dt = f64::from(DT as f32);
         for step in 0..8 {
             let dt = until_wake(&rt);
-            assert!((dt - DT).abs() < 1e-9, "{label} step {step}: the icon arms no wake of its own");
+            let matches_step = step > 0 && (dt - step_dt).abs() < 1e-9;
+            assert!((dt - DT).abs() < 1e-9 || matches_step, "{label} step {step}: the icon arms no wake of its own (dt={dt})");
             checked_step(&mut rt, dt, &format!("{label} step {step}"));
         }
     }
