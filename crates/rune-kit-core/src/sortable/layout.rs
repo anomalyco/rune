@@ -273,11 +273,32 @@ fn group_approach(
     }
 }
 
+struct DropOntoContext<'a> {
+    flags: &'a [Vec<bool>],
+    primary_id: &'a str,
+    drag_set: DragIdSet<'a>,
+}
+
+impl DropOntoContext<'_> {
+    #[inline]
+    fn applies_to(&self, group_idx: usize, item_idx: usize, item_id: &str) -> bool {
+        self.flags
+            .get(group_idx)
+            .and_then(|g| g.get(item_idx))
+            .copied()
+            .unwrap_or(false)
+            && item_id != self.primary_id
+            && !self.drag_set.contains(item_id)
+    }
+}
+
 fn gap_from_policy(
     items: &[SortableItemLayout],
+    group_idx: usize,
     pointer_y: f32,
     policy: SortableHitPolicy,
     approach: GroupApproach,
+    drop_onto: Option<&DropOntoContext<'_>>,
 ) -> usize {
     let mut first_measured = false;
     let mut gap = 0;
@@ -287,7 +308,14 @@ fn gap_from_policy(
                 first_measured = true;
                 gap = idx;
             }
-            if pointer_past_item_threshold(it.rect[1], it.rect[3], pointer_y, policy, approach.for_item(idx)) {
+            // Items with active `allow_drop_onto` preserve their full 25% (before) / 50% (onto) /
+            // 25% (after) split by keeping midpoint thresholds instead of applying `EdgeBand`.
+            let item_policy = if drop_onto.is_some_and(|ctx| ctx.applies_to(group_idx, idx, &it.id)) {
+                SortableHitPolicy::Midpoint
+            } else {
+                policy
+            };
+            if pointer_past_item_threshold(it.rect[1], it.rect[3], pointer_y, item_policy, approach.for_item(idx)) {
                 gap = idx + 1;
             }
         }
@@ -302,6 +330,7 @@ fn target_in_group(
     from_index: usize,
     pointer_y: f32,
     policy: SortableHitPolicy,
+    drop_onto: Option<&DropOntoContext<'_>>,
 ) -> SortableTarget {
     let g = &layout.groups[group_idx];
     if g.collapsed {
@@ -326,7 +355,7 @@ fn target_in_group(
     }
 
     let approach = group_approach(layout, group_idx, from_group, from_index);
-    let gap = gap_from_policy(&g.items, pointer_y, policy, approach);
+    let gap = gap_from_policy(&g.items, group_idx, pointer_y, policy, approach, drop_onto);
     let index = gap_to_destination_index(from_group, from_index, g.id.as_deref(), gap, g.items.len());
     SortableTarget { group: g.id.clone(), index, gap, on_header: false }
 }
@@ -350,6 +379,17 @@ pub fn resolve_pointer_target_with_policy(
     from_index: usize,
     pointer_y: f32,
     policy: SortableHitPolicy,
+) -> Option<SortableTarget> {
+    resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, None)
+}
+
+fn resolve_pointer_target_inner(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    pointer_y: f32,
+    policy: SortableHitPolicy,
+    drop_onto: Option<&DropOntoContext<'_>>,
 ) -> Option<SortableTarget> {
     if layout.groups.is_empty() || !pointer_y.is_finite() {
         return None;
@@ -380,7 +420,7 @@ pub fn resolve_pointer_target_with_policy(
         let in_body = g.body_rect.is_some_and(|r| rect_contains_y(r, pointer_y));
         let in_items = g.items.iter().any(|it| rect_contains_y(it.rect, pointer_y));
         if in_body || in_items {
-            return Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy));
+            return Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy, drop_onto));
         }
     }
 
@@ -402,7 +442,7 @@ pub fn resolve_pointer_target_with_policy(
     }
 
     let group_idx = best.map(|(_, i)| i).unwrap_or(0);
-    Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy))
+    Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy, drop_onto))
 }
 
 /// Builds the ordered sequence of every valid keyboard destination slot across all groups
@@ -642,7 +682,8 @@ fn resolve_drop_onto_item(
 }
 
 /// Resolves whether a pointer drag targets the middle band of an enabled item or falls back to
-/// gap / group-header reordering under `policy`.
+/// gap / group-header reordering under `policy` (preserving full 25% / 50% / 25% bands on items
+/// where `allow_drop_onto` applies).
 pub(crate) fn resolve_drag_target_with_drop_onto(
     layout: &SortableLayout,
     from_group: Option<&str>,
@@ -658,7 +699,24 @@ pub(crate) fn resolve_drag_target_with_drop_onto(
     {
         return ResolvedDragTarget::OntoItem { target_id, target_group };
     }
-    let (target, noop) = resolve_drag_target(layout, from_group, from_index, dragged_ids, pointer_y, policy);
+    let in_viewport = layout
+        .viewport_rect
+        .filter(|&vr| rect_has_height(vr))
+        .is_none_or(|vr| rect_contains_y(vr, pointer_y));
+    let drop_onto_ctx = (in_viewport && !drop_onto.is_empty()).then(|| DropOntoContext {
+        flags: drop_onto,
+        primary_id,
+        drag_set: DragIdSet::new(dragged_ids),
+    });
+    let (target, noop) = resolve_drag_target_inner(
+        layout,
+        from_group,
+        from_index,
+        dragged_ids,
+        pointer_y,
+        policy,
+        drop_onto_ctx.as_ref(),
+    );
     ResolvedDragTarget::Gap { target, noop }
 }
 
@@ -672,14 +730,26 @@ pub(crate) fn resolve_drag_target(
     pointer_y: f32,
     policy: SortableHitPolicy,
 ) -> (Option<SortableTarget>, bool) {
+    resolve_drag_target_inner(layout, from_group, from_index, dragged_ids, pointer_y, policy, None)
+}
+
+fn resolve_drag_target_inner(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    dragged_ids: &[String],
+    pointer_y: f32,
+    policy: SortableHitPolicy,
+    drop_onto: Option<&DropOntoContext<'_>>,
+) -> (Option<SortableTarget>, bool) {
     if dragged_ids.len() <= 1 {
-        let target = resolve_pointer_target_with_policy(layout, from_group, from_index, pointer_y, policy);
+        let target = resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, drop_onto);
         let noop = target
             .as_ref()
             .is_none_or(|t| t.group.as_deref() == from_group && t.index == from_index);
         return (target, noop);
     }
-    let Some(mut target) = resolve_pointer_target_with_policy(layout, from_group, from_index, pointer_y, policy)
+    let Some(mut target) = resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, drop_onto)
     else {
         return (None, true);
     };

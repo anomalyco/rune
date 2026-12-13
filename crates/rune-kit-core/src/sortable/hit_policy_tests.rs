@@ -580,72 +580,259 @@ fn virtual_headless_runtime_mixed_height_policies() {
 
 #[test]
 fn allow_drop_onto_bands_preserved_under_edge_band_eager_and_virtual() {
-    // Pure layout check: tall drop-onto item [28..128] (h=100) has 25% top [28..53), 50% mid [53..103), 25% bot [103..128].
+    // Pure layout check: tall drop-onto item [28..128] (h=100) has:
+    // top 25% [28..53) -> before (gap=1), middle 50% [53..103) -> OntoItem, bottom 25% [103..128] -> after (gap=2).
+    // A sibling tall non-drop-onto item [132..332] (h=200) still follows EdgeBand.
     let layout = SortableLayout {
         groups: vec![SortableGroupLayout {
             id: None,
             label: String::new(),
             header_rect: None,
-            body_rect: Some([0.0, 0.0, 200.0, 156.0]),
+            body_rect: Some([0.0, 0.0, 200.0, 360.0]),
             collapsed: false,
             items: vec![
                 layout_item("a", "A", 0.0, 24.0),
                 layout_item("folder", "Folder", 28.0, 100.0),
-                layout_item("c", "C", 132.0, 24.0),
+                layout_item("tall_plain", "Tall Plain", 132.0, 200.0),
+                layout_item("c", "C", 336.0, 24.0),
             ],
         }],
         viewport_rect: None,
         scroll_offset: 0.0,
         max_scroll: 0.0,
     };
-    let flags = vec![vec![false, true, false]];
-    let dragged = vec!["a".to_owned()];
+    let flags = vec![vec![false, true, false, false]];
+    let dragged_a = vec!["a".to_owned()];
+    let dragged_c = vec!["c".to_owned()];
 
     for policy in [SortableHitPolicy::Midpoint, SortableHitPolicy::EdgeBand(0.0), SortableHitPolicy::EdgeBand(12.0)] {
+        // Approaching folder from ABOVE (dragging "a", index 0):
+        for top_y in [28.0, 40.0, 52.9] {
+            assert_eq!(
+                resolve_drag_target_with_drop_onto(&layout, None, 0, "a", &dragged_a, &flags, top_y, policy),
+                ResolvedDragTarget::Gap {
+                    target: Some(SortableTarget { group: None, index: 0, gap: 1, on_header: false }),
+                    noop: true,
+                },
+                "from-above top 25% must stay before folder under policy={policy:?} at y={top_y}"
+            );
+        }
         for mid_y in [53.0, 78.0, 102.9] {
             assert_eq!(
-                resolve_drag_target_with_drop_onto(&layout, None, 0, "a", &dragged, &flags, mid_y, policy),
+                resolve_drag_target_with_drop_onto(&layout, None, 0, "a", &dragged_a, &flags, mid_y, policy),
                 ResolvedDragTarget::OntoItem { target_id: "folder".into(), target_group: None },
-                "middle 50% band must remain OntoItem under policy={policy:?} at y={mid_y}"
+                "from-above middle 50% must stay OntoItem under policy={policy:?} at y={mid_y}"
+            );
+        }
+        for bot_y in [103.0, 116.0, 128.0] {
+            assert_eq!(
+                resolve_drag_target_with_drop_onto(&layout, None, 0, "a", &dragged_a, &flags, bot_y, policy),
+                ResolvedDragTarget::Gap {
+                    target: Some(SortableTarget { group: None, index: 1, gap: 2, on_header: false }),
+                    noop: false,
+                },
+                "from-above bottom 25% must resolve after folder under policy={policy:?} at y={bot_y}"
+            );
+        }
+
+        // Approaching folder from BELOW (dragging "c", index 3):
+        for bot_y in [128.0, 116.0, 103.0] {
+            assert_eq!(
+                resolve_drag_target_with_drop_onto(&layout, None, 3, "c", &dragged_c, &flags, bot_y, policy),
+                ResolvedDragTarget::Gap {
+                    target: Some(SortableTarget { group: None, index: 2, gap: 2, on_header: false }),
+                    noop: false,
+                },
+                "from-below bottom 25% must stay after folder under policy={policy:?} at y={bot_y}"
+            );
+        }
+        for mid_y in [102.9, 78.0, 53.0] {
+            assert_eq!(
+                resolve_drag_target_with_drop_onto(&layout, None, 3, "c", &dragged_c, &flags, mid_y, policy),
+                ResolvedDragTarget::OntoItem { target_id: "folder".into(), target_group: None },
+                "from-below middle 50% must stay OntoItem under policy={policy:?} at y={mid_y}"
+            );
+        }
+        for top_y in [52.9, 40.0, 28.0] {
+            assert_eq!(
+                resolve_drag_target_with_drop_onto(&layout, None, 3, "c", &dragged_c, &flags, top_y, policy),
+                ResolvedDragTarget::Gap {
+                    target: Some(SortableTarget { group: None, index: 1, gap: 1, on_header: false }),
+                    noop: false,
+                },
+                "from-below top 25% must resolve before folder under policy={policy:?} at y={top_y}"
             );
         }
     }
 
-    // Eager runtime check: dropping in middle 50% band under EdgeBand(12.0) fires on_drop_onto, not reorder.
-    let eager_rows = || {
+    // Sibling non-drop-onto tall item [132..332] still uses EdgeBand(12.0) (threshold 144.0 from above).
+    assert_eq!(
+        resolve_drag_target_with_drop_onto(
+            &layout,
+            None,
+            0,
+            "a",
+            &dragged_a,
+            &flags,
+            144.0,
+            SortableHitPolicy::EdgeBand(12.0),
+        ),
+        ResolvedDragTarget::Gap {
+            target: Some(SortableTarget { group: None, index: 2, gap: 3, on_header: false }),
+            noop: false,
+        }
+    );
+
+    // Eager and virtual headless Runtime checks: verify BOTH outer quarters (top 25% & bottom 25%)
+    // and middle 50% from BOTH directions under EdgeBand(0.0) and EdgeBand(12.0).
+    let drop_onto_rows = || {
         vec![
             MixedRow::new("a", 24.0),
             MixedRow::new("folder", 100.0).drop_onto(true),
             MixedRow::new("c", 24.0),
         ]
     };
-    let mut rt_eager = Runtime::new(
-        EagerMixedApp::new(eager_rows(), SortableHitPolicy::EdgeBand(12.0)),
-        eager_mixed_view,
-        (240.0, 420.0),
-        Env::new(true, 1.0),
-    );
-    rt_eager.frame(0.0);
-    rt_eager.frame(1.0 / 60.0);
-    let ra = rect_of(&rt_eager, &item_key("mixed_eager", "a"));
-    let rf = rect_of(&rt_eager, &item_key("mixed_eager", "folder"));
-    drag_and_drop(&mut rt_eager, 40.0, ra[1] + 12.0, rf[1] + rf[3] * 0.5);
-    assert_eq!(rt_eager.state.drops_onto.len(), 1);
-    assert_eq!(rt_eager.state.drops_onto[0].target_id, "folder");
-    assert!(rt_eager.state.moves.is_empty());
 
-    // Virtual runtime check: dropping in middle 50% band under EdgeBand(12.0) fires on_drop_onto, not reorder.
-    let mut rt_virt = Runtime::new(
-        VirtualMixedApp::new(eager_rows(), SortableHitPolicy::EdgeBand(12.0)),
-        virtual_mixed_view,
-        (240.0, 420.0),
-        Env::new(true, 1.0),
-    );
-    step_frames(&mut rt_virt, 2);
-    let vra = rect_of(&rt_virt, &item_key("mixed_virtual", "a"));
-    let vrf = rect_of(&rt_virt, &item_key("mixed_virtual", "folder"));
-    drag_and_drop(&mut rt_virt, 40.0, vra[1] + 12.0, vrf[1] + vrf[3] * 0.5);
-    assert_eq!(rt_virt.state.drops_onto.len(), 1);
-    assert_eq!(rt_virt.state.drops_onto[0].target_id, "folder");
-    assert!(rt_virt.state.moves.is_empty());
+    for policy in [SortableHitPolicy::EdgeBand(0.0), SortableHitPolicy::EdgeBand(12.0)] {
+        for (drag_from, target_offset, expected_ids, expected_onto) in [
+            // Drag "a" DOWN across folder: top 25% (18pt -> before/noop), mid 50% (50pt -> onto), bot 25% (85pt -> after).
+            ("a", 18.0, ["a", "folder", "c"], None),
+            ("a", 50.0, ["a", "folder", "c"], Some("folder")),
+            ("a", 85.0, ["folder", "a", "c"], None),
+            // Drag "c" UP across folder: bot 25% (82pt -> after/noop), mid 50% (50pt -> onto), top 25% (15pt -> before).
+            ("c", 82.0, ["a", "folder", "c"], None),
+            ("c", 50.0, ["a", "folder", "c"], Some("folder")),
+            ("c", 15.0, ["a", "c", "folder"], None),
+        ] {
+            // Eager list
+            let mut rt_eager = Runtime::new(
+                EagerMixedApp::new(drop_onto_rows(), policy),
+                eager_mixed_view,
+                (240.0, 420.0),
+                Env::new(true, 1.0),
+            );
+            rt_eager.frame(0.0);
+            rt_eager.frame(1.0 / 60.0);
+            let rs = rect_of(&rt_eager, &item_key("mixed_eager", drag_from));
+            let rf = rect_of(&rt_eager, &item_key("mixed_eager", "folder"));
+            drag_and_drop(&mut rt_eager, 40.0, rs[1] + rs[3] * 0.5, rf[1] + target_offset);
+            assert_eq!(
+                rt_eager.state.ids(),
+                expected_ids,
+                "eager drop-onto band mismatch: policy={policy:?} from={drag_from} offset={target_offset}"
+            );
+            assert_eq!(
+                rt_eager.state.drops_onto.first().map(|d| d.target_id.as_str()),
+                expected_onto,
+                "eager drop-onto event mismatch: policy={policy:?} from={drag_from} offset={target_offset}"
+            );
+
+            // Virtual list
+            let mut rt_virt = Runtime::new(
+                VirtualMixedApp::new(drop_onto_rows(), policy),
+                virtual_mixed_view,
+                (240.0, 420.0),
+                Env::new(true, 1.0),
+            );
+            step_frames(&mut rt_virt, 2);
+            let vrs = rect_of(&rt_virt, &item_key("mixed_virtual", drag_from));
+            let vrf = rect_of(&rt_virt, &item_key("mixed_virtual", "folder"));
+            drag_and_drop(&mut rt_virt, 40.0, vrs[1] + vrs[3] * 0.5, vrf[1] + target_offset);
+            assert_eq!(
+                rt_virt.state.ids(),
+                expected_ids,
+                "virtual drop-onto band mismatch: policy={policy:?} from={drag_from} offset={target_offset}"
+            );
+            assert_eq!(
+                rt_virt.state.drops_onto.first().map(|d| d.target_id.as_str()),
+                expected_onto,
+                "virtual drop-onto event mismatch: policy={policy:?} from={drag_from} offset={target_offset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stationary_pointer_repeated_calls_have_zero_oscillation() {
+    let layout = mixed_flat_layout();
+    for policy in [SortableHitPolicy::EdgeBand(0.0), SortableHitPolicy::EdgeBand(12.0)] {
+        for (from_index, pointer_y) in [(0, 28.0), (0, 40.0), (2, 328.0), (2, 316.0)] {
+            let first = resolve_pointer_target_with_policy(&layout, None, from_index, pointer_y, policy);
+            for _ in 0..10 {
+                assert_eq!(
+                    resolve_pointer_target_with_policy(&layout, None, from_index, pointer_y, policy),
+                    first,
+                    "pure layout resolution must not oscillate for policy={policy:?} from={from_index} y={pointer_y}"
+                );
+            }
+        }
+    }
+
+    let base_rows = || {
+        vec![
+            MixedRow::new("short_top", 24.0),
+            MixedRow::new("tall_mid", 200.0),
+            MixedRow::new("short_bot", 24.0),
+        ]
+    };
+
+    // Eager and virtual headless Runtime: holding a stationary pointer across repeated move/frame
+    // ticks under EdgeBand(12.0) (with Lift shifts active) keeps the resolved target rock-steady.
+    for (drag_from, offset_from_top, expected_gap, expected_index) in [
+        ("short_top", 14.0, 2, 1),
+        ("short_bot", 186.0, 1, 1),
+    ] {
+        // Eager runtime
+        let mut rt_eager = Runtime::new(
+            EagerMixedApp::new(base_rows(), SortableHitPolicy::EdgeBand(12.0)),
+            eager_mixed_view,
+            (240.0, 420.0),
+            Env::new(true, 1.0),
+        );
+        rt_eager.frame(0.0);
+        rt_eager.frame(1.0 / 60.0);
+        let rs = rect_of(&rt_eager, &item_key("mixed_eager", drag_from));
+        let rtall = rect_of(&rt_eager, &item_key("mixed_eager", "tall_mid"));
+        let sy = rs[1] + rs[3] * 0.5;
+        let hold_y = rtall[1] + offset_from_top;
+        rt_eager.pointer_move(40.0, sy);
+        rt_eager.pointer_down(40.0, sy);
+        for tick in 0..8 {
+            rt_eager.pointer_move(40.0, hold_y);
+            rt_eager.frame(1.0 / 60.0);
+            let target = rt_eager.state.sortable.target().expect("active target");
+            assert_eq!(
+                (target.gap, target.index),
+                (expected_gap, expected_index),
+                "eager stationary drag flickered on tick {tick} for from={drag_from}"
+            );
+        }
+        rt_eager.pointer_up(40.0, hold_y);
+
+        // Virtual runtime
+        let mut rt_virt = Runtime::new(
+            VirtualMixedApp::new(base_rows(), SortableHitPolicy::EdgeBand(12.0)),
+            virtual_mixed_view,
+            (240.0, 420.0),
+            Env::new(true, 1.0),
+        );
+        step_frames(&mut rt_virt, 2);
+        let vrs = rect_of(&rt_virt, &item_key("mixed_virtual", drag_from));
+        let vrtall = rect_of(&rt_virt, &item_key("mixed_virtual", "tall_mid"));
+        let vsy = vrs[1] + vrs[3] * 0.5;
+        let vhold_y = vrtall[1] + offset_from_top;
+        rt_virt.pointer_move(40.0, vsy);
+        rt_virt.pointer_down(40.0, vsy);
+        for tick in 0..8 {
+            rt_virt.pointer_move(40.0, vhold_y);
+            rt_virt.frame(1.0 / 60.0);
+            let target = rt_virt.state.sortable.target().expect("active virtual target");
+            assert_eq!(
+                (target.gap, target.index),
+                (expected_gap, expected_index),
+                "virtual stationary drag flickered on tick {tick} for from={drag_from}"
+            );
+        }
+        rt_virt.pointer_up(40.0, vhold_y);
+    }
 }

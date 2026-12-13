@@ -375,8 +375,9 @@ impl VirtualMeasure {
             .filter(|&vr| rect_has_height(vr))
             .is_none_or(|vr| rect_contains_y(vr, pointer_y));
 
-        if check_drop_onto && in_viewport {
-            let drag_set = DragIdSet::new(dragged_ids);
+        let drag_set = (check_drop_onto && in_viewport).then(|| DragIdSet::new(dragged_ids));
+
+        if let Some(ref drag_set) = drag_set {
             for (_, entry) in rows.range(range.clone()) {
                 if !entry.allow_drop_onto {
                     continue;
@@ -415,7 +416,18 @@ impl VirtualMeasure {
                 std::cmp::Ordering::Less => HitApproach::FromBelow,
                 std::cmp::Ordering::Equal => HitApproach::Midpoint,
             };
-            if pointer_past_item_threshold(r[1], r[3], pointer_y, hit_policy, approach) {
+            // Preserve the full 25% (before) / 50% (drop-onto) / 25% (after) split on drop-onto
+            // rows rather than letting `EdgeBand` flip either outer quarter across the item.
+            let item_policy = if entry.allow_drop_onto
+                && drag_set
+                    .as_ref()
+                    .is_some_and(|set| entry.id != primary_id && !set.contains(&entry.id))
+            {
+                SortableHitPolicy::Midpoint
+            } else {
+                hit_policy
+            };
+            if pointer_past_item_threshold(r[1], r[3], pointer_y, item_policy, approach) {
                 gap = idx + 1;
             }
         }
