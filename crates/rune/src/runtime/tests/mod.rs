@@ -24,6 +24,7 @@ mod fractional_insets;
 mod glyph_replay;
 mod group_member;
 mod group_opacity;
+mod growth_margins;
 mod hidden;
 mod hold_layout;
 mod hover_carry_and_flight;

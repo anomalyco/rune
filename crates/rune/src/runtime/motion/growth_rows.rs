@@ -141,11 +141,14 @@ impl RuntimeCore {
                 let Some(g) = self.motion.grows.get(id) else { continue };
                 if !first_row { y += f64::from(stack.gap); }
                 first_row = false;
+                let (mt, mb) = stack.row_margin(id, g.h);
+                y += f64::from(mt);
                 let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
                 let cur = y;
                 if let Some(&ri) = self.tree.node_index.get(id) {
                     let target = self.tree.nodes[ri].target;
-                    let row_unsettled = (g.h - (target[3] - target[1])).abs() > 1e-4;
+                    let row_unsettled = (g.h - (target[3] - target[1])).abs() > 1e-4
+                        || stack.row_margin_unsettled(id, g.h);
                     any_row_unsettled |= row_unsettled;
                     let diff = (cur - top_rel) as f32;
                     if !(settled_prefix && origin != 0.0 && diff.abs() <= 1e-3) {
@@ -199,10 +202,10 @@ impl RuntimeCore {
                     if lift > 0.0 {
                         self.paint.push_row_lift(ri, lift);
                     }
-                } else if g.h > 1e-4 {
+                } else if g.h > 1e-4 || mt.abs() > 1e-4 || mb.abs() > 1e-4 {
                     settled_prefix = false;
                 }
-                y = cur + f64::from(g.h);
+                y = cur + f64::from(g.h) + f64::from(mb);
             }
             // The stack itself presents the rows' heights, which scrolling follows.
             self.paint.row_h[ci] = (y + f64::from(stack.pad_bottom)) as f32;

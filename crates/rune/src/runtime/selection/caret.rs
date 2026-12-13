@@ -313,19 +313,21 @@ impl RuntimeCore {
         for r in std::iter::successors(Some(i), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
             let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
             let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
-            if applied && let Some(&top) = stack.tops.get(&nodes[r].id) {
-                let mut count = 0usize;
-                let before_r: f32 = stack.order.iter()
-                    .take_while(|&&id| id != nodes[r].id)
-                    .filter_map(|id| self.motion.grows.get(id))
-                    .map(|g| { count += 1; g.h })
-                    .sum::<f32>() + stack.gap * count as f32;
-                dy += stack.pad_top + before_r - top;
+            let rid = nodes[r].id;
+            if applied && let Some(&top) = stack.tops.get(&rid) {
+                if let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, rid) {
+                    dy += (presented - f64::from(top)) as f32;
+                }
             } else if stack.moving {
-                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c)) {
+                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
-                        dy += g.h - nodes[j].local.h;
+                        dy += (g.h - nodes[j].local.h) + stack.row_margin_delta(&nodes[j].id, g.h);
                     }
+                }
+                if let Some(g) = self.motion.grows.get(&rid)
+                    && let Some(m) = stack.margins.get(&rid)
+                {
+                    dy += m.effective(g.h).0 - m.top;
                 }
             }
         }

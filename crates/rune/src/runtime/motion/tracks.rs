@@ -189,6 +189,7 @@ impl MotionState {
             shrink_vec(&mut stack.order, 16);
             shrink_map(&mut stack.closing, 8);
             shrink_map(&mut stack.tops, 16);
+            shrink_map(&mut stack.margins, 16);
             shrink_map(&mut stack.pending_heights, 8);
             shrink_vec(&mut stack.seams, 8);
             shrink_vec(&mut stack.runs, 8);
@@ -290,6 +291,7 @@ impl MotionState {
                 .saturating_add(vb(&stack.order))
                 .saturating_add(mb(&stack.closing))
                 .saturating_add(mb(&stack.tops))
+                .saturating_add(mb(&stack.margins))
                 .saturating_add(mb(&stack.pending_heights))
                 .saturating_add(vb(&stack.seams))
                 .saturating_add(vb(&stack.runs));

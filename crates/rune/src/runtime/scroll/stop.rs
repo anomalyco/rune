@@ -129,28 +129,20 @@ impl RuntimeCore {
             let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
             let rid = nodes[r].id;
             if let Some(&top) = stack.tops.get(&rid) {
-                let mut before_r = 0.0f64;
-                let mut count = 0usize;
-                let mut found = false;
-                for &id in &stack.order {
-                    if id == rid {
-                        found = true;
-                        break;
-                    }
-                    if let Some(g) = self.motion.grows.get(&id) {
-                        before_r += f64::from(g.h);
-                        count += 1;
-                    }
-                }
-                if found {
-                    before_r += f64::from(stack.gap) * count as f64;
-                    y += f64::from(stack.pad_top) + before_r - f64::from(top);
+                if let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, rid) {
+                    y += presented - f64::from(top);
                 }
             } else if stack.moving {
-                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c)) {
+                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
-                        y += f64::from(g.h) - f64::from(nodes[j].local.h);
+                        y += f64::from(g.h) - f64::from(nodes[j].local.h)
+                            + f64::from(stack.row_margin_delta(&nodes[j].id, g.h));
                     }
+                }
+                if let Some(g) = self.motion.grows.get(&rid)
+                    && let Some(m) = stack.margins.get(&rid)
+                {
+                    y += f64::from(m.effective(g.h).0 - m.top);
                 }
             }
         }
