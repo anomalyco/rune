@@ -167,14 +167,10 @@ impl RuntimeCore {
                 let newly_closing = !stack.closing.contains_key(&old);
                 if g.glide().is_some() && newly_closing { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
-                if newly_closing && let Some(prev) = stack.margins.get(&old).copied() {
+                if newly_closing && !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
                     let (eff_top, eff_bottom) = prev.effective(g.h);
                     if eff_top != 0.0 || eff_bottom != 0.0 {
-                        stack.margins.insert(old, RowMargin {
-                            top: eff_top,
-                            bottom: eff_bottom,
-                            scale_ref_h: g.h,
-                        });
+                        stack.margins.insert(old, RowMargin::scaling(eff_top, eff_bottom, 0.0, 0.0, 0.0, g.h));
                     } else {
                         stack.margins.remove(&old);
                     }
@@ -227,7 +223,7 @@ impl RuntimeCore {
             let layout_h = nodes[j].target[3] - nodes[j].target[1];
             let mut h = layout_h;
             let was_closing = stack.closing.remove(&id).is_some();
-            let prev_margin = stack.margins.get(&id).copied();
+            let prev_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
             stack.tops.insert(id, nodes[j].target[1] - ctop);
             let streaming = nodes[j].streaming();
             let whole = nodes[j].whole() && !streaming;
@@ -347,8 +343,8 @@ impl RuntimeCore {
                     .grows
                     .get(&id)
                     .map_or((layout_h, layout_h, false), |g| (g.h, g.target, g.moving()));
-                let scale_ref_h = if snapped {
-                    0.0
+                let row_margin = if snapped {
+                    RowMargin::settled(resolved_mt, resolved_mb)
                 } else if is_new || was_closing {
                     let raw_aim = stack.pending_heights.get(&id).copied().unwrap_or(g_target);
                     let aim_h = if raw_aim > 1e-4 {
@@ -358,24 +354,43 @@ impl RuntimeCore {
                     } else {
                         raw_aim
                     };
-                    if g_h < aim_h - 1e-4 { aim_h } else { 0.0 }
+                    if g_h < aim_h - 1e-4 {
+                        if was_closing {
+                            let (start_top, start_bottom) =
+                                prev_margin.map_or((0.0, 0.0), |m| m.effective(g_h));
+                            RowMargin::scaling(
+                                resolved_mt,
+                                resolved_mb,
+                                start_top,
+                                start_bottom,
+                                g_h,
+                                aim_h,
+                            )
+                        } else {
+                            RowMargin::scaling(resolved_mt, resolved_mb, 0.0, 0.0, 0.0, aim_h)
+                        }
+                    } else {
+                        RowMargin::settled(resolved_mt, resolved_mb)
+                    }
+                } else if let Some(prev) = prev_margin
+                    && prev.scale_ref_h > 1e-4
+                    && g_h < prev.scale_ref_h - 1e-4
+                    && (g_now_moving
+                        || stack.pending_heights.contains_key(&id)
+                        || (streaming && g_h <= 1e-4 && layout_h > 1e-4))
+                {
+                    RowMargin::scaling(
+                        resolved_mt,
+                        resolved_mb,
+                        prev.start_top,
+                        prev.start_bottom,
+                        prev.start_h,
+                        prev.scale_ref_h,
+                    )
                 } else {
-                    let prev_ref = prev_margin.map_or(0.0, |m| m.scale_ref_h);
-                    let still_scaling = prev_ref > 1e-4
-                        && g_h < prev_ref - 1e-4
-                        && (g_now_moving
-                            || stack.pending_heights.contains_key(&id)
-                            || (streaming && g_h <= 1e-4 && layout_h > 1e-4));
-                    if still_scaling { prev_ref } else { 0.0 }
+                    RowMargin::settled(resolved_mt, resolved_mb)
                 };
-                stack.margins.insert(
-                    id,
-                    RowMargin {
-                        top: resolved_mt,
-                        bottom: resolved_mb,
-                        scale_ref_h,
-                    },
-                );
+                stack.margins.insert(id, row_margin);
             }
         }
         // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
@@ -475,7 +490,7 @@ impl RuntimeCore {
 }
 
 #[inline]
-fn resolve_margin_len(raw: taffy::style::CompactLength, basis: f32) -> (f32, bool) {
+pub(in crate::runtime::commit) fn resolve_margin_len(raw: taffy::style::CompactLength, basis: f32) -> (f32, bool) {
     match raw.tag() {
         taffy::style::CompactLength::LENGTH_TAG => {
             let v = raw.value();

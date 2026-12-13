@@ -313,9 +313,14 @@ impl RuntimeCore {
         for r in std::iter::successors(Some(i), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
             let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
             let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
+            if !nodes[r].in_flow() {
+                continue;
+            }
             let rid = nodes[r].id;
-            if applied && let Some(&top) = stack.tops.get(&rid) {
-                if let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, rid) {
+            if applied {
+                if let Some(&top) = stack.tops.get(&rid)
+                    && let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, rid)
+                {
                     dy += (presented - f64::from(top)) as f32;
                 }
             } else if stack.moving {
@@ -325,6 +330,7 @@ impl RuntimeCore {
                     }
                 }
                 if let Some(g) = self.motion.grows.get(&rid)
+                    && !stack.margins.is_empty()
                     && let Some(m) = stack.margins.get(&rid)
                 {
                     dy += m.effective(g.h).0 - m.top;

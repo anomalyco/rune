@@ -204,7 +204,8 @@ impl RuntimeCore {
                 if !is_closing && !g.streaming && g.paced() && g.h + 1.0 < g.target {
                     paced_unrevealed_above = true;
                 }
-                if let Some(m) = stack.margins.get_mut(id)
+                if !stack.margins.is_empty()
+                    && let Some(m) = stack.margins.get_mut(id)
                     && m.scale_ref_h > 1e-4
                     && !is_closing
                     && (g.h >= m.scale_ref_h - 1e-4
@@ -213,11 +214,11 @@ impl RuntimeCore {
                             && !stack.pending_heights.contains_key(id)
                             && !(g.streaming && g.h <= 1e-4)))
                 {
-                    m.scale_ref_h = 0.0;
+                    m.settle();
                 }
                 let (mt1, mb1) = stack.row_margin(id, g.h);
                 let margin_delta = (mt1 + mb1) - (mt0 + mb0);
-                stack.grown += (g.h - h0).max(0.0) + margin_delta.max(0.0);
+                stack.grown += ((g.h + mt1 + mb1) - (h0 + mt0 + mb0)).max(0.0);
                 st_growing |= stack.row_growing(id, g);
                 st_moving |= now_moving
                     || hold_behind_paced

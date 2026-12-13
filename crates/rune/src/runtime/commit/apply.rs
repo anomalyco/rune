@@ -5,7 +5,7 @@ use super::*;
 mod exits;
 mod finalize;
 mod growth;
-pub(in crate::runtime::commit) use growth::resolve_stack_margins;
+pub(in crate::runtime::commit) use growth::{resolve_margin_len, resolve_stack_margins};
 mod keep_epoch;
 pub(in crate::runtime) mod scan;
 mod unkeyed;

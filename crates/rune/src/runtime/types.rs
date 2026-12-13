@@ -316,21 +316,43 @@ impl AxisScroll {
     }
 }
 
-/// Per-row vertical margins owned by a growth [`Stack`], scaled linearly while a row opens or
-/// closes when `scale_ref_h > 0.0`.
+/// Per-row vertical margins owned by a growth [`Stack`], interpolated linearly from
+/// `(start_top, start_bottom)` at `start_h` to `(top, bottom)` at `scale_ref_h` while opening,
+/// resurrecting, or closing (`scale_ref_h == 0.0` = full margins held steady).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct RowMargin {
     pub(super) top: f32,
     pub(super) bottom: f32,
-    /// Reference height for opening/closing margin scaling (`0.0` = full margins held steady).
+    pub(super) start_top: f32,
+    pub(super) start_bottom: f32,
+    pub(super) start_h: f32,
+    /// Reference height for opening/resurrecting/closing margin scaling (`0.0` = full margins).
     pub(super) scale_ref_h: f32,
 }
 
 impl RowMargin {
     #[inline]
+    pub(in crate::runtime) fn settled(top: f32, bottom: f32) -> Self {
+        Self { top, bottom, start_top: 0.0, start_bottom: 0.0, start_h: 0.0, scale_ref_h: 0.0 }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scaling(
+        top: f32,
+        bottom: f32,
+        start_top: f32,
+        start_bottom: f32,
+        start_h: f32,
+        scale_ref_h: f32,
+    ) -> Self {
+        Self { top, bottom, start_top, start_bottom, start_h, scale_ref_h }
+    }
+
+    #[inline]
     pub(in crate::runtime) fn scale(self, h: f32) -> f32 {
-        if self.scale_ref_h > 1e-4 {
-            (h / self.scale_ref_h).clamp(0.0, 1.0)
+        let span = self.scale_ref_h - self.start_h;
+        if self.scale_ref_h > 1e-4 && span > 1e-4 {
+            ((h - self.start_h) / span).clamp(0.0, 1.0)
         } else {
             1.0
         }
@@ -339,7 +361,18 @@ impl RowMargin {
     #[inline]
     pub(in crate::runtime) fn effective(self, h: f32) -> (f32, f32) {
         let k = self.scale(h);
-        (self.top * k, self.bottom * k)
+        (
+            self.start_top + (self.top - self.start_top) * k,
+            self.start_bottom + (self.bottom - self.start_bottom) * k,
+        )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn settle(&mut self) {
+        self.start_top = 0.0;
+        self.start_bottom = 0.0;
+        self.start_h = 0.0;
+        self.scale_ref_h = 0.0;
     }
 }
 

@@ -114,14 +114,16 @@ impl GrowthRun {
             let Some(g) = grows.get_mut(id) else { continue };
             let at_edge = h > 1e-4 && h < extent - 1e-4;
             let h0 = g.h;
-            grown += (h - h0).max(0.0);
-            if !margins.is_empty()
+            let (mt0, mb0, mt1, mb1) = if !margins.is_empty()
                 && let Some(m) = margins.get(id)
             {
-                let (mt0, mb0) = m.effective(h0);
-                let (mt1, mb1) = m.effective(h);
-                grown += ((mt1 + mb1) - (mt0 + mb0)).max(0.0);
-            }
+                let (t0, b0) = m.effective(h0);
+                let (t1, b1) = m.effective(h);
+                (t0, b0, t1, b1)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            grown += ((h + mt1 + mb1) - (h0 + mt0 + mb0)).max(0.0);
             g.h = h;
             g.v = if at_edge { track.v } else { 0.0 };
             g.mask = if at_edge { track.mask } else { 0.0 };

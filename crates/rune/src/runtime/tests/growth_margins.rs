@@ -199,8 +199,8 @@ fn justify_end_between_and_auto_margins_reconcile_presented_positions() {
     for mode in [Mode::JustifyEnd, Mode::JustifyBetween, Mode::AutoBetween] {
         let build = |growth: bool| {
             let mut rt = Runtime::new(
-                growth,
-                move |&growth, _| {
+                (growth, mode),
+                |&(growth, mode), _| {
                     let mut stack = col().key("stack").size(240.0, 220.0).pt(10.0).pb(12.0);
                     if growth {
                         stack = stack.growth(GrowthSpec::default());
@@ -563,4 +563,145 @@ fn opening_resizing_closing_and_resurrecting_row_margin_lifecycle() {
     assert!(!stack.margins.contains_key(&b_id), "pruned closing row must leave stack.margins");
     assert!(!stack.order.contains(&b_id), "pruned closing row must leave stack.order");
     assert!((find_el(&rt.elements(), "c").rect[1] - 32.0).abs() < 1e-2);
+}
+
+#[test]
+fn half_collapsed_resurrection_to_larger_target_never_jumps_margin_backward() {
+    #[derive(Clone)]
+    struct RowSpec {
+        key: &'static str,
+        h: f32,
+        mt: f32,
+        mb: f32,
+    }
+
+    let mut rt = Runtime::new(
+        vec![
+            RowSpec { key: "a", h: 32.0, mt: 0.0, mb: 0.0 },
+            RowSpec { key: "b", h: 32.0, mt: 12.0, mb: 8.0 },
+            RowSpec { key: "c", h: 32.0, mt: 0.0, mb: 0.0 },
+        ],
+        |rows, _| {
+            let mut stack = col().key("stack").w(240.0).growth(GrowthSpec::default());
+            for r in rows {
+                stack = stack.child(
+                    el().key(r.key)
+                        .w_full()
+                        .h(r.h)
+                        .mt(r.mt)
+                        .mb(r.mb)
+                        .fill(Color::WHITE),
+                );
+            }
+            stack
+        },
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt, 60);
+    let stack_id = rt.tree.nodes[node_idx(&rt, "stack")].id;
+    let b_id = rt.tree.nodes[node_idx(&rt, "b")].id;
+
+    // Remove "b" and step past the 0.15 s hold until it is roughly half-collapsed (~16 pt).
+    rt.update(|rows, _| {
+        rows.remove(1);
+    });
+    rt.frame(0.0);
+    let mut mid_state = None;
+    for _ in 0..45 {
+        rt.frame(1.0 / 60.0);
+        if let Some(g) = rt.motion.grows.get(&b_id)
+            && g.h > 8.0
+            && g.h < 20.0
+        {
+            let (mt, mb) = rt.motion.stacks[&stack_id].row_margin(&b_id, g.h);
+            mid_state = Some((g.h, mt, mb));
+            break;
+        }
+    }
+    let (h_before, mt_before, mb_before) = mid_state.expect("must observe b mid-collapse");
+    assert!(mt_before > 2.5 && mt_before < 8.5, "mt_before={mt_before} at h={h_before}");
+
+    // Resurrect "b" to a LARGER target (64 pt, double its original 32 pt height): its effective
+    // margin must NOT drop backward (e.g. from ~6 pt to ~3 pt) and must climb monotonically to
+    // (12.0, 8.0).
+    rt.update(|rows, _| {
+        rows.insert(1, RowSpec { key: "b", h: 64.0, mt: 12.0, mb: 8.0 });
+    });
+    rt.frame(0.0);
+    let (mut prev_mt, mut prev_mb) =
+        rt.motion.stacks[&stack_id].row_margin(&b_id, rt.motion.grows[&b_id].h);
+    assert!(
+        (prev_mt - mt_before).abs() < 1e-3 && (prev_mb - mb_before).abs() < 1e-3,
+        "resurrection to larger target jumped margin: ({mt_before}, {mb_before}) -> ({prev_mt}, {prev_mb})"
+    );
+
+    for frame in 0..180 {
+        rt.frame(1.0 / 60.0);
+        let (mt, mb) = rt.motion.stacks[&stack_id].row_margin(&b_id, rt.motion.grows[&b_id].h);
+        assert!(
+            mt >= prev_mt - 1e-4 && mb >= prev_mb - 1e-4,
+            "frame {frame}: margin moved backward ({prev_mt}, {prev_mb}) -> ({mt}, {mb})"
+        );
+        prev_mt = mt;
+        prev_mb = mb;
+        if !rt.animating {
+            break;
+        }
+    }
+    assert!(!rt.animating);
+    assert!((prev_mt - 12.0).abs() < 1e-3 && (prev_mb - 8.0).abs() < 1e-3);
+    assert_eq!(rt.motion.stacks[&stack_id].margins[&b_id].scale_ref_h, 0.0);
+}
+
+#[test]
+fn negative_margin_slack_and_out_of_flow_child_dy() {
+    // 1. Opening a 32 pt row with -8 pt top margin consumes 24 pt of stack.grown, not 32 pt.
+    let mut rt = Runtime::new(
+        false,
+        |&show_neg, _| {
+            let mut stack = col()
+                .key("stack")
+                .w(240.0)
+                .growth(GrowthSpec::default())
+                .child(el().key("a").w_full().h(32.0))
+                .child(el().key("overlay").absolute(4.0, 4.0).size(16.0, 16.0));
+            if show_neg {
+                stack = stack.child(el().key("neg").w_full().h(32.0).mt(-8.0));
+            }
+            stack
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt, 60);
+    let stack_id = rt.tree.nodes[node_idx(&rt, "stack")].id;
+
+    rt.update(|show, _| *show = true);
+    rt.frame(0.0);
+    // While the stack is actively animating, an out-of-flow child absent from `stack.tops` must
+    // never inherit preceding growth deltas in `stack_row_dy`.
+    let overlay_idx = node_idx(&rt, "overlay");
+    assert_eq!(
+        rt.core().stack_row_dy(&rt.tree.nodes, overlay_idx),
+        0.0,
+        "out-of-flow child must report zero stack_row_dy"
+    );
+
+    let mut total_grown = 0.0f32;
+    let mut still_moving = true;
+    for _ in 0..180 {
+        still_moving = rt.step_growth(1.0 / 60.0);
+        if let Some(st) = rt.motion.stacks.get_mut(&stack_id) {
+            total_grown += std::mem::take(&mut st.grown);
+        }
+        if !still_moving {
+            break;
+        }
+    }
+    assert!(!still_moving, "growth track must settle");
+    assert!(
+        (total_grown - 24.0).abs() < 0.25,
+        "32 pt row with -8 pt margin must consume ~24 pt slack, got {total_grown}"
+    );
 }
