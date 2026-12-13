@@ -49,11 +49,15 @@ impl DirtyImages {
 impl ImageAtlas {
     /// Summarizes dirty image atlas writes pending upload for partial-damage planning.
     ///
-    /// Active pages that require a full upload, grew in height, or overflowed the per-page
-    /// dirty-rect bound emit a page-scoped [`DirtyAtlasRect`] covering `[0, 0, width, height]` on
-    /// `page_idx` so only `KIND_IMAGE` instances sampling that page are invalidated while already-
-    /// resident pages remain untouched. Evicted, dropped, reset, or invalidated pages still return
-    /// [`DirtyImages::Whole`].
+    /// Active pages that require a full upload, pre-uploaded adoption, shelf height growth
+    /// (`resized` — conservative because GPU row-copy preservation can fall back to full page
+    /// reconstruction when `COPY_SRC` is unavailable or a shared texture is busy), or overflowed
+    /// the per-page dirty-rect bound emit a page-scoped [`DirtyAtlasRect`] covering
+    /// `[0, 0, width, height]` on `page_idx` so only `KIND_IMAGE` instances sampling that page are
+    /// invalidated while already-resident pages remain untouched. Retired empty pages
+    /// (`live_slots == 0`, inactive or truncated) are skipped because no live quad samples them
+    /// and `Damage::plan` already diffs unmounted quads; full resets, clears, and in-place page
+    /// reclaims (`dirty_whole`) still return [`DirtyImages::Whole`].
     #[doc(hidden)]
     pub fn dirty_images(&self) -> DirtyImages {
         if self.dirty_whole {
@@ -62,10 +66,10 @@ impl ImageAtlas {
         let mut rects: Option<Vec<DirtyAtlasRect>> = None;
         for &page_idx in &self.dirty_pages {
             let Some(page) = self.pages.get(page_idx) else {
-                return DirtyImages::Whole;
+                continue;
             };
             if !page.is_active() {
-                return DirtyImages::Whole;
+                continue;
             }
             if page.dirty.is_none() && !page.pending_adopt {
                 continue;

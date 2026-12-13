@@ -75,6 +75,11 @@ impl RuntimeCore {
                 (s.x.offset, s.offset)
             });
         let Some(armed) = bridge.armed_pose_layer().copied() else {
+            if !bridge.contents.iter().any(|c| c.root_node == viewport_id)
+                && !self.node_declares_retained_layer(viewport_id)
+            {
+                return Err(PoseRejectReason::NoArmedLayer);
+            }
             let can_lazy_arm = bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && self.viewport_allows_lazy_pose_arm(viewport_id, new_offset, &bridge.contents[0]);
@@ -218,10 +223,10 @@ impl RuntimeCore {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
-        if !self.viewport_root_observers_clean(i) {
+        if !self.viewport_root_observers_clean(i, Some(f64::from(new_offset.y))) {
             return false;
         }
-        match self.structural_virtual_list_for_viewport(i) {
+        match self.structural_virtual_list_for_viewport_at(i, Some(new_offset.y)) {
             Ok(None) => {
                 coverage_allows_refill_arm(&content.painted_coverage, content.instances.len())
                     && content
@@ -235,7 +240,7 @@ impl RuntimeCore {
         }
     }
 
-    fn viewport_root_observers_clean(&self, viewport_idx: usize) -> bool {
+    fn viewport_root_observers_clean(&self, viewport_idx: usize, target_y: Option<f64>) -> bool {
         let n = &self.tree.nodes[viewport_idx];
         if n.virtual_list() || n.virtual_items() || n.scroll_snap.is_some() {
             return false;
@@ -244,12 +249,13 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get(&n.id) else {
                 return false;
             };
+            let eval_y = target_y.unwrap_or(st.offset);
             if st.laid().is_some()
                 || (sc.stick_bottom
                     && (st.pinned()
                         || st.slack.height() != 0.0
                         || st.slack.moving()
-                        || st.offset >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+                        || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
             {
                 return false;
             }
@@ -272,13 +278,27 @@ impl RuntimeCore {
         true
     }
 
+    /// Returns `true` when `viewport_id` declares a `.retained_layer(...)` (even if currently
+    /// in pass-through rather than present in `bridge.contents`).
+    #[inline]
+    pub(super) fn node_declares_retained_layer(&self, viewport_id: NodeId) -> bool {
+        self.tree
+            .node_index
+            .get(&viewport_id)
+            .and_then(|&vi| self.tree.nodes.get(vi))
+            .and_then(|n| n.cold.get())
+            .and_then(|c| c.retained_layer.as_deref())
+            .is_some()
+    }
+
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,
     /// scroll-snap, or scroll-observer callbacks requiring a full UI pass.
     pub(super) fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
-        self.viewport_root_observers_clean(i) && self.eligible_virtual_list_for_viewport(i).is_ok()
+        self.viewport_root_observers_clean(i, None)
+            && self.eligible_virtual_list_for_viewport(i).is_ok()
     }
 
     /// Checks whether the runtime has zero unrelated pending work so a `PoseOnly` frame may run

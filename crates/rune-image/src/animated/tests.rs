@@ -845,11 +845,13 @@ fn atlas_end_frame_rest_and_clear_trim_streamed_animations() {
     let _ = atlas.place_at(img_big.pixels(), [1100.0, 16.0], Some(0.0)).unwrap();
     atlas.end_frame();
 
-    // Frame 1: draw only small -> page 1 (big) is untouched, so end_frame evicts & trims big.
+    // Draw only small until page 1 (big) expires past UNSHOWN_GRACE_FRAMES -> end_frame evicts & trims big.
     let gen_big_before = stream_big.test_slot().0;
-    let _ = atlas.place_at(img_small.pixels(), [32.0, 16.0], Some(0.05)).unwrap();
-    atlas.end_frame();
-    assert_eq!(stream_big.test_slot().0, gen_big_before + 1, "end_frame must trim evicted animation");
+    for _ in 0..crate::atlas::UNSHOWN_GRACE_FRAMES {
+        let _ = atlas.place_at(img_small.pixels(), [32.0, 16.0], Some(0.05)).unwrap();
+        atlas.end_frame();
+    }
+    assert_eq!(stream_big.test_slot().0, gen_big_before + 1, "end_frame must trim evicted animation after grace");
     assert_eq!((stream_big.test_slot().3, stream_big.test_slot().4), (None, None));
 
     // Frame 2: draw nothing -> small stays cached on page 0 until rest().

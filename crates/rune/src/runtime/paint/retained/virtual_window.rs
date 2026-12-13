@@ -166,6 +166,18 @@ impl RuntimeCore {
         &self,
         viewport_idx: usize,
     ) -> Result<Option<(usize, &VirtualList)>, ()> {
+        self.structural_virtual_list_for_viewport_at(viewport_idx, None)
+    }
+
+    /// Like [`Self::structural_virtual_list_for_viewport`], evaluating `stick_bottom` distance and
+    /// offset bounds against `target_offset_y` when provided (for pre-arming on Notch 1 UP from
+    /// `stick_bottom` before the first frame steps `st.offset` off `st.max`) while keeping live
+    /// `st.offset` validation for actual `PoseOnly` admission.
+    pub(super) fn structural_virtual_list_for_viewport_at(
+        &self,
+        viewport_idx: usize,
+        target_offset_y: Option<f32>,
+    ) -> Result<Option<(usize, &VirtualList)>, ()> {
         let Some(scroll_node) = self.tree.nodes.get(viewport_idx) else {
             return Err(());
         };
@@ -197,10 +209,11 @@ impl RuntimeCore {
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else {
             return Err(());
         };
+        let eval_y = target_offset_y.map_or(st.offset, f64::from);
         if st.pinned()
             || (sc.stick_bottom
                 && (st.slack.moving()
-                    || st.offset >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+                    || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
             || st.held
             || st.slack.height() != 0.0
             || st.laid().is_some()
@@ -209,11 +222,15 @@ impl RuntimeCore {
             || st.x.carried()
             || st.x.offset != 0.0
             || st.x.max != 0.0
+            || !eval_y.is_finite()
             || !st.offset.is_finite()
             || !st.max.is_finite()
             || st.offset < -1e-3
             || st.offset > st.max + 1e-3
+            || eval_y < -1e-3
+            || eval_y > st.max + 1e-3
             || st.offset >= POSE_VIRTUAL_REBASE_LIMIT_PT
+            || eval_y >= POSE_VIRTUAL_REBASE_LIMIT_PT
         {
             return Err(());
         }

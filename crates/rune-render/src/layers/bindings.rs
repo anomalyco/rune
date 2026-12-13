@@ -233,10 +233,23 @@ impl Layers {
         self.page_bindings.sync_uploaded_image_slots(page, images);
     }
 
+    /// Advances the per-page bind-group version for `index` and bumps `image_structural_gen`
+    /// (fail-closed default whenever an existing page slot is replaced with a different allocation,
+    /// format, or dimensions).
     pub fn bump_image_version(&mut self, index: usize) {
         let v = self.page_bindings.alloc_version();
         self.page_bindings.image_versions[index] = v;
         self.bump_image_structural_gen_only();
+    }
+
+    /// Advances the per-page bind-group version for `index` without bumping
+    /// `image_structural_gen`, reserved strictly for proven UV-preserving texture refreshes:
+    /// newly appended pages (`index >= old_len`), append-only shelf height growth (`0..old_h`
+    /// texel UVs preserved on `Rgba8UnormSrgb` with identical width), and same-allocation
+    /// `PageTextureRing` spare rotations.
+    pub fn bump_image_version_preserving_uvs(&mut self, index: usize) {
+        let v = self.page_bindings.alloc_version();
+        self.page_bindings.image_versions[index] = v;
     }
 
     pub fn bump_all_image_content_versions(&mut self) {
@@ -690,3 +703,7 @@ fn page_drawn(i: &Instance) -> Option<BatchBind> {
         | Kind::Effect | Kind::BackdropBlur => None,
     }
 }
+
+#[cfg(test)]
+#[path = "bindings_tests.rs"]
+mod tests;

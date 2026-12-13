@@ -5,14 +5,14 @@ use std::collections::HashSet;
 
 use super::{
     IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, IMAGE_PAGE_START_ROWS,
-    ImageAtlas, ImagePage, PAGE0_UNSHOWN_GRACE_FRAMES, RelocatedSlot,
+    ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
 };
 
 impl ImageAtlas {
-    /// Forgets dropped images everywhere, unshown slots on shelf page 0 past
-    /// `PAGE0_UNSHOWN_GRACE_FRAMES`, images on untouched pages above page 0, and oldest
-    /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
-    /// freeing their shelf spans and emptying pages left with zero slots.
+    /// Forgets dropped images everywhere, unshown live slots on pages `0..IMAGE_ATLAS_MAX_PAGES`
+    /// past `UNSHOWN_GRACE_FRAMES`, images on untouched overflow pages `>= IMAGE_ATLAS_MAX_PAGES`,
+    /// and oldest unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` /
+    /// `IMAGE_ATLAS_MAX_PAGES`, freeing their shelf spans and emptying pages left with zero slots.
     pub fn end_frame(&mut self) {
         if self.gpu_budget_active() {
             self.end_frame_budgeted();
@@ -25,13 +25,12 @@ impl ImageAtlas {
                 if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
             }
         }
-        let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
             let keep = s.touched
                 || (s.live.strong_count() > 0
-                    && if s.page == 0 {
-                        first_kept && frame.saturating_sub(s.last_frame) < PAGE0_UNSHOWN_GRACE_FRAMES
+                    && if s.page < IMAGE_ATLAS_MAX_PAGES {
+                        frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
                     } else {
                         pages[s.page].touched
                     });

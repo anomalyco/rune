@@ -291,6 +291,7 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
     let v1_init = renderer.layers.targets[1].as_ref().unwrap().bound_images[0].1;
 
     // Resize middle page 1 in place (1024×1024 -> 1280×1280) while keeping pages 0 and 2 untouched.
+    drop(p1);
     assert_eq!(images.place(&p0, [1024.0, 1024.0]).expect("keep page 0").page, 0);
     assert_eq!(images.place(&p2, [1024.0, 1024.0]).expect("keep page 2").page, 2);
     images.end_frame();
@@ -311,6 +312,7 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
 
     // Drop middle page 1 (`None` with len == 3), upload, then recreate page 1 at the EXACT SAME
     // dimensions (1280×1280).
+    drop(p1_big);
     assert_eq!(images.place(&p0, [1024.0, 1024.0]).expect("keep page 0").page, 0);
     assert_eq!(images.place(&p2, [1024.0, 1024.0]).expect("keep page 2").page, 2);
     images.end_frame();

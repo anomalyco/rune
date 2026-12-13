@@ -19,6 +19,7 @@ impl Renderer {
         index: usize,
         meta: StandalonePageMeta,
         #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
+        is_new_append: bool,
         dropped_or_replaced: &mut bool,
     ) -> bool {
         let key = (meta.source_id, meta.mip_level, meta.generation, meta.gpu_alloc_id);
@@ -50,7 +51,8 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|(t, _)| *t == uploaded.texture);
             if !same_binding {
-                *dropped_or_replaced |= self.unbind_image_page(index);
+                let replaced = self.unbind_image_page(index);
+                *dropped_or_replaced |= replaced;
                 let bind = Self::image_bind_group_mip(
                     device,
                     &self.bind_layout,
@@ -74,7 +76,11 @@ impl Renderer {
                 {
                     st.ref_count = st.ref_count.saturating_add(1);
                 }
-                self.layers.bump_image_version(index);
+                if is_new_append && !replaced {
+                    self.layers.bump_image_version_preserving_uvs(index);
+                } else {
+                    self.layers.bump_image_version(index);
+                }
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
@@ -195,7 +201,8 @@ impl Renderer {
             && self.uploads.block_images.mip_levels[index] == view_mip
             && self.images[index].as_ref().is_some_and(|(t, _)| *t == tex);
         if !same_binding {
-            *dropped_or_replaced |= self.unbind_image_page(index);
+            let replaced = self.unbind_image_page(index);
+            *dropped_or_replaced |= replaced;
             let bind = Self::image_bind_group_mip(
                 device,
                 &self.bind_layout,
@@ -219,7 +226,11 @@ impl Renderer {
             {
                 st.ref_count = st.ref_count.saturating_add(1);
             }
-            self.layers.bump_image_version(index);
+            if is_new_append && !replaced {
+                self.layers.bump_image_version_preserving_uvs(index);
+            } else {
+                self.layers.bump_image_version(index);
+            }
             self.layers.sync_uploaded_image_slots(index, images);
             self.layers.invalidate_caches_for_image_page(index);
             self.layers.bump_image_page_content(index);

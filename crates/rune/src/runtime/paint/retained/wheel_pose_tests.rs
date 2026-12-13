@@ -726,3 +726,212 @@ fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_s
         "invisible retained layer with captured cycle must fail closed on loop_step"
     );
 }
+
+#[test]
+fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
+    fn chat_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("transcript")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .virtual_rows(
+                80,
+                30.0,
+                |_: &(), i| format!("msg-{i}").into(),
+                |_: &(), i| {
+                    el().key(format!("msg-{i}"))
+                        .size(180.0, 30.0)
+                        .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+                },
+            );
+        let spec = RetainedLayerSpec::new(RetainedLayerId(51))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("chat-scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 150.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(list)
+                .retained_layer(spec),
+        )
+    }
+
+    // 1. Active retained layer pinned at `stick_bottom`: Notch 1 UP requests `lazy_pose_arm`
+    //    immediately on the notch event (before the first frame steps `st.offset` off `st.max`).
+    let mut rt = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_pinned("chat-scroll"), Some(true));
+    assert!(
+        rt.present_layer_content(RetainedLayerId(51)).is_some(),
+        "active retained layer must be captured while pinned at stick_bottom",
+    );
+    let b = rt.core().paint.present.as_deref().unwrap();
+    assert!(b.has_active_layers() && b.armed_pose_layer().is_none() && !b.wants_lazy_pose_arm());
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    assert_eq!(rt.scroll_pinned("chat-scroll"), Some(false));
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "Notch 1 UP from stick_bottom must request lazy_pose_arm before st.offset steps",
+    );
+
+    // 2. Passthrough retained viewport (`!bridge.has_active_layers()`) pinned at `stick_bottom`:
+    //    Notch 1 UP likewise requests `lazy_pose_arm` immediately against target `aim_y`.
+    let mut rt_pass = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt_pass);
+    assert_eq!(rt_pass.scroll_pinned("chat-scroll"), Some(true));
+    rt_pass
+        .core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .contents
+        .clear();
+    let bp = rt_pass.core().paint.present.as_deref().unwrap();
+    assert!(!bp.has_active_layers() && bp.armed_pose_layer().is_none() && !bp.wants_lazy_pose_arm());
+    rt_pass.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    assert_eq!(rt_pass.scroll_pinned("chat-scroll"), Some(false));
+    assert!(
+        rt_pass
+            .core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "passthrough Notch 1 UP from stick_bottom must request lazy_pose_arm against aim_y",
+    );
+}
+
+#[test]
+fn non_retained_viewport_wheel_does_not_record_no_armed_layer_or_wheel_frame() {
+    fn split_view(_: &(), _: &mut Cx<()>) -> El {
+        let sidebar_rows = (0..24usize).map(|i| {
+            el().key(format!("sb-{i}"))
+                .size(90.0, 28.0)
+                .fill(if i % 2 == 0 { CARD_A } else { CARD_B })
+        });
+        let main_rows = (0..24usize).map(|i| {
+            el().key(format!("mn-{i}"))
+                .size(90.0, 28.0)
+                .fill(if i % 2 == 0 { CARD_B } else { CARD_A })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(52)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 720.0),
+            0.0,
+        ));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                col()
+                    .key("sidebar")
+                    .absolute(10.0, 10.0)
+                    .size(100.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(sidebar_rows),
+            )
+            .child(
+                col()
+                    .key("main")
+                    .absolute(120.0, 10.0)
+                    .size(100.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(main_rows)
+                    .retained_layer(spec),
+            )
+    }
+
+    let mut rt = Runtime::new((), split_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(rt.present_layer_content(RetainedLayerId(52)).is_some());
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .armed_pose_layer()
+            .is_none()
+    );
+
+    let tel0 = rt.present_pose_telemetry();
+
+    // Scrolling the non-retained sidebar (both notched and precise wheel) must not attribute
+    // `wheel_frames_total` or `PoseRejectReason::NoArmedLayer` to the unarmed retained layer.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -40.0)
+            .at(60.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(60.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let tel_after_sidebar = rt.present_pose_telemetry();
+    assert_eq!(
+        tel_after_sidebar.wheel_frames_total, tel0.wheel_frames_total,
+        "non-retained sidebar wheel must not increment wheel_frames_total",
+    );
+    assert_eq!(
+        tel_after_sidebar.rejection_count(PoseRejectReason::NoArmedLayer),
+        tel0.rejection_count(PoseRejectReason::NoArmedLayer),
+        "non-retained sidebar wheel must not record PoseRejectReason::NoArmedLayer",
+    );
+    assert!(
+        !rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+    );
+
+    // Scrolling the retained main viewport still records `NoArmedLayer` once and requests arming.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -16.0)
+            .at(170.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let tel_after_main = rt.present_pose_telemetry();
+    assert_eq!(tel_after_main.wheel_frames_total, tel0.wheel_frames_total + 1);
+    assert_eq!(
+        tel_after_main.rejection_count(PoseRejectReason::NoArmedLayer),
+        tel0.rejection_count(PoseRejectReason::NoArmedLayer) + 1,
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+    );
+}

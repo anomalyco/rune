@@ -886,22 +886,27 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
         "append-only image shelf hit must match reference render bit-for-bit"
     );
 
-    // 2. Shelf page-0 resize (> page0_height rows) MUST bump `image_structural_gen` and reject.
+    // 2. Append-only shelf page-0 height growth (> page0_height rows) preserves existing `0..old_h`
+    //    texel UVs: `image_structural_gen` stays unchanged, `UploadPrefix` hits, and output matches
+    //    the reference render bit-for-bit.
     let struct_before_grow = fast.layers.image_structural_gen;
     let tall_h = page0_height + 40;
     let big_sprite =
         crate::pixels::Pixels::from_rgba(64, tall_h, [200u8, 80, 220, 255].repeat((64 * tall_h) as usize));
     rt_fast.state.tail.set("v3");
+    rt_ref.state.tail.set("v3");
     rt_fast.frame(dt);
+    rt_ref.frame(dt);
     assert!(rt_fast.images.place(&big_sprite, [64.0, tall_h as f32]).is_some());
     assert!(
         rt_fast.images.pages[0].height > page0_height,
         "placing taller sprite must grow shelf page 0"
     );
     let grow_stats = render_fast(&mut rt_fast, &mut fast);
-    assert!(
-        fast.layers.image_structural_gen > struct_before_grow,
-        "shelf page resize must advance image_structural_gen"
+    render_ref(&mut rt_ref, &mut ref_r);
+    assert_eq!(
+        fast.layers.image_structural_gen, struct_before_grow,
+        "append-only shelf page height growth must preserve image_structural_gen"
     );
     assert_eq!(
         (
@@ -909,8 +914,13 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
             grow_stats.prefix_fallbacks,
             grow_stats.reject_reasons.image_epoch_changed,
         ),
-        (0, 1, 1),
-        "shelf page resize must fail closed with RejectReason::ImageEpochChanged"
+        (1, 0, 0),
+        "append-only shelf page height growth must hit UploadPrefix without ImageEpochChanged"
+    );
+    assert_eq!(
+        fast_target.read(device),
+        ref_target.read(device),
+        "append-only shelf page height growth hit must match reference render bit-for-bit"
     );
 
     // 3. Page eviction / shrink prune (`rest()` + `prune_images()`) MUST bump
