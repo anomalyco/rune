@@ -1,7 +1,7 @@
 //! Feeds an attached [`Rewind`](crate::rewind::Rewind) each frame: every keyed or trace-named
 //! element on screen, its drawn rect and opacity (ancestors included).
 
-use std::cell::RefCell;
+use std::mem::size_of;
 
 use super::*;
 
@@ -18,8 +18,7 @@ struct RewindTargetSlot {
 }
 
 #[derive(Default)]
-struct RewindTargetCache {
-    writer_id: u64,
+pub(super) struct RewindTargetCache {
     valid: bool,
     tape_id: u64,
     nodes_ptr: usize,
@@ -45,12 +44,35 @@ struct RewindTargetCache {
 
 impl RewindTargetCache {
     #[inline]
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.valid = false;
         self.baseline_synced = false;
         self.has_duplicate_keys = false;
         self.slots.clear();
         self.pending_deltas.clear();
+    }
+
+    pub(super) fn rest(&mut self) {
+        self.invalidate();
+        crate::runtime::rest::shrink_clear(&mut self.slots, 32);
+        crate::runtime::rest::shrink_clear(&mut self.pending_deltas, 32);
+        crate::runtime::rest::shrink_set(&mut self.seen_keys, 32);
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(size_of::<RewindTargetSlot>())
+            .saturating_add(
+                self.pending_deltas
+                    .capacity()
+                    .saturating_mul(size_of::<(u32, crate::rewind::Q)>()),
+            )
+            .saturating_add(
+                self.seen_keys
+                    .capacity()
+                    .saturating_mul(size_of::<crate::rewind::StableKey>() + 1),
+            )
     }
 
     #[inline]
@@ -116,54 +138,13 @@ impl RewindTargetCache {
     }
 }
 
-thread_local! {
-    static REWIND_CACHES: RefCell<Vec<RewindTargetCache>> = const { RefCell::new(Vec::new()) };
-}
-
-fn with_writer_cache<R>(writer_id: u64, f: impl FnOnce(&mut RewindTargetCache) -> R) -> R {
-    REWIND_CACHES.with(|cell| {
-        let mut caches = cell.borrow_mut();
-        let idx = if let Some(pos) = caches.iter().position(|c| c.writer_id == writer_id) {
-            pos
-        } else {
-            if caches.len() >= 16 {
-                caches.remove(0);
-            }
-            caches.push(RewindTargetCache {
-                writer_id,
-                ..RewindTargetCache::default()
-            });
-            caches.len() - 1
-        };
-        f(&mut caches[idx])
-    })
-}
-
-fn invalidate_writer_cache(writer_id: u64) {
-    let _ = REWIND_CACHES.try_with(|cell| {
-        let mut caches = cell.borrow_mut();
-        if let Some(cache) = caches.iter_mut().find(|c| c.writer_id == writer_id) {
-            cache.invalidate();
-        }
-    });
-}
-
-#[cfg(test)]
-pub(in crate::runtime) fn writer_cache_stats(writer_id: u64) -> (u64, u64, u64, u64) {
-    REWIND_CACHES
-        .try_with(|cell| {
-            let caches = cell.borrow();
-            caches
-                .iter()
-                .find(|c| c.writer_id == writer_id)
-                .map_or((0, 0, 0, 0), |c| {
-                    (c.hits, c.rebuilds, c.unchanged_fast_frames, c.delta_fast_frames)
-                })
-        })
-        .unwrap_or((0, 0, 0, 0))
-}
-
 impl tracks::MotionState {
+    #[cfg(test)]
+    pub(in crate::runtime) fn rewind_cache_stats(&self) -> (u64, u64, u64, u64) {
+        let c = self.rewind_cache.borrow();
+        (c.hits, c.rebuilds, c.unchanged_fast_frames, c.delta_fast_frames)
+    }
+
     pub(crate) fn record_rewind(
         &self,
         clock: f64,
@@ -182,148 +163,147 @@ impl tracks::MotionState {
                 if let Some((lists, nodes_gen)) =
                     crate::runtime::node_lists::lookup_fresh_node_lists(nodes)
                 {
-                    with_writer_cache(writer_id, |cache| {
-                        let epoch = tape.sync_compaction_epoch();
-                        let tape_id = tape.tape_id();
-                        let nodes_ptr = nodes.as_ptr() as usize;
-                        let nodes_len = nodes.len();
-                        if !cache.matches(tape_id, nodes_ptr, nodes_len, nodes_gen, epoch) {
-                            cache.rebuild(
-                                tape_id,
-                                nodes,
-                                nodes_gen,
-                                epoch,
-                                &lists.rewind_targets,
-                                |key| tape.lookup_slot(key),
-                            );
-                        } else {
-                            #[cfg(test)]
-                            {
-                                cache.hits += 1;
-                            }
-                        }
-
-                        if cache.baseline_synced
-                            && cache.synced_serial == tape.serial()
-                            && cache.synced_delta_epoch == tape.delta_epoch()
-                            && !cache.has_duplicate_keys
-                            && tape.can_record_unchanged(writer_id, viewport)
+                    let mut cache = self.rewind_cache.borrow_mut();
+                    let epoch = tape.sync_compaction_epoch();
+                    let tape_id = tape.tape_id();
+                    let nodes_ptr = nodes.as_ptr() as usize;
+                    let nodes_len = nodes.len();
+                    if !cache.matches(tape_id, nodes_ptr, nodes_len, nodes_gen, epoch) {
+                        cache.rebuild(
+                            tape_id,
+                            nodes,
+                            nodes_gen,
+                            epoch,
+                            &lists.rewind_targets,
+                            |key| tape.lookup_slot(key),
+                        );
+                    } else {
+                        #[cfg(test)]
                         {
-                            cache.pending_deltas.clear();
-                            let mut need_full = false;
-                            for slot in &mut cache.slots {
-                                let i = slot.node_idx as usize;
-                                let seen_now = paint.was_seen(i, true);
-                                if seen_now != slot.was_seen {
-                                    need_full = true;
-                                    break;
-                                }
-                                if !seen_now {
-                                    continue;
-                                }
-                                let drawn = paint.drawn[i];
-                                let opacity = paint.inh_scratch[i].opacity;
-                                let drawn_bits = drawn.map(f32::to_bits);
-                                let opacity_bits = opacity.to_bits();
-                                if drawn_bits == slot.last_drawn_bits
-                                    && opacity_bits == slot.last_opacity_bits
-                                {
-                                    continue;
-                                }
-                                let id = slot.tape_slot;
-                                if !tape.is_present_slot_for_key(id, slot.key) {
-                                    need_full = true;
-                                    break;
-                                }
-                                let q = crate::rewind::quantize(drawn, opacity);
-                                slot.last_drawn_bits = drawn_bits;
-                                slot.last_opacity_bits = opacity_bits;
-                                if q != tape.last_q(id) {
-                                    cache.pending_deltas.push((id, q));
-                                }
-                            }
-                            if !need_full {
-                                let is_unchanged = cache.pending_deltas.is_empty();
-                                let recorded = if is_unchanged {
-                                    tape.record_unchanged(writer_id, clock, viewport)
-                                } else {
-                                    tape.record_slot_q_deltas(
-                                        writer_id,
-                                        clock,
-                                        viewport,
-                                        &cache.pending_deltas,
-                                    )
-                                };
-                                cache.pending_deltas.clear();
-                                let epoch_after = tape.sync_compaction_epoch();
-                                if recorded && epoch_after == epoch {
-                                    #[cfg(test)]
-                                    if is_unchanged {
-                                        cache.unchanged_fast_frames += 1;
-                                    } else {
-                                        cache.delta_fast_frames += 1;
-                                    }
-                                    return;
-                                }
-                                cache.invalidate();
-                                if recorded {
-                                    return;
-                                }
-                            } else {
-                                cache.pending_deltas.clear();
-                            }
+                            cache.hits += 1;
                         }
+                    }
 
-                        let epoch_before = tape.sync_compaction_epoch();
-                        if !cache.matches(tape_id, nodes_ptr, nodes_len, nodes_gen, epoch_before) {
-                            cache.rebuild(
-                                tape_id,
-                                nodes,
-                                nodes_gen,
-                                epoch_before,
-                                &lists.rewind_targets,
-                                |key| tape.lookup_slot(key),
-                            );
-                        }
-                        tape.begin(clock, viewport);
+                    if cache.baseline_synced
+                        && cache.synced_serial == tape.serial()
+                        && cache.synced_delta_epoch == tape.delta_epoch()
+                        && !cache.has_duplicate_keys
+                        && tape.can_record_unchanged(writer_id, viewport)
+                    {
+                        cache.pending_deltas.clear();
+                        let mut need_full = false;
                         for slot in &mut cache.slots {
                             let i = slot.node_idx as usize;
                             let seen_now = paint.was_seen(i, true);
-                            slot.was_seen = seen_now;
+                            if seen_now != slot.was_seen {
+                                need_full = true;
+                                break;
+                            }
                             if !seen_now {
                                 continue;
                             }
                             let drawn = paint.drawn[i];
                             let opacity = paint.inh_scratch[i].opacity;
-                            slot.last_drawn_bits = drawn.map(f32::to_bits);
-                            slot.last_opacity_bits = opacity.to_bits();
+                            let drawn_bits = drawn.map(f32::to_bits);
+                            let opacity_bits = opacity.to_bits();
+                            if drawn_bits == slot.last_drawn_bits
+                                && opacity_bits == slot.last_opacity_bits
+                            {
+                                continue;
+                            }
+                            let id = slot.tape_slot;
+                            if !tape.is_present_slot_for_key(id, slot.key) {
+                                need_full = true;
+                                break;
+                            }
                             let q = crate::rewind::quantize(drawn, opacity);
-                            let n = &nodes[i];
-                            slot.tape_slot = tape.sample_cached_slot(
-                                slot.tape_slot,
-                                slot.key,
-                                q,
-                                false,
-                                n.trace_name,
-                                || n.key.as_deref().unwrap_or(n.path.as_str()),
-                            );
+                            slot.last_drawn_bits = drawn_bits;
+                            slot.last_opacity_bits = opacity_bits;
+                            if q != tape.last_q(id) {
+                                cache.pending_deltas.push((id, q));
+                            }
                         }
-                        tape.end_for(writer_id);
-                        let epoch_after = tape.sync_compaction_epoch();
-                        if epoch_after == epoch_before && tape.can_record_unchanged(writer_id, viewport)
-                        {
-                            cache.baseline_synced = true;
-                            cache.synced_serial = tape.serial();
-                            cache.synced_delta_epoch = tape.delta_epoch();
-                        } else if epoch_after != epoch_before {
+                        if !need_full {
+                            let is_unchanged = cache.pending_deltas.is_empty();
+                            let recorded = if is_unchanged {
+                                tape.record_unchanged(writer_id, clock, viewport)
+                            } else {
+                                tape.record_slot_q_deltas(
+                                    writer_id,
+                                    clock,
+                                    viewport,
+                                    &cache.pending_deltas,
+                                )
+                            };
+                            cache.pending_deltas.clear();
+                            let epoch_after = tape.sync_compaction_epoch();
+                            if recorded && epoch_after == epoch {
+                                #[cfg(test)]
+                                if is_unchanged {
+                                    cache.unchanged_fast_frames += 1;
+                                } else {
+                                    cache.delta_fast_frames += 1;
+                                }
+                                return;
+                            }
                             cache.invalidate();
+                            if recorded {
+                                return;
+                            }
                         } else {
-                            cache.baseline_synced = false;
+                            cache.pending_deltas.clear();
                         }
-                    });
+                    }
+
+                    let epoch_before = tape.sync_compaction_epoch();
+                    if !cache.matches(tape_id, nodes_ptr, nodes_len, nodes_gen, epoch_before) {
+                        cache.rebuild(
+                            tape_id,
+                            nodes,
+                            nodes_gen,
+                            epoch_before,
+                            &lists.rewind_targets,
+                            |key| tape.lookup_slot(key),
+                        );
+                    }
+                    tape.begin(clock, viewport);
+                    for slot in &mut cache.slots {
+                        let i = slot.node_idx as usize;
+                        let seen_now = paint.was_seen(i, true);
+                        slot.was_seen = seen_now;
+                        if !seen_now {
+                            continue;
+                        }
+                        let drawn = paint.drawn[i];
+                        let opacity = paint.inh_scratch[i].opacity;
+                        slot.last_drawn_bits = drawn.map(f32::to_bits);
+                        slot.last_opacity_bits = opacity.to_bits();
+                        let q = crate::rewind::quantize(drawn, opacity);
+                        let n = &nodes[i];
+                        slot.tape_slot = tape.sample_cached_slot(
+                            slot.tape_slot,
+                            slot.key,
+                            q,
+                            false,
+                            n.trace_name,
+                            || n.key.as_deref().unwrap_or(n.path.as_str()),
+                        );
+                    }
+                    tape.end_for(writer_id);
+                    let epoch_after = tape.sync_compaction_epoch();
+                    if epoch_after == epoch_before && tape.can_record_unchanged(writer_id, viewport)
+                    {
+                        cache.baseline_synced = true;
+                        cache.synced_serial = tape.serial();
+                        cache.synced_delta_epoch = tape.delta_epoch();
+                    } else if epoch_after != epoch_before {
+                        cache.invalidate();
+                    } else {
+                        cache.baseline_synced = false;
+                    }
                     return;
                 }
-                invalidate_writer_cache(writer_id);
+                self.rewind_cache.borrow_mut().invalidate();
                 tape.begin(clock, viewport);
                 for (i, n) in nodes.iter().enumerate() {
                     if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
@@ -338,7 +318,7 @@ impl tracks::MotionState {
                 tape.end_for(writer_id);
                 return;
             }
-            invalidate_writer_cache(writer_id);
+            self.rewind_cache.borrow_mut().invalidate();
             tape.begin(clock, viewport);
             for (i, n) in nodes.iter().enumerate() {
                 let secure = n.in_secure() || n.is_secure();
@@ -358,7 +338,7 @@ impl tracks::MotionState {
             tape.end_for(writer_id);
             return;
         }
-        invalidate_writer_cache(writer_id);
+        self.rewind_cache.borrow_mut().invalidate();
         tape.begin(clock, viewport);
         tape.end_for(writer_id);
     }
@@ -389,10 +369,10 @@ impl tracks::MotionState {
         self.record_rewind(clock, viewport, nodes, paint);
     }
 
-    /// Records an incremental O(slots) frame for `changed_nodes` (node indices in ascending
-    /// preorder order), reusing `deltas` to avoid per-frame allocations when the attached `Rewind`
-    /// tape is synced, falling back to a full sample pass if another handle resumed, reset, or
-    /// desynced it concurrently.
+    /// Records an incremental O(changed_nodes * log K) frame for `changed_nodes` (node indices in
+    /// ascending preorder order), reusing `deltas` to avoid per-frame allocations when the attached
+    /// `Rewind` tape is synced and every target has a unique `StableKey`, falling back to a full
+    /// sample pass if another handle resumed, reset, desynced it, or if duplicate keys exist.
     pub(crate) fn record_rewind_slot_deltas(
         &self,
         clock: f64,
@@ -407,7 +387,11 @@ impl tracks::MotionState {
             self.record_rewind_unchanged(clock, viewport, nodes, paint);
             return;
         }
-        if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
+        if paint.drawn.len() == nodes.len()
+            && paint.inh_scratch.len() == nodes.len()
+            && let Some((lists, nodes_gen)) =
+                crate::runtime::node_lists::lookup_fresh_node_lists(nodes)
+        {
             let mut tape = rewind.lock();
             if tape.is_paused() {
                 return;
@@ -416,59 +400,71 @@ impl tracks::MotionState {
             if tape.can_record_unchanged(writer_id, viewport) {
                 let epoch = tape.sync_compaction_epoch();
                 let tape_id = tape.tape_id();
-                let fresh_gen = crate::runtime::node_lists::lookup_fresh_node_lists(nodes)
-                    .map(|(_, g)| g);
-                deltas.clear();
-                let has_secure = self.has_secure_nodes;
-                let mut all_known = true;
-                for &i in changed_nodes {
-                    let n = &nodes[i];
-                    if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
-                        continue;
-                    }
-                    let cached_slot = fresh_gen.and_then(|nodes_gen| {
-                        with_writer_cache(writer_id, |cache| {
-                            if !cache.matches(
-                                tape_id,
-                                nodes.as_ptr() as usize,
-                                nodes.len(),
-                                nodes_gen,
-                                epoch,
-                            ) {
-                                return None;
-                            }
-                            let idx_u32 = u32::try_from(i).ok()?;
-                            let pos = cache
-                                .slots
-                                .binary_search_by_key(&idx_u32, |s| s.node_idx)
-                                .ok()?;
-                            let slot = cache.slots[pos];
-                            tape.is_present_slot_for_key(slot.tape_slot, slot.key)
-                                .then_some(slot.tape_slot)
-                        })
-                    });
-                    let slot_id = cached_slot.or_else(|| {
-                        let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-                        tape.lookup_present_slot(key)
-                    });
-                    let Some(slot_id) = slot_id else {
-                        all_known = false;
-                        break;
-                    };
-                    let slot_u64 = u64::from(slot_id);
-                    if deltas.iter().any(|&(id, _, _)| id == slot_u64) {
-                        all_known = false;
-                        break;
-                    }
-                    let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
-                    let secure = has_secure && (n.in_secure() || n.is_secure());
-                    deltas.push((slot_u64, q, secure));
+                let mut cache = self.rewind_cache.borrow_mut();
+                if !cache.matches(tape_id, nodes.as_ptr() as usize, nodes.len(), nodes_gen, epoch) {
+                    cache.rebuild(
+                        tape_id,
+                        nodes,
+                        nodes_gen,
+                        epoch,
+                        &lists.rewind_targets,
+                        |key| tape.lookup_slot(key),
+                    );
                 }
-                if all_known && tape.record_resolved_slot_deltas(writer_id, clock, viewport, deltas)
-                {
-                    return;
+                // Duplicate StableKeys follow first-sample-wins semantics in `Tape::record_sample`:
+                // a changing second duplicate must never overwrite the first duplicate's slot.
+                if !cache.has_duplicate_keys {
+                    deltas.clear();
+                    let has_secure = self.has_secure_nodes;
+                    let mut all_known = true;
+                    for &i in changed_nodes {
+                        let n = &nodes[i];
+                        if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
+                            continue;
+                        }
+                        let slot_id = u32::try_from(i)
+                            .ok()
+                            .and_then(|idx_u32| {
+                                cache
+                                    .slots
+                                    .binary_search_by_key(&idx_u32, |s| s.node_idx)
+                                    .ok()
+                            })
+                            .and_then(|pos| {
+                                let slot = cache.slots[pos];
+                                tape.is_present_slot_for_key(slot.tape_slot, slot.key)
+                                    .then_some(slot.tape_slot)
+                            })
+                            .or_else(|| {
+                                let key =
+                                    crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
+                                tape.lookup_present_slot(key)
+                            });
+                        let Some(slot_id) = slot_id else {
+                            all_known = false;
+                            break;
+                        };
+                        let slot_u64 = u64::from(slot_id);
+                        if deltas.iter().any(|&(id, _, _)| id == slot_u64) {
+                            all_known = false;
+                            break;
+                        }
+                        let q =
+                            crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                        let secure = has_secure && (n.in_secure() || n.is_secure());
+                        deltas.push((slot_u64, q, secure));
+                    }
+                    drop(cache);
+                    if all_known
+                        && tape.record_resolved_slot_deltas(writer_id, clock, viewport, deltas)
+                    {
+                        return;
+                    }
+                } else {
+                    drop(cache);
                 }
             }
+            drop(tape);
         }
         self.record_rewind(clock, viewport, nodes, paint);
     }

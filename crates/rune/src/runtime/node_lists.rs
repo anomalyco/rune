@@ -335,6 +335,9 @@ fn unregister_fresh(old: Option<MadeFrom>) {
             !(e.at == old.at && e.len == old.len && e.nodes_gen == old.nodes_gen)
                 && e.lists.strong_count() > 0
         });
+        if entries.is_empty() && entries.capacity() > 32 {
+            entries.shrink_to(16);
+        }
     });
 }
 
@@ -345,9 +348,6 @@ fn register_fresh(made: MadeFrom, lists: &Rc<NodeLists>) {
     let _ = FRESH_NODE_LISTS.try_with(|cell| {
         let mut entries = cell.borrow_mut();
         entries.retain(|e| !(e.at == made.at && e.len == made.len) && e.lists.strong_count() > 0);
-        if entries.len() >= 16 {
-            entries.remove(0);
-        }
         entries.push(FreshEntry {
             at: made.at,
             len: made.len,

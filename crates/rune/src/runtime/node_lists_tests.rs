@@ -31,7 +31,7 @@ fn frames(rt: &mut Runtime<S>, n: usize, dt: f64) {
     for _ in 0..n { rt.frame(dt); }
 }
 
-fn keyed(rt: &Runtime<S>, key: &str) -> Vec<usize> {
+fn keyed<T: 'static>(rt: &Runtime<T>, key: &str) -> Vec<usize> {
     rt.tree.nodes.iter().enumerate().filter(|(_, n)| n.key.as_deref() == Some(key)).map(|(i, _)| i).collect()
 }
 

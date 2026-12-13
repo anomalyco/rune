@@ -125,6 +125,14 @@ fn clean_memo_reused_live_node_preserves_shared_cold_and_rare_cow() {
         2,
         "active flat tween with unchanged value must not CoW-clone NodeRare"
     );
+    assert!(crate::cold::Cold::ptr_eq(
+        &tween_node.cold.extra().unwrap().cold,
+        &tween_cold_shared
+    ));
+    assert!(crate::cold::Cold::ptr_eq(
+        &tween_node.cold.get().unwrap().rare,
+        &tween_rare_shared
+    ));
 
     // Publishing an actual change to `steady_op` still latches into Scene cleanly.
     let steady_id = steady_node.id;

@@ -576,8 +576,7 @@ fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact
 
     // 1. Initial sync + steady frames hit the sparse unchanged path without rebuilding the cache.
     step(&mut rt, &ref_rewind, 1.0 / 60.0);
-    let writer_id = rt.core().motion.rewind_writer_id();
-    let (_, rebuilds0, _, _) = writer_cache_stats(writer_id);
+    let (_, rebuilds0, _, _) = rt.core().motion.rewind_cache_stats();
     assert_eq!(rebuilds0, 1, "initial frame builds sparse target cache once");
     for op in [0.6_f32, 0.7, 0.8, 0.9] {
         rt.state.spinner_op.set(op);
@@ -585,7 +584,7 @@ fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact
         rt.record_rewind();
         record_reference(&rt, &ref_rewind);
     }
-    let (hits1, rebuilds1, unchanged1, _) = writer_cache_stats(writer_id);
+    let (hits1, rebuilds1, unchanged1, _) = rt.core().motion.rewind_cache_stats();
     assert_eq!(rebuilds1, rebuilds0, "steady frames must not rebuild target cache");
     assert!(hits1 >= 4, "steady record_rewind calls must hit cached targets (got {hits1})");
     assert!(
@@ -667,7 +666,7 @@ fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact
     assert_clips_equal("after-compact", &rt.state.rewind, &ref_rewind);
 
     // 5. Commit + swapping to a second Rewind tape invalidates via tape_id cleanly.
-    let (_, rebuilds_before_swap, _, _) = writer_cache_stats(writer_id);
+    let (_, rebuilds_before_swap, _, _) = rt.core().motion.rewind_cache_stats();
     rt.update(|s, tx| {
         s.extra_visible = true;
         s.phase = 2;
@@ -677,10 +676,86 @@ fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact
     let ref_rewind2 = Rewind::new().seconds(5.0);
     step(&mut rt, &ref_rewind2, 1.0 / 60.0);
     step(&mut rt, &ref_rewind2, 1.0 / 60.0);
-    let (_, rebuilds_after_swap, _, _) = writer_cache_stats(writer_id);
+    let (_, rebuilds_after_swap, _, _) = rt.core().motion.rewind_cache_stats();
     assert!(
         rebuilds_after_swap > rebuilds_before_swap,
         "swapping attached Rewind tape must rebuild target cache"
     );
     assert_clips_equal("after-tape-swap", &rt.state.rewind2, &ref_rewind2);
+}
+
+#[test]
+fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sample() {
+    struct DupState {
+        rewind: Rewind,
+    }
+
+    fn view(_: &DupState, _: &mut Cx<DupState>) -> El {
+        // Two sibling elements with the same key produce identical paths / StableKeys.
+        col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(el().key("dup").size(40.0, 20.0).fill(Color::WHITE))
+            .child(el().key("dup").size(80.0, 30.0).fill(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        DupState { rewind: Rewind::new().seconds(5.0) },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+
+    let dup_indices: Vec<usize> = rt
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.key.as_deref() == Some("dup")).then_some(i))
+        .collect();
+    assert_eq!(dup_indices.len(), 2, "expected two duplicate-key nodes");
+    let first_idx = dup_indices[0];
+    let second_idx = dup_indices[1];
+    let first_rect = rt.paint.drawn[first_idx];
+
+    // Mutate ONLY the second duplicate's drawn rect and call record_rewind_slot_deltas with
+    // changed_nodes = &[second_idx]: first-sample-wins semantics must keep `first_rect`.
+    let mut deltas = Vec::new();
+    {
+        let core = rt.core_mut();
+        core.clock += 1.0 / 60.0;
+        core.paint.drawn[second_idx] = [99.0, 77.0, 80.0, 30.0];
+        let _ = core.node_lists();
+        core.motion.record_rewind_slot_deltas(
+            core.clock,
+            core.viewport,
+            &core.tree.nodes,
+            &core.paint,
+            &[second_idx],
+            &mut deltas,
+        );
+    }
+
+    let clip = rt.state.rewind.snapshot_clip();
+    let last_frame = clip.frame(clip.len() - 1);
+    let dup_key = crate::rewind::StableKey::for_path(
+        rt.tree.nodes[first_idx].path.as_str(),
+        rt.tree.nodes[first_idx].id.0,
+    );
+    let (_, shot) = last_frame
+        .into_iter()
+        .find(|&(id, _)| clip.stable_key(id) == Some(dup_key))
+        .expect("dup key must be recorded");
+    assert_eq!(
+        shot.rect.map(f32::to_bits),
+        first_rect.map(f32::to_bits),
+        "second duplicate must never overwrite the first duplicate's slot via slot deltas"
+    );
+
+    // Rest releases cached slot capacity cleanly on MotionState.
+    rt.core_mut().rest();
+    assert!(rt.core().motion.retained_bytes() < 64 * 1024);
 }

@@ -13,7 +13,6 @@ struct LayoutGate {
     retained_splices: u64,
     no_exiting: bool,
     live_layout_gen: u64,
-    scroll_hash: u64,
     scale_bits: u32,
     origin_bits: (u32, u32),
     zoom_bits: u32,
@@ -22,9 +21,12 @@ struct LayoutGate {
     observer_count: usize,
     observer_sig: u64,
     has_any_above: bool,
-    /// Distinct scrollports enclosing at least one observer, paired with their last-seen
+    /// Distinct scrollports enclosing at least one observer, paired with their exact last-seen
     /// `(offset.to_bits(), x.shift().to_bits())`.
     scrollports: Vec<(NodeId, (u64, u64))>,
+    /// Exact snapshot of all active `scroll.scrolls` entries, maintained only when
+    /// `has_any_above` is true so `above`-anchored observers detect any anchor scroll exactly.
+    all_scrolls: Vec<(NodeId, (u64, u64))>,
     /// Reusable per-scrollport moved flags aligned with `scrollports`.
     scroll_moved: Vec<bool>,
     /// Flat indices into `scrollports` for each observer.
@@ -111,6 +113,7 @@ impl ReportGates {
     pub(in crate::runtime) fn rest(&mut self) {
         for g in [&mut self.layout, &mut self.screen] {
             crate::runtime::rest::shrink_vec(&mut g.scrollports, 16);
+            crate::runtime::rest::shrink_vec(&mut g.all_scrolls, 16);
             crate::runtime::rest::shrink_vec(&mut g.scroll_moved, 16);
             crate::runtime::rest::shrink_vec(&mut g.obs_scrolls, 32);
             crate::runtime::rest::shrink_vec(&mut g.obs_spans, 32);
@@ -125,29 +128,32 @@ impl ReportGates {
 }
 
 #[inline]
-fn scroll_offsets_hash(scrolls: &HashMap<NodeId, ScrollState>) -> u64 {
-    if scrolls.is_empty() {
-        return 0;
-    }
-    let mut sum = 0u64;
-    let mut xor = 0u64;
-    for (&id, st) in scrolls {
-        let mut h = rune_motion::Fx::default();
-        id.0.hash(&mut h);
-        st.offset.to_bits().hash(&mut h);
-        st.x.shift().to_bits().hash(&mut h);
-        let v = h.finish();
-        sum = sum.wrapping_add(v);
-        xor ^= v.rotate_left(17);
-    }
-    (scrolls.len() as u64).rotate_left(32) ^ sum ^ xor
-}
-
-#[inline]
 fn scroll_offset_bits(scrolls: &HashMap<NodeId, ScrollState>, id: NodeId) -> (u64, u64) {
     scrolls
         .get(&id)
         .map_or((0, 0), |st| (st.offset.to_bits(), st.x.shift().to_bits()))
+}
+
+#[inline]
+fn exact_all_scrolls_match(
+    scrolls: &HashMap<NodeId, ScrollState>,
+    prev: &[(NodeId, (u64, u64))],
+) -> bool {
+    scrolls.len() == prev.len()
+        && prev.iter().all(|&(id, bits)| {
+            scrolls
+                .get(&id)
+                .is_some_and(|st| (st.offset.to_bits(), st.x.shift().to_bits()) == bits)
+        })
+}
+
+fn capture_all_scrolls(scrolls: &HashMap<NodeId, ScrollState>, out: &mut Vec<(NodeId, (u64, u64))>) {
+    out.clear();
+    out.extend(
+        scrolls
+            .iter()
+            .map(|(&id, st)| (id, (st.offset.to_bits(), st.x.shift().to_bits()))),
+    );
 }
 
 impl RuntimeCore {
@@ -155,9 +161,8 @@ impl RuntimeCore {
     /// that were just laid out).
     pub(in crate::runtime) fn report_layout(&mut self) {
         let quiet = !self.layout_feedback_open();
-        let mut scroll_hash = None;
-        self.report_rects(quiet, false, &mut scroll_hash);
-        self.report_rects(quiet, true, &mut scroll_hash);
+        self.report_rects(quiet, false);
+        self.report_rects(quiet, true);
     }
 
     /// The host's window content moved to `origin`, its top-left in global screen points.
@@ -169,8 +174,7 @@ impl RuntimeCore {
             return false;
         }
         self.commit.step_feedback(FeedbackEvent::Reopened);
-        let mut scroll_hash = None;
-        self.report_rects(false, true, &mut scroll_hash)
+        self.report_rects(false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -299,15 +303,7 @@ impl RuntimeCore {
                 entries[k].rect = cur_rect;
                 let id = self.tree.nodes[i].id;
                 let old = self.commit.drawn_fired_get(id);
-                let (next, springing) = self.eval_drawn_observer(
-                    i,
-                    scale,
-                    quiet,
-                    old,
-                    &mut spring_memo,
-                    &mut spring_touched,
-                    &mut queued,
-                );
+                let (next, springing) = self.eval_drawn_observer(i, scale, quiet, old, &mut spring_memo, &mut spring_touched, &mut queued);
                 entries[k].springing = springing;
                 match next {
                     Some(val) => self.commit.drawn_fired_insert(id, val),
@@ -338,22 +334,11 @@ impl RuntimeCore {
             let cur_rect = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
             let id = self.tree.nodes[i].id;
             let old = last.get(&id).copied();
-            let (next, springing) = self.eval_drawn_observer(
-                i,
-                scale,
-                quiet,
-                old,
-                &mut spring_memo,
-                &mut spring_touched,
-                &mut queued,
-            );
+            let (next, springing) = self.eval_drawn_observer(i, scale, quiet, old, &mut spring_memo, &mut spring_touched, &mut queued);
             if let Some(val) = next {
                 fired.insert(id, val);
             }
-            entries.push(DrawnEntry {
-                rect: cur_rect,
-                springing,
-            });
+            entries.push(DrawnEntry { rect: cur_rect, springing });
         }
         for &idx in &spring_touched {
             spring_memo[idx as usize] = 0;
@@ -591,11 +576,16 @@ impl RuntimeCore {
             let len = (gate.obs_scrolls.len() as u32 - start) as u16;
             gate.obs_spans.push((start, len, has_above));
         }
+        if gate.has_any_above {
+            capture_all_scrolls(scrolls, &mut gate.all_scrolls);
+        } else {
+            gate.all_scrolls.clear();
+        }
     }
 
     /// Queues `on_layout`, or `on_screen_layout` when `screen`, for rects that moved (or, for
     /// `on_layout`, whose display scale changed); true when it queued any.
-    fn report_rects(&mut self, quiet: bool, screen: bool, scroll_hash: &mut Option<u64>) -> bool {
+    fn report_rects(&mut self, quiet: bool, screen: bool) -> bool {
         let lists = self.node_lists();
         let observers = if screen {
             &lists.on_screen_layout
@@ -611,8 +601,6 @@ impl RuntimeCore {
             ((0.0, 0.0), 1.0)
         };
         let scale = self.env.scale.to_bits();
-        let scroll_hash =
-            *scroll_hash.get_or_insert_with(|| scroll_offsets_hash(&self.scroll.scrolls));
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
         let retained_splices = self.commit.retained.stats.splices;
@@ -624,7 +612,7 @@ impl RuntimeCore {
         let viewport_bits = (self.viewport.0.to_bits(), self.viewport.1.to_bits());
         let mut cached_sig: Option<u64> = None;
 
-        let (static_same, exact_tree, scroll_same, meta_ready) = {
+        let (static_same, exact_tree, meta_ready) = {
             let gate = self.tree.report_gates.layout_gate(screen);
             let s_same = gate.active
                 && gate.live_layout_gen == live_layout_gen
@@ -636,17 +624,13 @@ impl RuntimeCore {
             (
                 s_same,
                 gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen,
-                gate.scroll_hash == scroll_hash,
                 gate.meta_nodes_gen == nodes_gen && gate.obs_spans.len() == observers.len(),
             )
         };
 
         if static_same && exact_tree {
-            if scroll_same {
-                return false;
-            }
             if meta_ready {
-                let (any_moved, has_any_above) = {
+                let (any_moved, above_dirty) = {
                     let gate = self.tree.report_gates.layout_gate_mut(screen);
                     gate.scroll_moved.clear();
                     let mut any = false;
@@ -657,10 +641,17 @@ impl RuntimeCore {
                         gate.scroll_moved.push(m);
                         any |= m;
                     }
-                    gate.scroll_hash = scroll_hash;
-                    (any, gate.has_any_above)
+                    let above_moved = if gate.has_any_above
+                        && !exact_all_scrolls_match(&self.scroll.scrolls, &gate.all_scrolls)
+                    {
+                        capture_all_scrolls(&self.scroll.scrolls, &mut gate.all_scrolls);
+                        true
+                    } else {
+                        false
+                    };
+                    (any, above_moved)
                 };
-                if !any_moved && !has_any_above {
+                if !any_moved && !above_dirty {
                     return false;
                 }
                 #[cfg(test)]
@@ -676,7 +667,7 @@ impl RuntimeCore {
                 let mut queued = false;
                 for (idx, &i) in observers.iter().enumerate() {
                     let (start, len, has_above) = obs_spans[idx];
-                    let affected = has_above
+                    let affected = (above_dirty && has_above)
                         || obs_scrolls[start as usize..start as usize + len as usize]
                             .iter()
                             .any(|&sp| scroll_moved[sp as usize]);
@@ -695,8 +686,21 @@ impl RuntimeCore {
                 gate.obs_scrolls = obs_scrolls;
                 gate.scroll_moved = scroll_moved;
                 return queued;
+            } else {
+                // Exact tree after a retained_hit shifted node indices: if exact enclosing
+                // scrollport offsets (and all_scrolls when any observer is anchored) match, skip.
+                let gate = self.tree.report_gates.layout_gate(screen);
+                let exact_scrolls = gate
+                    .scrollports
+                    .iter()
+                    .all(|&(id, prev)| scroll_offset_bits(&self.scroll.scrolls, id) == prev)
+                    && (!gate.has_any_above
+                        || exact_all_scrolls_match(&self.scroll.scrolls, &gate.all_scrolls));
+                if exact_scrolls {
+                    return false;
+                }
             }
-        } else if static_same && scroll_same {
+        } else if static_same {
             let retained_hit = {
                 let gate = self.tree.report_gates.layout_gate(screen);
                 no_exiting
@@ -705,6 +709,11 @@ impl RuntimeCore {
                     && commit_gen.wrapping_sub(gate.commit_gen)
                         == retained_splices.wrapping_sub(gate.retained_splices)
                     && gate.observer_count == observers.len()
+                    && !gate.has_any_above
+                    && gate
+                        .scrollports
+                        .iter()
+                        .all(|&(id, prev)| scroll_offset_bits(&self.scroll.scrolls, id) == prev)
                     && (!self.tree.has_above
                         || observers.iter().all(|&i| {
                             std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
@@ -736,17 +745,7 @@ impl RuntimeCore {
         for &i in observers {
             let id = self.tree.nodes[i].id;
             let old = last.get(&id).copied();
-            if let Some(val) = self.eval_layout_observer(
-                i,
-                screen,
-                quiet,
-                ox,
-                oy,
-                k,
-                scale,
-                old,
-                &mut queued,
-            ) {
+            if let Some(val) = self.eval_layout_observer(i, screen, quiet, ox, oy, k, scale, old, &mut queued) {
                 fired.insert(id, val);
             }
         }
@@ -759,7 +758,6 @@ impl RuntimeCore {
         gate.retained_splices = retained_splices;
         gate.no_exiting = no_exiting;
         gate.live_layout_gen = live_layout_gen;
-        gate.scroll_hash = scroll_hash;
         gate.scale_bits = scale;
         gate.origin_bits = origin_bits;
         gate.zoom_bits = zoom_bits;

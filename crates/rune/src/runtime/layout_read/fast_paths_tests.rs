@@ -828,6 +828,20 @@ fn incremental_observer_gates_scroll_isolation_animated_opacity_and_quiet_transi
     );
     assert_eq!(rt.state.chrome_layouts, 1);
 
+    // 1b. Exact scroll comparison never drops FxHash-colliding offsets (e.g. (0, 0) -> (5.27943046846707, 3.55)).
+    let b_layouts_collision0 = rt.state.b_layouts.len();
+    {
+        let st = rt.core_mut().scroll.scrolls.entry(scroll_b_id).or_default();
+        st.offset = 5.27943046846707;
+        st.x.offset = 3.55;
+    }
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.b_layouts.len() > b_layouts_collision0,
+        "exact scroll-offset comparison must fire on_layout even on 64-bit hash collisions"
+    );
+
     // 2. Scrolling viewport B updates B's observers in place while stationary chrome stays silent.
     let b_layouts0 = rt.state.b_layouts.len();
     let b_drawns0 = rt.state.b_drawns.len();
