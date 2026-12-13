@@ -1,0 +1,1 @@
+- Strip DWARF debug sections (`llvm-strip --strip-debug`) from staged Android `.so` copies by default in `rune android build`/`run` and `scripts/android-run.sh` while keeping unstripped libraries in `target/` for host symbolication, adding `--keep-debug-symbols` / `keep_debug_symbols` to opt out and emitting a `[profile.dev]` hint when an unstripped `.so` exceeds 250 MiB.

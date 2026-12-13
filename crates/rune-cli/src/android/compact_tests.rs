@@ -4,16 +4,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::android::config::{SigningEnv, resolve_android_config_with_env};
+use crate::CliError;
+use crate::android::config::{SigningConfig, SigningEnv, resolve_android_config_with_env};
 use crate::android::dex::{assemble_r8_proguard_files, run_dex_compiler};
 use crate::android::manifest::{
     ExtractNativeLibsPatch, ensure_extract_native_libs_true, parse_android_manifest,
     prepare_manifest_for_compressed_libs,
 };
 use crate::android::metadata::parse_cargo_metadata;
+use crate::android::pipeline::format_dry_run_plan;
 use crate::android::plan::{
     DEFAULT_RUNE_PROGUARD_RULES, build_aapt2_link_args, build_r8_args,
-    build_r8_version_probe_args, resolve_rune_proguard_rules,
+    build_r8_version_probe_args, plan_apk_outputs, resolve_rune_proguard_rules,
+};
+use crate::android::so::{
+    OVERSIZED_UNSTRIPPED_SO_BYTES, oversized_unstripped_so_note, stage_packaged_so_with,
 };
 use crate::android::toolchain::{ToolEnv, discover_toolchain};
 use crate::android::zip::{
@@ -576,4 +581,357 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
     let tc_with_r8 = discover_toolchain(host, None, None, None, &env).unwrap();
     assert!(tc_with_r8.java.is_some());
     assert!(tc_with_r8.d8_jar.is_some());
+    assert!(tc_with_r8.llvm_strip.is_none());
+
+    // Adding llvm-strip makes discover_toolchain report it while keeping it optional.
+    touch(&ndk_bin.join("llvm-strip"));
+    let tc_with_strip = discover_toolchain(host, None, None, None, &env).unwrap();
+    assert_eq!(tc_with_strip.llvm_strip, Some(ndk_bin.join("llvm-strip")));
+}
+
+#[test]
+fn cli_parses_keep_debug_symbols_and_rejects_inline_values() {
+    let build_default = parse(&svec(&["rune", "android", "build"])).unwrap();
+    match build_default {
+        Command::Android(AndroidCommand::Build(args)) => assert!(!args.keep_debug_symbols),
+        other => panic!("expected Android Build, got {other:?}"),
+    }
+
+    let build_keep =
+        parse(&svec(&["rune", "android", "build", "--keep-debug-symbols"])).unwrap();
+    match build_keep {
+        Command::Android(AndroidCommand::Build(args)) => {
+            assert!(args.keep_debug_symbols);
+            assert!(!args.compact);
+        }
+        other => panic!("expected Android Build, got {other:?}"),
+    }
+
+    let run_keep = parse(&svec(&[
+        "rune",
+        "android",
+        "run",
+        "--compact",
+        "--keep-debug-symbols",
+    ]))
+    .unwrap();
+    match run_keep {
+        Command::Android(AndroidCommand::Run(args)) => {
+            assert!(args.build.keep_debug_symbols);
+            assert!(args.build.compact);
+        }
+        other => panic!("expected Android Run, got {other:?}"),
+    }
+
+    assert!(parse(&svec(&["rune", "android", "build", "--keep-debug-symbols=true"])).is_err());
+    assert!(parse(&svec(&["rune", "android", "run", "--keep-debug-symbols=false"])).is_err());
+}
+
+#[test]
+fn config_resolves_keep_debug_symbols_precedence_independently_of_compact() {
+    let tmp = TempDir::new("keep-debug-config");
+    let dir = tmp.path();
+
+    // Built-in default is false.
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let cfg_default =
+        resolve_android_config_with_env(&AndroidBuildArgs::default(), dir, &SigningEnv::default())
+            .unwrap();
+    assert!(!cfg_default.keep_debug_symbols);
+
+    // Cargo.toml `keep_debug_symbols = true` alone does not toggle compact/minify/compress.
+    fs::write(
+        dir.join("Cargo.toml"),
+        r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.rune.android]
+keep_debug_symbols = true
+"#,
+    )
+    .unwrap();
+    let cfg_keep_only =
+        resolve_android_config_with_env(&AndroidBuildArgs::default(), dir, &SigningEnv::default())
+            .unwrap();
+    assert!(cfg_keep_only.keep_debug_symbols);
+    assert!(!cfg_keep_only.compress_native_libs);
+    assert!(!cfg_keep_only.minify);
+
+    // Cargo.toml `keep_debug_symbols = true` + `compact = true` can be combined independently.
+    fs::write(
+        dir.join("Cargo.toml"),
+        r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.rune.android]
+keep_debug_symbols = true
+compact = true
+"#,
+    )
+    .unwrap();
+    let cfg_cargo =
+        resolve_android_config_with_env(&AndroidBuildArgs::default(), dir, &SigningEnv::default())
+            .unwrap();
+    assert!(cfg_cargo.keep_debug_symbols);
+    assert!(cfg_cargo.compress_native_libs);
+    assert!(cfg_cargo.minify);
+
+    // rune.toml `keep_debug_symbols = false` overrides Cargo.toml while leaving compact enabled.
+    fs::write(
+        dir.join("rune.toml"),
+        "[android]\nkeep_debug_symbols = false\n",
+    )
+    .unwrap();
+    let cfg_rune =
+        resolve_android_config_with_env(&AndroidBuildArgs::default(), dir, &SigningEnv::default())
+            .unwrap();
+    assert!(!cfg_rune.keep_debug_symbols);
+    assert!(cfg_rune.compress_native_libs);
+    assert!(cfg_rune.minify);
+
+    // CLI `--keep-debug-symbols` overrides rune.toml `false`; CLI `--compact` does not change it.
+    let cfg_compact_only = resolve_android_config_with_env(
+        &AndroidBuildArgs {
+            compact: true,
+            ..AndroidBuildArgs::default()
+        },
+        dir,
+        &SigningEnv::default(),
+    )
+    .unwrap();
+    assert!(!cfg_compact_only.keep_debug_symbols);
+
+    let cfg_cli = resolve_android_config_with_env(
+        &AndroidBuildArgs {
+            keep_debug_symbols: true,
+            ..AndroidBuildArgs::default()
+        },
+        dir,
+        &SigningEnv::default(),
+    )
+    .unwrap();
+    assert!(cfg_cli.keep_debug_symbols);
+}
+
+#[test]
+fn stage_packaged_so_strips_staged_copy_leaves_target_untouched_and_falls_back_cleanly() {
+    let tmp = TempDir::new("stage-so");
+    let target_so = tmp.path().join("target/x86_64-linux-android/debug/libdemo.so");
+    let staged_so = tmp.path().join("work/stripped/x86_64/libdemo.so");
+    let strip_bin = tmp.path().join("ndk/bin/llvm-strip");
+
+    let original_bytes = b"\x7fELF-full-binary-with-dwarf-debug-info-payload".to_vec();
+    let stripped_bytes = b"\x7fELF-stripped".to_vec();
+    fs::create_dir_all(target_so.parent().unwrap()).unwrap();
+    fs::write(&target_so, &original_bytes).unwrap();
+
+    // 1. Default mode runs `llvm-strip --strip-debug -o <staged> <src>` and keeps target/ untouched.
+    let mut seen_calls: Vec<(PathBuf, Vec<OsString>)> = Vec::new();
+    let staged = stage_packaged_so_with(
+        &target_so,
+        &staged_so,
+        false,
+        Some(&strip_bin),
+        &mut |prog, args| {
+            seen_calls.push((prog.to_path_buf(), args.to_vec()));
+            fs::write(&staged_so, &stripped_bytes).unwrap();
+            Ok(String::new())
+        },
+    )
+    .unwrap();
+    assert!(staged.stripped);
+    assert_eq!(staged.packaged_path, staged_so);
+    assert_eq!(staged.unstripped_bytes, original_bytes.len() as u64);
+    assert_eq!(staged.packaged_bytes, stripped_bytes.len() as u64);
+    assert!(staged.warning.is_none());
+    assert!(staged.oversized_note.is_none());
+    assert_eq!(fs::read(&target_so).unwrap(), original_bytes);
+    assert_eq!(fs::read(&staged_so).unwrap(), stripped_bytes);
+    assert_eq!(seen_calls.len(), 1);
+    assert_eq!(seen_calls[0].0, strip_bin);
+    assert_eq!(
+        seen_calls[0].1,
+        vec![
+            OsString::from("--strip-debug"),
+            OsString::from("-o"),
+            staged_so.as_os_str().to_os_string(),
+            target_so.as_os_str().to_os_string(),
+        ]
+    );
+
+    // 2. keep_debug_symbols = true skips llvm-strip completely and packages source directly.
+    let mut called_when_kept = false;
+    let kept = stage_packaged_so_with(
+        &target_so,
+        &staged_so,
+        true,
+        Some(&strip_bin),
+        &mut |_, _| {
+            called_when_kept = true;
+            Ok(String::new())
+        },
+    )
+    .unwrap();
+    assert!(!called_when_kept);
+    assert!(!kept.stripped);
+    assert_eq!(kept.packaged_path, target_so);
+    assert_eq!(kept.packaged_bytes, original_bytes.len() as u64);
+    assert!(kept.warning.is_none());
+    assert!(kept.oversized_note.is_none());
+
+    // 3. Missing llvm-strip (`None`) warns and falls back to packaging the unstripped .so.
+    let missing = stage_packaged_so_with(
+        &target_so,
+        &staged_so,
+        false,
+        None,
+        &mut |_, _| panic!("runner must not be called when llvm_strip is None"),
+    )
+    .unwrap();
+    assert!(!missing.stripped);
+    assert_eq!(missing.packaged_path, target_so);
+    let miss_warn = missing.warning.expect("missing llvm-strip should warn");
+    assert!(miss_warn.contains("warning:"));
+    assert!(miss_warn.contains("packaging unstripped"));
+
+    // 4. Failing llvm-strip removes any partial staged output, warns, and falls back to source.
+    let failed = stage_packaged_so_with(
+        &target_so,
+        &staged_so,
+        false,
+        Some(&strip_bin),
+        &mut |_, _| {
+            fs::write(&staged_so, b"partial-corrupt-output").unwrap();
+            Err(CliError::new("mock llvm-strip exit 1"))
+        },
+    )
+    .unwrap();
+    assert!(!failed.stripped);
+    assert_eq!(failed.packaged_path, target_so);
+    assert!(!staged_so.exists(), "partial staged file must be removed on failure");
+    assert_eq!(fs::read(&target_so).unwrap(), original_bytes);
+    let fail_warn = failed.warning.expect("failing llvm-strip should warn");
+    assert!(fail_warn.contains("warning:"));
+    assert!(fail_warn.contains("packaging unstripped"));
+
+    // 5. Refuses in-place stripping if staged_path == so_path.
+    assert!(
+        stage_packaged_so_with(&target_so, &target_so, false, Some(&strip_bin), &mut |_, _| {
+            Ok(String::new())
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn oversized_unstripped_so_note_triggers_above_250_mib_and_respects_keep_debug_symbols() {
+    let so = Path::new("target/x86_64-linux-android/debug/libdemo.so");
+    assert_eq!(OVERSIZED_UNSTRIPPED_SO_BYTES, 250 * 1024 * 1024);
+
+    assert!(oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES, false).is_none());
+    assert!(oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, true).is_none());
+
+    let note = oversized_unstripped_so_note(so, OVERSIZED_UNSTRIPPED_SO_BYTES + 1, false)
+        .expect("expected oversized .so note above 250 MiB");
+    assert!(note.starts_with("note:"));
+    assert!(note.contains("[profile.dev]"));
+    assert!(note.contains(r#"debug = "line-tables-only""#));
+    assert!(note.contains(r#"[profile.dev.package."*"]"#));
+    assert!(note.contains("debug = false"));
+}
+
+#[test]
+fn dry_run_plan_reports_keep_debug_symbols_on_packaging_line() {
+    let tmp = TempDir::new("dry-run-plan");
+    let sdk = tmp.path().join("sdk");
+    let ndk = sdk.join("ndk/27.0.0");
+    let kotlin = tmp.path().join("kotlin");
+    let host = HostOs::Linux;
+    touch(&sdk.join("platforms/android-35/android.jar"));
+    for tool in ["aapt2", "d8", "zipalign", "apksigner"] {
+        touch(&sdk.join("build-tools/35.0.0").join(tool));
+    }
+    let ndk_bin = ndk.join("toolchains/llvm/prebuilt/linux-x86_64/bin");
+    for tool in ["llvm-ar", "llvm-nm", "llvm-readelf", "llvm-strip"] {
+        touch(&ndk_bin.join(tool));
+    }
+    touch(&kotlin.join("bin/kotlinc"));
+    touch(&kotlin.join("lib/kotlin-stdlib.jar"));
+
+    let env = ToolEnv {
+        android_home: Some(sdk),
+        kotlin_home: Some(kotlin),
+        ..ToolEnv::default()
+    };
+    let tc = discover_toolchain(host, None, None, None, &env).unwrap();
+
+    let app_dir = tmp.path().join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(
+        app_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+
+    let signing = SigningConfig::Debug {
+        keystore: tmp.path().join("debug.keystore"),
+    };
+    let cfg_default =
+        resolve_android_config_with_env(&AndroidBuildArgs::default(), &app_dir, &SigningEnv::default())
+            .unwrap();
+    let apks = plan_apk_outputs(
+        &cfg_default.package,
+        &cfg_default.abis,
+        cfg_default.split_per_abi,
+        &tmp.path().join("work"),
+        &tmp.path().join("out"),
+    );
+    let plan_default = format_dry_run_plan(
+        &cfg_default,
+        &tc,
+        "dev.rune.demo",
+        "dev.rune.RuneActivity",
+        26,
+        "demo",
+        &tmp.path().join("rune-kt"),
+        None,
+        &signing,
+        &apks,
+    );
+    assert!(plan_default.contains(
+        "packaging:      keep_debug_symbols=false, compress_native_libs=false, minify=false"
+    ));
+
+    let cfg_keep = resolve_android_config_with_env(
+        &AndroidBuildArgs {
+            keep_debug_symbols: true,
+            ..AndroidBuildArgs::default()
+        },
+        &app_dir,
+        &SigningEnv::default(),
+    )
+    .unwrap();
+    let plan_keep = format_dry_run_plan(
+        &cfg_keep,
+        &tc,
+        "dev.rune.demo",
+        "dev.rune.RuneActivity",
+        26,
+        "demo",
+        &tmp.path().join("rune-kt"),
+        None,
+        &signing,
+        &apks,
+    );
+    assert!(plan_keep.contains(
+        "packaging:      keep_debug_symbols=true, compress_native_libs=false, minify=false"
+    ));
 }

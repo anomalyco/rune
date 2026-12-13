@@ -9,6 +9,8 @@
 #   --minify                     Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
 #   --proguard-rules <file>      Extra R8/ProGuard keep rules file (repeatable)
 #   --compact                    Shorthand enabling --compress-native-libs and --minify
+#   --keep-debug-symbols         Keep DWARF debug symbols in the packaged .so instead of
+#                                stripping the staged copy with llvm-strip --strip-debug
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,6 +20,7 @@ CARGO_PROFILE_ARGS=()
 ABI="x86_64"
 COMPRESS_NATIVE_LIBS=0
 MINIFY=0
+KEEP_DEBUG_SYMBOLS=0
 USER_PROGUARD_RULES=()
 EXAMPLE_DIR="examples/android-hello"
 
@@ -40,6 +43,7 @@ while [ "$#" -gt 0 ]; do
       COMPRESS_NATIVE_LIBS=1
       MINIFY=1
       ;;
+    --keep-debug-symbols) KEEP_DEBUG_SYMBOLS=1 ;;
     --proguard-rules)
       if [ "$#" -lt 2 ]; then
         echo "missing value for --proguard-rules" >&2
@@ -50,7 +54,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --proguard-rules=*) USER_PROGUARD_RULES+=("${1#--proguard-rules=}") ;;
     --help|-h)
-      sed -n '2,11p' "$0"
+      sed -n '2,13p' "$0"
       exit 0
       ;;
     -*)
@@ -288,7 +292,38 @@ fi
 
 echo "Packaging APK..."
 cp "$OUT"/dex/classes*.dex "$OUT/apk/"
-cp "$SO_PATH" "$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
+STAGED_SO="$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
+OVERSIZED_UNSTRIPPED_SO_BYTES=$((250 * 1024 * 1024))
+UNSTRIPPED_SO_BYTES="$(wc -c < "$SO_PATH" | tr -d '[:space:]')"
+if [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+  cp "$SO_PATH" "$STAGED_SO"
+else
+  LLVM_STRIP="$NDK_BIN/llvm-strip"
+  if [ -x "$LLVM_STRIP" ]; then
+    if "$LLVM_STRIP" --strip-debug -o "$STAGED_SO" "$SO_PATH" && [ -f "$STAGED_SO" ]; then
+      :
+    else
+      rm -f "$STAGED_SO"
+      echo "warning: llvm-strip --strip-debug failed for $SO_PATH; packaging unstripped $SO_PATH" >&2
+      cp "$SO_PATH" "$STAGED_SO"
+    fi
+  else
+    echo "warning: llvm-strip not found in $NDK_BIN; packaging unstripped $SO_PATH" >&2
+    cp "$SO_PATH" "$STAGED_SO"
+  fi
+  if [ "$UNSTRIPPED_SO_BYTES" -gt "$OVERSIZED_UNSTRIPPED_SO_BYTES" ]; then
+    UNSTRIPPED_MIB="$((UNSTRIPPED_SO_BYTES / (1024 * 1024)))"
+    cat >&2 <<EOF
+note: $SO_PATH is ${UNSTRIPPED_MIB} MiB before stripping (debug symbols are stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication, add to Cargo.toml:
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+EOF
+  fi
+fi
 
 if [ "$COMPRESS_NATIVE_LIBS" -eq 1 ]; then
   # Opt-in compressed release artifact path: deflate DEX and native libraries at maximum
