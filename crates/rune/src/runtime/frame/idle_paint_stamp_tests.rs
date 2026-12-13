@@ -16,9 +16,9 @@ use crate::rewind::Rewind;
 use crate::runtime::types::AnimSource;
 use crate::text::Icon;
 use crate::{
-    App, AppSpec, BackdropBlur, CaretStyle, Color, Cx, El, ElementShader, Env, Live, ManualClock,
-    MotionBlur, Pixels, Runtime, ScrollSpec, ShaderSpec, TextEdit, TextStyle, Tx, col, el, icon,
-    row, text, text_input,
+    App, AppSpec, BackdropBlur, CaretStyle, Color, Cx, El, ElementShader, Env, GrowthSpec, Live,
+    ManualClock, MotionBlur, Pixels, Runtime, ScrollSpec, ShaderSpec, TextEdit, TextStyle, Tx, col,
+    el, icon, row, text, text_input,
 };
 
 const DT_60: f64 = 1.0 / 60.0;
@@ -507,12 +507,16 @@ fn quiet_frame_with_virtual_rows_does_not_emit_spurious_commit_stage() {
             .size(220.0, 120.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(
-                col().key("list").w_full().virtual_rows::<()>(
-                    40,
-                    20.0,
-                    |_, i| Cow::Owned(format!("row-{i}")),
-                    |_, i| el().key(format!("r-{i}")).size(200.0, 20.0).fill(Color::WHITE),
-                ),
+                col()
+                    .key("list")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows::<()>(
+                        40,
+                        20.0,
+                        |_, i| Cow::Owned(format!("row-{i}")),
+                        |_, i| el().key(format!("r-{i}")).size(200.0, 20.0).fill(Color::WHITE),
+                    ),
             )
     }
 
@@ -534,7 +538,10 @@ fn quiet_frame_with_virtual_rows_does_not_emit_spurious_commit_stage() {
     );
     assert!(!rt.core().commit.virtuals.is_empty());
 
-    // Frame 1 is a quiet frame with no commit or mount -> must NOT charge FrameStage::Commit.
+    // Drain any initial deferred overscan hydration before checking a settled quiet frame.
+    while rt.frame(DT_60) {}
+
+    // Next settled frame is quiet with no commit or mount -> must NOT charge FrameStage::Commit.
     events.borrow_mut().clear();
     {
         let _scope = obs.scope_stages(Some(1));

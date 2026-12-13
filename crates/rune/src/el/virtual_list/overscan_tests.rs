@@ -78,12 +78,15 @@ fn custom_overscan_controls_mounted_range_edge_and_budget() {
     assert!(!tight.needs_window(offset - 49.0, false));
     assert!(tight.needs_window(offset - 51.0, false));
 
-    // Budget caps new rows per side to INDEXED_BUDGET.min(overscan_vp).
+    // When the scroll budget does not throttle custom overscan (`cap >= overscan_vp`),
+    // select the full overscan window directly without pixel-truncating 1 row short or
+    // arming a spurious `OverscanFill::Deferred` pass.
     let empty = HashSet::default();
     let mut small = make(clamp_virtual_overscan(0.25, 0.1));
     small.select(offset, false, Some(&empty));
     // Viewport (10) + 0.25 vp above (2.5 -> 3) + 0.25 vp below (3) = 16 rows max.
-    assert!(small.range.len() <= 16, "budget respected smaller overscan: {:?}", small.range);
+    assert_eq!(small.range, 197..213, "unthrottled custom overscan mounts full target window");
+    assert!(!small.has_deferred_overscan_fill());
     assert!(!small.needs_window(offset, false));
 
     // Viewport-only (0.0, 0.0): mounts exactly the 10 visible rows, never oscillates.
