@@ -108,7 +108,7 @@ impl Running {
                     side.config.height = kept.1;
                     side.damage.reset();
                     side.renderer.disarm_pose();
-                    let _ = gpu::unconfigure_surface(side);
+                    gpu::on_covered_resized(side);
                     self.last_presented = None;
                 }
                 web_math::WebResizeSurfaceAction::Keep => {}

@@ -40,6 +40,9 @@ pub(crate) enum SurfaceHealthEvent {
     Presented,
     /// The canvas resized to a non-zero extent while visible, allowing a fresh configure.
     Resized,
+    /// A covered WebGPU canvas resized to a non-zero extent while hidden or occluded, clearing
+    /// `GaveUp` into `Unconfigured` so reveal reconfigures at the new size.
+    CoveredResized,
     /// The WebGPU canvas became hidden, occluded, zero-sized, or closed; release its swap buffers.
     Unconfigure,
 }
@@ -149,6 +152,10 @@ impl SurfaceHealth {
                 *self = Self::Ready { failures: 0 };
                 Effects::none()
             }
+            (Self::GaveUp, SurfaceHealthEvent::CoveredResized) => {
+                *self = Self::Unconfigured;
+                Effects::none()
+            }
             (
                 Self::Ready { .. }
                 | Self::Configuring { .. }
@@ -173,6 +180,26 @@ impl SurfaceHealth {
 #[inline]
 pub(crate) const fn should_unconfigure_web_surface(backend: wgpu::Backend) -> bool {
     matches!(backend, wgpu::Backend::BrowserWebGpu)
+}
+
+/// Whether a web canvas starts suspended (`display: none`, detached, or `0x0` CSS layout box)
+/// so zero-sized hidden canvases never configure WebGPU swap buffers on startup.
+#[inline]
+pub(crate) fn initial_web_suspended(
+    hidden_or_detached: bool,
+    css_size: (f32, f32),
+    fit_height: bool,
+) -> bool {
+    hidden_or_detached || css_size.0 <= 0.0 || (!fit_height && css_size.1 <= 0.0)
+}
+
+/// Returns the final `is_intersecting` state from a chronologically ordered
+/// `IntersectionObserverEntry` batch (so rapid `[hide, reveal]` batches observe `reveal`).
+#[cfg(test)]
+#[inline]
+pub(crate) fn latest_intersection_is_intersecting(entries: &[bool]) -> Option<bool> {
+    let last = entries.len().checked_sub(1)?;
+    entries.get(last).copied()
 }
 
 /// Whether a web canvas is currently covered (tab hidden, `0x0` / `display: none` suspended, or

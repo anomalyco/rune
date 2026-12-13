@@ -664,7 +664,7 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
 
     // ResizeObserver delivers (1280, 720) -> !suspended && !occluded -> configures ONCE at new size.
     suspended = false;
-    assert!(!raf.is_occluded());
+    assert!(!super::web_surface_covered(false, suspended, raf.is_occluded()));
     match plan_web_surface_resize(
         wgpu::Backend::BrowserWebGpu,
         config_size,
@@ -701,4 +701,100 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
         false,
         false,
     ));
+}
+
+#[test]
+fn gave_up_surface_recovers_on_reveal_after_covered_nonzero_resize() {
+    use super::{
+        CONFIGURE_MAX_FAILURES, SurfaceHealth, SurfaceHealthEvent, WebResizeSurfaceAction,
+        gpu_reveal_needs_redraw, plan_web_surface_resize,
+    };
+
+    let mut seq = Seq::default();
+    let mut health = SurfaceHealth::default();
+    for _ in 0..CONFIGURE_MAX_FAILURES {
+        let a = seq.next();
+        let _ = health.step(&mut seq, SurfaceHealthEvent::Begin(a));
+        let _ = health.step(
+            &mut seq,
+            SurfaceHealthEvent::Outcome {
+                attempt: a,
+                error: Some("refused".into()),
+            },
+        );
+    }
+    assert_eq!(health, SurfaceHealth::GaveUp);
+
+    // Non-zero resize arrives while occluded -> defers configure, clears GaveUp -> Unconfigured.
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            (1800, 2072),
+            (1280, 720),
+            false,
+            false,
+            true,
+            health,
+        ),
+        WebResizeSurfaceAction::DeferConfigureWhileCovered { size: (1280, 720) },
+    );
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Unconfigure).is_empty());
+    assert!(health.step(&mut seq, SurfaceHealthEvent::CoveredResized).is_empty());
+    assert_eq!(health, SurfaceHealth::Unconfigured);
+    assert!(!health.can_draw());
+
+    // On reveal (without a second resize), Unconfigured triggers reconfigure + full repaint.
+    assert!(gpu_reveal_needs_redraw(false, health.is_unconfigured(), false, false));
+    let retry = seq.next();
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Begin(retry)).is_empty());
+    assert!(health.can_draw());
+    assert!(
+        health
+            .step(&mut seq, SurfaceHealthEvent::Outcome { attempt: retry, error: None })
+            .is_empty()
+    );
+    assert_eq!(health, SurfaceHealth::Ready { failures: 0 });
+}
+
+#[test]
+fn initial_web_suspended_detects_zero_sized_and_hidden_startup_canvases() {
+    use super::initial_web_suspended;
+
+    // display: none / detached always start suspended, even when fit_height is set.
+    assert!(initial_web_suspended(true, (900.0, 600.0), false));
+    assert!(initial_web_suspended(true, (900.0, 0.0), true));
+    // Zero CSS width or height starts suspended on non-fit-height canvases.
+    assert!(initial_web_suspended(false, (0.0, 0.0), false));
+    assert!(initial_web_suspended(false, (0.0, 400.0), false));
+    assert!(initial_web_suspended(false, (900.0, 0.0), false));
+    // fit_height with positive width and initial 0 height is not suspended; 0 width is suspended.
+    assert!(!initial_web_suspended(false, (900.0, 0.0), true));
+    assert!(initial_web_suspended(false, (0.0, 0.0), true));
+    // Normal visible non-zero canvas is not suspended.
+    assert!(!initial_web_suspended(false, (900.0, 1036.0), false));
+}
+
+#[test]
+fn intersection_observer_batch_reads_latest_entry_for_rapid_hide_reveal() {
+    use super::latest_intersection_is_intersecting;
+
+    assert_eq!(latest_intersection_is_intersecting(&[]), None);
+    assert_eq!(latest_intersection_is_intersecting(&[false]), Some(false));
+    assert_eq!(latest_intersection_is_intersecting(&[true]), Some(true));
+    // Rapid [hide, reveal] queued in one callback batch must observe visible (true).
+    assert_eq!(latest_intersection_is_intersecting(&[false, true]), Some(true));
+    // Rapid [reveal, hide] queued in one callback batch must observe occluded (false).
+    assert_eq!(latest_intersection_is_intersecting(&[true, false]), Some(false));
+    assert_eq!(latest_intersection_is_intersecting(&[true, false, true]), Some(true));
+
+    // Verify vendored winit's IntersectionObserverHandle reads the latest entry, not index 0.
+    let src = include_str!("../../../../../vendor/winit/src/platform_impl/web/web_sys/intersection_handle.rs");
+    assert!(
+        src.contains("entries.length().checked_sub(1)"),
+        "vendor/winit IntersectionObserverHandle must read the latest entry"
+    );
+    assert!(
+        !src.contains("entries.get(0)"),
+        "vendor/winit IntersectionObserverHandle must not read only entries.get(0)"
+    );
 }

@@ -8,8 +8,8 @@ pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_want
 mod restore;
 pub(super) use restore::{
     acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
-    has_configure_retry_due, is_unconfigured, on_presented, on_resized, reblend, surface_health,
-    unconfigure_surface,
+    has_configure_retry_due, is_unconfigured, on_covered_resized, on_presented, on_resized,
+    reblend, surface_health, unconfigure_surface,
 };
 
 use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};

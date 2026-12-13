@@ -11,7 +11,8 @@ use crate::{Env, time::Instant};
 
 use super::{
     Browser, Running, Start, Wake, app, cpu_canvas, frame, full_faces, gpu::{self, Draw},
-    input, islands, lifecycle, location, network, page_fonts, panic_hook, web_math, windows,
+    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, web_math,
+    windows,
 };
 
 #[cfg(debug_assertions)]
@@ -310,13 +311,20 @@ impl Browser {
         let queued_shared = app.take_queued_web_islands();
         let mut started_webgl = false;
         let mut owns_gpu_device = true;
+        let initial_suspended = window.canvas().as_ref().is_some_and(|c| {
+            web_math::initial_web_suspended(health::canvas_hidden_or_detached(c), css, fit_height)
+        });
         let draw = match gpu {
             Some(ready) => match gpu::gpu_side(
                 ready,
                 gpu::GpuSideConfig {
                     canvas: window.canvas(),
                     size: physical,
-                    start_covered: web_math::web_surface_covered(!doc_visible, false, self.occluded),
+                    start_covered: web_math::web_surface_covered(
+                        !doc_visible,
+                        initial_suspended,
+                        self.occluded,
+                    ),
                     transparent: self.transparent,
                     policy: self.gpu_loss_policy,
                 },
@@ -479,7 +487,7 @@ impl Browser {
                 doc_focused,
             ),
             rest: crate::window::Rest::default(),
-            suspended: false,
+            suspended: initial_suspended,
             frame_touch: web_math::present::WebFrameTouch::Full,
             raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible),
             embedded: self.embedded,

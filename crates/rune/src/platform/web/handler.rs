@@ -334,6 +334,7 @@ impl ApplicationHandler<Wake> for Browser {
             return;
         }
         if self.window.is_none() {
+            if matches!(event, Wake::App) { self.islands.wake_configure_retries(); }
             if matches!(event, Wake::Live) { self.islands.wake_live(); }
             if matches!(event, Wake::GpuCheck) { self.islands.poll_gpu_checks(); }
             return;
@@ -355,6 +356,7 @@ impl ApplicationHandler<Wake> for Browser {
             Wake::HandoverDone(attempt) => { self.on_handover_done(attempt); return; }
             Wake::HandoverTimeout(attempt) => { self.on_handover_timeout(attempt); return; }
             Wake::App => {
+                self.islands.wake_configure_retries();
                 self.poll_handover_timeout();
                 let mut running = self.running.borrow_mut();
                 if let Some(r) = &mut *running

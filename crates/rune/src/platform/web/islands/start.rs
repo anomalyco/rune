@@ -359,6 +359,11 @@ impl IslandManager {
                 failed_ids.push(slot.id);
                 continue;
             };
+            let initial_suspended = web_math::initial_web_suspended(
+                super::super::health::canvas_hidden_or_detached(&canvas),
+                css,
+                fit_height,
+            );
             let draw = match ready {
                 Some(ready) => {
                     let side = match gpu::gpu_side(
@@ -366,7 +371,11 @@ impl IslandManager {
                         gpu::GpuSideConfig {
                             canvas: Some(canvas.clone()),
                             size: physical,
-                            start_covered: web_math::web_surface_covered(!doc_visible, false, slot.occluded),
+                            start_covered: web_math::web_surface_covered(
+                                !doc_visible,
+                                initial_suspended,
+                                slot.occluded,
+                            ),
                             transparent,
                             policy: gpu_loss_policy,
                         },
@@ -444,7 +453,7 @@ impl IslandManager {
                 clock: crate::frame::clock::FrameClock::new(now),
                 frame_cap: rune_present::pacing::frame_cap::FrameCap::new(ambient_period, unfocused_period, doc_focused),
                 rest: crate::window::Rest::default(),
-                suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
+                suspended: initial_suspended, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,

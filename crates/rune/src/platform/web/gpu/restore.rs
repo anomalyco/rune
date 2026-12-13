@@ -203,6 +203,15 @@ pub(in crate::platform::web) fn on_resized(side: &GpuSide) {
     state.step(seq, web_math::SurfaceHealthEvent::Resized);
 }
 
+/// Records a non-zero resize on a covered WebGPU surface: releases any configured swap buffers
+/// and transitions `GaveUp` into `Unconfigured` so reveal reconfigures at the updated size.
+pub(in crate::platform::web) fn on_covered_resized(side: &mut GpuSide) {
+    let _ = unconfigure_surface(side);
+    let mut h = side.health.borrow_mut();
+    let (seq, state) = &mut *h;
+    let _ = state.step(seq, web_math::SurfaceHealthEvent::CoveredResized);
+}
+
 /// Acquires the next canvas texture, reconfiguring and retrying once on `Outdated`/`Lost`.
 pub(in crate::platform::web) fn acquire_texture(
     side: &mut GpuSide,
