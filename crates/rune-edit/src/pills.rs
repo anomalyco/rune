@@ -15,6 +15,11 @@ impl TextEdit {
 
     /// Replace the selection with `label` as one [`Mark::Pill`] carrying `id`, and put the
     /// caret after it: one undo step. Line breaks in `label` become spaces.
+    ///
+    /// Under a [`BudgetScope::AllEdits`] [`InputBudget`], the pill is atomic: if the sanitized
+    /// `label` would exceed the budget, the call is rejected whole without mutating text,
+    /// selections, carets, or undo/redo history. [`BudgetScope::UserInputOnly`] leaves this
+    /// unrestricted.
     pub fn insert_pill(&mut self, id: impl Into<String>, label: &str) {
         let (a, b) = self.range();
         self.replace_with_pill(a..b, id, label);
@@ -24,6 +29,11 @@ impl TextEdit {
     /// the user typed, say), and put the caret after it: one undo step. The range grows to
     /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
     /// secure field inserts nothing.
+    ///
+    /// Under a [`BudgetScope::AllEdits`] [`InputBudget`], the pill is atomic: if the sanitized
+    /// `label` would exceed the budget after expanding `range` to cover intersected pills, the
+    /// call is rejected whole without mutating text, selections, carets, or undo/redo history.
+    /// [`BudgetScope::UserInputOnly`] leaves this unrestricted.
     #[inline]
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
         if self.secure || label.is_empty() {
@@ -40,13 +50,18 @@ impl TextEdit {
         clean.extend(label.chars().map(flat));
         let label = clean;
         self.sync_invariants();
+        let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));
+        let b = Self::clamp_char_boundary(&self.text, range.end.max(range.start));
+        let (a, b) = self.cover_pills(a, b);
+        if let Some(budget) = self.active_budget(EditOrigin::Programmatic)
+            && !self.fits_all(budget, a, b, &label)
+        {
+            return;
+        }
         // The pill replaces one range: extra carets would be left pointing into it.
         self.clear_extra_carets();
         self.break_history_group();
         let before = self.snapshot();
-        let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));
-        let b = Self::clamp_char_boundary(&self.text, range.end.max(range.start));
-        let (a, b) = self.cover_pills(a, b);
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
         // Code blocks keep no inline marks: there the label stays plain text.

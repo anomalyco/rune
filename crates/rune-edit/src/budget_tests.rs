@@ -449,3 +449,119 @@ fn replace_text_recorded_edge_cases_selections_rich_ime_budget_group_secure() {
     sec.undo();
     assert_eq!(sec.text, "secret-2");
 }
+
+#[test]
+fn pill_insertion_respects_all_edits_budget_atomically() {
+    // Exact issue repro: full budget rejects insert_pill whole.
+    let mut e = TextEdit::new("ab").rich().with_input_budget(InputBudget::chars(2));
+    e.insert_pill("u:ada", "@Ada");
+    assert_eq!(e.text, "ab");
+    assert_eq!(e.pills().count(), 0);
+    assert_eq!((e.anchor, e.focus), (2, 2));
+    assert_eq!(e.history_len(), (0, 0));
+
+    // 1 unit remaining: rejected pill does not break an open typing run (subsequent typed coalesces).
+    let mut run = TextEdit::new("a").rich().with_input_budget(InputBudget::chars(3));
+    typed(&mut run, "b");
+    assert_eq!((run.text.as_str(), run.history_len()), ("ab", (1, 0)));
+    run.insert_pill("u:ada", "@Ada");
+    assert_eq!((run.text.as_str(), run.pills().count(), run.history_len()), ("ab", 0, (1, 0)));
+    typed(&mut run, "c");
+    assert_eq!((run.text.as_str(), run.history_len()), ("abc", (1, 0)));
+
+    // 1 unit remaining: rejected pill leaves backward primary selection, secondary multi-caret,
+    // redo stack, and history_len() completely untouched.
+    let mut state = TextEdit::new("abcd").rich().with_input_budget(InputBudget::chars(5));
+    state.insert("!");
+    state.undo();
+    assert_eq!((state.text.as_str(), state.history_len()), ("abcd", (0, 1)));
+    state.set_selection(2, 1); // "b" selected backward (room = 2 with "b" replaced, "@Ada" = 4)
+    assert!(state.add_caret(4));
+    state.insert_pill("u:ada", "@Ada");
+    assert_eq!(state.text, "abcd");
+    assert_eq!(state.pills().count(), 0);
+    assert_eq!((state.anchor, state.focus), (2, 1));
+    assert_eq!(state.carets(), vec![Caret::selection(2, 1), Caret::caret(4)]);
+    assert_eq!(state.history_len(), (0, 1));
+
+    // Same zero-side-effect guarantee when calling replace_with_pill directly with 1 unit left.
+    state.replace_with_pill(4..4, "u:ada", "@Ada");
+    assert_eq!(state.text, "abcd");
+    assert_eq!(state.pills().count(), 0);
+    assert_eq!((state.anchor, state.focus), (2, 1));
+    assert_eq!(state.carets(), vec![Caret::selection(2, 1), Caret::caret(4)]);
+    assert_eq!(state.history_len(), (0, 1));
+    state.redo();
+    assert_eq!(state.text, "abcd!");
+}
+
+#[test]
+fn pill_replacement_exact_fit_and_cover_pills_expansion() {
+    // Replacing "@query" in "hi @query" (bytes 3..9) with "@Ada" fits chars(7) exactly.
+    let mut mention = TextEdit::new("hi @query").rich().with_input_budget(InputBudget::chars(7));
+    mention.replace_with_pill(3..9, "u:ada", "@Ada");
+    assert_eq!(mention.text, "hi @Ada");
+    assert_eq!((mention.anchor, mention.focus), (7, 7));
+    assert_eq!(mention.pills().collect::<Vec<_>>(), vec![(3..7, "u:ada")]);
+
+    // Cutting partially into "@LongPill" (0..9) expands via cover_pills to 0..9 before budgeting.
+    let mut expand = TextEdit::new("").rich().with_input_budget(InputBudget::chars(9));
+    expand.insert_pill("p:orig", "@LongPill");
+    assert_eq!(expand.text, "@LongPill");
+    assert_eq!(expand.pills().collect::<Vec<_>>(), vec![(0..9, "p:orig")]);
+
+    // "@MuchLonger" (11 chars > 9) rejects whole, keeping "@LongPill" and its original id intact.
+    let hist = expand.history_len();
+    expand.replace_with_pill(2..5, "p:too-long", "@MuchLonger");
+    assert_eq!(expand.text, "@LongPill");
+    assert_eq!(expand.pills().collect::<Vec<_>>(), vec![(0..9, "p:orig")]);
+    assert_eq!(expand.history_len(), hist);
+
+    // "@Short" (6 chars <= 9) expands cover_pills to 0..9 and succeeds cleanly.
+    expand.replace_with_pill(2..5, "p:short", "@Short");
+    assert_eq!(expand.text, "@Short");
+    assert_eq!((expand.anchor, expand.focus), (6, 6));
+    assert_eq!(expand.pills().collect::<Vec<_>>(), vec![(0..6, "p:short")]);
+}
+
+#[test]
+fn pill_budget_utf16_vs_chars_and_sanitized_control_chars() {
+    // "@🦀" is 2 Unicode scalars (Chars) but 3 UTF-16 code units (Utf16).
+    let mut u16_reject = TextEdit::new("a").rich().with_input_budget(InputBudget::utf16(3));
+    u16_reject.insert_pill("u:crab", "@🦀");
+    assert_eq!(u16_reject.text, "a");
+    assert_eq!(u16_reject.pills().count(), 0);
+
+    let mut u16_fit = TextEdit::new("a").rich().with_input_budget(InputBudget::utf16(4));
+    u16_fit.insert_pill("u:crab", "@🦀");
+    assert_eq!(u16_fit.text, "a@🦀");
+    assert_eq!(u16_fit.pills().collect::<Vec<_>>(), vec![(1..6, "u:crab")]);
+
+    let mut chars_fit = TextEdit::new("a").rich().with_input_budget(InputBudget::chars(3));
+    chars_fit.insert_pill("u:crab", "@🦀");
+    assert_eq!(chars_fit.text, "a@🦀");
+    assert_eq!(chars_fit.pills().collect::<Vec<_>>(), vec![(1..6, "u:crab")]);
+
+    // Control characters in label are flattened to spaces before measuring ("@a\r\n" -> "@a  ", 4).
+    let mut ctrl_reject = TextEdit::new("").rich().with_input_budget(InputBudget::chars(3));
+    ctrl_reject.insert_pill("u:ctrl", "@a\r\n");
+    assert_eq!(ctrl_reject.text, "");
+    assert_eq!(ctrl_reject.pills().count(), 0);
+
+    let mut ctrl_fit = TextEdit::new("").rich().with_input_budget(InputBudget::chars(4));
+    ctrl_fit.insert_pill("u:ctrl", "@a\r\n");
+    assert_eq!(ctrl_fit.text, "@a  ");
+    assert_eq!(ctrl_fit.pills().collect::<Vec<_>>(), vec![(0..4, "u:ctrl")]);
+}
+
+#[test]
+fn pill_insertion_stays_unrestricted_under_user_input_only() {
+    let mut e = TextEdit::new("ab").rich().with_input_budget(InputBudget::utf16_user(2));
+    e.insert_pill("u:ada", "@Ada");
+    assert_eq!(e.text, "ab@Ada");
+    assert_eq!(e.pills().collect::<Vec<_>>(), vec![(2..6, "u:ada")]);
+
+    e.replace_with_pill(0..2, "u:crab", "@🦀Long");
+    assert_eq!(e.text, "@🦀Long@Ada");
+    assert_eq!(e.pills().collect::<Vec<_>>(), vec![(0..9, "u:crab"), (9..13, "u:ada")]);
+}

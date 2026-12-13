@@ -41,11 +41,12 @@ impl LengthUnit {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BudgetScope {
     /// Enforce on all edits: keyboard input, paste, IME commit, and programmatic
-    /// [`TextEdit::insert`].
+    /// [`TextEdit::insert`], [`TextEdit::insert_pill`], and [`TextEdit::replace_with_pill`].
     #[default]
     AllEdits,
     /// Enforce only on user-initiated edits (keyboard typing, Enter/Tab insertion, paste, and IME
-    /// commit). Programmatic [`TextEdit::insert`] and active `Ime::Preedit` stay unrestricted.
+    /// commit). Programmatic [`TextEdit::insert`], [`TextEdit::insert_pill`],
+    /// [`TextEdit::replace_with_pill`], and active `Ime::Preedit` stay unrestricted.
     UserInputOnly,
 }
 
@@ -220,6 +221,15 @@ impl TextEdit {
         let kept = budget.unit.measure(&self.text[..a]) + budget.unit.measure(&self.text[b..]);
         let room = budget.max.saturating_sub(kept);
         fit_prefix(s, room, budget.unit)
+    }
+
+    /// Whether all of `s` fits in place of byte range `a..b` under `budget` without truncation.
+    pub(crate) fn fits_all(&self, budget: InputBudget, a: usize, b: usize, s: &str) -> bool {
+        if s.is_empty() || a.saturating_add(self.text.len() - b).saturating_add(s.len()) <= budget.max {
+            return true;
+        }
+        let kept = budget.unit.measure(&self.text[..a]) + budget.unit.measure(&self.text[b..]);
+        kept.saturating_add(budget.unit.measure(s)) <= budget.max
     }
 
     /// Truncates sorted, non-overlapping multi-caret replacements in document order against a
