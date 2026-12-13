@@ -13,8 +13,14 @@ pub(in crate::platform::web) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore
     }
     let caps = side.surface.get_capabilities(&side.gpu.adapter);
     let backend = side.gpu.adapter.get_info().backend;
-    let chosen = web_math::select_surface_formats(
+    let preferred = web_math::resolve_preferred_surface_format(
         side.config.format,
+        &caps.formats,
+        backend,
+        side.gpu.web_canvas_profile(),
+    );
+    let chosen = web_math::select_surface_formats(
+        preferred,
         &caps.formats,
         backend,
         rt.srgb_blend(),

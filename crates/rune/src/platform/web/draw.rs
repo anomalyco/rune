@@ -31,6 +31,8 @@ pub(super) struct HandingOver {
     pub(super) side: GpuSide,
     pub(super) seq: crate::machine::Seq,
     pub(super) state: HandoverState,
+    /// `Gpu::error_gen` snapshot when hand-over began; any increment fails hand-over closed.
+    pub(super) baseline_error_gen: u64,
     /// Keeps WebGL2's rAF sync poll alive until the active barrier resolves or is dropped.
     pub(super) barrier: Option<DoneBarrier>,
 }
@@ -69,11 +71,13 @@ impl Draw {
         side: GpuSide,
         barrier: Option<DoneBarrier>,
     ) -> Self {
+        let baseline_error_gen = side.gpu.error_gen();
         Self::HandingOver(Box::new(HandingOver {
             cpu,
             side,
             seq: crate::machine::Seq::default(),
             state: HandoverState::default(),
+            baseline_error_gen,
             barrier,
         }))
     }

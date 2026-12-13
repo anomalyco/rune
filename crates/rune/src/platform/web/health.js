@@ -174,6 +174,141 @@ export function popScopes(device) {
     });
 }
 
+const PROBE_WIDTH = 96;
+const PROBE_HEIGHT = 260;
+
+// Probes WebGPU swapchain configuration and presentation on fresh detached 96x260 <canvas>
+// elements before locking `sourceCanvas` to `"webgpu"`. The 96x260 geometry deterministically
+// reproduces Vulkan/Dawn SharedImage GOB-layout ImportMemory failures while allocating only
+// ~144 KiB per candidate and releasing it immediately via `unconfigure()`.
+//
+// Tries up to 4 `(format, usage)` candidates inside error scopes:
+//   1. `(preferred, RENDER_ATTACHMENT | COPY_SRC | COPY_DST)`
+//   2. `(alt8BitFormat, RENDER_ATTACHMENT | COPY_SRC | COPY_DST)`
+//   3. `(preferred, RENDER_ATTACHMENT)`
+//   4. `(alt8BitFormat, RENDER_ATTACHMENT)`
+//
+// Never touches `sourceCanvas.getContext()`, leaving the host canvas unlocked for WebGL2 or
+// CpuCanvas fallback when every candidate fails.
+export async function probeWebGpuCanvas(device, sourceCanvas, srgbBlend = true, transparent = false) {
+    if (
+        !device
+        || typeof device.pushErrorScope !== 'function'
+        || typeof device.popErrorScope !== 'function'
+        || typeof device.createCommandEncoder !== 'function'
+        || typeof device.queue?.submit !== 'function'
+    ) {
+        return {
+            ok: false,
+            format: null,
+            formatOverride: null,
+            allowCopyUsage: false,
+            error: 'WebGPU device lacks error-scope or command-submission APIs for swapchain probe',
+        };
+    }
+    const createCanvas = () => (
+        sourceCanvas?.ownerDocument?.createElement?.('canvas')
+        ?? globalThis.document?.createElement?.('canvas')
+        ?? null
+    );
+    const preferred = globalThis.navigator?.gpu?.getPreferredCanvasFormat?.() ?? 'bgra8unorm';
+    const altFormat = preferred === 'rgba8unorm' ? 'bgra8unorm' : 'rgba8unorm';
+    const renderAttachment = globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10;
+    const copySrc = globalThis.GPUTextureUsage?.COPY_SRC ?? 0x01;
+    const copyDst = globalThis.GPUTextureUsage?.COPY_DST ?? 0x02;
+    const withCopy = renderAttachment | copySrc | copyDst;
+    const candidates = [
+        { format: preferred, allowCopyUsage: true, usage: withCopy },
+        { format: altFormat, allowCopyUsage: true, usage: withCopy },
+        { format: preferred, allowCopyUsage: false, usage: renderAttachment },
+        { format: altFormat, allowCopyUsage: false, usage: renderAttachment },
+    ];
+    let lastError = null;
+    for (const candidate of candidates) {
+        const probeCanvas = createCanvas();
+        if (!probeCanvas) {
+            return {
+                ok: false,
+                format: null,
+                formatOverride: null,
+                allowCopyUsage: false,
+                error: 'document cannot create detached <canvas> for WebGPU swapchain probe',
+            };
+        }
+        probeCanvas.width = PROBE_WIDTH;
+        probeCanvas.height = PROBE_HEIGHT;
+        const ctx = typeof probeCanvas.getContext === 'function' ? probeCanvas.getContext('webgpu') : null;
+        if (!ctx || typeof ctx.configure !== 'function' || typeof ctx.getCurrentTexture !== 'function') {
+            lastError = 'detached probe canvas has no webgpu context';
+            continue;
+        }
+        const viewFormat = !srgbBlend
+            ? (candidate.format.endsWith('-srgb') ? candidate.format : `${candidate.format}-srgb`)
+            : null;
+        const cfg = {
+            device,
+            format: candidate.format,
+            usage: candidate.usage,
+            alphaMode: transparent ? 'premultiplied' : 'opaque',
+        };
+        if (viewFormat) {
+            cfg.viewFormats = [viewFormat];
+        }
+        let scopeOpen = false;
+        let syncErr = null;
+        try {
+            pushScopes(device);
+            scopeOpen = true;
+            ctx.configure(cfg);
+            const tex = ctx.getCurrentTexture();
+            const view = viewFormat ? tex.createView({ format: viewFormat }) : tex.createView();
+            const encoder = device.createCommandEncoder();
+            const pass = encoder.beginRenderPass({
+                colorAttachments: [{
+                    view,
+                    loadOp: 'clear',
+                    clearValue: { r: 0, g: 0, b: 0, a: 0 },
+                    storeOp: 'store',
+                }],
+            });
+            pass.end();
+            device.queue.submit([encoder.finish()]);
+        } catch (err) {
+            syncErr = err?.message ? `${err.name ?? 'Error'}: ${err.message}` : String(err);
+        }
+        let scopeErr = null;
+        if (scopeOpen) {
+            try {
+                scopeErr = await popScopes(device);
+            } catch (err) {
+                scopeErr = err?.message ? `${err.name ?? 'Error'}: ${err.message}` : String(err);
+            }
+        }
+        try {
+            ctx.unconfigure?.();
+        } catch {
+            // Ignore unconfigure failures on rejected probe contexts.
+        }
+        if (!syncErr && !scopeErr) {
+            return {
+                ok: true,
+                format: candidate.format,
+                formatOverride: candidate.format === preferred ? null : candidate.format,
+                allowCopyUsage: candidate.allowCopyUsage,
+                error: null,
+            };
+        }
+        lastError = scopeErr ?? syncErr;
+    }
+    return {
+        ok: false,
+        format: null,
+        formatOverride: null,
+        allowCopyUsage: false,
+        error: lastError ?? 'WebGPU canvas swapchain probe failed',
+    };
+}
+
 // Watches `canvas` for WebGL2 context loss and restore. Calls `event.preventDefault()` on loss
 // so the browser can restore the context, and caches the existing context handle once so
 // `webglWatchLost` checks `isContextLost()` without calling `getContext` on every frame.

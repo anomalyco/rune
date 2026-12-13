@@ -38,11 +38,15 @@ pub(crate) enum HandoverState {
     /// animations, scroll, and input never freeze, while zero additional GPU frames are submitted.
     WaitingDone { attempt: Attempt, deadline: Instant },
     /// `onSubmittedWorkDone` resolved for the hand-over frame; waiting for the next rAF to draw
-    /// an up-to-date GPU frame and atomically swap canvas visibility.
+    /// an up-to-date GPU flip frame before revealing the GPU canvas.
     ReadyToFlip,
+    /// The flip GPU frame was submitted; waiting for `onSubmittedWorkDone` (or `deadline`) so any
+    /// async WebGPU validation error on the flip submission still aborts cleanly to `CpuCanvas`
+    /// before revealing the GPU canvas and removing `CpuCanvas`.
+    WaitingFlipDone { attempt: Attempt, deadline: Instant },
     /// Hand-over completed: GPU canvas is visible and CPU canvas is removed.
     Done,
-    /// Hand-over timed out waiting for the GPU frame: GPU destroyed and page stays on CPU.
+    /// Hand-over timed out or hit an uncaptured GPU error: GPU destroyed and page stays on CPU.
     Failed,
 }
 
@@ -78,6 +82,8 @@ pub(crate) enum HandoverEvent {
     GpuDone { attempt: Attempt },
     /// Timeout check at `now` (from the `FINISH_LIMIT` timer or frame entry).
     Tick { now: Instant },
+    /// An uncaptured GPU error fired during hand-over (`error_gen` advanced past baseline).
+    GpuError,
 }
 
 /// Side effects the web host performs for a [`HandoverState`] transition.
@@ -104,12 +110,14 @@ pub(crate) enum HandoverEffect {
     Complete,
     /// Destroy the GPU device and stay on the CPU canvas (`web.handover.failed`).
     FailTimeout,
+    /// Destroy the GPU device and stay on the CPU canvas after an uncaptured GPU error.
+    FailGpuError,
 }
 
 impl HandoverState {
-    /// Whether the hand-over GPU frame is in flight and awaiting `onSubmittedWorkDone`.
+    /// Whether a hand-over or flip GPU frame is in flight and awaiting `onSubmittedWorkDone`.
     pub(crate) const fn waiting_for_gpu(self) -> bool {
-        matches!(self, Self::WaitingDone { .. })
+        matches!(self, Self::WaitingDone { .. } | Self::WaitingFlipDone { .. })
     }
 
     /// Advances the hand-over state machine on `event`, returning the effects to execute.
@@ -167,9 +175,13 @@ impl HandoverState {
                     delay: FINISH_LIMIT + TIMEOUT_PAD,
                 })
             }
-            (Self::ReadyToFlip, HandoverEvent::GpuSubmitted { checking_gpu: false, .. }) => {
-                *self = Self::Done;
-                Effects::one(HandoverEffect::Complete)
+            (Self::ReadyToFlip, HandoverEvent::GpuSubmitted { checking_gpu: false, now }) => {
+                let attempt = seq.next();
+                *self = Self::WaitingFlipDone { attempt, deadline: now + FINISH_LIMIT };
+                Effects::one(HandoverEffect::ArmFinishWait {
+                    attempt,
+                    delay: FINISH_LIMIT + TIMEOUT_PAD,
+                })
             }
             (Self::WaitingDone { attempt: expected, .. }, HandoverEvent::GpuDone { attempt })
                 if attempt == expected =>
@@ -177,9 +189,29 @@ impl HandoverState {
                 *self = Self::ReadyToFlip;
                 Effects::one(HandoverEffect::RequestRedraw)
             }
-            (Self::WaitingDone { deadline, .. }, HandoverEvent::Tick { now }) if now >= deadline => {
+            (Self::WaitingFlipDone { attempt: expected, .. }, HandoverEvent::GpuDone { attempt })
+                if attempt == expected =>
+            {
+                *self = Self::Done;
+                Effects::one(HandoverEffect::Complete)
+            }
+            (
+                Self::WaitingDone { deadline, .. } | Self::WaitingFlipDone { deadline, .. },
+                HandoverEvent::Tick { now },
+            ) if now >= deadline => {
                 *self = Self::Failed;
                 Effects::one(HandoverEffect::FailTimeout)
+            }
+            (
+                Self::Building { .. }
+                | Self::WaitingChecks
+                | Self::WaitingDone { .. }
+                | Self::ReadyToFlip
+                | Self::WaitingFlipDone { .. },
+                HandoverEvent::GpuError,
+            ) => {
+                *self = Self::Failed;
+                Effects::one(HandoverEffect::FailGpuError)
             }
             _ => Effects::none(),
         }

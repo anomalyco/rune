@@ -98,6 +98,8 @@ pub(super) async fn try_webgpu(
     canvas: &web_sys::HtmlCanvasElement,
     features: wgpu::Features,
     reject_software: bool,
+    srgb_blend: bool,
+    transparent: bool,
 ) -> Result<(Gpu, wgpu::Surface<'static>), String> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
@@ -117,6 +119,14 @@ pub(super) async fn try_webgpu(
         device.destroy();
         return Err(format!("software/fallback WebGPU adapter rejected ({summary})"));
     }
+    let profile = match health::probe_webgpu_canvas(&device, canvas, srgb_blend, transparent).await {
+        Ok(profile) => profile,
+        Err(why) => {
+            let summary = health::summary(&device);
+            device.destroy();
+            return Err(format!("WebGPU canvas swapchain probe failed ({summary}): {why}"));
+        }
+    };
     let surface = match instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())) {
         Ok(surface) => surface,
         Err(e) => {
@@ -124,7 +134,9 @@ pub(super) async fn try_webgpu(
             return Err(e.to_string());
         }
     };
-    Ok((Gpu::from_device(instance, adapter, device, queue), surface))
+    let gpu = Gpu::from_device(instance, adapter, device, queue);
+    gpu.set_web_canvas_profile(profile);
+    Ok((gpu, surface))
 }
 
 /// Creates a WebGL2 surface and device on `canvas`. Unlike WebGPU, `wgpu-hal`'s WebGL2 backend
@@ -169,13 +181,15 @@ pub(super) async fn gpu(
     features: wgpu::Features,
     quitting: &std::sync::atomic::AtomicBool,
     reject_software: bool,
+    srgb_blend: bool,
+    transparent: bool,
 ) -> Result<(Gpu, wgpu::Surface<'static>), String> {
     #[cfg(not(feature = "webgl"))]
     let _ = quitting;
     let mut webgpu_err = None;
     for &backend in super::web_math::backend_order(health::has_navigator_gpu(), cfg!(feature = "webgl")) {
         match backend {
-            super::web_math::WebBackend::WebGpu => match try_webgpu(&canvas, features, reject_software).await {
+            super::web_math::WebBackend::WebGpu => match try_webgpu(&canvas, features, reject_software, srgb_blend, transparent).await {
                 Ok(pair) => return Ok(pair),
                 Err(err) => webgpu_err = Some(err),
             },
@@ -235,7 +249,7 @@ pub(super) fn gpu_side(
     let backend = gpu.adapter.get_info().backend;
     let is_gl = backend == wgpu::Backend::Gl;
     let watch_proxy = proxy.clone();
-    let restore = health::watch(&gpu.device, gpu.lost_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
+    let restore = health::watch(&gpu.device, gpu.lost_flag(), gpu.error_gen_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
         *lost.borrow_mut() = Some(if !is_device_loss {
             Loss::TerminalError(why)
         } else if is_gl {
@@ -311,8 +325,10 @@ pub(super) fn canvas_config(
     config.present_mode = wgpu::PresentMode::Fifo;
     let caps = surface.get_capabilities(&gpu.adapter);
     let backend = gpu.adapter.get_info().backend;
-    config.usage = super::web_math::surface_usage(caps.usages, backend);
-    let chosen = super::web_math::select_surface_formats(config.format, &caps.formats, backend, srgb_blend);
+    let profile = gpu.web_canvas_profile();
+    config.usage = super::web_math::surface_usage_with_profile(caps.usages, backend, profile);
+    let preferred = super::web_math::resolve_preferred_surface_format(config.format, &caps.formats, backend, profile);
+    let chosen = super::web_math::select_surface_formats(preferred, &caps.formats, backend, srgb_blend);
     config.format = chosen.surface;
     if let Some(view) = chosen.view_format {
         config.view_formats.push(view);
