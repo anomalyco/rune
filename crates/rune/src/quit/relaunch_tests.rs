@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 
 use super::super::{QuitReason, ScopedQuit, spawn_relaunch, with_scoped_quit};
-use super::{AFTER, allows_relaunch, spawn, start, strip_macos_psn_args};
+use super::{
+    AFTER, allows_relaunch, spawn, start, strip_macos_psn_args, with_launch_attempt_probe,
+};
 
 #[test]
 fn allows_relaunch_blocks_only_session_end() {
@@ -14,24 +16,63 @@ fn allows_relaunch_blocks_only_session_end() {
 
 #[test]
 fn session_end_short_circuits_spawn_helpers_without_launching() {
-    with_scoped_quit(ScopedQuit::Quitting(QuitReason::SessionEnd), || {
-        assert!(
-            start(vec![OsString::from("--never-spawned")], None, AFTER, None).is_ok(),
-            "start must return Ok(()) immediately without spawning during SessionEnd",
-        );
-        spawn();
-        spawn_relaunch();
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        super::spawn_with(vec![OsString::from("--never-spawned")], None, None);
+    let (_, quitting_attempts) = with_launch_attempt_probe(|| {
+        with_scoped_quit(ScopedQuit::Quitting(QuitReason::SessionEnd), || {
+            assert!(
+                start(vec![OsString::from("--never-spawned")], None, AFTER, None).is_ok(),
+                "start must return Ok(()) immediately without spawning during SessionEnd",
+            );
+            spawn();
+            spawn_relaunch();
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            super::spawn_with(vec![OsString::from("--never-spawned")], None, None);
+        });
     });
+    assert_eq!(
+        quitting_attempts, 0,
+        "SessionEnd quitting scope must record zero launch attempts across all relaunch entry points",
+    );
 
-    with_scoped_quit(ScopedQuit::Request(QuitReason::SessionEnd), || {
-        assert!(
-            start(vec![OsString::from("--never-spawned")], None, AFTER, None).is_ok(),
-            "start must also stay blocked during SessionEnd request scope",
-        );
-        spawn_relaunch();
+    let (_, request_attempts) = with_launch_attempt_probe(|| {
+        with_scoped_quit(ScopedQuit::Request(QuitReason::SessionEnd), || {
+            assert!(
+                start(vec![OsString::from("--never-spawned")], None, AFTER, None).is_ok(),
+                "start must also stay blocked during SessionEnd request scope",
+            );
+            spawn();
+            spawn_relaunch();
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            super::spawn_with(vec![OsString::from("--never-spawned")], None, None);
+        });
     });
+    assert_eq!(
+        request_attempts, 0,
+        "SessionEnd request scope must record zero launch attempts",
+    );
+
+    // Positive control: non-SessionEnd calls must actually reach the spawn seam.
+    let (_, user_attempts) = with_launch_attempt_probe(|| {
+        with_scoped_quit(ScopedQuit::Quitting(QuitReason::User), || {
+            assert!(start(vec![OsString::from("--allowed")], None, AFTER, None).is_ok());
+            spawn();
+            spawn_relaunch();
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            super::spawn_with(vec![OsString::from("--allowed")], None, None);
+        });
+    });
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    let expected_user_attempts = 4;
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let expected_user_attempts = 3;
+    assert_eq!(
+        user_attempts, expected_user_attempts,
+        "non-SessionEnd quit must reach the launch seam for every relaunch entry point",
+    );
+
+    let (_, update_attempts) = with_launch_attempt_probe(|| {
+        with_scoped_quit(ScopedQuit::Quitting(QuitReason::Update), spawn_relaunch);
+    });
+    assert_eq!(update_attempts, 1, "Update quit must reach the launch seam");
 }
 
 #[test]
@@ -287,6 +328,22 @@ mv \"$tmp\" \"$out\"\n",
         assert!(
             !MACOS_BUNDLE_RELAUNCH_SCRIPT.contains("open -n"),
             "bundle relaunch script must not pass -n to /usr/bin/open",
+        );
+        assert!(
+            MACOS_BUNDLE_RELAUNCH_SCRIPT.contains(
+                r#"if [ "$i" -ge 1500 ]; then
+        exit 1
+    fi"#,
+            ),
+            "bundle relaunch script must exit 1 on PID wait timeout rather than falling through to open",
+        );
+        assert!(
+            MACOS_BUNDLE_RELAUNCH_SCRIPT.contains(
+                r#"if kill -0 "$pid" 2>/dev/null; then
+    exit 1
+fi"#,
+            ),
+            "bundle relaunch script must confirm $pid is still dead after lsappinfo before running open",
         );
 
         let args: Vec<&OsStr> = cmd.get_args().collect();

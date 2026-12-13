@@ -81,7 +81,10 @@ bundle="$2"
 wait_env="$3"
 shift 3
 i=0
-while [ "$i" -lt 1500 ] && kill -0 "$pid" 2>/dev/null; do
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$i" -ge 1500 ]; then
+        exit 1
+    fi
     sleep 0.02
     i=$((i + 1))
 done
@@ -98,6 +101,9 @@ if [ -x /usr/bin/lsappinfo ]; then
                 ;;
         esac
     done
+fi
+if kill -0 "$pid" 2>/dev/null; then
+    exit 1
 fi
 k=0
 while [ "$k" -lt 10 ]; do
@@ -156,10 +162,34 @@ fn spawn_macos_bundle_relaunch(
         .map(drop)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LAUNCH_ATTEMPTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_launch_attempt_probe<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LAUNCH_ATTEMPTS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_LAUNCH_ATTEMPTS.replace(Some(0)));
+    let result = f();
+    let attempts = TEST_LAUNCH_ATTEMPTS.get().unwrap_or(0);
+    (result, attempts)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn start(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, wait_var: &str, token: Option<&str>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     if !allows_relaunch(super::quit_reason()) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(count) = TEST_LAUNCH_ATTEMPTS.get() {
+        TEST_LAUNCH_ATTEMPTS.set(Some(count + 1));
         return Ok(());
     }
     let exe = std::env::current_exe()?;
