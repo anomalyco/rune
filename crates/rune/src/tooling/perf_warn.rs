@@ -492,4 +492,6 @@ pub(crate) fn poll_round_cap(_rounds: usize) {}
 #[cfg(all(test, debug_assertions))]
 mod commits_tests;
 #[cfg(all(test, debug_assertions))]
+mod launch_tests;
+#[cfg(all(test, debug_assertions))]
 mod tests;
