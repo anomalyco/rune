@@ -313,3 +313,35 @@ fn unpinning_repinning_and_shrinking_mid_fill_preserves_overscan_fill_state() {
     assert!(!v2.has_deferred_overscan_fill());
     assert!(!v2.needs_window(0.0, true));
 }
+
+#[test]
+fn settled_unpinned_jump_arms_deferred_overscan_and_fills_completely() {
+    let mut v = VirtualList { viewport: 500.0, indexed: true, ..Default::default() };
+    v.set_estimate(50.0);
+    v.set_keys((0..1000).map(|i| format!("r{i}")).collect(), 0, None);
+    v.select(0.0, false, None);
+    v.commit_mounted();
+    assert_eq!(v.range, 0..30);
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+
+    // Jump from a Settled window to an uncovered offset: SelectBudget::Scroll must arm
+    // OverscanFill::Deferred { pinned: false } so idle virtual_fill completes full 2.0 vp overscan.
+    let jump = 10_000.0;
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    v.commit_mounted();
+    assert_eq!(v.overscan_fill(), OverscanFill::Deferred { pinned: false });
+
+    let mut frames = 1usize;
+    while v.needs_window(jump, false) {
+        let shown = std::mem::take(&mut v.shown);
+        v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+        v.shown = shown;
+        v.commit_mounted();
+        frames += 1;
+        assert!(frames < 12, "jump fill must finish inside FILL_FRAMES (12), stuck at {:?}", v.range);
+    }
+    assert_eq!(v.range, 180..230, "settled jump reaches full 2.0 vp overscan in {frames} frames");
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+}

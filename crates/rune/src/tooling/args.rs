@@ -257,7 +257,8 @@ impl Args {
     /// flags and leaves every argument untouched for the app (`extra_args`).
     #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
-        unwrap_parsed(Args::try_parse_process_argv(argv, dev_tooling))
+        Args::try_parse_process_argv(argv, dev_tooling)
+            .unwrap_or_else(|e| panic!("unexpected tooling args error: {}", e.message()))
     }
 
     #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]

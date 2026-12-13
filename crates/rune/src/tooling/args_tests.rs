@@ -62,19 +62,23 @@ fn settle_flag_requires_capture_target() {
         &["--strip", "strip.png", "--settle"][..],
         &["--frames", "4", "--settle"][..],
     ] {
-        let parsed = Args::parse_from(vec_s(argv));
+        let (parsed, _) = Args::try_parse_from(vec_s(argv))
+            .unwrap_or_else(|e| panic!("expected valid headless --settle for {argv:?}: {}", e.message()));
         assert!(parsed.settle && parsed.headless(), "expected valid headless --settle for {argv:?}");
     }
 
-    let default = Args::parse_from(vec_s(&["--snap", "out.png"]));
+    let (default, _) = Args::try_parse_from(vec_s(&["--snap", "out.png"]))
+        .unwrap_or_else(|e| panic!("--snap out.png: {}", e.message()));
     assert!(!default.settle);
 
     let expected = Err("--settle needs --snap, --tree, --video, --out, --strip or --frames");
     let alone = Args { settle: true, ..Args::defaults() };
     assert_eq!(alone.validate(), expected);
+    assert!(Args::try_parse_from(vec_s(&["--settle"])).is_err());
 
     let with_trace = Args { settle: true, trace: Some(PathBuf::from("t.jsonl")), ..Args::defaults() };
     assert_eq!(with_trace.validate(), expected);
+    assert!(Args::try_parse_from(vec_s(&["--settle", "--trace", "t.jsonl"])).is_err());
 
     let raw = vec_s(&["--snap", "out.png", "--settle"]);
     let (off, extra) = Args::parse_process_argv(raw.clone(), false);
@@ -140,7 +144,7 @@ fn experimental_flags_are_identified_in_metadata_and_help() {
     let experimental = [
         "--stage-only", "--seekable", "--video-fps", "--until-idle",
         "--max-duration", "--clip-out", "--json", "--list-stories",
-        "--inspect-socket",
+        "--inspect-socket", "--inspect-background",
     ];
     let all = flags_for(true);
     for name in experimental {
@@ -221,6 +225,7 @@ fn flags_and_parser_stay_synchronized() {
             "--trace" => (vec![], Some("trace.jsonl")),
             "--window-script" => (vec![], Some(script_str.as_str())),
             "--inspect-socket" => (vec![], Some("inspect.sock")),
+            "--inspect-background" => (vec!["--inspect-socket", "inspect.sock"], None),
             "--window" => (vec![], Some("main")),
             "--cpu-boot" => (vec!["--snap", "out.png"], Some("cpu-boot")),
             _ => (vec![], None),
@@ -368,7 +373,8 @@ fn font_smoothing_flag_parses_all_modes_and_rejects_unknown() {
     ];
     for (raw, expected) in cases {
         assert_eq!(parse_font_smoothing(raw), Ok(expected), "parse {raw:?}");
-        let args = Args::parse_from(vec_s(&["--font-smoothing", raw]));
+        let (args, _) = Args::try_parse_from(vec_s(&["--font-smoothing", raw]))
+            .unwrap_or_else(|e| panic!("argv {raw:?}: {}", e.message()));
         assert_eq!(args.font_smoothing, Some(expected), "argv {raw:?}");
     }
     // Every FontSmoothing::ALL variant is reachable by its Debug name.
