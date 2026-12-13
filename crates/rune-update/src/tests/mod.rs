@@ -42,3 +42,9 @@ mod tar_zst_torture;
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod delta_torture;
+
+#[cfg(all(
+    feature = "packaging",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod packaging_torture;
