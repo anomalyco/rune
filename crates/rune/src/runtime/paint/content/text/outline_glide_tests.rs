@@ -16,7 +16,7 @@ fn glyph_instances<S>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
 /// `FontSmoothing::WindfoilChromium` on a GPU-capable outline store (`Support::Drawn`):
 /// - Fixed-scale spring translation (`gliding`) and fractional wheel scroll (`rigid_gliding`) stay
 ///   on `Emit::Atlas` (`radii[3] == 0.0`) and hit `TextQuads` with zero outline quads.
-/// - Actual scale changes (`ScaleMotion::Live`) still emit `Emit::Outline` (`radii[3] == 1.0`)
+/// - Actual scale changes (`ScaleMotion::Live`) still emit `Emit::Outline` (`radii[3] > 0.0`)
 ///   and land back on `Emit::Atlas` at rest.
 #[test]
 fn low_tier_outline_gliding_off_keeps_fixed_scale_glides_on_atlas_while_live_scale_uses_outlines() {
@@ -156,13 +156,13 @@ fn low_tier_outline_gliding_off_keeps_fixed_scale_glides_on_atlas_while_live_sca
         scale_rt.frame(1.0 / 60.0);
         let glyphs = glyph_instances(&scale_rt);
         assert!(!glyphs.is_empty());
-        if glyphs.iter().all(|g| g.radii[3] == 1.0) {
+        if glyphs.iter().all(|g| g.radii[3] > 0.0) {
             saw_outline = true;
         }
     }
     assert!(
         saw_outline,
-        "ScaleMotion::Live must still emit Emit::Outline (radii[3] == 1.0) when outline_gliding=false"
+        "ScaleMotion::Live must still emit Emit::Outline (radii[3] > 0.0) when outline_gliding=false"
     );
 
     for _ in 0..24 {

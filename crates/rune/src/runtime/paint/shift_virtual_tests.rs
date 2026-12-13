@@ -4,7 +4,8 @@
 
 use crate::el::virtual_list::SCENE_ORIGIN_SPAN;
 use crate::{
-    Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, el, oklch, row, text,
+    Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el, oklch,
+    row, text,
 };
 
 fn first_row_index<S: 'static>(rt: &Runtime<S>, prefix: &str) -> Option<usize> {
@@ -251,6 +252,7 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
         let mut rt = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let jump_and_settle = |r: &mut Runtime<()>| {
+            r.set_wheel_glide(false);
             settle(r);
             r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, 160_000.0));
             settle(r);
@@ -268,9 +270,9 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
         let mut copied_window_moves = 0usize;
         let mut saw_origin_step = false;
         for step in 0..55 {
-            rt.wheel(180.0, VIEW_H * 0.5, -128.0);
+            rt.wheel_event(WheelEvent::new(0.0, -128.0).at(180.0, VIEW_H * 0.5).notch(true));
             rt.frame(1.0 / 120.0);
-            fresh.wheel(180.0, VIEW_H * 0.5, -128.0);
+            fresh.wheel_event(WheelEvent::new(0.0, -128.0).at(180.0, VIEW_H * 0.5).notch(true));
             fresh.paint.keep.off_once = true;
             fresh.frame(1.0 / 120.0);
 
@@ -385,6 +387,7 @@ fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() 
     let mut rt = Runtime::new(State::initial(), view, (360.0, VIEW_H), Env::new(true, 1.5));
     let mut fresh = Runtime::new(State::initial(), view, (360.0, VIEW_H), Env::new(true, 1.5));
     for r in [&mut rt, &mut fresh] {
+        r.set_wheel_glide(false);
         settle(r);
         r.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 6_000.0));
         settle(r);
@@ -475,9 +478,9 @@ fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() 
     let mut prev_origin = list_scene_origin(&rt, "rows");
     let mut copied_moves = 0usize;
     for step in 0..35 {
-        rt.wheel(180.0, VIEW_H * 0.5, -100.0);
+        rt.wheel_event(WheelEvent::new(0.0, -100.0).at(180.0, VIEW_H * 0.5).notch(true));
         rt.frame(1.0 / 120.0);
-        fresh.wheel(180.0, VIEW_H * 0.5, -100.0);
+        fresh.wheel_event(WheelEvent::new(0.0, -100.0).at(180.0, VIEW_H * 0.5).notch(true));
         fresh.paint.keep.off_once = true;
         fresh.frame(1.0 / 120.0);
         super::tests::assert_matches_fresh(&mut rt, &mut fresh, &format!("post-mutation step={step}"));
@@ -564,9 +567,9 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
 
         for step in 0..80 {
             let delta = if step < 60 { -100.0 } else { 100.0 };
-            rt.wheel(180.0, VIEW_H * 0.5, delta);
+            rt.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
             rt.frame(1.0 / 120.0);
-            fresh.wheel(180.0, VIEW_H * 0.5, delta);
+            fresh.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
             fresh.paint.keep.off_once = true;
             fresh.frame(1.0 / 120.0);
 
@@ -704,11 +707,11 @@ fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh
             let mut nodes_total = 0usize;
             for step in 0..24 {
                 let delta = if step < 18 { -60.0 } else { 60.0 };
-                strict.wheel(180.0, VIEW_H * 0.5, delta);
+                strict.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
                 strict.frame(1.0 / 120.0);
-                rt.wheel(180.0, VIEW_H * 0.5, delta);
+                rt.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
                 rt.frame(1.0 / 120.0);
-                fresh.wheel(180.0, VIEW_H * 0.5, delta);
+                fresh.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
                 fresh.paint.keep.off_once = true;
                 fresh.frame(1.0 / 120.0);
 
