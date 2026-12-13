@@ -27,3 +27,54 @@ fn remount_interval_differences_include_cross_boundary_reasons_once() {
     assert!(!after.is_monotonic_from(&before));
     assert!(after.checked_delta_since(&before).is_none());
 }
+
+#[test]
+fn pacing_snapshot_monotonicity_and_delta_preserve_drain_gauges_and_diff_counters() {
+    let mut before = PacingFastPathSnapshot::new().with_producer(7);
+    before.hw_period_us = 8_333;
+    before.effective_period_us = 8_333;
+    before.drain_floor_us = 16_666;
+    before.drain_plateau_us = 16_666;
+    before.drain_last_pre_skip_lag_us = 25_000;
+    before.drain_last_post_skip_lag_us = 16_666;
+    before.drain_probes_improved = 2;
+    before.drain_probes_unchanged = 3;
+    before.drain_probes_inconclusive = 1;
+    before.drain_floor_latches = 1;
+
+    // Decreasing drain gauges stays monotonic while counters accumulate deltas.
+    let mut after = before;
+    after.drain_floor_us = 8_333;
+    after.drain_plateau_us = 0;
+    after.drain_last_pre_skip_lag_us = 16_666;
+    after.drain_last_post_skip_lag_us = 100;
+    after.drain_probes_improved += 3;
+    after.drain_probes_unchanged += 1;
+    after.drain_probes_inconclusive += 2;
+    after.drain_floor_latches += 1;
+
+    assert!(after.is_monotonic_from(&before));
+    let delta = after.checked_delta_since(&before).unwrap();
+    assert_eq!(delta.drain_floor_us, 8_333);
+    assert_eq!(delta.drain_plateau_us, 0);
+    assert_eq!(delta.drain_last_pre_skip_lag_us, 16_666);
+    assert_eq!(delta.drain_last_post_skip_lag_us, 100);
+    assert_eq!(delta.drain_probes_improved, 3);
+    assert_eq!(delta.drain_probes_unchanged, 1);
+    assert_eq!(delta.drain_probes_inconclusive, 2);
+    assert_eq!(delta.drain_floor_latches, 1);
+
+    // Regressing any monotonic drain counter invalidates continuity.
+    let regressions: [fn(&mut PacingFastPathSnapshot); 4] = [
+        |s| s.drain_probes_improved -= 4,
+        |s| s.drain_probes_unchanged -= 2,
+        |s| s.drain_probes_inconclusive -= 3,
+        |s| s.drain_floor_latches -= 2,
+    ];
+    for regress in regressions {
+        let mut bad = after;
+        regress(&mut bad);
+        assert!(!bad.is_monotonic_from(&before));
+        assert!(bad.checked_delta_since(&before).is_none());
+    }
+}

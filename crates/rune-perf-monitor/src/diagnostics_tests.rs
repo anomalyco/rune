@@ -504,6 +504,14 @@ fn export_frame_size_new_cols_dictionaries_presented_backfill_and_fast_paths_jso
     pacing.hw_period_us = 8_333;
     pacing.effective_period_us = 8_333;
     pacing.admitted_tick = 10;
+    pacing.drain_floor_us = 16_666;
+    pacing.drain_plateau_us = 16_666;
+    pacing.drain_last_pre_skip_lag_us = 25_000;
+    pacing.drain_last_post_skip_lag_us = 16_666;
+    pacing.drain_probes_improved = 1;
+    pacing.drain_probes_unchanged = 2;
+    pacing.drain_probes_inconclusive = 1;
+    pacing.drain_floor_latches = 1;
 
     // Frame 0: seeds fast-path baselines and carries new stages + exec_path + pacing_code + whole_why.
     {
@@ -584,6 +592,14 @@ fn export_frame_size_new_cols_dictionaries_presented_backfill_and_fast_paths_jso
     pacing.scanout_late += 1;
     pacing.timer_oversleeps_minor += 1;
     pacing.transactional_presents += 1;
+    pacing.drain_floor_us = 8_333;
+    pacing.drain_plateau_us = 16_666;
+    pacing.drain_last_pre_skip_lag_us = 33_333;
+    pacing.drain_last_post_skip_lag_us = 16_666;
+    pacing.drain_probes_improved += 2;
+    pacing.drain_probes_unchanged += 1;
+    pacing.drain_probes_inconclusive += 1;
+    pacing.drain_floor_latches += 1;
 
     {
         let mut scope = obs.enter_frame(&mut reports);
@@ -766,4 +782,13 @@ fn export_frame_size_new_cols_dictionaries_presented_backfill_and_fast_paths_jso
     assert_eq!(pc_j.get("scanout").get("late").as_f64(), 1.0);
     assert_eq!(pc_j.get("timerOversleeps").get("minor").as_f64(), 1.0);
     assert_eq!(pc_j.get("transactionalPresents").as_f64(), 1.0);
+    let dr_j = pc_j.get("drain");
+    assert_eq!(dr_j.get("floorUs").as_f64(), 8_333.0);
+    assert_eq!(dr_j.get("plateauUs").as_f64(), 16_666.0);
+    assert_eq!(dr_j.get("lastPreSkipLagUs").as_f64(), 33_333.0);
+    assert_eq!(dr_j.get("lastPostSkipLagUs").as_f64(), 16_666.0);
+    assert_eq!(dr_j.get("probesImproved").as_f64(), 2.0);
+    assert_eq!(dr_j.get("probesUnchanged").as_f64(), 1.0);
+    assert_eq!(dr_j.get("probesInconclusive").as_f64(), 1.0);
+    assert_eq!(dr_j.get("floorLatches").as_f64(), 1.0);
 }
