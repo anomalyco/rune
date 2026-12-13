@@ -226,24 +226,24 @@ impl Damage {
         )
     }
 
-    /// Resolves and caches the adapter-aware partial-damage area share cap ([`LOW_UMA_MOST`] on
-    /// `LowFillRateUma`, else [`MOST`]), keyed by `gpu.device_key()` so per-frame checks avoid
-    /// `wgpu::Adapter::get_info()` heap allocations.
+    /// Resolves and caches the adapter-aware partial-damage integer percentage cap
+    /// ([`LOW_UMA_MOST_PCT`] on `LowFillRateUma`, else [`MOST_PCT`]), keyed by `gpu.device_key()`
+    /// so per-frame checks avoid `wgpu::Adapter::get_info()` heap allocations.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     #[inline]
-    pub(crate) fn most_share_for_gpu(&mut self, gpu: &crate::render::Gpu) -> f32 {
+    pub(crate) fn most_pct_for_gpu(&mut self, gpu: &crate::render::Gpu) -> u32 {
         let key = gpu.device_key();
-        if let Some((cached_key, share)) = self.most_share_cache
+        if let Some((cached_key, pct)) = self.most_pct_cache
             && cached_key == key
         {
-            return share;
+            return pct;
         }
-        let share = most_share_for_policy(
+        let pct = most_pct_for_policy(
             rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
         );
-        self.most_share_cache = Some((key, share));
-        share
+        self.most_pct_cache = Some((key, pct));
+        pct
     }
 
     /// Like [`Self::plan_with_images_and_surfaces_inline`], also accepting a runtime
@@ -284,13 +284,13 @@ impl Damage {
             skip_prefix,
             allow_scroll,
             scrolling_hint,
-            MOST,
+            MOST_PCT,
         )
     }
 
     /// Like [`Self::plan_with_images_surfaces_and_scroll_hint_inline`], using an explicit
-    /// adapter-aware partial-damage area share cap `most_share` ([`LOW_UMA_MOST`] on
-    /// `LowFillRateUma` adapters, [`MOST`] everywhere else).
+    /// adapter-aware partial-damage integer percentage cap `most_pct` ([`LOW_UMA_MOST_PCT`] on
+    /// `LowFillRateUma` adapters, [`MOST_PCT`] everywhere else).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(
         any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
@@ -311,7 +311,7 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
         scrolling_hint: bool,
-        most_share: f32,
+        most_pct: u32,
     ) -> InlineImagePlan {
         self.plan_inline_inner(
             prev,
@@ -328,7 +328,7 @@ impl Damage {
             skip_prefix,
             allow_scroll,
             scrolling_hint,
-            most_share,
+            most_pct,
         )
     }
 
@@ -447,7 +447,7 @@ impl Damage {
             skip_prefix,
             allow_scroll,
             false,
-            MOST,
+            MOST_PCT,
         )
     }
 
@@ -468,7 +468,7 @@ impl Damage {
         skip_prefix: usize,
         allow_scroll: bool,
         scrolling_hint: bool,
-        most_share: f32,
+        most_pct: u32,
     ) -> InlineImagePlan {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -568,7 +568,7 @@ impl Damage {
                     prev_rasterized,
                     &mut self.scratch,
                     skip_prefix,
-                    most_share,
+                    most_pct,
                 );
                 let (now, why) = match now {
                     InlineArea::Rects(existing) if !dirty_images.is_empty() => {
@@ -590,6 +590,7 @@ impl Damage {
                                     rects,
                                     size,
                                     &mut seen,
+                                    most_pct,
                                 );
                                 (InlineArea::from_area(merged), merged_why)
                             }
@@ -604,6 +605,7 @@ impl Damage {
                             surface_rects.to_vec(),
                             size,
                             &mut seen,
+                            most_pct,
                         );
                         let reason = if merged_why == "most of it changed" {
                             "most of it changed"

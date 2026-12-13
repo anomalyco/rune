@@ -187,7 +187,7 @@ impl ClipStack {
 struct BinCtx {
     w2: u64,
     h2: u64,
-    max_area: f32,
+    max_area: u64,
     check_max: bool,
 }
 
@@ -273,7 +273,7 @@ fn bin_rect(
         .min((GRID - 1) as u64) as usize;
     let slot = &mut buckets[by * GRID + bx];
     let next = slot.map_or(r, |b| join(b, r));
-    if bin.check_max && area_u64(next) as f32 > bin.max_area {
+    if bin.check_max && area_u64(next) > bin.max_area {
         return false;
     }
     *slot = Some(next);
@@ -371,7 +371,7 @@ pub(super) struct ClusterCtx {
     pub size: (u32, u32),
     pub prefix_clip: Option<[u32; 4]>,
     pub prefix_depth: usize,
-    pub max_area: f32,
+    pub max_area: u64,
     pub is_reordered: bool,
 }
 
@@ -676,7 +676,7 @@ pub(super) fn try_cluster_middle(
             rects = super::super::occlude::subtract_occluders(rects, suffix_occluders, sub_scratch);
         }
         let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-        if total as f32 > ctx.max_area {
+        if total > ctx.max_area {
             return ClusterOutcome::Many;
         }
         rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
@@ -711,7 +711,7 @@ pub(super) fn try_cluster_middle(
     while rects.len() > RECTS {
         if check_max {
             let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-            if total as f32 > ctx.max_area {
+            if total > ctx.max_area {
                 return if admit_geom { ClusterOutcome::Many } else { ClusterOutcome::Fallback };
             }
         }
@@ -742,7 +742,7 @@ pub(super) fn try_cluster_middle(
     }
 
     let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-    if total as f32 > ctx.max_area {
+    if total > ctx.max_area {
         return if admit_geom { ClusterOutcome::Many } else { ClusterOutcome::Fallback };
     }
     rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));

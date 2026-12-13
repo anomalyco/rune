@@ -434,26 +434,10 @@ fn damage_invalidates_on_first_frame_resize_swap_generation_reset_in_place_and_e
 #[test]
 fn changed_layer_marker_expands_damage_to_full_scope_and_keeps_unaffected_groups_tight() {
     let size = (400u32, 300u32);
-    let rect = |x: f32, y: f32, w: f32, h: f32| Instance {
-        rect: [x, y, w, h],
-        fill: [1.0, 0.2, 0.2, 1.0],
-        params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: NO_CLIP,
-        ..Instance::zeroed()
-    };
-    let shadow = |x: f32, y: f32, w: f32, h: f32, sigma: f32| Instance {
-        rect: [x, y, w, h],
-        fill: [0.0, 0.0, 0.0, 0.8],
-        params: [0.0, KIND_SHADOW, sigma, 1.0],
-        clip: NO_CLIP,
-        ..Instance::zeroed()
-    };
-    let layer = |r: [f32; 4], clip: [f32; 4], opacity: f32| {
-        Instance::begin_layer(r, clip, LayerSpec { opacity, ..Default::default() })
-    };
-    let covers = |rects: &[[u32; 4]], target: [u32; 4]| {
-        rects.iter().any(|r| r[0] <= target[0] && r[1] <= target[1] && r[2] >= target[2] && r[3] >= target[3])
-    };
+    let rect = |x: f32, y: f32, w: f32, h: f32| Instance { rect: [x, y, w, h], fill: [1.0, 0.2, 0.2, 1.0], params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() };
+    let shadow = |x: f32, y: f32, w: f32, h: f32, sigma: f32| Instance { rect: [x, y, w, h], fill: [0.0, 0.0, 0.0, 0.8], params: [0.0, KIND_SHADOW, sigma, 1.0], clip: NO_CLIP, ..Instance::zeroed() };
+    let layer = |r: [f32; 4], clip: [f32; 4], opacity: f32| Instance::begin_layer(r, clip, LayerSpec { opacity, ..Default::default() });
+    let covers = |rects: &[[u32; 4]], target: [u32; 4]| rects.iter().any(|r| r[0] <= target[0] && r[1] <= target[1] && r[2] >= target[2] && r[3] >= target[3]);
     let mut s = Scratch::default();
 
     // 1. Opacity change on a group whose shadow and overflowing child extend past its own box
@@ -491,17 +475,7 @@ fn changed_layer_marker_expands_damage_to_full_scope_and_keeps_unaffected_groups
     let inner_box = [150.0, 120.0, 30.0, 20.0];
     let inner_sh = shadow(150.0, 120.0, 30.0, 20.0, 8.0);
     let inner_sh_b = bounds(&inner_sh, size).unwrap();
-    let make_nested = |outer_op: f32, inner_op: f32| {
-        vec![
-            layer(box_r, NO_CLIP, outer_op),
-            distant_outer,
-            layer(inner_box, NO_CLIP, inner_op),
-            inner_sh,
-            rect(150.0, 120.0, 30.0, 20.0),
-            Instance::end_layer(),
-            Instance::end_layer(),
-        ]
-    };
+    let make_nested = |outer_op: f32, inner_op: f32| vec![layer(box_r, NO_CLIP, outer_op), distant_outer, layer(inner_box, NO_CLIP, inner_op), inner_sh, rect(150.0, 120.0, 30.0, 20.0), Instance::end_layer(), Instance::end_layer()];
     match changed(&make_nested(0.5, 0.7), &make_nested(0.6, 0.7), size, &mut s) {
         Area::Rects(ref rs) => {
             assert!(covers(rs, bounds(&distant_outer, size).unwrap()), "outer change missed sibling: {rs:?}");
@@ -923,28 +897,18 @@ fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
 #[test]
 fn low_uma_partial_damage_cap_preserves_82_percent_main_pane_and_caps_over_88_percent() {
     use rune_render::damaged::RetainedDamagePolicy;
-    assert_eq!(most_share_for_policy(RetainedDamagePolicy::LowFillRateUma), LOW_UMA_MOST);
+    assert_eq!(most_pct_for_policy(RetainedDamagePolicy::LowFillRateUma), LOW_UMA_MOST_PCT);
     for other in [RetainedDamagePolicy::Standard, RetainedDamagePolicy::AppleTbdr, RetainedDamagePolicy::MobileTbdr] {
-        assert_eq!(most_share_for_policy(other), MOST);
+        assert_eq!(most_pct_for_policy(other), MOST_PCT);
     }
-    let size = (1000u32, 1000u32);
-    let clear = [0.1, 0.1, 0.1, 1.0];
-    let atlas = GlyphAtlas::default();
-    let rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
-        rect: [x, y, w, h], fill, params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed()
-    };
-    let glyph = |x: f32, y: f32, fill: [f32; 4]| Instance {
-        rect: [x, y, 18.0, 26.0], fill, params: [0.0, KIND_GLYPH, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed()
-    };
+    let (size, clear, atlas) = ((1000u32, 1000u32), [0.1, 0.1, 0.1, 1.0], GlyphAtlas::default());
+    let rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance { rect: [x, y, w, h], fill, params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() };
+    let glyph = |x: f32, y: f32, fill: [f32; 4]| Instance { rect: [x, y, 18.0, 26.0], fill, params: [0.0, KIND_GLYPH, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() };
     let sidebar = rect(0.0, 0.0, 178.0, 1000.0, [0.1, 0.1, 0.1, 1.0]);
-    let plan_pair = |prev: &[Instance], next: &[Instance], most_share: f32| -> InlinePlan {
+    let plan_full = |prev: &[Instance], next: &[Instance], sz: (u32, u32), imgs: &[DirtyAtlasRect], surfs: &[[u32; 4]], pct: u32| -> InlinePlan {
         let mut dmg = Damage::default();
-        let _ = dmg.plan_with_images_surfaces_scroll_hint_and_most_inline(
-            None, prev, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, false, false, most_share,
-        );
-        dmg.plan_with_images_surfaces_scroll_hint_and_most_inline(
-            Some(prev), next, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, false, false, most_share,
-        ).plan
+        let _ = dmg.plan_with_images_surfaces_scroll_hint_and_most_inline(None, prev, sz, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, false, false, pct);
+        dmg.plan_with_images_surfaces_scroll_hint_and_most_inline(Some(prev), next, sz, clear, 1, atlas, [0.0; 2], true, imgs, surfs, 0, false, false, pct).plan
     };
     let assert_part_main_pane = |plan: InlinePlan, label: &str| match plan {
         InlinePlan::Part { draw, present } => {
@@ -954,35 +918,58 @@ fn low_uma_partial_damage_cap_preserves_82_percent_main_pane_and_caps_over_88_pe
         other => panic!("{label}: expected InlinePlan::Part, got {other:?}"),
     };
 
-    // 1. 82%-viewport main-pane diff (<= 1,024 instances): Part under LOW_UMA_MOST, All at default MOST.
-    let small_a = [sidebar, rect(182.0, 2.0, 816.0, 996.0, [0.2, 0.2, 0.2, 1.0])];
-    let small_b = [sidebar, rect(182.0, 2.0, 816.0, 996.0, [0.3, 0.3, 0.3, 1.0])];
-    assert_part_main_pane(plan_pair(&small_a, &small_b, LOW_UMA_MOST), "82% <= MANY low-uma");
-    assert_eq!(plan_pair(&small_a, &small_b, MOST), InlinePlan::All("most of it changed"));
+    // 1. 82% main-pane diff (<= 1,024 instances) plus dirty image & native-surface merges stay Part on LOW_UMA_MOST_PCT.
+    let img = Instance { rect: [200.0, 20.0, 64.0, 64.0], uv: [0.0, 0.0, 64.0, 64.0], params: [0.0, KIND_IMAGE, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() };
+    let dirty_img = [DirtyAtlasRect { page: 0, rect: [0, 0, 64, 64], slot: [0, 0, 64, 64] }];
+    let small_a = [sidebar, img, rect(182.0, 2.0, 816.0, 996.0, [0.2, 0.2, 0.2, 1.0])];
+    let small_b = [sidebar, img, rect(182.0, 2.0, 816.0, 996.0, [0.3, 0.3, 0.3, 1.0])];
+    assert_part_main_pane(plan_full(&small_a, &small_b, size, &[], &[], LOW_UMA_MOST_PCT), "82% <= MANY low-uma");
+    assert_part_main_pane(plan_full(&small_a, &small_b, size, &dirty_img, &[[180, 0, 240, 60]], LOW_UMA_MOST_PCT), "82% + image/surface merge low-uma");
+    assert_eq!(plan_full(&small_a, &small_b, size, &[], &[], MOST_PCT), InlinePlan::All("most of it changed"));
 
-    // 2. 82%-viewport main-pane diff (> 1,024 glyph instances, both equal-len and unequal-len):
-    //    stays scissored under LOW_UMA_MOST and falls back to "many changed" at default MOST.
-    let glyph_grid = |x0: f32, cols: u32, c: f32| -> Vec<Instance> {
-        let mut v = Vec::with_capacity(1 + (cols * 28) as usize);
-        v.push(sidebar);
-        for row in 0..28u32 {
-            for col in 0..cols {
-                v.push(glyph(x0 + col as f32 * 20.0, 1.0 + row as f32 * 36.0, [c; 4]));
+    // 2. Same-length fast-path clustering (> 256 changed rects, 62.9% disjoint tiles whose single union is 96.2% > 88%):
+    //    must thread most_pct into cluster_many_inline so LOW_UMA_MOST_PCT stays Part (~71.2%) instead of collapsing at 60%.
+    let tiles = |c: f32| -> Vec<Instance> {
+        let mut v = Vec::with_capacity(56 * 3);
+        for col in [0u32, 1, 2, 4, 5, 6, 7] {
+            for row in 0..8u32 {
+                let (x0, y0) = (col as f32 * 125.0 + 9.0, row as f32 * 125.0 + 9.0);
+                for k in 0..3u32 {
+                    let h = if k == 2 { 32.0 } else { 31.0 };
+                    v.push(rect(x0 + 2.0, y0 + k as f32 * 35.0 + 2.0, 102.0, h, [c, 0.4, 0.5, 1.0]));
+                }
             }
         }
         v
     };
+    let (tiles_a, tiles_b) = (tiles(0.2), tiles(0.8)); // 168 diffs -> 336 > 256 rects on same-len fast path.
+    assert!(matches!(plan_full(&tiles_a, &tiles_b, size, &[], &[], LOW_UMA_MOST_PCT), InlinePlan::Part { .. }));
+    assert_eq!(plan_full(&tiles_a, &tiles_b, size, &[], &[], MOST_PCT), InlinePlan::All("most of it changed"));
+
+    // 3. 82% main-pane diff (> 1,024 glyph instances, equal-len and unequal-len): Part on LOW_UMA_MOST_PCT, All at MOST_PCT.
+    let glyph_grid = |x0: f32, cols: u32, c: f32| -> Vec<Instance> {
+        let mut v = Vec::with_capacity(1 + (cols * 28) as usize);
+        v.push(sidebar);
+        for row in 0..28u32 { for col in 0..cols { v.push(glyph(x0 + col as f32 * 20.0, 1.0 + row as f32 * 36.0, [c; 4])); } }
+        v
+    };
     let (many_a, many_b) = (glyph_grid(181.0, 41, 0.2), glyph_grid(181.0, 41, 0.8)); // 1,148 > MANY glyphs.
     assert!(many_a.len() - 1 > MANY);
-    assert_part_main_pane(plan_pair(&many_a, &many_b, LOW_UMA_MOST), "82% > MANY same-len low-uma");
-    assert_part_main_pane(plan_pair(&[sidebar], &many_b, LOW_UMA_MOST), "82% > MANY add low-uma");
-    assert_eq!(plan_pair(&many_a, &many_b, MOST), InlinePlan::All("many changed"));
-    assert_eq!(plan_pair(&[sidebar], &many_b, MOST), InlinePlan::All("many changed"));
+    assert_part_main_pane(plan_full(&many_a, &many_b, size, &[], &[], LOW_UMA_MOST_PCT), "82% > MANY same-len low-uma");
+    assert_part_main_pane(plan_full(&[sidebar], &many_b, size, &[], &[], LOW_UMA_MOST_PCT), "82% > MANY add low-uma");
+    assert_eq!(plan_full(&many_a, &many_b, size, &[], &[], MOST_PCT), InlinePlan::All("many changed"));
+    assert_eq!(plan_full(&[sidebar], &many_b, size, &[], &[], MOST_PCT), InlinePlan::All("many changed"));
 
-    // 3. > 88% full-window changes (92% of viewport) still escalate to InlinePlan::All even on LOW_UMA_MOST.
-    let full_a = [rect(42.0, 2.0, 916.0, 996.0, [0.2, 0.2, 0.2, 1.0])];
-    let full_b = [rect(42.0, 2.0, 916.0, 996.0, [0.8, 0.8, 0.8, 1.0])];
-    assert_eq!(plan_pair(&full_a, &full_b, LOW_UMA_MOST), InlinePlan::All("most of it changed"));
+    // 4. Exact u128 1-pixel boundary on 5000x4000 (20,000,000 px; 88% == 17,600,000 px where f32 rounds 17,600,001 down)
+    //    plus > 88% (92%) > MANY glyph grid.
+    let big = (5000u32, 4000u32);
+    assert!(!exceeds_most_pct(17_600_000, big, LOW_UMA_MOST_PCT) && exceeds_most_pct(17_600_001, big, LOW_UMA_MOST_PCT));
+    let exact_a = [rect(2.0, 2.0, 4396.0, 3996.0, [0.2; 4])]; // [0,0,4400,4000] == 17,600,000 px == 88.000000%
+    let exact_b = [rect(2.0, 2.0, 4396.0, 3996.0, [0.8; 4])];
+    assert!(matches!(plan_full(&exact_a, &exact_b, big, &[], &[], LOW_UMA_MOST_PCT), InlinePlan::Part { .. }));
+    let over1_a = [rect(2.0, 2.0, 4394.0, 3996.0, [0.2; 4]), rect(4452.0, 2.0, 377.0, 17.0, [0.2; 4])]; // 4398*4000 + 381*21 == 17,600,001 px
+    let over1_b = [rect(2.0, 2.0, 4394.0, 3996.0, [0.8; 4]), rect(4452.0, 2.0, 377.0, 17.0, [0.8; 4])];
+    assert_eq!(plan_full(&over1_a, &over1_b, big, &[], &[], LOW_UMA_MOST_PCT), InlinePlan::All("most of it changed"));
     let (many_full_a, many_full_b) = (glyph_grid(41.0, 46, 0.2), glyph_grid(41.0, 46, 0.8)); // 1,288 > MANY, 92%.
-    assert_eq!(plan_pair(&many_full_a, &many_full_b, LOW_UMA_MOST), InlinePlan::All("many changed"));
+    assert_eq!(plan_full(&many_full_a, &many_full_b, size, &[], &[], LOW_UMA_MOST_PCT), InlinePlan::All("many changed"));
 }
