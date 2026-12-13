@@ -5,6 +5,7 @@
 use super::*;
 
 mod a11y;
+mod clipboard;
 mod elements;
 mod frame;
 mod keymap;
