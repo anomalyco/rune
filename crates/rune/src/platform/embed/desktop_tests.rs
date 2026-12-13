@@ -609,9 +609,11 @@ fn embed_frame_path_survives_view_panic_and_delivers_report_with_context_and_loc
     assert_eq!(pacer.state(), crate::embed::pacing::State::Invalidated);
 }
 
-/// Exercising `LayerHost::from_window_handle_app` with a 256 KiB state `S` on a 1 MB thread
-/// stack must not overflow even in Debug builds: `LayerHost<S>` keeps both `LayerHostCore` and
-/// `Runtime<S>` boxed, so `Result<LayerHost<S>, EmbedError>` stays pointer-sized regardless of `S`.
+/// Pre-surface stack-usage regression for `LayerHost::from_window_handle_app` with a 256 KiB
+/// state `S` on a 1 MB thread stack: mismatched handles fail fast before `wgpu` surface creation
+/// or `App::init`, proving the entry frames and `Result<LayerHost<S>, EmbedError>` stay compact
+/// regardless of `S`. Full `App::new` + `into_parts` + `runtime_for_configured` launch on a 1 MB
+/// stack is verified separately in `runtime::size_tests`.
 #[cfg(debug_assertions)]
 #[test]
 fn from_window_handle_app_large_state_fits_on_1_mb_stack() {

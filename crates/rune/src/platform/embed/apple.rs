@@ -131,8 +131,19 @@ impl<S: 'static> LayerHost<S> {
     ) -> Result<Self, String> {
         // SAFETY: caller upholds `from_core_animation_layer`'s safety contract.
         unsafe {
-            Self::from_core_animation_layer_with_options(
-                layer, spec, state, viewport, scale, dark, wake, LayerHostOptions::default(),
+            Self::from_core_animation_layer_inner(
+                layer,
+                spec,
+                Box::new(state),
+                viewport,
+                scale,
+                dark,
+                wake,
+                None,
+                false,
+                crate::WideColorBlend::Linear,
+                crate::WideColorDepth::Float16,
+                LayerHostOptions::default(),
             )
         }
         .map_err(String::from)
