@@ -103,6 +103,57 @@ impl RuntimeCore {
             if node.virtual_items() || node.vis_flags.cache() {
                 pose_blocked = true;
             }
+            if j > root_idx && !node.hidden() && !pose_blocked {
+                let has_children =
+                    j + 1 < n_nodes && self.tree.nodes[j + 1].parent() == Some(j);
+                let presented = self.scene.presented(node.id);
+                let paint_own =
+                    presented.map_or(1.0, |p| p.opacity) * node.vis.layer_opacity;
+                // Only pre-block geometry-independent inner `Kind::Layer` emitters that cannot
+                // fold away; geometry-dependent rounded cuts / overlapping fades are decided at
+                // close time with bounded capture-window memoization so eligible timelines (e.g.
+                // contained nested rounded badges or non-overlapping fades) still arm `PoseOnly`.
+                let multi_paint_opacity = paint_own > 0.001
+                    && paint_own < 1.0 - 1e-4
+                    && has_children
+                    && (node.vis.fill.a > 0.0
+                        || node.vis.border_width() > 0.0
+                        || !node.vis.shadows.is_empty()
+                        || self.tree.nodes[j + 1..n_nodes]
+                            .iter()
+                            .take_while(|c| c.parent().is_some_and(|p| p >= j))
+                            .filter(|c| c.parent() == Some(j))
+                            .nth(1)
+                            .is_some());
+                let presented_blur =
+                    paint_own > 0.001 && presented.is_some_and(|p| p.blur > 0.0);
+                let non_normal_blend =
+                    paint_own > 0.001 && !node.vis.blend_mode().is_normal();
+                let drop_shadow = paint_own > 0.001
+                    && (node.vis.alpha_cast > 0
+                        || self
+                            .motion
+                            .retreating_shadows_of(node.id)
+                            .iter()
+                            .any(|rs| !rs.shadow.inset && rs.alpha_cast));
+                let collapsing_partial = node.collapsing() && !node.clips_both_axes();
+                if multi_paint_opacity || presented_blur || non_normal_blend || drop_shadow {
+                    pose_blocked = true;
+                } else if collapsing_partial {
+                    let mut cur = node.parent();
+                    while let Some(p) = cur {
+                        if p == root_idx {
+                            break;
+                        }
+                        let pn = &self.tree.nodes[p];
+                        if pn.vis.clip_radius.is_some() || pn.vis.clip_corners.is_some() {
+                            pose_blocked = true;
+                            break;
+                        }
+                        cur = pn.parent();
+                    }
+                }
+            }
             if j > root_idx && node.scroll.is_some() && self.inner_scroller_active(node.id) {
                 pose_blocked = true;
             }
