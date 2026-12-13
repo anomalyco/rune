@@ -210,7 +210,7 @@ fn shader_texture_live_wake_empty_transition_and_damage_on_inplace_mutation() {
     let prev = rt.instances.clone();
 
     // Async decode / set on the attached Pixels wakes the runtime without rebuilding the view.
-    rt.state.tex.set(4, 4, vec![255, 0, 0, 255].repeat(16));
+    rt.state.tex.set(4, 4, [255, 0, 0, 255].repeat(16));
     assert!(rt.live_pending(), "Pixels::set on shader texture must wake the runtime live lane");
 
     rt.frame(1.0 / 60.0);
@@ -228,7 +228,7 @@ fn shader_texture_live_wake_empty_transition_and_damage_on_inplace_mutation() {
     let prev = rt.instances.clone();
 
     // Same-size in-place mutation keeps the same atlas slot but changes content_tag & state_hash.
-    rt.state.tex.set(4, 4, vec![0, 255, 0, 255].repeat(16));
+    rt.state.tex.set(4, 4, [0, 255, 0, 255].repeat(16));
     assert!(rt.live_pending(), "in-place Pixels::set must wake the runtime live lane");
     rt.frame(1.0 / 60.0);
     let d2 = rt.core().element_shaders()[0].clone();
@@ -680,7 +680,7 @@ fn same_pixels_moving_x0_gen1_to_x4_gen9_on_same_page_has_distinct_upload_tag() 
     let _ = (atlas.place(&occupier, [4.0, 4.0]).unwrap(), atlas.place(&keep2, [4.0, 4.0]).unwrap());
     atlas.end_frame();
     atlas.rest();
-    for i in 0..8u8 { px.set(4, 4, vec![i, 0, 0, 255].repeat(16)); }
+    for i in 0..8u8 { px.set(4, 4, [i, 0, 0, 255].repeat(16)); }
     let p2 = atlas.place(&px, [4.0, 4.0]).unwrap();
     assert_eq!((p2.page, p2.rect, px.signature().1), (p1.page, [4, 0, 4, 4], 9));
     let tag2 = atlas.placed_version(&px, &p2);

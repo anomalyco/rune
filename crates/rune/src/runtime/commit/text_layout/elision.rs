@@ -124,7 +124,7 @@ impl Elision {
     }
 
     /// The ellipsis string inserted between `content[..head]` and `content[tail..]`.
-    pub(crate) fn ellipsis_str<'a>(self, spec: &'a TextSpec) -> &'a str {
+    pub(crate) fn ellipsis_str(self, spec: &TextSpec) -> &str {
         if self.ellipsis_len == 0 {
             ""
         } else if self.ascii_ellipsis {

@@ -82,6 +82,7 @@ impl Renderer {
         core pub(crate) fn draw_armed(
             &self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView
         ) -> bool;
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core pub(crate) fn note_armed_dirty_image(
             &self, instances: &[Instance], first_dirty_image: Option<usize>
         );
@@ -134,6 +135,7 @@ impl Renderer {
         );
         #[cfg_attr(not(test), allow(dead_code))]
         core pub(crate) fn element_shaders_pending(&self) -> bool;
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core pub(crate) fn async_pipelines_pending(&self) -> bool;
         #[cfg(target_os = "windows")]
         core_mut pub(crate) fn set_punched_surfaces(&mut self, keys: Vec<usize>);
@@ -171,6 +173,7 @@ impl Renderer {
         core pub fn uber_shader(&self) -> &'static str;
         core pub fn attach_text(&self, atlas: &mut Atlas);
         #[cfg(any(target_arch = "wasm32", test))]
+        #[cfg_attr(all(target_arch = "wasm32", not(feature = "webgl")), allow(dead_code))]
         core_mut pub(crate) fn mark_windfoil_unavailable(&mut self);
         core_mut pub(crate) fn set_frame_wake(&mut self, wake: &std::sync::Arc<crate::live::Wake>);
         #[doc(hidden)]
@@ -187,6 +190,7 @@ impl Renderer {
         ) -> Result<(), String>;
         #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
         core_mut pub(crate) fn wait_pinned(&mut self);
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core_mut pub(crate) fn warm_effects(&mut self, device: &wgpu::Device);
         core_mut pub fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>);
         core pub fn prewarm_effects(&self) -> PrewarmEffects;
@@ -384,7 +388,7 @@ impl Renderer {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
     pub(crate) fn pipeline(
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,

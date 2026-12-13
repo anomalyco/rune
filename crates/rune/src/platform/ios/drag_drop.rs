@@ -48,9 +48,11 @@ pub(crate) const UTI_DATA: &str = "public.data";
 /// Maximum number of `UIDragItem` entries accepted from a single system drop session.
 pub(crate) const MAX_DROP_ITEMS: usize = 64;
 /// Maximum byte length copied for a single dropped file representation (64 MiB).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) const MAX_DROP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum byte length accepted for an in-memory dropped image payload (32 MiB, matching
 /// `rune_transfer::clipboard::MAX_IMAGE_BYTES`).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) const MAX_DROP_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum byte length accepted for a single dropped plain-text item (4 MiB).
 pub(crate) const MAX_DROP_TEXT_BYTES: usize = 4 * 1024 * 1024;

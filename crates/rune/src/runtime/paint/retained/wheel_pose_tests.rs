@@ -49,7 +49,7 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
         m - cut.next_down() > t,
         "every y < cut must satisfy m - y > t"
     );
-    assert!(!(m - cut > t), "y == cut must satisfy !(m - y > t)");
+    assert!(m - cut <= t, "y == cut must satisfy m - y <= t");
 
     // 2. Non-virtual scroller at logical `st.offset = 79.7` whose snapped `base_scroll_offset.y`
     //    is `80.0` with `on_near_top_if(80.0)` returning `false`.

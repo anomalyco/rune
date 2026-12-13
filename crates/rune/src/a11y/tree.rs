@@ -183,7 +183,7 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(super) fn sent_insert(&mut self, id: u64, sent: Sent) {
+    fn sent_insert(&mut self, id: u64, sent: Sent) {
         let new_bytes = sent.heap_bytes();
         if let Some(prev) = self.sent.insert(id, sent) {
             self.sent_heap_bytes = self.sent_heap_bytes - prev.heap_bytes() + new_bytes;
@@ -196,7 +196,7 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(super) fn sent_remove(&mut self, id: u64) -> Option<Sent> {
+    fn sent_remove(&mut self, id: u64) -> Option<Sent> {
         let removed = self.sent.remove(&id)?;
         self.sent_heap_bytes -= removed.heap_bytes();
         if is_top_sent_id(id) {
@@ -206,7 +206,7 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(super) fn sent_retain(&mut self, mut keep: impl FnMut(&u64, &mut Sent) -> bool) {
+    fn sent_retain(&mut self, mut keep: impl FnMut(&u64, &mut Sent) -> bool) {
         let heap = &mut self.sent_heap_bytes;
         let top = &mut self.sent_top_count;
         self.sent.retain(|id, sent| {

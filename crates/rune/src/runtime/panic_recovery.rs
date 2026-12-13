@@ -27,9 +27,10 @@ use crate::tok::TextStyle;
 use super::{AppDriver, CommitWhy, Env, RuntimeCore};
 
 mod location;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use location::in_recovery_scope;
 pub(crate) use location::{
-    LocationScopeGuard, RecoveryScopeGuard, format_panic_context, in_recovery_scope,
-    take_captured_location,
+    LocationScopeGuard, RecoveryScopeGuard, format_panic_context, take_captured_location,
 };
 #[cfg(test)]
 pub(crate) use location::{hook_install_attempts_on_this_thread, record_location_for_test, record_location_into_active_slot_for_test};

@@ -19,6 +19,7 @@ pub(super) trait HeadlessApp {
     fn run_power(&mut self, event: crate::PowerEvent);
     fn run_clipboard_change(&mut self);
     fn ask_close_request(&mut self) -> crate::CloseResponse { crate::CloseResponse::Close }
+    #[cfg_attr(not(test), allow(dead_code))]
     fn run_close_request(&mut self) -> crate::CloseResponse;
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self);

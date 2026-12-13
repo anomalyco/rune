@@ -546,8 +546,8 @@ fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact
                     )
                 })
                 .collect();
-            fa.sort_by(|a, b| a.0.cmp(&b.0));
-            fe.sort_by(|a, b| a.0.cmp(&b.0));
+            fa.sort_by_key(|a| a.0);
+            fe.sort_by_key(|a| a.0);
             assert_eq!(fa, fe, "{label}: frame {k} bit-exact parity mismatch");
         }
     };

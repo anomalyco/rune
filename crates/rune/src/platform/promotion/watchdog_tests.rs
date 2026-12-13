@@ -160,7 +160,7 @@ fn external_60hz_cap_backs_off_exponentially_and_resets_immediately_on_fast_tick
         }
 
         // At cooldown expiry, rebuild fires once and advances to the next backoff tier.
-        now = now + cooldown;
+        now += cooldown;
         assert!(
             wd.observe(now, true, Some(r120()), hw, Some(p60), cpu_fast),
             "must fire once {cooldown:?} cooldown expires"
@@ -170,7 +170,7 @@ fn external_60hz_cap_backs_off_exponentially_and_resets_immediately_on_fast_tick
     // Even on a non-voting tick (`desired = None`), any healthy `< 1.5x` tick resets backoff
     // immediately so a subsequent wedged burst does not wait 30 s.
     let just_under_threshold = Duration::from_nanos(12_499_999);
-    now = now + Duration::from_millis(10);
+    now += Duration::from_millis(10);
     assert!(!wd.observe(now, true, None, hw, Some(just_under_threshold), None));
     assert_eq!(wd.backoff_step(), 0);
     assert_eq!(wd.cooldown_until(), None);

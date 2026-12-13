@@ -13,6 +13,7 @@ pub use rune_present::timing::encoded::{
 };
 pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub use rune_present::timing::fast_paths::FrameFastPaths;
+#[cfg(not(target_arch = "wasm32"))]
 pub use rune_present::timing::fast_paths::PacingFastPathSnapshot;
 pub use rune_present::timing::fast_paths::PaintKeepFastPathSnapshot;
 pub use rune_present::timing::fast_paths::PaintKeepMissReason;

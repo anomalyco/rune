@@ -167,6 +167,7 @@ impl Gpu {
     /// Runs the first adapter pick + `setup`, walking remaining adapters on `MoveOn` failures and
     /// invoking `fallback_instance` once when the initial instance leaves no working adapter
     /// (Linux direct-driver Vulkan widening or Apple native Metal -> wgpu backend fallback).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::render) fn try_setup_on_with_fallback<S, T>(
         instance: wgpu::Instance,

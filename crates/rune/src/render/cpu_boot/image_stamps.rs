@@ -137,10 +137,9 @@ impl ImageStamps {
         let before = self.entries.len();
         self.entries
             .retain(|_, v| stamp.wrapping_sub(*v.last_used.get_mut()) <= CROP_TRIM_GRACE_FRAMES);
-        if self.entries.is_empty() && self.entries.capacity() > 0 {
-            self.entries.shrink_to_fit();
-        } else if self.entries.len() < before
-            && self.entries.capacity() > self.entries.len().saturating_mul(4).max(16)
+        if (self.entries.is_empty() && self.entries.capacity() > 0)
+            || (self.entries.len() < before
+                && self.entries.capacity() > self.entries.len().saturating_mul(4).max(16))
         {
             self.entries.shrink_to_fit();
         }

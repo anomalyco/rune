@@ -43,10 +43,11 @@ impl CyclePaint {
 
     #[inline]
     pub(in crate::runtime::paint) fn end_retained_capture(&mut self, allow_stationary_direct: bool) {
-        if self.open.is_some() || self.has_open_cycle() || self.open_track.is_some() {
-            self.retained_conflict = true;
-        } else if !allow_stationary_direct
-            && self.retained_slot_counts() != self.retained_capture_counts
+        if self.open.is_some()
+            || self.has_open_cycle()
+            || self.open_track.is_some()
+            || (!allow_stationary_direct
+                && self.retained_slot_counts() != self.retained_capture_counts)
         {
             self.retained_conflict = true;
         }

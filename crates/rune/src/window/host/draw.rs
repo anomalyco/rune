@@ -297,7 +297,7 @@ impl Host {
     }
 
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
-        let Some(mut guard) = frame::DrawGuard::enter(self) else { return };
+        let Some(guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]

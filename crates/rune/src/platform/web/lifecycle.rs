@@ -148,7 +148,7 @@ impl WebQuitConsent {
     }
 
     fn run_asking(&mut self, app: &mut dyn super::app::WebApp) -> bool {
-        use crate::quit::request::{ConsentEffect, ConsentEvent, step};
+        use crate::quit::request::{ConsentEvent, step};
         let Some((reason, _, _)) = self.state.asking() else {
             return false;
         };

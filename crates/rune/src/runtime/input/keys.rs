@@ -291,10 +291,9 @@ impl RuntimeCore {
         {
             return Handled;
         }
-        let input_handles = if cmd_dispatch == CommandDispatch::SuppressText {
-            false
-        } else if matches!(&ev.key, crate::edit::Key::Text(_))
-            && (one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta())
+        let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
+            || (matches!(&ev.key, crate::edit::Key::Text(_))
+                && (one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()))
         {
             false
         } else if ev.control_binding_on(key_platform).is_some() {

@@ -352,9 +352,7 @@ impl RetainedRegistry {
             if let Some(&id) = map.get(cur) {
                 return Some(id);
             }
-            let Some((parent, _)) = cur.rsplit_once('/') else {
-                return None;
-            };
+            let (parent, _) = cur.rsplit_once('/')?;
             cur = parent;
         }
     }

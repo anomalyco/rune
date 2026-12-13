@@ -133,9 +133,7 @@ impl Export {
             let slot = match controllers.entry(display_ptr) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let Some(slot) = DisplayExporter::open(display.display.as_ptr().cast()) else {
-                        return None;
-                    };
+                    let slot = DisplayExporter::open(display.display.as_ptr().cast())?;
                     entry.insert(slot)
                 }
             };

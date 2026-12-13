@@ -725,7 +725,7 @@ impl EmbedDamage {
         }
     }
 
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     #[inline]
     pub(crate) fn last_report(&self) -> EmbedDamageReport {
         self.last_report
