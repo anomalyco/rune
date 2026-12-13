@@ -35,8 +35,46 @@ use diff::{
 #[cfg(test)]
 use diff::{changed, changed_general, changed_with_prefix, middle_union};
 
-/// Above this share of the window, a frame draws all of it.
-const MOST: f32 = 0.6;
+/// Above this integer percentage of the window, a frame draws all of it.
+pub(crate) const MOST_PCT: u32 = 60;
+/// Raised partial-damage integer percentage cap on
+/// [`rune_render::damaged::RetainedDamagePolicy::LowFillRateUma`] adapters so ~80%–88% main-pane
+/// animations stay scissored instead of redrawing unchanged sidebar/chrome pixels on fill-rate-limited
+/// UMA memory.
+pub(crate) const LOW_UMA_MOST_PCT: u32 = 88;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+const MOST: f32 = MOST_PCT as f32 / 100.0;
+
+/// Exact integer-ratio check: true iff `area_px / (size.0 * size.1) > most_pct / 100`, avoiding
+/// `f32` rounding error on large viewports (e.g. `17,600,001` px on `5000x4000` > `88%`).
+#[inline]
+pub(super) fn exceeds_most_pct(area_px: u64, size: (u32, u32), most_pct: u32) -> bool {
+    let total_px = u64::from(size.0) * u64::from(size.1);
+    u128::from(area_px) * 100 > u128::from(total_px) * u128::from(most_pct)
+}
+
+/// Exact integer pixel ceiling matching [`exceeds_most_pct`] (`area_px > max_area_px(..)`).
+#[inline]
+pub(super) fn max_area_px(size: (u32, u32), most_pct: u32) -> u64 {
+    let total_px = u64::from(size.0) * u64::from(size.1);
+    ((u128::from(total_px) * u128::from(most_pct)) / 100) as u64
+}
+
+/// Returns [`LOW_UMA_MOST_PCT`] on [`rune_render::damaged::RetainedDamagePolicy::LowFillRateUma`]
+/// adapters and [`MOST_PCT`] on all other policies.
+#[cfg_attr(
+    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) const fn most_pct_for_policy(
+    policy: rune_render::damaged::RetainedDamagePolicy,
+) -> u32 {
+    match policy {
+        rune_render::damaged::RetainedDamagePolicy::LowFillRateUma => LOW_UMA_MOST_PCT,
+        _ => MOST_PCT,
+    }
+}
 /// Past this many added or removed instances in the trimmed middle slice, `changed` skips
 /// per-instance order checking and bounds the middle slice as one union rectangle (stopping early
 /// and falling back to the whole frame as soon as the union exceeds `MOST` or hits an unsafe layer
@@ -104,6 +142,10 @@ pub(crate) struct Damage {
     /// The current window draw synthesized a one-pixel present for an empty diff.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::window) synthetic_present: bool,
+    /// Cached adapter-aware partial-damage percentage cap keyed by GPU device identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    most_pct_cache: Option<(crate::compose::DeviceKey, u32)>,
     scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     scroll: scroll::ScrollScratch,
@@ -282,11 +324,20 @@ fn classify_changed(
     prev_rasterized: u64,
     scratch: &mut Scratch,
 ) -> (Area, &'static str, Option<[u32; 4]>) {
-    let (area, why, seen) =
-        classify_changed_from_inline(last, instances, size, atlas, prev_rasterized, scratch, 0);
+    let (area, why, seen) = classify_changed_from_inline(
+        last,
+        instances,
+        size,
+        atlas,
+        prev_rasterized,
+        scratch,
+        0,
+        MOST_PCT,
+    );
     (area.into_area(), why, seen)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_changed_from_inline(
     last: &[Instance],
     instances: &[Instance],
@@ -295,6 +346,7 @@ fn classify_changed_from_inline(
     prev_rasterized: u64,
     scratch: &mut Scratch,
     skip_prefix: usize,
+    most_pct: u32,
 ) -> (InlineArea, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
     let (now, raw_unchanged) = changed_with_occlude_inline(
@@ -304,6 +356,7 @@ fn classify_changed_from_inline(
         scratch,
         !inplace_atlas_overwrite,
         skip_prefix,
+        most_pct,
     );
     let seen = match now {
         InlineArea::Rects(r) => r.iter().copied().reduce(join),
@@ -325,8 +378,7 @@ fn classify_changed_from_inline(
             (InlineArea::All, "glyph atlas")
         }
         InlineArea::Rects(r)
-            if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32
-                > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 =>
+            if exceeds_most_pct(r.iter().map(|r| area_u64(*r)).sum::<u64>(), size, most_pct) =>
         {
             (InlineArea::All, "most of it changed")
         }
@@ -437,6 +489,7 @@ impl PresentDamage {
                 prev_rasterized,
                 &mut self.scratch,
                 0,
+                MOST_PCT,
             )
             .0
         } else {

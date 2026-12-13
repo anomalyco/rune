@@ -256,7 +256,8 @@ pub(in crate::window::host) fn prepare_window_render(
                         rt.upload_prefix_proof(looped.is_some()),
                         &rt.instances,
                     );
-                    let planned = l.damage.plan_with_images_surfaces_and_scroll_hint_inline(
+                    let most_pct = l.damage.most_pct_for_gpu(gpu);
+                    let planned = l.damage.plan_with_images_surfaces_scroll_hint_and_most_inline(
                         renderer.last_instances(),
                         &rt.instances,
                         size,
@@ -270,6 +271,7 @@ pub(in crate::window::host) fn prepare_window_render(
                         skip_prefix,
                         allow_scroll,
                         scrolling,
+                        most_pct,
                     );
                     match planned.plan {
                         damage::InlinePlan::All(why) => {

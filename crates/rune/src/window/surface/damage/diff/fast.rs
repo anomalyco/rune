@@ -189,6 +189,7 @@ pub(super) fn try_same_len_fast_diff(
     new: &[Instance],
     size: (u32, u32),
     s: &mut Scratch,
+    most_pct: u32,
 ) -> Option<(InlineArea, usize)> {
     debug_assert_eq!(old.len(), new.len());
     s.diffs.clear();
@@ -419,5 +420,10 @@ pub(super) fn try_same_len_fast_diff(
         }
     }
     let used = m.max(s.each.len());
-    Some((finalize_with_holes_inline(&mut s.each, &s.sym_holes, size), used))
+    let area = if s.sym_holes.is_empty() {
+        super::finalize_each_inline_with_most(&mut s.each, size, most_pct)
+    } else {
+        finalize_with_holes_inline(&mut s.each, &s.sym_holes, size)
+    };
+    Some((area, used))
 }
