@@ -244,6 +244,15 @@ impl std::fmt::Debug for Reads {
 }
 
 impl Reads {
+    /// Whether this read set recorded at least one `Tracked` cell, `Selector` dependency, or
+    /// deferred virtual-row tracked read.
+    #[inline]
+    pub(crate) fn has_tracked(&self) -> bool {
+        !self.states.is_empty()
+            || !self.deps.is_empty()
+            || self.deferred.iter().any(super::deferred::Deferred::has_tracked)
+    }
+
     /// Whether everything read still reads the same. Checks clean selector dependencies inline
     /// with zero allocation and releases `SCOPES` only when a selector requires pull-validation.
     pub(crate) fn hold(&self) -> bool {

@@ -499,3 +499,233 @@ fn redraw_when_preserves_initial_frame_tx_side_effects_local_only_and_sibling_cl
     assert!(island.island.rt().shell_request.is_some(), "tx.quit must still latch on primary");
     assert!(!second.island.sync_from_shared(), "sibling redraw_when still skips unrelated c");
 }
+
+#[test]
+fn tracked_three_field_islands_without_redraw_when_skip_unrelated_views_and_draws() {
+    struct CountedTrackedState {
+        a: Tracked<u32>,
+        b: Tracked<u32>,
+        c: Tracked<u32>,
+        views_a: std::cell::Cell<u32>,
+        views_b: std::cell::Cell<u32>,
+    }
+    impl Default for CountedTrackedState {
+        fn default() -> Self {
+            Self {
+                a: Tracked::new(0),
+                b: Tracked::new(0),
+                c: Tracked::new(0),
+                views_a: std::cell::Cell::new(0),
+                views_b: std::cell::Cell::new(0),
+            }
+        }
+    }
+    fn view_a(s: &CountedTrackedState, _cx: &mut Cx<CountedTrackedState>) -> El {
+        s.views_a.set(s.views_a.get() + 1);
+        plain_rows(*s.a, "a")
+    }
+    fn view_b(s: &CountedTrackedState, _cx: &mut Cx<CountedTrackedState>) -> El {
+        s.views_b.set(s.views_b.get() + 1);
+        crate::region("pane-b", || plain_rows(*s.b, "b"))
+    }
+
+    let mut now = crate::time::now();
+    let step = Duration::from_millis(60);
+    // Notice: NO `.redraw_when(...)` selector on either primary or sibling!
+    let app = App::new(AppSpec::new(
+        "TrackedAuto",
+        (480.0, 320.0),
+        CountedTrackedState::default,
+        view_a,
+    ))
+    .canvas_id("island");
+    let second_spec = WebIsland::new("second", view_b).size((480.0, 320.0));
+    let (mut island, mut second, handle) = make_two_islands(app, second_spec, now, false);
+
+    island.run_frame(now);
+    second.run_frame(now);
+    assert_eq!(island.island.state.borrow().views_a.get(), 1);
+    assert_eq!(island.island.state.borrow().views_b.get(), 1);
+
+    // 20 changes to unrelated Tracked `c`: 0 view() calls, 0 rebuilds, 0 draws on BOTH islands.
+    let (a_draws, b_draws) = (island.frames_drawn, second.frames_drawn);
+    let (a_rebuilds, b_rebuilds) = (island.island.rt().stats.rebuilds, second.island.rt().stats.rebuilds);
+    let (va0, vb0) = (
+        island.island.state.borrow().views_a.get(),
+        island.island.state.borrow().views_b.get(),
+    );
+    for _ in 0..20 {
+        now += step;
+        handle.update(|s, _| *s.c += 1);
+        pump_update(&mut island, &mut second, now);
+    }
+    assert_eq!(island.frames_drawn - a_draws, 0, "c changes must draw 0 frames on primary");
+    assert_eq!(second.frames_drawn - b_draws, 0, "c changes must draw 0 frames on sibling");
+    assert_eq!(island.island.rt().stats.rebuilds - a_rebuilds, 0);
+    assert_eq!(second.island.rt().stats.rebuilds - b_rebuilds, 0);
+    assert_eq!(island.island.state.borrow().views_a.get() - va0, 0, "c changes must call primary view() 0 times");
+    assert_eq!(island.island.state.borrow().views_b.get() - vb0, 0, "c changes must call sibling view() 0 times");
+
+    // 20 changes to Tracked `a`: 20 view() calls & draws on `island`, 0 view() calls & 0 draws on `second`.
+    let (a_draws, b_draws) = (island.frames_drawn, second.frames_drawn);
+    let (va0, vb0) = (
+        island.island.state.borrow().views_a.get(),
+        island.island.state.borrow().views_b.get(),
+    );
+    for _ in 0..20 {
+        now += step;
+        handle.update(|s, _| *s.a += 1);
+        pump_update(&mut island, &mut second, now);
+    }
+    assert_eq!(island.frames_drawn - a_draws, 20);
+    assert_eq!(second.frames_drawn - b_draws, 0);
+    assert_eq!(island.island.state.borrow().views_a.get() - va0, 20);
+    assert_eq!(island.island.state.borrow().views_b.get() - vb0, 0, "a changes must call sibling view() 0 times");
+
+    // 20 changes to Tracked `b` (inside `region`): 0 view() calls & draws on `island`, 20 on `second`.
+    let (a_draws, b_draws) = (island.frames_drawn, second.frames_drawn);
+    let (va0, vb0) = (
+        island.island.state.borrow().views_a.get(),
+        island.island.state.borrow().views_b.get(),
+    );
+    for _ in 0..20 {
+        now += step;
+        handle.update(|s, _| *s.b += 1);
+        pump_update(&mut island, &mut second, now);
+    }
+    assert_eq!(island.frames_drawn - a_draws, 0);
+    assert_eq!(second.frames_drawn - b_draws, 20);
+    assert_eq!(island.island.state.borrow().views_a.get() - va0, 0, "b changes must call primary view() 0 times");
+    assert_eq!(island.island.state.borrow().views_b.get() - vb0, 20);
+}
+
+#[test]
+fn relayout_only_commit_does_not_latch_redraw_key_and_lose_pending_sibling_rebuild() {
+    let mut now = crate::time::now();
+    let app = App::new(AppSpec::new("Island", (480.0, 320.0), ThreeFieldState::default, view_plain_a))
+        .canvas_id("island");
+    let second_spec = WebIsland::new("second", view_plain_b)
+        .size((480.0, 320.0))
+        .redraw_when(|s| s.b);
+    let (mut island, mut second, handle) = make_two_islands(app, second_spec, now, false);
+
+    // Frame 0 latches `second`'s redraw key at `b = 0`.
+    island.run_frame(now);
+    second.run_frame(now);
+    let rebuilds_after_init = second.island.rt().stats.rebuilds;
+    let commits_after_init = second.island.rt().stats.commits;
+    let relayouts_after_init = second.island.rt().stats.relayouts;
+
+    // Shared state mutates `b = 1` on primary, BEFORE `second` runs `sync_from_shared()`.
+    handle.update(|s, _| s.b = 1);
+    let (had, _) = island.island.drain_updates_checked();
+    assert!(had);
+
+    // Before `sync_from_shared()` runs, `second` performs a viewport-resize relayout-only commit
+    // (`stats.commits` & `stats.relayouts` advance, `stats.rebuilds` does NOT).
+    now += Duration::from_millis(16);
+    second.island.rt_mut().set_viewport((500.0, 320.0), 1.0);
+    second.run_frame(now);
+    assert_eq!(second.island.rt().stats.relayouts, relayouts_after_init + 1, "resize must take Relayout path");
+    assert_eq!(second.island.rt().stats.commits, commits_after_init + 1);
+    assert_eq!(second.island.rt().stats.rebuilds, rebuilds_after_init, "relayout must not advance rebuilds");
+
+    // Now `Wake::SyncGroup` delivers `sync_from_shared()` to `second`: because the relayout did
+    // NOT latch `b = 1` into `last_redraw_key`, `second` MUST invalidate and rebuild!
+    assert!(
+        second.island.sync_from_shared(),
+        "relayout-only commit must not latch redraw_key and swallow pending sibling rebuild",
+    );
+    now += Duration::from_millis(16);
+    second.run_frame(now);
+    assert_eq!(second.island.rt().stats.rebuilds, rebuilds_after_init + 1);
+}
+
+#[test]
+fn redraw_when_selector_evaluates_inside_turn_scope_with_island_key() {
+    #[derive(Default)]
+    struct ScopedState {
+        b: u32,
+        c: u32,
+        active_key: Option<String>,
+        scope_entries: u32,
+    }
+    fn enter(s: &mut ScopedState, key: Option<&str>) {
+        s.active_key = key.map(str::to_owned);
+        s.scope_entries += 1;
+    }
+    fn leave(s: &mut ScopedState, _key: Option<&str>) {
+        s.active_key = None;
+    }
+    fn scoped_view(s: &ScopedState, _cx: &mut Cx<ScopedState>) -> El {
+        el().key("scoped").w(100.0).h(40.0).child(text(format!("b={}", s.b)))
+    }
+
+    let mut now = crate::time::now();
+    let app = App::new(AppSpec::new("Scoped", (480.0, 320.0), ScopedState::default, scoped_view))
+        .canvas_id("island")
+        .turn_scope_with_key(enter, leave);
+    let second_spec = WebIsland::new("second", scoped_view)
+        .size((480.0, 320.0))
+        .redraw_when(|s: &ScopedState| {
+            assert_eq!(
+                s.active_key.as_deref(),
+                Some("second"),
+                "redraw_when selector must run inside turn_scope with sibling canvas_id",
+            );
+            s.b
+        });
+    let (mut island, mut second, handle) = make_two_islands(app, second_spec, now, false);
+
+    island.run_frame(now);
+    second.run_frame(now);
+    assert!(island.island.state.borrow().active_key.is_none());
+
+    // Unrelated `c` update evaluates selector inside `turn_scope` and skips invalidation.
+    let entries_before = island.island.state.borrow().scope_entries;
+    handle.update(|s, _| s.c += 1);
+    let _ = island.island.drain_updates_checked();
+    assert!(!second.island.sync_from_shared());
+    assert!(island.island.state.borrow().scope_entries > entries_before);
+    assert!(island.island.state.borrow().active_key.is_none(), "turn_scope must leave cleanly");
+
+    // Related `b` update evaluates selector inside `turn_scope` and invalidates `second`.
+    handle.update(|s, _| s.b += 1);
+    let _ = island.island.drain_updates_checked();
+    assert!(second.island.sync_from_shared());
+    assert!(island.island.state.borrow().active_key.is_none());
+}
+
+#[test]
+fn explicit_request_redraw_forces_present_even_when_frame_is_unchanged() {
+    let mut now = crate::time::now();
+    let app = App::new(AppSpec::new("Island", (480.0, 320.0), ThreeFieldState::default, view_plain_a))
+        .canvas_id("island");
+    let second_spec = WebIsland::new("second", view_plain_b).size((480.0, 320.0));
+    let (mut island, mut second, handle) = make_two_islands(app, second_spec, now, false);
+
+    island.run_frame(now);
+    second.run_frame(now);
+    assert!(second.last_presented.is_some());
+
+    // Ordinary unrelated shared-state wake skips presentation (0 draws).
+    let draws0 = second.frames_drawn;
+    now += Duration::from_millis(16);
+    handle.update(|s, _| s.c += 1);
+    pump_update(&mut island, &mut second, now);
+    assert_eq!(second.frames_drawn, draws0, "ordinary unrelated update skips present");
+
+    // Explicit `IslandHandle::request_redraw()` clears `last_presented`, forcing presentation even
+    // though state and drawn pixels are unchanged.
+    now += Duration::from_millis(16);
+    second.last_presented = None;
+    second.run_frame(now);
+    assert_eq!(second.frames_drawn, draws0 + 1, "explicit request_redraw must force presentation");
+    assert!(second.last_presented.is_some(), "forced draw re-records last_presented");
+
+    // Subsequent unrelated shared-state wake skips presentation again (0 draws).
+    now += Duration::from_millis(16);
+    handle.update(|s, _| s.c += 1);
+    pump_update(&mut island, &mut second, now);
+    assert_eq!(second.frames_drawn, draws0 + 1, "subsequent unrelated update skips present again");
+}

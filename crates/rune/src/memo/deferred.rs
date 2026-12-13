@@ -44,6 +44,10 @@ impl Deferred {
         }
     }
 
+    pub(super) fn has_tracked(&self) -> bool {
+        self.0.borrow().values().any(Reads::has_tracked)
+    }
+
     pub(super) fn holds_sync(&self, seen: Option<&Seen>) -> bool {
         self.0.borrow().values().all(|r| r.holds_sync(seen))
     }

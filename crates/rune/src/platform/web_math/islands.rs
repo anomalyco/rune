@@ -154,7 +154,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
         defaults: SharedIslandDefaults,
         #[cfg(debug_assertions)] dev_state: Option<crate::app::DevState<S>>,
     ) -> Self {
-        let (core, state, poll, on_key, hooks) = rt.into_parts();
+        let (mut core, state, poll, on_key, hooks) = rt.into_parts();
+        core.enable_view_reads();
         let state = Rc::new(SharedStateCell::new(state));
         state.set_turn_scope(hooks.turn_scope);
         let seen_version = state.version();
@@ -198,6 +199,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
+        core.enable_view_reads();
         core.set_window_key(Some(&island.canvas_id));
         core.set_srgb_blend(defaults.srgb_blend);
         core.host.test_id_attribute = defaults.test_id_attribute.clone();
@@ -388,7 +390,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 .hooks
                 .as_mut()
                 .expect("shared island hooks are lent to a temporary Runtime<S>");
-            let commits_before = core.stats.commits;
+            let rebuilds_before = core.stats.rebuilds;
             let mut state = self.state.borrow_mut();
             {
                 let mut driver = AppRefMut {
@@ -400,7 +402,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 };
                 f(core, &mut driver);
             }
-            if core.stats.commits != commits_before
+            if core.stats.rebuilds != rebuilds_before
                 && let Some(key_fn) = self.redraw_key.as_deref()
             {
                 self.last_redraw_key = Some(key_fn(&state));
@@ -457,11 +459,12 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
                     Ok(changed) => {
-                        let primary_changed = if changed
-                            && !one.stays_local()
-                            && let (Some(key_fn), Some(prev)) = (redraw_key, last_redraw_key)
-                            && key_fn(app.state) == prev
-                        {
+                        let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                            last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+                        } else {
+                            core.view_reads_unchanged()
+                        };
+                        let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
                             suppressed_primary = true;
                             false
                         } else {
@@ -479,11 +482,12 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 }
             } else {
                 let changed = update(app.state, &mut one);
-                let primary_changed = if changed
-                    && !one.stays_local()
-                    && let (Some(key_fn), Some(prev)) = (redraw_key, last_redraw_key)
-                    && key_fn(app.state) == prev
-                {
+                let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                    last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+                } else {
+                    core.view_reads_unchanged()
+                };
+                let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
                     suppressed_primary = true;
                     false
                 } else {
@@ -541,14 +545,26 @@ impl<S: 'static> SharedIslandRuntime<S> {
             return false;
         }
         self.seen_version = cur;
-        if let Some(key_fn) = self.redraw_key.as_deref()
-            && let Some(prev) = self.last_redraw_key
-            && key_fn(&self.state.borrow()) == prev
-        {
+        if self.shared_update_unchanged() {
             return false;
         }
         self.rt_mut().invalidate();
         true
+    }
+
+    fn shared_update_unchanged(&mut self) -> bool {
+        if self.redraw_key.is_some() {
+            let Some(prev) = self.last_redraw_key else {
+                return false;
+            };
+            return self.in_turn_scope(|rt| {
+                let Some(key_fn) = rt.redraw_key.as_deref() else {
+                    return false;
+                };
+                key_fn(&rt.state.borrow()) == prev
+            });
+        }
+        self.rt().view_reads_unchanged()
     }
 
     pub(crate) fn with_on_quit(mut self, f: Option<fn(&mut S, &mut Tx)>) -> Self { self.on_quit = f; self }
