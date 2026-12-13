@@ -14,6 +14,8 @@ mod crop_and_run_tests;
 #[cfg(test)]
 mod custom_text_tests;
 #[cfg(test)]
+mod dot_cycle_tests;
+#[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]
 mod provenance_tests;
@@ -173,7 +175,7 @@ pub enum PaintCommand {
     Pop,
     /// Fills a rounded rectangle with a resolved straight-alpha linear sRGB colour.
     ///
-    /// `role` identifies semantic intent: `"surface"`, `"selection"`, `"highlight"`,
+    /// `role` identifies semantic intent: `"surface"`, `"dot_cycle"`, `"selection"`, `"highlight"`,
     /// `"span_background"`, `"underline"`, `"strikethrough"`, `"overline"`, `"composition"`,
     /// `"spelling"`, `"block_background"`, `"line_fill"`, or `"tooltip"`.
     #[non_exhaustive]
