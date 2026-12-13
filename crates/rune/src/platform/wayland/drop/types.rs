@@ -321,6 +321,11 @@ impl WindowMap {
     pub(crate) fn is_empty(&self) -> bool {
         self.windows.is_empty()
     }
+
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn has_pending_steps(&self) -> bool {
+        self.windows.values().any(|w| !w.steps.is_empty())
+    }
 }
 
 /// Stack-first snapshot of Wayland `wl_seat` global names so multi-seat iteration avoids a heap

@@ -44,6 +44,11 @@ impl AppDragWire {
     }
 
     #[inline]
+    pub(super) fn has_pending_steps(&self) -> bool {
+        self.steps.has_pending_steps()
+    }
+
+    #[inline]
     pub(super) fn register(&mut self, surface: SurfaceId, token: WindowToken) {
         self.steps.register(surface, token);
     }

@@ -12,16 +12,14 @@ fn step_vec(seq: &mut Seq, state: &mut State, event: Event) -> Vec<Effect> {
     step(seq, state, event).into_iter().collect()
 }
 
-/// Instrumented harness proving exact bind/unbind/thread/scan counts with an injected clock.
+/// Instrumented harness proving exact bind/unbind/active-binding/scan counts with an injected clock.
 struct Harness {
     seq: Seq,
     state: State,
     now: Instant,
     binds: usize,
     unbinds: usize,
-    threads_started: usize,
-    threads_joined: usize,
-    active_threads: usize,
+    active_bindings: usize,
     leave_drags: usize,
     scans: usize,
     fail_bind: bool,
@@ -35,9 +33,7 @@ impl Harness {
             now: crate::time::now(),
             binds: 0,
             unbinds: 0,
-            threads_started: 0,
-            threads_joined: 0,
-            active_threads: 0,
+            active_bindings: 0,
             leave_drags: 0,
             scans: 0,
             fail_bind: false,
@@ -52,18 +48,14 @@ impl Harness {
                     if self.fail_bind {
                         self.apply(Event::BindFailed);
                     } else {
-                        self.threads_started += 1;
-                        self.active_threads += 1;
+                        self.active_bindings += 1;
                     }
                 }
                 Effect::LeaveRuntimeDrag => self.leave_drags += 1,
                 Effect::WakeAt(_) => {}
                 Effect::Unbind => {
                     self.unbinds += 1;
-                    if self.active_threads > 0 {
-                        self.active_threads -= 1;
-                        self.threads_joined += 1;
-                    }
+                    self.active_bindings = self.active_bindings.saturating_sub(1);
                 }
             }
         }
@@ -90,7 +82,7 @@ impl Harness {
 }
 
 #[test]
-fn app_without_drop_handlers_binds_nothing_starts_no_threads_and_skips_steady_frames() {
+fn app_without_drop_handlers_binds_nothing_and_skips_steady_frames() {
     let mut h = Harness::new();
     h.sync_frame(key(1, None), false);
     h.apply(Event::WindowReady);
@@ -103,8 +95,7 @@ fn app_without_drop_handlers_binds_nothing_starts_no_threads_and_skips_steady_fr
     h.sync_frame(key(3, Some(4)), false);
     assert_eq!(h.binds, 0);
     assert_eq!(h.unbinds, 0);
-    assert_eq!(h.threads_started, 0);
-    assert_eq!(h.active_threads, 0);
+    assert_eq!(h.active_bindings, 0);
     assert_eq!(h.scans, 3);
     assert_eq!(h.state.deadline(), None);
 }
@@ -115,14 +106,13 @@ fn first_handler_binds_once_after_first_frame_and_steady_frames_do_zero_work() {
     // Handler mounted during frame 1 before first frame lands: must NOT bind yet.
     h.sync_frame(key(1, None), true);
     assert_eq!(h.binds, 0);
-    assert_eq!(h.threads_started, 0);
+    assert_eq!(h.active_bindings, 0);
     assert!(matches!(h.state, State::PendingBind { .. }));
 
     // First frame lands -> binds once.
     h.apply(Event::WindowReady);
     assert_eq!(h.binds, 1);
-    assert_eq!(h.threads_started, 1);
-    assert_eq!(h.active_threads, 1);
+    assert_eq!(h.active_bindings, 1);
     assert!(matches!(h.state, State::Bound { .. }));
 
     // Steady frames with same key do zero scans and zero binds.
@@ -139,21 +129,21 @@ fn grace_period_eliminates_churn_on_rapid_screen_toggles_and_tears_down_after_gr
     let mut h = Harness::new();
     h.apply(Event::WindowReady);
     h.sync_frame(key(1, None), true);
-    assert_eq!((h.binds, h.unbinds, h.threads_started, h.threads_joined, h.active_threads), (1, 0, 1, 0, 1));
+    assert_eq!((h.binds, h.unbinds, h.active_bindings), (1, 0, 1));
 
-    // Rapidly toggle a drop-free modal/screen 10 times within TEARDOWN_GRACE: zero thread churn.
+    // Rapidly toggle a drop-free modal/screen 10 times within TEARDOWN_GRACE: zero binding churn.
     let mut commit = 2;
     for _ in 0..10 {
         h.sync_frame(key(commit, Some(1)), false);
         commit += 1;
         assert!(matches!(h.state, State::TearingDown { .. }));
         h.advance(TEARDOWN_GRACE / 2);
-        assert_eq!(h.active_threads, 1, "still within grace period");
+        assert_eq!(h.active_bindings, 1, "still within grace period");
         h.sync_frame(key(commit, None), true);
         commit += 1;
         assert!(matches!(h.state, State::Bound { .. }));
     }
-    assert_eq!((h.binds, h.unbinds, h.threads_started, h.threads_joined, h.active_threads), (1, 0, 1, 0, 1));
+    assert_eq!((h.binds, h.unbinds, h.active_bindings), (1, 0, 1));
 
     // Unmount permanently: unrelated commits during grace must NOT postpone the original deadline.
     h.sync_frame(key(commit, None), false);
@@ -169,17 +159,17 @@ fn grace_period_eliminates_churn_on_rapid_screen_toggles_and_tears_down_after_gr
     let now = h.now;
     h.apply(Event::GraceDue { attempt: Attempt(armed_attempt.0.wrapping_add(99)), now: due });
     h.apply(Event::GraceDue { attempt: armed_attempt, now });
-    assert_eq!(h.active_threads, 1);
+    assert_eq!(h.active_bindings, 1);
 
-    // Once grace elapses, tears down cleanly and leaves zero threads behind.
+    // Once grace elapses, tears down cleanly and leaves zero active bindings behind.
     h.advance(TEARDOWN_GRACE);
-    assert_eq!((h.binds, h.unbinds, h.threads_started, h.threads_joined, h.active_threads), (1, 1, 1, 1, 0));
+    assert_eq!((h.binds, h.unbinds, h.active_bindings), (1, 1, 0));
     assert!(matches!(h.state, State::ReadyUnbound { .. }));
     assert_eq!(h.state.deadline(), None);
 
     // Mounting a drop handler again re-binds cleanly.
     h.sync_frame(key(commit, None), true);
-    assert_eq!((h.binds, h.unbinds, h.threads_started, h.threads_joined, h.active_threads), (2, 1, 2, 1, 1));
+    assert_eq!((h.binds, h.unbinds, h.active_bindings), (2, 1, 1));
     assert!(matches!(h.state, State::Bound { .. }));
 }
 
@@ -224,15 +214,15 @@ fn close_display_lost_and_bind_failed_transition_table() {
     h.sync_frame(key(2, None), true);
     assert_eq!(h.binds, 1, "must not retry after BindFailed");
 
-    // WindowClosed / DisplayLost immediately join active threads without waiting for grace.
+    // WindowClosed / DisplayLost immediately tear down active bindings without waiting for grace.
     let mut h2 = Harness::new();
     h2.apply(Event::WindowReady);
     h2.sync_frame(key(1, None), true);
     h2.sync_frame(key(2, None), false);
     assert!(matches!(h2.state, State::TearingDown { .. }));
     h2.apply(Event::WindowClosed);
-    assert_eq!(h2.active_threads, 0);
-    assert_eq!(h2.threads_joined, 1);
+    assert_eq!(h2.active_bindings, 0);
+    assert_eq!(h2.unbinds, 1);
 }
 
 #[test]
