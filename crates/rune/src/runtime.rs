@@ -515,7 +515,7 @@ impl<S: 'static> Runtime<S> {
     /// [`Self::boxed_from_parts`]), which callers then move as a pointer
     /// (`tooling::runtime_for_configured`).
     pub(crate) fn boxed(state: Box<S>, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Box<Self> {
-        Self::boxed_from_parts(RuntimeCore::new(viewport, env, text), state, None, None, RuntimeHooks::new(view))
+        Self::boxed_from_parts(viewport, env, text, state, None, None, RuntimeHooks::new(view))
     }
 
     #[inline(always)]

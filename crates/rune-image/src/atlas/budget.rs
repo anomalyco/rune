@@ -481,11 +481,10 @@ impl ImageAtlas {
             let base = dec.size()?;
             let (lv, mw, mh) = dec.mips.pick_level(drawn, filter, limit);
             (base, dec.mip_count(), dec.gamut, dec.opaque, lv, mw, mh)
-        } else if let Some(handle) = gpu_only {
+        } else {
+            let handle = gpu_only?;
             let (lv, mw, mh) = handle.meta.pick_level(drawn, filter, limit);
             (handle.meta.size, handle.meta.mip_count(), handle.meta.gamut, handle.meta.opaque, lv, mw, mh)
-        } else {
-            return None;
         };
         if mw == 0 || mh == 0 || mw > limit || mh > limit || level >= mip_count {
             return None;

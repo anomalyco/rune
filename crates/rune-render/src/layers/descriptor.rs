@@ -250,6 +250,7 @@ impl DescriptorCommit {
     ///   `TrackedEncoder::drop` aborts it if dropped unsubmitted), avoiding per-frame
     ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. External
     ///   raw `wgpu::CommandEncoder`s fall back to `encoder.on_submitted_work_done`.
+    ///
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
     pub fn attach_to_encoder(&self, encoder: &mut wgpu::CommandEncoder) {

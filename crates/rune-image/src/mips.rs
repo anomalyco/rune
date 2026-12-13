@@ -72,7 +72,10 @@ pub(crate) fn mip_chain_with_options(
 
 /// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded
 /// streaming animation workers that store `Arc<[Mip]>`).
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png")
+))]
 pub(crate) fn mip_chain_eager(width: u32, height: u32, bytes: &[u8]) -> Result<Vec<Mip>, ImageError> {
     let (mip0, _) = build_mip0(width, height, bytes)?;
     if width == 1 && height == 1 {

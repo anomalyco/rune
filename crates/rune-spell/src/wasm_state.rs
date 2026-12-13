@@ -44,7 +44,9 @@ pub(crate) const OP_SUGGEST: u8 = 4;
 pub(crate) const OP_ADD_WORD: u8 = 5;
 
 /// Worker error codes carried in payload byte 0 of a `WIRE_KIND_REPLY_ERR` frame.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const ERR_REJECTED: u8 = 1;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const ERR_TRAPPED: u8 = 2;
 
 /// Per-word status bytes returned by `OP_CHECK_WORDS`.
@@ -53,8 +55,10 @@ pub(crate) const WORD_CORRECT: u8 = 1;
 pub(crate) const WORD_SKIPPED: u8 = 2;
 
 /// Maximum words sent in one `OP_CHECK_WORDS` batch (well under the Worker's 16,384-word cap).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const MAX_WORDS_PER_BATCH: usize = 4_096;
 /// Maximum total words tracked in flight concurrently across chunks before deferring the tail.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(crate) const MAX_IN_FLIGHT_WORDS: usize = 16_384;
 /// Maximum words cached on the UI thread from off-thread `OP_CHECK_WORDS` replies.
 pub(crate) const MAX_WORKER_WORD_CACHE: usize = 16_384;

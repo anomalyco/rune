@@ -209,7 +209,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(measured.clone());
                 } else {
-                    drop(vac);
                     self.ascii.clear();
                     self.ascii.insert(key, measured.clone());
                 }

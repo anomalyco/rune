@@ -173,7 +173,7 @@ struct SnapshotMeasurer(Option<Rc<dyn TextMeasurer>>);
 
 impl SnapshotMeasurer {
     fn as_deref(&self) -> Option<&dyn TextMeasurer> {
-        self.0.as_ref().map(|m| &**m)
+        self.0.as_deref()
     }
 }
 

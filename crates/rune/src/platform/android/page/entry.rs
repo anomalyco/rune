@@ -95,6 +95,7 @@ impl PageEntry {
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
+        let present_mode = app.present_mode;
         #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
         let inspect_deny_input = options.is_inspect_input_denied();
         let exclude_from_capture = app.exclude_from_capture.unwrap_or(false);
@@ -151,6 +152,7 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            present_mode,
             #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
             inspect_deny_input,
             exclude_from_capture,
@@ -230,6 +232,11 @@ impl PageEntry {
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let defaults = shared_state.defaults();
+        let present_mode = match (spec.present_mode, spec.vsync) {
+            (Some(mode), _) => Some(mode),
+            (None, Some(_)) => None,
+            (None, None) => defaults.present_mode,
+        };
         let prewarm_effects = defaults.prewarm_effects;
         let prewarm_effects_explicit = defaults.prewarm_effects_explicit;
         let prewarm_shaders = spec
@@ -275,6 +282,7 @@ impl PageEntry {
             keep_running,
             start_visible,
             transparent,
+            present_mode,
             #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
             inspect_deny_input,
             exclude_from_capture: false,
@@ -362,6 +370,8 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) keep_running: bool,
     pub(super) start_visible: bool,
     pub(super) transparent: bool,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) present_mode: Option<wgpu::PresentMode>,
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     pub(super) inspect_deny_input: bool,
     pub(super) exclude_from_capture: bool,

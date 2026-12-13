@@ -446,9 +446,26 @@ impl AccessibilityLink {
         }
         let dragging = rt.pointer_captured() || rt.is_app_dragging() || rt.has_active_drag_out();
         let view = rt.semantic_view();
-        let streaming = tree::streaming_active(view);
-        let motion = view.non_streaming_motion_active();
+        let mut streaming = tree::streaming_active(view);
+        let mut motion = view.non_streaming_motion_active();
+        let commit_free_streaming = streaming
+            && !tree::has_pending_commit(view)
+            && !matches!(*throttle, throttle::State::Holding { .. });
         let dirty = tree::dirty_state_for_turn(view, dragging);
+        if commit_free_streaming {
+            // Preserve an active post-commit streaming cooldown across interleaved commit-free
+            // frames (both quiet and urgent) so subsequent streaming commits still pace against
+            // `interval` instead of converting `Cooldown` into `Defer` and bypassing backoff.
+            if matches!(*throttle, throttle::State::Cooldown { last_sync } if now < last_sync + interval)
+                && !dirty.urgent_semantic_dirty
+            {
+                return None;
+            }
+            if !(dirty.urgent_semantic_dirty && matches!(*throttle, throttle::State::Cooldown { .. })) {
+                motion = true;
+                streaming = false;
+            }
+        }
         let settling_motion = !motion
             && !streaming
             && matches!(

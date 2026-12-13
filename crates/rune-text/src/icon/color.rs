@@ -254,7 +254,6 @@ impl TextSystem {
                     vac.insert((classified, true));
                     self.color_icons.sync_gauge();
                 } else {
-                    drop(vac);
                     self.color_icons.dynamic_kinds.retain(|_, (_, used)| *used);
                     if self.color_icons.dynamic_kinds.len() < MAX_DYNAMIC_KINDS {
                         self.color_icons.dynamic_kinds.insert(id, (classified, true));

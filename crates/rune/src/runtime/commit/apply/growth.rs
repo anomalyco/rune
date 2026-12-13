@@ -80,8 +80,23 @@ impl RuntimeCore {
         });
         let reader = self.commit.virtuals.get(nodes[c].path.as_str())
             .filter(|v| !self.scroll.requests.keeps().any(|k| k.viewport == v.scroll_path))
-            .and_then(|v| self.tree.path_ids.get(v.scroll_path.as_str()))
-            .and_then(|id| self.scroll.scrolls.get(id)).is_some_and(|s| !s.pinned());
+            .and_then(|v| {
+                let scroll_idx = std::iter::successors(Some(c), |&p| nodes[p].parent())
+                    .find(|&p| nodes[p].path == v.scroll_path)?;
+                let s = self.scroll.scrolls.get(&nodes[scroll_idx].id)?;
+                let (_, list_pinned) = virtual_list::enclosing_growth::at_in_tree(
+                    nodes,
+                    c,
+                    scroll_idx,
+                    Some(&self.motion),
+                    v,
+                    if v.horizontal { s.x.offset } else { s.offset },
+                    !v.horizontal && s.pinned(),
+                    virtual_list::enclosing_growth::TreeGrowthMode::Applied,
+                );
+                Some(!list_pinned)
+            })
+            .unwrap_or(false);
         let reading = reader && !revealed_now;
         let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
@@ -280,7 +295,10 @@ impl RuntimeCore {
             // (`row_reading`), while explicit `Commit::Instant`, `Commit::Settle`, window resizes
             // (even at unchanged target height), concealing, and `reduced_motion` snap immediately.
             let active_fold = g.glide().is_some() && g.moving();
-            let preserve_unprompted = active_fold || grow_new_in_fold || (in_active_fold && g.moving());
+            let preserve_unprompted = active_fold
+                || grow_new_in_fold
+                || (in_active_fold && g.moving())
+                || (self.commit.watch.cause == CommitWhy::VIRTUAL && g.moving());
             let row_instant = if preserve_unprompted { explicit_instant } else { instant };
             let snap_change = ((row_instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
             let snap_resized_fold = resized && active_fold;

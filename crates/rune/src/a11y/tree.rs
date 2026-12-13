@@ -532,6 +532,16 @@ pub(crate) fn streaming_active(view: SemanticView<'_>) -> bool {
     view.anim_sources() & STREAMING_ANIM_SOURCES != 0
 }
 
+/// Whether a runtime view commit arrived since the last published accessibility stamp (or no
+/// baseline stamp has been published yet).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(super) fn has_pending_commit(view: SemanticView<'_>) -> bool {
+    view.a11y()
+        .and_then(|t| t.stamp.as_ref())
+        .is_none_or(|last| last.commits != view.commits())
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 fn is_streaming_commit(view: SemanticView<'_>) -> bool {

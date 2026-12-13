@@ -67,6 +67,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: Option<bool>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) unfocused_period: Option<Option<std::time::Duration>>,
@@ -178,7 +180,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             windows_window: WindowsWindowOptions::default(), resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
-            srgb_blend: None, font_smoothing: None, vsync: None, ambient_period: None,
+            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
             unfocused_period: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false,
             on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
@@ -188,6 +190,28 @@ impl<S: 'static> SharedWindowSpec<S> {
 
     /// This window's unique key.
     pub fn key(&self) -> &str { &self.key }
+
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
+    /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Clears any
+    /// inherited or earlier [`Self::present_mode`] override for this window. Ignored on iOS,
+    /// Android, and the web.
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = Some(enabled);
+        self.present_mode = None;
+        self
+    }
+
+    /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) for this window,
+    /// like [`App::present_mode`](crate::App::present_mode) (defaults to the primary app's
+    /// setting). Updates [`Self::vsync`] to stay consistent.
+    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        self.present_mode = Some(mode);
+        self.vsync = Some(!matches!(
+            mode,
+            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+        ));
+        self
+    }
 
     spec_setters! { @set
         /// Replaces this window's initial logical content size.
@@ -214,10 +238,7 @@ impl<S: 'static> SharedWindowSpec<S> {
         srgb_blend(enabled: bool) => srgb_blend;
         /// Overrides font smoothing for this window (defaults to the primary app's setting).
         font_smoothing(mode: FontSmoothing) => font_smoothing;
-        /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
-        /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Ignored on
-        /// iOS, Android, and the web.
-        vsync(enabled: bool) => vsync;
+
         /// Locks the content aspect ratio during user and programmatic resizes.
         aspect_ratio(ratio: (f32, f32)) => aspect_ratio;
         /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window

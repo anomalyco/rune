@@ -585,6 +585,24 @@ impl<S: 'static> crate::App<S> {
     /// ```
     pub fn vsync(mut self, enabled: bool) -> Self {
         self.vsync = enabled;
+        self.present_mode = None;
+        self
+    }
+
+    /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) on native
+    /// surfaces (unset by default, preserving Rune's tear-free hardware-vblank pacing).
+    ///
+    /// Unsupported modes fall back safely (`Mailbox`/`FifoRelaxed`/`Fifo` to `AutoVsync`,
+    /// `Immediate` to `AutoNoVsync`). Non-vsync requests (`Immediate`, `AutoNoVsync`) are
+    /// ignored on iOS, Android, and the web. Updates [`Self::vsync`] to stay consistent, and
+    /// calling [`Self::vsync`] later clears this override. On desktop, `RUNE_PRESENT_MODE` and
+    /// `RUNE_VSYNC` override builder settings (`RUNE_PRESENT_MODE` > `RUNE_VSYNC` > builder).
+    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        self.present_mode = Some(mode);
+        self.vsync = !matches!(
+            mode,
+            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+        );
         self
     }
 

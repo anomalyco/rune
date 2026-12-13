@@ -195,7 +195,7 @@ const _: fn() = || {
 };
 
 impl ManagedHeadTexture {
-    pub(crate) fn new(
+    pub(crate) fn new_control(
         texture: wgpu::Texture,
         slot: Option<Weak<GpuResidentSlot>>,
         device_key: u64,
