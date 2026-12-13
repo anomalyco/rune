@@ -26,6 +26,7 @@ use crate::platform::ios::photos::{self, ActivePhotoPicker};
 use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
+use crate::platform::ios::wake_timer::DispatchWakeTimer;
 
 use super::{
     ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
@@ -67,17 +68,20 @@ struct PendingModal {
     look_up: Option<crate::LookUpRequest>,
 }
 
-fn schedule_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
+fn schedule_wake_after(
+    slot: Arc<WakeSlot>,
+    attempt: Attempt,
+    secs: f64,
+) -> Option<DispatchWakeTimer> {
     if !slot.is_alive() {
-        return;
+        return None;
     }
-    let delay = Duration::from_secs_f64(secs.clamp(0.0, 3600.0));
-    main_queue::on_main_after(delay, move || {
+    DispatchWakeTimer::arm_main(secs, move || {
         if let Some(view) = slot.upgrade() {
             // SAFETY: running on main queue with a strongly retained live `RuneView`.
             unsafe { step_view_retained(&view, Event::WakeTimer(attempt)) };
         }
-    });
+    })
 }
 
 fn schedule_key_repeat(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
@@ -399,6 +403,9 @@ unsafe fn run_event(
             inspect::pump(inner, slot, &mut queue, false);
         }
         let effects = machine::step(&mut inner.state, ev);
+        if inner.state.wake_timer.is_none() {
+            inner.wake_timer = None;
+        }
         for effect in effects {
             match effect {
                 Effect::AttachSurface { viewport, scale } => {
@@ -549,7 +556,7 @@ unsafe fn run_event(
                     unsafe { inner.display_link.set_paused(slot, true) };
                 }
                 Effect::ScheduleWakeAfter { attempt, secs } => {
-                    schedule_wake_after(Arc::clone(slot), attempt, secs);
+                    inner.wake_timer = schedule_wake_after(Arc::clone(slot), attempt, secs);
                 }
                 Effect::Key {
                     key,
@@ -582,6 +589,10 @@ unsafe fn run_event(
                         pacing::current_media_time(),
                         target_timestamp,
                     );
+                    if target_timestamp.is_none() && inner.state.link == machine::LinkState::Stopped
+                    {
+                        inner.pacer.pause();
+                    }
                     let nv_events = inner.native_views.take_focus_events();
                     if !nv_events.is_empty() {
                         let _ = inner.app.apply_native_view_focus_events(nv_events);

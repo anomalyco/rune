@@ -320,7 +320,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::LayoutChanged { viewport, scale } => {
             let scale = insets::sanitize_scale(scale);
             let Some(vp) = insets::sanitize_viewport(viewport.0, viewport.1) else {
-                if state.link == LinkState::Running {
+                let had_wake_timer = state.wake_timer.take().is_some();
+                if state.link == LinkState::Running || had_wake_timer {
                     state.pending_wake = true;
                 }
                 ensure_link_stopped(state, &mut effects);
@@ -468,7 +469,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::WakeTimer(attempt) => {
             if state.wake_timer == Some(attempt) {
                 state.wake_timer = None;
-                ensure_link_running(state, &mut effects);
+                if state.can_draw() {
+                    state.pending_wake = false;
+                    effects.push(Effect::DrawFrame { target_timestamp: None });
+                } else if !state.destroyed {
+                    state.pending_wake = true;
+                }
             }
         }
         Event::Touch { id, raw_phase, x, y, time_secs, telemetry } => {

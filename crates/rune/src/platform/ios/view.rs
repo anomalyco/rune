@@ -34,6 +34,7 @@ use super::text::doc::TextDoc;
 use super::text::input::{self as text_input_host, TextInputHost};
 use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManager};
 use super::text::undo::UndoGestureState;
+use super::wake_timer::DispatchWakeTimer;
 
 mod bridge;
 mod context_menu;
@@ -78,6 +79,7 @@ pub(super) struct ViewInner {
     pub(super) a11y: IosAccessibilityHost,
     waker: Waker,
     display_link: DisplayLink,
+    wake_timer: Option<DispatchWakeTimer>,
     pacer: TargetPacer,
     haptics: HapticEngine,
     pub(super) native_views: crate::native_view::ios::NativeViews,
@@ -341,6 +343,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             a11y,
             waker,
             display_link: DisplayLink::default(),
+            wake_timer: None,
             pacer: TargetPacer::default(),
             haptics: HapticEngine::default(),
             native_views,
