@@ -29,9 +29,52 @@ pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) active_h: f32,
     pub(in crate::code_editor) has_folds: bool,
     pub(in crate::code_editor) fold_markers: Vec<FoldMarker>,
+    pub(in crate::code_editor) first_line: usize,
+    pub(in crate::code_editor) line_px: f32,
+    pub(in crate::code_editor) row_to_source_line: Vec<usize>,
+    pub(in crate::code_editor) collapsed_fold_ends: Vec<(usize, usize)>,
 }
 
 impl GutterPlan {
+    /// Maps a gutter-local `y` coordinate (including top vertical padding `pad_y`) to its 0-based
+    /// logical source line, clamping into `0..row_to_source_line.len()`.
+    ///
+    /// Returns `None` when no visual rows were planned or `line_px` is non-positive.
+    pub(in crate::code_editor) fn hit_source_line(&self, local_y: f32, pad_y: f32) -> Option<usize> {
+        if self.row_to_source_line.is_empty() || !self.line_px.is_finite() || self.line_px <= 0.0 {
+            return None;
+        }
+        let rel_y = if local_y.is_finite() && pad_y.is_finite() {
+            (local_y - pad_y).max(0.0)
+        } else {
+            0.0
+        };
+        let row = (rel_y / self.line_px).floor() as usize;
+        let idx = row.min(self.row_to_source_line.len() - 1);
+        Some(self.row_to_source_line[idx])
+    }
+
+    /// Returns the inclusive 0-based last source line covered by a collapsed fold starting at
+    /// `src_line`, or `src_line` itself when no collapsed fold begins there.
+    pub(in crate::code_editor) fn fold_end_for(&self, src_line: usize) -> usize {
+        self.collapsed_fold_ends
+            .binary_search_by_key(&src_line, |&(start, _)| start)
+            .map_or(src_line, |idx| self.collapsed_fold_ends[idx].1)
+    }
+
+    /// Normalizes `src_line` to its enclosing collapsed fold header `start_line` when `src_line`
+    /// lies inside a collapsed body (`start_line < src_line <= end_line`), otherwise returns
+    /// `src_line` unchanged.
+    pub(in crate::code_editor) fn collapsed_header_for(&self, src_line: usize) -> usize {
+        let idx = self.collapsed_fold_ends.partition_point(|&(start, _)| start < src_line);
+        if let Some(&(start, end)) = idx.checked_sub(1).and_then(|i| self.collapsed_fold_ends.get(i))
+            && src_line <= end
+        {
+            return start;
+        }
+        src_line
+    }
+
     /// Computes gutter text (when `format_numbers` is true), digit width, soft-wrap continuation
     /// lines, and active-line bounds starting from line `1` with word wrapping.
     #[cfg(test)]
@@ -146,6 +189,10 @@ impl GutterPlan {
                 active_h,
                 has_folds,
                 fold_markers: Vec::new(),
+                first_line,
+                line_px,
+                row_to_source_line: Vec::new(),
+                collapsed_fold_ends: Vec::new(),
             };
         }
 
@@ -160,6 +207,9 @@ impl GutterPlan {
         );
         let mut gutter_text = String::with_capacity(vis_count.saturating_mul(digits + 1));
         let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
+        let total_rows = visual_rows.as_deref().map_or(vis_count, |v| v.iter().copied().sum());
+        let mut row_to_source_line = Vec::with_capacity(total_rows);
+        let mut collapsed_fold_ends = Vec::new();
         let mut active_num_range = 0..0;
         let mut visual_row = 0usize;
         let mut active_y = 0.0f32;
@@ -167,7 +217,7 @@ impl GutterPlan {
 
         for vis_idx in 0..vis_count {
             let src_line = vis_sources.as_ref().and_then(|v| v.get(vis_idx).copied()).unwrap_or(vis_idx);
-            let rows = visual_rows.as_deref().map_or(1, |v| v[vis_idx]);
+            let rows = visual_rows.as_deref().map_or(1, |v| v[vis_idx]).max(1);
             let row_y = visual_row as f32 * line_px;
             let is_active = active_vis == Some(vis_idx);
             if is_active {
@@ -188,6 +238,20 @@ impl GutterPlan {
                     collapsed: fold.collapsed,
                     y: row_y,
                 });
+                if fold.collapsed {
+                    let end_line = folds
+                        .and_then(|f| {
+                            let hi = f.hidden_intervals();
+                            hi.binary_search_by_key(&(src_line + 1), |r| r.start)
+                                .ok()
+                                .map(|idx| hi[idx].end.saturating_sub(1))
+                        })
+                        .map_or(fold.end_line, |end| end.max(fold.end_line));
+                    collapsed_fold_ends.push((src_line, end_line));
+                }
+            }
+            for _ in 0..rows {
+                row_to_source_line.push(src_line);
             }
             for _ in 1..rows {
                 gutter_text.push('\n');
@@ -198,6 +262,18 @@ impl GutterPlan {
             visual_row += rows;
         }
 
-        GutterPlan { gutter_width, gutter_text, active_num_range, active_y, active_h, has_folds, fold_markers }
+        GutterPlan {
+            gutter_width,
+            gutter_text,
+            active_num_range,
+            active_y,
+            active_h,
+            has_folds,
+            fold_markers,
+            first_line,
+            line_px,
+            row_to_source_line,
+            collapsed_fold_ends,
+        }
     }
 }

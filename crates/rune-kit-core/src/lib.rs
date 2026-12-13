@@ -72,7 +72,8 @@ pub use chart::{BarChart, LineChart};
 #[cfg(feature = "code-editor")]
 pub use code_editor::{
     CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldByteMap,
-    FoldLabel, FoldMap, FoldRange, IndentStyle, LineNumberGutter, SourceAnchor, VisibleLineMetrics, VisualRow,
+    FoldLabel, FoldMap, FoldRange, GutterEvent, GutterPhase, IndentStyle, LineNumberGutter, SourceAnchor,
+    VisibleLineMetrics, VisualRow,
 };
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;

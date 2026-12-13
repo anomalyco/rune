@@ -72,6 +72,7 @@ pub(in crate::code_editor) struct FoldMarker {
 
 /// Builds accessible pinned fold disclosure controls aligned to each visible fold header's
 /// settled visual row `y` coordinate.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::code_editor) fn build_fold_controls(
     k: &Kit,
     markers: &[FoldMarker],
@@ -79,6 +80,7 @@ pub(in crate::code_editor) fn build_fold_controls(
     pad_y: f32,
     on_toggle: Option<&FoldToggleFn>,
     fold_labels: Option<&FoldLabelsFn>,
+    block_pointer: bool,
     disabled: bool,
 ) -> Vec<El> {
     let line_px = style.line_px();
@@ -112,6 +114,8 @@ pub(in crate::code_editor) fn build_fold_controls(
                 .cursor(Cursor::Pointer)
                 .hover_fill(k.c.hover)
                 .on_press(TxHandler::from_erased(move |s, tx| cb(s, start_line, tx)));
+        } else if !disabled && block_pointer {
+            btn = btn.hit().preserve_focus_on_press(true).cursor(Cursor::Default);
         }
         out.push(btn);
     }
