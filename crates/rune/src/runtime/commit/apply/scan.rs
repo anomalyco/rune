@@ -669,6 +669,7 @@ pub(super) fn join_reflow_edge(nodes: &[Node], i: usize, scene: &mut Scene) {
     if dy == 0.0 && vy == 0.0 { return; }
     scene.set(row.id, prop::FRAME, MRect { y: row.local.y + dy, ..row.local });
     scene.animate_with_velocity(row.id, prop::FRAME, row.local, MRect { y: vy, ..MRect::ZERO }, anim);
+    scene.store_mut().mark_reflow(row.id, prop::FRAME);
 }
 
 /// Marks children that ride their parent's anchored vertical edge in a bottom/centre-anchored

@@ -159,3 +159,27 @@ fn a_turn_out_of_sight_before_and_after_the_commit_lands() {
     assert!(!rt.frame(DT), "unseen turn kept waking");
     assert_eq!(rt.scroll_max_f64("strip").unwrap().0, 0.0);
 }
+
+#[test]
+fn a_new_sibling_stays_with_the_moving_edge_after_close() {
+    let mut rt = Runtime::new((false, true), |&(added, live): &(bool, bool), _| {
+        let fit = |e: El| if live { e.reflow_motion(Spring::SMOOTH) } else { e };
+        let first = fit(el().key("before").size(100.0, if added { 40.0 } else { 80.0 }));
+        let next = added.then(|| fit(el().key("next").size(100.0, 40.0).offset(1.0, 0.0)));
+        col().growth(rune::GrowthSpec::default()).child(col().key("row").streaming(live).child(first).children(next))
+    }, (200.0, 160.0), Env::new(true, 2.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    rt.update(|s, _| s.0 = true);
+    for tick in 0..90 {
+        if tick == 3 { rt.update(|s, tx| { s.1 = false; tx.instant(); }); }
+        if tick == 4 { rt.update(|_, _| {}); }
+        rt.frame(DT);
+        let nodes = rt.elements();
+        let rect = |key: &str| nodes.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let a = rect("before");
+        let b = rect("next");
+        if tick == 3 { assert!(a[3] > 45.0); }
+        assert!((a[1] + a[3] - b[1]).abs() < 0.5, "tick {tick}: {a:?}, {b:?}");
+    }
+}
