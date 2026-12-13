@@ -640,48 +640,31 @@ impl RuntimeCore {
                 None
             };
             // Reconcile `fit_in_exact` against the exact frame placed by `place_at_filtered_held`
-            // so a concurrent worker resize between `pixels.size()` and placement can never pair a
-            // stale `Instance::rect` with the new generation's `Held` token.
+            // without taking a second `Pixels` lock: block/standalone pages carry their exact
+            // `base_size`, and regular shelf pages with `!image.premultiplied` are strictly
+            // un-mipped `FrameData::Rgba` / `SharedRgba` whose `image.rect[2..4]` is exact.
             if !is_wrap
                 && pixels_fit.is_some()
-                && let Some((img_premul, img_size)) = placed.as_ref().map(|(img, _, _)| (img.premultiplied, (img.rect[2], img.rect[3])))
+                && let Some((image, _, held)) = &mut placed
             {
-                if !img_premul {
-                    if img_size != size_before {
-                        (rect, crop, span, _) = fit_for(img_size);
-                    }
+                let page = self.images.pages.get(image.page);
+                let placed_size = if let Some(meta) = page.and_then(|p| p.block_meta()) {
+                    Some((meta.base_size[0], meta.base_size[1]))
+                } else if let Some(meta) = page.and_then(|p| p.standalone_meta()) {
+                    Some((meta.base_size[0], meta.base_size[1]))
+                } else if !image.premultiplied && page.is_some_and(|p| p.tail_meta().is_none()) {
+                    Some((image.rect[2], image.rect[3]))
                 } else {
-                    let size_after = pixels.size();
-                    if size_after != size_before {
-                        if size_after.0 > 0 && size_after.1 > 0 {
-                            let mip2;
-                            (rect, crop, span, mip2) = fit_for(size_after);
-                            placed = if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0 {
-                                self.images.place_at_filtered_held(pixels, mip2, Some(now), image_filter)
-                            } else {
-                                None
-                            };
-                            if let Some((img2, _, held2)) = &mut placed {
-                                if !img2.premultiplied {
-                                    let ps = (img2.rect[2], img2.rect[3]);
-                                    if ps != size_after {
-                                        (rect, crop, span, _) = fit_for(ps);
-                                    }
-                                } else if pixels.size() != size_after
-                                    || held2.as_ref().is_some_and(|h| !self.images.can_hold(h))
-                                {
-                                    *held2 = None;
-                                }
-                            }
-                        } else if let Some((_, _, held)) = &mut placed {
-                            *held = None;
-                        }
-                    } else if let Some((_, _, held)) = &mut placed
-                        && (size_before == (0, 0)
-                            || held.as_ref().is_some_and(|h| !self.images.can_hold(h)))
-                    {
-                        *held = None;
+                    None
+                };
+                if let Some(exact) = placed_size {
+                    if exact != size_before {
+                        (rect, crop, span, _) = fit_for(exact);
                     }
+                } else if size_before == (0, 0)
+                    || held.as_ref().is_some_and(|h| !self.images.can_hold(h))
+                {
+                    *held = None;
                 }
             }
             if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0

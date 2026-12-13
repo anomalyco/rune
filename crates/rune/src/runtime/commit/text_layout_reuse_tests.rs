@@ -423,15 +423,10 @@ fn text_epoch_bump_invalidates_reused_memo_text_and_bumps_paint_epoch() {
 }
 
 #[test]
-fn external_script_fonts_invalidates_reused_memo_han_label_on_non_text_sibling_update() {
-    struct ResetScriptFonts;
-    impl Drop for ResetScriptFonts {
-        fn drop(&mut self) {
-            crate::text::clear_script_fonts();
-        }
-    }
-    let _reset = ResetScriptFonts;
-    crate::text::clear_script_fonts();
+fn global_set_language_invalidates_reused_memo_han_label_on_non_text_sibling_update() {
+    // Scope language changes to this thread so `solve()` -> `sync_external_fonts()` ->
+    // `follow_language()` is tested without mutating process-wide language state on other threads.
+    let lang = crate::text::ThreadLanguageGuard::new();
 
     #[derive(Clone)]
     struct State {
@@ -455,18 +450,16 @@ fn external_script_fonts_invalidates_reused_memo_han_label_on_non_text_sibling_u
     let han0 = (node_by_key(&rt, "han_label").text_layout().unwrap().clone(), node_by_key(&rt, "han_label").epoch);
     assert_eq!(node_by_key(&rt, "han_label").text_epoch(), epoch0);
 
-    // Change thread-local script fallbacks without calling per-instance setters or touching any text node.
-    // Using thread-local script fonts exercises `sync_external_fonts()` without mutating process-wide
-    // language state across parallel test threads.
-    crate::text::set_script_fonts([(b"Hani", "monospace")]);
+    // Change language externally without calling per-instance `set_language` or touching any text node.
+    lang.set(Some("ja"));
 
-    // Only a non-text sibling changes: `solve()` must sync external fonts before checking text_epoch.
+    // Only a non-text sibling changes: `solve()` must sync external language before checking text_epoch.
     rt.update(|s, _| s.spacer_h = 20.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
 
     let epoch1 = rt.text.text_epoch();
-    assert_ne!(epoch1, epoch0, "external set_script_fonts must advance text_epoch via sync_external_fonts");
+    assert_ne!(epoch1, epoch0, "external set_language must advance text_epoch via sync_external_fonts");
     let han1 = node_by_key(&rt, "han_label");
     assert_eq!(han1.text_epoch(), epoch1);
     assert_ne!(han1.text_layout().unwrap().address(), han0.0.address(), "memoized Han label must re-shape");

@@ -119,6 +119,8 @@ pub use fonts::family_features::set_family_features;
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::full_faces::add_static_font;
+#[doc(hidden)]
+pub use fonts::language::ThreadLanguageGuard;
 pub use fonts::language::set_language;
 pub use fonts::lazy_pua::register_lazy_pua_fonts;
 #[doc(hidden)]
