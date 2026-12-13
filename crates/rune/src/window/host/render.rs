@@ -437,7 +437,7 @@ pub(super) fn prepare_window_render(
         let allow_scroll =
             copy_dst && !compositor_active && crate::render::scroll_blit_fits(size, l.config.format);
         let scrolling = rt.scrolling();
-        let suppressed_unfocused = renderer.is_damage_suppressed_unfocused();
+        let suppressed_unfocused = renderer.core.is_damage_suppressed_unfocused();
         if suppressed_unfocused && (whole.is_some() || !allow_scroll || looped.is_some() || !scrolling)
         {
             renderer.arm_for_compositor(false);

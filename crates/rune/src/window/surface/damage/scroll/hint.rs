@@ -33,7 +33,7 @@ fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> 
 /// O(1) bounded-sample probe detecting a dominant axis-aligned integer scroll delta `(dx, dy)`
 /// across `old[prefix..old_end]` -> `new[prefix..new_end]` before running `changed_inner_inline`
 /// or `vote_axis`. Checks both same-index pairs and bounded-offset anchors (for virtualized lists).
-pub(super) fn detect_fast_scroll_delta(
+pub(in super::super) fn detect_fast_scroll_delta(
     old: &[Instance],
     new: &[Instance],
     prefix: usize,
@@ -193,7 +193,7 @@ pub(super) fn collect_hinted_vote_rect(
 /// (either `> MANY` shifted matches, or an active runtime scroll moving `> 20%` of the viewport
 /// with dirty strips covering less than half of the blitted area).
 #[inline]
-pub(super) fn should_fast_accept_scroll(
+pub(in super::super) fn should_fast_accept_scroll(
     sp: &ScrollPlan,
     size: (u32, u32),
     scrolling_hint: bool,
