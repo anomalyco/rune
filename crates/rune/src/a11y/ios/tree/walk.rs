@@ -94,7 +94,7 @@ impl IosTreeState {
             return;
         }
 
-        if is_atomic_control(role) || role == Role::Heading {
+        if is_atomic_control(role) {
             let has_interactive_desc =
                 self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc);
             self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
@@ -102,13 +102,17 @@ impl IosTreeState {
             return;
         }
 
+        if role == Role::Heading {
+            self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+            self.walk_inline_children(node, child_ctx, acc);
+            return;
+        }
+
         if role == Role::Label {
-            let has_interactive_desc =
-                self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc);
             if self.resolve_label(node).is_some() || is_node_actionable(node, is_focused) {
                 self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
             }
-            self.finish_leaf_or_interactive_children(node, child_ctx, has_interactive_desc, acc);
+            self.walk_inline_children(node, child_ctx, acc);
             return;
         }
 
@@ -124,6 +128,11 @@ impl IosTreeState {
         }
 
         if is_item_or_text_container(role) {
+            if self.has_own_prose_without_prose_children(node) {
+                self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+                self.walk_inline_children(node, child_ctx, acc);
+                return;
+            }
             let actionable = is_node_actionable(node, is_focused);
             if actionable
                 && !self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc)
@@ -147,6 +156,11 @@ impl IosTreeState {
         }
 
         if is_status_or_meter(role) {
+            if self.has_own_prose_without_prose_children(node) {
+                self.push_element(id, node, raw_frame, ctx.clip, scroll, in_modal, is_focused, acc);
+                self.walk_inline_children(node, child_ctx, acc);
+                return;
+            }
             let before = acc.elements.len();
             if self.has_interactive_descendant_cached(id.0, node, &mut acc.interactive_desc) {
                 for &child in node.children() {
@@ -178,6 +192,38 @@ impl IosTreeState {
         }
     }
 
+    fn has_own_prose_without_prose_children(&self, node: &Node) -> bool {
+        let has_own_prose = self.direct_label(node).is_some()
+            || node.value().is_some_and(non_blank)
+            || self.text_runs_text(node).is_some();
+        if !has_own_prose {
+            return false;
+        }
+        node.children().iter().all(|&cid| {
+            let Some(child) = self.nodes.get(&cid.0) else {
+                return true;
+            };
+            let child_focused = self.focus == Some(cid);
+            if (!child_focused && child.is_hidden()) || is_internal_text_node(child) {
+                return true;
+            }
+            is_atomic_control(child.role())
+                || is_node_actionable(child, child_focused)
+                || matches!(child.role(), Role::Image | Role::Canvas | Role::SvgRoot)
+        })
+    }
+
+    fn is_named_inline_image(&self, node: &Node) -> bool {
+        matches!(node.role(), Role::Image | Role::Canvas | Role::SvgRoot)
+            && (self.resolve_label(node).is_some() || node.description().is_some_and(non_blank))
+    }
+
+    fn walk_inline_children(&self, node: &Node, child_ctx: WalkCtx, acc: &mut WalkAcc) {
+        for &child in node.children() {
+            self.walk_interactive_only(child, child_ctx, true, acc);
+        }
+    }
+
     fn finish_leaf_or_interactive_children(
         &self,
         node: &Node,
@@ -187,14 +233,23 @@ impl IosTreeState {
     ) {
         if has_interactive_desc {
             for &child in node.children() {
-                self.walk_interactive_only(child, child_ctx, acc);
+                self.walk_interactive_only(child, child_ctx, false, acc);
             }
         } else {
             self.mark_subtree_reachable(node, &mut acc.reachable);
         }
     }
 
-    fn walk_interactive_only(&self, id: NodeId, ctx: WalkCtx, acc: &mut WalkAcc) {
+    fn walk_interactive_only(
+        &self,
+        id: NodeId,
+        ctx: WalkCtx,
+        include_named_images: bool,
+        acc: &mut WalkAcc,
+    ) {
+        if acc.reachable.contains(&id.0) {
+            return;
+        }
         let Some(node) = self.nodes.get(&id.0) else {
             return;
         };
@@ -206,7 +261,10 @@ impl IosTreeState {
             acc.reachable.insert(id.0);
             return;
         }
-        if is_node_actionable(node, is_focused) || is_atomic_control(node.role()) {
+        if is_node_actionable(node, is_focused)
+            || is_atomic_control(node.role())
+            || (include_named_images && self.is_named_inline_image(node))
+        {
             self.walk(id, ctx, acc);
             return;
         }
@@ -217,7 +275,7 @@ impl IosTreeState {
         };
         let next_ctx = WalkCtx { transform, ..ctx };
         for &child in node.children() {
-            self.walk_interactive_only(child, next_ctx, acc);
+            self.walk_interactive_only(child, next_ctx, include_named_images, acc);
         }
     }
 

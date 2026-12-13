@@ -1,6 +1,37 @@
-use accesskit::{Action, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use std::sync::Arc;
+
+use accesskit::{Action, CustomAction, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 
 use super::IosTreeState;
+use crate::a11y::ios::{IosAdapter, IosTraits};
+use crate::{
+    Cx, El, Env, Icon, InlineIcon, Link, PositionedText, Runtime, TextStyle, Waker, col, el,
+    positioned_text, text,
+};
+
+const INLINE_GLOBE: Icon = Icon { name: "globe", view: 16.0, body: "" };
+
+fn noop_waker() -> Waker {
+    Arc::new(|| {})
+}
+
+fn build_positioned_lines(lines: &[(&str, f32, f32, f32, f32)]) -> PositionedText {
+    let mut s = String::new();
+    let mut rects = Vec::new();
+    for (idx, &(line, x0, y, cw, ch)) in lines.iter().enumerate() {
+        let mut cx = x0;
+        for c in line.chars() {
+            s.push(c);
+            rects.push([cx, y, cw, ch]);
+            cx += cw;
+        }
+        if idx + 1 < lines.len() {
+            s.push('\n');
+            rects.push([0.0; 4]);
+        }
+    }
+    PositionedText::new(s, rects).view_box(400.0, 200.0)
+}
 
 fn rect_node(role: Role, label: Option<&str>, children: Vec<NodeId>, click: bool) -> Node {
     let mut n = Node::new(role);
@@ -114,4 +145,359 @@ fn cyclic_tree_updates_terminate_without_poisoning_interactive_descendant_cache(
     let mut cache = rustc_hash::FxHashMap::default();
     let node_b = state2.nodes.get(&b.0).unwrap();
     assert!(state2.has_interactive_descendant_cached(b.0, node_b, &mut cache));
+}
+
+#[test]
+fn prose_roles_with_inline_links_preserve_text_custom_actions_and_links_in_order() {
+    struct ReaderState {
+        page: PositionedText,
+        link_range: std::ops::Range<usize>,
+        next_clicks: usize,
+        prev_clicks: usize,
+        opened_links: Vec<String>,
+    }
+
+    fn view(s: &ReaderState, _cx: &mut Cx<ReaderState>) -> El {
+        let pos_para = positioned_text(&s.page)
+            .key("pos-para")
+            .role("paragraph")
+            .size(400.0, 60.0)
+            .link(Link::new(s.link_range.clone(), "part-2"))
+            .on_link(|st: &mut ReaderState, id, _| st.opened_links.push(id.to_owned()))
+            .a11y_action("next", "Next page", |st: &mut ReaderState, _| st.next_clicks += 1)
+            .a11y_action("prev", "Previous page", |st: &mut ReaderState, _| st.prev_clicks += 1);
+
+        let rich_para = text("Read footnote 1 in context.")
+            .key("rich-para")
+            .role("paragraph")
+            .link(Link::new(14..15, "fn-1"))
+            .on_link(|st: &mut ReaderState, id, _| st.opened_links.push(id.to_owned()))
+            .a11y_action("next", "Next page", |st: &mut ReaderState, _| st.next_clicks += 1);
+
+        let quote = text("See the appendix for proofs.")
+            .key("quote")
+            .role("blockquote")
+            .link(Link::new(8..16, "appendix"))
+            .on_link(|st: &mut ReaderState, id, _| st.opened_links.push(id.to_owned()))
+            .a11y_action("cite", "Copy citation", |st: &mut ReaderState, _| st.next_clicks += 1);
+
+        let note = text("Note: open settings to adjust.")
+            .key("note")
+            .role("note")
+            .link(Link::new(11..19, "settings"))
+            .on_link(|st: &mut ReaderState, id, _| st.opened_links.push(id.to_owned()));
+
+        let status = text("Saved draft. Undo now.")
+            .key("status")
+            .role("status")
+            .link(Link::new(13..17, "undo"))
+            .on_link(|st: &mut ReaderState, id, _| st.opened_links.push(id.to_owned()));
+
+        col()
+            .size(400.0, 400.0)
+            .gap(8.0)
+            .child(pos_para)
+            .child(rich_para)
+            .child(quote)
+            .child(note)
+            .child(status)
+    }
+
+    let page = build_positioned_lines(&[("Read the second part carefully.", 10.0, 10.0, 8.0, 16.0)]);
+    let start = page.text().find("the second part").expect("link phrase");
+    let end = start + "the second part".len();
+
+    let mut rt = Runtime::new(
+        ReaderState {
+            page,
+            link_range: start..end,
+            next_clicks: 0,
+            prev_clicks: 0,
+            opened_links: Vec::new(),
+        },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let mut adapter = IosAdapter::new(noop_waker());
+    let _ = adapter.sync_immediate(rt.core_mut(), "Reader");
+    let elems = adapter.elements();
+
+    let summary: Vec<(Role, Option<&str>)> =
+        elems.iter().map(|e| (e.role, e.label.as_deref())).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Role::Paragraph, Some("Read the second part carefully.")),
+            (Role::Link, Some("the second part")),
+            (Role::Paragraph, Some("Read footnote 1 in context.")),
+            (Role::Link, Some("1")),
+            (Role::Blockquote, Some("See the appendix for proofs.")),
+            (Role::Link, Some("appendix")),
+            (Role::Note, Some("Note: open settings to adjust.")),
+            (Role::Link, Some("settings")),
+            (Role::Status, Some("Saved draft. Undo now.")),
+            (Role::Link, Some("Undo")),
+        ]
+    );
+
+    // Every prose element keeps STATIC_TEXT and its custom actions.
+    for idx in [0, 2, 4, 6, 8] {
+        assert!(
+            elems[idx].traits.contains(IosTraits::STATIC_TEXT),
+            "element {idx} ({:?}) must carry STATIC_TEXT",
+            elems[idx].role
+        );
+    }
+    for idx in [1, 3, 5, 7, 9] {
+        assert!(
+            elems[idx].traits.contains(IosTraits::LINK),
+            "inline link {idx} must carry LINK"
+        );
+    }
+
+    let pos_el = elems[0].clone();
+    let link_id = elems[1].node_id;
+    let pos_action_names: Vec<&str> = pos_el.custom_actions.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(pos_action_names, vec!["Next page", "Previous page"]);
+    let quote_el = elems[4].clone();
+    assert_eq!(
+        quote_el.custom_actions.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        vec!["Copy citation"]
+    );
+
+    // Dispatching both paragraph custom actions and its inline link works end-to-end.
+    let next_req = adapter
+        .custom_action(pos_el.node_id, pos_el.custom_actions[0].id)
+        .expect("next page custom action");
+    adapter.queue_action(next_req);
+    assert!(adapter.receive(rt.core_mut(), "Reader"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.next_clicks, 1);
+
+    let prev_req = adapter
+        .custom_action(pos_el.node_id, pos_el.custom_actions[1].id)
+        .expect("previous page custom action");
+    adapter.queue_action(prev_req);
+    assert!(adapter.receive(rt.core_mut(), "Reader"));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.prev_clicks, 1);
+
+    let link_req = adapter.activate_action(link_id).expect("inline link activate");
+    adapter.queue_action(link_req);
+    assert!(adapter.receive(rt.core_mut(), "Reader"));
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.opened_links, vec!["part-2"]);
+}
+
+#[test]
+fn paragraph_with_text_run_or_value_prose_and_inline_link_preserves_paragraph_and_actions() {
+    let root = NodeId(200);
+    let para_runs_id = NodeId(201);
+    let run_id = NodeId(202);
+    let link1_id = NodeId(203);
+    let para_val_id = NodeId(204);
+    let link2_id = NodeId(205);
+
+    let mut run = Node::new(Role::TextRun);
+    run.set_value("Alpha beta");
+    run.set_bounds(Rect::new(0.0, 0.0, 120.0, 20.0));
+
+    let mut link1 = rect_node(Role::Link, Some("beta"), vec![], true);
+    link1.set_bounds(Rect::new(50.0, 0.0, 40.0, 20.0));
+
+    let mut para_runs = Node::new(Role::Paragraph);
+    para_runs.set_bounds(Rect::new(0.0, 0.0, 120.0, 20.0));
+    para_runs.set_children(vec![run_id, link1_id]);
+    para_runs.add_action(Action::CustomAction);
+    para_runs.set_custom_actions(vec![CustomAction { id: 1, description: "Next page".into() }]);
+
+    let mut link2 = rect_node(Role::Link, Some("more"), vec![], true);
+    link2.set_bounds(Rect::new(40.0, 30.0, 40.0, 20.0));
+
+    let mut para_val = Node::new(Role::Paragraph);
+    para_val.set_value("See more");
+    para_val.set_bounds(Rect::new(0.0, 30.0, 120.0, 20.0));
+    para_val.set_children(vec![link2_id]);
+
+    let mut state = IosTreeState::default();
+    let _ = state.apply_update(&TreeUpdate {
+        nodes: vec![
+            (root, rect_node(Role::Window, None, vec![para_runs_id, para_val_id], false)),
+            (para_runs_id, para_runs),
+            (run_id, run),
+            (link1_id, link1),
+            (para_val_id, para_val),
+            (link2_id, link2),
+        ],
+        tree: Some(TreeInfo::new(root)),
+        tree_id: TreeId::ROOT,
+        focus: root,
+    });
+
+    let ids: Vec<NodeId> = state.elements().iter().map(|e| e.node_id).collect();
+    assert_eq!(ids, vec![para_runs_id, link1_id, para_val_id, link2_id]);
+    assert_eq!(state.elements()[0].custom_actions.len(), 1);
+    assert_eq!(state.elements()[0].custom_actions[0].name, "Next page");
+    assert!(state.elements()[0].traits.contains(IosTraits::STATIC_TEXT));
+    assert!(state.elements()[1].traits.contains(IosTraits::LINK));
+    assert_eq!(state.elements()[2].value.as_deref(), Some("See more"));
+}
+
+#[test]
+fn named_inline_icons_inside_label_heading_and_paragraph_are_preserved() {
+    fn view(_: &(), _cx: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .size(400.0, 300.0)
+            .gap(8.0)
+            .child(
+                text("Status ok")
+                    .key("lbl")
+                    .font(style)
+                    .inline_icon(0, InlineIcon::glyph(&INLINE_GLOBE).label("Online")),
+            )
+            .child(
+                text("Chapter 1")
+                    .key("hdg")
+                    .role("heading")
+                    .font(style)
+                    .inline_icon(0, InlineIcon::glyph(&INLINE_GLOBE).label("Bookmark")),
+            )
+            .child(
+                text("Read more")
+                    .key("para")
+                    .role("paragraph")
+                    .font(style)
+                    .inline_icon(0, InlineIcon::glyph(&INLINE_GLOBE).label("Info"))
+                    .a11y_action("next", "Next page", |_: &mut (), _| {}),
+            )
+            .child(
+                text("Decorative icon")
+                    .key("deco")
+                    .role("paragraph")
+                    .font(style)
+                    .inline_icon(0, InlineIcon::glyph(&INLINE_GLOBE)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let mut adapter = IosAdapter::new(noop_waker());
+    let _ = adapter.sync_immediate(rt.core_mut(), "Icons");
+
+    let summary: Vec<(Role, Option<&str>)> = adapter
+        .elements()
+        .iter()
+        .map(|e| (e.role, e.label.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Role::Label, Some("Status ok")),
+            (Role::Image, Some("Online")),
+            (Role::Heading, Some("Chapter 1")),
+            (Role::Image, Some("Bookmark")),
+            (Role::Paragraph, Some("Read more")),
+            (Role::Image, Some("Info")),
+            (Role::Paragraph, Some("Decorative icon")),
+        ]
+    );
+    assert!(adapter.elements()[1].traits.contains(IosTraits::IMAGE));
+    assert!(adapter.elements()[3].traits.contains(IosTraits::IMAGE));
+    assert!(adapter.elements()[4].traits.contains(IosTraits::STATIC_TEXT));
+    assert_eq!(adapter.elements()[4].custom_actions.len(), 1);
+    assert!(adapter.elements()[5].traits.contains(IosTraits::IMAGE));
+
+    // Atomic controls (such as buttons) still fold child images into the single control.
+    let root = NodeId(300);
+    let btn_id = NodeId(301);
+    let img_id = NodeId(302);
+    let mut state = IosTreeState::default();
+    let _ = state.apply_update(&TreeUpdate {
+        nodes: vec![
+            (root, rect_node(Role::Window, None, vec![btn_id], false)),
+            (btn_id, rect_node(Role::Button, Some("Save"), vec![img_id], true)),
+            (img_id, rect_node(Role::Image, Some("Floppy"), vec![], false)),
+        ],
+        tree: Some(TreeInfo::new(root)),
+        tree_id: TreeId::ROOT,
+        focus: root,
+    });
+    assert_eq!(state.elements().len(), 1);
+    assert_eq!(state.elements()[0].node_id, btn_id);
+}
+
+#[test]
+fn structural_containers_with_child_labels_and_links_do_not_double_read() {
+    fn view(_: &(), _cx: &mut Cx<()>) -> El {
+        let link = |k: &'static str, lbl: &'static str| {
+            el().key(k)
+                .role("link")
+                .label(lbl)
+                .size(80.0, 24.0)
+                .focusable(true)
+                .on_press(|_: &mut ()| {})
+        };
+        col()
+            .size(400.0, 400.0)
+            .gap(8.0)
+            .child(
+                col().role("paragraph")
+                    .child(text("See "))
+                    .child(link("l1", "Docs")),
+            )
+            .child(
+                col().role("paragraph")
+                    .label("Intro")
+                    .child(text("Read "))
+                    .child(link("l2", "Guide")),
+            )
+            .child(
+                col().role("article")
+                    .label("Post")
+                    .child(text("Body"))
+                    .child(link("l3", "More")),
+            )
+            .child(
+                col().role("status")
+                    .child(text("Saved"))
+                    .child(
+                        el().key("undo")
+                            .role("button")
+                            .label("Undo")
+                            .size(80.0, 24.0)
+                            .focusable(true)
+                            .on_press(|_: &mut ()| {}),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let mut adapter = IosAdapter::new(noop_waker());
+    let _ = adapter.sync_immediate(rt.core_mut(), "Structural");
+
+    let summary: Vec<(Role, Option<&str>)> = adapter
+        .elements()
+        .iter()
+        .map(|e| (e.role, e.label.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Role::Label, Some("See ")),
+            (Role::Link, Some("Docs")),
+            (Role::Label, Some("Read ")),
+            (Role::Link, Some("Guide")),
+            (Role::Label, Some("Body")),
+            (Role::Link, Some("More")),
+            (Role::Label, Some("Saved")),
+            (Role::Button, Some("Undo")),
+        ]
+    );
 }
