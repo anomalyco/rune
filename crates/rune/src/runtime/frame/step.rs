@@ -472,8 +472,7 @@ impl RuntimeCore {
             {
                 let _motion = StageGuard::enter(FrameStage::Motion);
                 self.motion.capture_flights(
-                    &self.tree.nodes,
-                    &self.tree.tables,
+                    &self.tree,
                     &mut self.paint,
                     &mut self.text,
                     self.env.scale,

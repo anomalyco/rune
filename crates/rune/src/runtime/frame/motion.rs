@@ -615,8 +615,7 @@ impl RuntimeCore {
                 .set_state_unchanged(!self.commit.dirty && self.commit.commits > 0);
             let tracing = self.tracing();
             self.motion.capture_flights(
-                &self.tree.nodes,
-                &self.tree.tables,
+                &self.tree,
                 &mut self.paint,
                 &mut self.text,
                 self.env.scale,
