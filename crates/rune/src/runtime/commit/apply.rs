@@ -330,10 +330,13 @@ impl RuntimeCore {
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 // An instant entrance can still need a frame spring to follow a moving sibling.
                 let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && nodes[i].in_flow();
-                if !join_edge && !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
+                if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
                 {
                     apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
+                    if join_edge {
+                        scan::join_reflow_edge(&nodes, i, &mut self.scene);
+                    }
                     if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
                     continue;
                 }
