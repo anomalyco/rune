@@ -4,6 +4,7 @@
 //! - Dual delta magic `OCPTCH01` (`ocpatch-v1`) & `RNPATCH1` (`rnpatch-v1`) compatibility.
 //! - `beta` build-channel vs `dev` feed-channel split + `rune-update-probe` self-stamping check.
 
+#![cfg(feature = "in-app")]
 #![forbid(unsafe_code)]
 
 mod support;
@@ -34,17 +35,44 @@ fn frozen_v1_windows_apply_argv_roundtrip_and_unknown_skip() {
         rest: vec![OsString::from("--profile"), OsString::from("work")],
     };
 
+    // Verbatim frozen v1 Windows CLI argv vector (features/updater/src/windows.rs:477-498).
+    let sha = "a".repeat(64);
+    let frozen_v1: Vec<OsString> = [
+        "--apply-update",
+        "--wait",
+        "4242",
+        "--root",
+        "C:\\Users\\demo\\AppData\\Local\\OpenCode",
+        "--staged",
+        "C:\\Users\\demo\\AppData\\Local\\OpenCode\\updates\\ready-1",
+        "--exe",
+        "opencode-desktop.exe",
+        "--version",
+        "1.2.3-beta.4",
+        "--sha256",
+        sha.as_str(),
+        "--updates",
+        "C:\\Users\\demo\\AppData\\Local\\OpenCode\\updates",
+        "--cwd",
+        "C:\\Users\\demo",
+        "--relaunch",
+        "--",
+        "--profile",
+        "work",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
     let argv = build_windows_apply_argv(&args);
-    // R-02 / R-03: argv[0] (process argv[1]) MUST be `--apply-update` and `--staged <dir>` MUST
-    // appear adjacent before `--`.
-    assert_eq!(argv[0], "--apply-update");
+    assert_eq!(argv, frozen_v1);
     let dash_pos = argv.iter().position(|a| a == "--").expect("separator");
     let staged_pos = argv[..dash_pos]
         .iter()
         .position(|a| a == "--staged")
         .expect("--staged before --");
     assert_eq!(argv[staged_pos + 1], args.staged.as_os_str());
-    assert_eq!(parse_windows_apply_argv(&argv), Some(args.clone()));
+    assert_eq!(parse_windows_apply_argv(&frozen_v1), Some(args.clone()));
 
     // Forward-compat R-02: unknown `--flag` and `--key val` before `--` are skipped cleanly.
     let mut with_future = argv[..dash_pos].to_vec();
@@ -70,9 +98,39 @@ fn frozen_v1_macos_apply_argv_roundtrip_and_unknown_skip() {
         no_activate: true,
         rest: vec![OsString::from("--dirs-root"), OsString::from("/tmp/x")],
     };
+    // Verbatim frozen v1 macOS CLI argv vector (features/updater/src/mac.rs:240-264).
+    let sha = "b".repeat(64);
+    let frozen_v1: Vec<OsString> = [
+        "--apply-update",
+        "--wait",
+        "9001",
+        "--dest",
+        "/Applications/OpenCode.app",
+        "--staged",
+        "/Users/demo/Library/Caches/updates/ready-1/OpenCode.app",
+        "--ready-dir",
+        "/Users/demo/Library/Caches/updates/ready-1",
+        "--exe-rel",
+        "Contents/MacOS/opencode-desktop",
+        "--version",
+        "2.0.0-dev.12",
+        "--sha256",
+        sha.as_str(),
+        "--updates",
+        "/Users/demo/Library/Caches/updates",
+        "--relaunch",
+        "--no-activate",
+        "--",
+        "--dirs-root",
+        "/tmp/x",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
     let argv = build_macos_apply_argv(&args);
-    assert_eq!(argv[0], "--apply-update");
-    assert_eq!(parse_macos_apply_argv(&argv), Some(args.clone()));
+    assert_eq!(argv, frozen_v1);
+    assert_eq!(parse_macos_apply_argv(&frozen_v1), Some(args.clone()));
 
     let dash_pos = argv.iter().position(|a| a == "--").expect("separator");
     let mut with_future = argv[..dash_pos].to_vec();
@@ -106,9 +164,55 @@ fn frozen_v1_linux_apply_argv_roundtrip_and_unknown_skip() {
         bin_name: "opencode-desktop".to_owned(),
         rest: vec![OsString::from("--open"), OsString::from("/tmp/proj")],
     };
+    // Verbatim frozen v1 Linux CLI argv vector (features/updater/src/linux/handoff/spawn.rs:644-668).
+    let sha = "c".repeat(64);
+    let frozen_v1: Vec<OsString> = [
+        "--apply-update",
+        "--wait",
+        "777",
+        "--dest",
+        "/home/demo/.local/bin/OpenCode.AppImage",
+        "--ready-dir",
+        "/home/demo/.local/bin/.opencode.updates-1000/ready-1",
+        "--staged-name",
+        "OpenCode.AppImage",
+        "--parent-dev",
+        "2049",
+        "--parent-ino",
+        "12345",
+        "--staged-dev",
+        "2049",
+        "--staged-ino",
+        "67890",
+        "--staged-size",
+        "88000000",
+        "--staged-ctime",
+        "1734000000",
+        "--version",
+        "1.9.0",
+        "--sha256",
+        sha.as_str(),
+        "--updates",
+        "/home/demo/.local/share/opencode/updates",
+        "--cwd",
+        "/home/demo",
+        "--relaunch",
+        "--ctrl-fd",
+        "5",
+        "--unpacked",
+        "--bin-name",
+        "opencode-desktop",
+        "--",
+        "--open",
+        "/tmp/proj",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
     let argv = build_linux_apply_argv(&args);
-    assert_eq!(argv[0], "--apply-update");
-    assert_eq!(parse_linux_apply_argv(&argv), Some(args.clone()));
+    assert_eq!(argv, frozen_v1);
+    assert_eq!(parse_linux_apply_argv(&frozen_v1), Some(args.clone()));
 
     let dash_pos = argv.iter().position(|a| a == "--").expect("separator");
     let mut with_future = argv[..dash_pos].to_vec();

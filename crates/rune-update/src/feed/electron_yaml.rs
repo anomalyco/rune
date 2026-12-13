@@ -443,6 +443,9 @@ fn select_file_entry(
         });
     }
 
+    // Strictly exclude artifacts tagged for an incompatible CPU architecture while retaining
+    // exact-arch, universal, and arch-neutral artifacts.
+    candidates.retain(|entry| is_arch_compatible(&entry.url, arch));
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -477,27 +480,35 @@ fn select_file_entry(
                 }
             }
         }
-        let has_arm = lower.contains("arm64") || lower.contains("aarch64");
-        let has_x64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64");
+        let (has_arm, has_x64, has_universal) = arch_markers(&lower);
         match arch {
-            TargetArch::Aarch64 => {
-                if has_arm {
-                    s += 20;
-                } else if has_x64 {
-                    s -= 20;
-                }
-            }
-            TargetArch::X86_64 => {
-                if has_x64 {
-                    s += 20;
-                } else if has_arm {
-                    s -= 20;
-                }
-            }
+            TargetArch::Aarch64 if has_arm => s += 20,
+            TargetArch::X86_64 if has_x64 => s += 20,
+            _ if has_universal => s += 10,
+            _ => {}
         }
         s
     };
 
     candidates.sort_by_key(|c| std::cmp::Reverse(score(c)));
     Ok(candidates.into_iter().next())
+}
+
+fn arch_markers(lower: &str) -> (bool, bool, bool) {
+    let has_arm = lower.contains("arm64") || lower.contains("aarch64");
+    let has_x64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64");
+    let has_universal = lower.contains("universal");
+    (has_arm, has_x64, has_universal)
+}
+
+fn is_arch_compatible(url: &str, arch: TargetArch) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let (has_arm, has_x64, has_universal) = arch_markers(&lower);
+    if has_universal {
+        return true;
+    }
+    match arch {
+        TargetArch::X86_64 => !(has_arm && !has_x64),
+        TargetArch::Aarch64 => !(has_x64 && !has_arm),
+    }
 }

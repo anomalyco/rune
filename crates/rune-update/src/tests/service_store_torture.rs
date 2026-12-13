@@ -108,7 +108,16 @@ fn updater_service_ask_quit_consent_handoff_vs_install_on_quit() {
         svc.take_answer(check_ticket),
         Some(Answer::Checked(View::Ready("2.0.0".to_owned())))
     );
-    assert_eq!(store.read_ready().as_deref(), Some("2.0.0"));
+    // Persistence is queued asynchronously on the worker thread (never blocking poll()).
+    let mut persisted = None;
+    for _ in 0..200 {
+        persisted = store.read_ready();
+        if persisted.as_deref() == Some("2.0.0") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(persisted.as_deref(), Some("2.0.0"));
     assert!(svc.installs_on_quit());
     assert!(!svc.handoff_quit());
 
@@ -177,4 +186,37 @@ fn updater_service_ask_quit_consent_handoff_vs_install_on_quit() {
         *hooks2_kinds.lock().unwrap(),
         vec![HandoffKind::InstallOnQuit]
     );
+}
+
+#[test]
+fn auto_install_on_ready_prompts_quit_consent_at_most_once_per_version() {
+    let mut cfg = UpdaterConfig::new("demo", "1.0.0");
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+    cfg.auto_install_on_ready = true;
+
+    let plat = Arc::new(StubPlatform {
+        installed_on_quit: Arc::new(AtomicBool::new(false)),
+        relaunch_called: Arc::new(AtomicBool::new(false)),
+    });
+    let mut svc = UpdaterService::start(&cfg, Box::new(move || Some(plat)), None, None, None, None);
+
+    poll_until(&mut svc, |s| s.snapshot().state == View::Idle);
+    let _ = svc.check();
+    // Auto-install triggers AskQuit once when Ready("2.0.0") lands.
+    poll_until(&mut svc, |s| s.pending_quit_consent().is_some());
+    let attempt = svc.pending_quit_consent().expect("first AskQuit attempt");
+
+    // User cancels -> returns to Ready("2.0.0") and subsequent polls MUST NOT re-prompt.
+    svc.cancel_quit(attempt);
+    assert_eq!(svc.snapshot().state, View::Ready("2.0.0".to_owned()));
+    assert_eq!(svc.pending_quit_consent(), None);
+    for _ in 0..10 {
+        svc.poll();
+        assert_eq!(
+            svc.pending_quit_consent(),
+            None,
+            "auto_install_on_ready must not re-prompt after user cancels"
+        );
+    }
 }

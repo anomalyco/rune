@@ -24,6 +24,8 @@ pub(super) enum Job {
     Stage(Attempt),
     Install(Attempt),
     External(Attempt, String),
+    PersistReady(String),
+    PersistClear,
 }
 
 pub(super) enum Message {
@@ -199,6 +201,18 @@ impl Worker {
                 } else {
                     ControlFlow::Break(())
                 }
+            }
+            Job::PersistReady(version) => {
+                if let Err(err) = self.store.write_ready(&version) {
+                    eprintln!("updater: failed to persist ready version: {err}");
+                }
+                ControlFlow::Continue(())
+            }
+            Job::PersistClear => {
+                if let Err(err) = self.store.clear_ready() {
+                    eprintln!("updater: failed to clear persisted ready version: {err}");
+                }
+                ControlFlow::Continue(())
             }
         }
     }

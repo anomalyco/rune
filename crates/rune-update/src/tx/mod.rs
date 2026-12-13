@@ -1,7 +1,7 @@
 //! Transactional bundle replacement skeleton (`BundleTx`) and persistent install locking
 //! (`InstallLock`) shared between in-app updates and `rune bundle --install`.
 
-#![forbid(unsafe_code)]
+// Workspace lints deny unsafe_code here; narrow OS lock FFI lives in `lock.rs`.
 
 use std::path::{Path, PathBuf};
 

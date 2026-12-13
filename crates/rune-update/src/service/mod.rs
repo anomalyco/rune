@@ -92,7 +92,6 @@ pub struct UpdaterService {
     progress_revision: u64,
     apply_error: Option<String>,
     platform: OnceCell<Arc<dyn Platform>>,
-    store: Arc<dyn UpdateStore>,
     hooks: Arc<dyn UpdateHooks>,
     quit_requester: Option<QuitRequester>,
     pending_quit_attempt: Option<Attempt>,
@@ -109,6 +108,7 @@ pub struct UpdaterService {
     build_channel: BuildChannel,
     auto_check_enabled: bool,
     auto_install_on_ready: bool,
+    auto_install_attempted_version: Option<String>,
     install_on_quit_opt_in: bool,
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
@@ -173,7 +173,6 @@ impl UpdaterService {
             progress_revision: 0,
             apply_error: None,
             platform: OnceCell::new(),
-            store,
             hooks,
             quit_requester,
             pending_quit_attempt: None,
@@ -190,6 +189,7 @@ impl UpdaterService {
             build_channel: config.build_channel,
             auto_check_enabled: config.auto_check,
             auto_install_on_ready: config.auto_install_on_ready,
+            auto_install_attempted_version: None,
             install_on_quit_opt_in: config.install_on_quit,
             auto_check: AutoCheckState::default(),
             stage_backoff: StageBackoff::Ready,
@@ -403,8 +403,10 @@ impl UpdaterService {
             }
         }
         if (self.auto_install_on_ready || self.platform.get().is_some_and(|p| p.auto_install()))
-            && matches!(self.snapshot.state, View::Ready(_))
+            && let View::Ready(ref ver) = self.snapshot.state
+            && self.auto_install_attempted_version.as_deref() != Some(ver.as_str())
         {
+            self.auto_install_attempted_version = Some(ver.clone());
             let t = self.ticket();
             self.own.insert(t);
             self.dispatch(Event::InstallRequested(t));
@@ -582,10 +584,10 @@ impl UpdaterService {
             Effect::External(a, url) => self.send(Job::External(a, url)),
             Effect::Cancel(_) | Effect::Log(_, _) => {}
             Effect::PersistSet(version) => {
-                self.store.write_ready(&version).ok();
+                self.send(Job::PersistReady(version));
             }
             Effect::PersistClear => {
-                self.store.clear_ready().ok();
+                self.send(Job::PersistClear);
             }
             Effect::ResolveChecks(tickets, view) => {
                 self.answer(tickets, |_| Answer::Checked(view.clone()));
@@ -626,6 +628,7 @@ impl UpdaterService {
                 Job::Stage(a) => Event::StageFailed(a, reason),
                 Job::Install(a) => Event::RestartFailed(a, reason),
                 Job::External(a, _) => Event::ExternalFailed(a, reason),
+                Job::PersistReady(_) | Job::PersistClear => return,
             };
             self.dispatch(event);
         }

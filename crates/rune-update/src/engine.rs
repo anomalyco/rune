@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::config::UpdaterConfig;
 use crate::feed::{CheckCtx, Feed, FeedCandidate, FeedOutcome, ManifestCache};
 use crate::model::{DeltaPatch, Payload, StagePhase, TargetPlatform, UpdateError};
-use crate::store::UpdateStore;
+use crate::store::{StoreData, UpdateStore};
 use crate::transport::{HttpRequest, Transport, copy_verified};
 use crate::trust::{PatchSigningMeta, TargetSigningMeta};
 
@@ -47,6 +47,20 @@ impl UpdateEngine {
         &self.cache
     }
 
+    /// Returns the installation's persisted rollout bucket (`0..100`), deriving and persisting a
+    /// uniform bucket on first run so fresh installs never default to `0` (100% canary enrollment).
+    fn get_or_init_rollout_bucket(&self, store_data: &mut StoreData) -> u8 {
+        if let Some(bucket) = store_data.rollout_bucket
+            && bucket < 100
+        {
+            return bucket;
+        }
+        let bucket = derive_rollout_bucket(&self.config.app_slug, &self.config.bundle_id);
+        store_data.rollout_bucket = Some(bucket);
+        self.store.save(store_data).ok();
+        bucket
+    }
+
     /// Queries the configured [`Feed`] and validates any returned payload against
     /// [`crate::trust::TrustPolicy`] (Ed25519 signatures + monotonic `sequence`).
     pub fn check_feed(
@@ -54,8 +68,8 @@ impl UpdateEngine {
         platform: TargetPlatform,
         preferred_targets: &[&str],
     ) -> Result<FeedOutcome, UpdateError> {
-        let store_data = self.store.load().unwrap_or_default();
-        let rollout_bucket = store_data.rollout_bucket.unwrap_or(0);
+        let mut store_data = self.store.load().unwrap_or_default();
+        let rollout_bucket = self.get_or_init_rollout_bucket(&mut store_data);
         let installed_sha256 = store_data
             .installed_release
             .as_ref()
@@ -195,5 +209,54 @@ impl UpdateEngine {
                 Err(err)
             }
         }
+    }
+}
+
+/// Derives a uniform rollout bucket in `0..100` from wall-clock nanos, process ID, an atomic
+/// monotonic salt, stack address, and app identity.
+fn derive_rollout_bucket(app_slug: &str, bundle_id: &str) -> u8 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SALT: AtomicU64 = AtomicU64::new(0);
+    let salt = SALT.fetch_add(1, Ordering::Relaxed);
+    let nanos = rune_core::time::system_now()
+        .duration_since(rune_core::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let pid = std::process::id();
+    let stack_anchor = std::ptr::from_ref(&salt) as usize as u64;
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        h.update(nanos.to_le_bytes());
+        h.update(pid.to_le_bytes());
+        h.update(salt.to_le_bytes());
+        h.update(stack_anchor.to_le_bytes());
+        h.update(app_slug.as_bytes());
+        h.update(b"\0");
+        h.update(bundle_id.as_bytes());
+        let digest = h.finalize();
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&digest[..8]);
+        (u64::from_le_bytes(word) % 100) as u8
+    }
+
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut hash, &nanos.to_le_bytes());
+        mix(&mut hash, &pid.to_le_bytes());
+        mix(&mut hash, &salt.to_le_bytes());
+        mix(&mut hash, &stack_anchor.to_le_bytes());
+        mix(&mut hash, app_slug.as_bytes());
+        mix(&mut hash, bundle_id.as_bytes());
+        (hash % 100) as u8
     }
 }

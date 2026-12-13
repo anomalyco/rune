@@ -224,11 +224,11 @@ pub fn build_linux_apply_argv(a: &LinuxApplyArgs) -> Vec<OsString> {
         a.updates.clone().into_os_string(),
         OsString::from("--cwd"),
         a.cwd.clone().into_os_string(),
-        OsString::from("--ctrl-fd"),
-        OsString::from(a.ctrl_fd.to_string()),
     ];
     if a.relaunch {
         out.push(OsString::from("--relaunch"));
+        out.push(OsString::from("--ctrl-fd"));
+        out.push(OsString::from(a.ctrl_fd.to_string()));
     }
     if a.extract_and_run {
         out.push(OsString::from("--extract-and-run"));

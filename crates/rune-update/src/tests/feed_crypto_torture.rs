@@ -605,6 +605,69 @@ fn electron_yaml_end_to_end_sha512_and_adversarial_bombs() {
         )
         .is_err()
     );
+    // Strict architecture exclusion: arm64-only YAML MUST return NoTarget on x86_64,
+    // and x64-only YAML MUST return NoTarget on aarch64; universal works on both.
+    let arm_only_yml = format!(
+        "version: 2.3.0\nfiles:\n  - url: App-2.3.0-arm64.zip\n    sha512: {sha512_b64}\n    size: 10\n"
+    );
+    assert_eq!(
+        feed.parse_and_select(
+            &arm_only_yml,
+            &srv.url("/releases/latest-mac.yml"),
+            &CheckCtx {
+                platform: TargetPlatform {
+                    os: TargetOs::Macos,
+                    arch: TargetArch::X86_64,
+                    install: InstallKind::MacosApp,
+                },
+                ..ctx_ok
+            },
+            false
+        )
+        .unwrap(),
+        FeedOutcome::NoTarget
+    );
+    let x64_only_yml = format!(
+        "version: 2.3.0\nfiles:\n  - url: App-2.3.0-x86_64.AppImage\n    sha512: {sha512_b64}\n    size: 10\n"
+    );
+    assert_eq!(
+        feed.parse_and_select(
+            &x64_only_yml,
+            &srv.url("/releases/latest-linux.yml"),
+            &CheckCtx {
+                platform: TargetPlatform {
+                    os: TargetOs::Linux,
+                    arch: TargetArch::Aarch64,
+                    install: InstallKind::Linux(LinuxPkgKind::AppImage),
+                },
+                ..ctx_ok
+            },
+            false
+        )
+        .unwrap(),
+        FeedOutcome::NoTarget
+    );
+    let universal_yml = format!(
+        "version: 2.3.0\nfiles:\n  - url: App-2.3.0-universal.zip\n    sha512: {sha512_b64}\n    size: 10\n"
+    );
+    assert!(matches!(
+        feed.parse_and_select(
+            &universal_yml,
+            &srv.url("/releases/latest-mac.yml"),
+            &CheckCtx {
+                platform: TargetPlatform {
+                    os: TargetOs::Macos,
+                    arch: TargetArch::Aarch64,
+                    install: InstallKind::MacosApp,
+                },
+                ..ctx_ok
+            },
+            false
+        )
+        .unwrap(),
+        FeedOutcome::Available(_)
+    ));
+
     let oversized_yaml = format!("version: 2.3.0\n# {}\n", "x".repeat(MAX_MANIFEST_BYTES));
     assert!(
         feed.parse_and_select(
@@ -748,4 +811,41 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
     tx.acquire_lock(false).expect("re-acquire via BundleTx");
     assert_eq!(tx.state(), TxState::Locked);
     std::fs::remove_dir_all(&dir).ok();
+
+    // Fresh installs must derive and persist a stable rollout bucket in 0..100 (never hardcoded 0).
+    let mut seen_buckets = std::collections::HashSet::new();
+    for i in 0..24 {
+        let fresh_store = Arc::new(MemoryUpdateStore::default());
+        let mut cfg = UpdaterConfig::new(format!("demo-{i}"), "1.0.0");
+        cfg.trust.signature_mode = SignatureMode::Disabled;
+        let engine = UpdateEngine::new(
+            cfg,
+            Arc::new(AnomalyFeed::new(
+                srv.url("/release"),
+                "opencode",
+                "desktop-rune",
+                "dev",
+            )),
+            Arc::new(UreqTransport::new()),
+            fresh_store.clone(),
+        );
+        let _ = engine.check_feed(linux_platform(), &[]).unwrap();
+        let first = fresh_store
+            .load()
+            .unwrap()
+            .rollout_bucket
+            .expect("rollout bucket must be persisted on first check");
+        assert!(first < 100);
+        let _ = engine.check_feed(linux_platform(), &[]).unwrap();
+        assert_eq!(
+            fresh_store.load().unwrap().rollout_bucket,
+            Some(first),
+            "persisted rollout bucket must remain stable across checks"
+        );
+        seen_buckets.insert(first);
+    }
+    assert!(
+        seen_buckets.len() > 1,
+        "fresh installs must not all enroll into bucket 0"
+    );
 }

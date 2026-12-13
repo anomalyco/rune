@@ -4,8 +4,6 @@
 //! The lock file is **never unlinked** on drop: unlinking an advisory `flock` file would let a
 //! second process create and lock a different inode while the first holder still owns the old one.
 
-#![cfg_attr(any(target_os = "macos", windows), allow(unsafe_code))]
-
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -103,6 +101,7 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -149,6 +148,7 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;

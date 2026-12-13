@@ -52,6 +52,19 @@ pub fn stamp_probe_binary(
         perms.set_mode(0o755);
         std::fs::set_permissions(dest_bin, perms)?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(dest_bin)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "codesign ad-hoc re-sign failed for {} with status {status}",
+                dest_bin.display()
+            )));
+        }
+    }
     Ok(dest_bin.to_path_buf())
 }
 
