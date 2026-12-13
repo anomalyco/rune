@@ -41,7 +41,28 @@ impl InlineMarks {
         }
     }
 
-    pub(super) fn open(&mut self, tag: &str, attrs: &str, pos: usize, in_pre: usize) -> TagMarks {
+    pub(super) fn has_active_pill(&self) -> bool {
+        self.active.iter().any(|a| a.mark.is_pill())
+    }
+
+    pub(super) fn push_pill(&mut self, start: usize, end: usize, id: String) {
+        if start < end {
+            self.ranges.push(MarkRange {
+                start,
+                end,
+                mark: Mark::Pill(id),
+            });
+        }
+    }
+
+    pub(super) fn open(
+        &mut self,
+        tag: &str,
+        attrs: &str,
+        pos: usize,
+        in_pre: usize,
+        keep_data_pills: bool,
+    ) -> TagMarks {
         let mut to_add = Vec::new();
         let mut to_suppress = Vec::new();
         match tag {
@@ -58,7 +79,9 @@ impl InlineMarks {
                 }
             }
             "span" => {
-                if let Some(id) = extract_attr(attrs, "data-pill") {
+                if keep_data_pills
+                    && let Some(id) = extract_attr(attrs, "data-pill")
+                {
                     to_add.push(Mark::Pill(id));
                 }
             }

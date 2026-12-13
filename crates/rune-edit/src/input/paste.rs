@@ -21,23 +21,84 @@ impl TextEdit {
     /// its app's own copies, and an app's paste hook can with
     /// [`paste_html_with_pills`](Self::paste_html_with_pills).
     pub fn paste_html(&mut self, html_str: &str, plain: &str) -> EditOutcome {
-        self.paste_rich(html_str, plain, false)
+        self.paste_rich(html_str, plain, false, None)
     }
 
     /// [`paste_html`](Self::paste_html), keeping the HTML's [`Mark::Pill`]s.
     pub fn paste_html_with_pills(&mut self, html_str: &str, plain: &str) -> EditOutcome {
-        self.paste_rich(html_str, plain, true)
+        self.paste_rich(html_str, plain, true, None)
     }
 
-    fn paste_rich(&mut self, html_str: &str, plain: &str, pills: bool) -> EditOutcome {
+    /// Like [`paste_html`](Self::paste_html), mapping each `<img src="..." alt="...">` element to
+    /// a [`Mark::Pill`] via `import_image`. External `<span data-pill>` elements are still
+    /// stripped; use [`paste_html_with`](Self::paste_html_with) with
+    /// [`HtmlOptions::keep_pills(true)`](HtmlOptions::keep_pills) to keep both.
+    #[inline]
+    pub fn paste_html_with_images<F>(
+        &mut self,
+        html_str: &str,
+        plain: &str,
+        mut import_image: F,
+    ) -> EditOutcome
+    where
+        F: FnMut(&str, Option<&str>) -> Option<HtmlPill>,
+    {
+        self.paste_rich(html_str, plain, false, Some(&mut import_image))
+    }
+
+    /// Like [`paste_html`](Self::paste_html), configured by [`HtmlOptions`] (`<span data-pill>`
+    /// handling and `<img>` import).
+    #[inline]
+    pub fn paste_html_with<I, E>(
+        &mut self,
+        html_str: &str,
+        plain: &str,
+        mut options: HtmlOptions<I, E>,
+    ) -> EditOutcome
+    where
+        I: FnMut(&str, Option<&str>) -> Option<HtmlPill>,
+    {
+        let keep_data_pills = options.keep_pills.unwrap_or(false);
+        let import = options
+            .import_image
+            .as_mut()
+            .map(|f| f as &mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>);
+        self.paste_rich(html_str, plain, keep_data_pills, import)
+    }
+
+    fn paste_plain_fallback(&mut self, html_str: &str, plain: &str) -> EditOutcome {
+        if !plain.is_empty() {
+            return self.paste(plain);
+        }
+        let parsed = html::parse_html_with(html_str, false, None);
+        self.paste(&parsed.text)
+    }
+
+    fn paste_rich(
+        &mut self,
+        html_str: &str,
+        plain: &str,
+        keep_data_pills: bool,
+        import_image: Option<&mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>>,
+    ) -> EditOutcome {
         // A field with a limit takes the plain text, cut to fit (`replace`).
         if self.secure || html_str.trim().is_empty() || self.active_budget(EditOrigin::User).is_some() {
             return self.paste(plain);
         }
-        let mut frag = html::parse_html(html_str).rich();
-        if !pills {
-            frag.marks.retain(|m| !m.mark.is_pill());
+        // Reject plain fields and code-block targets BEFORE calling `parse_html_with` so stateful
+        // `import_image` callbacks only run when pills will actually be spliced into `self`.
+        if !self.rich {
+            return self.paste_plain_fallback(html_str, plain);
         }
+        self.sync_invariants();
+        // A code block takes the plain text, whose whitespace HTML would have collapsed.
+        if !self.is_single_line() {
+            let (a, _) = self.range();
+            if !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(a)) == Block::Code {
+                return self.paste_plain_fallback(html_str, plain);
+            }
+        }
+        let frag = html::parse_html_with(html_str, keep_data_pills, import_image).rich();
         // HTML with no formatting this field keeps (such as layout-only markup, or a code
         // editor's copy on a field that has not opted into colour) would collapse plain
         // whitespace for nothing.
@@ -46,18 +107,6 @@ impl TextEdit {
         let unformatted = frag.marks.is_empty() && frag.blocks.is_empty();
         if !plain.is_empty() && ((frag.text.is_empty() && !has_rule) || unformatted) {
             return self.paste(plain);
-        }
-        let fallback = if plain.is_empty() { frag.text.as_str() } else { plain };
-        if !self.rich {
-            return self.paste(fallback);
-        }
-        self.sync_invariants();
-        // A code block takes the plain text, whose whitespace HTML would have collapsed.
-        if !self.is_single_line() {
-            let (a, _) = self.range();
-            if !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(a)) == Block::Code {
-                return self.paste(fallback);
-            }
         }
         // The paste replaces one range at the primary caret: extra carets would be left
         // pointing at text it never went into.
