@@ -106,6 +106,14 @@ pub fn sweep(
                 plain::retire_retrying(&entry.path(), None).ok();
                 continue;
             }
+            if name
+                .strip_prefix("ready-")
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|pid| pid != 0 && pid != self_pid && bundle::process_gone(pid))
+            {
+                plain::retire_retrying(&entry.path(), None).ok();
+                continue;
+            }
             for (idx, prefix) in prefixes.iter().enumerate() {
                 let Some(rest) = strip_prefix_ci(&name, prefix) else {
                     continue;

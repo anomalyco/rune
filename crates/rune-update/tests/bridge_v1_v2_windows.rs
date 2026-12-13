@@ -11,7 +11,7 @@
 //! 5. `beta` `build_channel` `--version` banner verification and dual-channel `install.json`.
 
 #![cfg(all(windows, feature = "in-app"))]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod support;
 
@@ -303,18 +303,7 @@ fn beta_build_channel_version_banner_and_install_json_dual_channel_proof() {
     std::fs::create_dir_all(&root).unwrap();
     let exe = root.join("opencode-desktop.exe");
 
-    support::probe_builder::stamp_probe_binary(
-        Path::new(env!("CARGO_BIN_EXE_rune-update-probe")),
-        &exe,
-        &support::probe_builder::ProbeSpec {
-            app: "opencode-rune",
-            version: "1.5.0-beta.3",
-            channel: "beta",
-            mode: "happy",
-            extra_u64: 0,
-        },
-    )
-    .expect("stamp beta probe");
+    stamp_probe(&exe, "opencode-rune", "1.5.0-beta.3", "beta", "happy");
 
     // R-17: `--version` verifies `build_channel` (`beta`), NEVER `feed_channel` (`dev`).
     rune_update::windows::verify_version_banner(
@@ -358,31 +347,14 @@ fn beta_build_channel_version_banner_and_install_json_dual_channel_proof() {
             "feed_channel='dev' must validate"
         );
 
-        let beta_json = serde_json::json!({
-            "app": "opencode",
-            "artifact": "desktop-rune",
-            "channel": "beta",
-            "method": "direct",
-            "root": root.to_string_lossy(),
-        });
-        std::fs::write(root.join(RECEIPT), beta_json.to_string()).unwrap();
-        assert!(
-            has_receipt(&spec, &root),
-            "build_channel='beta' must validate"
-        );
-
-        let stable_json = serde_json::json!({
-            "app": "opencode",
-            "artifact": "desktop-rune",
-            "channel": "stable",
-            "method": "direct",
-            "root": root.to_string_lossy(),
-        });
-        std::fs::write(root.join(RECEIPT), stable_json.to_string()).unwrap();
-        assert!(
-            !has_receipt(&spec, &root),
-            "unrelated channel='stable' must fail"
-        );
+        for (ch, want) in [("beta", true), ("stable", false)] {
+            let j = serde_json::json!({
+                "app": "opencode", "artifact": "desktop-rune", "channel": ch,
+                "method": "direct", "root": root.to_string_lossy(),
+            });
+            std::fs::write(root.join(RECEIPT), j.to_string()).unwrap();
+            assert_eq!(has_receipt(&spec, &root), want, "channel={ch}");
+        }
     }
 
     std::fs::remove_dir_all(&sandbox).ok();
@@ -408,4 +380,612 @@ fn patch_utf16_slot(image: &mut [u8], needle: &str, replacement: &str, slot_unit
             break;
         }
     }
+}
+
+#[cfg(feature = "test-hooks")]
+fn stamp_probe(dst: &Path, app: &str, ver: &str, ch: &str, mode: &str) {
+    let spec = support::probe_builder::ProbeSpec {
+        app,
+        version: ver,
+        channel: ch,
+        mode,
+        extra_u64: 0,
+    };
+    support::probe_builder::stamp_probe_binary(
+        Path::new(env!("CARGO_BIN_EXE_rune-update-probe")),
+        dst,
+        &spec,
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::too_many_arguments)]
+fn mk_apply(
+    root: &Path,
+    staged: &Path,
+    exe: &str,
+    version: &str,
+    sha: &str,
+    updates: &Path,
+    cwd: &Path,
+    relaunch: bool,
+    rest: Vec<OsString>,
+) -> WindowsApplyArgs {
+    WindowsApplyArgs {
+        wait: 0,
+        root: root.to_path_buf(),
+        staged: staged.to_path_buf(),
+        exe: exe.to_owned(),
+        version: version.to_owned(),
+        sha256: sha.to_owned(),
+        updates: updates.to_path_buf(),
+        cwd: cwd.to_path_buf(),
+        relaunch,
+        rest,
+    }
+}
+
+#[cfg(all(feature = "test-hooks", feature = "packaging"))]
+#[test]
+fn windows_platform_relaunches_false_external_setup_url_no_target_and_streaming_stage() {
+    use rune_update::{
+        config::UpdaterConfig,
+        feed::AnomalyFeed,
+        hooks::UpdateHooks,
+        machine::Target,
+        platform::{Platform, StageStep},
+        transport::{HttpRequest, HttpResponse, Transport, TransportError},
+        trust::{SignatureMode, TrustPolicy, WindowsPublisherPolicy},
+        windows::{WindowsOptions, WindowsPlatform, bundle},
+    };
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    struct MapTransport {
+        routes: HashMap<String, Vec<u8>>,
+        hits: Mutex<Vec<String>>,
+    }
+    impl Transport for MapTransport {
+        fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.hits.lock().unwrap().push(req.url.clone());
+            let (status, body) = self
+                .routes
+                .get(&req.url)
+                .map_or((404, Vec::new()), |b| (200, b.clone()));
+            Ok(HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: Box::new(Cursor::new(body)),
+            })
+        }
+    }
+    struct PrefixHooks;
+    impl UpdateHooks for PrefixHooks {
+        fn format_error(&self, err: &str) -> String {
+            format!("HOOK[{err}]")
+        }
+    }
+
+    assert_eq!(
+        bundle::tar_exe_path_from(None),
+        PathBuf::from(r"C:\Windows\System32\tar.exe")
+    );
+    assert_eq!(
+        bundle::tar_exe_path_from(Some(std::ffi::OsStr::new(""))),
+        PathBuf::from(r"C:\Windows\System32\tar.exe")
+    );
+
+    let sb = support::unique_sandbox("bridge-win-plat");
+    let (root, updates, v2_src) = (sb.join("DemoApp"), sb.join("updates"), sb.join("v2-src"));
+    for d in [&root, &updates, &v2_src] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let exe = "demo-app.exe";
+    stamp_probe(&root.join(exe), "demo-app", "1.0.0", "dev", "happy");
+    stamp_probe(&v2_src.join(exe), "demo-app", "2.0.0", "beta", "happy");
+
+    // `allow_any_channel: true` accepts beta banner under Dev while `false` rejects.
+    rune_update::windows::verify_version_banner_with_options(
+        &v2_src.join(exe),
+        "demo-app",
+        "Demo App",
+        "2.0.0",
+        BuildChannel::Dev,
+        true,
+    )
+    .unwrap();
+    assert!(
+        rune_update::windows::verify_version_banner_with_options(
+            &v2_src.join(exe),
+            "demo-app",
+            "Demo App",
+            "2.0.0",
+            BuildChannel::Dev,
+            false
+        )
+        .is_err()
+    );
+
+    let archive = sb.join("v2.tar.zst");
+    rune_update::tar_zst::pack_dir(
+        &v2_src,
+        &archive,
+        &rune_update::tar_zst::PackOptions::default(),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&archive).unwrap();
+    let (arch_key, setup_slug) = if cfg!(target_arch = "aarch64") {
+        ("windows-arm64-zst", "windows-arm64-setup")
+    } else {
+        ("windows-x64-zst", "windows-x64-setup")
+    };
+    let sha = rune_update::packaging::manifest::sha256_checksum(&bytes).to_hex();
+    let p_url = "https://updates.example/demo/desktop/files/v2.tar.zst";
+    let m_url = "https://updates.example/demo/desktop/dev.json";
+    let manifest = serde_json::json!({
+        "schema": 1, "app": "demo", "artifact": "desktop", "channel": "dev", "sequence": 2,
+        "release": {
+            "version": "2.0.0", "rollout_percent": 100,
+            "targets": { arch_key: { "url": p_url, "size": bytes.len(), "sha256": sha } }
+        }
+    })
+    .to_string();
+    let empty_m = serde_json::json!({
+        "schema": 1, "app": "demo", "artifact": "desktop", "channel": "dev", "sequence": 2,
+        "release": { "version": "2.0.0", "rollout_percent": 100, "targets": {} }
+    })
+    .to_string();
+
+    let tr = Arc::new(MapTransport {
+        routes: HashMap::from([
+            (m_url.to_owned(), manifest.into_bytes()),
+            (p_url.to_owned(), bytes),
+        ]),
+        hits: Mutex::new(Vec::new()),
+    });
+    let feed = Arc::new(AnomalyFeed::new(
+        "https://updates.example",
+        "demo",
+        "desktop",
+        "dev",
+    ));
+    let mut cfg = UpdaterConfig::new("Demo App", "1.0.0");
+    cfg.app_slug = "demo-app".into();
+    cfg.feed_channel = "dev".into();
+    cfg.build_channel = BuildChannel::Dev;
+    cfg.updates_dir = Some(updates.clone());
+    cfg.prewarm = false;
+    cfg.trust = TrustPolicy {
+        signature_mode: SignatureMode::Disabled,
+        windows_publisher: WindowsPublisherPolicy::Disabled,
+        ..TrustPolicy::default()
+    };
+    let opts = WindowsOptions {
+        force_owned: true,
+        ..WindowsOptions::default()
+    };
+    let plat = WindowsPlatform::build(
+        &root.join(exe),
+        cfg.clone(),
+        feed.clone(),
+        tr.clone(),
+        Some(Arc::new(MemoryUpdateStore::default())),
+        Some(Arc::new(PrefixHooks)),
+        opts.clone(),
+    )
+    .unwrap();
+
+    // WIN-01: relaunches() MUST be false; check() returns Restart; fallback URL ends with `-setup`.
+    assert!(!plat.relaunches());
+    assert_eq!(plat.check().unwrap(), Some(Target::Restart("2.0.0".into())));
+    assert!(
+        plat.fallback_download_url()
+            .as_deref()
+            .is_some_and(|u| u.ends_with(setup_slug))
+    );
+
+    // Zero-temp streaming stage + in_mem reuse (0 extra requests on 2nd call).
+    let steps = Mutex::new(Vec::new());
+    plat.stage(&|s, _, _| steps.lock().unwrap().push(s))
+        .unwrap();
+    assert!(
+        steps
+            .lock()
+            .unwrap()
+            .contains(&StageStep::Downloading { delta: false })
+    );
+    assert!(steps.lock().unwrap().contains(&StageStep::Verifying));
+    assert!(std::fs::read_dir(&updates).unwrap().next().is_none());
+    let hits_1 = tr.hits.lock().unwrap().len();
+    plat.stage(&|_, _, _| {}).unwrap();
+    assert_eq!(tr.hits.lock().unwrap().len(), hits_1);
+
+    // hand_off_child returns Ok(None) when staged bundle is already installed at root.
+    let staged_dir = plat.staged_dir().unwrap();
+    let root_bak = sb.join("root-bak");
+    std::fs::rename(&root, &root_bak).unwrap();
+    std::fs::rename(&staged_dir, &root).unwrap();
+    assert!(plat.hand_off_child(true).unwrap().is_none());
+    assert!(plat.install().is_ok());
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::rename(&root_bak, &root).unwrap();
+
+    // Dual-write + hooks.format_error + `(os error N)` stripping.
+    receipt::record_apply_failure(&updates, "2.0.0", "Access is denied. (os error 5)");
+    assert!(
+        updates.join(APPLY_ERROR_FILE).is_file()
+            && updates.join(LEGACY_APPLY_FAILED_FILE).is_file()
+    );
+    let err = plat.take_last_error().unwrap();
+    assert!(
+        err.starts_with("HOOK[")
+            && err.contains("Access is denied.")
+            && !err.contains("os error 5")
+    );
+
+    // NoTarget returns Err (never Ok(None)).
+    let empty_tr = Arc::new(MapTransport {
+        routes: HashMap::from([(m_url.to_owned(), empty_m.into_bytes())]),
+        hits: Mutex::new(Vec::new()),
+    });
+    assert!(
+        WindowsPlatform::build(&root.join(exe), cfg, feed, empty_tr, None, None, opts)
+            .unwrap()
+            .check()
+            .is_err()
+    );
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn publish_failed_preserves_stage_and_crash_rollback_retires_discard_and_clears_receipt() {
+    use rune_update::fault::{FaultAction, FaultPlan, FaultSite, with_fault_plan};
+    use rune_update::windows::beside;
+    use rune_update::windows::supervisor::{
+        self, FAULT_WIN_PUBLISH_SHARING_VIOLATION, SupervisorConfig,
+    };
+    use std::sync::Arc;
+
+    let sb = support::unique_sandbox("bridge-win-stage-retain");
+    let (root, updates, exe) = (sb.join("StageApp"), sb.join("updates"), "stage-app.exe");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&updates).unwrap();
+    stamp_probe(&root.join(exe), "stage-app", "1.0.0", "dev", "happy");
+
+    // PublishFailed (ERROR_SHARING_VIOLATION) preserves healthy stage + dual-writes apply errors.
+    let healthy = beside(&root, "ready-healthy-v2");
+    std::fs::create_dir_all(&healthy).unwrap();
+    stamp_probe(&healthy.join(exe), "stage-app", "2.0.0", "dev", "happy");
+    let a1 = mk_apply(
+        &root,
+        &healthy,
+        exe,
+        "2.0.0",
+        &"a".repeat(64),
+        &updates,
+        &sb,
+        false,
+        vec![],
+    );
+    let plan = FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_PUBLISH_SHARING_VIOLATION.to_owned()),
+        FaultAction::Fail("ERROR_SHARING_VIOLATION".to_owned()),
+    );
+    assert_eq!(
+        with_fault_plan(plan, || supervisor::run_apply_args(
+            &a1,
+            &SupervisorConfig::default()
+        )),
+        1
+    );
+    assert!(healthy.join(exe).is_file());
+    assert!(
+        updates.join(APPLY_ERROR_FILE).is_file()
+            && updates.join(LEGACY_APPLY_FAILED_FILE).is_file()
+    );
+    receipt::clear_apply_failure(&updates);
+
+    // Post-swap crash retires crashed discard + clears stage-receipt.json & store receipt.
+    let sha_b = "b".repeat(64);
+    let crash_st = beside(&root, &format!("ready-{sha_b}-999-1"));
+    std::fs::create_dir_all(&crash_st).unwrap();
+    stamp_probe(
+        &crash_st.join(exe),
+        "stage-app",
+        "2.1.0",
+        "dev",
+        "crash_before_m",
+    );
+    let store = Arc::new(MemoryUpdateStore::default());
+    receipt::stage(&root, &crash_st, exe, None, "2.1.0", &sha_b, store.as_ref()).unwrap();
+    #[cfg(feature = "win-install")]
+    assert!(rune_update::win_install::read_stage_receipt(&root).is_some());
+
+    let a2 = mk_apply(
+        &root,
+        &crash_st,
+        exe,
+        "2.1.0",
+        &sha_b,
+        &updates,
+        &sb,
+        true,
+        vec![],
+    );
+    let cfg = SupervisorConfig {
+        store: Some(store.clone()),
+        ..SupervisorConfig::default()
+    };
+    assert_eq!(supervisor::run_apply_args(&a2, &cfg), 1);
+    assert!(
+        !crash_st.exists() && !beside(&root, &format!("failed-{}", std::process::id())).exists()
+    );
+    assert!(store.load().unwrap().staged_bundle.is_none());
+    #[cfg(feature = "win-install")]
+    assert!(rune_update::win_install::read_stage_receipt(&root).is_none());
+    assert!(updates.join(LEGACY_APPLY_FAILED_FILE).is_file());
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn v1_to_v2_thin_launcher_auto_infers_companion_dll_and_sweeps_superseded_and_ready_pid() {
+    use rune_update::windows::{beside, supervisor, sweep};
+
+    let sb = support::unique_sandbox("bridge-win-v1-thin");
+    let (root, updates, exe, dll) = (
+        sb.join("ThinV1"),
+        sb.join("updates"),
+        "thin-v1.exe",
+        "thin-v1.dll",
+    );
+    std::fs::create_dir_all(&updates).unwrap();
+    let make_thin = |dir: &Path, ver: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_rune-update-thin-probe"), dir.join(exe)).unwrap();
+        let mut raw = std::fs::read(env!("RUNE_UPDATE_PROBE_SHIM_DLL")).unwrap();
+        patch_utf16_slot(&mut raw, "0.0.1-probe-dll", ver, 32);
+        std::fs::write(dir.join(dll), raw).unwrap();
+    };
+    make_thin(&root, "1.0.0");
+    let sha_v2 = "c".repeat(64);
+    let staged_v2 = beside(&root, &format!("ready-{sha_v2}-1-1"));
+    make_thin(&staged_v2, "2.0.0");
+
+    let mut exited = std::process::Command::new(env!("CARGO_BIN_EXE_rune-update-probe"))
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_pid = exited.id();
+    assert!(exited.wait().unwrap().success());
+
+    let superseded = beside(&root, &format!("ready-{}-{dead_pid}-1", "d".repeat(64)));
+    make_thin(&superseded, "1.5.0");
+    let dead_ready = updates.join(format!("ready-{dead_pid}"));
+    std::fs::create_dir_all(&dead_ready).unwrap();
+
+    // `companion_dll: None` simulates v1 -> v2 without RUNE_UPDATE_COMPANION_DLL env var.
+    let args = mk_apply(
+        &root,
+        &staged_v2,
+        exe,
+        "2.0.0",
+        &sha_v2,
+        &updates,
+        &sb,
+        false,
+        vec![],
+    );
+    assert_eq!(
+        supervisor::run_apply_args(&args, &supervisor::SupervisorConfig::default()),
+        0
+    );
+    #[cfg(feature = "win-install")]
+    {
+        assert_eq!(
+            rune_update::win_install::bundle_version(&root, exe, Some(dll)).as_deref(),
+            Some("2.0.0")
+        );
+        assert!(!superseded.exists());
+    }
+    sweep::sweep(&root, &updates, "2.0.0", exe, Some(dll), &[], None, None);
+    assert!(!dead_ready.exists());
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+#[ignore = "subprocess helper for v2_supervisor_accepts_v1_child_visible_window_and_single_instance"]
+#[test]
+fn v1_sim_visible_window_child() {
+    #[allow(unsafe_code)]
+    fn show() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
+            PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WS_OVERLAPPEDWINDOW,
+            WS_VISIBLE,
+        };
+        let cls: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+        let ttl: Vec<u16> = "v1-sim".encode_utf16().chain([0]).collect();
+        // SAFETY: `"STATIC"` is a built-in Win32 class; pointers are NUL-terminated UTF-16.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                ttl.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                160,
+                90,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        if !hwnd.is_null() {
+            // SAFETY: `hwnd` is an owned window created on this thread above.
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let mut msg: MSG = core::mem::zeroed();
+                for _ in 0..80 {
+                    while PeekMessageW(&raw mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&raw const msg);
+                        DispatchMessageW(&raw const msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+    show();
+}
+
+#[ignore = "subprocess helper for v2_supervisor_accepts_v1_child_visible_window_and_single_instance"]
+#[test]
+fn v1_sim_sleeper_primary_child() {
+    std::thread::sleep(std::time::Duration::from_secs(10));
+}
+
+#[ignore = "subprocess helper for v2_supervisor_accepts_v1_child_visible_window_and_single_instance"]
+#[test]
+#[allow(clippy::zombie_processes)]
+fn v1_sim_single_instance_forward_child() {
+    use std::os::windows::process::CommandExt as _;
+    let _ = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "v1_sim_sleeper_primary_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0000_0008)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn v2_supervisor_accepts_v1_child_visible_window_and_single_instance() {
+    use rune_update::windows::{beside, supervisor};
+
+    let sb = support::unique_sandbox("bridge-win-v1-hwnd");
+    let (root, updates, exe) = (sb.join("V1GuiApp"), sb.join("updates"), "v1-gui.exe");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&updates).unwrap();
+    let self_bin = std::env::current_exe().unwrap();
+    std::fs::copy(&self_bin, root.join(exe)).unwrap();
+    let cfg = supervisor::SupervisorConfig {
+        ready_timeout: Some(std::time::Duration::from_secs(5)),
+        ..supervisor::SupervisorConfig::default()
+    };
+    let rest_for = |name: &str| {
+        ["--exact", name, "--ignored", "--nocapture"]
+            .into_iter()
+            .map(OsString::from)
+            .collect()
+    };
+
+    // Case 1: Simulated v1 child opens visible top-level Win32 window (writes NO receipt).
+    let st1 = beside(&root, "ready-v1-hwnd");
+    std::fs::create_dir_all(&st1).unwrap();
+    std::fs::copy(&self_bin, st1.join(exe)).unwrap();
+    let a1 = mk_apply(
+        &root,
+        &st1,
+        exe,
+        "1.9.0",
+        &"e".repeat(64),
+        &updates,
+        &sb,
+        true,
+        rest_for("v1_sim_visible_window_child"),
+    );
+    assert_eq!(supervisor::run_apply_args(&a1, &cfg), 0);
+    #[cfg(feature = "win-install")]
+    rune_update::win_install::close_for_install(
+        &root,
+        None,
+        std::time::Duration::from_secs(2),
+        true,
+    );
+
+    // Case 2: Simulated `single_instance` exit-0 forward while a live primary instance runs under root.
+    #[cfg(feature = "win-install")]
+    {
+        let st2 = beside(&root, "ready-v1-si");
+        std::fs::create_dir_all(&st2).unwrap();
+        std::fs::copy(&self_bin, st2.join(exe)).unwrap();
+        let a2 = mk_apply(
+            &root,
+            &st2,
+            exe,
+            "1.9.1",
+            &"f".repeat(64),
+            &updates,
+            &sb,
+            true,
+            rest_for("v1_sim_single_instance_forward_child"),
+        );
+        assert_eq!(supervisor::run_apply_args(&a2, &cfg), 0);
+        assert!(!rune_update::win_install::running_for_install(&root, None).is_empty());
+        assert!(rune_update::win_install::close_for_install(
+            &root,
+            None,
+            std::time::Duration::from_secs(1),
+            false
+        ));
+    }
+    std::fs::remove_dir_all(&sb).ok();
+}
+
+#[cfg(feature = "win-install")]
+#[test]
+fn win_install_checked_path_protected_dirs_and_product_spec_policies() {
+    use rune_update::win_install::{
+        InstallLocation, ProductSpec, RECEIPT, checked_path, checked_path_for, has_receipt,
+    };
+
+    assert!(checked_path(Path::new(r"C:\Users")).is_err());
+    for key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(val) = std::env::var_os(key) {
+            assert!(checked_path(Path::new(&val)).is_err());
+        }
+    }
+    let sb = support::unique_sandbox("bridge-win-loc");
+    let data = sb.join("UserData").join("my-app-data");
+    std::fs::create_dir_all(&data).unwrap();
+    let spec = ProductSpec::new("MyApp", "com.example.myapp", "my-app.exe", "2.0.0")
+        .with_app_artifact("myapp", "desktop-rune")
+        .with_accepted_artifacts(vec!["desktop".into()])
+        .with_allowed_existing_exes(vec!["legacy-myapp.exe".into()])
+        .with_protected_data_dirs(vec![data.clone()]);
+
+    assert!(
+        checked_path_for(&spec, &data).is_err()
+            && checked_path_for(&spec, data.parent().unwrap()).is_err()
+            && checked_path_for(&spec, &data.join("sub")).is_err()
+    );
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        assert!(checked_path_for(&spec, &PathBuf::from(appdata).join(&spec.app_id)).is_err());
+    }
+    let dir = sb.join("InstallDir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("legacy-myapp.exe"), b"MZ").unwrap();
+    assert_eq!(
+        InstallLocation::resolve(&spec, Some(&dir)).unwrap().root(),
+        dir.as_path()
+    );
+    let json = serde_json::json!({ "app": "myapp", "artifact": "desktop", "channel": "stable", "method": "direct", "root": dir.to_string_lossy() });
+    std::fs::write(dir.join(RECEIPT), json.to_string()).unwrap();
+    assert!(has_receipt(&spec, &dir));
+    std::fs::remove_dir_all(&sb).ok();
 }

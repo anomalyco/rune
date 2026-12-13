@@ -117,7 +117,9 @@ pub fn running_under(root: &Path) -> Vec<u32> {
     running_for_install(root, None)
 }
 
-pub(super) fn running_for_install(root: &Path, extra_exe: Option<&Path>) -> Vec<u32> {
+/// Returns the PIDs of every other process whose executable image resides under `root` or
+/// matches `extra_exe`.
+pub fn running_for_install(root: &Path, extra_exe: Option<&Path>) -> Vec<u32> {
     running_images(&image_filter(root, extra_exe))
 }
 
@@ -202,8 +204,10 @@ pub fn close_running(root: &Path, grace: Duration) -> bool {
     close_for_install(root, None, grace, true)
 }
 
+/// Closes every process under `root` (plus optional `extra_exe`), optionally sending `WM_CLOSE`
+/// first, waiting up to `grace`, and terminating stragglers after re-verifying their image path.
 #[allow(unsafe_code)]
-pub(super) fn close_for_install(
+pub fn close_for_install(
     root: &Path,
     extra_exe: Option<&Path>,
     grace: Duration,

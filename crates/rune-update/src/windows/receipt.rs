@@ -221,10 +221,42 @@ fn write_apply_failure_file(path: &Path, version: &str, error: &str) -> std::io:
     Ok(())
 }
 
-/// Atomically writes `updates/apply-error.json`.
+/// Strips raw ` (os error N)` suffixes from Rust `io::Error` display strings for user-facing
+/// update failure messages.
+pub fn default_plain_error(error: &str) -> String {
+    let trimmed = error.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some(idx) = rest.find(" (os error ") {
+        let after_prefix = &rest[idx + " (os error ".len()..];
+        if let Some(close) = after_prefix.find(')') {
+            let code = &after_prefix[..close];
+            let valid_code = !code.is_empty()
+                && code
+                    .strip_prefix('-')
+                    .unwrap_or(code)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit());
+            if valid_code {
+                out.push_str(&rest[..idx]);
+                rest = &after_prefix[close + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..idx + " (os error ".len()]);
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
+/// Atomically writes both `updates/apply-error.json` (`v2`) and legacy
+/// `updates/apply-failed.json` (`v1`) so a `v1 -> v2` rollback back into `v1` still displays the
+/// failure toast.
 pub fn record_apply_failure(updates: &Path, version: &str, error: &str) {
     std::fs::create_dir_all(updates).ok();
     write_apply_failure_file(&updates.join(APPLY_ERROR_FILE), version, error).ok();
+    write_apply_failure_file(&updates.join(LEGACY_APPLY_FAILED_FILE), version, error).ok();
 }
 
 /// Removes both `apply-error.json` and legacy `apply-failed.json` inside `updates`.
@@ -233,13 +265,11 @@ pub fn clear_apply_failure(updates: &Path) {
     std::fs::remove_file(updates.join(LEGACY_APPLY_FAILED_FILE)).ok();
 }
 
-/// Consumes and returns a pending helper apply failure from `apply-error.json` or legacy
-/// `apply-failed.json` (`R-12`), suppressing stale errors for versions already running/installed.
-pub fn take_apply_failure(
+fn read_apply_failure_raw(
     updates: &Path,
     running_version: &str,
     installed_version: Option<&str>,
-) -> Option<String> {
+) -> Option<ApplyFailure> {
     let candidates = [
         updates.join(APPLY_ERROR_FILE),
         updates.join(LEGACY_APPLY_FAILED_FILE),
@@ -263,10 +293,34 @@ pub fn take_apply_failure(
         "updater: previous helper couldn't install {}: {}",
         f.version, f.error
     ));
-    Some(format!(
-        "Failed to install update {}: {}",
-        f.version, f.error
-    ))
+    Some(f)
+}
+
+/// Consumes and returns a pending helper apply failure from `apply-error.json` or legacy
+/// `apply-failed.json` (`R-12`), stripping raw `(os error N)` suffixes and suppressing stale
+/// errors for versions already running/installed.
+pub fn take_apply_failure(
+    updates: &Path,
+    running_version: &str,
+    installed_version: Option<&str>,
+) -> Option<String> {
+    let f = read_apply_failure_raw(updates, running_version, installed_version)?;
+    let clean = default_plain_error(&f.error);
+    Some(format!("Failed to install update {}: {clean}", f.version))
+}
+
+/// Like [`take_apply_failure`], routing the cleaned error message through
+/// [`crate::hooks::UpdateHooks::format_error`].
+pub fn take_apply_failure_with(
+    updates: &Path,
+    running_version: &str,
+    installed_version: Option<&str>,
+    hooks: &dyn crate::hooks::UpdateHooks,
+) -> Option<String> {
+    let f = read_apply_failure_raw(updates, running_version, installed_version)?;
+    let clean = default_plain_error(&f.error);
+    let detail = format!("Failed to install update {}: {clean}", f.version);
+    Some(hooks.format_error(&detail))
 }
 
 /// Append-only microsecond-stamped `updates/apply.log` writer using `rune_core::time::Instant`.
