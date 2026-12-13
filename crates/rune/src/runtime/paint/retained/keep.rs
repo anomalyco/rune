@@ -34,6 +34,17 @@ pub(super) struct RetainedUnpainted {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(super) struct CloseIneligibleMemo {
+    pub(super) id: RetainedLayerId,
+    pub(super) commit_gen: u64,
+    pub(super) nodes_gen: u64,
+    pub(super) scroll_offset: [f32; 2],
+    pub(super) half_span: [f32; 2],
+    pub(super) traits: crate::present::LayerTraits,
+    pub(super) reason: crate::present::FallbackReason,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct RetainedKeepSlot {
     layer_id: RetainedLayerId,
     content_idx: usize,
@@ -80,13 +91,7 @@ pub(in crate::runtime::paint) struct RetainedKeepState {
     pub(super) open_unpainted_start: usize,
     drawn_rect_groups: Vec<RetainedDrawnRectGroup>,
     drawn_rect_entries: Vec<([f32; 4], crate::Live<[f32; 4]>)>,
-    pub(super) close_ineligible: [Option<(
-        RetainedLayerId,
-        u64,
-        u64,
-        crate::present::LayerTraits,
-        crate::present::FallbackReason,
-    )>; 4],
+    pub(super) close_ineligible: [Option<CloseIneligibleMemo>; 4],
     node_unpainted: bool,
 }
 
@@ -262,18 +267,10 @@ impl RetainedKeepState {
             wheel_base: 0, wheel_len: 0, help_base: 0, help_len: 0,
             overlay_base: 0, overlay_len: 0, unpainted_base: 0, unpainted_len: 0,
         };
-        self.cur_slots.clear();
-        self.cur_slots.reserve_exact(slots);
-        self.cur_slots.resize(live_slots, dummy_slot);
-        self.prev_slots.clear();
-        self.prev_slots.reserve_exact(slots);
-        self.prev_slots.resize(slots, dummy_slot);
-        self.cur_hits.clear();
-        self.cur_hits.reserve_exact(hits);
-        self.cur_hits.resize(live_hits, (NodeId(1), [0.0; 4]));
-        self.prev_hits.clear();
-        self.prev_hits.reserve_exact(hits);
-        self.prev_hits.resize(hits, (NodeId(1), [0.0; 4]));
+        self.cur_slots.clear(); self.cur_slots.reserve_exact(slots); self.cur_slots.resize(live_slots, dummy_slot);
+        self.prev_slots.clear(); self.prev_slots.reserve_exact(slots); self.prev_slots.resize(slots, dummy_slot);
+        self.cur_hits.clear(); self.cur_hits.reserve_exact(hits); self.cur_hits.resize(live_hits, (NodeId(1), [0.0; 4]));
+        self.prev_hits.clear(); self.prev_hits.reserve_exact(hits); self.prev_hits.resize(hits, (NodeId(1), [0.0; 4]));
         self.cur_wheel.clear();
         self.cur_wheel.reserve_exact(hits);
         self.prev_wheel.clear();

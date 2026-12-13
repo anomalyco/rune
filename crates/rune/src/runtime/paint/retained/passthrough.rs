@@ -6,7 +6,7 @@
 use rune_motion::{Vec2, prop};
 use rune_paint::Kind;
 
-use super::keep::{ACTIVE_CAPTURE_SLOT, BASE_CAPTURE_SLOT};
+use super::keep::{ACTIVE_CAPTURE_SLOT, BASE_CAPTURE_SLOT, CloseIneligibleMemo};
 use crate::present::{
     CapturedLayer, ClipProvenance, FallbackPose, FallbackReason, LayerTraits, OpenRetainedCapture,
     PaintedCoverage, RetainedLayerId, RetainedLayerSpec,
@@ -123,9 +123,15 @@ impl RuntimeCore {
     }
 
     /// Returns the cached close-time fallback `(traits, reason)` if `id` previously fell back at
-    /// close for a structural/inner-layer reason on the exact current `(commit_gen, nodes_gen)`.
+    /// close for a structural/inner-layer reason on the exact current `(commit_gen, nodes_gen)`
+    /// and `baked_offset` remains within the memoized viewport span (automatically expiring once
+    /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
     #[inline]
-    fn close_ineligible_memo(&self, id: RetainedLayerId) -> Option<(LayerTraits, FallbackReason)> {
+    fn close_ineligible_memo(
+        &self,
+        id: RetainedLayerId,
+        baked_offset: Vec2,
+    ) -> Option<(LayerTraits, FallbackReason)> {
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
         self.paint
@@ -134,30 +140,47 @@ impl RuntimeCore {
             .close_ineligible
             .iter()
             .flatten()
-            .find(|&&(eid, cg, ng, _, _)| eid == id && cg == commit_gen && ng == nodes_gen)
-            .map(|&(_, _, _, traits, reason)| (traits, reason))
+            .find(|m| {
+                m.id == id
+                    && m.commit_gen == commit_gen
+                    && m.nodes_gen == nodes_gen
+                    && (baked_offset.x - m.scroll_offset[0]).abs() < m.half_span[0]
+                    && (baked_offset.y - m.scroll_offset[1]).abs() < m.half_span[1]
+            })
+            .map(|m| (m.traits, m.reason))
     }
 
-    /// Memoizes a close-time structural/inner-layer fallback for `id` on `(commit_gen, nodes_gen)`
-    /// so subsequent frames on the same tree skip `OpenRetainedCapture` and route directly to
-    /// zero-overscan pass-through (`BASE_CAPTURE_SLOT = 0`).
+    /// Memoizes a close-time structural/inner-layer fallback for `id` bounded to
+    /// `(commit_gen, nodes_gen)` and `(scroll_offset, half_span)` so subsequent frames in the
+    /// same viewport span route directly to open-time zero-overscan pass-through
+    /// (`BASE_CAPTURE_SLOT = 0`), while scrolling a full viewport away re-probes `PoseOnly`.
     fn record_close_ineligible_memo(
         &mut self,
         id: RetainedLayerId,
+        scroll_offset: [f32; 2],
+        half_span: [f32; 2],
         traits: LayerTraits,
         reason: FallbackReason,
     ) {
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
-        let entry = Some((id, commit_gen, nodes_gen, traits, reason));
+        let entry = Some(CloseIneligibleMemo {
+            id,
+            commit_gen,
+            nodes_gen,
+            scroll_offset,
+            half_span,
+            traits,
+            reason,
+        });
         let slots = &mut self.paint.keep.retained.close_ineligible;
-        if let Some(slot) = slots.iter_mut().find(|s| s.is_some_and(|e| e.0 == id)) {
+        if let Some(slot) = slots.iter_mut().find(|s| s.is_some_and(|e| e.id == id)) {
             *slot = entry;
             return;
         }
         if let Some(slot) = slots
             .iter_mut()
-            .find(|s| s.is_none_or(|e| e.1 != commit_gen || e.2 != nodes_gen))
+            .find(|s| s.is_none_or(|e| e.commit_gen != commit_gen || e.nodes_gen != nodes_gen))
         {
             *slot = entry;
             return;
@@ -202,6 +225,7 @@ impl RuntimeCore {
         &mut self,
         node_index: usize,
         spec: &RetainedLayerSpec,
+        baked_offset: Vec2,
         stationary_scrollport: bool,
         has_pose_blocking_descendants: bool,
         layer_depth: usize,
@@ -215,7 +239,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
-        let close_memo = self.close_ineligible_memo(spec.id);
+        let close_memo = self.close_ineligible_memo(spec.id, baked_offset);
         let scroll_delta_zero = early_fallback.is_none()
             || self
                 .paint
@@ -267,7 +291,15 @@ impl RuntimeCore {
         }
         let node_index = cap.node_index;
         if memoize && !self.subtree_has_transient_layer_motion(node_index) {
-            self.record_close_ineligible_memo(cap.spec.id, traits, reason);
+            let cur_scroll = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
+            let half_span = [cap.base_bounds.w.max(1.0), cap.base_bounds.h.max(1.0)];
+            self.record_close_ineligible_memo(
+                cap.spec.id,
+                [cur_scroll.x, cur_scroll.y],
+                half_span,
+                traits,
+                reason,
+            );
         }
         let inst_len_before = self.instances.len();
         let hits_before = [
@@ -362,7 +394,9 @@ impl RuntimeCore {
             if start_node < hi {
                 let unpainted_start = open_unpainted_start
                     .min(self.paint.keep.retained.cur_unpainted.len());
-                for j in start_node..hi {
+                // Walk in reverse DFS post-order so child failures propagate upward to parents in
+                // O(subtree) without reading `PaintRec::end` (which `keep_end` populates later).
+                for j in (start_node..hi).rev() {
                     let rec = self.paint.keep.recs[j];
                     if rec.capture_slot != ACTIVE_CAPTURE_SLOT {
                         continue;
@@ -370,82 +404,75 @@ impl RuntimeCore {
                     let mut keep_ok = intact
                         && rec.keep
                         && (rec.range_mask & dropped_mask) == 0
-                        && self.paint.seen.get(j).copied().unwrap_or(false);
+                        && self.paint.seen.get(j).copied().unwrap_or(false)
+                        && rec.inst[0] <= rec.inst[1]
+                        && (rec.inst[1] as usize) <= self.instances.len();
                     if keep_ok {
-                        let rec_end = (rec.end as usize).min(hi);
-                        if rec_end <= j
-                            || (rec.inst[1] as usize) > self.instances.len()
-                            || rec.inst[0] > rec.inst[1]
+                        let n = &self.tree.nodes[j];
+                        let has_dot = n
+                            .vis
+                            .cold
+                            .get()
+                            .is_some_and(|vc| vc.dot_cycle.is_some());
+                        if n.clip_axes().is_some()
+                            || n.vis.clip_radius.is_some()
+                            || n.vis.clip_corners.is_some()
+                            || n.vis.clip.is_some()
+                            || has_dot
+                            || self.paint.keep.retained.cur_unpainted[unpainted_start..]
+                                .iter()
+                                .any(|u| u.node as usize == j)
                         {
                             keep_ok = false;
-                        } else if self.paint.keep.retained.cur_unpainted[unpainted_start..]
-                            .iter()
-                            .any(|u| {
-                                let n = u.node as usize;
-                                n >= j && n < rec_end
-                            })
-                        {
-                            keep_ok = false;
-                        } else {
-                            for k in j..rec_end {
-                                let n = &self.tree.nodes[k];
-                                let has_dot = n
-                                    .vis
-                                    .cold
-                                    .get()
-                                    .is_some_and(|vc| vc.dot_cycle.is_some());
-                                if n.clip_axes().is_some()
-                                    || n.vis.clip_radius.is_some()
-                                    || n.vis.clip_corners.is_some()
-                                    || n.vis.clip.is_some()
-                                    || has_dot
-                                {
-                                    keep_ok = false;
-                                    break;
-                                }
-                                let Some(&d) = self.paint.drawn.get(k) else {
-                                    keep_ok = false;
-                                    break;
-                                };
-                                if !(d[2] > d[0]
-                                    && d[3] > d[1]
-                                    && d[0] * s >= eff_clip_px[0]
-                                    && d[1] * s >= eff_clip_px[1]
-                                    && d[2] * s <= eff_clip_px[2]
-                                    && d[3] * s <= eff_clip_px[3])
-                                {
-                                    keep_ok = false;
-                                    break;
-                                }
+                        } else if let Some(&[x, y, w, h]) = self.paint.drawn.get(j) {
+                            // `PaintState::drawn` stores `[x, y, width, height]` in points.
+                            if !(w > 0.0
+                                && h > 0.0
+                                && x * s >= eff_clip_px[0]
+                                && y * s >= eff_clip_px[1]
+                                && (x + w) * s <= eff_clip_px[2]
+                                && (y + h) * s <= eff_clip_px[3])
+                            {
+                                keep_ok = false;
                             }
+                        } else {
+                            keep_ok = false;
                         }
-                        if keep_ok {
-                            for q in &self.instances[rec.inst[0] as usize..rec.inst[1] as usize] {
-                                if matches!(
-                                    q.kind(),
-                                    Some(
-                                        Kind::Layer
-                                            | Kind::LayerEnd
-                                            | Kind::BackdropBlur
-                                            | Kind::Effect
-                                            | Kind::Triangle
-                                    )
-                                ) || q.clip != eff_clip_px
-                                    || q.fade != [0; 4]
-                                    || !(q.rect[0] >= eff_clip_px[0]
-                                        && q.rect[1] >= eff_clip_px[1]
-                                        && q.rect[0] + q.rect[2] <= eff_clip_px[2]
-                                        && q.rect[1] + q.rect[3] <= eff_clip_px[3])
-                                {
-                                    keep_ok = false;
-                                    break;
-                                }
+                    }
+                    if keep_ok {
+                        for q in &self.instances[rec.inst[0] as usize..rec.inst[1] as usize] {
+                            if matches!(
+                                q.kind(),
+                                Some(
+                                    Kind::Layer
+                                        | Kind::LayerEnd
+                                        | Kind::BackdropBlur
+                                        | Kind::Effect
+                                        | Kind::Triangle
+                                )
+                            ) || q.clip != eff_clip_px
+                                || q.fade != [0; 4]
+                                || !(q.rect[2] >= 0.0
+                                    && q.rect[3] >= 0.0
+                                    && q.rect[0] >= eff_clip_px[0]
+                                    && q.rect[1] >= eff_clip_px[1]
+                                    && q.rect[0] + q.rect[2] <= eff_clip_px[2]
+                                    && q.rect[1] + q.rect[3] <= eff_clip_px[3])
+                            {
+                                keep_ok = false;
+                                break;
                             }
                         }
                     }
                     let slot_rec = &mut self.paint.keep.recs[j];
                     slot_rec.capture_slot = BASE_CAPTURE_SLOT;
                     slot_rec.keep = keep_ok;
+                    if !keep_ok
+                        && let Some(p) = self.tree.nodes[j].parent()
+                        && p >= start_node
+                    {
+                        self.paint.keep.recs[p].keep = false;
+                    }
                 }
             }
         }

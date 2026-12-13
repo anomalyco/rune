@@ -109,12 +109,22 @@ impl RuntimeCore {
                 let presented = self.scene.presented(node.id);
                 let paint_own =
                     presented.map_or(1.0, |p| p.opacity) * node.vis.layer_opacity;
-                let group_opacity_layer = paint_own > 0.001
+                // Only pre-block geometry-independent inner `Kind::Layer` emitters that cannot
+                // fold away; geometry-dependent rounded cuts / overlapping fades are decided at
+                // close time with bounded capture-window memoization so eligible timelines (e.g.
+                // contained nested rounded badges or non-overlapping fades) still arm `PoseOnly`.
+                let multi_paint_opacity = paint_own > 0.001
                     && paint_own < 1.0 - 1e-4
-                    && (has_children
-                        || (node.vis.layer_opacity < 1.0 - 1e-4
-                            && (!node.vis.shadows.is_empty()
-                                || self.motion.has_retreating_shadows(node.id))));
+                    && has_children
+                    && (node.vis.fill.a > 0.0
+                        || node.vis.border_width() > 0.0
+                        || !node.vis.shadows.is_empty()
+                        || self.tree.nodes[j + 1..n_nodes]
+                            .iter()
+                            .take_while(|c| c.parent().is_some_and(|p| p >= j))
+                            .filter(|c| c.parent() == Some(j))
+                            .nth(1)
+                            .is_some());
                 let presented_blur =
                     paint_own > 0.001 && presented.is_some_and(|p| p.blur > 0.0);
                 let non_normal_blend =
@@ -126,33 +136,17 @@ impl RuntimeCore {
                             .retreating_shadows_of(node.id)
                             .iter()
                             .any(|rs| !rs.shadow.inset && rs.alpha_cast));
-                let has_clip_fade = node.vis.clip.is_some_and(|f| f != [0.0; 4]);
-                let has_round =
-                    node.vis.clip_radius.is_some() || node.vis.clip_corners.is_some();
-                let has_trunc_fade = node.text().is_some_and(|t| t.truncate_fade);
                 let collapsing_partial = node.collapsing() && !node.clips_both_axes();
-                if group_opacity_layer
-                    || presented_blur
-                    || non_normal_blend
-                    || drop_shadow
-                    || (has_clip_fade && has_children)
-                {
+                if multi_paint_opacity || presented_blur || non_normal_blend || drop_shadow {
                     pose_blocked = true;
-                } else if has_round || has_clip_fade || has_trunc_fade || collapsing_partial {
+                } else if collapsing_partial {
                     let mut cur = node.parent();
                     while let Some(p) = cur {
                         if p == root_idx {
                             break;
                         }
                         let pn = &self.tree.nodes[p];
-                        let p_round =
-                            pn.vis.clip_radius.is_some() || pn.vis.clip_corners.is_some();
-                        let p_fade = pn.vis.clip.is_some_and(|f| f != [0.0; 4])
-                            || pn.scroll_edges.fade != 0.0;
-                        if (has_round && (p_round || pn.scroll.is_some()))
-                            || ((has_clip_fade || has_trunc_fade) && p_fade)
-                            || (collapsing_partial && p_round)
-                        {
+                        if pn.vis.clip_radius.is_some() || pn.vis.clip_corners.is_some() {
                             pose_blocked = true;
                             break;
                         }

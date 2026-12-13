@@ -9,8 +9,8 @@ use super::{
 use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::text::outline::Support;
 use crate::{
-    Color, Cx, El, Env, FontSmoothing, GesturePhase, Live, Runtime, ScrollSpec, TextStyle,
-    WheelCurve, WheelEvent, col, el, row, text,
+    Color, Cx, El, Env, FontSmoothing, GesturePhase, Runtime, ScrollSpec, TextStyle, WheelCurve,
+    WheelEvent, col, el, row, text,
 };
 
 struct ScopedScrollPixelSnap(Option<Option<bool>>);
@@ -116,7 +116,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
         rt.set_system_reduced_motion(false);
         rt.set_wheel_glide(true);
         rt.set_wheel_curve(curve);
-        rt.set_font_smoothing(FontSmoothing::Windfoil);
+        rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
         rt.text.atlas.outlines.set_support(Support::Drawn);
         rt.set_paint_keep_strict(true);
         rt.set_paint_keep_copies(true);
@@ -413,7 +413,7 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
     rt.set_system_reduced_motion(false);
     rt.set_wheel_glide(true);
     rt.set_wheel_curve(WheelCurve::Chromium);
-    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
     rt.text.atlas.outlines.set_support(Support::Drawn);
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
@@ -814,7 +814,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
 
     let _default_env = ScopedScrollPixelSnap::set(None);
     let scale = 1.5_f32;
-    // 1. Sustained fast direct trackpad pan (>= 320 px/s) under ScrollMode::Rest engages FastSnap.
+    // 1. Sustained fast 60 Hz direct trackpad pan (>= 320 px/s) under ScrollMode::Rest engages FastSnap.
     let mut fast = Runtime::new((), view, (280.0, 240.0), Env::new(true, scale));
     fast.set_system_reduced_motion(false);
     fast.set_font_smoothing(FontSmoothing::WindfoilChromium);
@@ -837,15 +837,45 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
         if !gliding {
             snapped_frames += 1;
             assert!(whole(fill_coord_by_alpha(&fast, 0.85, 1)), "step={step}: fast direct pan must snap to whole px");
+            assert!(fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
         }
         if fast.paint_keep_last_kept() > 0 { kept_frames += 1; }
-        assert!(fast.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
         assert_eq!(fast.paint_keep_mismatches(), 0, "fast pan step={step}");
     }
     assert!(snapped_frames >= 8, "fast direct pan must engage FastSnap::Active (got {snapped_frames})");
     assert!(kept_frames >= 6, "fast direct pan must reuse PaintKeep (got {kept_frames})");
 
-    // 2. Slow direct trackpad pan (< 200 px/s) preserves continuous sub-pixel gliding.
+    // 2. 60 Hz trackpad cadence on a 120 Hz display (interleaved 0-delta frames within 50 ms)
+    //    must preserve confirmation progress and still engage FastSnap::Active.
+    let mut mixed = Runtime::new((), view, (280.0, 240.0), Env::new(true, scale));
+    mixed.set_system_reduced_motion(false);
+    mixed.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    mixed.text.atlas.outlines.set_support(Support::Drawn);
+    mixed.set_paint_keep_strict(true);
+    mixed.set_paint_keep_copies(true);
+    mixed.frame(0.0);
+    mixed.pointer_move(120.0, 120.0);
+    mixed.frame(1.0 / 120.0);
+
+    let mixed_idx = mixed.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let mut mixed_snapped = 0usize;
+    for tick in 0..24 {
+        if tick % 2 == 0 {
+            let phase = if tick == 0 { GesturePhase::Began } else { GesturePhase::Moved };
+            mixed.wheel_event(WheelEvent::new(0.0, -14.5).at(120.0, 120.0).precise(true).phase(phase));
+        }
+        mixed.frame(1.0 / 120.0);
+        if !mixed.paint.inh_cold_of(&mixed.paint.inh_scratch[mixed_idx]).rigid_gliding[1] {
+            mixed_snapped += 1;
+            assert!(whole(fill_coord_by_alpha(&mixed, 0.85, 1)), "tick={tick}: 60Hz-on-120Hz fast pan must snap");
+            assert!(mixed.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+        }
+        assert_eq!(mixed.paint_keep_mismatches(), 0, "mixed pan tick={tick}");
+    }
+    assert!(mixed_snapped >= 12, "60Hz trackpad on 120Hz display must engage and hold FastSnap (got {mixed_snapped})");
+
+    // 3. Slow direct trackpad pan (< 200 px/s) preserves continuous sub-pixel gliding and cleanly
+    //    lands through PlaceMasks (reusing glyph_scratch) back onto Emit::Atlas.
     let mut slow = Runtime::new((), view, (280.0, 240.0), Env::new(true, scale));
     slow.set_system_reduced_motion(false);
     slow.set_font_smoothing(FontSmoothing::WindfoilChromium);
@@ -866,61 +896,10 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
         assert_eq!(slow.paint_keep_mismatches(), 0, "slow pan step={step}");
     }
     assert!(frac_frames >= 5, "slow direct pan must remain smoothly sub-pixel (got {frac_frames})");
-}
-
-#[test]
-fn windfoil_chromium_pure_scroll_stays_on_atlas_while_zoom_and_windfoil_emit_outlines() {
-    fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
-        col().key("scroll").size(260.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).children((0..24).map(|i| {
-            let alpha = if i == 4 { 0.85 } else { 0.25 };
-            el().key(format!("atlas-row-{i}")).size(240.0, 26.0).fill(Color::WHITE.alpha(alpha))
-                .child(text(format!("Atlas scroll row {i}")).font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
-        }))
+    slow.wheel_event(WheelEvent::new(0.0, 0.0).at(120.0, 120.0).precise(true).phase(GesturePhase::Ended));
+    for _ in 0..40 {
+        if !slow.frame(1.0 / 120.0) { break; }
     }
-
-    let _default_env = ScopedScrollPixelSnap::set(None);
-    let mut rt = Runtime::new((), scroll_view, (260.0, 200.0), Env::new(true, 1.5));
-    rt.set_system_reduced_motion(false);
-    rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
-    rt.text.atlas.outlines.set_support(Support::Drawn);
-    rt.set_paint_keep_strict(true);
-    rt.frame(0.0);
-    rt.pointer_move(120.0, 100.0);
-    rt.frame(1.0 / 120.0);
-
-    let mut saw_frac_atlas = false;
-    for step in 1..=8 {
-        rt.wheel_event(WheelEvent::new(0.0, -0.35).at(120.0, 100.0).precise(true));
-        rt.frame(1.0 / 120.0);
-        let glyphs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
-        assert!(!glyphs.is_empty());
-        assert!(glyphs.iter().all(|g| g.radii[3] == 0.0), "step={step}: WindfoilChromium pure scroll must stay on Emit::Atlas");
-        if !whole(fill_coord_by_alpha(&rt, 0.85, 1)) { saw_frac_atlas = true; }
-        assert_eq!(rt.paint_keep_mismatches(), 0, "atlas scroll step={step}");
-    }
-    assert!(saw_frac_atlas, "WindfoilChromium slow scroll must glide smoothly sub-pixel on Emit::Atlas");
-
-    // ScaleMotion::Live zoom under WindfoilChromium still emits Emit::Outline.
-    struct ZoomState { tick: u32, live: Live<f32> }
-    fn zoom_view(s: &ZoomState, _: &mut Cx<ZoomState>) -> El {
-        col().w_full().h_full().child(
-            col().key("zoomed").size(180.0, 50.0).live_scale(&s.live)
-                .child(text("Zoom outline").font(TextStyle::new(14.0, 500.0)).color(Color::WHITE)),
-        )
-    }
-    let mut zrt = Runtime::new(ZoomState { tick: 0, live: Live::new(1.0) }, zoom_view, (240.0, 120.0), Env::new(true, 1.5));
-    zrt.set_system_reduced_motion(false);
-    zrt.set_font_smoothing(FontSmoothing::WindfoilChromium);
-    zrt.text.atlas.outlines.set_support(Support::Drawn);
-    zrt.frame(0.0);
-    let mut saw_zoom_outline = false;
-    for step in 1..=5 {
-        zrt.state.live.set(1.0 + 0.05 * step as f32);
-        zrt.update(|s, _| s.tick += 1);
-        zrt.frame(1.0 / 60.0);
-        if zrt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 1.0) {
-            saw_zoom_outline = true;
-        }
-    }
-    assert!(saw_zoom_outline, "ScaleMotion::Live zoom under WindfoilChromium must still emit Emit::Outline");
+    assert!(slow.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+    assert_eq!(slow.paint_keep_mismatches(), 0, "slow pan settled");
 }

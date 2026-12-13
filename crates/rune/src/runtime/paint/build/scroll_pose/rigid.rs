@@ -218,26 +218,6 @@ impl RuntimeCore {
         self.scroll_rigid_motion_y(i, st)
     }
 
-    /// Whether any enclosing scroll viewport or growth stack above node `i` is currently running
-    /// a pinned/growth `hold_corr` rigid glide (which preserves per-pixel Windfoil outlines).
-    #[inline]
-    pub(in crate::runtime::paint) fn enclosing_scroll_held_growth(&self, i: usize) -> bool {
-        if !self.paint.pixel_snap.has_any_held_rigid() {
-            return false;
-        }
-        let mut cur = Some(i);
-        while let Some(p) = cur {
-            let pn = &self.tree.nodes[p];
-            if (pn.scroll.is_some() || pn.growth.is_some())
-                && self.paint.pixel_snap.has_held_rigid(pn.id)
-            {
-                return true;
-            }
-            cur = pn.parent();
-        }
-        false
-    }
-
     /// Whether any enclosing vertical scroll viewport above node `i` snapped Y to `Rest` on this
     /// paint frame (e.g. a `wheel_glide(false)` discrete notch or `scroll_to_instant` jump).
     #[inline]
@@ -376,10 +356,15 @@ impl RuntimeCore {
                 let fast_y_driver = y_can_fast
                     .then(|| fast_axis_query(scroll_driver_velocity_y(st.mode)))
                     .flatten();
-                let fast_x_direct = (x_can_fast && fast_x_driver.is_none())
+                let fast_x_direct = (x_can_fast
+                    && matches!(st.x.motion, XMotion::Rest)
+                    && fast_x_driver.is_none())
                     .then_some(direct_thresholds)
                     .flatten();
-                let fast_y_direct = (y_can_fast && !reflow_only_y && fast_y_driver.is_none())
+                let fast_y_direct = (y_can_fast
+                    && !reflow_only_y
+                    && matches!(st.mode, scroll_mode::ScrollMode::Rest(_))
+                    && fast_y_driver.is_none())
                     .then_some(direct_thresholds)
                     .flatten();
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());

@@ -571,22 +571,17 @@ fn inner_momentum_fling_invalidates_armed_outer_pose_before_outer_wheel() {
 fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint_keep() {
     use crate::runtime::paint::retained::keep::BASE_CAPTURE_SLOT;
 
-    // Case A: Nested rounded clip & translucent group inside a retained scrollport are pre-detected
-    // in `detect_subtree_traits` and route directly to zero-overscan open-time pass-through.
+    // Case A: Translucent multi-paint group inside a retained scrollport is pre-detected in
+    // `detect_subtree_traits`, routes directly to zero-overscan open-time pass-through, and
+    // preserves `PaintKeep` reuse across consecutive scroll frames.
     fn predetected_view(_: &(), _: &mut Cx<()>) -> El {
         let rows = (0..32usize).map(|i| {
             if i == 0 {
-                el().key("nested-round-row")
+                el().key("translucent-group-row")
                     .size(180.0, 32.0)
                     .fill(CARD_A)
-                    .radius(8.0)
-                    .clip_rounded(8.0)
-                    .child(
-                        el().size(140.0, 24.0)
-                            .fill(CARD_B)
-                            .radius(6.0)
-                            .clip_rounded(6.0),
-                    )
+                    .opacity(0.5)
+                    .child(el().size(140.0, 20.0).fill(CARD_B))
             } else {
                 el().key(format!("plain-row-{i}"))
                     .size(180.0, 28.0)
@@ -616,7 +611,7 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
     settle(&mut pre);
     assert!(
         pre.present_layer_content(RetainedLayerId(410)).is_none(),
-        "nested rounded-clip inner layer must route to open-time pass-through"
+        "translucent multi-paint group must route to open-time pass-through"
     );
     let r2 = pre
         .core()
@@ -644,12 +639,56 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
         "open-time pass-through must preserve PaintKeep reuse across scroll frames (got {pre_kept}/8)"
     );
 
-    // Case B: Paint-time-only rounded clip cut (`cut != mask` under plain rectangular clip)
+    // Case B: Strictly contained nested rounded badge inside a padded rounded card emits zero
+    // inner layers (`rounded_contains` drops the redundant outer mask) and MUST still arm PoseOnly.
+    fn contained_round_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..18usize).map(|i| {
+            el().key(format!("badge-card-{i}"))
+                .size(180.0, 44.0)
+                .pad(10.0)
+                .fill(CARD_A)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .child(
+                    el().size(60.0, 20.0)
+                        .fill(CARD_B)
+                        .radius(4.0)
+                        .clip_rounded(4.0),
+                )
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(412)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 800.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("badge-scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 180.0)
+                .scroll(ScrollSpec::default())
+                .gap(4.0)
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut badge_rt = Runtime::new((), contained_round_view, (240.0, 220.0), Env::new(true, 1.0));
+    settle(&mut badge_rt);
+    assert!(
+        badge_rt.present_layer_content(RetainedLayerId(412)).is_some(),
+        "contained nested rounded badge must stay eligible for retention without false-positive rejection"
+    );
+    let _ = badge_rt
+        .present_arm_pose_headless([240, 220])
+        .expect("contained nested rounded badge must arm PoseOnly");
+
+    // Case C: Paint-time-only rounded clip cut (`cut != mask` under plain rectangular clip)
     // falls back at close on Frame 0, preserves `rec.keep = true` (`BASE_CAPTURE_SLOT = 0`) on
-    // unclipped interior siblings, and memoizes `(layer_id, commit_gen, nodes_gen)` so subsequent
-    // scroll frames on the same tree route directly to open-time pass-through with PaintKeep reuse.
+    // unclipped interior siblings (using `[x, y, w, h]` drawn rects and reverse post-order without
+    // reading unpopulated `rec.end`), memoizes within the viewport span for PaintKeep reuse, and
+    // re-admits `PoseOnly` once scrolled past the offending row's capture overscan window.
     fn close_cut_view(_: &(), _: &mut Cx<()>) -> El {
-        let rows = (0..32usize).map(|i| {
+        let rows = (0..120usize).map(|i| {
             if i == 0 {
                 el().key("cut-wrapper")
                     .size(180.0, 20.0)
@@ -669,7 +708,7 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
             }
         });
         let spec = RetainedLayerSpec::new(RetainedLayerId(411)).with_scroll(ScrollConfig::vertical(
-            PopulatedRange::vertical(0.0, 960.0),
+            PopulatedRange::vertical(0.0, 3400.0),
             0.0,
         ));
         el().w_full().h_full().fill(BG).child(
@@ -727,4 +766,18 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
         cut_kept >= 5,
         "close-memo scroll frames must preserve PaintKeep reuse (got {cut_kept}/8)"
     );
+
+    // Scroll well past row 0 (beyond viewport span and capture overscan) on the same tree:
+    // the bounded memo expires and PoseOnly re-admits cleanly.
+    cut.wheel_event(WheelEvent::new(0.0, -2000.0).at(100.0, 100.0).precise(true));
+    let _ = cut.frame(1.0 / 60.0);
+    assert_eq!(cut.core().commit.commit_gen(), cg0);
+    assert_eq!(cut.core().tree.nodes_gen(), ng0);
+    assert!(
+        cut.present_layer_content(RetainedLayerId(411)).is_some(),
+        "scrolling past the offending row must expire close_ineligible memo and re-admit retention"
+    );
+    let _ = cut
+        .present_arm_pose_headless([240, 240])
+        .expect("re-admitted scrollport past offending row must arm PoseOnly");
 }

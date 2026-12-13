@@ -380,7 +380,7 @@ impl RuntimeCore {
             .first_unsupported()
             .or_else(|| baked.and_then(|b| b.reason_override));
         if self.try_passthrough_ineligible_scrollport_open(
-            i, &spec, stationary_scrollport, has_pose_blocking_descendants,
+            i, &spec, baked_offset, stationary_scrollport, has_pose_blocking_descendants,
             args.layer_depth, duplicate_id, detected, early_fallback, baked.is_some(),
         ) {
             return;

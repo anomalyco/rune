@@ -51,9 +51,6 @@ enum RigidPhase {
         from_corr: f32,
         /// Animation time `t` when settling began.
         since: f64,
-        /// Preserves `Moving::held` across settling so pinned-growth `Emit::Outline` classification
-        /// never flips mid-settle while `rigid_gliding` stays `true`.
-        held: bool,
     },
 }
 
@@ -422,20 +419,20 @@ impl Glides {
                     RigidPhase::Rest => {
                         tr.corr[a] = rc;
                     }
-                    RigidPhase::Moving { held, .. } => {
+                    RigidPhase::Moving { .. } => {
                         let from_corr = tr.corr[a];
                         if (rc - from_corr).abs() < RIGID_EPS {
                             tr.phase[a] = RigidPhase::Rest;
                             tr.corr[a] = rc;
                         } else {
-                            tr.phase[a] = RigidPhase::Settling { from_corr, since: t, held };
+                            tr.phase[a] = RigidPhase::Settling { from_corr, since: t };
                             tr.corr[a] = from_corr;
                             out_corr[a] = from_corr;
                             gliding[a] = true;
                             self.easing = true;
                         }
                     }
-                    RigidPhase::Settling { from_corr, since, .. } => {
+                    RigidPhase::Settling { from_corr, since } => {
                         let x = ((t - since) / RIGID_SETTLE).clamp(0.0, 1.0) as f32;
                         let smooth = x * x * (3.0 - 2.0 * x);
                         let c = from_corr + (rc - from_corr) * smooth;
@@ -476,13 +473,13 @@ impl Glides {
                 tr.corr[a] = rc;
                 continue;
             }
-            if let RigidPhase::Moving { held, .. } = tr.phase[a] {
+            if matches!(tr.phase[a], RigidPhase::Moving { .. }) {
                 let from_corr = tr.corr[a];
                 if (rc - from_corr).abs() < RIGID_EPS {
                     tr.phase[a] = RigidPhase::Rest;
                     tr.corr[a] = rc;
                 } else {
-                    tr.phase[a] = RigidPhase::Settling { from_corr, since: t, held };
+                    tr.phase[a] = RigidPhase::Settling { from_corr, since: t };
                     self.easing = true;
                 }
             }
@@ -647,24 +644,6 @@ impl Glides {
         (next == FastSnap::Active, next != prev)
     }
 
-    /// Whether `id` currently holds a pinned/growth `hold_corr` rigid glide on either axis.
-    #[inline]
-    pub(in crate::runtime) fn has_held_rigid(&self, id: NodeId) -> bool {
-        self.rigid_tracks.get(&id).is_some_and(|tr| {
-            matches!(tr.phase[0], RigidPhase::Moving { held: true, .. } | RigidPhase::Settling { held: true, .. })
-                || matches!(tr.phase[1], RigidPhase::Moving { held: true, .. } | RigidPhase::Settling { held: true, .. })
-        })
-    }
-
-    /// Whether any rigid owner currently holds a pinned/growth `hold_corr` rigid glide.
-    #[inline]
-    pub(in crate::runtime) fn has_any_held_rigid(&self) -> bool {
-        self.rigid_tracks.values().any(|tr| {
-            matches!(tr.phase[0], RigidPhase::Moving { held: true, .. } | RigidPhase::Settling { held: true, .. })
-                || matches!(tr.phase[1], RigidPhase::Moving { held: true, .. } | RigidPhase::Settling { held: true, .. })
-        })
-    }
-
     /// Advances per-axis fast-scroll snap hysteresis directly on `id`'s `RigidTrack`, snapping
     /// active axes to `Rest` ahead of `rigid_glide_scroll` and persisting `fast_snap` (plus
     /// smoothed direct-pan velocity) from Frame 0. Guarded by `self.frame` so same-frame fallback
@@ -732,11 +711,13 @@ impl Glides {
                             next_direct.last_t[a] = t;
                             (false, false)
                         }
-                    } else if (0.0..=DIRECT_PAN_IDLE_TIMEOUT).contains(&elapsed_real) && prev_direct.samples[a] >= 2 {
+                    } else if prev_direct.last_t[a].is_finite()
+                        && (0.0..=DIRECT_PAN_IDLE_TIMEOUT).contains(&elapsed_real)
+                    {
                         next_direct.vel_px[a] = prev_direct.vel_px[a];
                         next_direct.last_t[a] = prev_direct.last_t[a];
                         next_direct.samples[a] = prev_direct.samples[a];
-                        (false, f64::from(prev_direct.vel_px[a]) >= exit_px_s)
+                        (false, prev_direct.samples[a] >= 2 && f64::from(prev_direct.vel_px[a]) >= exit_px_s)
                     } else {
                         (false, false)
                     };
