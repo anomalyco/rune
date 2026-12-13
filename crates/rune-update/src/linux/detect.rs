@@ -225,54 +225,57 @@ pub struct LinuxUpdateConfig {
 }
 
 impl LinuxUpdateConfig {
-    /// Derives safe Linux updater defaults from an app-agnostic [`UpdaterConfig`].
+    /// Derives safe app-agnostic Linux updater defaults from [`UpdaterConfig`].
+    /// Host applications opt into any legacy markers, stage-root prefixes, or data sentinels
+    /// explicitly via the builder methods below (zero hardcoded app slugs).
     pub fn from_updater(config: &UpdaterConfig) -> Self {
-        let is_legacy_opencode = config.legacy_env_prefix.as_deref() == Some("OPENCODE_UPDATE");
-        let legacy_stage_root_prefixes = if is_legacy_opencode {
-            vec!["opencode-rune".to_owned()]
-        } else {
-            Vec::new()
-        };
-        let legacy_desktop_markers = if is_legacy_opencode {
-            vec!["X-OpenCode-Managed=true".to_owned()]
-        } else {
-            Vec::new()
-        };
-        let legacy_desktop_prefix_keys = if is_legacy_opencode {
-            vec!["X-OpenCode-Prefix".to_owned()]
-        } else {
-            Vec::new()
-        };
-        let legacy_stage_warm_env = is_legacy_opencode.then(|| "OPENCODE_STAGE_WARM".to_owned());
-
-        let mut sentinels = vec![
+        let sentinels = vec![
             "storage".to_owned(),
-            "opencode.sqlite".to_owned(),
-            "opencode.db".to_owned(),
+            format!("{}.sqlite", config.app_slug),
+            format!("{}.db", config.app_slug),
         ];
-        let slug_sqlite = format!("{}.sqlite", config.app_slug);
-        if !sentinels.contains(&slug_sqlite) {
-            sentinels.push(slug_sqlite);
-        }
-
         Self {
             updater: config.clone(),
             package_name: config.app_slug.clone(),
             wm_class: config.bundle_id.clone(),
             url_scheme: config.app_slug.clone(),
             stage_root_prefix: config.app_slug.clone(),
-            legacy_stage_root_prefixes,
+            legacy_stage_root_prefixes: Vec::new(),
             version_banner_prefix: config.app_slug.clone(),
             managed_desktop_marker: "X-Rune-Managed=true".to_owned(),
-            legacy_desktop_markers,
+            legacy_desktop_markers: Vec::new(),
             desktop_prefix_key: "X-Rune-Prefix".to_owned(),
-            legacy_desktop_prefix_keys,
+            legacy_desktop_prefix_keys: Vec::new(),
             user_data_sentinels: sentinels,
             prewarm_data_files: Vec::new(),
             extra_share_files: Vec::new(),
             appimage_inner_bin: Some(config.app_slug.clone()),
-            legacy_stage_warm_env,
+            legacy_stage_warm_env: None,
         }
+    }
+
+    pub fn with_legacy_desktop_prefix_key(mut self, key: impl Into<String>) -> Self {
+        let k = key.into();
+        if !k.is_empty() && !self.legacy_desktop_prefix_keys.contains(&k) {
+            self.legacy_desktop_prefix_keys.push(k);
+        }
+        self
+    }
+
+    pub fn with_legacy_stage_warm_env(mut self, env_key: impl Into<String>) -> Self {
+        let k = env_key.into();
+        if !k.is_empty() {
+            self.legacy_stage_warm_env = Some(k);
+        }
+        self
+    }
+
+    pub fn with_user_data_sentinel(mut self, sentinel: impl Into<String>) -> Self {
+        let s = sentinel.into();
+        if !s.is_empty() && !self.user_data_sentinels.contains(&s) {
+            self.user_data_sentinels.push(s);
+        }
+        self
     }
 
     pub fn with_package_name(mut self, name: impl Into<String>) -> Self {
@@ -559,7 +562,9 @@ impl crate::feed::Feed for UnconfiguredFeed {
         &self,
         _ctx: &crate::feed::CheckCtx<'_>,
     ) -> Result<crate::feed::FeedOutcome, crate::model::UpdateError> {
-        Ok(crate::feed::FeedOutcome::UpToDate)
+        Err(crate::model::UpdateError::unsupported(
+            "no feed/transport configured; construct Linux via Linux::new(...)",
+        ))
     }
 }
 

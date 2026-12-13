@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use rune_core::time::now;
+use rune_core::time::{Instant, now};
 
 use crate::apply::{LinuxApplyArgs, build_linux_apply_argv};
 
@@ -209,9 +209,16 @@ pub(super) fn spawn_restored_detached(
         .map_err(|e| format!("could not relaunch restored build: {e}"))
 }
 
-fn drain_nonblocking(fd: RawFd, out: &mut Vec<u8>, cap: usize) -> bool {
+/// Drains `fd` non-blockingly into `out` up to `cap` bytes, strictly checking `deadline`
+/// and capping reads per pass so a noisy child can never starve timeout or cancel checks.
+fn drain_nonblocking(fd: RawFd, out: &mut Vec<u8>, cap: usize, deadline: Instant) -> bool {
     let mut buf = [0u8; 512];
+    let mut pass_reads: usize = 0;
     loop {
+        if now() >= deadline || pass_reads >= 32 {
+            return false;
+        }
+        pass_reads += 1;
         // SAFETY: `fd` is an open non-blocking pipe read end.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
@@ -248,11 +255,16 @@ pub(super) fn wait_for_ready_byte(
 
     loop {
         if let Some(ref sfd) = child.stderr_r
-            && drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES)
+            && drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES, deadline)
         {
             child.stderr_r = None;
         }
+        let mut ready_reads: usize = 0;
         loop {
+            if now() >= deadline || ready_reads >= 32 {
+                break;
+            }
+            ready_reads += 1;
             // SAFETY: `ready_r` is an open non-blocking pipe read end.
             let n = unsafe {
                 libc::read(
@@ -269,7 +281,7 @@ pub(super) fn wait_for_ready_byte(
             }
             if n == 0 {
                 if let Some(ref sfd) = child.stderr_r {
-                    drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES);
+                    drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES, deadline);
                 }
                 let detail = appimage::reap_or_kill_child(
                     &mut child.child,
@@ -293,7 +305,7 @@ pub(super) fn wait_for_ready_byte(
 
         if let Ok(Some(status)) = child.child.try_wait() {
             if let Some(ref sfd) = child.stderr_r {
-                drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES);
+                drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES, deadline);
             }
             return Err(format_with_stderr(
                 format!("replacement exited before {label} ({status})"),
@@ -311,7 +323,7 @@ pub(super) fn wait_for_ready_byte(
                 ),
             );
             if let Some(ref sfd) = child.stderr_r {
-                drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES);
+                drain_nonblocking(sfd.as_raw_fd(), stderr_buf, MAX_STDERR_BYTES, deadline);
             }
             return Err(format_with_stderr(detail, stderr_buf));
         }

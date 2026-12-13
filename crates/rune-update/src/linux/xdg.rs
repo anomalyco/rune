@@ -28,6 +28,40 @@ use super::unpacked::{
 
 pub const DEFAULT_XDG_CACHE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Explicit user XDG directory paths (avoids mutating real `$HOME` / `$XDG_DATA_HOME` in tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdgPaths {
+    pub home: PathBuf,
+    pub data_home: PathBuf,
+    pub local_bin: PathBuf,
+}
+
+impl XdgPaths {
+    /// Resolves paths from `$HOME` and `$XDG_DATA_HOME`.
+    pub fn from_env() -> Option<Self> {
+        let home = rune_core::env::var_os("HOME").map(PathBuf::from)?;
+        if !home.is_absolute() {
+            return None;
+        }
+        let data_home = xdg_data_home()?;
+        let local_bin = home.join(".local/bin");
+        Some(Self {
+            home,
+            data_home,
+            local_bin,
+        })
+    }
+
+    /// Constructs isolated sandbox XDG paths rooted under `root`.
+    pub fn from_root(root: &Path) -> Self {
+        Self {
+            home: root.to_path_buf(),
+            data_home: root.join(".local/share"),
+            local_bin: root.join(".local/bin"),
+        }
+    }
+}
+
 /// Outcome of refreshing XDG `.desktop` and hicolor icons for an unpacked install.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XdgRefreshOutcome {
@@ -262,7 +296,7 @@ pub fn refresh_xdg_registration(
     )
 }
 
-/// Same as [`refresh_xdg_registration`] with an explicit cache-tool timeout (useful for tests).
+/// Same as [`refresh_xdg_registration`] with an explicit cache-tool timeout.
 pub fn refresh_xdg_registration_with_timeout(
     prefix: &Path,
     prev_installed_icons: &[String],
@@ -272,6 +306,17 @@ pub fn refresh_xdg_registration_with_timeout(
     let Some(data_home) = xdg_data_home() else {
         return Err("could not resolve XDG_DATA_HOME or HOME".into());
     };
+    refresh_xdg_registration_in(prefix, prev_installed_icons, cfg, &data_home, cache_timeout)
+}
+
+/// Refreshes XDG `.desktop` and hicolor icons strictly inside an explicit `data_home` directory.
+pub fn refresh_xdg_registration_in(
+    prefix: &Path,
+    prev_installed_icons: &[String],
+    cfg: &LinuxUpdateConfig,
+    data_home: &Path,
+    cache_timeout: Duration,
+) -> Result<XdgRefreshOutcome, String> {
     let uid = dirfd::effective_uid();
     let apps_dir = data_home.join("applications");
     let desktop_name = format!("{}.desktop", cfg.wm_class);
@@ -323,7 +368,7 @@ pub fn refresh_xdg_registration_with_timeout(
     }
 
     if xdg_registered || !installed_icons.is_empty() {
-        update_desktop_caches(&data_home, cache_timeout);
+        update_desktop_caches(data_home, cache_timeout);
     }
     Ok(XdgRefreshOutcome {
         xdg_registered,
@@ -354,9 +399,18 @@ pub(super) fn remove_xdg_registration(
     prefix: &Path,
     receipt: &InstallReceipt,
     cfg: &LinuxUpdateConfig,
+    data_home_override: Option<&Path>,
 ) {
-    let Some(data_home) = xdg_data_home() else {
-        return;
+    let owned_dh;
+    let data_home = match data_home_override {
+        Some(p) => p,
+        None => match xdg_data_home() {
+            Some(p) => {
+                owned_dh = p;
+                owned_dh.as_path()
+            }
+            None => return,
+        },
     };
     let uid = dirfd::effective_uid();
     let desktop_path = data_home
@@ -386,7 +440,7 @@ pub(super) fn remove_xdg_registration(
         }
     }
     if removed_any {
-        update_desktop_caches(&data_home, DEFAULT_XDG_CACHE_TIMEOUT);
+        update_desktop_caches(data_home, DEFAULT_XDG_CACHE_TIMEOUT);
     }
 }
 
@@ -444,15 +498,24 @@ fn update_desktop_caches(data_home: &Path, timeout: Duration) {
 pub(super) fn install_local_bin_symlink(
     prefix: &Path,
     cfg: &LinuxUpdateConfig,
+    local_bin_override: Option<&Path>,
 ) -> Result<(), String> {
-    let Some(bin_dir) = local_bin_dir() else {
-        return Ok(());
+    let owned_bin;
+    let bin_dir = match local_bin_override {
+        Some(p) => p,
+        None => match local_bin_dir() {
+            Some(p) => {
+                owned_bin = p;
+                owned_bin.as_path()
+            }
+            None => return Ok(()),
+        },
     };
     let uid = dirfd::effective_uid();
-    fs::create_dir_all(&bin_dir)
+    fs::create_dir_all(bin_dir)
         .map_err(|e| format!("could not create {}: {e}", bin_dir.display()))?;
-    let bin_parent_id = dirfd::check_parent_dir(&bin_dir, uid)?;
-    let _bin_vdir = VerifiedDir::open_pinned(&bin_dir, bin_parent_id, uid)?;
+    let bin_parent_id = dirfd::check_parent_dir(bin_dir, uid)?;
+    let _bin_vdir = VerifiedDir::open_pinned(bin_dir, bin_parent_id, uid)?;
 
     let link_path = bin_dir.join(&cfg.package_name);
     let target = prefix.join("bin").join(&cfg.package_name);
@@ -482,9 +545,21 @@ pub(super) fn install_local_bin_symlink(
     Ok(())
 }
 
-pub(super) fn remove_local_bin_symlink(prefix: &Path, cfg: &LinuxUpdateConfig) {
-    let Some(bin_dir) = local_bin_dir() else {
-        return;
+pub(super) fn remove_local_bin_symlink(
+    prefix: &Path,
+    cfg: &LinuxUpdateConfig,
+    local_bin_override: Option<&Path>,
+) {
+    let owned_bin;
+    let bin_dir = match local_bin_override {
+        Some(p) => p,
+        None => match local_bin_dir() {
+            Some(p) => {
+                owned_bin = p;
+                owned_bin.as_path()
+            }
+            None => return,
+        },
     };
     let link_path = bin_dir.join(&cfg.package_name);
     let Ok(meta) = fs::symlink_metadata(&link_path) else {

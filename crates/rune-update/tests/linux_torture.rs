@@ -25,28 +25,17 @@ use rune_update::fault::{FaultAction, FaultPlan, FaultSite, Timeouts, with_fault
 use rune_update::linux::clone::{CopyMethod, FAULT_LINUX_CLONE, LinuxCloner};
 use rune_update::linux::dirfd::{self, VerifiedDir};
 use rune_update::linux::env::{safe_cwd, scrub_appimage_env_vars};
-use rune_update::linux::receipt::{
-    StagedKind, StagedLinux, StagedMeta, read_installed_receipt, read_staged_receipt,
-    stat_staged_payload, stat_staged_unpacked_bin, sync_installed_receipt, take_apply_failure,
-    write_staged_receipt,
-};
-use rune_update::linux::spawn::{spawn_supervisor_with_exe, sweep_stale_siblings};
-use rune_update::linux::unpacked::{
-    INSTALL_SCHEMA, InstallReceipt, UNPACKED_SUBDIR, install_linux, read_install_receipt,
-    uninstall_linux, write_install_receipt,
-};
-use rune_update::linux::xdg::{
-    desktop_entry_content, desktop_owned_by_prefix, quote_desktop_exec,
-    refresh_xdg_registration_with_timeout,
-};
-use rune_update::linux::{LinuxUpdateConfig, appimage, delta};
+use rune_update::linux::receipt::{StagedKind, StagedLinux, StagedMeta};
+use rune_update::linux::unpacked::{INSTALL_SCHEMA, InstallReceipt, UNPACKED_SUBDIR};
+use rune_update::linux::xdg::XdgPaths;
+use rune_update::linux::{LinuxUpdateConfig, appimage, delta, receipt, spawn, unpacked, xdg};
 use rune_update::model::BuildChannel;
 use rune_update::store::{MemoryUpdateStore, UpdateStore as _};
 use rune_update::tx::linux::{
     FAULT_SWAP_EXCHANGE, FAULT_SWAP_HARDLINK_BACKUP, FAULT_SWAP_THREE_STEP_PLACE_NEW,
     verify_ready_receipt,
 };
-use rune_update::tx::{BundleTx, TxState};
+use rune_update::tx::{BundleTx, InstallLock, TxState};
 
 use support::probe_builder::{ProbeSpec, stamp_probe_binary};
 use support::proc_inspect::{kill_and_reap, wait_child_timeout};
@@ -59,22 +48,20 @@ fn spec<'a>(app: &'a str, version: &'a str, mode: &'a str) -> ProbeSpec<'a> {
     ProbeSpec {
         app,
         version,
-        channel: "dev",
         mode,
-        extra_u64: 0,
+        ..ProbeSpec::default()
     }
 }
 
 fn fast_plan() -> FaultPlan {
-    FaultPlan {
-        timeouts: Timeouts {
-            exit_wait_ms: 800,
-            main_timeout_ms: 350,
-            first_frame_ms: 350,
-            fallback_survival_ms: 150,
-        },
-        ..FaultPlan::default()
-    }
+    let mut p = FaultPlan::default();
+    p.timeouts = Timeouts {
+        exit_wait_ms: 800,
+        main_timeout_ms: 350,
+        first_frame_ms: 350,
+        fallback_survival_ms: 150,
+    };
+    p
 }
 
 fn fail_rule(plan: FaultPlan, key: &str, msg: &str) -> FaultPlan {
@@ -90,31 +77,27 @@ fn test_cfg(app: &str, ver: &str) -> LinuxUpdateConfig {
         .with_version_banner_prefix(app)
 }
 
-fn mk_dir_0700(p: &Path) {
+fn mk_dir(p: &Path, m: u32) {
     fs::create_dir_all(p).unwrap();
-    fs::set_permissions(p, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(p, Permissions::from_mode(m)).unwrap();
 }
 
 fn mk_unpacked(root: &Path, pkg: &str, sp: &ProbeSpec<'_>) {
     stamp_probe_binary(&probe_bin(), &root.join("bin").join(pkg), sp).unwrap();
-    let rec = InstallReceipt {
-        schema: INSTALL_SCHEMA,
-        channel: "dev".into(),
-        installed_at: 1_700_000_000,
-        xdg_registered: false,
-        installed_icons: Vec::new(),
-    };
-    write_install_receipt(root, &rec).unwrap();
+    unpacked::write_install_receipt(
+        root,
+        &InstallReceipt {
+            schema: INSTALL_SCHEMA,
+            channel: "dev".into(),
+            installed_at: 1,
+            xdg_registered: false,
+            installed_icons: vec![],
+        },
+    )
+    .unwrap();
 }
 
-fn write_ready(
-    updates: &Path,
-    sha: &str,
-    kind: StagedKind,
-    payload: &str,
-    meta: StagedMeta,
-    rdir: &Path,
-) {
+fn write_ready(u: &Path, sha: &str, kind: StagedKind, payload: &str, m: StagedMeta, rdir: &Path) {
     let dir = rdir.file_name().unwrap().to_str().unwrap().to_owned();
     let rec = StagedLinux {
         kind,
@@ -123,46 +106,41 @@ fn write_ready(
         dir,
         payload: payload.into(),
         root: None,
-        dev: meta.dev,
-        ino: meta.ino,
-        size: meta.size,
-        ctime_nsec: meta.ctime_nsec,
+        dev: m.dev,
+        ino: m.ino,
+        size: m.size,
+        ctime_nsec: m.ctime_nsec,
         needs_extract_and_run: false,
     };
-    write_staged_receipt(updates, &rec).unwrap();
+    receipt::write_staged_receipt(u, &rec).unwrap();
 }
 
 fn spawn_exe_sleeper(exe: &Path, ms: u64) -> Child {
-    Command::new(exe)
-        .args(["--grandchild-sleep", &ms.to_string()])
+    let mut c = Command::new(exe);
+    c.args(["--grandchild-sleep", &ms.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::null());
+    c.spawn().unwrap()
 }
 
 fn wait_timing(updates: &Path, timeout: Duration) -> serde_json::Value {
-    let path = updates.join("apply-timing.json");
+    let p = updates.join("apply-timing.json");
     let start = now();
     while now().saturating_duration_since(start) < timeout {
-        if let Ok(txt) = fs::read_to_string(&path)
-            && let Ok(val) = serde_json::from_str(&txt)
+        if let Ok(t) = fs::read_to_string(&p)
+            && let Ok(v) = serde_json::from_str(&t)
         {
-            return val;
+            return v;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("timed out waiting for {}", path.display());
+    panic!("timed out: {}", p.display());
 }
 
 fn ver_of(bin: &Path) -> String {
     let out = Command::new(bin).arg("--version").output().unwrap();
-    assert!(
-        out.status.success(),
-        "--version failed for {}",
-        bin.display()
-    );
+    assert!(out.status.success());
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
@@ -174,77 +152,98 @@ struct HandoffRun {
     old_parent: Child,
 }
 
+fn prep_unpacked(
+    sb: &Path,
+    v2_mode: &str,
+) -> (
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    StagedMeta,
+    String,
+    (u64, u64),
+) {
+    let updates = sb.join("updates");
+    mk_dir(&updates, 0o700);
+    let sha = "a".repeat(64);
+    let ready_dir = updates.join(format!("ready-{sha}-{}-1", std::process::id()));
+    mk_dir(&ready_dir, 0o700);
+    let (dest, staged) = (sb.join("install"), ready_dir.join(UNPACKED_SUBDIR));
+    mk_unpacked(&dest, "rune-app", &spec("rune-app", "1.0.0", "happy"));
+    mk_unpacked(&staged, "rune-app", &spec("rune-app", "2.0.0", v2_mode));
+    let meta = receipt::stat_staged_unpacked_bin(&ready_dir, UNPACKED_SUBDIR, "rune-app").unwrap();
+    write_ready(
+        &updates,
+        &sha,
+        StagedKind::Unpacked,
+        UNPACKED_SUBDIR,
+        meta,
+        &ready_dir,
+    );
+    let pid_id = dirfd::check_parent_dir(sb, dirfd::effective_uid()).unwrap();
+    (dest, updates, ready_dir, staged, meta, sha, pid_id)
+}
+
 fn run_handoff(
     sb: &Path,
-    unpacked: bool,
-    v2_mode: &str,
+    is_unp: bool,
+    mode: &str,
     plan: FaultPlan,
-    relaunch: bool,
-    old_ms: u64,
+    rel: bool,
+    ms: u64,
 ) -> HandoffRun {
-    let updates = sb.join("updates");
-    mk_dir_0700(&updates);
-    let sha = if unpacked { "a" } else { "b" }.repeat(64);
-    let ready_dir = updates.join(format!("ready-{sha}-{}-1", std::process::id()));
-    mk_dir_0700(&ready_dir);
-    let (v1, v2) = (
-        spec("rune-app", "1.0.0", "happy"),
-        spec("rune-app", "2.0.0", v2_mode),
-    );
-    let (dest, staged, meta, bin_opt) = if unpacked {
-        let dest = sb.join("install");
-        mk_unpacked(&dest, "rune-app", &v1);
-        let staged = ready_dir.join(UNPACKED_SUBDIR);
-        mk_unpacked(&staged, "rune-app", &v2);
-        let meta = stat_staged_unpacked_bin(&ready_dir, UNPACKED_SUBDIR, "rune-app").unwrap();
-        write_ready(
-            &updates,
-            &sha,
-            StagedKind::Unpacked,
-            UNPACKED_SUBDIR,
-            meta,
-            &ready_dir,
-        );
-        (dest, staged, meta, Some("rune-app"))
+    let (dest, updates, ready_dir, staged, meta, sha, pid_id, bin_opt) = if is_unp {
+        let (d, u, r, s, m, sh, p) = prep_unpacked(sb, mode);
+        (d, u, r, s, m, sh, p, Some("rune-app"))
     } else {
-        let dest = sb.join("Demo.AppImage");
-        stamp_probe_binary(&probe_bin(), &dest, &v1).unwrap();
-        let staged = ready_dir.join("update.AppImage");
-        stamp_probe_binary(&probe_bin(), &staged, &v2).unwrap();
-        let meta = stat_staged_payload(&ready_dir, "update.AppImage").unwrap();
-        write_ready(
-            &updates,
-            &sha,
-            StagedKind::AppImage,
-            "update.AppImage",
-            meta,
-            &ready_dir,
+        let (u, sh) = (sb.join("updates"), "b".repeat(64));
+        let r = u.join(format!("ready-{sh}-{}-1", std::process::id()));
+        mk_dir(&u, 0o700);
+        mk_dir(&r, 0o700);
+        let (d, s, pb) = (
+            sb.join("Demo.AppImage"),
+            r.join("update.AppImage"),
+            probe_bin(),
         );
-        (dest, staged, meta, None)
+        stamp_probe_binary(&pb, &d, &spec("rune-app", "1.0.0", "happy")).unwrap();
+        stamp_probe_binary(&pb, &s, &spec("rune-app", "2.0.0", mode)).unwrap();
+        let m = receipt::stat_staged_payload(&r, "update.AppImage").unwrap();
+        write_ready(&u, &sh, StagedKind::AppImage, "update.AppImage", m, &r);
+        (
+            d,
+            u,
+            r,
+            s,
+            m,
+            sh,
+            dirfd::check_parent_dir(sb, dirfd::effective_uid()).unwrap(),
+            None,
+        )
     };
-    let parent_id = dirfd::check_parent_dir(sb, dirfd::effective_uid()).unwrap();
     let cfg = test_cfg("rune-app", "1.0.0");
-    let mut old_parent = spawn_exe_sleeper(&probe_bin(), old_ms);
+    let mut old_parent = spawn_exe_sleeper(&probe_bin(), ms);
+    let pb = probe_bin();
     let res = with_fault_plan(plan, || {
-        spawn_supervisor_with_exe(
-            &probe_bin(),
+        spawn::spawn_supervisor_with_exe(
+            &pb,
             old_parent.id(),
             &dest,
             &staged,
             &ready_dir,
-            parent_id,
+            pid_id,
             meta,
             "2.0.0",
             &sha,
             &updates,
-            relaunch,
+            rel,
             false,
             bin_opt,
             &[],
             &cfg,
         )
     });
-    if relaunch && res.is_ok() {
+    if rel && res.is_ok() {
         kill_and_reap(&mut old_parent);
     }
     HandoffRun {
@@ -272,22 +271,28 @@ fn linux_overlapped_mgr_unpacked_swap_zero_leaks() {
     assert_eq!(timing["swapped_via"], "dir_rename_exchange");
     assert_eq!(timing["launched_via"], "direct_overlapped");
     assert_eq!(ver_of(&r.dest.join("bin/rune-app")), "rune-app 2.0.0 (dev)");
-    assert!(!r.ready_dir.exists() && read_staged_receipt(&r.updates).is_none());
-    assert_eq!(read_installed_receipt(&r.updates).unwrap().version, "2.0.0");
+    assert!(!r.ready_dir.exists() && receipt::read_staged_receipt(&r.updates).is_none());
+    assert_eq!(
+        receipt::read_installed_receipt(&r.updates).unwrap().version,
+        "2.0.0"
+    );
+    // Blocker 2: default platform() never silently lies UpToDate when no feed is configured.
+    let pcfg = test_cfg("rune-app", "2.0.0")
+        .updater
+        .with_updates_dir(&r.updates);
+    let plat = rune_update::linux::platform(&r.dest.join("bin/rune-app"), &pcfg).unwrap();
+    assert!(plat.check().is_err());
     fs::remove_dir_all(&sb).ok();
 }
 
 #[test]
 fn linux_overlapped_mgr_appimage_swap_and_three_fallbacks() {
     let sb = support::unique_sandbox("mgr-appimage");
+    let f2: &[&str] = &[FAULT_SWAP_EXCHANGE, FAULT_SWAP_HARDLINK_BACKUP];
     let cases: [(&str, &[&str], &str); 3] = [
         ("exchange", &[], "rename_exchange"),
         ("linkat", &[FAULT_SWAP_EXCHANGE], "linkat_renameat"),
-        (
-            "copybak",
-            &[FAULT_SWAP_EXCHANGE, FAULT_SWAP_HARDLINK_BACKUP],
-            "copy_backup_renameat",
-        ),
+        ("copybak", f2, "copy_backup_renameat"),
     ];
     for (label, faults, want) in cases {
         let dir = sb.join(label);
@@ -308,14 +313,23 @@ fn linux_overlapped_mgr_appimage_swap_and_three_fallbacks() {
             assert_eq!(fs::read(&live).unwrap(), b"v1-payload");
         });
     }
+    // Blocker 3: reject identical path and hardlinked live/staged sharing (st_dev, st_ino).
+    let same_dir = sb.join("same-ino");
+    fs::create_dir_all(&same_dir).unwrap();
+    let same_live = same_dir.join("App.AppImage");
+    let same_hard = same_dir.join("Hard.AppImage");
+    fs::write(&same_live, b"keep-me").unwrap();
+    fs::hard_link(&same_live, &same_hard).unwrap();
+    for bad in [&same_live, &same_hard] {
+        let mut tx = BundleTx::new(&same_live);
+        tx.acquire_lock(false).unwrap();
+        assert!(tx.swap(bad).is_err());
+    }
+    assert_eq!(fs::read(&same_live).unwrap(), b"keep-me");
 
     let mut r = run_handoff(&sb, false, "fuse_mount_fail", fast_plan(), true, 5000);
     kill_and_reap(&mut r.old_parent);
-    assert!(
-        r.res.is_ok(),
-        "1-shot FUSE->extract retry failed: {:?}",
-        r.res
-    );
+    assert!(r.res.is_ok(), "{:?}", r.res);
     let timing = wait_timing(&r.updates, Duration::from_secs(4));
     assert_eq!(timing["ok"], true);
     assert!(timing["marks_delta_us"]["helper.spawned_extract_retry"].is_u64());
@@ -339,11 +353,8 @@ fn linux_unpacked_three_step_fallback_and_place_new_restore() {
 
     let sub_fail = sb.join("fail");
     fs::create_dir_all(&sub_fail).unwrap();
-    let p_fail = fail_rule(
-        fail_rule(fast_plan(), FAULT_SWAP_EXCHANGE, "enosys"),
-        FAULT_SWAP_THREE_STEP_PLACE_NEW,
-        "eio",
-    );
+    let p1 = fail_rule(fast_plan(), FAULT_SWAP_EXCHANGE, "enosys");
+    let p_fail = fail_rule(p1, FAULT_SWAP_THREE_STEP_PLACE_NEW, "eio");
     let mut r2 = run_unpacked(&sub_fail, "happy", p_fail, true, 200);
     kill_and_reap(&mut r2.old_parent);
     assert!(r2.res.is_err());
@@ -368,22 +379,25 @@ fn linux_pre_m_crash_corrupt_wrong_arch_and_hang_zero_blackout() {
         assert_eq!(timing["ok"], false);
         assert!(timing["marks_delta_us"]["helper.rolled_back"].is_u64());
         assert_eq!(ver_of(&r.dest.join("bin/rune-app")), "rune-app 1.0.0 (dev)");
-        assert!(!r.ready_dir.exists() && take_apply_failure(&r.updates).is_some());
+        assert!(!r.ready_dir.exists() && receipt::take_apply_failure(&r.updates).is_some());
     }
 
     let bad = sb.join("corrupt.bin");
     fs::write(&bad, b"not-an-elf").unwrap();
     assert!(appimage::validate_elf64_host_header(&bad, "corrupt").is_err());
-    let mut wrong = [0u8; 72];
-    wrong[0..6].copy_from_slice(b"\x7fELF\x02\x01");
-    let bad_mach: u16 = if cfg!(target_arch = "x86_64") {
-        183
-    } else {
-        62
-    };
-    wrong[18..20].copy_from_slice(&bad_mach.to_le_bytes());
     let wa = sb.join("wrong-arch.AppImage");
-    fs::write(&wa, wrong).unwrap();
+    fs::write(
+        &wa,
+        elf64_stub(
+            if cfg!(target_arch = "x86_64") {
+                183
+            } else {
+                62
+            },
+            b"",
+        ),
+    )
+    .unwrap();
     assert!(appimage::validate_appimage_header(&wa).is_err());
     fs::remove_dir_all(&sb).ok();
 }
@@ -391,26 +405,12 @@ fn linux_pre_m_crash_corrupt_wrong_arch_and_hang_zero_blackout() {
 #[test]
 fn linux_parent_ctrl_pipe_early_drop_completes_rollback_cleanly() {
     let sb = support::unique_sandbox("ctrl-drop");
-    let updates = sb.join("updates");
-    mk_dir_0700(&updates);
-    let dest = sb.join("install");
-    mk_unpacked(&dest, "rune-app", &spec("rune-app", "1.0.0", "happy"));
-    let sha = "c".repeat(64);
-    let ready_dir = updates.join(format!("ready-{sha}-{}-1", std::process::id()));
-    mk_dir_0700(&ready_dir);
-    mk_unpacked(
-        &ready_dir.join(UNPACKED_SUBDIR),
-        "rune-app",
-        &spec("rune-app", "2.0.0", "hang_before_m"),
-    );
-    let meta = stat_staged_unpacked_bin(&ready_dir, UNPACKED_SUBDIR, "rune-app").unwrap();
-    let parent_id = dirfd::check_parent_dir(&sb, dirfd::effective_uid()).unwrap();
-
+    let (dest, updates, ready_dir, _, meta, sha, parent_id) = prep_unpacked(&sb, "hang_before_m");
     let mut fds = [-1 as libc::c_int; 2];
     // SAFETY: valid 2-element array for pipe2.
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
     let (ctrl_r, ctrl_w) = (fds[0], fds[1]);
-    let mut args = LinuxApplyArgs {
+    let args = LinuxApplyArgs {
         wait: std::process::id(),
         dest: dest.clone(),
         ready_dir,
@@ -431,10 +431,9 @@ fn linux_parent_ctrl_pipe_early_drop_completes_rollback_cleanly() {
         bin_name: "rune-app".into(),
         ..LinuxApplyArgs::default()
     };
-    args.extract_and_run = false;
     let mut cmd = Command::new(probe_bin());
-    cmd.args(build_linux_apply_argv(&args))
-        .stdin(Stdio::null())
+    cmd.args(build_linux_apply_argv(&args));
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: async-signal-safe dup2 in pre_exec.
@@ -453,14 +452,12 @@ fn linux_parent_ctrl_pipe_early_drop_completes_rollback_cleanly() {
         std::thread::sleep(Duration::from_millis(60));
         libc::close(ctrl_r);
     }
-    assert!(
-        !wait_child_timeout(&mut sup, Duration::from_secs(4))
-            .unwrap()
-            .unwrap()
-            .success()
-    );
-    let timing = wait_timing(&updates, Duration::from_secs(2));
-    assert!(timing["marks_delta_us"]["helper.rolled_back"].is_u64());
+    let sup_st = wait_child_timeout(&mut sup, Duration::from_secs(4))
+        .unwrap()
+        .unwrap();
+    assert!(!sup_st.success());
+    let tm = wait_timing(&updates, Duration::from_secs(2));
+    assert!(tm["marks_delta_us"]["helper.rolled_back"].is_u64());
     assert_eq!(ver_of(&dest.join("bin/rune-app")), "rune-app 1.0.0 (dev)");
     fs::remove_dir_all(&sb).ok();
 }
@@ -485,22 +482,27 @@ fn linux_post_g_pre_r_crash_hang_and_fd_cloexec_grandchild_reap() {
         assert_eq!(timing["ok"], false, "{name}: {timing}");
         assert!(timing["marks_delta_us"]["helper.rolled_back"].is_u64());
         assert_eq!(ver_of(&r.dest.join("bin/rune-app")), "rune-app 1.0.0 (dev)");
-        assert!(take_apply_failure(&r.updates).is_some());
+        assert!(receipt::take_apply_failure(&r.updates).is_some());
+        assert_logged_child_esrch(&r.updates);
     }
 
     let gdir = sb.join("grandchild");
     fs::create_dir_all(&gdir).unwrap();
+    let t0 = now();
     let mut rg = run_unpacked(&gdir, "leak_fd_grandchild", fast_plan(), true, 5000);
     kill_and_reap(&mut rg.old_parent);
     assert!(rg.res.is_ok());
     assert_eq!(wait_timing(&rg.updates, Duration::from_secs(4))["ok"], true);
+    assert!(now().saturating_duration_since(t0) < Duration::from_millis(350));
     assert_eq!(
         ver_of(&rg.dest.join("bin/rune-app")),
         "rune-app 2.0.0 (dev)"
     );
+    // After the 400ms grandchild exits, the entire replacement process group must be ESRCH.
+    std::thread::sleep(Duration::from_millis(450));
+    assert_logged_child_esrch(&rg.updates);
     fs::remove_dir_all(&sb).ok();
 }
-
 #[test]
 fn linux_rollback_rename_failure_retains_stage_and_records_error() {
     let sb = support::unique_sandbox("rollback-fail");
@@ -509,15 +511,29 @@ fn linux_rollback_rename_failure_retains_stage_and_records_error() {
     kill_and_reap(&mut r.old_parent);
     assert!(r.res.is_err());
     assert_eq!(wait_timing(&r.updates, Duration::from_secs(3))["ok"], false);
+    assert!(r.ready_dir.exists());
     assert!(
-        r.ready_dir.exists(),
-        "stage must be retained on rollback failure"
-    );
-    assert!(
-        take_apply_failure(&r.updates)
+        receipt::take_apply_failure(&r.updates)
             .unwrap()
             .contains("rollback failed")
     );
+    // Blocker 1: InstallLock held by another updater blocks concurrent swap & preserves stage.
+    let ldir = sb.join("lock-contend");
+    fs::create_dir_all(&ldir).unwrap();
+    let held = InstallLock::acquire(&ldir.join("install"), false).unwrap();
+    let mut rl = run_unpacked(&ldir, "happy", fast_plan(), true, 200);
+    kill_and_reap(&mut rl.old_parent);
+    assert!(rl.res.is_err() && rl.ready_dir.exists());
+    assert!(
+        receipt::take_apply_failure(&rl.updates)
+            .unwrap()
+            .contains("install lock")
+    );
+    assert_eq!(
+        ver_of(&rl.dest.join("bin/rune-app")),
+        "rune-app 1.0.0 (dev)"
+    );
+    drop(held);
     fs::remove_dir_all(&sb).ok();
 }
 
@@ -535,7 +551,7 @@ fn linux_install_on_quit_receipt_promotion_and_external_invalidation() {
     let bin = r.dest.join("bin/rune-app");
     assert_eq!(ver_of(&bin), "rune-app 2.0.0 (dev)");
     let store = MemoryUpdateStore::default();
-    sync_installed_receipt(&r.updates, &bin, "2.0.0", &store);
+    receipt::sync_installed_receipt(&r.updates, &bin, "2.0.0", &store);
     assert_eq!(
         store.load().unwrap().installed_release.unwrap().version,
         "2.0.0"
@@ -544,8 +560,8 @@ fn linux_install_on_quit_receipt_promotion_and_external_invalidation() {
     let tmp = r.dest.join("bin/rune-app.ext");
     fs::copy(&bin, &tmp).unwrap();
     fs::rename(&tmp, &bin).unwrap();
-    sync_installed_receipt(&r.updates, &bin, "2.0.0", &store);
-    assert!(read_installed_receipt(&r.updates).is_none());
+    receipt::sync_installed_receipt(&r.updates, &bin, "2.0.0", &store);
+    assert!(receipt::read_installed_receipt(&r.updates).is_none());
     assert!(store.load().unwrap().installed_release.is_none());
     fs::remove_dir_all(&sb).ok();
 }
@@ -558,37 +574,73 @@ fn linux_ficlone_latch_fallback_and_ready_delta_chaining() {
     fs::write(&src, &payload).unwrap();
     fs::set_permissions(&src, Permissions::from_mode(0o777)).unwrap();
 
-    let (c1, dst1) = (LinuxCloner::new(), sb.join("dst1.bin"));
-    let p1 = fail_rule(FaultPlan::default(), FAULT_LINUX_CLONE, "ficlone");
-    let o1 = with_fault_plan(p1, || c1.copy_path_or_reflink(&src, &dst1, None)).unwrap();
-    assert!(c1.ficlone_disabled() && o1.method == CopyMethod::CopyFileRange);
-    assert_eq!(fs::metadata(&dst1).unwrap().mode() & 0o7777, 0o755);
-
-    let (c2, dst2) = (LinuxCloner::new(), sb.join("dst2.bin"));
-    let p2 = fail_rule(FaultPlan::default(), FAULT_LINUX_CLONE, "both");
-    let o2 = with_fault_plan(p2, || c2.copy_path_or_reflink(&src, &dst2, Some(0o4777))).unwrap();
-    assert!(c2.ficlone_disabled() && c2.cfr_disabled() && o2.method == CopyMethod::ReadWrite);
-    assert_eq!(fs::metadata(&dst2).unwrap().mode() & 0o7777, 0o755);
+    for (fault, mode_ov, want_m, want_cfr_off) in [
+        ("ficlone", None, CopyMethod::CopyFileRange, false),
+        ("both", Some(0o4777), CopyMethod::ReadWrite, true),
+    ] {
+        let (cl, dst) = (LinuxCloner::new(), sb.join(format!("dst-{fault}.bin")));
+        let plan = fail_rule(FaultPlan::default(), FAULT_LINUX_CLONE, fault);
+        let out = with_fault_plan(plan, || cl.copy_path_or_reflink(&src, &dst, mode_ov)).unwrap();
+        assert!(cl.ficlone_disabled() && cl.cfr_disabled() == want_cfr_off && out.method == want_m);
+        assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o7777, 0o755);
+    }
 
     let ready = sb.join("ready-base");
-    mk_dir_0700(&ready);
+    mk_dir(&ready, 0o700);
     let base_img = ready.join("update.AppImage");
     fs::write(&base_img, &payload).unwrap();
-    let before = stat_staged_payload(&ready, "update.AppImage").unwrap();
+    let before = receipt::stat_staged_payload(&ready, "update.AppImage").unwrap();
     let before_nlink = fs::symlink_metadata(&base_img).unwrap().nlink();
 
-    let ephem = sb.join("delta-base");
-    fs::create_dir_all(&ephem).unwrap();
-    LinuxCloner::new()
+    let (ephem, v2_dir, out_dir) = (
+        sb.join("delta-base"),
+        sb.join("v2-src"),
+        sb.join("delta-out"),
+    );
+    for d in [&ephem, &v2_dir, &out_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let dl_cloner = LinuxCloner::new();
+    dl_cloner
         .copy_path_or_reflink(
             &base_img,
             &ephem.join(delta::APPIMAGE_DELTA_ENTRY),
             Some(0o600),
         )
         .unwrap();
+    let mut v2_bytes = payload.clone();
+    v2_bytes[4096..4112].copy_from_slice(b"RUNE-DELTA-PATCH");
+    fs::write(v2_dir.join(delta::APPIMAGE_DELTA_ENTRY), &v2_bytes).unwrap();
+    let patch_file = sb.join("app.rnpatch");
+    rune_update::delta::create_patch(
+        &ephem,
+        &v2_dir,
+        &patch_file,
+        &rune_update::delta::DiffOptions::default(),
+    )
+    .unwrap();
+    let hook: rune_update::delta::CloneFileFn<'_> =
+        &|s, d, m| dl_cloner.try_clone_for_delta(s, d, m);
+    let pf = fs::File::open(&patch_file).unwrap();
+    rune_update::delta::apply_patch_reader_with(
+        &ephem,
+        pf,
+        &out_dir,
+        None,
+        None,
+        rune_update::delta::ApplyHooks {
+            clone_file: Some(hook),
+            on_progress: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(out_dir.join(delta::APPIMAGE_DELTA_ENTRY)).unwrap(),
+        v2_bytes
+    );
     assert_eq!(
         before,
-        stat_staged_payload(&ready, "update.AppImage").unwrap()
+        receipt::stat_staged_payload(&ready, "update.AppImage").unwrap()
     );
     assert_eq!(
         fs::symlink_metadata(&base_img).unwrap().nlink(),
@@ -599,15 +651,15 @@ fn linux_ficlone_latch_fallback_and_ready_delta_chaining() {
 
 fn run_toctou_race(sb: &Path, uid: u32, iters: usize) {
     let [target, decoy, park] = ["race-t", "race-d", "race-p"].map(|n| sb.join(n));
-    fs::create_dir_all(&target).unwrap();
-    fs::create_dir_all(&decoy).unwrap();
+    mk_dir(&target, 0o700);
+    mk_dir(&decoy, 0o700);
     fs::write(target.join("k"), b"real").unwrap();
     fs::write(decoy.join("k"), b"decoy").unwrap();
     let orig_id = dirfd::check_parent_dir(&target, uid).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = Arc::clone(&stop);
-    let (t2, d2, p2) = (target.clone(), decoy.clone(), park.clone());
+    let [t2, d2, p2] = [target.clone(), decoy.clone(), park];
     let racer = std::thread::spawn(move || {
         while !stop2.load(Ordering::Relaxed) {
             if fs::rename(&t2, &p2).is_ok() {
@@ -637,8 +689,7 @@ fn linux_verified_dir_toctou_race_1000_iters_and_squat_permissions() {
     let uid = dirfd::effective_uid();
     let [ww, n700, real_d, link_d] = ["ww", "n700", "real", "link"].map(|n| sb.join(n));
     for (p, m) in [(&ww, 0o777), (&n700, 0o755), (&real_d, 0o700)] {
-        fs::create_dir_all(p).unwrap();
-        fs::set_permissions(p, Permissions::from_mode(m)).unwrap();
+        mk_dir(p, m);
     }
     symlink(&real_d, &link_d).unwrap();
     assert!(dirfd::check_parent_dir(&ww, uid).is_err());
@@ -651,51 +702,68 @@ fn linux_verified_dir_toctou_race_1000_iters_and_squat_permissions() {
 #[test]
 fn linux_install_uninstall_cli_data_guard_xdg_escaping_and_timeout() {
     let sb = support::unique_sandbox("install-cli");
-    let cfg =
-        test_cfg("rune-cli-test", "1.0.0").with_legacy_desktop_marker("X-OpenCode-Managed=true");
-    let esc = quote_desktop_exec(Path::new("/opt/My App/50% $ok \"q\"\\bin")).unwrap();
+    let xdg = XdgPaths::from_root(&sb);
+    let cfg = test_cfg("rune-cli-test", "1.0.0")
+        .with_legacy_desktop_marker("X-OpenCode-Managed=true")
+        .with_legacy_desktop_prefix_key("X-OpenCode-Prefix")
+        .with_user_data_sentinel("opencode.sqlite");
+    let esc = xdg::quote_desktop_exec(Path::new("/opt/My App/50% $ok \"q\"\\bin")).unwrap();
     assert!(esc.contains("%%") && esc.contains("\\\\"), "escaped={esc}");
-    assert!(quote_desktop_exec(Path::new("/bad/\npath")).is_err());
+    assert!(xdg::quote_desktop_exec(Path::new("/bad/\npath")).is_err());
 
     let data_dir = sb.join("user-data");
     fs::create_dir_all(&data_dir).unwrap();
     fs::write(data_dir.join("opencode.sqlite"), b"db").unwrap();
-    assert!(install_linux(&cfg, Some(&data_dir), Some(&probe_bin()), false).is_err());
-    assert!(uninstall_linux(&cfg, Some(&data_dir)).is_err());
+    let pb = probe_bin();
+    assert!(
+        unpacked::install_linux_in(&cfg, Some(&data_dir), Some(&pb), true, Some(&xdg)).is_err()
+    );
+    assert!(unpacked::uninstall_linux_in(&cfg, Some(&data_dir), Some(&xdg)).is_err());
 
     let prefix = sb.join("prefix-inst");
     assert_eq!(
-        install_linux(&cfg, Some(&prefix), Some(&probe_bin()), false).unwrap(),
+        unpacked::install_linux_in(&cfg, Some(&prefix), Some(&pb), true, Some(&xdg)).unwrap(),
         prefix
     );
-    assert!(read_install_receipt(&prefix).is_some() && prefix.join("bin/rune-cli-test").is_file());
-
-    let legacy_desktop = sb.join("legacy.desktop");
-    let dtxt = format!(
-        "[Desktop Entry]\nName=T\nX-OpenCode-Managed=true\nX-OpenCode-Prefix={}\n",
-        prefix.display()
+    assert!(
+        unpacked::read_install_receipt(&prefix).is_some()
+            && prefix.join("bin/rune-cli-test").is_file()
     );
-    fs::write(&legacy_desktop, dtxt).unwrap();
-    assert!(desktop_owned_by_prefix(
-        &legacy_desktop,
+    let desktop = xdg
+        .data_home
+        .join(format!("applications/{}.desktop", cfg.wm_class));
+    assert!(xdg.local_bin.join("rune-cli-test").is_symlink() && desktop.is_file());
+
+    let legacy = sb.join("legacy.desktop");
+    let pstr = prefix.display();
+    fs::write(
+        &legacy,
+        format!("[Desktop Entry]\nName=T\nX-OpenCode-Managed=true\nX-OpenCode-Prefix={pstr}\n"),
+    )
+    .unwrap();
+    assert!(xdg::desktop_owned_by_prefix(
+        &legacy,
         &prefix,
         &cfg,
         dirfd::effective_uid()
     ));
-    assert!(
-        desktop_entry_content(&prefix, &cfg)
-            .unwrap()
-            .contains("X-Rune-Managed=true")
-    );
+    let body = xdg::desktop_entry_content(&prefix, &cfg).unwrap();
+    assert!(body.contains("X-Rune-Managed=true"));
 
     let t0 = now();
-    refresh_xdg_registration_with_timeout(&prefix, &[], &cfg, Duration::from_millis(200)).ok();
+    xdg::refresh_xdg_registration_in(
+        &prefix,
+        &[],
+        &cfg,
+        &xdg.data_home,
+        Duration::from_millis(200),
+    )
+    .unwrap();
     assert!(now().saturating_duration_since(t0) < Duration::from_secs(2));
-    uninstall_linux(&cfg, Some(&prefix)).unwrap();
-    assert!(!prefix.exists());
+    unpacked::uninstall_linux_in(&cfg, Some(&prefix), Some(&xdg)).unwrap();
+    assert!(!prefix.exists() && !desktop.exists() && !xdg.local_bin.join("rune-cli-test").exists());
     fs::remove_dir_all(&sb).ok();
 }
-
 #[test]
 fn linux_sweep_stale_siblings_positive_gui_identity() {
     let sb = support::unique_sandbox("sweep-siblings");
@@ -705,18 +773,15 @@ fn linux_sweep_stale_siblings_positive_gui_identity() {
     stamp_probe_binary(&probe_bin(), &old_gui, &happy).unwrap();
     stamp_probe_binary(&probe_bin(), &sidecar, &happy).unwrap();
 
-    let mut stale_gui = spawn_exe_sleeper(&old_gui, 5000);
-    let mut keep_cli = spawn_exe_sleeper(&sidecar, 5000);
+    let mut stale = spawn_exe_sleeper(&old_gui, 5000);
+    let mut cli = spawn_exe_sleeper(&sidecar, 5000);
     std::thread::sleep(Duration::from_millis(40));
-    assert!(sweep_stale_siblings(0, 0, &sb.join("new"), Some(&old_gui), &cfg) >= 1);
-    assert!(
-        wait_child_timeout(&mut stale_gui, Duration::from_secs(2))
-            .unwrap()
-            .is_some()
-    );
-    assert!(keep_cli.try_wait().unwrap().is_none());
-    kill_and_reap(&mut keep_cli);
-    kill_and_reap(&mut stale_gui);
+    assert!(spawn::sweep_stale_siblings(0, 0, &sb.join("new"), Some(&old_gui), &cfg) >= 1);
+    let exited = wait_child_timeout(&mut stale, Duration::from_secs(2)).unwrap();
+    assert!(exited.is_some());
+    assert!(cli.try_wait().unwrap().is_none());
+    kill_and_reap(&mut cli);
+    kill_and_reap(&mut stale);
     fs::remove_dir_all(&sb).ok();
 }
 
@@ -724,35 +789,37 @@ fn linux_sweep_stale_siblings_positive_gui_identity() {
 fn linux_env_scrub_ld_preload_whitespace_colon_and_old_appdir_cwd() {
     let sb = support::unique_sandbox("env-scrub");
     let old_ad = PathBuf::from("/tmp/.mount_RuneOld123");
-    let pairs = [
+    let lp = "/tmp/.mount_RuneOld123/a.so /usr/lib/keep.so:/tmp/.mount_RuneOld123/b.so\t/lib/ok.so";
+    let llp = "/tmp/.mount_RuneOld123/usr/lib:/usr/local/lib";
+    let base: Vec<(OsString, OsString)> = [
         ("APPIMAGE", "/opt/Old.AppImage"),
         ("TARGET_APPIMAGE", "/opt/Old.AppImage"),
         ("RUNE_UPDATE_READY_FD", "3"),
         ("OPENCODE_UPDATE_WAIT_FD", "4"),
         ("CUSTOM_LEGACY_READY_FD", "5"),
         ("XDG_ACTIVATION_TOKEN", "tok-123"),
-        (
-            "LD_LIBRARY_PATH",
-            "/tmp/.mount_RuneOld123/usr/lib:/usr/local/lib",
-        ),
-        (
-            "LD_PRELOAD",
-            "/tmp/.mount_RuneOld123/a.so /usr/lib/keep.so:/tmp/.mount_RuneOld123/b.so\t/lib/ok.so",
-        ),
-    ];
-    let base: Vec<(OsString, OsString)> = pairs
-        .into_iter()
-        .map(|(k, v)| (k.into(), v.into()))
-        .collect();
+        ("LD_LIBRARY_PATH", llp),
+        ("LD_PRELOAD", lp),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
     let out = scrub_appimage_env_vars(&base, Some(&old_ad), Some("CUSTOM_LEGACY"));
     let get = |k: &str| {
         out.iter()
             .find(|(ek, _)| ek == k)
             .map(|(_, v)| v.to_string_lossy().into_owned())
     };
-    assert!(get("APPIMAGE").is_none() && get("TARGET_APPIMAGE").is_none());
-    assert!(get("RUNE_UPDATE_READY_FD").is_none() && get("OPENCODE_UPDATE_WAIT_FD").is_none());
-    assert!(get("CUSTOM_LEGACY_READY_FD").is_none());
+    let gone = [
+        "APPIMAGE",
+        "TARGET_APPIMAGE",
+        "RUNE_UPDATE_READY_FD",
+        "OPENCODE_UPDATE_WAIT_FD",
+        "CUSTOM_LEGACY_READY_FD",
+    ];
+    for g in gone {
+        assert!(get(g).is_none(), "{g}");
+    }
     assert_eq!(get("APPIMAGELAUNCHER_DISABLE").as_deref(), Some("1"));
     assert_eq!(get("XDG_ACTIVATION_TOKEN").as_deref(), Some("tok-123"));
     assert_eq!(get("LD_LIBRARY_PATH").as_deref(), Some("/usr/local/lib"));
@@ -762,30 +829,53 @@ fn linux_env_scrub_ld_preload_whitespace_colon_and_old_appdir_cwd() {
     );
 
     let no_exec = sb.join("no-x");
-    fs::create_dir_all(&no_exec).unwrap();
-    fs::set_permissions(&no_exec, Permissions::from_mode(0o600)).unwrap();
+    mk_dir(&no_exec, 0o600);
     assert_ne!(safe_cwd(Some(&no_exec), Some(&no_exec), Some(&sb)), no_exec);
     fs::set_permissions(&no_exec, Permissions::from_mode(0o700)).ok();
 
     let rdir = sb.join("ready-dir");
-    let rec = rune_core::handoff::ReadyReceipt::new(std::process::id(), "app.test", 12, "2.0.0");
+    let pid = std::process::id();
+    let rec = rune_core::handoff::ReadyReceipt::new(pid, "app.test", 12, "2.0.0");
     rec.write_in(Some(rdir.as_os_str())).unwrap().unwrap();
-    let got = verify_ready_receipt(
-        &rdir,
-        "app.test",
-        std::process::id(),
-        Duration::from_millis(200),
-    )
-    .unwrap();
+    let got = verify_ready_receipt(&rdir, "app.test", pid, Duration::from_millis(200)).unwrap();
     assert!(got.contains("\"bundle_id\":\"app.test\""));
     fs::remove_dir_all(&sb).ok();
 }
 
-fn run_ok(prog: &str, args: &[&str]) {
-    assert!(
-        Command::new(prog).args(args).status().unwrap().success(),
-        "{prog} {args:?}"
+fn assert_logged_child_esrch(updates: &Path) {
+    let txt = fs::read_to_string(updates.join("apply.log")).unwrap_or_default();
+    let pid: i32 = txt
+        .lines()
+        .rev()
+        .find_map(|l| {
+            l.split("spawned replacement pid ")
+                .nth(1)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .expect("spawned pid");
+    // SAFETY: `kill(-pid, 0)` probes the child's isolated process group without sending a signal.
+    let rc = unsafe { libc::kill(-pid, 0) };
+    assert_eq!(rc, -1, "pgrp -{pid} still alive");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
     );
+}
+
+fn elf64_stub(machine: u16, tail: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 64];
+    b[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+    b[18..20].copy_from_slice(&machine.to_le_bytes());
+    b.extend_from_slice(tail);
+    b.resize(132, 0);
+    b
+}
+
+fn run_ok(p: &str, a: &[&str]) {
+    assert!(Command::new(p).args(a).status().unwrap().success(), "{p}");
 }
 
 /// Privileged Linux hardware/filesystem torture test run on `vps` inside `unshare --mount
@@ -794,55 +884,73 @@ fn run_ok(prog: &str, args: &[&str]) {
 #[test]
 #[ignore]
 fn vps_privileged_enospc_erofs_fuse_noexec_cow_and_cachestat() {
-    assert_eq!(
-        dirfd::effective_uid(),
-        0,
-        "requires root inside unshare mount namespace"
-    );
+    assert_eq!(dirfd::effective_uid(), 0);
     let sb = support::unique_sandbox("vps-priv");
 
-    // 1. 16 MiB loopback ext4 -> ENOSPC leaves live file intact + cleans partial staged.
+    // 1. 16 MiB loopback ext4: cachestat(2) DONTNEED->0 / WILLNEED->resident, then exact ENOSPC.
     let (img, mnt) = (sb.join("ext4.img"), sb.join("mnt-ext4"));
-    fs::create_dir_all(&mnt).unwrap();
-    fs::File::create(&img)
-        .unwrap()
-        .set_len(16 * 1024 * 1024)
-        .unwrap();
-    run_ok("mkfs.ext4", &["-q", "-F", img.to_str().unwrap()]);
+    mk_dir(&mnt, 0o700);
+    fs::File::create(&img).unwrap().set_len(16 << 20).unwrap();
     let (is, ms) = (img.to_str().unwrap(), mnt.to_str().unwrap());
+    run_ok("mkfs.ext4", &["-q", "-F", is]);
     run_ok("mount", &["-o", "loop", is, ms]);
+
+    let cf = mnt.join("cachestat.bin");
+    fs::write(&cf, vec![0x42u8; 256 * 1024]).unwrap();
+    let cfile = fs::File::open(&cf).unwrap();
+    cfile.sync_all().unwrap();
+    let sz = std::num::NonZeroU64::new(256 * 1024);
+    rustix::fs::fadvise(&cfile, 0, sz, rustix::fs::Advice::DontNeed).unwrap();
+    let nr_cache = |f: &fs::File| -> u64 {
+        let (r, mut cs) = ([0u64, 256 * 1024], [0u64; 5]);
+        // SAFETY: Linux >= 6.5 `SYS_cachestat` (451) reads page-cache residency for open fd.
+        let rc = unsafe { libc::syscall(451, f.as_raw_fd(), r.as_ptr(), cs.as_mut_ptr(), 0u32) };
+        assert_eq!(rc, 0);
+        cs[0]
+    };
+    assert_eq!(nr_cache(&cfile), 0);
+    dirfd::fadvise_willneed(&cfile, 0, 256 * 1024);
+    let mut resident = 0;
+    for _ in 0..20 {
+        resident = nr_cache(&cfile);
+        if resident > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        resident > 0,
+        "expected resident pages after fadvise_willneed"
+    );
+    drop(cfile);
+    fs::remove_file(&cf).unwrap();
+
     let live = mnt.join("App.AppImage");
     fs::write(&live, b"v1-intact-on-enospc").unwrap();
-    let mut f = fs::File::create(mnt.join("fill.bin")).unwrap();
-    let chunk = vec![0x5Au8; 256 * 1024];
-    while f.write_all(&chunk).is_ok() {}
-    drop(f);
-    let big = sb.join("big.bin");
+    let mut fill = fs::File::create(mnt.join("fill.bin")).unwrap();
+    while fill.write_all(&[0x5Au8; 256 * 1024]).is_ok() {}
+    drop(fill);
+    let (big, dst_new) = (sb.join("big.bin"), mnt.join("new.AppImage"));
     fs::write(&big, vec![0xAAu8; 2 * 1024 * 1024]).unwrap();
-    let dst_new = mnt.join("new.AppImage");
-    assert!(
-        LinuxCloner::new()
-            .copy_path_or_reflink(&big, &dst_new, None)
-            .is_err()
-    );
+    let e_spc = LinuxCloner::new()
+        .copy_path_or_reflink(&big, &dst_new, None)
+        .unwrap_err();
+    assert_eq!(e_spc.raw_os_error(), Some(libc::ENOSPC), "{e_spc}");
     assert!(!dst_new.exists() && fs::read(&live).unwrap() == b"v1-intact-on-enospc");
-    run_ok("umount", &[mnt.to_str().unwrap()]);
+    run_ok("umount", &[ms]);
 
-    // 2. EROFS ro-bind mount -> check_writable rejects cleanly.
-    let (ro_src, ro_mnt) = (sb.join("ro-src"), sb.join("ro-mnt"));
-    fs::create_dir_all(&ro_src).unwrap();
-    fs::create_dir_all(&ro_mnt).unwrap();
+    // 2. EROFS ro-bind mount -> exact EROFS errno + check_writable rejection.
+    let [ro_src, ro_mnt] = ["ro-src", "ro-mnt"].map(|n| sb.join(n));
+    mk_dir(&ro_src, 0o700);
+    mk_dir(&ro_mnt, 0o700);
     fs::write(ro_src.join("App.AppImage"), b"ro").unwrap();
-    run_ok(
-        "mount",
-        &["--bind", ro_src.to_str().unwrap(), ro_mnt.to_str().unwrap()],
-    );
-    run_ok(
-        "mount",
-        &["-o", "remount,ro,bind", ro_mnt.to_str().unwrap()],
-    );
+    let (rs, rm) = (ro_src.to_str().unwrap(), ro_mnt.to_str().unwrap());
+    run_ok("mount", &["--bind", rs, rm]);
+    run_ok("mount", &["-o", "remount,ro,bind", rm]);
+    let erofs = fs::File::create(ro_mnt.join("probe")).unwrap_err();
+    assert_eq!(erofs.raw_os_error(), Some(libc::EROFS), "{erofs}");
     assert!(appimage::check_writable(&ro_mnt.join("App.AppImage")).is_err());
-    run_ok("umount", &[ro_mnt.to_str().unwrap()]);
+    run_ok("umount", &[rm]);
 
     // 3. noexec tmpfs -> path_is_noexec == true.
     let nx = sb.join("noexec-mnt");
@@ -855,20 +963,14 @@ fn vps_privileged_enospc_erofs_fuse_noexec_cow_and_cachestat() {
     assert!(dirfd::path_is_noexec(&nx));
     run_ok("umount", &[nxs]);
 
-    // 4. Type-2 ELF64 + SquashFS `hsqs` validation + masked /dev/fuse check.
+    // 4. Synthetic Type-2 ELF64 + SquashFS `hsqs` header check + masked /dev/fuse check.
     let type2 = sb.join("type2.AppImage");
-    let mut ehdr = [0u8; 64];
-    ehdr[0..6].copy_from_slice(b"\x7fELF\x02\x01");
-    let mach: u16 = if cfg!(target_arch = "x86_64") {
+    let mach = if cfg!(target_arch = "x86_64") {
         62
     } else {
         183
     };
-    ehdr[18..20].copy_from_slice(&mach.to_le_bytes());
-    let mut blob = ehdr.to_vec();
-    blob.extend_from_slice(b"hsqs");
-    blob.extend_from_slice(&[0u8; 64]);
-    fs::write(&type2, &blob).unwrap();
+    fs::write(&type2, elf64_stub(mach, b"hsqs")).unwrap();
     appimage::validate_appimage_header(&type2).unwrap();
     if Path::new("/dev/fuse").exists() {
         run_ok("mount", &["--bind", "/dev/null", "/dev/fuse"]);
@@ -876,19 +978,7 @@ fn vps_privileged_enospc_erofs_fuse_noexec_cow_and_cachestat() {
         run_ok("umount", &["/dev/fuse"]);
     }
 
-    // 5. cachestat(2) residency check after fadvise_willneed.
-    let cf = sb.join("cachestat.bin");
-    fs::write(&cf, vec![0x42u8; 256 * 1024]).unwrap();
-    let file = fs::File::open(&cf).unwrap();
-    dirfd::fadvise_willneed(&file, 0, 256 * 1024);
-    let range = [0u64, 256 * 1024];
-    let mut cs = [0u64; 5];
-    // SAFETY: Linux >= 6.5 `SYS_cachestat` (451) takes `(fd, &cachestat_range, &mut cachestat, 0)`.
-    if unsafe { libc::syscall(451, file.as_raw_fd(), range.as_ptr(), cs.as_mut_ptr(), 0u32) } == 0 {
-        assert!(cs[0] > 0, "expected resident pages after fadvise_willneed");
-    }
-
-    // 6. 10,000-iteration TOCTOU stress.
+    // 5. 10,000-iteration TOCTOU stress.
     run_toctou_race(&sb, 0, 10_000);
     fs::remove_dir_all(&sb).ok();
 }

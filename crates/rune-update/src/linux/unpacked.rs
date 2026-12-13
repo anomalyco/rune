@@ -89,7 +89,7 @@ pub fn has_user_data_sentinels(dir: &Path, cfg: &LinuxUpdateConfig) -> bool {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
-        if s == "storage" || s.starts_with("opencode.sqlite") || s.starts_with("opencode.db") {
+        if s == "storage" {
             return true;
         }
         if cfg
@@ -117,18 +117,12 @@ pub fn is_forbidden_prefix(prefix: &Path, cfg: &LinuxUpdateConfig) -> bool {
         return true;
     }
     if let Some(home) = rune_core::env::var_os("HOME").map(PathBuf::from)
-        && (prefix == home
-            || prefix == home.join(".local/share/opencode")
-            || prefix == home.join(".local/share/rune-opencode")
-            || prefix == home.join(".local/share").join(&cfg.updater.app_slug))
+        && (prefix == home || prefix == home.join(".local/share").join(&cfg.updater.app_slug))
     {
         return true;
     }
     if let Some(data_home) = xdg::xdg_data_home()
-        && (prefix == data_home
-            || prefix == data_home.join("opencode")
-            || prefix == data_home.join("rune-opencode")
-            || prefix == data_home.join(&cfg.updater.app_slug))
+        && (prefix == data_home || prefix == data_home.join(&cfg.updater.app_slug))
     {
         return true;
     }
@@ -438,6 +432,17 @@ pub fn install_linux(
     source_exe: Option<&Path>,
     register_xdg: bool,
 ) -> Result<PathBuf, String> {
+    install_linux_in(cfg, prefix_override, source_exe, register_xdg, None)
+}
+
+/// Same as [`install_linux`] with optional explicit [`xdg::XdgPaths`] (never touching real `$HOME`).
+pub fn install_linux_in(
+    cfg: &LinuxUpdateConfig,
+    prefix_override: Option<&Path>,
+    source_exe: Option<&Path>,
+    register_xdg: bool,
+    xdg_paths: Option<&xdg::XdgPaths>,
+) -> Result<PathBuf, String> {
     let prefix = resolve_prefix(prefix_override, cfg)?;
     let parent = prefix
         .parent()
@@ -657,9 +662,18 @@ pub fn install_linux(
         parent_vdir.sync().ok();
     }
 
-    xdg::install_local_bin_symlink(&prefix, cfg)?;
+    xdg::install_local_bin_symlink(&prefix, cfg, xdg_paths.map(|p| p.local_bin.as_path()))?;
     if register_xdg {
-        let outcome = xdg::refresh_xdg_registration(&prefix, &prev_installed_icons, cfg)?;
+        let outcome = match xdg_paths {
+            Some(p) => xdg::refresh_xdg_registration_in(
+                &prefix,
+                &prev_installed_icons,
+                cfg,
+                &p.data_home,
+                xdg::DEFAULT_XDG_CACHE_TIMEOUT,
+            )?,
+            None => xdg::refresh_xdg_registration(&prefix, &prev_installed_icons, cfg)?,
+        };
         let final_receipt = InstallReceipt {
             schema: INSTALL_SCHEMA,
             channel: cfg.updater.feed_channel.clone(),
@@ -678,6 +692,15 @@ pub fn install_linux(
 pub fn uninstall_linux(
     cfg: &LinuxUpdateConfig,
     prefix_override: Option<&Path>,
+) -> Result<(), String> {
+    uninstall_linux_in(cfg, prefix_override, None)
+}
+
+/// Same as [`uninstall_linux`] with optional explicit [`xdg::XdgPaths`] (never touching real `$HOME`).
+pub fn uninstall_linux_in(
+    cfg: &LinuxUpdateConfig,
+    prefix_override: Option<&Path>,
+    xdg_paths: Option<&xdg::XdgPaths>,
 ) -> Result<(), String> {
     let prefix = resolve_prefix(prefix_override, cfg)?;
     if has_user_data_sentinels(&prefix, cfg) {
@@ -706,8 +729,13 @@ pub fn uninstall_linux(
         ));
     };
 
-    xdg::remove_local_bin_symlink(&prefix, cfg);
-    xdg::remove_xdg_registration(&prefix, &receipt, cfg);
+    xdg::remove_local_bin_symlink(&prefix, cfg, xdg_paths.map(|p| p.local_bin.as_path()));
+    xdg::remove_xdg_registration(
+        &prefix,
+        &receipt,
+        cfg,
+        xdg_paths.map(|p| p.data_home.as_path()),
+    );
     fs::remove_dir_all(&prefix)
         .map_err(|e| format!("could not remove {}: {e}", prefix.display()))?;
     parent_vdir.sync().ok();

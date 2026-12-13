@@ -239,6 +239,16 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
         });
     };
 
+    if (live_st.st_dev, live_st.st_ino) == (staged_st.st_dev, staged_st.st_ino) {
+        return Err(UpdateError::verification(format!(
+            "live_path {} and staged_path {} share the same inode ({}:{})",
+            live_path.display(),
+            staged_path.display(),
+            live_st.st_dev,
+            live_st.st_ino
+        )));
+    }
+
     let live_ft = FileType::from_raw_mode(live_st.st_mode);
     if live_ft != staged_ft {
         return Err(UpdateError::verification(format!(
@@ -404,7 +414,18 @@ pub fn commit(handle: &SwapHandle) -> Result<(), UpdateError> {
     if handle.strategy == "initial_rename" {
         return Ok(());
     }
+    use std::os::unix::fs::MetadataExt as _;
+    let live_id = fs::symlink_metadata(&handle.live_path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
     match fs::symlink_metadata(&handle.backup_path) {
+        Ok(meta) if live_id == Some((meta.dev(), meta.ino())) => {
+            return Err(UpdateError::verification(format!(
+                "refusing to delete backup {} sharing inode with live {}",
+                handle.backup_path.display(),
+                handle.live_path.display()
+            )));
+        }
         Ok(meta) if meta.file_type().is_dir() => {
             fs::remove_dir_all(&handle.backup_path).map_err(|e| {
                 UpdateError::io(format!(

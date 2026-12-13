@@ -296,6 +296,7 @@ pub fn run_with_argv(
         },
     );
     let mut stderr_buf: Vec<u8> = Vec::new();
+    let mut _install_lock: Option<crate::tx::InstallLock> = None;
 
     loop {
         let next_event = match effect {
@@ -309,6 +310,16 @@ pub fn run_with_argv(
                 }
             }
             HandoffEffect::PerformQuitOnlySwap => {
+                match crate::tx::InstallLock::acquire(&a.dest, false) {
+                    Ok(lock) => _install_lock = Some(lock),
+                    Err(e) => {
+                        let reason = format!("could not acquire install lock: {e}");
+                        timing.log(&reason);
+                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                        timing.flush_json(false, Some(&reason));
+                        return 1;
+                    }
+                }
                 let swap_res = if a.unpacked {
                     swap::prewarm_and_swap_unpacked(
                         &a.dest,
@@ -347,6 +358,17 @@ pub fn run_with_argv(
                 }
             }
             HandoffEffect::PrewarmSwapAndSpawn => {
+                match crate::tx::InstallLock::acquire(&a.dest, false) {
+                    Ok(lock) => _install_lock = Some(lock),
+                    Err(e) => {
+                        let reason = format!("could not acquire install lock: {e}");
+                        timing.log(&reason);
+                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                        spawn::write_ctrl_error(a.ctrl_fd, &reason);
+                        timing.flush_json(false, Some(&reason));
+                        return 1;
+                    }
+                }
                 let swap_res = if a.unpacked {
                     swap::prewarm_and_swap_unpacked(
                         &a.dest,

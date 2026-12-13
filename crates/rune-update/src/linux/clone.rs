@@ -321,6 +321,13 @@ impl LinuxCloner {
             }
         }
 
+        if out_off != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("premature EOF during clone/copy: copied {out_off} of {size} bytes"),
+            ));
+        }
+
         rustix::fs::fchmod(dst_file, Mode::from_raw_mode(target_mode)).map_err(io::Error::from)?;
         let method = if used_cfr && !used_rw {
             CopyMethod::CopyFileRange

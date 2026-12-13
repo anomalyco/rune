@@ -24,7 +24,7 @@ use rune_update::linux::receipt::{
     self, LEGACY_INSTALLED_RECEIPT, StagedKind, choose_stage_root, read_installed_receipt,
     read_staged_receipt, stat_staged_payload, sync_installed_receipt, write_installed_receipt,
 };
-use rune_update::linux::xdg::{desktop_owned_by_prefix, refresh_xdg_registration_with_timeout};
+use rune_update::linux::xdg::{XdgPaths, desktop_owned_by_prefix, refresh_xdg_registration_in};
 use rune_update::model::BuildChannel;
 use rune_update::store::{MemoryUpdateStore, UpdateStore as _};
 
@@ -320,7 +320,11 @@ fn frozen_v1_receipts_desktop_and_stage_root_adoption() {
     let cfg = LinuxUpdateConfig::from_updater(&u)
         .with_package_name("opencode-rune")
         .with_wm_class("opencode-rune")
-        .with_stage_root_prefix("rune-custom");
+        .with_stage_root_prefix("rune-custom")
+        .with_legacy_stage_root_prefix("opencode-rune")
+        .with_legacy_desktop_marker("X-OpenCode-Managed=true")
+        .with_legacy_desktop_prefix_key("X-OpenCode-Prefix")
+        .with_legacy_stage_warm_env("OPENCODE_STAGE_WARM");
 
     // 1. Frozen v1 `.opencode-rune.updates-<uid>` root + frozen v1 `staged-linux.json`.
     let dest_parent = sb.join("install-parent");
@@ -401,10 +405,14 @@ fn frozen_v1_receipts_desktop_and_stage_root_adoption() {
     assert!(!updates.join(LEGACY_INSTALLED_RECEIPT).exists());
     assert_eq!(read_installed_receipt(&updates).unwrap().version, "1.6.0");
 
-    // 3. Frozen v1 `X-OpenCode-Managed=true` desktop entry recognized and upgraded to `X-Rune-Managed=true`.
+    // 3. Frozen v1 `X-OpenCode-Managed=true` desktop entry recognized and upgraded to
+    // `X-Rune-Managed=true` strictly inside an isolated sandbox XDG root (zero real $HOME writes).
     let prefix = dest_parent.join("opencode-app");
     fs::create_dir_all(prefix.join("bin")).unwrap();
-    let desktop = sb.join("opencode-rune.desktop");
+    let xdg = XdgPaths::from_root(&sb);
+    let apps_dir = xdg.data_home.join("applications");
+    fs::create_dir_all(&apps_dir).unwrap();
+    let desktop = apps_dir.join("opencode-rune.desktop");
     fs::write(
         &desktop,
         format!(
@@ -415,7 +423,17 @@ fn frozen_v1_receipts_desktop_and_stage_root_adoption() {
     )
     .unwrap();
     assert!(desktop_owned_by_prefix(&desktop, &prefix, &cfg, uid));
-    refresh_xdg_registration_with_timeout(&prefix, &[], &cfg, Duration::from_millis(100)).ok();
+    let out = refresh_xdg_registration_in(
+        &prefix,
+        &[],
+        &cfg,
+        &xdg.data_home,
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    assert!(out.xdg_registered);
+    let upgraded = fs::read_to_string(&desktop).unwrap();
+    assert!(upgraded.contains("X-Rune-Managed=true"));
 
     fs::remove_dir_all(&sb).ok();
 }
