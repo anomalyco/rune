@@ -121,7 +121,7 @@ fn appended_row_tracks_the_wrapped_row_above_through_promotion() {
 #[test]
 fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
     let k = Kit::neutral(true);
-    let mut rt = new_rt(
+    let table = || new_rt(
         StreamDoc {
             src: "| Item | Qty |\n|---|---:|\n| Box | 3 |\n| Red oak box | 2 |".into(),
             style: MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false)
@@ -133,6 +133,7 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
         },
         2.0,
     );
+    let mut rt = table();
     rt.set_paint_keep_strict(true);
     rt.set_outline_gliding(false);
     // Track painted masks in source order, in the cell's moving coordinates.
@@ -178,7 +179,13 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
     let mut last = [Some(first[6]), None];
     let mut samples = [0; 2];
     let mut max_step = [0.0_f32; 2];
-    push_chunk(&mut rt, "\n| Return to shore | 4 |");
+    // The second promotion widens the first cell without changing where its
+    // words land. Its vertical arc must match a run without that width change.
+    let mut uninterrupted = table();
+    uninterrupted.set_outline_gliding(false);
+    for run in [&mut rt, &mut uninterrupted] {
+        push_chunk(run, "\n| Return to shore | 4 |");
+    }
     for tick in 0..120 {
         if tick == 3 {
             let third = by_suffix(&rt, "/r2/c0/#0");
@@ -187,6 +194,12 @@ fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
         }
         if tick == 7 { push_chunk(&mut rt, "\nMore"); }
         rt.frame(1.0 / 120.0);
+        if tick < 12 {
+            uninterrupted.frame(1.0 / 120.0);
+            let y = |r: &Runtime<StreamDoc>| ink(r, "/r1/c0", [3, 6], tick)[6][1];
+            let (actual, expected) = (y(&rt), y(&uninterrupted));
+            assert!((actual - expected).abs() < 0.35, "height arc restarted at {tick}: {actual} vs {expected}");
+        }
         for (j, (path, index, count)) in [("/r1/c0", 6, 9), ("/r2/c0", 8, 13)].into_iter().enumerate() {
             let masks = ink(&rt, path, [[3, 6], [6, 8]][j], tick);
             if j == 1 && masks.len() < count && last[j].is_none() && tick < 24 { continue; }
