@@ -109,6 +109,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         reveal_caret_on_focus: false,
         select_all_on_focus: false,
         drag_selection: true,
+        accepts_text_drop: true,
         read_only: false,
         local_only: false,
         selection_style: None,
@@ -230,6 +231,14 @@ impl El {
         /// editable text field, or out to another application. On by default (`true`); secure
         /// fields never drag selected text, and read-only fields only copy/drag out.
         [input(i)] drag_selection(on: bool) => i.drag_selection = on;
+        /// Whether dropping plain text from another editable field or external application inserts
+        /// it at the drop caret in this field. On by default (`true`) for editable fields; read-only
+        /// and disabled fields never accept text drops. An explicit [`El::on_drop_text`] handler
+        /// takes precedence for external text drops, whereas internal selection drags resolve an
+        /// accepting editable field first and fall back to [`El::on_drop_text`] when disabled. Pair
+        /// with [`.drag_selection(false)`](El::drag_selection) to disable all built-in text
+        /// drag-and-drop on a text field.
+        [input(i)] accepts_text_drop(on: bool) => i.accepts_text_drop = on;
         /// Called after a focused field's text changes, with the updated model available.
         /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
         /// edited text while keeping the field's undo history, active IME composition, and caret.

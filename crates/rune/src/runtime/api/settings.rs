@@ -658,6 +658,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_on_clock_change(&mut self, f: Option<fn(&mut S, crate::ClockChangeKind, &mut Tx)>) {
         self.hooks.on_clock_change = f;
+        self.core_mut().host.has_on_clock_change = f.is_some();
     }
 
     /// Builder-style helper installing [`App::on_clock_change`](crate::App::on_clock_change) on
@@ -665,6 +666,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn on_clock_change(&mut self, f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) {
         self.hooks.on_clock_change = Some(f);
+        self.core_mut().host.has_on_clock_change = true;
     }
 
     /// Current reactive clock/time-zone generation reported by

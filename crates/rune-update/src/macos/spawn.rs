@@ -15,8 +15,9 @@ use std::time::Duration;
 use rune_core::handoff::CANONICAL_ENV_PREFIX;
 use rune_core::time::{Instant, now};
 
-pub use super::ls_fallback::terminate_stale_siblings;
-use super::ls_fallback::{normalize_bundle_path, wait_until_gone};
+use super::ls_fallback::normalize_bundle_path;
+use super::siblings::{reap_or_terminate, terminate_with_detail};
+pub use super::siblings::{terminate_and_reap, terminate_stale_siblings};
 
 /// `<sys/spawn.h>`: `#define POSIX_SPAWN_SETSID 0x0400` (omitted from `libc 0.2`).
 const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
@@ -213,6 +214,7 @@ fn is_handoff_env_key(key: &str, legacy_prefix: Option<&str>) -> bool {
             | super::warm::ENV_WARM_DYLIB_PREFIX
             | super::warm::ENV_WARM_FONTS
             | super::warm::ENV_WARM_DATA_FILES
+            | super::warm::ENV_WARM_DISABLE_ENV_VARS
     ) {
         return true;
     }
@@ -674,106 +676,6 @@ fn wait_for_stage(
             }
         }
     }
-}
-
-fn try_reap(pid: libc::pid_t) -> Option<Option<libc::c_int>> {
-    loop {
-        let mut status: libc::c_int = 0;
-        // SAFETY: non-blocking reap of our direct child `pid`.
-        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if rc == pid {
-            return Some(Some(status));
-        }
-        if rc == 0 {
-            return None;
-        }
-        match io::Error::last_os_error().raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::ECHILD) => return Some(None),
-            _ => {
-                // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
-                let gone = unsafe { libc::kill(pid, 0) } != 0
-                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-                return gone.then_some(None);
-            }
-        }
-    }
-}
-
-fn wait_until_reaped(pid: libc::pid_t, timeout: Duration) -> bool {
-    let start = now();
-    while now().saturating_duration_since(start) < timeout {
-        if try_reap(pid).is_some() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    try_reap(pid).is_some()
-}
-
-fn reap_or_terminate(child: &mut SpawnedChild, prefix: &str) -> String {
-    if child.direct
-        && !child.reaped
-        && let Some(status_opt) = try_reap(child.pid)
-    {
-        child.reaped = true;
-        if let Some(status) = status_opt {
-            if libc::WIFSIGNALED(status) {
-                return format!("{prefix} (killed by signal {})", libc::WTERMSIG(status));
-            }
-            if libc::WIFEXITED(status) {
-                return format!("{prefix} (exit code {})", libc::WEXITSTATUS(status));
-            }
-            return format!("{prefix} (status {status})");
-        }
-        return prefix.to_owned();
-    }
-    terminate_with_detail(child, prefix.to_owned())
-}
-
-/// Terminates and reaps an unresponsive child (`SIGTERM` -> 150 ms -> `SIGKILL` -> `waitpid` reap)
-/// so rollback never races a still-running replacement process.
-///
-/// Returns `true` (and marks `child.reaped = true`) **only** when exit/reap is confirmed by
-/// `waitpid` or `ESRCH`.
-#[must_use]
-pub fn terminate_and_reap(child: &mut SpawnedChild) -> bool {
-    if child.reaped || child.pid <= 0 {
-        return true;
-    }
-    if child.direct && try_reap(child.pid).is_some() {
-        child.reaped = true;
-        return true;
-    }
-    // SAFETY: terminating our unresponsive replacement child process.
-    unsafe { libc::kill(child.pid, libc::SIGTERM) };
-    let confirmed = if child.direct {
-        if wait_until_reaped(child.pid, Duration::from_millis(150)) {
-            true
-        } else {
-            // SAFETY: forceful kill after 150 ms grace period.
-            unsafe { libc::kill(child.pid, libc::SIGKILL) };
-            wait_until_reaped(child.pid, Duration::from_secs(2))
-        }
-    } else if wait_until_gone(child.pid, Duration::from_millis(150)) {
-        true
-    } else {
-        // SAFETY: forceful kill of unresponsive fallback child.
-        unsafe { libc::kill(child.pid, libc::SIGKILL) };
-        wait_until_gone(child.pid, Duration::from_secs(2))
-    };
-    child.reaped = confirmed;
-    confirmed
-}
-
-fn terminate_with_detail(child: &mut SpawnedChild, mut msg: String) -> String {
-    if !terminate_and_reap(child) {
-        msg.push_str(&format!(
-            " (child pid {} did not confirm termination after SIGKILL)",
-            child.pid
-        ));
-    }
-    msg
 }
 
 fn kevent_entry(ident: libc::uintptr_t, filter: i16, flags: u16, fflags: u32) -> libc::kevent {

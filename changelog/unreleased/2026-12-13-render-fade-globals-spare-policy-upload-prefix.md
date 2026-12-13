@@ -1,0 +1,1 @@
+- Fix isolated-layer `fade_stops` uniform buffer underflow panic in `slab::bind_group`, keep desktop Apple Silicon Metal GPUs on `SparePolicy::STANDARD`, and align upload-prefix, spare-policy, and macOS Classic/Windfoil GPU test suites.

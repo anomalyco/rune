@@ -1,7 +1,7 @@
 //! Wayland wire backend for `zwp_primary_selection_unstable_v1` on winit's shared `wl_display`.
 //!
 //! Lazily initialized once per `wl_display` strictly after frame 1, with zero background
-//! `WaylandWatch` threads: incoming `send` and `cancelled` events wake winit through
+//! reader threads: incoming `send` and `cancelled` events wake winit through
 //! `window::wayland_wake` strictly while our own `zwp_primary_selection_source_v1` is owned.
 //! Reuses the shared unwatched serial tracker (`platform::wayland::serial`), bounded pipe
 //! reader (`platform::wayland::pipe`), and non-blocking pipe writer (`platform::wayland::pipe_write`).

@@ -269,6 +269,50 @@ fn resized_snaps_detached_active_fold_even_with_unchanged_target_height() {
     );
 }
 
+/// The card, its painted corner arcs and its footer have one bottom even mid-reversal.
+#[test]
+fn rounded_card_and_footer_follow_the_same_edge_through_a_fold_reversal() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let card = col().key("card").w_full().stretch_bottom()
+            .fill(crate::Color::WHITE).radius(10.0)
+            .child(el().key("words").w_full().h(if *open { 492.0 } else { 120.0 }))
+            .child(el().key("footer").w_full().h(28.0).ride_bottom(0.0));
+        col().key("root").child(
+            col().key("rows").w_full().growth(GrowthSpec::default())
+                .child(col().key("fold").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0))
+                    .fold_feather(0.0).pt(12.0).child(card).child(el().h(8.0)))
+                .child(el().key("next").h(22.0))
+        )
+    }
+    for scale in [1.0, 1.5, 2.0] {
+        let mut rt = Runtime::new(false, view, (480.0, 760.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let mut moving = 0;
+        // Reverse twice mid-flight, then give the stack's own frame spring 750 ms
+        // to settle. It can outlast the fold by a few ticks at higher scales.
+        for (open, ticks) in [(true, 7), (false, 4), (true, 90), (false, 90)] {
+            rt.update(move |state, tx| { *state = open; tx.animated(); });
+            for _ in 0..ticks {
+                rt.frame(1.0 / 120.0);
+                let elements = rt.elements();
+                let rect = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+                let footer = rect("footer");
+                let bottom = rect("next")[1] - 8.0;
+                let bg = rt.instances.iter().find(|i| i.params[1] == crate::render::KIND_RECT && i.radii[3] > 0.0).unwrap();
+                let edge = (bg.rect[1] + bg.rect[3]) / scale;
+                assert!((edge - bottom).abs() <= 0.51, "card {edge}, row {bottom} at {scale}x");
+                assert!((footer[1] + footer[3] - bottom).abs() <= 0.51, "footer {footer:?}, row {bottom}");
+                assert!(bg.clip[3] >= edge * scale - 0.51, "rounded edge clipped off");
+                assert_eq!(bg.radii[2..], [10.0 * scale; 2]);
+                assert_eq!(rect("words")[1], 12.0, "stretching the card must not slide its contents");
+                moving += usize::from(bottom > 161.0 && bottom < 531.0);
+            }
+        }
+        assert!(moving > 10);
+        assert!(!rt.animating, "stack still active after closing at {scale}x");
+    }
+}
+
 /// When a new `0 -> 32 pt` nested growth row appends on an unprompted commit (`Commit::Unprompted`)
 /// inside an `El::ride_bottom` container while the enclosing fold is actively opening, the nested
 /// row must start from `0 pt` rather than snapping to `32 pt`, and `ride_bottom` must subtract its

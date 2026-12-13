@@ -313,3 +313,72 @@ fn unpinning_repinning_and_shrinking_mid_fill_preserves_overscan_fill_state() {
     assert!(!v2.has_deferred_overscan_fill());
     assert!(!v2.needs_window(0.0, true));
 }
+
+#[test]
+fn settled_unpinned_jump_arms_deferred_overscan_and_fills_completely() {
+    let mut v = VirtualList { viewport: 500.0, indexed: true, ..Default::default() };
+    v.set_estimate(50.0);
+    v.set_keys((0..1000).map(|i| format!("r{i}")).collect(), 0, None);
+    v.select(0.0, false, None);
+    v.commit_mounted();
+    assert_eq!(v.range, 0..30);
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+
+    // Jump from a Settled window to an uncovered offset: SelectBudget::Scroll must arm
+    // OverscanFill::Deferred { pinned: false } so idle virtual_fill completes full 2.0 vp overscan.
+    let jump = 10_000.0;
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    v.commit_mounted();
+    assert_eq!(v.overscan_fill(), OverscanFill::Deferred { pinned: false });
+
+    let mut frames = 1usize;
+    while v.needs_window(jump, false) {
+        let shown = std::mem::take(&mut v.shown);
+        v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+        v.shown = shown;
+        v.commit_mounted();
+        frames += 1;
+        assert!(frames < 12, "jump fill must finish inside FILL_FRAMES (12), stuck at {:?}", v.range);
+    }
+    assert_eq!(v.range, 180..230, "settled jump reaches full 2.0 vp overscan in {frames} frames");
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+
+    // Non-row-aligned jump (600 pt viewport, 50 pt rows, offset 10025): two burst passes leave
+    // 625 pt buffered per side (> 1.0 vp) with 12 rows still unmounted on each side; continuing
+    // fill must still converge to full 2.0 vp overscan (176..237) strictly inside FILL_FRAMES (12).
+    let mut non_aligned = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    non_aligned.set_estimate(50.0);
+    non_aligned.set_keys((0..500).map(|i| format!("r{i}")).collect(), 0, None);
+    non_aligned.select(0.0, false, None);
+    non_aligned.commit_mounted();
+    assert_eq!(non_aligned.overscan_fill(), OverscanFill::Settled);
+
+    let odd_jump = 10_025.0;
+    let shown = std::mem::take(&mut non_aligned.shown);
+    non_aligned.select_with(odd_jump, false, SelectBudget::Scroll(&shown), true);
+    non_aligned.shown = shown;
+    non_aligned.commit_mounted();
+    assert_eq!(non_aligned.overscan_fill(), OverscanFill::Deferred { pinned: false });
+
+    let mut odd_frames = 1usize;
+    while non_aligned.needs_window(odd_jump, false) {
+        let shown = std::mem::take(&mut non_aligned.shown);
+        non_aligned.select_with(odd_jump, false, SelectBudget::Scroll(&shown), true);
+        non_aligned.shown = shown;
+        non_aligned.commit_mounted();
+        odd_frames += 1;
+        assert!(
+            odd_frames < 12,
+            "non-row-aligned jump must finish inside FILL_FRAMES (12), stuck at {:?}",
+            non_aligned.range,
+        );
+    }
+    assert_eq!(
+        non_aligned.range,
+        176..237,
+        "non-row-aligned jump reaches full 2.0 vp overscan in {odd_frames} frames",
+    );
+    assert_eq!(non_aligned.overscan_fill(), OverscanFill::Settled);
+}

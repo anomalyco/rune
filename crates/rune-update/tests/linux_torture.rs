@@ -736,6 +736,18 @@ fn linux_install_uninstall_cli_data_guard_xdg_escaping_and_timeout() {
     ));
     let body = xdg::desktop_entry_content(&prefix, &cfg).unwrap();
     assert!(body.contains("X-Rune-Managed=true"));
+    assert!(body.contains("X-OpenCode-Managed=true"));
+    assert!(body.contains(&format!("X-OpenCode-Prefix={pstr}")));
+    assert!(
+        unpacked::install_linux_in(
+            &cfg,
+            Some(&xdg.data_home.join("app")),
+            Some(&pb),
+            true,
+            Some(&xdg)
+        )
+        .is_err()
+    );
 
     let t0 = now();
     xdg::refresh_xdg_registration_in(

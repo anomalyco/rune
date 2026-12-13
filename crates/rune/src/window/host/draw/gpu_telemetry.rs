@@ -21,9 +21,38 @@ const PENDING_GPU_TIMES_CAP: usize = 8;
 
 type GpuMetaKey = (u64, wgpu::TextureFormat, wgpu::PresentMode, u32, bool);
 
-/// Lazily allocated per-window GPU damage, pending timestamp, and adapter-metadata tracking state.
+/// Surface-acquisition miss category recorded into per-window pacing telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window::host) enum AcquireMissKind {
+    Timeout,
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    SlotBusy,
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    DrawableNil,
+    Surface,
+}
+
+/// Lazily allocated per-window GPU damage, pacing/acquire-miss, pending timestamp, and
+/// adapter-metadata tracking state.
 pub(in crate::window) struct WindowGpuTelemetry {
+    producer_id: u64,
     damage: crate::DamageFastPathSnapshot,
+    acquire_misses_timeout: u64,
+    acquire_misses_slot_busy: u64,
+    acquire_misses_drawable_nil: u64,
+    acquire_misses_surface: u64,
+    #[cfg(target_os = "macos")]
+    dl_base: crate::platform::display_link::DisplayLinkStats,
+    #[cfg(target_os = "macos")]
+    dl_last: crate::platform::display_link::DisplayLinkStats,
+    #[cfg(target_os = "macos")]
+    dl_last_id: Option<u64>,
+    #[cfg(target_os = "macos")]
+    scanout_base: crate::frame::present_time::metal_log::ScanoutSnapshot,
+    #[cfg(target_os = "macos")]
+    scanout_last: crate::frame::present_time::metal_log::ScanoutSnapshot,
+    #[cfg(target_os = "macos")]
+    scanout_last_ptr: Option<usize>,
     last_gpu_meta_key: Option<GpuMetaKey>,
     last_gate_epoch: Option<u64>,
     pending_gpu_meta: Option<crate::GpuMeta>,
@@ -36,7 +65,24 @@ impl WindowGpuTelemetry {
     fn new() -> Self {
         let producer_id = NEXT_DAMAGE_PRODUCER_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            producer_id,
             damage: crate::DamageFastPathSnapshot::new().with_producer(producer_id),
+            acquire_misses_timeout: 0,
+            acquire_misses_slot_busy: 0,
+            acquire_misses_drawable_nil: 0,
+            acquire_misses_surface: 0,
+            #[cfg(target_os = "macos")]
+            dl_base: crate::platform::display_link::DisplayLinkStats::default(),
+            #[cfg(target_os = "macos")]
+            dl_last: crate::platform::display_link::DisplayLinkStats::default(),
+            #[cfg(target_os = "macos")]
+            dl_last_id: None,
+            #[cfg(target_os = "macos")]
+            scanout_base: crate::frame::present_time::metal_log::ScanoutSnapshot::default(),
+            #[cfg(target_os = "macos")]
+            scanout_last: crate::frame::present_time::metal_log::ScanoutSnapshot::default(),
+            #[cfg(target_os = "macos")]
+            scanout_last_ptr: None,
             last_gpu_meta_key: None,
             last_gate_epoch: None,
             pending_gpu_meta: None,
@@ -49,6 +95,66 @@ impl WindowGpuTelemetry {
     #[inline]
     pub(in crate::window::host) fn damage_snapshot(&self) -> crate::DamageFastPathSnapshot {
         self.damage
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(in crate::window) fn damage_mut(&mut self) -> &mut crate::DamageFastPathSnapshot {
+        &mut self.damage
+    }
+
+    #[inline]
+    fn record_acquire_miss(&mut self, kind: AcquireMissKind) {
+        match kind {
+            AcquireMissKind::Timeout => {
+                self.acquire_misses_timeout = self.acquire_misses_timeout.saturating_add(1);
+            }
+            AcquireMissKind::SlotBusy => {
+                self.acquire_misses_slot_busy = self.acquire_misses_slot_busy.saturating_add(1);
+            }
+            AcquireMissKind::DrawableNil => {
+                self.acquire_misses_drawable_nil =
+                    self.acquire_misses_drawable_nil.saturating_add(1);
+            }
+            AcquireMissKind::Surface => {
+                self.acquire_misses_surface = self.acquire_misses_surface.saturating_add(1);
+            }
+        }
+    }
+
+    fn build_pacing_snapshot(
+        &self,
+        hw_period_us: u32,
+        effective_period_us: u32,
+    ) -> crate::frame::stage::PacingFastPathSnapshot {
+        let mut snap = crate::frame::stage::PacingFastPathSnapshot::new()
+            .with_producer(self.producer_id);
+        snap.hw_period_us = hw_period_us;
+        snap.effective_period_us = effective_period_us;
+        snap.acquire_misses_timeout = self.acquire_misses_timeout;
+        snap.acquire_misses_slot_busy = self.acquire_misses_slot_busy;
+        snap.acquire_misses_drawable_nil = self.acquire_misses_drawable_nil;
+        snap.acquire_misses_surface = self.acquire_misses_surface;
+        #[cfg(target_os = "macos")]
+        {
+            let dl = self.dl_base.saturating_add(self.dl_last);
+            snap.admitted_tick = dl.admitted_tick;
+            snap.admitted_rested = dl.admitted_rested;
+            snap.admitted_urgent = dl.admitted_urgent;
+            snap.admitted_slot_retry = dl.admitted_slot_retry;
+            snap.quiet_unclaimed = dl.quiet_unclaimed;
+            snap.display_link_skips_stale = dl.display_link_skips_stale;
+            snap.display_link_skips_submit_gap = dl.display_link_skips_submit_gap;
+            snap.display_link_skips_target_gap = dl.display_link_skips_target_gap;
+            snap.display_link_skips_drain = dl.display_link_skips_drain;
+            snap.transactional_presents = dl.transactional_presents;
+            let sc = self.scanout_base.saturating_add(self.scanout_last);
+            let late = sc.missed_over_1p5x.saturating_add(sc.bunched_under_2ms);
+            snap.scanout_dropped = sc.metal_skipped_drawables;
+            snap.scanout_late = late;
+            snap.scanout_on_time = sc.presented.saturating_sub(late);
+        }
+        snap
     }
 
     /// Invalidates the deduplicated GPU metadata key so the next observed frame after hide/release
@@ -180,7 +286,34 @@ fn poll_and_stash_gpu_times(host: &mut Host, mode: TimerPollMode) {
 /// Releases any lazily allocated GPU timestamp ring on idle event-loop turns as soon as perf
 /// observation turns off (for example when the monitor closes or freezes without another GPU draw).
 #[inline]
+/// Syncs macOS `present_log` observation state and drains any completed `PresentedTime`
+/// samples on idle, quiet, or skipped turns so the last frame before rest is never stranded.
+#[inline]
+pub(in crate::window::host) fn drain_macos_present_time_if_observed(host: &mut Host) {
+    #[cfg(target_os = "macos")]
+    {
+        let observed = host.frame_reports.obs_fast_path_target().is_some();
+        if let Some(l) = host.win.as_ref()
+            && let Some(log) = l.native.present_log.as_ref()
+        {
+            if observed {
+                if let Some(p) = l.native.pacing.as_ref() {
+                    log.set_expected_period(p.hw_period());
+                }
+                log.set_obs_active(true);
+                log.drain_obs_presented(|pt| host.frame_reports.deliver_presented_time(pt));
+            } else {
+                log.set_obs_active(false);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = host;
+}
+
 pub(in crate::window::host) fn release_gpu_timer_if_unobserved(host: &mut Host) {
+    drain_macos_present_time_if_observed(host);
+    let unobserved = host.frame_reports.obs_fast_path_target().is_none();
     let has_timer = host
         .gpu
         .as_ref()
@@ -188,13 +321,161 @@ pub(in crate::window::host) fn release_gpu_timer_if_unobserved(host: &mut Host) 
     if !has_timer {
         return;
     }
-    if host.frame_reports.obs_fast_path_target().is_none() {
+    if unobserved {
         if let Some((_, renderer)) = host.gpu.as_mut() {
             renderer.release_gpu_timer();
         }
         if let Some(t) = host.gpu_telemetry.as_deref_mut() {
             t.clear_pending();
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Host {
+    /// Lazily allocates per-window GPU telemetry only when gated perf observation is active so
+    /// Win32 synchronized drag-resize frames can record `"drag resize sync"` damage totals.
+    #[inline]
+    pub(in crate::window) fn ensure_observed_gpu_telemetry(&mut self) {
+        if self.frame_reports.obs_fast_path_target().is_some() {
+            let _ = self
+                .gpu_telemetry
+                .get_or_insert_with(|| Box::new(WindowGpuTelemetry::new()));
+        }
+    }
+}
+
+/// Records an acquire/surface miss into per-window pacing telemetry when observation is active
+/// (or when telemetry is already allocated for this window).
+#[inline]
+pub(in crate::window::host) fn record_acquire_miss(host: &mut Host, kind: AcquireMissKind) {
+    if host.frame_reports.obs_fast_path_target().is_some() {
+        host.gpu_telemetry
+            .get_or_insert_with(|| Box::new(WindowGpuTelemetry::new()))
+            .record_acquire_miss(kind);
+    } else if let Some(t) = host.gpu_telemetry.as_deref_mut() {
+        t.record_acquire_miss(kind);
+    }
+}
+
+/// Drains pending macOS `DisplayLink` pacing skips as `FrameObservation::GateSkip` when gated
+/// observation is active (and discards accumulated skips when inactive so disabled intervals
+/// never leak into a later capture).
+#[inline]
+pub(in crate::window::host) fn drain_display_link_gate_skips(host: &mut Host) {
+    #[cfg(target_os = "macos")]
+    {
+        let active = host.frame_reports.obs_fast_path_target().is_some();
+        if let Some(l) = host.win.as_mut()
+            && let Some(pacing) = l.native.pacing.as_mut()
+        {
+            if active {
+                pacing.drain_gate_skips(|code| host.frame_reports.deliver_gate_skip(code));
+            } else {
+                pacing.drain_gate_skips(|_| {});
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = host;
+}
+
+/// Returns the staged whole-frame reason for the just-presented GPU frame, if any.
+#[inline]
+pub(in crate::window::host) fn pending_whole_why(host: &Host) -> Option<&'static str> {
+    host.gpu_telemetry
+        .as_deref()
+        .and_then(|t| t.pending_frame_stats)
+        .and_then(|s| s.whole_why)
+}
+
+/// Syncs macOS `DisplayLink` and Metal scanout counters (preserving monotonic continuity across
+/// link/log recreation) and returns a per-window `PacingFastPathSnapshot` strictly when gated
+/// observation is active.
+#[inline]
+pub(in crate::window::host) fn sync_and_snapshot_pacing(
+    host: &mut Host,
+    now: Instant,
+) -> Option<crate::frame::stage::PacingFastPathSnapshot> {
+    host.frame_reports.obs_fast_path_target()?;
+    let fallback_period_us = host
+        .win
+        .as_ref()
+        .and_then(super::display_hz)
+        .filter(|hz| hz.is_finite() && *hz > 0.0)
+        .map_or(0, |hz| (1_000_000.0 / hz).round().clamp(0.0, f64::from(u32::MAX)) as u32);
+    #[cfg(target_os = "macos")]
+    let (hw_period_us, effective_period_us, dl_sample, scanout_sample) = {
+        let dl_sample = host
+            .win
+            .as_ref()
+            .and_then(|l| l.native.pacing.as_ref())
+            .map(|p| {
+                let hw_us = p.hw_period().as_micros().min(u128::from(u32::MAX)) as u32;
+                let eff_us = p
+                    .effective_period_at(now)
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32;
+                (p.id(), p.stats(), hw_us, eff_us)
+            });
+        let scanout_sample = host
+            .win
+            .as_ref()
+            .and_then(|l| l.native.present_log.as_ref())
+            .map(|log| (Arc::as_ptr(log).addr(), log.scanout_snapshot()));
+        let hw_us = dl_sample.map_or(fallback_period_us, |(_, _, hw, _)| hw);
+        let eff_us = dl_sample.map_or(fallback_period_us, |(_, _, _, eff)| eff);
+        (hw_us, eff_us, dl_sample, scanout_sample)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (hw_period_us, effective_period_us) = {
+        let _ = now;
+        (fallback_period_us, fallback_period_us)
+    };
+    let telemetry = host
+        .gpu_telemetry
+        .get_or_insert_with(|| Box::new(WindowGpuTelemetry::new()));
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((id, stats, _, _)) = dl_sample {
+            if telemetry.dl_last_id.is_some_and(|prev| prev != id) {
+                telemetry.dl_base = telemetry.dl_base.saturating_add(telemetry.dl_last);
+            }
+            telemetry.dl_last_id = Some(id);
+            telemetry.dl_last = stats;
+        }
+        if let Some((ptr, sc)) = scanout_sample {
+            if telemetry.scanout_last_ptr.is_some_and(|prev| prev != ptr) {
+                telemetry.scanout_base = telemetry.scanout_base.saturating_add(telemetry.scanout_last);
+            }
+            telemetry.scanout_last_ptr = Some(ptr);
+            telemetry.scanout_last = sc;
+        }
+    }
+    Some(telemetry.build_pacing_snapshot(hw_period_us, effective_period_us))
+}
+
+/// Registers a submitted macOS drawable with `present_log` for gated `PresentedTime` delivery,
+/// arming `obs_active` first so frame 0 and synchronous completions are always correlated.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(in crate::window::host) fn record_macos_submitted_present(
+    host: &Host,
+    drawable_seq: u64,
+    frame_seq: u64,
+    target: Option<Instant>,
+) {
+    if host.frame_reports.obs_fast_path_target().is_none() {
+        return;
+    }
+    if let Some(l) = host.win.as_ref()
+        && let Some(log) = l.native.present_log.as_ref()
+    {
+        if let Some(p) = l.native.pacing.as_ref() {
+            log.set_expected_period(p.hw_period());
+        }
+        log.set_obs_active(true);
+        log.record_obs_submitted(drawable_seq, frame_seq, target);
     }
 }
 
@@ -315,6 +596,12 @@ pub(in crate::window::host) fn deliver_post_frame_telemetry(
     encoded: Option<Instant>,
 ) {
     let Some((_gate_epoch, current_seq)) = host.frame_reports.obs_fast_path_target() else {
+        #[cfg(target_os = "macos")]
+        if let Some(l) = host.win.as_ref()
+            && let Some(log) = l.native.present_log.as_ref()
+        {
+            log.set_obs_active(false);
+        }
         if let Some((_, renderer)) = host.gpu.as_mut() {
             renderer.release_gpu_timer();
         }
@@ -323,6 +610,16 @@ pub(in crate::window::host) fn deliver_post_frame_telemetry(
         }
         return;
     };
+    #[cfg(target_os = "macos")]
+    if let Some(l) = host.win.as_ref()
+        && let Some(log) = l.native.present_log.as_ref()
+    {
+        if let Some(p) = l.native.pacing.as_ref() {
+            log.set_expected_period(p.hw_period());
+        }
+        log.set_obs_active(true);
+        log.drain_obs_presented(|pt| host.frame_reports.deliver_presented_time(pt));
+    }
     let poll_mode = match host.gpu.as_mut() {
         Some((gpu, renderer)) => {
             if encoded.is_some() {
@@ -368,7 +665,7 @@ pub(in crate::window::host) fn deliver_post_frame_telemetry(
 mod tests {
     use rune_render::gpu_timer::TimerPollMode;
 
-    use super::{WindowGpuTelemetry, post_frame_timer_poll_mode};
+    use super::{AcquireMissKind, WindowGpuTelemetry, post_frame_timer_poll_mode};
 
     #[test]
     fn post_frame_timer_poll_mode_skips_dx12_device_poll_until_ring_saturates() {
@@ -410,5 +707,21 @@ mod tests {
         assert_eq!(wr.reordered, 1);
         assert_eq!(wr.layer_or_effect, 4);
         assert_eq!(wr.total(), 5);
+    }
+
+    #[test]
+    fn telemetry_tracks_acquire_misses_in_pacing_snapshot() {
+        let mut t = WindowGpuTelemetry::new();
+        t.record_acquire_miss(AcquireMissKind::Timeout);
+        t.record_acquire_miss(AcquireMissKind::SlotBusy);
+        t.record_acquire_miss(AcquireMissKind::DrawableNil);
+        t.record_acquire_miss(AcquireMissKind::Surface);
+        let snap = t.build_pacing_snapshot(8_333, 8_333);
+        assert_eq!(snap.hw_period_us, 8_333);
+        assert_eq!(snap.effective_period_us, 8_333);
+        assert_eq!(snap.acquire_misses_timeout, 1);
+        assert_eq!(snap.acquire_misses_slot_busy, 1);
+        assert_eq!(snap.acquire_misses_drawable_nil, 1);
+        assert_eq!(snap.acquire_misses_surface, 1);
     }
 }

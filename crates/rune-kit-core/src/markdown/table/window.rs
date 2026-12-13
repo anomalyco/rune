@@ -10,7 +10,7 @@ use super::*;
 
 /// Minimum body-row count before [`Markdown::windowed`] virtualizes a GFM table's body rows
 /// (matching [`SAMPLE_ROW_THRESHOLD`]).
-pub(super) const WINDOW_TABLE_MIN_ROWS: usize = SAMPLE_ROW_THRESHOLD;
+pub(in crate::markdown) const WINDOW_TABLE_MIN_ROWS: usize = SAMPLE_ROW_THRESHOLD;
 
 /// Rows per frozen `Rc` chunk in [`MirroredTable`], so streaming appends reuse all settled chunks
 /// via `O(N / 64)` `Rc::clone`s without touching `Parsed`'s `Rc<Vec<_>>` buffers.
@@ -27,7 +27,7 @@ const MIRROR_CACHE_BYTES: usize = 2 << 20;
 /// interior divider and `outer_bottom = 0.0` because the frame owns inset padding and the closing
 /// rule sits below `vrows`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn estimate_table_row_height(
+pub(in crate::markdown) fn estimate_table_row_height(
     cells: &[Inline],
     widths: &[f32],
     natural: &[f32],
@@ -454,6 +454,82 @@ impl WindowedTable {
             }
         })
     }
+
+    /// Plain-text copy across unmounted table body rows (`sr < er`) without building intermediate
+    /// rows. Returns `None` for single-row selections, nested-list paths, or when custom inline
+    /// text transforms are active so Rune's built-in collector handles them.
+    fn copy_rows_range(&self, range: &rune::VirtualDocumentCopyRange) -> Option<String> {
+        if !range.list_path().is_empty()
+            || self.cfg.emoji.is_some()
+            || self.cfg.inline_text.is_some()
+            || self.cfg.link_pill.is_some()
+        {
+            return None;
+        }
+        let s = range.start();
+        let e = range.end();
+        let (sr, er) = (s.row_index(), e.row_index());
+        if sr >= self.table.len || er >= self.table.len || sr >= er {
+            return None;
+        }
+        let parse_col = |path: &str| {
+            path.split('/')
+                .rev()
+                .find_map(|seg| seg.strip_prefix('c')?.parse::<usize>().ok())
+        };
+        let sc = parse_col(s.child_path())?;
+        let ec = parse_col(e.child_path())?;
+        let start_row = self.table.row(sr)?;
+        let end_row = self.table.row(er)?;
+        let start_tail = start_row.cells.get(sc)?.text.get(s.byte_offset()..)?;
+        let end_head = end_row.cells.get(ec)?.text.get(..e.byte_offset())?;
+
+        let mut out = String::new();
+        let push_cell = |out: &mut String, first: &mut bool, raw: &str| {
+            let clean = unpadded_cow(raw);
+            if clean.is_empty() {
+                return;
+            }
+            if !*first {
+                out.push('\t');
+            }
+            out.push_str(&clean);
+            *first = false;
+        };
+
+        let mut first = true;
+        push_cell(&mut out, &mut first, start_tail);
+        for cell in start_row.cells.iter().skip(sc + 1) {
+            push_cell(&mut out, &mut first, &cell.text);
+        }
+        for r in (sr + 1)..er {
+            let row = self.table.row(r)?;
+            let before = out.len();
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let mut rfirst = true;
+            for cell in &row.cells {
+                push_cell(&mut out, &mut rfirst, &cell.text);
+            }
+            if rfirst && out.len() > before {
+                out.truncate(before);
+            }
+        }
+        let before = out.len();
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let mut efirst = true;
+        for cell in end_row.cells.iter().take(ec) {
+            push_cell(&mut out, &mut efirst, &cell.text);
+        }
+        push_cell(&mut out, &mut efirst, end_head);
+        if efirst && out.len() > before {
+            out.truncate(before);
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 impl Renderer<'_> {
@@ -476,9 +552,10 @@ impl Renderer<'_> {
         let prefix_ver = (self.doc_id, table_block_idx, card, snap.table.prefix_epoch);
         let geom_est_ver = snap.estimates_version();
         let build_snap = Rc::clone(&snap);
-        let est_snap = snap;
+        let est_snap = Rc::clone(&snap);
+        let copy_snap = snap;
 
-        let vrows = col()
+        let mut vrows = col()
             .key("vrows")
             .w_full()
             .role("rowgroup")
@@ -495,6 +572,17 @@ impl Renderer<'_> {
             .virtual_rows_append_only()
             .virtual_row_estimates_erased(move |_, i| est_snap.estimate_row(i))
             .virtual_row_estimates_version(geom_est_ver);
+        if self.selectable {
+            let copy_rev = hash_of((
+                7u8,
+                self.doc_id.or(self.fence_doc),
+                table_block_idx,
+                copy_snap.table.prefix_epoch,
+                copy_snap.table.est_epoch,
+            ))
+            .max(1);
+            vrows = vrows.virtual_document_copy(copy_rev, move |range| copy_snap.copy_rows_range(range));
+        }
 
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when `live_cols`
         // or an enclosing growth container wraps the table.

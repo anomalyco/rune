@@ -120,7 +120,7 @@ pub(super) fn write_fast_paths(out: &mut impl Write, fp: &FastPathsReport) -> io
         write_opt(out, d.mean_damage_pct(), write_f64)?;
         write!(
             out,
-            ",\n      \"wholeReasons\": {{ \"mostChanged\": {}, \"manyChanged\": {}, \"reordered\": {}, \"layerOrEffect\": {}, \"surfaceForcesWhole\": {}, \"keptBehindOrInit\": {}, \"glyphAtlas\": {}, \"image\": {}, \"retainedPose\": {}, \"other\": {} }}\n    }}",
+            ",\n      \"wholeReasons\": {{ \"mostChanged\": {}, \"manyChanged\": {}, \"reordered\": {}, \"layerOrEffect\": {}, \"surfaceForcesWhole\": {}, \"keptBehindOrInit\": {}, \"glyphAtlas\": {}, \"image\": {}, \"retainedPose\": {}, \"unfocusedGate\": {}, \"damageGate\": {}, \"tbdrArea\": {}, \"tbdrSize\": {}, \"scrollFallback\": {}, \"dragResize\": {}, \"other\": {} }}\n    }}",
             wr.most_changed,
             wr.many_changed,
             wr.reordered,
@@ -130,6 +130,12 @@ pub(super) fn write_fast_paths(out: &mut impl Write, fp: &FastPathsReport) -> io
             wr.glyph_atlas,
             wr.image,
             wr.retained_pose,
+            wr.unfocused_gate,
+            wr.damage_gate,
+            wr.tbdr_area,
+            wr.tbdr_size,
+            wr.scroll_fallback,
+            wr.drag_resize,
             wr.other,
         )?;
     }

@@ -120,6 +120,7 @@ fn wrapped_selectable_text_and_zoom_have_zero_overlap_and_zero_double_blend() {
             .key("prose")
             .font(style)
             .w(210.0)
+            .wrap()
             .color(Color::BLACK)
             .selectable(true)
             .selection_color(SEL_BLUE);
@@ -230,6 +231,7 @@ fn text_marks_across_wrapped_and_explicit_lines_have_zero_overlap() {
                     .key("marked")
                     .font(style)
                     .w(180.0)
+                    .wrap()
                     .color(Color::BLACK)
                     .selectable(true)
                     .selection_color(SEL_BLUE),
@@ -411,6 +413,7 @@ fn long_selection_group_paragraph_over_256_glyphs_still_clamps_next_text() {
                     .key("p1")
                     .font(style)
                     .w(260.0)
+                    .wrap()
                     .color(Color::BLACK)
                     .selectable(true)
                     .selection_color(SEL_BLUE),
@@ -420,6 +423,7 @@ fn long_selection_group_paragraph_over_256_glyphs_still_clamps_next_text() {
                     .key("p2")
                     .font(style)
                     .w(260.0)
+                    .wrap()
                     .color(Color::BLACK)
                     .selectable(true)
                     .selection_color(SEL_BLUE),

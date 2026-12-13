@@ -380,7 +380,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.loop_times == *loop_times
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
-        && a.ride_bottom.map(f32::to_bits) == ride_bottom.map(f32::to_bits)
+        && a.ride_bottom == *ride_bottom
         && a.role == *role
         && a.live.is_empty()
         && live.is_empty()

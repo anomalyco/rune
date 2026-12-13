@@ -2,7 +2,7 @@
 //!
 //! Captures pointer button press/release, touch-down, and keyboard key press/release serials
 //! per `wl_seat` on a single separate non-watched Wayland `Connection` (so pointer motion never
-//! wakes `WaylandWatch` or `set_wake_on_wayland_read`).
+//! wakes `set_wake_on_wayland_read`).
 //!
 //! - Drag-out (`drag_source`) queries press-only serials matched to the origin `wl_surface`
 //!   via [`SerialState::latest_for_surface`] / [`wire::latest_press`].

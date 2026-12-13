@@ -405,6 +405,16 @@ impl Markdown {
             && self.reveal_lines.is_none()
             && self.input_transform.is_none()
             && render::doc_tail_para_closed(src_ref, &blocks, &maps);
+        let copy_src = if self.selectable && self.copy_source {
+            let owned_src = std::mem::take(&mut self.src);
+            Some(Rc::new(match (borrowed_src, copy_snap) {
+                (_, Some(owner)) => owner,
+                (None, None) => CopySourceOwner::Source(owned_src),
+                (Some(s), None) => CopySourceOwner::Owned(copy_src_string(s)),
+            }))
+        } else {
+            None
+        };
         let trailing_last_line = RefCell::new(self.trailing_last_line.take());
         let r = Renderer {
             trailing_last_line,
@@ -414,29 +424,49 @@ impl Markdown {
             tail_para_closed,
             ..self.renderer(style, sources, tasks)
         };
-        let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
+        let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
+        let chunked =
+            !windowed_blocks && self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
             bidi::directed(
-                r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs),
+                r.blocks_with_chunks(
+                    &blocks,
+                    Some(&meta),
+                    chunks.as_deref(),
+                    &maps,
+                    &starts,
+                    &keys,
+                    true,
+                    &dirs,
+                    copy_src.clone(),
+                ),
                 root_dir,
             )
             .selection_group(self.selectable)
         });
         let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
-        if !(self.selectable && self.copy_source) {
+        let Some(copy_src) = copy_src else {
             return root;
-        }
-        let names = if chunked { Vec::new() } else { rendered_keys(blocks.len(), &keys) };
-        let copy_src = match (borrowed_src, copy_snap) {
-            (_, Some(owner)) => owner,
-            (None, None) => CopySourceOwner::Source(self.src),
-            (Some(s), None) => CopySourceOwner::Owned(copy_src_string(s)),
         };
-        root.selection_copy(move |sel| copy_src.with_str(|s| source_copy(s, &starts, &names, chunked, sel)))
+        let names = if chunked || (windowed_blocks && keys.is_empty()) {
+            Vec::new()
+        } else {
+            rendered_keys(blocks.len(), &keys)
+        };
+        if windowed_blocks {
+            // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
+            let starts_copy: Box<[usize]> = starts.as_slice().into();
+            return root.selection_copy(move |sel| {
+                copy_src.with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+            });
+        }
+        root.selection_copy(move |sel| copy_src.with_str(|s| source_copy(s, &starts, &names, chunked, false, sel)))
     }
 }
 
+#[cfg(test)]
+mod block_window_tests;
 #[cfg(test)]
 mod hard_breaks_tests;
 #[cfg(test)]

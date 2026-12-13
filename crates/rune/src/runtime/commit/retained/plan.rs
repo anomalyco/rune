@@ -178,7 +178,7 @@ impl Measurement<'_> {
             provided: entry.provided.clone(),
             builder: entry.builder.clone(),
             child: None,
-            window_size_read: cx::WindowSizeRead::NONE,
+            region_reads: crate::memo::RetainedRegionReads::NONE,
             expected_focused_input: old_focused_input,
             windowed_virtuals: Vec::new(),
             #[cfg(debug_assertions)]

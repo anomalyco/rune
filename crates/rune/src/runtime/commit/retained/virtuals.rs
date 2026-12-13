@@ -362,8 +362,8 @@ impl Measurement<'_> {
                     break;
                 }
             };
-            let ((), row_window_reads) =
-                crate::memo::in_retained_region_window_reads(plan.id, || {
+            let ((), row_reads) =
+                crate::memo::in_retained_region_reads(plan.id, || {
                     self.window_tree_inner(
                         child,
                         &plan.path,
@@ -384,7 +384,7 @@ impl Measurement<'_> {
                         ctx.flow,
                     );
                 });
-            plan.window_size_read = plan.window_size_read.merge(row_window_reads);
+            plan.region_reads = plan.region_reads.merge(row_reads);
             if let Some(reason) = el_splice_blocker(child, &plan.path, None) {
                 result = Err(reason);
                 break;

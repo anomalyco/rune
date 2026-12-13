@@ -661,6 +661,7 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
 
     // 4 medium spares (512x256 @ 4 B/px = 512 KiB each = 2 MiB total) get capped to <= 1 MiB.
     let mut renderer2 = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer2.layers.spare_policy = SparePolicy::STANDARD;
     let medium: Vec<Instance> = (0..4)
         .flat_map(|i| isolated_group([(i as f32) * 512.0, 0.0, 512.0, 256.0], [0.2, 0.6, 0.4, 1.0]))
         .collect();
@@ -696,6 +697,7 @@ fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_s
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let images = crate::pixels::ImageAtlas::default();
 
@@ -810,6 +812,7 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let images = crate::pixels::ImageAtlas::default();
     let (w, h) = (400u32, 64u32);

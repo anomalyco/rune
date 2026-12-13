@@ -536,6 +536,8 @@ impl WindowFrame<'_> {
             .gpu
             .as_ref()
             .is_some_and(|(_, r)| r.async_pipelines_pending());
+        gpu_telemetry::drain_display_link_gate_skips(self.host);
+        gpu_telemetry::drain_macos_present_time_if_observed(self.host);
         let Some(l) = self.host.win.as_mut() else {
             return;
         };

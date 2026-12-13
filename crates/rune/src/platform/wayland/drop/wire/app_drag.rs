@@ -44,6 +44,11 @@ impl AppDragWire {
     }
 
     #[inline]
+    pub(super) fn has_pending_steps(&self) -> bool {
+        self.steps.has_pending_steps()
+    }
+
+    #[inline]
     pub(super) fn register(&mut self, surface: SurfaceId, token: WindowToken) {
         self.steps.register(surface, token);
     }
@@ -313,7 +318,7 @@ impl QueueState {
         }
     }
 
-    fn step_app_drag(&mut self, event: AdEvent) {
+    pub(super) fn step_app_drag(&mut self, event: AdEvent) {
         let effects = app_drag::step(&mut self.app_drag.state, event);
         for effect in effects {
             self.apply_app_drag_effect(effect);

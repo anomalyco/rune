@@ -61,14 +61,10 @@ impl XdgPaths {
         }
     }
 
-    /// Computes the default unpacked install prefix strictly from these paths (never reading
-    /// process `$HOME` or `$XDG_DATA_HOME`).
+    /// Computes the default unpacked install prefix (`<home>/.local/lib/<package_name>`) strictly
+    /// isolated from `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`, and `$XDG_CACHE_HOME`.
     pub fn default_install_prefix(&self, package_name: &str) -> PathBuf {
-        if self.data_home != self.home.join(".local/share") {
-            self.data_home.join(format!("{package_name}-app"))
-        } else {
-            self.home.join(".local/lib").join(package_name)
-        }
+        self.home.join(".local/lib").join(package_name)
     }
 }
 
@@ -91,16 +87,9 @@ pub fn xdg_data_home() -> Option<PathBuf> {
     home.is_absolute().then(|| home.join(".local/share"))
 }
 
-/// Default unpacked install prefix isolated from user/server data:
-/// - When `XDG_DATA_HOME` is unset: `$HOME/.local/lib/<package_name>`.
-/// - When `XDG_DATA_HOME` is explicitly set: `<XDG_DATA_HOME>/<package_name>-app`.
+/// Default unpacked install prefix (`$HOME/.local/lib/<package_name>`) isolated from user/server
+/// data directories (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME`).
 pub fn default_prefix(cfg: &LinuxUpdateConfig) -> Option<PathBuf> {
-    if let Some(raw) = rune_core::env::var_os("XDG_DATA_HOME") {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() {
-            return Some(p.join(format!("{}-app", cfg.package_name)));
-        }
-    }
     let home = rune_core::env::var_os("HOME").map(PathBuf::from)?;
     home.is_absolute()
         .then(|| home.join(".local/lib").join(&cfg.package_name))
@@ -222,7 +211,9 @@ pub fn desktop_entry_content(prefix: &Path, cfg: &LinuxUpdateConfig) -> Result<S
     let scheme = escape_desktop_string(&cfg.url_scheme)?;
     let wm_class = escape_desktop_string(&cfg.wm_class)?;
     let pkg = escape_desktop_string(&cfg.package_name)?;
-    Ok(format!(
+    let managed_marker = escape_desktop_string(&cfg.managed_desktop_marker)?;
+    let prefix_key = escape_desktop_string(&cfg.desktop_prefix_key)?;
+    let mut out = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name={app_name}\n\
@@ -232,10 +223,26 @@ pub fn desktop_entry_content(prefix: &Path, cfg: &LinuxUpdateConfig) -> Result<S
          Categories=Development;\n\
          Terminal=false\n\
          MimeType=x-scheme-handler/{scheme};\n\
-         {}\n\
-         {}={prefix_escaped}\n",
-        cfg.managed_desktop_marker, cfg.desktop_prefix_key
-    ))
+         {managed_marker}\n\
+         {prefix_key}={prefix_escaped}\n"
+    );
+    for marker in &cfg.legacy_desktop_markers {
+        let trimmed = marker.trim();
+        if !trimmed.is_empty() && trimmed != cfg.managed_desktop_marker {
+            out.push_str(&escape_desktop_string(trimmed)?);
+            out.push('\n');
+        }
+    }
+    for key in &cfg.legacy_desktop_prefix_keys {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() && trimmed != cfg.desktop_prefix_key {
+            out.push_str(&escape_desktop_string(trimmed)?);
+            out.push('=');
+            out.push_str(&prefix_escaped);
+            out.push('\n');
+        }
+    }
+    Ok(out)
 }
 
 /// Returns `true` when `desktop_path` is a user-owned regular non-symlink `.desktop` file bearing
@@ -335,6 +342,10 @@ pub fn refresh_xdg_registration_in(
     let xdg_registered = if fs::symlink_metadata(&desktop_path).is_ok()
         && !desktop_owned_by_prefix(&desktop_path, prefix, cfg, uid)
     {
+        eprintln!(
+            "updater: refusing to overwrite unmanaged desktop entry {}",
+            desktop_path.display()
+        );
         false
     } else {
         let content = desktop_entry_content(prefix, cfg)?;
@@ -356,6 +367,10 @@ pub fn refresh_xdg_registration_in(
         let dst_str = dst.to_string_lossy().into_owned();
         let was_ours = prev_installed_icons.iter().any(|p| p == &dst_str);
         if fs::symlink_metadata(&dst).is_ok() && !was_ours {
+            eprintln!(
+                "updater: refusing to overwrite unmanaged icon {}",
+                dst.display()
+            );
             continue;
         }
         let Some(dst_parent) = dst.parent() else {
@@ -533,6 +548,10 @@ pub(super) fn install_local_bin_symlink(
         let ours = meta.file_type().is_symlink()
             && fs::read_link(&link_path).ok().as_deref() == Some(target.as_path());
         if !ours {
+            eprintln!(
+                "updater: refusing to overwrite unmanaged CLI entry {}",
+                link_path.display()
+            );
             return Ok(());
         }
     }

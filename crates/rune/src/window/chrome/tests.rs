@@ -103,11 +103,13 @@ fn no_user_close_path_calls_programmatic_close_directly() {
     // Native WindowEvent::CloseRequested must route through Host::close_requested, not Host::close.
     let events_src = std::fs::read_to_string(manifest.join("src/window/host/events/window/mod.rs")).unwrap();
     let mut in_close_req = false;
+    let mut brace_depth = 0usize;
     let mut saw_close_requested = false;
     for (idx, line) in events_src.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.contains("WindowEvent::CloseRequested =>") {
+        if !in_close_req && trimmed.contains("WindowEvent::CloseRequested =>") {
             in_close_req = true;
+            brace_depth = trimmed.matches('{').count().saturating_sub(trimmed.matches('}').count());
             continue;
         }
         if in_close_req {
@@ -117,7 +119,10 @@ fn no_user_close_path_calls_programmatic_close_directly() {
             if trimmed.contains("self.close_requested(") {
                 saw_close_requested = true;
             }
-            if trimmed == "}" {
+            brace_depth = brace_depth
+                .saturating_add(trimmed.matches('{').count())
+                .saturating_sub(trimmed.matches('}').count());
+            if brace_depth == 0 {
                 break;
             }
         }

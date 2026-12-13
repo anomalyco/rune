@@ -1,6 +1,7 @@
 //! Blocks as the plain text a selection of all of them copies: what [`Markdown::quote_frame`]
-//! hands an app for a whole quote. It lays the blocks out as the texts' `copy_breaks` and
-//! `copy_prefix` do (`render.rs`), reusing already-formatted inner quotes bottom-up.
+//! hands an app for a whole quote, and what windowed [`El::virtual_document_copy`] uses for
+//! unmounted blocks. It lays the blocks out as the texts' `copy_breaks` and `copy_prefix` do
+//! (`render.rs`), reusing already-formatted inner quotes bottom-up.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -9,9 +10,132 @@ use super::render::{Flow, Lead};
 use super::*;
 
 /// A block's text and the newlines it asks for before and after it.
-struct Piece {
-    breaks: [u8; 2],
-    text: String,
+pub(super) struct Piece {
+    pub(super) breaks: [u8; 2],
+    pub(super) text: String,
+}
+
+/// Whether a [`Block::Image`] renders selectable alt text under `cfg` (`MissingImage::AltText`
+/// with non-empty alt and no ready decoded picture).
+pub(super) fn image_shows_selectable_alt(cfg: &Markdown, src: &str, alt: &str) -> bool {
+    if cfg.missing_image != MissingImage::AltText || alt.is_empty() {
+        return false;
+    }
+    let ready = cfg
+        .images
+        .as_ref()
+        .and_then(|f| f(src))
+        .is_some_and(|i| i.is_ready() && i.error().is_none() && i.size().is_some());
+    !ready
+}
+
+/// Appends the plain-text copy pieces of one top-level `block` (with its local `tasks` slice
+/// starting at index 0) onto `out`.
+pub(super) fn append_block_pieces(
+    block: &Block,
+    map: &BlockMap,
+    tasks: &[Option<(TaskState, usize)>],
+    cfg: &Markdown,
+    out: &mut Vec<Piece>,
+) {
+    let mut task = 0usize;
+    let empty_cache = QuotePlainCache::default();
+    plain_iter(
+        std::slice::from_ref(block),
+        std::slice::from_ref(map),
+        tasks,
+        &mut task,
+        0,
+        0,
+        None,
+        &empty_cache,
+        cfg,
+        out,
+    );
+}
+
+/// Appends plain-text copy pieces for a slice of blocks inside a quote or list-item context.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_blocks_in_context(
+    blocks: &[Block],
+    maps: &[BlockMap],
+    tasks: &[Option<(TaskState, usize)>],
+    task: &mut usize,
+    cols: usize,
+    lists: u32,
+    lead: Option<(String, u8)>,
+    cfg: &Markdown,
+    out: &mut Vec<Piece>,
+) {
+    let empty_cache = QuotePlainCache::default();
+    plain_iter(blocks, maps, tasks, task, cols, lists, lead, &empty_cache, cfg, out);
+}
+
+/// Appends plain-text copy pieces for a contiguous subset `start_item..end_item` of a list's items.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_list_items_range(
+    start: Option<u64>,
+    items: &[Vec<Block>],
+    item_maps: &[Vec<BlockMap>],
+    item_range: Range<usize>,
+    tasks: &[Option<(TaskState, usize)>],
+    task: &mut usize,
+    cols: usize,
+    lists: u32,
+    cfg: &Markdown,
+    out: &mut Vec<Piece>,
+) {
+    let empty_cache = QuotePlainCache::default();
+    for k in item_range {
+        let Some(item_blocks) = items.get(k) else { break };
+        let imap = item_maps.get(k).map_or(&[][..], Vec::as_slice);
+        if matches!(imap, [BlockMap::DeepTail { .. }]) {
+            *task += 1;
+            plain_iter(item_blocks, imap, tasks, task, cols, lists + 1, None, &empty_cache, cfg, out);
+            continue;
+        }
+        let state = tasks.get(*task).copied().flatten().map(|(s, _)| s);
+        *task += 1;
+        let mark = match (state, start) {
+            (Some(s), _) => Lead::Task(s),
+            (None, Some(n)) => Lead::Number(n.saturating_add(k as u64)),
+            (None, None) => Lead::Bullet,
+        };
+        let marker = mark.copy_prefix(cols);
+        let before = if k == 0 && lists == 0 { 2 } else { 1 };
+        plain_iter(
+            item_blocks,
+            imap,
+            tasks,
+            task,
+            cols + mark.width(),
+            lists + 1,
+            Some((marker, before)),
+            &empty_cache,
+            cfg,
+            out,
+        );
+    }
+}
+
+/// Joins plain-text pieces with the larger of adjacent `breaks` newlines (skipping empty pieces).
+pub(super) fn join_pieces(pieces: &[Piece]) -> String {
+    let cap: usize = pieces.iter().map(|p| p.text.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
+    let mut after = 0u8;
+    let mut first = true;
+    for p in pieces {
+        if p.text.is_empty() {
+            continue;
+        }
+        if !first {
+            out.extend(std::iter::repeat_n('\n', usize::from(after.max(p.breaks[0]).max(1))));
+        }
+        out.push_str(&p.text);
+        after = p.breaks[1];
+        first = false;
+    }
+    out
 }
 
 /// Keyed by `(quote_block_ptr, first_task, cols, lists) -> (task_delta, outer_breaks, text)`.
@@ -69,8 +193,9 @@ impl Renderer<'_> {
             }
         }
         let mut pieces = Vec::new();
-        let mut task = first_task;
-        plain_iter(inner, inner_maps, &self.tasks, &mut task, flow.cols, flow.lists, None, quote_plain_cache, &mut pieces);
+        let start_task = first_task.saturating_sub(self.task_base);
+        let mut task = start_task;
+        plain_iter(inner, inner_maps, &self.tasks, &mut task, flow.cols, flow.lists, None, quote_plain_cache, self.cfg, &mut pieces);
         let bounds = match (pieces.first(), pieces.last()) {
             (Some(f), Some(l)) => [f.breaks[0], l.breaks[1]],
             _ => [0, 0],
@@ -86,7 +211,7 @@ impl Renderer<'_> {
             after = p.breaks[1];
         }
         let rc: Rc<str> = out.into();
-        let task_delta = task.saturating_sub(first_task);
+        let task_delta = task.saturating_sub(start_task);
         quote_plain_cache.insert(key, (task_delta, bounds, rc.clone()));
         rc
     }
@@ -102,6 +227,7 @@ fn plain_iter(
     root_lists: u32,
     root_lead: Option<(String, u8)>,
     cache: &QuotePlainCache,
+    cfg: &Markdown,
     out: &mut Vec<Piece>,
 ) {
     let mut stack = vec![PlainFrame::Blocks {
@@ -205,7 +331,12 @@ fn plain_iter(
                         }
                         out.push(Piece { breaks: [1, 1], text });
                     }
-                    (Block::Image { .. } | Block::Rule, _) => {}
+                    (Block::Image { src, alt, .. }, _) => {
+                        if image_shows_selectable_alt(cfg, src, alt) {
+                            out.push(Piece { breaks: [1, 1], text: alt.clone() });
+                        }
+                    }
+                    (Block::Rule, _) => {}
                 }
             }
             PlainFrame::List { start, items, item_maps, idx, cols, lists } => {
@@ -227,7 +358,7 @@ fn plain_iter(
                 *task += 1;
                 let mark = match (state, *start) {
                     (Some(state), _) => Lead::Task(state),
-                    (None, Some(n)) => Lead::Number(n + k as u64),
+                    (None, Some(n)) => Lead::Number(n.saturating_add(k as u64)),
                     (None, None) => Lead::Bullet,
                 };
                 let marker = mark.copy_prefix(*cols);

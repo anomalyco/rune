@@ -97,6 +97,26 @@ pub(super) enum RollbackKind {
     },
 }
 
+/// Failure returned from [`prewarm_and_swap`] / [`prewarm_and_swap_unpacked`].
+pub(super) enum SwapError {
+    /// Pre-swap guard failure (e.g. install-lock contention or `dest_parent` pinning mismatch)
+    /// where the verified stage on disk must be preserved.
+    PreserveStage(String),
+    /// Swap or staged-payload failure where retiring the failed stage is appropriate.
+    RetireStage(String),
+}
+
+fn acquire_pinned_install_lock(
+    dest_dir: &VerifiedDir,
+    dest_entry_name: &OsStr,
+) -> Result<crate::tx::InstallLock, SwapError> {
+    let lock_str = format!(".{}.install.lock", dest_entry_name.to_string_lossy());
+    let lock_cstr = dirfd::entry_name_cstring(OsStr::new(&lock_str), "install lock name")
+        .map_err(SwapError::PreserveStage)?;
+    crate::tx::InstallLock::acquire_at(dest_dir.as_file(), &lock_cstr, false)
+        .map_err(|e| SwapError::PreserveStage(format!("could not acquire install lock: {e}")))
+}
+
 pub(super) struct SwapRecord {
     pub(super) dest_dir: VerifiedDir,
     pub(super) ready_dir: VerifiedDir,
@@ -107,6 +127,9 @@ pub(super) struct SwapRecord {
     /// Path to the displaced previous unpacked directory (`ready_dir/<staged_name>` on
     /// `RENAME_EXCHANGE`, or `.<dest>.rollback-<pid>.bak` on 3-step `renameat`).
     pub(super) displaced_dir: Option<PathBuf>,
+    /// Pinned fd-relative install lock acquired after `VerifiedDir::open_pinned` and held across
+    /// the entire swap/rollback lifecycle.
+    pub(super) _lock: crate::tx::InstallLock,
 }
 
 impl SwapRecord {
@@ -252,39 +275,58 @@ pub(super) fn prewarm_and_swap_unpacked(
     updates_dir: &Path,
     prewarm_data_files: &[String],
     do_prewarm: bool,
-) -> Result<SwapRecord, String> {
+) -> Result<SwapRecord, SwapError> {
     if let Some(msg) = fault_before_swap() {
-        return Err(format!("swap aborted before start: {msg}"));
+        return Err(SwapError::RetireStage(format!(
+            "swap aborted before start: {msg}"
+        )));
     }
     let dest_parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "install directory has no parent directory".to_owned())?;
+        .ok_or_else(|| {
+            SwapError::RetireStage("install directory has no parent directory".into())
+        })?;
     let dest_dir_name = dest
         .file_name()
-        .ok_or_else(|| "install directory has no name".to_owned())?;
-    let dest_name = dirfd::entry_name_cstring(dest_dir_name, "install directory name")?;
-    let staged_name =
-        dirfd::entry_name_cstring(OsStr::new(staged_name_str), "staged unpacked dir")?;
-    let bin_name = dirfd::entry_name_cstring(OsStr::new(bin_name_str), "staged binary name")?;
+        .ok_or_else(|| SwapError::RetireStage("install directory has no name".into()))?;
+    let dest_name = dirfd::entry_name_cstring(dest_dir_name, "install directory name")
+        .map_err(SwapError::RetireStage)?;
+    let staged_name = dirfd::entry_name_cstring(OsStr::new(staged_name_str), "staged unpacked dir")
+        .map_err(SwapError::RetireStage)?;
+    let bin_name = dirfd::entry_name_cstring(OsStr::new(bin_name_str), "staged binary name")
+        .map_err(SwapError::RetireStage)?;
     let uid = dirfd::effective_uid();
 
-    let dest_dir = VerifiedDir::open_pinned(dest_parent, expected_parent, uid)?;
-    let ready_dir = VerifiedDir::open_private_0700(ready_dir_path, uid)?;
-    let _dest_root = dest_dir.open_subdir(&dest_name, uid)?;
-    let staged_root = ready_dir.open_subdir(&staged_name, uid)?;
+    let dest_dir = VerifiedDir::open_pinned(dest_parent, expected_parent, uid)
+        .map_err(SwapError::PreserveStage)?;
+    let install_lock = acquire_pinned_install_lock(&dest_dir, dest_dir_name)?;
+    let ready_dir =
+        VerifiedDir::open_private_0700(ready_dir_path, uid).map_err(SwapError::RetireStage)?;
+    let _dest_root = dest_dir
+        .open_subdir(&dest_name, uid)
+        .map_err(SwapError::RetireStage)?;
+    let staged_root = ready_dir
+        .open_subdir(&staged_name, uid)
+        .map_err(SwapError::RetireStage)?;
     let receipt_st = staged_root
         .stat_entry(c"install.json")
-        .map_err(|e| format!("staged install.json missing: {e}"))?;
+        .map_err(|e| SwapError::RetireStage(format!("staged install.json missing: {e}")))?;
     if !receipt_st.is_regular || (uid != 0 && receipt_st.uid != uid) {
-        return Err("staged install.json is not a user-owned regular file".into());
+        return Err(SwapError::RetireStage(
+            "staged install.json is not a user-owned regular file".into(),
+        ));
     }
-    let staged_bin_dir = staged_root.open_subdir(c"bin", uid)?;
+    let staged_bin_dir = staged_root
+        .open_subdir(c"bin", uid)
+        .map_err(SwapError::RetireStage)?;
     let bin_stat = staged_bin_dir
         .stat_entry(&bin_name)
-        .map_err(|e| format!("staged binary is missing: {e}"))?;
+        .map_err(|e| SwapError::RetireStage(format!("staged binary is missing: {e}")))?;
     if !bin_stat.is_regular || (uid != 0 && bin_stat.uid != uid) {
-        return Err("staged binary is not a user-owned regular file".into());
+        return Err(SwapError::RetireStage(
+            "staged binary is not a user-owned regular file".into(),
+        ));
     }
     let actual_meta = StagedMeta {
         dev: bin_stat.dev,
@@ -293,18 +335,20 @@ pub(super) fn prewarm_and_swap_unpacked(
         ctime_nsec: bin_stat.ctime_nsec,
     };
     if actual_meta != expected_meta {
-        return Err("staged binary metadata changed before swap".into());
+        return Err(SwapError::RetireStage(
+            "staged binary metadata changed before swap".into(),
+        ));
     }
     let bin_file = staged_bin_dir
         .open_regular_ro(&bin_name)
-        .map_err(|e| format!("could not open staged binary: {e}"))?;
+        .map_err(|e| SwapError::RetireStage(format!("could not open staged binary: {e}")))?;
     let target_mode = appimage::sanitize_exec_mode(bin_stat.mode);
     if (bin_stat.mode & 0o7777) != target_mode {
         rustix::fs::fchmod(&bin_file, Mode::from_raw_mode(target_mode)).map_err(|e| {
-            format!(
+            SwapError::RetireStage(format!(
                 "could not set mode on staged binary: {}",
                 io::Error::from(e)
-            )
+            ))
         })?;
     }
     if do_prewarm {
@@ -315,7 +359,9 @@ pub(super) fn prewarm_and_swap_unpacked(
     drop(staged_root);
     drop(_dest_root);
 
-    dest_dir.verify_pinned(dest_parent, expected_parent, uid)?;
+    dest_dir
+        .verify_pinned(dest_parent, expected_parent, uid)
+        .map_err(SwapError::PreserveStage)?;
 
     // 1. Single-syscall atomic directory swap via RENAME_EXCHANGE (zero missing-dir window).
     let exchange_res = if fault_custom(FAULT_SWAP_EXCHANGE).is_some() {
@@ -335,17 +381,24 @@ pub(super) fn prewarm_and_swap_unpacked(
                 method: "dir_rename_exchange",
                 rollback: RollbackKind::Exchange,
                 displaced_dir: Some(ready_dir_path.join(staged_name_str)),
+                _lock: install_lock,
             });
         }
         Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV)) => {
-            return Err("staged unpacked directory is on a different filesystem (EXDEV)".into());
+            return Err(SwapError::RetireStage(
+                "staged unpacked directory is on a different filesystem (EXDEV)".into(),
+            ));
         }
         Err(e)
             if matches!(
                 e.raw_os_error(),
                 Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
             ) => {}
-        Err(e) => return Err(format!("could not swap unpacked directory into place: {e}")),
+        Err(e) => {
+            return Err(SwapError::RetireStage(format!(
+                "could not swap unpacked directory into place: {e}"
+            )));
+        }
     }
 
     // 2. Fallback ONLY when RENAME_EXCHANGE returns ENOSYS/EINVAL/EOPNOTSUPP: 3-step same-parent
@@ -355,17 +408,20 @@ pub(super) fn prewarm_and_swap_unpacked(
         dest_dir_name.to_string_lossy(),
         std::process::id()
     );
-    let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "rollback dir name")?;
+    let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "rollback dir name")
+        .map_err(SwapError::RetireStage)?;
     let bak_path = dest_parent.join(&bak_str);
     if fs::symlink_metadata(&bak_path).is_ok() {
-        return Err(format!(
+        return Err(SwapError::RetireStage(format!(
             "rollback backup path {} already exists",
             bak_path.display()
-        ));
+        )));
     }
-    dest_dir
-        .rename_entry(&dest_name, &bak_name)
-        .map_err(|e| format!("could not move current install directory aside: {e}"))?;
+    dest_dir.rename_entry(&dest_name, &bak_name).map_err(|e| {
+        SwapError::RetireStage(format!(
+            "could not move current install directory aside: {e}"
+        ))
+    })?;
     let place_res = if let Some(msg) = fault_custom(FAULT_SWAP_THREE_STEP_PLACE_NEW) {
         Err(io::Error::other(msg))
     } else {
@@ -375,11 +431,13 @@ pub(super) fn prewarm_and_swap_unpacked(
         return match dest_dir.rename_entry(&bak_name, &dest_name) {
             Ok(()) => {
                 dest_dir.sync().ok();
-                Err(format!("could not move staged directory into place: {e}"))
+                Err(SwapError::RetireStage(format!(
+                    "could not move staged directory into place: {e}"
+                )))
             }
-            Err(rb_err) => Err(format!(
+            Err(rb_err) => Err(SwapError::RetireStage(format!(
                 "could not move staged directory into place ({e}); rollback also failed ({rb_err})"
-            )),
+            ))),
         };
     }
     dest_dir.sync().ok();
@@ -392,6 +450,7 @@ pub(super) fn prewarm_and_swap_unpacked(
         method: "dir_three_step_renameat",
         displaced_dir: Some(bak_path.clone()),
         rollback: RollbackKind::SiblingDirBackup { bak_name, bak_path },
+        _lock: install_lock,
     })
 }
 
@@ -409,40 +468,54 @@ pub(super) fn prewarm_and_swap(
     updates_dir: &Path,
     prewarm_data_files: &[String],
     do_prewarm: bool,
-) -> Result<SwapRecord, String> {
+) -> Result<SwapRecord, SwapError> {
     if let Some(msg) = fault_before_swap() {
-        return Err(format!("swap aborted before start: {msg}"));
+        return Err(SwapError::RetireStage(format!(
+            "swap aborted before start: {msg}"
+        )));
     }
     let dest_parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "AppImage has no parent directory".to_owned())?;
+        .ok_or_else(|| SwapError::RetireStage("AppImage has no parent directory".into()))?;
     let dest_file_name = dest
         .file_name()
-        .ok_or_else(|| "AppImage has no file name".to_owned())?;
-    let dest_name = dirfd::entry_name_cstring(dest_file_name, "AppImage file name")?;
-    let staged_name = dirfd::entry_name_cstring(OsStr::new(staged_name_str), "staged payload")?;
+        .ok_or_else(|| SwapError::RetireStage("AppImage has no file name".into()))?;
+    let dest_name = dirfd::entry_name_cstring(dest_file_name, "AppImage file name")
+        .map_err(SwapError::RetireStage)?;
+    let staged_name = dirfd::entry_name_cstring(OsStr::new(staged_name_str), "staged payload")
+        .map_err(SwapError::RetireStage)?;
     let uid = dirfd::effective_uid();
 
-    let dest_dir = VerifiedDir::open_pinned(dest_parent, expected_parent, uid)?;
-    let ready_dir = VerifiedDir::open_private_0700(ready_dir_path, uid)?;
+    let dest_dir = VerifiedDir::open_pinned(dest_parent, expected_parent, uid)
+        .map_err(SwapError::PreserveStage)?;
+    let install_lock = acquire_pinned_install_lock(&dest_dir, dest_file_name)?;
+    let ready_dir =
+        VerifiedDir::open_private_0700(ready_dir_path, uid).map_err(SwapError::RetireStage)?;
 
     let dest_stat = dest_dir
         .stat_entry(&dest_name)
-        .map_err(|e| format!("target AppImage is missing: {e}"))?;
+        .map_err(|e| SwapError::RetireStage(format!("target AppImage is missing: {e}")))?;
     if !dest_stat.is_regular {
-        return Err("target AppImage is not a regular file".into());
+        return Err(SwapError::RetireStage(
+            "target AppImage is not a regular file".into(),
+        ));
     }
     if uid != 0 && dest_stat.uid != uid {
-        return Err(format!("{} is owned by another user", dest.display()));
+        return Err(SwapError::RetireStage(format!(
+            "{} is owned by another user",
+            dest.display()
+        )));
     }
     let target_mode = appimage::sanitize_exec_mode(dest_stat.mode);
 
     let staged_stat = ready_dir
         .stat_entry(&staged_name)
-        .map_err(|e| format!("staged AppImage is missing: {e}"))?;
+        .map_err(|e| SwapError::RetireStage(format!("staged AppImage is missing: {e}")))?;
     if !staged_stat.is_regular || staged_stat.uid != uid {
-        return Err("staged AppImage is not a user-owned regular file".into());
+        return Err(SwapError::RetireStage(
+            "staged AppImage is not a user-owned regular file".into(),
+        ));
     }
     let actual_meta = StagedMeta {
         dev: staged_stat.dev,
@@ -451,25 +524,29 @@ pub(super) fn prewarm_and_swap(
         ctime_nsec: staged_stat.ctime_nsec,
     };
     if actual_meta != expected_meta {
-        return Err("staged AppImage metadata changed before swap".into());
+        return Err(SwapError::RetireStage(
+            "staged AppImage metadata changed before swap".into(),
+        ));
     }
 
     let staged_file = ready_dir
         .open_regular_ro(&staged_name)
-        .map_err(|e| format!("could not open staged AppImage: {e}"))?;
+        .map_err(|e| SwapError::RetireStage(format!("could not open staged AppImage: {e}")))?;
     if (staged_stat.mode & 0o7777) != target_mode {
         rustix::fs::fchmod(&staged_file, Mode::from_raw_mode(target_mode)).map_err(|e| {
-            format!(
+            SwapError::RetireStage(format!(
                 "could not set mode on staged AppImage: {}",
                 io::Error::from(e)
-            )
+            ))
         })?;
     }
     if do_prewarm {
         prewarm_files(&staged_file, data_dir, updates_dir, prewarm_data_files);
     }
 
-    dest_dir.verify_pinned(dest_parent, expected_parent, uid)?;
+    dest_dir
+        .verify_pinned(dest_parent, expected_parent, uid)
+        .map_err(SwapError::PreserveStage)?;
 
     // 1. O(1) atomic RENAME_EXCHANGE (zero missing-executable window).
     let exchange_res = if fault_custom(FAULT_SWAP_EXCHANGE).is_some() {
@@ -489,6 +566,7 @@ pub(super) fn prewarm_and_swap(
                 method: "rename_exchange",
                 rollback: RollbackKind::Exchange,
                 displaced_dir: None,
+                _lock: install_lock,
             });
         }
         Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV)) => {
@@ -501,14 +579,20 @@ pub(super) fn prewarm_and_swap(
                 staged_name,
                 target_mode,
                 expected_sha256,
-            );
+                install_lock,
+            )
+            .map_err(SwapError::RetireStage);
         }
         Err(e)
             if matches!(
                 e.raw_os_error(),
                 Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
             ) => {}
-        Err(e) => return Err(format!("could not swap AppImage into place: {e}")),
+        Err(e) => {
+            return Err(SwapError::RetireStage(format!(
+                "could not swap AppImage into place: {e}"
+            )));
+        }
     }
 
     // 2. O(1) hardlink backup + atomic renameat (zero missing-executable window).
@@ -533,11 +617,14 @@ pub(super) fn prewarm_and_swap(
                         bak_name: bak_in_ready,
                     },
                     displaced_dir: None,
+                    _lock: install_lock,
                 });
             }
             Err(e) => {
                 ready_dir.unlink_entry(&bak_in_ready).ok();
-                return Err(format!("could not rename staged AppImage into place: {e}"));
+                return Err(SwapError::RetireStage(format!(
+                    "could not rename staged AppImage into place: {e}"
+                )));
             }
         }
     }
@@ -548,11 +635,15 @@ pub(super) fn prewarm_and_swap(
         dest_file_name.to_string_lossy(),
         std::process::id()
     );
-    let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "rollback backup name")?;
-    copy_dest_backup(&dest_dir, &dest_name, &bak_name, target_mode)?;
+    let bak_name = dirfd::entry_name_cstring(OsStr::new(&bak_str), "rollback backup name")
+        .map_err(SwapError::RetireStage)?;
+    copy_dest_backup(&dest_dir, &dest_name, &bak_name, target_mode)
+        .map_err(SwapError::RetireStage)?;
     if let Err(e) = ready_dir.rename_to(&staged_name, &dest_dir, &dest_name) {
         dest_dir.unlink_entry(&bak_name).ok();
-        return Err(format!("could not move staged AppImage into place: {e}"));
+        return Err(SwapError::RetireStage(format!(
+            "could not move staged AppImage into place: {e}"
+        )));
     }
     dest_dir.sync().ok();
     ready_dir.sync().ok();
@@ -564,9 +655,11 @@ pub(super) fn prewarm_and_swap(
         method: "copy_backup_renameat",
         rollback: RollbackKind::SiblingBackup { bak_name },
         displaced_dir: None,
+        _lock: install_lock,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn swap_cross_device(
     mut staged_file: File,
     dest_dir: VerifiedDir,
@@ -576,6 +669,7 @@ fn swap_cross_device(
     staged_name: CString,
     target_mode: u32,
     expected_sha256: &str,
+    install_lock: crate::tx::InstallLock,
 ) -> Result<SwapRecord, String> {
     let tmp_str = format!(
         ".{}.update-{}-xdev.tmp",
@@ -631,6 +725,7 @@ fn swap_cross_device(
             method: "xdev_sibling_exchange",
             rollback: RollbackKind::SiblingBackup { bak_name: tmp_name },
             displaced_dir: None,
+            _lock: install_lock,
         });
     }
 
@@ -667,5 +762,6 @@ fn swap_cross_device(
         },
         rollback: RollbackKind::SiblingBackup { bak_name },
         displaced_dir: None,
+        _lock: install_lock,
     })
 }

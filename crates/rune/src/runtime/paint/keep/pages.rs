@@ -165,6 +165,8 @@ impl RuntimeCore {
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;
+        k.reset_pass_telemetry();
+        k.record_retained_retry();
         k.base_cache = None;
         k.in_retry = preserve_keep;
         if !preserve_keep {

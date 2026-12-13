@@ -16,6 +16,7 @@ mod abi;
 mod codec;
 #[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
 mod guard;
+mod header;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -159,6 +160,59 @@ pub(crate) fn is_heif(bytes: &[u8]) -> bool {
     matched
 }
 
+/// Reports whether native HEIF/HEIC decoding (including an HEVC decoder in system `libheif`)
+/// is available in this build and runtime environment.
+///
+/// Always returns `false` when `rune-image` is built without the opt-in `heif` feature or on
+/// targets without runtime `libheif` loading (such as `wasm32`). When `heif` is enabled on
+/// Unix or Windows, the first call probes `heif_have_decoder_for_format(HEIF_COMPRESSION_HEVC)`
+/// and caches the result in an atomic flag so subsequent calls perform a single atomic load
+/// without re-opening `libheif`, even after [`heif_release`].
+pub fn heif_available() -> bool {
+    #[cfg(all(feature = "heif", any(unix, windows)))]
+    {
+        abi::hevc_decoder_available()
+    }
+    #[cfg(not(all(feature = "heif", any(unix, windows))))]
+    {
+        false
+    }
+}
+
+/// Attempts to unload runtime-loaded system `libheif` when no HEIF decode is currently in flight.
+///
+/// Non-blocking: returns `true` if `libheif` was loaded and has been finalized (`heif_deinit`
+/// when exported) and unloaded (`dlclose` / `FreeLibrary`), or `false` if `heif` is disabled,
+/// `libheif` is not loaded, or a decode currently holds the library lock. A subsequent HEIF decode
+/// reloads `libheif` transparently, while [`heif_available`] keeps its cached probe result without
+/// reloading the library.
+pub fn heif_release() -> bool {
+    #[cfg(all(feature = "heif", any(unix, windows)))]
+    {
+        abi::release()
+    }
+    #[cfg(not(all(feature = "heif", any(unix, windows))))]
+    {
+        false
+    }
+}
+
+/// Validates a HEIF/HEIC container header against `limits` and returns its declared primary
+/// `(width, height)` without loading `libheif`.
+pub(crate) fn dimensions_with_limits(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(u32, u32), ImageError> {
+    header::parse_with_limits(bytes, limits).map_err(ImageError::from)
+}
+
+/// Returns upright display `[width, height]` for a validated HEIF/HEIC container from its primary
+/// item's `irot`/`imir` properties, or `None` when a `clap` clean-aperture crop is associated
+/// with the primary item or the container metadata is malformed.
+pub(crate) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
+    header::upright_size(bytes, w, h)
+}
+
 /// Decodes a HEIF/HEIC still image to straight-alpha RGBA8 under `limits`, preserving Display P3
 /// when tagged and converting other embedded RGB ICC profiles to sRGB.
 #[cfg(all(feature = "heif", any(unix, windows)))]
@@ -189,7 +243,6 @@ pub(crate) fn rgba_with_limits(
 
 /// Validates image dimensions and checked RGBA8 byte length against `limits` before decoding or
 /// allocating pixel buffers.
-#[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
 pub(crate) fn checked_rgba_bytes_with(
     width: u32,
     height: u32,

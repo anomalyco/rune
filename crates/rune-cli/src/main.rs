@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::process::ExitCode;
+use std::ffi::OsString;
+use std::io::Write as _;
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    match rune_cli::run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            if !err.message.is_empty() {
-                eprintln!("rune: {}", err.message);
-            }
-            ExitCode::from(err.exit_code.clamp(1, 255) as u8)
+fn main() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if let Err(err) = rune_cli::run_os(&args) {
+        if !err.message.is_empty() {
+            eprintln!("rune: {}", err.message);
         }
+        std::io::stdout().flush().ok();
+        std::io::stderr().flush().ok();
+        std::process::exit(rune_cli::exit_code_for_error(&err));
     }
 }

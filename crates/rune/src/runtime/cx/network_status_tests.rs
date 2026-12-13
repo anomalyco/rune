@@ -55,23 +55,29 @@ fn cx_network_status_tracks_reads_in_views_memos_and_regions() {
         region_builds: Rc<Cell<u32>>,
     }
 
+    fn count_real_build(counter: &Cell<u32>) {
+        if !crate::memo::is_verifying() {
+            counter.set(counter.get() + 1);
+        }
+    }
+
     fn view(s: &State, cx: &mut Cx<State>) -> El {
         let memo_builds = Rc::clone(&s.memo_builds);
         let static_memo_builds = Rc::clone(&s.static_memo_builds);
         let region_builds = Rc::clone(&s.region_builds);
         let m_net = memo("net-memo", 0u32, || {
-            memo_builds.set(memo_builds.get() + 1);
+            count_real_build(&memo_builds);
             let net = cx.network_status();
-            text(if net.is_online() { "online" } else { "offline" }).key("memo-text")
+            text(if net.is_online() { "online" } else { "offline" })
         });
         let m_static = memo("net-static", 0u32, || {
-            static_memo_builds.set(static_memo_builds.get() + 1);
-            text("static").key("static-text")
+            count_real_build(&static_memo_builds);
+            text("static")
         });
         let r_net = region("net-region", || {
-            region_builds.set(region_builds.get() + 1);
+            count_real_build(&region_builds);
             let net = cx.network_status();
-            el().key(if net.is_metered() { "metered" } else { "unmetered" }).size(20.0, 20.0)
+            col().child(el().key(if net.is_metered() { "metered" } else { "unmetered" }).size(20.0, 20.0))
         });
         col().size(200.0, 100.0).child(m_net).child(m_static).child(r_net)
     }

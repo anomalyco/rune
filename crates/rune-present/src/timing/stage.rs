@@ -17,7 +17,7 @@ use rune_core::time::Instant;
 
 pub use super::scope::{
     FrameStageScope, HostObservability, ObservationSlot, StageGuard, StageScopeGuard, active, emit,
-    mask_outer_scope,
+    mask_outer_scope, obs_active,
 };
 
 /// `App::on_frame_stage` / `App::on_frame_stage_when`'s hook.
