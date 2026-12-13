@@ -438,9 +438,10 @@ mod tests {
         assert!(crate::fonts::fallback::is_collision_guarded_symbol('\u{20E3}'));
     }
 
-    /// Builds a GPOS/GSUB-free SFNT font from `PLEX` remapping Arabic `U+0628`/`U+064E`/`U+0651`
-    /// to `PLEX`'s `a`/`U+0308`/`U+0304` glyphs for deterministic native RTL (`[mark2, mark1, base]`).
-    fn make_gpos_free_arabic_plex() -> Vec<u8> {
+    /// Builds an `mkmk`-free Arabic SFNT font from `PLEX` (keeping `PLEX`'s `GPOS` table so
+    /// HarfRust does not run fallback mark stacking, while remapping `U+0628`/`U+064E`/`U+0651` to
+    /// `PLEX`'s `a`/`U+0308`/`U+0304` glyphs for deterministic native RTL `[mark2, mark1, base]`).
+    fn make_mkmk_free_arabic_plex() -> Vec<u8> {
         let cm = FontRef::new(PLEX).unwrap().charmap();
         let entries = [
             (0x0628u32, cm.map('a').unwrap().to_u32()),
@@ -452,7 +453,7 @@ mod tests {
             .as_chunks::<16>().0.iter()
             .filter_map(|rec| {
                 let tag: [u8; 4] = rec[0..4].try_into().unwrap();
-                if matches!(&tag, b"cmap" | b"GPOS" | b"GSUB") { return None; }
+                if matches!(&tag, b"cmap" | b"GSUB") { return None; }
                 let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
                 let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
                 Some((tag, PLEX[off..off + len].to_vec()))
@@ -527,10 +528,10 @@ mod tests {
             assert!(found_rtl_run, "expected shaped RTL glyph run for {sample:?}");
         };
 
-        // 1. Native RTL Arabic (`[mark2, mark1, base]`) with a GPOS-free synthetic font.
+        // 1. Native RTL Arabic (`[mark2, mark1, base]`) with an `mkmk`-free synthetic font.
         let mut ts_arabic = TextSystem::with_config(
             crate::FontConfig::new()
-                .with_font(make_gpos_free_arabic_plex())
+                .with_font(make_mkmk_free_arabic_plex())
                 .families("IBM Plex Mono", "IBM Plex Mono")
                 .system_fonts(false),
         );
